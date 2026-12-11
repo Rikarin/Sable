@@ -503,6 +503,34 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   are dropped. `-Os` copies only small functions and calls in loops;
   `SABLE_SPECIALISE=0` turns the pass off, and `SABLE_SPECIALISE_TRACE=1`
   says why a copy was not made.
+- A build for size (`-Os`, `-Oz`) then keeps one body of a generic
+  function's copies that differ only in the classes they hold references
+  to (#639, `ShareLayouts` in compiler/src/SIL/ShareLayouts.sb), as .NET
+  shares its reference types' code: `swapped<Dog>` and `swapped<Cat>`,
+  which only copy, destroy, store, pass and return their `T`, are one
+  function. Two copies share where each instruction of one is the other's
+  but for those classes, and nothing in them asks which class it is: an
+  object made, a field read, a method from the vtable, a cast, the
+  metadata or a builtin must be the same, types and all; a call must be
+  of the same function, or of copies shared already, so chains of copies
+  share from their leaves. Both classes of each pair must run a deinit as
+  they go or neither, and be held weakly or neither, as the passes after
+  reason by a value's class. A call of a copy shared calls the one kept,
+  its arguments and result seen as the other class
+  (`unchecked_ref_cast [layout]`, `upcast [owned] [layout]` where it is
+  taken); a copy something else names — a vtable, a table, a closure —
+  stays as a call of the one kept. For now only parameters and a result
+  that are classes may differ: a copy taking or returning an optional, a
+  tuple or a struct of its `T` keeps its own. Copies whose code is the
+  same, types and all (a generic type's static helper that does not use
+  its `Value`), are left to LLVM, which merges them after its inliner has
+  had them: shared before, they change what it inlines, and the programs
+  that showed it grew. At `-Os`, whose SIL inliner runs after, a copy
+  it would inline is left to it: inlined, the ARC passes tidy it with its
+  caller, which a call would keep from them. LLVM merges what is the same in its IR besides
+  (`-fmerge-functions`).
+  `SABLE_SHARE_LAYOUTS=0` turns the pass off, and
+  `SABLE_SHARE_LAYOUTS_TRACE=1` names each copy shared.
 
 The interpreter runs the same SIL: an opaque value is held as a value of the
 type it is, and copied and destroyed as the metadata the running function
@@ -1170,7 +1198,10 @@ Sable.Core          ── always linked, no dependencies
   pointers, Iterator/Sequence and the Collection family (Bidirectional,
   RandomAccess, Mutable, RangeReplaceable), FromSequence, and the
   sequence algorithms, eager and behind '.lazy',
-  Formattable/FormatSpec (what "\(x:spec)" writes through),
+  Formattable/FormatSpec (what "\(x:spec)" writes through), FormatTemplate
+  (a template given at run time, .NET's composite formatting) and
+  NumberPattern (.NET's custom numeric format strings and the CLDR's decimal
+  patterns, one parser, which Sable.Globalization reads its locales' with),
   Parsable/ParseError/NumberStyles (text back to values), and
   RandomNumberGenerator with the system's generator and seeded ones
   (xoshiro256**, PCG XSL RR 128/64, ChaCha20, SplitMix64; the same stream on
@@ -1179,7 +1210,9 @@ Sable.Core          ── always linked, no dependencies
   portable SIMD: SIMD<T, N> and SIMDMask<N>, LLVM's vectors
   Platform (the target's constants, and at run time the operating system
   and architecture, OS version and isAtLeast, processors, page size,
-  memory, host and user names, newline) and MemoryStatistics
+  memory, host and user names, newline), DottedVersion (.NET's
+  System.Version: OS, file and protocol versions of two to four numbers)
+  and MemoryStatistics
 
 Sable.Collections   List Dictionary Set Deque OrderedDictionary
                     PriorityQueue BitSet InlineArray SmallVec ArrayVec,
@@ -1279,13 +1312,22 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
                     file or a range: FileLockKind, below), BufferedReader BufferedWriter
-                    MemoryStream TextReader EncodingWriter, File (bytes, text,
-                    lazy lines, copied, renamed, moved, linked, metadata,
-                    permissions and times), Directory (create, list, lazy
-                    entries, walk, glob, copy, remove, recursively too),
+                    MemoryStream TextReader EncodingWriter, NullStream,
+                    TakeReader and ChainReader (take, chain), BinaryReader
+                    and BinaryWriter (typed values over a stream, as
+                    ByteReader and ByteBuffer over memory), File (bytes, text,
+                    lazy lines, copied, renamed, moved, replaced with a
+                    backup, linked, metadata — FileAttributes, inode,
+                    device, links, owner — permissions, attributes and
+                    times, made time too), DriveInfo (a path's file
+                    system, or all of them: space, root, format and
+                    DriveKind), Directory (create, list, lazy entries,
+                    walk with attributes to skip, glob, copy, remove,
+                    recursively too),
                     Glob, Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests), FileWatcher (below), PathLike (a String or a
+                    for tests), FileWatcher (below; renames, filters),
+                    PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
                     normalization, relative paths, canonical) and Path
@@ -1293,7 +1335,9 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     copy-on-write mappings as a U8 array, flush, advise,
                     resize), Pipe with PipeReader PipeWriter (pooled
                     segments, ByteSequence views, consumed/examined,
-                    backpressure), the standard streams as handles,
+                    backpressure, copied to and from streams), the
+                    standard streams as handles and redirected to files
+                    (ConsoleRedirection),
                     OsString and OsStr (the system's own text, whether or
                     not it is UTF-8), Environment (variables and arguments
                     as text and as OsString, set and removed under
@@ -1308,7 +1352,8 @@ Sable.IO.Ipc        LocalListener LocalStream (a Unix domain socket, or a
                     Windows named pipe, by name; LocalAccess, peer
                     credentials, Windows' messages), SharedMemory
                     (shm_open, a paging file's mapping), NamedSemaphore,
-                    NamedMutex NamedMutexGuard (below)
+                    NamedMutex NamedMutexGuard, NamedEvent (manual or
+                    auto reset: below)
 Sable.IO.Ports      SerialPort (termios, a COM port's DCB: rate, frames,
                     flow control, control lines, break, queues, the ports
                     there are), SerialOptions Parity StopBits FlowControl
@@ -1568,24 +1613,37 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     turn, idle timeout and maximum lifetime on a
                     Clock, validation, drained as it closes: what an
                     HTTP client's connections need),
-                    Mutex RwLock Condition Semaphore Barrier
-                    CountdownLatch Once Lazy, AsyncMutex AsyncSemaphore,
+                    Mutex RwLock (each tried, and timed: glibc's
+                    pthread_mutex_clocklock, elsewhere a condition the
+                    release wakes, runtime/locks.c)
+                    Condition Semaphore Barrier (phase
+                    action, participants joining and leaving)
+                    CountdownLatch (add, reset) ManualResetEvent
+                    AutoResetEvent Once Lazy, AsyncMutex AsyncSemaphore,
+                    BlockingQueue (bounded or not, completed, consumed
+                    by a for loop),
                     Thread (spawn, scope, park, blockOn), JoinHandle,
                     ThreadLocal, TaskLocal, parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
-                    ConcurrentQueue (lock-free) ConcurrentStack,
+                    ConcurrentQueue (lock-free) ConcurrentStack
+                    ConcurrentBag (striped by thread),
                     CancellationTokenSource/CancellationToken (handlers,
                     linked, cancel(after:), withCancellation), Promise,
                     Continuation (checked; a leak traps in debug),
                     withTimeout, race, whenAll/whenAny/whenEach,
                     Task.sleep(for:), Timer, Interval, TestClock; each, and
                     the timed operators and cancel(after:), on any Clock
-                    (Task, TaskGroup, WaitList, AsyncSequence with map,
-                    filter, compactMap, prefix, chunked, reduce,
-                    first(where:), collect and zip, Atomic<T> and OnceCell
-                    are Sable.Core's: an Atomic's cell is Core's raw memory)
+                    (Task (isFinished, isCancellationRequested),
+                    TaskGroup, WaitList, AsyncSequence with map,
+                    filter, compactMap, flatMap, prefix, dropFirst,
+                    drop(while:), enumerated, scan, chained, distinct,
+                    chunked, reduce, first(where:), allSatisfy, count,
+                    min, max, grouped(by:), suffix, collect and zip,
+                    Atomic<T>, AtomicReference<T> (epoch-reclaimed) and
+                    OnceCell are Sable.Core's: an Atomic's cell is Core's
+                    raw memory)
 Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     Clock: MonotonicClock SuspendingClock SystemClock;
                     Stopwatch, measure; UtcDateTime (the moment),
@@ -1595,9 +1653,14 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     .NET custom/standard patterns, RFC 3339, RFC 2822,
                     ISO 8601, RFC 9557
 Sable.Process       Command (arguments, environment, directory, streams;
-                    spawn, output, status), Child (piped streams, wait,
-                    tryWait, kill, kill(tree:), signal), ExitStatus, Signal,
-                    Signals (on, handle, raise), Process (run, exit, abort)
+                    detached, processGroup, noWindow, userId, groupId,
+                    user(_:password:), priority, affinity; spawn, output, status), Child (piped
+                    streams, wait, tryWait, kill, kill(tree:), signal,
+                    signalGroup), ExitStatus, Signal, Signals (on, handle,
+                    raise), Process (run, open, openCommand, exit, abort,
+                    list, find), RunningProcess (id, parent, name, path,
+                    arguments, start, user, CPU, memory, threads,
+                    priority; refreshed, kill, signal, wait)
 Sable.Hosting       ApplicationBuilder and Host (services started in order,
                     run side by side and stopped in reverse within a
                     timeout; signals; failure policies), HostedService,
@@ -3095,7 +3158,10 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
   of the reactor's (§6.7), and `ReadDirectoryChangesW` on Windows, heard by
   the thread pool. FSEvents says only where something happened, so the paths
   there are remembered to say what. A file is watched by the directory it is
-  in, so that one that takes its place is watched too. What the system drops,
+  in, so that one that takes its place is watched too. A rename within it is
+  one `.Renamed` where the system pairs its two names: inotify's moves by
+  their cookie, Windows' old and new names in one notification; FSEvents
+  does not, so on macOS it is a removal and a making. What the system drops,
   or 16384 events not taken, is one `.Rescan`. A task waiting does not keep a program
   going once main has returned.
 - **The interpreter** makes the same calls on POSIX, through the C library;
@@ -3139,6 +3205,41 @@ place.
   a program going once main has returned, as one waiting for a socket does.
 - **Cancellation.** `wait` throws `Cancelled`, and the child runs on:
   `withTimeout` limits a wait. `output` and `status` kill theirs.
+- **Other processes.** `Process.list` and `find` read what the system says
+  of every process this user may see (`runtime/process.c`'s
+  `sable_process_list`, over `processes_list`): Linux's `/proc`, macOS's
+  libproc and `sysctl` (`KERN_PROCARGS2`), Windows' Toolhelp snapshot and
+  each process opened for its times, memory, image, token and command line
+  (`NtQueryInformationProcess`); WASI and iOS throw `Unsupported`. What the
+  system withholds is none. A `RunningProcess` is the process of its
+  identifier and start, so one whose identifier is another's since is not
+  signalled (`sable_process_signal_id`) and has ended; no system tells any
+  but a parent of an end, so `wait` asks again, at most every 50 ms. Both
+  are called by `@extern` until the pinned release calls a runtime function
+  by its name (#751).
+- **How a program is started.** `detached` starts it in a session of its
+  own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
+  of a job this program is in where the job lets it, its unsaid streams
+  `Null`; `processGroup` in a group (`setpgid`, `CREATE_NEW_PROCESS_GROUP`),
+  which `Child.signalGroup` signals (`kill(-group)`; on Windows its job
+  ended, `sable_process_signal_group`); `noWindow` with
+  `CREATE_NO_WINDOW`; `userId`, `groupId` (POSIX), `user(_:password:)`
+  (Windows' `CreateProcessWithLogonW`, its UTF-8 and UTF-16 copies of the
+  password zeroed once the system has it; POSIX throws `Unsupported`,
+  starting a program as another user by privilege, not a password, and
+  `ProcessError.Logon` the refusal), `priority` (nice, or a
+  priority class) and `affinity` (`sched_setaffinity`, an affinity mask)
+  as it is asked. Linux sets them in its vfork child, the ids by the
+  system call itself; macOS forks for them, as `posix_spawn` cannot, and
+  binds no process to processors. They go to `sable_process_spawn` as
+  flags and as texts after the streams' files.
+- **Opening a file.** `Process.open` opens a file or URL with the
+  application the system has for it: `ShellExecuteEx` on Windows
+  (`sable_process_open`), which is asked first whether any application
+  does (`AssocQueryString`, a URL scheme's key), as the shell otherwise
+  offers to find one; `open` on macOS and `xdg-open` elsewhere
+  (`openCommand`), detached. `sable_process_signal_group` and
+  `sable_process_open` are builtins the compiler knows by name alone.
 
 ### The terminal
 
@@ -3525,14 +3626,13 @@ throws `Unsupported`.
   closes its own, or the other end never reads to its end. `betweenChildren`
   is an anonymous pipe, as a shell's `|`.
 - **File locks.** `FileHandle.lock`/`tryLock`/`unlock`, on the whole file or
-  a range (`runtime/io.c`'s `sable_file_lock`, called by `@extern` until the
-  pinned release takes `@builtin("file_lock")`, #751). Linux, macOS and iOS
-  have open file description locks (`F_OFD_SETLK`; Apple's kernels since
-  macOS 12, its SDKs declaring them since macOS 14, so the runtime gives an
-  older SDK the numbers), the handle's as Windows' `LockFileEx` locks are,
-  so two handles of one process conflict as two processes do; where there
-  are none the whole file is `flock`'s, the handle's, and a range
-  `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
+  a range (`runtime/io.c`'s `sable_file_lock`, `@builtin("file_lock")`).
+  Linux, macOS and iOS have open file description locks (`F_OFD_SETLK`;
+  Apple's kernels since macOS 12, its SDKs declaring them since macOS 14, so
+  the runtime gives an older SDK the numbers), the handle's as Windows'
+  `LockFileEx` locks are, so two handles of one process conflict as two
+  processes do; where there are none the whole file is `flock`'s, the
+  handle's, and a range `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
   mandatory (another handle's read or write of a locked range fails). A
   waiting `lock` blocks its thread, as a file handle's reads do. WASI throws
   `Unsupported`.
@@ -3569,6 +3669,17 @@ throws `Unsupported`.
   shared with no one (Windows): a holder that ends lets it go, as .NET's
   abandoned mutex, and a thread-affine Windows mutex is no use to tasks that
   move between threads. Waiting polls as a semaphore's does.
+- **NamedEvent.** Shared memory of the name (64 bytes: a magic word, the
+  mode, a state word), every operation one compare-and-swap of the state:
+  for manual reset the set bit and a count of sets (a waiter goes once set,
+  or set since it began), for auto reset the set bit, the waiters and the
+  sets given to waiters (a set with a waiter there gives it one, which a
+  reset does not take back). So it is exact, and the same, on every system
+  with shared memory; Windows' `CreateEvent` would be exact only to a thread
+  blocked in a kernel wait, and a task does not block its thread. Waiting
+  polls as a semaphore's does. An auto event's waiter in a process that ends
+  leaves its count, so a set may go to it; WASI and Android (no shared
+  memory by name) are Unsupported.
 - **SerialPort.** POSIX opens the device O_NOCTTY and nonblocking, takes it
   with TIOCEXCL, and sets it raw (cfmakeraw, VMIN 1) with the frame, CRTSCTS
   or IXON/IXOFF; Linux takes termios's named rates and any other by
@@ -4248,7 +4359,9 @@ the usage and a pointer to `--help` to the standard error with 2.
   `ProgressTarget`: `standardError()` is the terminal's (a Windows
   console's escape sequences turned on), or `hidden`, which writes
   nothing, outside a terminal, with `TERM=dumb` or in CI. A bar dropped
-  while drawn is erased; one left by a panic or Ctrl-C is not yet.
+  while drawn is erased, and one left on standard error by an exit, a panic
+  or Ctrl-C is erased by the runtime as it undoes raw mode
+  (`Console.statusLines`).
 - **Not yet.** A declarative form (a generator over a struct's fields, as
   the issue sketches with `@derive(CommandLine)`), shell completion
   scripts, and styling the help when it is written to a terminal.

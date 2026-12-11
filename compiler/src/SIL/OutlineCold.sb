@@ -1,0 +1,419 @@
+module Compiler.SIL
+
+// A function's cold paths, each moved into a function of its own (#785).
+
+import Sable.Collections
+
+/// Moves a function's cold paths out of line. A path that never comes
+/// back — whose blocks reach no 'return' or 'throw', as a failed check's,
+/// which works out its message and traps — becomes a function of its own,
+/// '<function>$cold<n>', which the path's first block calls before it
+/// stops ('unreachable'). That function is never inlined and, as it never
+/// returns, is cold (Inliner.cold): LLVM weights the branch to its call as
+/// never taken and lays the call out of the way.
+///
+/// What is left where the check stands is the condition, the branch and the
+/// call. A function that checks its argument is then small enough to inline
+/// into its callers: the inliner runs this on each function once it has
+/// inlined that function's callees, callees before callers, and every
+/// caller shares the one copy of the path rather than having its own. A
+/// message built from the values at the check, as
+/// 'precondition(i < count, "not \(i)")' builds one, is still built only
+/// on failure, from the same values and in the same order: the path's
+/// instructions are moved, not changed. What they use of the function is
+/// passed to the new one, but for a literal, a function's name or the
+/// address of a field of an object passed, which is made again there. A
+/// local the path only reads — a slot it only loads from — is read where
+/// the path starts, and the value passed: nothing can write it on the way.
+///
+/// What the path consumed or copied — a value it destroyed, kept or handed
+/// on — is handed over to the new function, copied first if the caller
+/// only borrows it; the rest is lent, and the caller's hold on it ends in
+/// 'unreachable', where a path may leak (SilVerifier). A slot's value, read
+/// as a copy, is handed over. An object of the frame that escapes on the
+/// path then escapes at the call, where PromoteToStack moves it to the
+/// heap, as it did where the path let it escape.
+///
+/// Each instruction keeps its source position and the place a trap there
+/// reports (trapSite), as the new function has the source file and the
+/// scopes of the one it came from. The message and the line a trap names
+/// stay the same; a backtrace has one frame more: the new function's,
+/// called from the one the path was in.
+///
+/// A path is moved only when that is worth a call: when it costs more than
+/// 'worthAbove' (Inliner's costs), as building a message at run time does,
+/// where a literal message and the call to trap do not. It must be entered
+/// only at its first block, from blocks that come back, and have no loop.
+/// Each of its blocks must go on within the path or end in 'unreachable'.
+/// It may not use any other address of the function's (a slot it writes,
+/// an 'inout' parameter), a value held in memory, or a closure, which
+/// inlining may yet take apart (InlineClosures). It may not end a borrow
+/// or a slot it did not begin.
+/// Paths are not moved out of an async function, a vectorised one, or code
+/// compiled once for every type.
+public struct OutlineCold {
+    /// What a cold path must cost to be moved: more than the call that
+    /// replaces it, by another call's worth.
+    public static let worthAbove: Int = 2 * (1 + Inliner.callCost)
+
+    /// Moves the function's cold paths out; how many it moved.
+    public static fn run(_ function: SilFunction) -> Int {
+        guard let silModule = function.owningModule, !function.blocks.isEmpty, !function.type.isAsync, !function.vectorised, !function.isUnspecialised, function.hiddenFrame == none else {
+            return 0
+        }
+
+        let cold = Inliner.coldBlocks(function)
+        if cold.isEmpty || cold.count == function.blocks.count {
+            return 0
+        }
+
+        var predecessors = Dictionary<SilBlock, SilBlock[>..]>()
+        for block in function.blocks {
+            for next in block.successors {
+                predecessors[next, default: []].append(block)
+            }
+        }
+
+        // Each path's first block: a cold one that a block that comes back
+        // branches to. Paths entered only there have no block in common.
+        var entries: SilBlock[>..] = []
+        for block in function.blocks {
+            if block !== function.entry && cold.contains(block) && (predecessors[block] ?? []).contains(where: { !cold.contains($0) }) {
+                entries.append(block)
+            }
+        }
+
+        var moved = 0
+        for entry in entries {
+            guard let path = OutlineCold.path(entry, cold, predecessors), OutlineCold.cost(path) > OutlineCold.worthAbove else {
+                continue
+            }
+
+            if OutlineCold.outline(function, silModule, entry, path) {
+                moved += 1
+            }
+        }
+
+        if moved > 0 {
+            function.removeUnreachableBlocks()
+        }
+
+        return moved
+    }
+
+    /// The blocks of the path that starts at 'entry', the entry first: none
+    /// when another path enters it, it loops, or a block of it ends in
+    /// anything but 'unreachable' without going on within it.
+    static fn path(_ entry: SilBlock, _ cold: Set<SilBlock>, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> SilBlock[>..]? {
+        if (predecessors[entry] ?? []).contains(where: { cold.contains($0) }) {
+            return none
+        }
+
+        var blocks: SilBlock[>..] = [entry]
+        var inside = Set<SilBlock>()
+        inside.insert(entry)
+        var i = 0
+        while i < blocks.count {
+            let block = blocks[i]
+            let successors = block.successors
+            if successors.isEmpty && !(block.terminator is UnreachableInst) {
+                return none
+            }
+
+            for next in successors {
+                if inside.insert(next) {
+                    blocks.append(next)
+                }
+            }
+
+            i += 1
+        }
+
+        // Entered only at its entry, and with no loop: each block is taken
+        // once every edge into it has been (Kahn's order).
+        var remaining = Dictionary<SilBlock, Int>()
+        for block in blocks {
+            if block !== entry {
+                let into = predecessors[block] ?? []
+                if into.contains(where: { !inside.contains($0) }) {
+                    return none
+                }
+
+                remaining[block] = into.count
+            }
+        }
+
+        var ready: SilBlock[>..] = [entry]
+        var ordered = 0
+        while !ready.isEmpty {
+            let block = ready.removeLast()
+            ordered += 1
+            for next in block.successors {
+                let left = remaining[next]! - 1
+                remaining[next] = left
+                if left == 0 {
+                    ready.append(next)
+                }
+            }
+        }
+
+        return ordered == blocks.count ? blocks : none
+    }
+
+    /// What the path's instructions cost, as the inliner counts them.
+    static fn cost(_ path: SilBlock[>..]) -> Int {
+        var cost = 0
+        for block in path {
+            for instruction in block.instructions {
+                cost += Inliner.instructionCost(instruction)
+            }
+        }
+
+        return cost
+    }
+
+    /// Moves the path into a function of its own, which its entry then
+    /// calls; false, and nothing changed, when it uses what cannot be
+    /// passed.
+    static fn outline(_ function: SilFunction, _ silModule: SilModule, _ entry: SilBlock, _ path: SilBlock[>..]) -> Bool {
+        // What the path defines: its instructions, and the arguments of its
+        // blocks but the entry's, whose are passed.
+        var inside = Set<SilValue>()
+        for block in path {
+            if block !== entry {
+                for argument in block.arguments {
+                    inside.insert(argument)
+                }
+            }
+
+            for instruction in block.instructions {
+                inside.insert(instruction)
+            }
+        }
+
+        // What it uses of the rest, in the order first used. A literal, or
+        // a field's address in an object passed, is made again; a slot it
+        // only loads from is loaded where the path starts, and the value
+        // passed; anything else is passed.
+        var remade: SilInstruction[>..] = []
+        var passed: SilValue[>..] = []
+        var slots: AllocStackInst[>..] = []
+        var seen = Set<SilValue>()
+        var kept = Set<SilValue>()
+
+        fn bring(_ value: SilValue) -> Bool {
+            if seen.contains(value) {
+                return true
+            }
+
+            if let literal = value as? SilInstruction, OutlineCold.remade(literal) {
+                remade.append(literal)
+            } else if let field = value as? RefElementAddrInst, OutlineCold.passable(field.reference.type), bring(field.reference) {
+                remade.append(field)
+            } else if OutlineCold.passable(value.type) {
+                passed.append(value)
+            } else {
+                return false
+            }
+
+            seen.insert(value)
+            return true
+        }
+
+        for block in path {
+            for instruction in block.instructions {
+                for operand in instruction.operands {
+                    if inside.contains(operand) {
+                        continue
+                    }
+
+                    // A borrow or a slot of the function's ends where it began.
+                    if instruction is EndBorrowInst || instruction is DeallocStackInst {
+                        return false
+                    }
+
+                    if let slot = operand as? AllocStackInst {
+                        var loads = instruction is LoadBorrowInst
+                        if let load = instruction as? LoadInst, load.kind != .Take {
+                            loads = true
+                        }
+
+                        if !loads || !OutlineCold.passable(slot.elementType) || !OutlineCold.copyable(slot.elementType) {
+                            return false
+                        }
+
+                        if seen.insert(slot) {
+                            slots.append(slot)
+                        }
+
+                        continue
+                    }
+
+                    if !bring(operand) {
+                        return false
+                    }
+
+                    if !operand.type.isTrivial && (instruction is CopyValueInst || Uses.consumes(instruction, operand)) {
+                        kept.insert(operand)
+                    }
+                }
+            }
+        }
+
+        // What the path consumes or copies — what it may keep — is handed
+        // over, the rest lent: EscapeAnalysis then moves an object of the
+        // frame to the heap at the call, as it did where the path kept it.
+        var parameters: SilType[>..] = []
+        var owned: Bool[>..] = []
+        for value in passed {
+            parameters.append(value.type)
+            owned.append(kept.contains(value))
+        }
+
+        for slot in slots {
+            parameters.append(slot.elementType)
+            owned.append(!slot.elementType.isTrivial)
+        }
+
+        var n = 0
+        while silModule.find("\(function.name)$cold\(n)") != none {
+            n += 1
+        }
+
+        let type = FunctionType(parameters, .unit, owned: owned)
+        let outlined = SilFunction("\(function.name)$cold\(n)", type)
+        outlined.inline = .Never
+        outlined.sourceFile = function.sourceFile
+        outlined.line = function.line
+        outlined.derived = function.derived
+        outlined.scopes.append(contentsOf: function.scopes)
+
+        var blocks = Dictionary<SilBlock, SilBlock>()
+        var values = Dictionary<SilValue, SilValue>()
+        for block in path {
+            let into = outlined.addBlock()
+            blocks[block] = into
+            if block !== entry {
+                for argument in block.arguments {
+                    values[argument] = into.addArgument(argument.type, guaranteed: argument.isGuaranteed)
+                }
+            }
+        }
+
+        let start = blocks[entry]!
+        let location = entry.instructions[0].location
+        for value in passed {
+            values[value] = start.addArgument(value.type)
+        }
+
+        var loaded = Dictionary<SilValue, SilValue>()
+        for slot in slots {
+            loaded[slot] = start.addArgument(slot.elementType)
+        }
+
+        var copied: SilInstruction[>..] = []
+        for value in remade {
+            let made = value.clone({ $0 }, { $0 })
+            values[value] = start.append(made)
+            copied.append(made)
+        }
+
+        // A load of a slot is the value loaded where the path starts: a
+        // borrow of it the parameter, whose borrow then has no end here, a
+        // copy a copy of the parameter.
+        var borrows = Set<SilValue>()
+        for block in path {
+            let into = blocks[block]!
+            for instruction in block.instructions {
+                if let borrow = instruction as? LoadBorrowInst, let value = loaded[borrow.address] {
+                    values[instruction] = value
+                    borrows.insert(instruction)
+                    continue
+                }
+
+                if let load = instruction as? LoadInst, let value = loaded[load.address] {
+                    if load.kind == .Copy {
+                        let copy = SilEdit.placed(CopyValueInst(value), into, instruction.location)
+                        copy.inlinedSite = instruction.inlinedSite
+                        values[instruction] = into.append(copy)
+                    } else {
+                        values[instruction] = value
+                    }
+
+                    continue
+                }
+
+                if let end = instruction as? EndBorrowInst, borrows.contains(end.borrowed) {
+                    continue
+                }
+
+                let made = instruction.clone({ $0 }, { blocks[$0]! })
+                values[instruction] = made
+                _ = into.append(made)
+                copied.append(made)
+            }
+        }
+
+        for instruction in copied {
+            var i = 0
+            while i < instruction.operands.count {
+                if let replacement = values[instruction.operands[i]] {
+                    instruction.setOperand(i, replacement)
+                }
+
+                i += 1
+            }
+        }
+
+        _ = silModule.add(outlined)
+
+        // The path's entry is now the call, at the place it started, given
+        // what each slot holds there.
+        let first = entry.instructions[0]
+        entry.instructions = []
+        var arguments: SilValue[>..] = []
+        for value in passed {
+            if kept.contains(value) && SilVerifier.ownershipOf(value) != .Owned {
+                arguments.append(entry.append(SilEdit.placed(CopyValueInst(value), entry, location)))
+            } else {
+                arguments.append(value)
+            }
+        }
+
+        for slot in slots {
+            arguments.append(entry.append(SilEdit.placed(LoadInst(slot), entry, location)))
+        }
+
+        let reference = entry.append(SilEdit.placed(FunctionRefInst(outlined.name, type), entry, location))
+        let call = entry.append(SilEdit.placed(ApplyInst(reference, .unit, arguments), entry, location))
+        call.inlinedSite = first.inlinedSite
+        _ = entry.append(SilEdit.placed(UnreachableInst(), entry, location))
+        return true
+    }
+
+    /// Whether a value the path uses is made again where it is moved to,
+    /// rather than passed: a literal, a function's or a global's name, a
+    /// type's metadata. (So is a field's address, of an object passed.)
+    static fn remade(_ value: SilInstruction) -> Bool =>
+        value is IntegerLiteralInst || value is FloatLiteralInst || value is StringLiteralInst || value is FunctionRefInst || value is MetadataInst || value is GlobalAddrInst
+
+    /// Whether a value of the type can be passed to the path's function: not
+    /// an address of the caller's, a value held in memory, a closure or
+    /// metadata.
+    static fn passable(_ type: SilType) -> Bool =>
+        !(type is AddressType) && !(type is ThickFunctionType) && !(type is FunctionType) && type != .metadata
+        && !SilType.isInMemory(type) && !SilType.mentionsOpaque(type)
+
+    /// Whether a value of the type can be copied.
+    static fn copyable(_ type: SilType) -> Bool {
+        if let structType = type as? StructType {
+            return !structType.isNoncopyable && !structType.isInline
+        }
+
+        if let enumType = type as? EnumType {
+            return !enumType.isNoncopyable
+        }
+
+        return true
+    }
+}

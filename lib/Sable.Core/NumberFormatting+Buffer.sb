@@ -1,0 +1,338 @@
+module Sable.Core
+
+// The numbers' text (NumberFormatting.sb) written at the end of a caller's
+// StringWriter, with no string made on the way: what their
+// Formattable.format(_:into:) write. The layout is laidOut's, of a magnitude
+// and a fraction of 64 bits each rather than of their digits as strings.
+// What it does not write — a magnitude past 64 bits, a float's e, g and %, a
+// float past 2^52 at its places, nan and inf, '?' — is the string 'format'
+// makes, copied.
+
+/// The sign's byte: '-' for a negative number, and for another '+' or ' '
+/// as the spec says; 0 for none.
+fn signByte(_ negative: Bool, _ spec: FormatSpec) -> U8 {
+    if negative {
+        return 0x2D
+    }
+
+    return spec.sign == .Always ? 0x2B : spec.sign == .Space ? 0x20 : 0
+}
+
+/// How many digits the magnitude has in a radix of 10, 16, 8 or 2: one for
+/// zero.
+fn digitCount(_ magnitude: U64, _ radix: Int) -> Int {
+    if radix == 10 {
+        var count = 1
+        var rest = magnitude
+        while rest >= 10 {
+            rest = rest / 10
+            count += 1
+        }
+
+        return count
+    }
+
+    let bits = radix == 16 ? 4 : radix == 8 ? 3 : 1
+    return magnitude == 0 ? 1 : (64 - magnitude.leadingZeroCount + bits - 1) / bits
+}
+
+/// How many bytes a scalar's UTF-8 takes.
+fn utf8Length(_ code: Int) -> Int {
+    return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+}
+
+/// The scalar's UTF-8 stored from the offset, inside the room made.
+fn storeScalar(_ code: Int, at offset: Int, in buffer: inout StringWriter) {
+    let length = utf8Length(code)
+    if length == 1 {
+        buffer.buffer.store(byte: U8(code), at: offset)
+        return
+    }
+
+    let lead = length == 2 ? 0xC0 : length == 3 ? 0xE0 : 0xF0
+    buffer.buffer.store(byte: U8(lead | code >> (6 * (length - 1))), at: offset)
+    var i = 1
+    while i < length {
+        buffer.buffer.store(byte: U8(0x80 | code >> (6 * (length - 1 - i)) & 0x3F), at: offset + i)
+        i += 1
+    }
+}
+
+/// A number laid out as 'laidOut' lays it, written from 'mark' on: the
+/// fill before, the sign byte (0 for none), the marker, the whole part's
+/// digits in the radix grouped (with '0', zeros before them up to the
+/// width), then 'places' digits of the fraction after a point, the tail,
+/// and the fill after. The tail (ASCII: a fraction, an exponent) is the
+/// 'tailBytes' bytes from 'tailFrom' to the end, written already past
+/// 'mark' and moved up to where it goes; with none, 'mark' is the end.
+fn appendLaidOut(
+    _ buffer: inout StringWriter, _ mark: Int, _ sign: U8, _ marker: String, _ whole: U64, _ radix: Int, _ upper: Bool,
+    _ fraction: U64, _ places: Int, _ tailFrom: Int, _ tailBytes: Int, _ spec: FormatSpec
+) {
+    let signCount = sign == 0 ? 0 : 1
+    let markerCount = marker.utf8Count
+    let fractionCount = places > 0 ? places + 1 : 0
+    let size = radix == 10 ? 3 : 4
+    let marks = spec.separator == none ? 0 : 1
+    var digits = digitCount(whole, radix)
+    if spec.zeroPadded {
+        let room = spec.width - signCount - markerCount - fractionCount - tailBytes
+        // The fewest digits that, grouped, fill the room.
+        while digits + marks * ((digits - 1) / size) < room {
+            digits += 1
+        }
+    }
+
+    let groups = marks * ((digits - 1) / size)
+    let missing = spec.width - signCount - markerCount - digits - groups - fractionCount - tailBytes
+    var before = 0
+    var after = 0
+    if missing > 0 {
+        let side = spec.alignment == .Automatic ? .Right : spec.alignment
+        before = side == .Right ? missing : side == .Center ? missing / 2 : 0
+        after = missing - before
+    }
+
+    let fillCode = spec.fill.codePoint
+    let fillBytes = utf8Length(fillCode)
+    let markCode = (spec.separator ?? ' ').codePoint
+    let markBytes = utf8Length(markCode)
+    let length = digits + groups * markBytes
+
+    // Room for all of it at once, so that nothing grows the buffer, and
+    // the tail moved up past what comes before it, from its last byte.
+    let lead = before * fillBytes + signCount + markerCount + length + fractionCount
+    buffer.makeRoom(lead + tailBytes + after * fillBytes + 8)
+    var k = tailBytes - 1
+    while k >= 0 {
+        buffer.buffer.store(byte: buffer.byte(at: tailFrom + k), at: mark + lead + k)
+        k -= 1
+    }
+
+    // Up to the tail a byte at a time: an append's word would write over it.
+    buffer.count = mark
+    var i = 0
+    while i < before {
+        storeScalar(fillCode, at: buffer.count, in: &buffer)
+        buffer.count += fillBytes
+        i += 1
+    }
+
+    if sign != 0 {
+        buffer.buffer.store(byte: sign, at: buffer.count)
+        buffer.count += 1
+    }
+
+    i = 0
+    while i < markerCount {
+        buffer.buffer.store(byte: marker.utf8[i], at: buffer.count)
+        buffer.count += 1
+        i += 1
+    }
+
+    // The digits from the last, each the rest's lowest; the whole part's
+    // leading zeros are what a magnitude used up leaves.
+    var at = buffer.count + length
+    var rest = whole
+    let bits: U64 = radix == 16 ? 4 : radix == 8 ? 3 : 1
+    let mask = U64(radix - 1)
+    let letters: U8 = upper ? 55 : 87
+    i = 0
+    while i < digits {
+        if marks > 0 && i > 0 && i % size == 0 {
+            at -= markBytes
+            storeScalar(markCode, at: at, in: &buffer)
+        }
+
+        var digit: U64 = 0
+        if radix == 10 {
+            let next = rest / 10
+            digit = rest - next * 10
+            rest = next
+        } else {
+            digit = rest & mask
+            rest = rest >> bits
+        }
+
+        at -= 1
+        buffer.buffer.store(byte: digit < 10 ? 0x30 + U8(digit) : letters + U8(digit), at: at)
+        i += 1
+    }
+
+    buffer.count += length
+    if places > 0 {
+        buffer.buffer.store(byte: 0x2E, at: buffer.count)
+        buffer.count += 1
+        at = buffer.count + places
+        var left = fraction
+        i = 0
+        while i < places {
+            let next = left / 10
+            at -= 1
+            buffer.buffer.store(byte: 0x30 + U8(left - next * 10), at: at)
+            left = next
+            i += 1
+        }
+
+        buffer.count += places
+    }
+
+    buffer.count += tailBytes
+    i = 0
+    while i < after {
+        buffer.append(codePoint: fillCode)
+        i += 1
+    }
+}
+
+/// An integer under the spec, as formatInteger writes it, at the end of the
+/// buffer: in decimal with nothing else said, its digits straight in.
+fn formatInteger(_ magnitude: U128, _ negative: Bool, _ spec: FormatSpec, into buffer: inout StringWriter) {
+    let kind = spec.kind
+    if kind == .Exponent || kind == .UpperExponent || kind == .Fixed || kind == .General || kind == .UpperGeneral || kind == .Percent {
+        let value = F64(magnitude)
+        let mark = buffer.count
+        if spec.precision == none {
+            let text = "\(value)"
+            buffer.append(utf8: text, from: 0, to: text.utf8Count)
+        }
+
+        if !formatFloat(negative ? 0.0 - value : value, at: mark, spec, into: &buffer) {
+            buffer.truncate(to: mark)
+            let text = formatInteger(magnitude, negative, spec)
+            buffer.append(utf8: text, from: 0, to: text.utf8Count)
+        }
+
+        return
+    }
+
+    if magnitude > U128(U64.max) {
+        let text = formatInteger(magnitude, negative, spec)
+        buffer.append(utf8: text, from: 0, to: text.utf8Count)
+        return
+    }
+
+    let small = U64.truncating(magnitude)
+    let decimal = kind == .Automatic || kind == .Decimal || kind == .Debug
+    if decimal && spec.width == 0 && spec.separator == none && spec.sign == .Negative {
+        if negative {
+            buffer.append(byte: 0x2D)
+        }
+
+        buffer.append(decimal: small)
+        return
+    }
+
+    var radix = 10
+    var marker = ""
+    if kind == .Hex || kind == .UpperHex {
+        radix = 16
+        marker = "0x"
+    } else if kind == .Octal {
+        radix = 8
+        marker = "0o"
+    } else if kind == .Binary {
+        radix = 2
+        marker = "0b"
+    }
+
+    let mark = buffer.count
+    appendLaidOut(&buffer, mark, signByte(negative, spec), spec.alternate ? marker : "", small, radix, kind == .UpperHex, 0, 0, 0, 0, spec)
+}
+
+/// A float under the spec, as formatFloat writes it, from 'mark' on: fixed
+/// at a precision, or, with none, its shortest digits, which the caller has
+/// appended from 'mark' as the runtime writes them ("-1.5", "1.5e-07") and
+/// which are laid out where they are. False for what else a spec asks for,
+/// which the caller writes from its 'format' in their place. The text is
+/// made by the caller and only copied, so that it stays in the caller's
+/// frame.
+fn formatFloat(_ value: F64, at mark: Int, _ spec: FormatSpec, into buffer: inout StringWriter) -> Bool {
+    let kind = spec.kind
+    let finite = value == value && value - value == 0.0
+    if !finite || !(kind == .Automatic || kind == .Fixed) {
+        return false
+    }
+
+    let negative = value < 0.0 || value == 0.0 && 1.0 / value < 0.0
+    if let precision = spec.precision {
+        // The float times the power of ten, rounded: an integer whose
+        // digits are the places.
+        if precision <= 18, let (integer, _) = scaledInteger(negative ? 0.0 - value : value, precision, .ToNearestOrEven) {
+            var power: U64 = 1
+            var i = 0
+            while i < precision {
+                power = power * 10
+                i += 1
+            }
+
+            let scaled = U64(Int(integer))
+            appendLaidOut(&buffer, mark, signByte(negative, spec), "", scaled / power, 10, false, scaled % power, precision, 0, 0, spec)
+            return true
+        }
+
+        return false
+    }
+
+    if kind == .Automatic && spec.width == 0 && spec.separator == none && spec.sign == .Negative {
+        return true
+    }
+
+    // The runtime's text: a '-', the whole digits, then the rest — the
+    // fraction, an exponent — as the layout's tail. 'f' writes it so where
+    // the runtime has no exponent. (An integer's is of its magnitude.)
+    let length = buffer.count
+    let start = mark < length && buffer.byte(at: mark) == 0x2D ? mark + 1 : mark
+    var whole: U64 = 0
+    var end = start
+    while end < length && end - start < 19 {
+        let byte = buffer.byte(at: end)
+        if byte < 0x30 || byte > 0x39 {
+            break
+        }
+
+        whole = whole * 10 + U64(byte - 0x30)
+        end += 1
+    }
+
+    var plain = kind == .Automatic
+    if !plain {
+        plain = true
+        var i = end
+        while plain && i < length {
+            plain = buffer.byte(at: i) != 0x65
+            i += 1
+        }
+    }
+
+    if end > start && end < length && buffer.byte(at: end) == 0x2E && plain {
+        appendLaidOut(&buffer, mark, signByte(negative, spec), "", whole, 10, false, 0, 0, end, length - end, spec)
+        return true
+    }
+
+    return false
+}
+
+/// Text padded to the spec's width as 'padded' pads it, at the end of the
+/// buffer: its bytes from one offset to another, so many scalars of them.
+fn appendPadded(_ buffer: inout StringWriter, _ text: String, _ from: Int, _ to: Int, _ scalars: Int, _ spec: FormatSpec) {
+    let missing = spec.width - scalars
+    var before = 0
+    if missing > 0 {
+        let side = spec.alignment == .Automatic ? .Left : spec.alignment
+        before = side == .Right ? missing : side == .Center ? missing / 2 : 0
+    }
+
+    let fillCode = spec.fill.codePoint
+    var i = 0
+    while i < before {
+        buffer.append(codePoint: fillCode)
+        i += 1
+    }
+
+    buffer.append(utf8: text, from: from, to: to)
+    while i < missing {
+        buffer.append(codePoint: fillCode)
+        i += 1
+    }
+}

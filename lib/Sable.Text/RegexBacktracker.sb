@@ -7,6 +7,23 @@ module Sable.Text
 // and pays for it: a pattern such as (a+)+b takes time exponential in the
 // text's length.
 
+// A search may be given a budget of steps, an instruction run or a choice
+// gone back to each: past it, the search stops as if there were no match
+// and says so (`RegexBudget`), as .NET's match timeout does, but counted,
+// not timed, so that the same search stops at the same place on any machine.
+
+/// The steps a regex's backtracking searches may take, and whether the
+/// last one ran out of them: shared by the regex and its backtrackers.
+final class RegexBudget {
+    let limit: Int
+    var steps: Int = 0
+    var exceeded: Bool = false
+
+    init(_ limit: Int) {
+        self.limit = limit
+    }
+}
+
 // A choice to go back to is three numbers on the stack: the instruction
 // and the position to try from; or, when the first is negative, a slot to
 // put back, -slot - 1, and what it held.
@@ -14,13 +31,15 @@ module Sable.Text
 final class RegexBacktracker {
     let program: RegexProgram
     let width: Int
+    let budget: RegexBudget
     var slots: Int[>..]
     var text: String = ""
     var start: Int = 0
     var end: Int = 0
 
-    init(_ program: RegexProgram) {
+    init(_ program: RegexProgram, _ budget: RegexBudget) {
         self.program = program
+        self.budget = budget
         width = program.slotCount + program.registers
         slots = filled(-1, width)
     }
@@ -33,6 +52,8 @@ final class RegexBacktracker {
         self.text = text
         self.start = start
         self.end = end
+        budget.steps = 0
+        budget.exceeded = false
         var at = from
         while at <= end {
             if leading.utf8Count > 0 && !anchored {
@@ -59,7 +80,7 @@ final class RegexBacktracker {
                 return true
             }
 
-            if anchored || at >= end {
+            if anchored || at >= end || budget.exceeded {
                 return false
             }
 
@@ -84,6 +105,12 @@ final class RegexBacktracker {
         var pc = entry
         var at = position
         while true {
+            budget.steps += 1
+            if budget.steps > budget.limit {
+                budget.exceeded = true
+                return -1
+            }
+
             let op = program.ops[pc]
             var failed = false
             if op <= opAnyButNewline {
@@ -148,7 +175,7 @@ final class RegexBacktracker {
                             break
                         }
 
-                        if k <= start {
+                        if k <= start || budget.exceeded {
                             break
                         }
 
@@ -156,6 +183,10 @@ final class RegexBacktracker {
                     }
                 } else {
                     holds = run(program.xs[pc], at, -1) >= 0
+                }
+
+                if budget.exceeded {
+                    return -1
                 }
 
                 if negated {
@@ -173,6 +204,10 @@ final class RegexBacktracker {
             } else if op == opAtomic {
                 let saved = slots
                 let bodyEnd = run(program.xs[pc], at, -1)
+                if budget.exceeded {
+                    return -1
+                }
+
                 if bodyEnd < 0 {
                     slots = saved
                     failed = true
@@ -188,7 +223,7 @@ final class RegexBacktracker {
             if failed {
                 // Back to the last choice, putting back the slots changed since.
                 var resumed = false
-                while stack.count > 0 {
+                while !stack.isEmpty {
                     let value = stack.removeLast()
                     let first = stack.removeLast()
                     if first < 0 {

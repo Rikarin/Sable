@@ -2,7 +2,7 @@ module Sable.Concurrency
 
 /// A count that threads take down and others wait to see reach zero:
 /// .NET's `CountdownEvent`, Java's `CountDownLatch`. Once at zero it stays
-/// there.
+/// there, until it is reset.
 ///
 /// ```sable
 /// let done = CountdownLatch(count: 2)
@@ -16,12 +16,14 @@ public final class CountdownLatch {
     let lock: Int
     let reachedZero: Condition
     let remaining: Atomic<Int>
+    let initial: Atomic<Int>
 
     public init(count: Int) {
         precondition(count >= 0, "a latch cannot count down from \(count)")
         lock = Runtime.lockNew()
         reachedZero = Condition()
-        remaining = Atomic<Int>(count)
+        remaining = Atomic(count)
+        initial = Atomic(count)
     }
 
     deinit {
@@ -30,6 +32,77 @@ public final class CountdownLatch {
 
     /// How many counts are left.
     public var count: Int => remaining.load()
+
+    /// The count it started from, or was last reset to.
+    public var initialCount: Int => initial.load()
+
+    /// Whether the count is at zero: 'wait()' would not wait.
+    public var isSet: Bool => remaining.load() == 0
+
+    /// Takes the count up by so many, unless it is at zero already: whether
+    /// it did. .NET's `TryAddCount`; a latch at zero is reset to count again.
+    ///
+    /// ```sable
+    /// let pending = CountdownLatch(count: 1)
+    /// assert(pending.add(2) && pending.count == 3)
+    /// let done = CountdownLatch(count: 0)
+    /// assert(!done.add())
+    /// ```
+    @discardable
+    public fn add(_ count: Int = 1) -> Bool {
+        precondition(count > 0, "a latch cannot count up by \(count)")
+        Runtime.lockAcquire(lock)
+        let counting = remaining.load(ordering: .Relaxed) > 0
+        if counting {
+            remaining.add(count, ordering: .Relaxed)
+        }
+
+        Runtime.lockRelease(lock)
+        return counting
+    }
+
+    /// Sets the count to so many, or to the count it started from: the
+    /// latch can be counted down and waited on again. A thread waiting
+    /// still waits if the count is not zero.
+    ///
+    /// ```sable
+    /// let round = CountdownLatch(count: 1)
+    /// round.countDown()
+    /// round.reset()
+    /// assert(round.count == 1 && round.initialCount == 1)
+    /// round.reset(count: 4)
+    /// assert(round.initialCount == 4)
+    /// ```
+    public fn reset(count: Int? = none) {
+        Runtime.lockAcquire(lock)
+        if let count {
+            precondition(count >= 0, "a latch cannot count down from \(count)")
+            initial.store(count, ordering: .Relaxed)
+        }
+
+        let start = initial.load(ordering: .Relaxed)
+        remaining.store(start, ordering: .Relaxed)
+        if start == 0 {
+            reachedZero.notifyAll()
+        }
+
+        Runtime.lockRelease(lock)
+    }
+
+    /// Takes the count down by so many at once, no further than zero.
+    public fn countDown(by count: Int) {
+        precondition(count > 0, "a latch cannot count down by \(count)")
+        Runtime.lockAcquire(lock)
+        let left = remaining.load(ordering: .Relaxed)
+        if left > 0 {
+            remaining.store(left > count ? left - count : 0, ordering: .Relaxed)
+            if left <= count {
+                reachedZero.notifyAll()
+            }
+        }
+
+        Runtime.lockRelease(lock)
+    }
 
     /// Takes the count down by one, waking every waiter at zero; at zero
     /// already, it stays there.

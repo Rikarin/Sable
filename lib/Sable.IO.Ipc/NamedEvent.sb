@@ -1,0 +1,382 @@
+module Sable.IO.Ipc
+
+import Sable.IO
+import Sable.Time
+
+// The event is a word in shared memory of its name (as SharedMemory's), and
+// every operation one compare-and-swap of it: the same on every system, and
+// exact, as the system's own events are. After a magic word and the mode,
+// the state is
+//
+//     manual reset: bit 0 set; bits 1 and up, how many times it was set
+//     auto reset:   bit 0 set; bits 1-31, the waiters it has; bits 32-62,
+//                   sets given to waiters and not yet taken
+//
+// A manual event's waiter goes on once the event is set, or was set since
+// it began (bit 0 cleared again by a reset since). An auto event's waiter
+// counts itself in, unless the event is set, which it takes; a set with
+// waiters there gives one of them a set instead of setting the event, which
+// a reset cannot take back; a waiter that gives up takes a set given if
+// there is one, else counts itself out. So a set lets exactly one waiter go,
+// or stays until one comes, as Windows' auto-reset event does.
+//
+// Nothing tells a waiter of another process's set: it looks again in a
+// while, as NamedSemaphore's does.
+
+/// An event that processes share by a name: Windows' named event
+/// (`CreateEvent`), .NET's `EventWaitHandle(initialState, mode, name)`.
+/// Set, it lets waiters go: with manual reset, every one, and every one that
+/// comes until it is reset (ManualResetEvent's way); with auto reset, one,
+/// resetting itself as it does (AutoResetEvent's way). A set with no one
+/// waiting stays until a waiter takes it.
+///
+/// Its state is shared memory of its name, changed in one step by each
+/// operation, the same on every system: so a waiter there when the event is
+/// set goes, though it is reset at once after. A wait suspends the task, not
+/// its thread, looking again in a while: a waiter may go up to a hundredth
+/// of a second after the set that lets it. The name is up to 30 letters,
+/// digits, '.', '_' and '-', of the names SharedMemory's are (shared memory
+/// of the name is not an event, and opening it as one fails). Its maker's
+/// `close()` removes the name (POSIX); a process that has it open keeps it.
+/// On Windows it lives while any process has it. A process that ends while
+/// it waits on an auto-reset event may leave the set meant for it to the
+/// next waiter. Deeply immutable, so Sendable.
+///
+/// ```sable
+/// let made = try! NamedEvent.create(name: "sable-event-example", manualReset: true)
+/// let other = try! NamedEvent.open(name: "sable-event-example")
+/// assert(!other.isSet)
+/// try! made.set()
+/// assert(try! other.tryWait())
+/// try! other.reset()
+/// assert(!made.isSet)
+/// other.close()
+/// made.close()
+/// ```
+@immutable
+public final class NamedEvent: Sendable {
+    /// Its name.
+    public let name: String
+
+    /// Whether a set stays until it is reset, letting every waiter go; or
+    /// lets one go and resets itself.
+    public let manualReset: Bool
+
+    // The memory, held until the event is let go of; the address of its
+    // words, and whether it is open still.
+    let mapped: U8[>..]
+    let words: Int
+    let live: Atomic<Bool>
+
+    // The mapping's handle on Windows, where the name lives while it does;
+    // -1 elsewhere.
+    let handle: Int
+    let made: Bool
+
+    init(name: String, manualReset: Bool, mapped: U8[>..], handle: Int, made: Bool) {
+        self.name = name
+        self.manualReset = manualReset
+        self.mapped = mapped
+        self.words = mapped.withPointer { at in at.address }
+        self.live = Atomic(true)
+        self.handle = handle
+        self.made = made
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Made, set or not: AlreadyExists when the name is another's, an
+    /// event's or shared memory's.
+    public static fn create(name: String, manualReset: Bool, initiallySet: Bool = false) throws(IoError) -> NamedEvent {
+        let (mapped, handle) = try NamedEvent.mapping(name, create: true)
+        let words = mapped.withPointer { at in at.address }
+        Int.atomicStore(words + eventStateWord, initiallySet ? 1 : 0, eventOrdering)
+        Int.atomicStore(words + eventModeWord, manualReset ? eventManual : eventAuto, eventOrdering)
+        Int.atomicStore(words, eventMagic, eventOrdering)
+        return NamedEvent(name: name, manualReset: manualReset, mapped: mapped, handle: handle, made: true)
+    }
+
+    /// The event of the name, made by another: NotFound when there is none,
+    /// InvalidData when the name is shared memory's.
+    public static fn open(name: String) throws(IoError) -> NamedEvent {
+        let (mapped, handle) = try NamedEvent.mapping(name, create: false)
+        let words = mapped.withPointer { at in at.address }
+        // Its maker writes the magic word last, over the zero it was made
+        // with: wait for it a little, while it is zero.
+        var tries = 0
+        while mapped.count >= eventSize && .atomicLoad(words, eventOrdering) == 0 && tries < 20 {
+            Runtime.sleep(nanoseconds: 100_000)
+            tries += 1
+        }
+
+        if mapped.count < eventSize || .atomicLoad(words, eventOrdering) != eventMagic {
+            if handle >= 0 {
+                closeHandle(handle)
+            }
+
+            throw .InvalidData(what: "'\(name)' is not an event")
+        }
+
+        let manual = .atomicLoad(words + eventModeWord, eventOrdering) == eventManual
+        return NamedEvent(name: name, manualReset: manual, mapped: mapped, handle: handle, made: false)
+    }
+
+    // The shared memory of the name, made or opened, and mapped; with its
+    // handle on Windows (-1 elsewhere, closed once mapped).
+    static fn mapping(_ name: String, create: Bool) throws(IoError) -> (U8[>..], Int) {
+        try checkName(name, most: 30)
+        var actual: Int[>..] = [0]
+        let handle = withBytes(name) { at, count in
+            return actual.withMutablePointer { into in
+                unsafe {
+                    return sharedOpen(at.address, count, create ? eventSize : 0, create, into.address)
+                }
+            }
+        }
+
+        if handle < 0 {
+            throw .lastSystemError(name)
+        }
+
+        let bytes = actual[0] > 0 ? Runtime.fileMap(handle, actual[0], 3) : []
+        if bytes.isEmpty {
+            let error = actual[0] > 0 ? .Os(path: name, code: Runtime.fileErrorCode()) : IoError.InvalidData(what: "'\(name)' is not an event")
+            closeHandle(handle)
+            if create {
+                NamedEvent.removeName(name)
+            }
+
+            throw error
+        }
+
+        #if os(windows)
+        return (bytes, handle)
+        #else
+        // The mapping outlives the descriptor.
+        closeHandle(handle)
+        return (bytes, -1)
+        #endif
+    }
+
+    static fn removeName(_ name: String) {
+        _ = withBytes(name) { at, count in
+            unsafe {
+                return sharedRemove(at.address, count)
+            }
+        }
+    }
+
+    // The state word's address, while the event is open.
+    fn state() throws(IoError) -> Int {
+        if !live.load() {
+            throw .InvalidInput(path: name)
+        }
+
+        return words + eventStateWord
+    }
+
+    /// Whether it is set now: a wait would not wait. Another process may
+    /// change it at once after.
+    public var isSet: Bool => (Int.atomicLoad(words + eventStateWord, eventOrdering) & 1) == 1
+
+    /// Sets it: every waiter goes, with manual reset; one, with auto reset,
+    /// or the next to come if none waits.
+    public fn set() throws(IoError) {
+        let at = try state()
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while true {
+            var next = seen
+            if manualReset {
+                if (seen & 1) == 1 {
+                    return
+                }
+
+                // Set, and set once more.
+                next = seen + 3
+            } else if ((seen >> 1) & eventWaiters) != 0 {
+                // A waiter is given the set.
+                next = seen - 2 + eventGiven
+            } else if (seen & 1) == 1 {
+                return
+            } else {
+                next = seen | 1
+            }
+
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, next, eventOrdering)
+            if swapped {
+                return
+            }
+
+            seen = found
+        }
+    }
+
+    /// Resets it: waiters that come wait. A waiter a set has let go already
+    /// goes all the same.
+    public fn reset() throws(IoError) {
+        let at = try state()
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while (seen & 1) == 1 {
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, seen - 1, eventOrdering)
+            if swapped {
+                return
+            }
+
+            seen = found
+        }
+    }
+
+    /// Whether it is set, without waiting; with auto reset, the set taken
+    /// if it is.
+    public fn tryWait() throws(IoError) -> Bool {
+        let at = try state()
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while (seen & 1) == 1 {
+            if manualReset {
+                return true
+            }
+
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, seen - 1, eventOrdering)
+            if swapped {
+                return true
+            }
+
+            seen = found
+        }
+
+        return false
+    }
+
+    /// Waits until it is set; with auto reset, takes the set. A task
+    /// cancelled while it waits throws Cancelled, having taken none.
+    public fn wait() async throws(IoError) {
+        _ = try await waiting(none)
+    }
+
+    /// Waits until it is set, no longer than the timeout: whether it was;
+    /// with auto reset, the set taken if it was.
+    public fn wait(timeout: Duration) async throws(IoError) -> Bool {
+        return try await waiting(timeout)
+    }
+
+    fn waiting(_ timeout: Duration?) async throws(IoError) -> Bool {
+        let at = try state()
+        let start = Instant.now()
+        var times = 0
+        if manualReset {
+            let first = Int.atomicLoad(at, eventOrdering)
+            var seen = first
+            while (seen & 1) == 0 && seen >> 1 == first >> 1 {
+                if let limit = timeout, start.elapsed >= limit {
+                    return false
+                }
+
+                try await pause(times)
+                times += 1
+                seen = .atomicLoad(at, eventOrdering)
+            }
+
+            return true
+        }
+
+        if !NamedEvent.enter(at) {
+            return true
+        }
+
+        while !NamedEvent.takeGiven(at) {
+            if let limit = timeout, start.elapsed >= limit {
+                return NamedEvent.leave(at)
+            }
+
+            do {
+                try await pause(times)
+            } catch {
+                // A set given as it was cancelled is passed on.
+                if NamedEvent.leave(at) {
+                    try set()
+                }
+
+                throw error
+            }
+
+            times += 1
+        }
+
+        return true
+    }
+
+    // An auto event's waiter comes: the set taken if it is set (false), or
+    // counted in as waiting (true).
+    static fn enter(_ at: Int) -> Bool {
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while true {
+            let taking = (seen & 1) == 1
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, taking ? seen - 1 : seen + 2, eventOrdering)
+            if swapped {
+                return !taking
+            }
+
+            seen = found
+        }
+    }
+
+    // A set given to the waiters taken, if there is one.
+    static fn takeGiven(_ at: Int) -> Bool {
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while seen >> 32 != 0 {
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, seen - eventGiven, eventOrdering)
+            if swapped {
+                return true
+            }
+
+            seen = found
+        }
+
+        return false
+    }
+
+    // A waiter gives up: a set given taken if there is one (true), else
+    // counted out (false).
+    static fn leave(_ at: Int) -> Bool {
+        var seen = Int.atomicLoad(at, eventOrdering)
+        while true {
+            let taking = seen >> 32 != 0
+            let (found, swapped) = Int.atomicCompareExchange(at, seen, taking ? seen - eventGiven : seen - 2, eventOrdering)
+            if swapped {
+                return taking
+            }
+
+            seen = found
+        }
+    }
+
+    /// Let go of, and its name removed by its maker. Close it once no task
+    /// waits on it; its memory goes once nothing holds the event.
+    public fn close() {
+        if !live.exchange(false) {
+            return
+        }
+
+        if handle >= 0 {
+            closeHandle(handle)
+        }
+
+        if made {
+            NamedEvent.removeName(name)
+        }
+    }
+}
+
+// The words of an event's memory, by their offsets: a magic word ("SBLEVNT1")
+// its maker writes last, the mode, the state.
+const eventMagic = 0x53424C45564E5431
+const eventModeWord = 8
+const eventStateWord = 16
+const eventSize = 64
+const eventManual = 1
+const eventAuto = 2
+const eventWaiters = 0x7FFF_FFFF
+const eventGiven = 1 << 32
+const eventOrdering = 4

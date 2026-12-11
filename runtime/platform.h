@@ -634,9 +634,21 @@ enum {
     FILE_KIND_OTHER = 7,
 };
 
-// Given to the library as it is, an array of ten integers (Sable.IO's
-// FileMetadata reads it). A time is seconds since 1970, UTC, and the
-// nanoseconds into that second.
+// Windows' attributes, by its FILE_ATTRIBUTE_ numbers, as Sable.IO's
+// FileAttributes has them: what other systems have of them is said in these.
+enum {
+    FILE_ATTRIBUTES_READ_ONLY = 0x1,
+    FILE_ATTRIBUTES_HIDDEN = 0x2,
+    FILE_ATTRIBUTES_SYSTEM = 0x4,
+    FILE_ATTRIBUTES_ARCHIVE = 0x20,
+    // What a file's attributes may be set to (SetFileAttributes).
+    FILE_ATTRIBUTES_SETTABLE = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000,
+};
+
+// Given to the library as it is, an array of its eighteen integers
+// (Sable.IO's FileMetadata reads it; one of the first ten alone is an older
+// runtime's). A time is seconds since 1970, UTC, and the nanoseconds into
+// that second.
 typedef struct FileMetadata {
     int64_t size;
     int64_t kind;
@@ -646,6 +658,18 @@ typedef struct FileMetadata {
     int64_t accessed[2];
     int64_t created[2];
     int64_t has_created;
+    // Windows' attributes; macOS's hidden flag (UF_HIDDEN); none elsewhere.
+    int64_t attributes;
+    // Which file it is on which device, and how many names it has: the
+    // inode, or on Windows the file's index and the volume's serial number.
+    int64_t inode;
+    int64_t device;
+    int64_t links;
+    int64_t has_identity;
+    // Who owns it, on POSIX.
+    int64_t uid;
+    int64_t gid;
+    int64_t has_owner;
 } FileMetadata;
 
 // Opened as the flags say, a file made with the permissions (POSIX's mode
@@ -690,6 +714,13 @@ static bool descriptor_close(int descriptor, FileError *error);
 static int descriptor_duplicate(int descriptor, FileError *error);
 // Standard input (0), output (1) or error (2), as a file.
 static PlatformFile file_standard(int which);
+// Standard output (1) or error (2) made the file, for every write to it,
+// by any part of the program and a program it starts (dup2; on Windows the
+// C library's descriptor and SetStdHandle): what it was, to be given back to
+// stream_restore; 0, with why, where it cannot be (WASI).
+static int64_t stream_redirect(int which, PlatformFile file, FileError *error);
+// The stream made what it was again; 'saved' let go.
+static bool stream_restore(int which, int64_t saved, FileError *error);
 // The whole file copied, its permissions with it, at the system's fastest;
 // a file at 'to' written over, or an error. One copied to itself is an error.
 static bool file_copy(const char *from, const char *to, bool replace, FileError *error);
@@ -703,7 +734,8 @@ static char *file_canonical(const char *name, FileError *error);
 // By path (Sable.IO's File, Directory, Temp): each call that fails says why
 // as a file handle's does.
 
-enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1 };
+// Which time is set: when it was made, macOS and Windows alone can set.
+enum { FILE_TIME_MODIFIED = 0, FILE_TIME_ACCESSED = 1, FILE_TIME_CREATED = 2 };
 // A hard link; or a symbolic one, to a file or to a directory, which
 // Windows tells apart.
 enum { FILE_LINK_HARD = 0, FILE_LINK_FILE = 1, FILE_LINK_DIRECTORY = 2 };
@@ -713,6 +745,10 @@ static bool fs_metadata(const char *name, bool follow, FileMetadata *metadata, F
 // The mode bits; on Windows a file no one may write is made read-only.
 static bool fs_set_permissions(const char *name, int permissions, FileError *error);
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error);
+// The attributes set, those of FILE_ATTRIBUTES_SETTABLE: on Windows any;
+// elsewhere read-only, which is the write bits, and on macOS hidden; the
+// others are not kept there (as .NET has it). Of what a link leads to.
+static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error);
 // Made, with the mode bits less the umask; an error if anything is there.
 static bool fs_make_directory(const char *name, int permissions, FileError *error);
 // A file or a link itself, or an empty directory.
@@ -727,6 +763,29 @@ static bool fs_link(const char *target, const char *name, int kind, FileError *e
 // Where the symbolic link leads, as it says it; the caller frees it.
 static char *fs_read_link(const char *name, FileError *error);
 
+// What kind of drive a file system is on: Sable.IO's DriveKind, by number.
+enum { DRIVE_KIND_UNKNOWN = 0, DRIVE_KIND_FIXED = 1, DRIVE_KIND_REMOVABLE = 2, DRIVE_KIND_NETWORK = 3, DRIVE_KIND_OPTICAL = 4, DRIVE_KIND_RAM = 5 };
+
+// The file system a path is on: its bytes in all, free, and free to this
+// user (a quota, or what is kept for the administrator, left out); its
+// drive's kind; where it is mounted (a volume's root on Windows) and its
+// format's name ("apfs", "ext4", "NTFS"), which the caller frees, "" where
+// the system does not say. WASI has none of it (unsupported).
+typedef struct DriveSpace {
+    int64_t total;
+    int64_t free;
+    int64_t available;
+    int64_t kind;
+    char *root;
+    char *format;
+} DriveSpace;
+
+static bool fs_space(const char *name, DriveSpace *space, FileError *error);
+// Every drive's root, or every file system's mount point, each ended by a
+// NUL, in a buffer the caller frees, '*length' bytes of it; NULL, with why,
+// where they cannot be listed (WASI).
+static char *fs_drives(size_t *length, FileError *error);
+
 // A directory's entries, one at a time and in no order, '.' and '..' left
 // out: the next one's name, which the caller frees, and its kind, -1 where
 // the directory does not say; NULL at the end, or with why.
@@ -737,11 +796,15 @@ static void directory_close(void *directory);
 // ---- Watching ----------------------------------------------------------------
 
 // What happened to a path being watched: Sable.IO's FileEvent, by number.
-enum { WATCH_CREATED = 1, WATCH_MODIFIED = 2, WATCH_REMOVED = 3, WATCH_RESCAN = 4 };
+// A rename's path is the old one, a NUL, and the new one.
+enum { WATCH_CREATED = 1, WATCH_MODIFIED = 2, WATCH_REMOVED = 3, WATCH_RESCAN = 4, WATCH_RENAMED = 5 };
 
 // Told by the platform of what happened, the path inside the one watched
 // ("" for it itself): watch.c gives it, any thread calls it.
 static void watch_report(void *watch, int kind, const char *path, size_t length);
+// Told that what was at one path inside the one watched was renamed to
+// another inside it, where the system says the two are one rename.
+static void watch_report_renamed(void *watch, const char *from, const char *to);
 
 // The path watched, what happens there reported to 'watch' (FSEvents on
 // macOS, inotify on Linux, ReadDirectoryChangesW on Windows) until it is
@@ -794,6 +857,8 @@ enum {
     PROCESS_ERROR_FILE = 5, // a stream's file; 'code' is which stream, 0 to 2
     PROCESS_ERROR_UNSUPPORTED = 6,
     PROCESS_ERROR_OTHER = 7,
+    PROCESS_ERROR_NO_APPLICATION = 8, // nothing opens the file, or not by the verb (process_open)
+    PROCESS_ERROR_LOGON = 9,          // the user could not be logged on by the password given (Windows)
 };
 
 typedef struct ProcessError {
@@ -809,10 +874,26 @@ typedef struct ProcessSpec {
     int stdio[3];
     const char *files[3];  // for STDIO_FILE: read (0), or made and emptied (1, 2)
     intptr_t handles[3];   // for STDIO_HANDLE: a descriptor, or a HANDLE, this program keeps
+    bool session;          // in a session of its own (setsid), or on Windows with no console (DETACHED_PROCESS)
+    bool no_window;        // Windows: a console program given no window (CREATE_NO_WINDOW)
+    int64_t group;         // its process group: 0 this program's, PROCESS_GROUP_OWN one it leads, else that one
+    bool has_user, has_user_group;
+    int64_t user, user_group; // POSIX: the user and group it runs as
+    bool has_priority;
+    int priority;             // Sable.Concurrency's ThreadPriority's level, -2 to 2
+    const char *processors;   // the processors it may run on, their ids with ',' between; NULL: this program's
+    // Windows: the account it runs as ("name", "DOMAIN\\name" or
+    // "name@domain"), logged on by the password, its UTF-8 bytes with a NUL
+    // after them, which the caller zeroes after; NULL: this program's.
+    const char *logon_user;
+    const char *logon_password;
 } ProcessSpec;
+
+#define PROCESS_GROUP_OWN (-1)
 
 typedef struct PlatformProcess {
     int64_t id;
+    int64_t group; // the process group it was started in, its own or one given; 0: this program's
 #ifdef _WIN32
     HANDLE process;
     HANDLE job; // the child and what it starts; NULL if it could not be put in one
@@ -838,6 +919,43 @@ static void process_reap(PlatformProcess *process, int64_t *code, int64_t *signa
 static bool process_signal(const PlatformProcess *process, int signal);
 // A process not yet reaped killed, with every process it started and they did.
 static bool process_kill_tree(const PlatformProcess *process);
+// The process group it was started in sent a signal (on Windows 9 and 15
+// alone, which end its job): 0 sent, 1 none of it is left, 2 it may not be,
+// 3 the signal is not this system's.
+static int process_signal_group(const PlatformProcess *process, int signal);
+// The file or URL opened by the application the system has for it, by the
+// verb ("open", "edit", "print"; NULL for its default) where the system has
+// verbs: Windows' ShellExecuteEx. False, with why, where it cannot be, or
+// the system opens nothing so (POSIX, whose opener Sable.Process runs).
+static bool process_open(const char *target, const char *verb, ProcessError *error);
+
+// A process of the machine's, any program's, as the system tells of it
+// (Sable.Process's RunningProcess). A number it does not say is -1, the
+// priority INT64_MIN; a text it does not say NULL.
+typedef struct ProcessRecord {
+    int64_t id, parent;
+    int64_t started, started_nanosecond; // seconds since 1970, and into the second
+    int64_t processor;                   // nanoseconds of processor time, the user's and the system's
+    int64_t resident, private_bytes;     // its resident set (working set), and what is its own of it
+    int64_t threads;
+    int64_t priority;                    // its nice on POSIX, its base priority on Windows
+    const char *name, *path, *user;
+    const char *arguments;               // each with a NUL after it
+    size_t arguments_length;
+} ProcessRecord;
+
+// What processes_list tells of each process, the record's texts the
+// platform's until it returns.
+typedef void ProcessFound(void *context, const ProcessRecord *record);
+
+// Each process the system lists, or (id >= 0) that one alone, told to
+// 'found': how many, or -1 where the system lists none (WASI, iOS). One
+// that has ended, though it is not yet reaped, is not among them.
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context);
+// The process of the identifier, this program's child or not, sent a signal
+// (on Windows 9 and 15 alone, which end it): 0 sent, 1 there is none, 2 it
+// may not be, 3 the signal is not this system's.
+static int process_signal_id(int64_t id, int signal);
 
 // Bytes read (0 at the end) or written; or IO_WOULD_BLOCK, IO_FAILED. A
 // write to a pipe no one reads fails, and raises no signal. A write that
@@ -1025,9 +1143,17 @@ static bool terminal_size(int stream, int *columns, int *rows);
 enum { TERMINAL_RAW = 1, TERMINAL_RAW_ALL = 2 };
 static int terminal_mode(int mode);
 
-// What standard output's terminal shows that is to be undone.
-enum { TERMINAL_ALTERNATE = 1, TERMINAL_NO_CURSOR = 2 };
+// What standard output's terminal shows that is to be undone, and, from
+// TERMINAL_STATUS_SHIFT up, how many lines at the foot of standard error's
+// are the program's status (progress bars redrawn in place), the cursor on
+// the last: erased.
+enum { TERMINAL_ALTERNATE = 1, TERMINAL_NO_CURSOR = 2, TERMINAL_STATUS_SHIFT = 8 };
 static void terminal_show(int shown);
+
+// What erases so many lines of status, the cursor on the last: back to the
+// first, and everything from there on. Its length; safe in a signal's
+// handler. 'text' has 32 bytes.
+static size_t terminal_status_erasing(int lines, char *text);
 
 // The terminal as it was found, whatever was done to it: what a trap, the
 // program's end and a signal that ends it do first. Safe in a signal's

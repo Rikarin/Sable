@@ -146,7 +146,7 @@ fn buildFrame(_ path: inout Path2D, _ offset: F32) {
         path.close()
     }
 
-    path.arc(center: PointF(x: offset, y: 20), radius: 4, from: 0, to: F32.pi)
+    path.arc(center: PointF(x: offset, y: 20), radius: 4, from: 0, to: .pi)
 }
 
 @test
@@ -157,12 +157,12 @@ fn anEmptiedPathIsANewOne() {
     expect(path.isEmpty && path.currentPoint == none && path.bounds == RectF.zero)
     assertEqual(path, Path2D())
     path.lineTo(PointF(x: 3, y: 4))
-    assertEqual(path.elements, [.MoveTo(PointF.zero), .LineTo(PointF(x: 3, y: 4))])
+    assertEqual(path.elements, [.MoveTo(.zero), .LineTo(PointF(x: 3, y: 4))])
     buildFrame(&path, 0)
     path.removeAll(keepingCapacity: true)
     assertEqual(path, Path2D())
     path.lineTo(PointF(x: 1, y: 1))
-    assertEqual(path.elements.first, .MoveTo(PointF.zero))
+    assertEqual(path.elements.first, .MoveTo(.zero))
 }
 
 @test
@@ -176,7 +176,7 @@ fn emptyingAPathLeavesCopiesAndStepsOfItAsTheyWere() {
     expect(near(copy.bounds.x, -4) && near(path.bounds.x, 96))
     assertEqual(steps.count, copy.steps.count)
     var first = steps.makeIterator()
-    assertEqual(first.next(), .MoveTo(PointF.zero))
+    assertEqual(first.next(), .MoveTo(.zero))
 }
 
 @test
@@ -211,16 +211,104 @@ fn aReservedPathIsBuiltWithoutGrowing() {
     assertEqual(path.steps.count, 43)
 }
 
+/// How many times the body allocates over 16 runs, after two to warm it.
+fn allocations(_ body: () -> Void) -> Int {
+    body()
+    body()
+    let before = Runtime.allocationCount()
+    for _ in 0..<16 {
+        body()
+    }
+
+    return Runtime.allocationCount() - before
+}
+
+@test
+fn measuringMovingAndFlatteningAKeptPathAllocateNothing() {
+    var path = Path2D()
+    var flat = Path2D()
+    var width: F32 = 0
+    let made = allocations {
+        path.removeAll(keepingCapacity: true)
+        buildFrame(&path, 0)
+        path.transform(by: Matrix3x2(scale: Vector2(2, 2)))
+        width += path.bounds.width
+        path.flatten(tolerance: 0.1, into: &flat)
+    }
+
+    expect(made == 0, "16 frames allocated \(made) time(s)")
+    expect(width > 0)
+    var fresh = Path2D()
+    buildFrame(&fresh, 0)
+    fresh = fresh.transformed(by: Matrix3x2(scale: Vector2(2, 2)))
+    assertEqual(path, fresh)
+    assertEqual(flat, fresh.flattened(tolerance: 0.1))
+}
+
+@test
+fn flatteningIntoAPathReplacesWhatWasThere() {
+    var target = Path2D.rect(RectF(x: 50, y: 50, width: 1, height: 1))
+    target.moveTo(PointF(x: 70, y: 70))
+    let circle = Path2D.circle(center: PointF(x: 0, y: 0), radius: 10)
+    circle.flatten(tolerance: 0.5, into: &target)
+    assertEqual(target, circle.flattened(tolerance: 0.5))
+    expect(target.currentPoint == PointF(x: 10, y: 0) && nearRect(target.bounds, RectF(x: -10, y: -10, width: 20, height: 20), 0.01))
+    Path2D().flatten(into: &target)
+    assertEqual(target, Path2D())
+    // An open contour stays open, and a copy taken before is left as it was.
+    var arch = Path2D()
+    arch.moveTo(PointF(x: 0, y: 0))
+    arch.quadTo(PointF(x: 5, y: 10), PointF(x: 10, y: 0))
+    arch.flatten(tolerance: 0.05, into: &target)
+    let copy = target
+    arch.lineTo(PointF(x: 20, y: 0))
+    arch.flatten(tolerance: 0.05, into: &target)
+    assertEqual(target.steps.count, copy.steps.count + 1)
+    expect(!copy.elements.contains(.Close) && target.currentPoint == PointF(x: 20, y: 0))
+}
+
+@test
+fn transformingInPlaceIsTransformedsCopy() {
+    var path = Path2D()
+    buildFrame(&path, 3)
+    let turn = Matrix3x2(rotation: 0.3) * Matrix3x2(translation: Vector2(4, -2))
+    let copy = path
+    let moved = path.transformed(by: turn)
+    path.transform(by: turn)
+    assertEqual(path, moved)
+    assertEqual(copy.transformed(by: turn), moved)
+    expect(copy != moved)
+    var empty = Path2D()
+    empty.transform(by: turn)
+    expect(empty.isEmpty && empty.currentPoint == none && empty.bounds == RectF.zero)
+}
+
+@test
+fn boundsTakeTheCurvesExtremesWithoutAllocating() {
+    // A cubic that turns twice in x, and once in y; a quadratic that turns
+    // in both.
+    var path = Path2D()
+    path.moveTo(PointF(x: 0, y: 0))
+    path.cubicTo(PointF(x: 10, y: 10), PointF(x: -10, y: 10), PointF(x: 0, y: 0))
+    path.quadTo(PointF(x: 4, y: -8), PointF(x: 8, y: 0))
+    path.cubicTo(PointF(x: 8, y: 0), PointF(x: 8, y: 0), PointF(x: 12, y: 0))
+    var box = RectF.zero
+    let made = allocations { box = path.bounds }
+    expect(made == 0, "bounds allocated \(made) time(s)")
+    expect(near(box.y, -4) && near(box.height, 11.5) && near(box.x + box.width, 12), "\(box)")
+    expect(box.x < -1 && box.x > -3)
+}
+
 @test
 fn aLineWithNoContourStartsOneAtTheCurrentPoint() {
     var path = Path2D()
     path.lineTo(PointF(x: 3, y: 0))
-    assertEqual(path.elements, [.MoveTo(PointF.zero), .LineTo(PointF(x: 3, y: 0))])
+    assertEqual(path.elements, [.MoveTo(.zero), .LineTo(PointF(x: 3, y: 0))])
     path.lineTo(PointF(x: 3, y: 3))
     path.close()
     path.lineTo(PointF(x: 5, y: 5))
     assertEqual(path.elements.count, 6)
-    assertEqual(path.elements[4], PathElement.MoveTo(PointF.zero))
+    assertEqual(path.elements[4], .MoveTo(.zero))
 }
 
 @test
@@ -296,8 +384,8 @@ fn arcsSweepAsHtmlCanvasDoes(_ start: F64, _ end: F64, _ counterclockwise: Bool)
 fn anArcAfterAContourJoinsItWithALine() {
     var path = Path2D()
     path.moveTo(PointF(x: -20, y: 0))
-    path.arc(center: PointF(x: 0, y: 0), radius: 10, from: F32.pi, to: 0)
-    assertEqual(path.elements[1], PathElement.LineTo(PointF(x: -10, y: F32.sin(F32.pi) * 10)))
+    path.arc(center: PointF(x: 0, y: 0), radius: 10, from: .pi, to: 0)
+    assertEqual(path.elements[1], .LineTo(PointF(x: -10, y: F32.sin(.pi) * 10)))
     var still = Path2D()
     still.moveTo(PointF(x: 0, y: 0))
     still.arc(center: PointF(x: 0, y: 0), radius: 10, from: 1, to: 1)
@@ -316,7 +404,7 @@ fn arcToRoundsTheCornerOrDrawsALine() {
     line.moveTo(PointF(x: 0, y: 0))
     line.arcTo(PointF(x: 5, y: 0), PointF(x: 10, y: 0), radius: 4)
     line.arcTo(PointF(x: 5, y: 5), PointF(x: 5, y: 9), radius: 0)
-    assertEqual(line.elements, [.MoveTo(PointF.zero), .LineTo(PointF(x: 5, y: 0)), .LineTo(PointF(x: 5, y: 5))])
+    assertEqual(line.elements, [.MoveTo(.zero), .LineTo(PointF(x: 5, y: 0)), .LineTo(PointF(x: 5, y: 5))])
 }
 
 @test
@@ -324,12 +412,12 @@ fn shapesHaveTheirBoundsAndAreas() {
     let r = RectF(x: 1, y: 1, width: 30, height: 20)
     expect(nearRect(Path2D.roundedRect(r, radius: 5).bounds, r))
     expect(nearRect(Path2D.roundedRect(r, radiusX: 40, radiusY: 2).bounds, r))
-    assertEqual(Path2D.roundedRect(r, radius: 0), Path2D.rect(r))
+    assertEqual(.roundedRect(r, radius: 0), Path2D.rect(r))
     expect(nearRect(Path2D.ellipse(in: r).bounds, r))
-    let rounded = Mask(filling: Path2D.roundedRect(r, radius: 5), width: 32, height: 32)
+    let rounded = Mask(filling: .roundedRect(r, radius: 5), width: 32, height: 32)
     // The chords of the curves cut inside them, by the tolerance at most.
     expect(near(area(rounded), 600 - (4 - F32.pi) * 25, 0.5))
-    let oval = Mask(filling: Path2D.ellipse(in: r), width: 32, height: 32)
+    let oval = Mask(filling: .ellipse(in: r), width: 32, height: 32)
     expect(near(area(oval), F32.pi * 15 * 10, 1))
 }
 
@@ -354,7 +442,7 @@ fn flatteningStaysWithinTheTolerance() {
     }
 
     var quad = Path2D()
-    quad.moveTo(PointF.zero)
+    quad.moveTo(.zero)
     quad.quadTo(PointF(x: 50, y: 100), PointF(x: 100, y: 0))
     expect(quad.flattened(tolerance: 0.25).elements.count > 8)
     expect(quad.flattened(tolerance: 1000).elements.count == 2)
@@ -428,7 +516,7 @@ fn describe(_ path: Path2D) -> String {
 fn axisAlignedEdgesCoverTheirArea(_ dx: F64, _ dy: F64) {
     let x0 = 1 + F32(dx)
     let y0 = 1 + F32(dy)
-    let mask = Mask(filling: Path2D.rect(RectF(x: x0, y: y0, width: 4.5, height: 3.25)), width: 8, height: 8)
+    let mask = Mask(filling: .rect(RectF(x: x0, y: y0, width: 4.5, height: 3.25)), width: 8, height: 8)
     for y in 0..<8 {
         for x in 0..<8 {
             let wide = minimum(F32(x + 1), x0 + 4.5) - maximum(F32(x), x0)
@@ -497,7 +585,7 @@ fn aContourCoversTheSameEitherWayRound() {
 @test
 fn fillRulesDifferOnlyWhereContoursOverlap() {
     var twice = Path2D.rect(RectF(x: 1, y: 1, width: 6, height: 6))
-    twice.append(Path2D.rect(RectF(x: 3, y: 3, width: 6, height: 6)))
+    twice.append(.rect(RectF(x: 3, y: 3, width: 6, height: 6)))
     let nonZero = Mask(filling: twice, width: 10, height: 10, rule: .NonZero)
     let evenOdd = Mask(filling: twice, width: 10, height: 10, rule: .EvenOdd)
     assertEqual(nonZero[4, 4], 255)
@@ -508,7 +596,7 @@ fn fillRulesDifferOnlyWhereContoursOverlap() {
     expect(near(area(nonZero), 36 + 36 - 16, 0.01) && near(area(evenOdd), 36 + 36 - 32, 0.01))
     // Three times round is odd and not zero.
     var thrice = twice
-    thrice.append(Path2D.rect(RectF(x: 4, y: 4, width: 1, height: 1)))
+    thrice.append(.rect(RectF(x: 4, y: 4, width: 1, height: 1)))
     assertEqual(Mask(filling: thrice, width: 10, height: 10, rule: .EvenOdd)[4, 4], 255)
 }
 
@@ -530,7 +618,7 @@ fn aMaskOfNothingIsEmpty() {
     let mask = Mask(width: 3, height: 2)
     expect(mask.values.allSatisfy { $0 == 0 } && mask.width == 3 && mask.height == 2)
     assertEqual(Mask(filling: Path2D(), width: 3, height: 2), mask)
-    let scaled = Mask(filling: Path2D.rect(RectF(x: 0, y: 0, width: 1, height: 1)), width: 3, height: 2, transform: Matrix3x2(scale: Vector2(2, 2)))
+    let scaled = Mask(filling: .rect(RectF(x: 0, y: 0, width: 1, height: 1)), width: 3, height: 2, transform: Matrix3x2(scale: Vector2(2, 2)))
     assertEqual(scaled.values, [255, 255, 0, 255, 255, 0])
 }
 

@@ -29,7 +29,8 @@ int64_t sable_terminal_mode(int64_t mode) {
 }
 
 // What standard output's terminal shows, to be undone as the program ends:
-// TERMINAL_ALTERNATE, TERMINAL_NO_CURSOR. Said before it is shown.
+// TERMINAL_ALTERNATE, TERMINAL_NO_CURSOR, and the lines of status on
+// standard error's from TERMINAL_STATUS_SHIFT up. Said before it is shown.
 void sable_terminal_show(int64_t shown) {
     terminal_show((int)shown);
 }

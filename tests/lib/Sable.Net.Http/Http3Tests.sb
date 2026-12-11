@@ -73,7 +73,7 @@ fn brokenQpackSectionsThrow(_ text: String) {
 @test
 fn aSectionPastItsLimitThrows() {
     var fields = HttpHeaders()
-    fields.add("x-long", String.fromUtf8Lossy(U8[>..](repeating: 0x61, count: 200)))
+    fields.add("x-long", .fromUtf8Lossy(U8[>..](repeating: 0x61, count: 200)))
     var encoder = QpackEncoder()
     let section = encoder.encode(fields)
     do {
@@ -358,7 +358,6 @@ fn errorCodesAreNamedAsTheRfcsNameThem() {
 struct Http3Incoming: Sendable {
     let fields: HttpHeaders
     let body: U8[>..]
-    let trailers: HttpHeaders
     let stream: QuicStream
 }
 
@@ -415,7 +414,7 @@ struct Http3Script: Sendable {
 fn listenHttp3(_ pki: TestPki) -> QuicListener {
     var options = QuicListenerOptions(tls: pki.serverOptions(["h3"]))
     options.connection.maxInboundUnidirectionalStreams = 3
-    return try! QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: options)
+    return try! .bind(SocketAddress(.v4Loopback, port: 0), options: options)
 }
 
 /// A handler that trusts the PKI.
@@ -431,12 +430,12 @@ fn http3Request(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> 
     return request
 }
 
-/// A request read from its stream: its fields, body and trailers.
+/// A request read from its stream: its fields and body; a second section
+/// of fields, its trailers, is read past.
 fn readRequest(_ stream: QuicStream, _ qpack: Http3ServerQpack) async -> Http3Incoming? {
     let reader = Http3FrameReader(stream)
     var fields: HttpHeaders? = none
     var body: U8[>..] = []
-    var trailers = HttpHeaders()
     while true {
         guard let frame = try? await reader.next() else {
             return none
@@ -458,8 +457,6 @@ fn readRequest(_ stream: QuicStream, _ qpack: Http3ServerQpack) async -> Http3In
                 }
 
                 fields = section
-            } else {
-                trailers = section
             }
         } else if got.type == Http3Frame.data {
             body.append(contentsOf: got.payload)
@@ -470,7 +467,7 @@ fn readRequest(_ stream: QuicStream, _ qpack: Http3ServerQpack) async -> Http3In
         return none
     }
 
-    return Http3Incoming(fields: head, body: body, trailers: trailers, stream: stream)
+    return Http3Incoming(fields: head, body: body, stream: stream)
 }
 
 /// A WebSocket's extended CONNECT answered by the library's server end
@@ -647,7 +644,7 @@ final class Http3ServerQpack {
 
     fn decode(_ section: U8[>..], _ stream: Int) async -> HttpHeaders? {
         sizes.all.withLock { $0.0.append(section.count) }
-        let (fields, reply) = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) -> (HttpHeaders?, U8[>..]) in
+        let (fields, reply) = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) in
             let fields = try? all.1.decode(section, stream: stream)
             return (fields, all.1.takeInstructions())
         }
@@ -676,7 +673,7 @@ final class Http3ServerQpack {
     fn read(_ stream: QuicStream, encoder: Bool, _ first: U8[>..]) async {
         var bytes = first
         while true {
-            let reply = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) -> U8[>..] in
+            let reply = state.withLock { (all: inout (QpackEncoder, QpackDecoder)) in
                 if encoder {
                     try! all.1.receive(instructions: bytes)
                     return all.1.takeInstructions()
@@ -774,7 +771,7 @@ fn serveHttp3(_ listener: QuicListener, _ script: Http3Script = Http3Script(), _
                 }
 
                 if let request = await readRequest(stream, qpack) {
-                    _ = await ready.send(request)
+                    await ready.send(request)
                 }
             }
         }
@@ -1098,7 +1095,7 @@ fn bodiesAndTrailersGoBothWaysOverHttp3() async throws {
     let client = HttpClient(connections)
     var sent: U8[>..] = []
     for i in 0..<150_000 {
-        sent.append(U8.truncating(i * 31))
+        sent.append(.truncating(i * 31))
     }
 
     let response = try await client.send(http3Request(.post, "https://localhost:\(listener.localAddress.port)/echo", body: HttpBody(bytes: sent)))
@@ -1302,7 +1299,7 @@ fn theServersOtherStreamsAreTakenOrRefused() async {
     script.streams = [Http3Frame.qpackEncoderStream, Http3Frame.qpackDecoderStream, 0x21]
     var settings = Http3Settings()
     settings.maxFieldSectionSize = 1 << 16
-    script.control = frames([settings.frame(), Http3Frame(0x21, payload: [1]), Http3Frame.goaway(id: 1 << 30)])
+    script.control = frames([settings.frame(), Http3Frame(0x21, payload: [1]), .goaway(id: 1 << 30)])
     expect(await failure(script) == none)
 }
 
@@ -1342,7 +1339,7 @@ fn aBrokenControlStreamEndsTheConnection(_ what: String, _ expected: Int) async 
     }
 
     let got = code(await failure(script))
-    expect(got?.code == expected, "\(what): \(got)")
+    expect(got?.code == expected, "\(what): \(got:?)")
 }
 
 @test
@@ -1522,11 +1519,11 @@ fn aPushThatBreaksTheRulesEndsTheConnection(_ what: String, _ maxPushes: Int, _ 
         }
         case "max push id from the server" => {
             script.hold = true
-            script.control = frames([settings, Http3Frame.pushIdFrame(Http3Frame.maxPushId, 3)])
+            script.control = frames([settings, .pushIdFrame(Http3Frame.maxPushId, 3)])
         }
         case "cancel push never allowed" => {
             script.hold = true
-            script.control = frames([settings, Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1)])
+            script.control = frames([settings, .pushIdFrame(Http3Frame.cancelPush, 1)])
         }
         default => {
             script.hold = true
@@ -1535,7 +1532,7 @@ fn aPushThatBreaksTheRulesEndsTheConnection(_ what: String, _ maxPushes: Int, _ 
     }
 
     let got = code(await failure(script, maxPushes: maxPushes))
-    expect(got?.code == expected, "\(what): \(got)")
+    expect(got?.code == expected, "\(what): \(got:?)")
 }
 
 /// A request that has found the connection sound and waits for a stream
@@ -1553,7 +1550,7 @@ fn aRequestWaitingForAStreamFailsWithTheServersFault() async {
     let gate = Channel<Bool>(capacity: 1)
     let server = Task.spawn {
         guard let connection = try? await listener.accept(), let control = try? await connection.openStream(bidirectional: false) else {
-            _ = await connected.send(false)
+            await connected.send(false)
             return
         }
 
@@ -1568,7 +1565,7 @@ fn aRequestWaitingForAStreamFailsWithTheServersFault() async {
             }
         }
 
-        _ = await connected.send(true)
+        await connected.send(true)
         _ = await gate.receive()
         _ = try? await control.write(Http3Frame.pushIdFrame(Http3Frame.maxPushId, 3).encoded())
         // Until the client closes the connection.
@@ -1591,9 +1588,9 @@ fn aRequestWaitingForAStreamFailsWithTheServersFault() async {
     require(await connected.receive() == true)
     // The request goes on until it waits for its stream.
     await Task.settle()
-    _ = await gate.send(true)
+    await gate.send(true)
     let got = await request.value
-    expect(code(got) == .frameUnexpected, "\(got)")
+    expect(code(got) == .frameUnexpected, "\(got:?)")
     connections.closeConnections()
     await server.value
     listener.close()
@@ -1614,7 +1611,7 @@ fn pushesThisEndCannotTakeOrTheServerCancelsAreLetGo() async {
     script = Http3Script()
     let settings = Http3Settings().frame()
     let cancel = Http3Frame.pushIdFrame(Http3Frame.cancelPush, 0)
-    script.control = frames([settings, cancel, cancel, Http3Frame.pushIdFrame(Http3Frame.cancelPush, 1)])
+    script.control = frames([settings, cancel, cancel, .pushIdFrame(Http3Frame.cancelPush, 1)])
     expect(await failure(script, maxPushes: 2) == none)
 
     // A promise after the body, before the trailers.

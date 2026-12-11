@@ -247,7 +247,7 @@ def files_cases(test, case, prefix=""):
     return cases
 
 
-PACKAGE_MANIFESTS = ("sable.toml", "package.sb", "workspace.sb")
+PACKAGE_MANIFESTS = ("package.sb", "workspace.sb")
 
 SKIPPED = {".git", ".claude", "node_modules", "bin", "obj", "target", "artifacts", "TestResults"}
 
@@ -1007,7 +1007,7 @@ def files_shown(case, name, arguments, place):
                     found.append(relative)
         return "".join(path + "\n" for path in sorted(found))
     if not arguments:
-        raise BadTest(f"{case.name}: 'file' needs a path: 'file sable.toml'")
+        raise BadTest(f"{case.name}: 'file' needs a path: 'file package.sb'")
     pieces = []
     for given in arguments:
         full = resolve(given)
@@ -2172,7 +2172,7 @@ def weigh(records, out=WEIGHTS, header=WEIGHTS_HEADER):
         f.write(header)
         for test, spent in sorted(weights.items(), key=lambda t: (-t[1], t[0])):
             f.write(f"{round(spent)} {test}\n")
-    print(f"{len(weights)} weighed into {os.path.relpath(out, ROOT)}")
+    print(f"{len(weights)} weighed into {relative_to_root(out)}")
     return 0
 
 
@@ -2305,7 +2305,7 @@ def main(argv):
                         blessed += 1
                     updated[key] = result.actual
                 elif key not in expected:
-                    problems.append(f"no expected output in {os.path.relpath(out_path(test), ROOT)} (run with --bless)")
+                    problems.append(f"no expected output in {relative_to_root(out_path(test))} (run with --bless)")
                 elif expected[key] != result.actual:
                     problems.append("the output differs:\n" + diff(expected[key], result.actual))
             elif bless:

@@ -224,7 +224,7 @@ extension Binder {
 
         var elements: BoundPattern[>..] = []
         for (i, element) in written.enumerated() {
-            let elementType: TypeSymbol = i < elementTypes.count ? elementTypes[i] : ErrorTypeSymbol.instance
+            let elementType = i < elementTypes.count ? elementTypes[i] : ErrorTypeSymbol.instance
             elements.append(bindPattern(element, elementType))
         }
 
@@ -307,7 +307,7 @@ extension Binder {
             }
 
             for (i, argument) in written.enumerated() {
-                let fieldType: TypeSymbol = i < unionCase.payload.count ? substitution.apply(unionCase.payload[i].type) : ErrorTypeSymbol.instance
+                let fieldType = i < unionCase.payload.count ? substitution.apply(unionCase.payload[i].type) : ErrorTypeSymbol.instance
                 payload.append(bindPattern(argument.pattern, fieldType))
             }
         } else if unionCase.hasPayload {
@@ -443,7 +443,23 @@ extension Binder {
     // match
     // -----------------------------------------------------------------------
 
-    fn bindMatch(_ syntax: MatchExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
+    /// An expression whose value nothing reads, a statement's: as
+    /// 'bindExpression' binds it, but for a 'match', whose arms then give
+    /// nothing, each dropping its value where it is made, as '_ =' in each
+    /// would (#804). A match giving a value would carry it to its end to be
+    /// dropped there, and would want its arms to agree on its type.
+    fn bindDropped(_ expression: ExpressionSyntax) -> BoundExpression {
+        guard let matched = MatchExpressionSyntax.cast(expression.node) else {
+            return bindExpression(expression)
+        }
+
+        captureScope(expression.node)
+        let result = bindMatch(matched, none, dropsValue: true)
+        bound[expression.node] = result
+        return result
+    }
+
+    fn bindMatch(_ syntax: MatchExpressionSyntax, _ expectedType: TypeSymbol?, dropsValue: Bool = false) -> BoundExpression {
         let subject = bindExpression(syntax.expression)
         var arms: BoundMatchArm[>..] = []
 
@@ -472,6 +488,8 @@ extension Binder {
                 var body: BoundNode
                 if let block = BlockSyntax.cast(arm.body) {
                     body = bindBlock(block)
+                } else if let expression = ExpressionSyntax.cast(arm.body), dropsValue {
+                    body = dropped(expression, bindDropped(expression))
                 } else if let expression = ExpressionSyntax.cast(arm.body) {
                     var value = bindExpression(expression, expectedType: resultType)
 
@@ -682,12 +700,12 @@ extension Binder {
         // The fix covers every case left out, not just those the message
         // names.
         let covered = rows
-        let fixed = { (diagnostic: SableDiagnostic) -> SableDiagnostic in
+        let fixed = { (diagnostic: SableDiagnostic) in
             guard let syntax = MatchExpressionSyntax.cast(matched.syntax) else {
                 return diagnostic
             }
 
-            let all = checker.missing(covered, subject, Int.max)
+            let all = checker.missing(covered, subject, .max)
             var named: String[>..] = []
             for each in all {
                 if each != Exhaustiveness.laterCase {
@@ -699,7 +717,7 @@ extension Binder {
         }
 
         if missing.count == 1 && missing[0] == Exhaustiveness.laterCase {
-            diagnosticBag.add(fixed(SableDiagnostic.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: '\(subject.toDisplayString())' is another module's, and not '@frozen', so it may gain cases; add 'default => ...' for them")))
+            diagnosticBag.add(fixed(.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: '\(subject.toDisplayString())' is another module's, and not '@frozen', so it may gain cases; add 'default => ...' for them")))
             return
         }
 
@@ -719,10 +737,10 @@ extension Binder {
             witness = "'\(shown.joined(separator: "', '"))'" + (missing.count > 3 ? " and more" : "")
         }
 
-        diagnosticBag.add(fixed(SableDiagnostic.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: \(witness) not covered")))
+        diagnosticBag.add(fixed(.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: \(witness) not covered")))
     }
 
     fn reportCovered(_ arm: BoundMatchArm) {
-        diagnosticBag.add(SableDiagnostic.warning(.WRN_PatternAlreadyCovered, arm.syntax.span, "earlier arms already cover this one, so it can never run"))
+        diagnosticBag.add(.warning(.WRN_PatternAlreadyCovered, arm.syntax.span, "earlier arms already cover this one, so it can never run"))
     }
 }

@@ -73,6 +73,11 @@ The tables:
   code point (5) and three code points of the mapping (5 each), 0 for none.
   The language-specific and context-specific ones are left out; Final_Sigma,
   the one context every language has, is String.lowercased()'s.
+- titleSpecialTable: the full title-case mapping of every scalar whose
+  title case is not its upper case (SpecialCasing.txt's unconditional
+  mappings, else UnicodeData.txt's Simple_Titlecase_Mapping): 'ǆ' to 'ǅ',
+  'ß' to "Ss", Georgian's letters to themselves. Records as the two above;
+  Char.titlecased() falls back on the upper case for any other.
 - fullFoldingTable: the case foldings to more than one scalar (status F of
   CaseFolding.txt, 'ß' to "ss"), as the two above: String.caseFolded()'s.
 
@@ -248,6 +253,25 @@ def folding(ucd):
         if fields[1] in ("C", "S"):
             fold[int(fields[0], 16)] = int(fields[2], 16)
     return fold
+
+
+def title_differences(ucd):
+    """The full title-case mapping of each scalar whose title case is not its upper case."""
+    title_special, upper_special = {}, {}
+    for fields in data_lines(os.path.join(ucd, "SpecialCasing.txt")):
+        if len(fields) > 4 and fields[4]:
+            continue
+        code = int(fields[0], 16)
+        title_special[code] = [int(c, 16) for c in fields[2].split()]
+        upper_special[code] = [int(c, 16) for c in fields[3].split()]
+    differences = {}
+    for fields in data_lines(os.path.join(ucd, "UnicodeData.txt")):
+        code = int(fields[0], 16)
+        upper = upper_special.get(code) or ([int(fields[12], 16)] if fields[12] else [code])
+        title = title_special.get(code) or ([int(fields[14], 16)] if fields[14] else [code])
+        if title != upper:
+            differences[code] = title
+    return differences
 
 
 def special_casing(ucd):
@@ -1019,15 +1043,16 @@ def main():
         parts.append(case_table(name, mapping, special, what))
 
     for name, mapping, what in [
-        ("upperSpecialTable", special_upper, "Uppercase"),
-        ("lowerSpecialTable", special_lower, "Lowercase"),
-        ("fullFoldingTable", full_folding, "Case folding (status F of CaseFolding.txt)"),
+        ("upperSpecialTable", special_upper, "Uppercase: mappings to more than one scalar, unconditional."),
+        ("lowerSpecialTable", special_lower, "Lowercase: mappings to more than one scalar, unconditional."),
+        ("titleSpecialTable", title_differences(ucd), "Titlecase: the full mappings that are not the upper case, unconditional."),
+        ("fullFoldingTable", full_folding, "Case folding (status F of CaseFolding.txt): mappings to more than one scalar, unconditional."),
     ]:
         records = []
         for code in sorted(mapping):
             scalars = mapping[code] + [0] * (3 - len(mapping[code]))
             records.append(digits(code, 5) + "".join(digits(s, 5) for s in scalars))
-        parts.append(table(name, records, 20, f"{what}: mappings to more than one scalar, unconditional."))
+        parts.append(table(name, records, 20, what))
 
     header = (
         "module Sable.Core\n\n"

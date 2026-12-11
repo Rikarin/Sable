@@ -305,3 +305,201 @@ fn main() {
 //@ source: a-metadatas-size-is-invariant
 //@ run: dump ir -O --function Test.sizes$~B
 //@ view: grep -o load i64, ptr %t\d+, !invariant\.load !\{\}, !noundef !\{\}
+//=== a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+// A call LLVM cannot see the callee of — a method from a vtable, a
+// closure — is told what every function it may reach says of its result:
+// a reference that is never null, and not undefined.
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Maker {
+    fn make() -> Leaf {
+        return Leaf(1)
+    }
+}
+
+class Doubler: Maker {
+    override fn make() -> Leaf {
+        return Leaf(2)
+    }
+}
+
+@inline(never)
+fn discarded(_ maker: Maker) {
+    _ = maker.make()
+}
+
+@inline(never)
+fn called(_ make: () -> Leaf) -> Int {
+    return make().value
+}
+
+@main
+fn main() {
+    discarded(Maker())
+    discarded(Doubler())
+    print(called({ Leaf(3) }))
+}
+//=== a-call-through-a-vtable-is-told-its-result-is-not-null-in-ir
+//@ source: a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+//@ run: dump ir -O --function Test.discarded
+//@ view: grep -o call noundef nonnull ptr(?= %t\d+\(ptr %p0\))
+//=== a-call-through-a-closure-is-told-its-result-is-not-null-in-ir
+//@ source: a-call-through-a-vtable-or-a-closure-is-told-its-result-is-not-null
+//@ run: dump ir -O --function Test.called
+//@ view: grep -o call noundef nonnull ptr(?= %t\d+\(ptr %t\d+\))
+//=== a-method-result-released-is-tested-for-null-no-more-after-o2
+//@ steps
+//@ requires: clang
+// A method's result called through its vtable and let go at once: the call
+// says the result is not null, so after clang -O2 the inlined release has
+// no null test. The first grep shows the function's name when its body
+// releases; the second, which shows nothing, when it tests a pointer for
+// null.
+sable build p.sb --emit llvm-ir -O2 -o p.ll | -
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.discarded(?=\([^\n]*\{\n(?:(?!\n}\n).)*?@sable_release_last)
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.discarded(?=\([^\n]*\{\n(?:(?!\n}\n).)*?icmp eq ptr [^,\n]+, null)
+//--- p.sb
+module Test
+class Leaf {
+    var value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+class Maker {
+    fn make() -> Leaf {
+        return Leaf(1)
+    }
+}
+
+class Doubler: Maker {
+    override fn make() -> Leaf {
+        return Leaf(2)
+    }
+}
+
+@inline(never)
+fn discarded(_ maker: Maker) {
+    _ = maker.make()
+}
+
+@main
+fn main() {
+    discarded(Maker())
+    discarded(Doubler())
+}
+//=== a-scalar-is-told-not-undefined-where-it-is-passed-returned-and-read
+// An integer, a float, a Bool and a Char are never undefined (#772): each
+// lowering that could make one so is defined, and what raw memory or C
+// gives is frozen. So each is 'noundef' as a parameter and a result, and
+// where it is read from an object's field.
+module Test
+class Counter {
+    var count: Int
+    init(_ count: Int) {
+        self.count = count
+    }
+}
+
+@inline(never)
+fn mixed(_ x: Int, _ y: F64, _ z: U8, _ on: Bool) -> F64 {
+    if on {
+        return F64(x) + y
+    }
+
+    return F64(Int(z))
+}
+
+@inline(never)
+fn same(_ c: Char) -> Char {
+    return c
+}
+
+@inline(never)
+fn read(_ counter: Counter) -> Int {
+    return counter.count
+}
+
+@main
+fn main() {
+    print(mixed(2, 0.5, 7, true))
+    print(mixed(2, 0.5, 7, false))
+    print(same('a'))
+    print(read(Counter(5)))
+}
+//=== a-scalar-is-told-not-undefined-where-it-is-passed-and-returned-in-ir
+//@ source: a-scalar-is-told-not-undefined-where-it-is-passed-returned-and-read
+//@ run: dump ir -O --function Test.mixed --function Test.same
+//@ view: grep ^define
+//=== a-scalar-is-told-not-undefined-where-it-is-read-from-a-field-in-ir
+//@ source: a-scalar-is-told-not-undefined-where-it-is-passed-returned-and-read
+//@ run: dump ir -O --function Test.read
+//@ view: grep -o (?<== )load i64(?=, ptr %t\d+, [^\n]*!noundef !\{\}\n)
+//=== what-raw-memory-holds-is-read-frozen
+// Raw memory may never have been written: what is read of it is frozen, so
+// that the value, passed on as 'noundef', is not undefined.
+module Test
+@inline(never)
+fn first(_ p: RawPtr<Int>) -> Int {
+    unsafe {
+        return p.load(at: 0)
+    }
+}
+
+@main
+fn main() {
+    unsafe {
+        let p = RawPtr<Int>.allocate(count: 1)
+        defer { p.deallocate() }
+        p.initialize(to: 42)
+        print(first(p))
+    }
+}
+//=== what-raw-memory-holds-is-read-frozen-in-ir
+//@ source: what-raw-memory-holds-is-read-frozen
+//@ run: dump ir -O --function Test.first
+//@ view: grep -o freeze i64(?= %t\d+\n)
+//=== a-c-functions-result-is-frozen-in-ir
+//@ run: dump ir --function Test.cAbs
+//@ view: grep -o freeze i32(?= %r\.c\n)
+// What C returns may be a struct with a member it never set, or, inlined,
+// a value it never made: its thunk freezes it.
+module Test
+@extern("c", "abs")
+fn cAbs(_ x: I32) -> I32
+
+@main
+fn main() {
+    print(cAbs(-3))
+}
+//=== both-of-two-bools-is-an-and-after-o2
+//@ steps
+//@ requires: clang
+// 'a && b' is a branch, which LLVM makes 'select i1 a, i1 b, i1 false':
+// with 'b' undefined that is not 'and', which would be undefined where 'a'
+// is false. Told 'b' is not undefined, LLVM makes it 'and' (it was the
+// select before #772). The first grep shows the function's name when its
+// body has an 'and'; the second, which shows nothing, when it has a select.
+sable build p.sb --emit llvm-ir -O2 -o p.ll | -
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.both(?=\([^\n]*\{\n(?:(?!\n}\n).)*?= and i1 %p[01], %p[01])
+$ clang -O2 -Wno-override-module -S -emit-llvm p.ll -o - | grep -o (?s)(?<=@)sable\.Test\.both(?=\([^\n]*\{\n(?:(?!\n}\n).)*?select i1)
+//--- p.sb
+module Test
+@inline(never)
+fn both(_ a: Bool, _ b: Bool) -> Bool {
+    return a && b
+}
+
+@main
+fn main() {
+    for i in 0..<4 {
+        print(both(i % 2 == 0, i < 3))
+    }
+}

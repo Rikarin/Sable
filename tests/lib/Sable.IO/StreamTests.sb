@@ -37,16 +37,16 @@ fn trickle(_ bytes: U8[>..], _ sizes: Int[>..] = [3, 1, 5, 2, 4, 1, 1]) -> Trick
 }
 
 /// How many bytes each read gives.
-let readSizes: Gen<Int[>..]> = Gen<Int>.number(in: 1...5).array(count: 1...8)
+let readSizes: Gen<Int[>..]> = Gen.number(in: 1...5).array(count: 1...8)
 
 /// Text's lines, each with its ending; the last may have none.
-let endedLines: Gen<(String, String)[>..]> = Gen<String>.string(of: Gen.element(of: ['a', 'b', 'z', 'é']), count: 0...19)
+let endedLines: Gen<(String, String)[>..]> = Gen.string(of: Gen.element(of: ['a', 'b', 'z', 'é']), count: 0...19)
     .zip(Gen.element(of: ["\n", "\r\n"]))
     .array(count: 0...11)
 
 @test
 fn bufferedLinesAgreeWithSplittingTheText() {
-    forAll(endedLines.zip(Gen<Bool>.arbitrary(Bool.self)), readSizes, Gen<Int>.number(in: 1...8), cases: 200) { (lines: ((String, String)[>..], Bool), sizes: Int[>..], capacity: Int) in
+    forAll(endedLines.zip(Gen.arbitrary(Bool.self)), readSizes, Gen.number(in: 1...8), cases: 200) { lines, sizes, capacity in
         var text = ""
         var expected: String[>..] = []
         for (line, ending) in lines.0 {
@@ -74,7 +74,7 @@ fn bufferedLinesAgreeWithSplittingTheText() {
 
 @test
 fn bufferedReadsAndRunsGiveEveryByteInOrder() {
-    forAll(Gen<U8>.arbitrary(U8.self).array(count: 0...800), readSizes, Gen<Int>.number(in: 1...200).array(count: 1...10), cases: 30) { (bytes: U8[>..], sizes: Int[>..], asked: Int[>..]) in
+    forAll(Gen.arbitrary(U8.self).array(count: 0...800), readSizes, Gen.number(in: 1...200).array(count: 1...10), cases: 30) { bytes, sizes, asked in
         var reader = BufferedReader(trickle(bytes, sizes), capacity: 64)
         var got: U8[>..] = []
         var reads = 0
@@ -129,7 +129,7 @@ fn linesAreASequence() throws {
 
 @test
 fn aBufferedWriterWritesEverythingInOrder() {
-    forAll(Gen<U8>.arbitrary(U8.self).array(count: 0...120).array(count: 0...20), cases: 50) { (chunks: U8[>..][>..]) in
+    forAll(Gen.arbitrary(U8.self).array(count: 0...120).array(count: 0...20), cases: 50) { chunks in
         let writer = BufferedWriter(MemoryStream(), capacity: 50)
         var expected: U8[>..] = []
         for chunk in chunks {
@@ -169,7 +169,7 @@ fn aMemoryStreamReadsWritesAndSeeks() throws {
     assertEqual(target.bytes, [5, 6, 7])
 }
 
-let encodings: TextEncoding[>..] = [.Utf8, .Utf16LittleEndian, .Utf16BigEndian]
+let encodings: TextEncoding[>..] = [.Utf8, .Utf16LittleEndian, .Utf16BigEndian, .Utf32LittleEndian, .Utf32BigEndian]
 
 @test(arguments: encodings)
 fn textRoundTripsThroughEveryEncoding(_ encoding: TextEncoding) throws {
@@ -221,10 +221,115 @@ fn whatIsIllFormedIsReadAsAReplacement() throws {
 }
 
 @test
+fn aUtf32UnitThatIsNoScalarIsAReplacement() throws {
+    // A surrogate, a unit past U+10FFFF, and three bytes of one at the end.
+    var odd = TextReader(MemoryStream([0x00, 0xD8, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x41, 0x00, 0x00]), encoding: .Utf32LittleEndian)
+    assertEqual(try odd.readToEnd(), "\u{FFFD}\u{FFFD}\u{FFFD}")
+}
+
+@test(arguments: [
+    ([0xEF, 0xBB, 0xBF, 0x68, 0x69] as U8[>..], TextEncoding.Utf8, 3),
+    ([0xFE, 0xFF, 0x00, 0x68] as U8[>..], TextEncoding.Utf16BigEndian, 2),
+    ([0xFF, 0xFE, 0x68, 0x00] as U8[>..], TextEncoding.Utf16LittleEndian, 2),
+    ([0xFF, 0xFE] as U8[>..], TextEncoding.Utf16LittleEndian, 2),
+    ([0x00, 0x00, 0xFE, 0xFF] as U8[>..], TextEncoding.Utf32BigEndian, 4),
+    ([0xFF, 0xFE, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00] as U8[>..], TextEncoding.Utf32LittleEndian, 4),
+])
+fn aByteOrderMarkSaysItsEncoding(_ bytes: U8[>..], _ encoding: TextEncoding, _ length: Int) {
+    let found = TextEncoding.detect(byteOrderMark: bytes)!
+    expect(found.encoding == encoding)
+    assertEqual(found.length, length)
+}
+
+@test(arguments: [[] as U8[>..], [0xEF, 0xBB] as U8[>..], [0x00, 0x00, 0xFE] as U8[>..], [0xFE] as U8[>..], [0x68, 0x69] as U8[>..]])
+fn bytesWithoutAMarkSayNothing(_ bytes: U8[>..]) {
+    expect(TextEncoding.detect(byteOrderMark: bytes) == none)
+}
+
+@test(arguments: encodings)
+fn aReaderReadsByTheMarkAndDropsIt(_ encoding: TextEncoding) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write("\u{FEFF}Grüße 😀\nzwei")
+    // Read as Latin-1 unless the mark says otherwise, a byte at a time.
+    var reader = TextReader(trickle(writer.inner.bytes, [1]), encoding: .Latin1)
+    assertEqual(try reader.readLine(), "Grüße 😀")
+    expect(reader.encoding == encoding)
+    assertEqual(try reader.readToEnd(), "zwei")
+}
+
+@test
+fn aReaderToldNotToLookForAMarkReadsItAsText() throws {
+    var kept = TextReader(MemoryStream([0xEF, 0xBB, 0xBF, 0x68]), detectingByteOrderMark: false)
+    assertEqual(try kept.readToEnd(), "\u{FEFF}h")
+    var unmarked = TextReader(MemoryStream([0x68, 0x00]), encoding: .Utf16LittleEndian)
+    assertEqual(try unmarked.readToEnd(), "h")
+    expect(unmarked.encoding == .Utf16LittleEndian)
+    var onlyMark = TextReader(MemoryStream([0x00, 0x00, 0xFE, 0xFF]))
+    assertEqual(try onlyMark.readToEnd(), "")
+    expect(onlyMark.encoding == .Utf32BigEndian)
+    var short = TextReader(MemoryStream([0x68]))
+    assertEqual(try short.readToEnd(), "h")
+}
+
+@test
 fn anEmptyStreamHasNoText() throws {
     var empty = TextReader(MemoryStream())
     expect(try empty.readLine() == none)
     assertEqual(try empty.read(), "")
+}
+
+@test(arguments: [
+    TextEncoding.codePage(.ShiftJis), TextEncoding.codePage(.EucJp), TextEncoding.codePage(.Iso2022Jp), TextEncoding.codePage(.Gb18030),
+    TextEncoding.codePage(.Big5), TextEncoding.codePage(.EucKr),
+])
+fn textRoundTripsThroughACodePage(_ encoding: TextEncoding) throws {
+    var writer = EncodingWriter(MemoryStream(), encoding: encoding)
+    try writer.write("日本, мир\r\n")
+    try writer.writeLine("second line")
+    try writer.write("third 中")
+    try writer.flush()
+    // A byte or a few a read: every sequence is split somewhere.
+    var whole = TextReader(trickle(writer.inner.bytes, [1]), encoding: encoding)
+    assertEqual(try whole.readToEnd(), "日本, мир\r\nsecond line\nthird 中")
+    expect(whole.encoding == encoding)
+    var lines = TextReader(trickle(writer.inner.bytes, [1, 4, 2]), encoding: encoding)
+    assertEqual(try lines.readLine(), "日本, мир")
+    assertEqual(try lines.readLine(), "second line")
+    assertEqual(try lines.readLine(), "third 中")
+    expect(try lines.readLine() == none)
+}
+
+@test
+fn aCodePageHasAQuestionMarkForWhatItHasNot() throws {
+    var western = EncodingWriter(MemoryStream(), encoding: .codePage(.Windows1252))
+    try western.write("café 日")
+    assertEqual(western.inner.bytes, [99, 97, 102, 0xE9, 32, 63])
+    var japanese = EncodingWriter(MemoryStream(), encoding: .codePage(.Iso2022Jp))
+    try japanese.write("日😀日")
+    assertEqual(japanese.inner.bytes, [0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42, 0x3F, 0x1B, 0x24, 0x42, 0x46, 0x7C])
+    // Flushed, it is back in ASCII.
+    try japanese.flush()
+    try japanese.flush()
+    assertEqual(japanese.inner.bytes.count, 17)
+    var back = TextReader(MemoryStream(japanese.inner.bytes), encoding: .codePage(.Iso2022Jp))
+    assertEqual(try back.readToEnd(), "日?日")
+}
+
+@test
+fn aReaderInACodePageEndsWithAReplacementForWhatIsCut() throws {
+    var cut = TextReader(trickle([0x41, 0x93], [1]), encoding: .codePage(.ShiftJis))
+    assertEqual(try cut.readToEnd(), "A\u{FFFD}")
+    // A byte order mark says UTF-8, over the code page.
+    var marked = TextReader(MemoryStream([0xEF, 0xBB, 0xBF, 0xE6, 0x97, 0xA5]), encoding: .codePage(.ShiftJis))
+    assertEqual(try marked.readToEnd(), "日")
+    expect(marked.encoding == .Utf8)
+    expect(TextEncoding.codePage(.Big5) != .codePage(.Gbk) && TextEncoding.codePage(.Big5) != .Utf8)
+    guard case .CodePage(let encoding) = TextEncoding.codePage(.Big5) else {
+        fail("a code page's encoding is .CodePage")
+        return
+    }
+
+    expect(encoding.page == .Big5)
 }
 
 /// An async reader with only `read(upTo:)`, a few bytes at a time: it fills

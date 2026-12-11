@@ -110,7 +110,27 @@ public final class ZstdDecoder: Decompressor {
 
     public var isFinished: Bool => (stage == .Start && hadFrame && input.count == 0 || stage == .Finished) && window.pending == 0
 
-    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+    @discardable
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int = Int.max) throws(CompressionError) -> CompressionProgress {
+        // The buffer is the decoder's while it runs, and the caller's again
+        // after, if it throws too.
+        var end = BufferEnd(buffer: output)
+        output = ByteBuffer(endian: end.buffer.endian)
+        defer {
+            output = end.buffer
+        }
+
+        return try self.decode(source, into: &end, limit: limit)
+    }
+
+    @discardable
+    public fn decompress(_ source: U8[:], into target: inout U8[:]) throws(CompressionError) -> CompressionProgress {
+        return try SliceRoom.write(into: &target) { (room: inout SliceRoom) throws(CompressionError) in
+            return try self.decode(source, into: &room, limit: room.capacity)
+        }
+    }
+
+    fn decode<Output: DecodedBytes>(_ source: U8[:], into output: inout Output, limit: Int) throws(CompressionError) -> CompressionProgress {
         precondition(limit >= 0, "a limit of \(limit) bytes")
         var consumed = 0
         var produced = 0
@@ -130,7 +150,7 @@ public final class ZstdDecoder: Decompressor {
                     let given = (source.count - consumed + input.count) * 32768
                     var room = announced < limit - produced ? announced : limit - produced
                     room = room < maximumWindow ? room : maximumWindow
-                    output.reserveCapacity(room < given ? room : given)
+                    output.expect(room < given ? room : given, doubling: false)
                     announced = 0
                 }
 
@@ -145,7 +165,7 @@ public final class ZstdDecoder: Decompressor {
 
             let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
             if taken == 0 {
-                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                let status = isFinished ? .Finished : CompressionStatus.NeedsInput
                 return CompressionProgress(consumed: consumed, produced: produced, status: status)
             }
 
@@ -297,7 +317,7 @@ public final class ZstdDecoder: Decompressor {
             window.forget()
             let known = dictionary == none ? 0 : dictionary!.content.count
             let reach = contentSize >= 0 && contentSize < windowSize ? contentSize : windowSize
-            window.setHistory(reach + known, total: contentSize >= 0 ? contentSize + known : Int.max)
+            window.setHistory(reach + known, total: contentSize >= 0 ? contentSize + known : .max)
             if known > 0 {
                 window.makeRoom(for: known)
                 window.addDictionary(dictionary!.content)

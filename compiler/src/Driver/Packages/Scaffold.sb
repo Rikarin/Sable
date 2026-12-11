@@ -1,9 +1,8 @@
 module Main
 
 // src/Sable.Driver/Packages/Scaffold.cs: 'sable new' and 'sable init', a
-// package that builds, from nothing; and ManifestEditor, which edits a
-// 'sable.toml' as text so its comments and layout survive ('sable add',
-// 'sable remove', a new member of a workspace). An edit that leaves the
+// package that builds, from nothing, and joins the workspace it is made in
+// (SableManifestEditor edits its 'workspace.sb'). An edit that leaves the
 // manifest invalid is undone.
 
 import Compiler.CodeGen
@@ -55,7 +54,7 @@ struct Scaffold {
     /// becomes 'MyApp'.
     static fn moduleName(_ pkg: String) -> String {
         var result = ""
-        for part in SemVersion.splitAll(LocalPackage.binaryName(pkg).replacing("_", with: "-"), '-') {
+        for part in LocalPackage.binaryName(pkg).replacing("_", with: "-").split(separator: '-') {
             if part.isEmpty {
                 continue
             }
@@ -125,7 +124,7 @@ struct Scaffold {
             let file = ManifestFiles.pathIn(parent)
             do {
                 let original = Library.source(file)
-                let edited = Path.fileName(file) == ManifestFiles.tomlFile ? try ManifestEditor.addWorkspaceMember(original, file, member) : try SableManifestEditor.addWorkspaceMember(original, file, member)
+                let edited = try SableManifestEditor.addWorkspaceMember(original, file, member)
                 try Scaffold.writeText(file, edited)
                 if (try? ManifestFiles.load(parent)) == none {
                     try Scaffold.writeText(file, original)
@@ -176,263 +175,6 @@ struct Scaffold {
             // A library does not commit its lock file (docs/05 §5.3): the
             // versions it is built with are chosen by whatever depends on it.
             try Scaffold.writeText(ignore, library ? "/target\n/\(Workspace.lockName)\n" : "/target\n")
-        }
-    }
-}
-
-/// Edits a 'sable.toml' as text, so its comments and layout survive.
-struct ManifestEditor {
-    /// What a '[header]' line names ('^\s*\[\s*([A-Za-z0-9_."-]+)\s*\]\s*(#.*)?$'),
-    /// or none for any other line.
-    static fn header(_ line: String) -> String? {
-        let bytes = line.utf8Bytes()
-        var i = 0
-        while i < bytes.count && ManifestEditor.isSpace(bytes[i]) {
-            i += 1
-        }
-
-        if i >= bytes.count || bytes[i] != 0x5B {
-            return none
-        }
-
-        i += 1
-        while i < bytes.count && ManifestEditor.isSpace(bytes[i]) {
-            i += 1
-        }
-
-        let start = i
-        while i < bytes.count && ManifestEditor.isNameByte(bytes[i]) {
-            i += 1
-        }
-
-        let end = i
-        if end == start {
-            return none
-        }
-
-        while i < bytes.count && ManifestEditor.isSpace(bytes[i]) {
-            i += 1
-        }
-
-        if i >= bytes.count || bytes[i] != 0x5D {
-            return none
-        }
-
-        i += 1
-        while i < bytes.count && ManifestEditor.isSpace(bytes[i]) {
-            i += 1
-        }
-
-        if i < bytes.count && bytes[i] != 0x23 {
-            return none
-        }
-
-        return SableManifestEditor.slice(bytes, start, end)
-    }
-
-    static fn isSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A || b == 0x0B || b == 0x0C
-
-    static fn isNameByte(_ b: U8) -> Bool =>
-        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2E || b == 0x22 || b == 0x2D
-
-    /// Whether a line starts a table of any kind ('^\s*\[').
-    static fn isAnyHeader(_ line: String) -> Bool => line.trimmedStart().hasPrefix("[")
-
-    static fn isKey(_ line: String, _ key: String) -> Bool {
-        let trimmed = line.trimmedStart()
-        for form in [key, "\"\(key)\"", "'\(key)'"] {
-            if trimmed.hasPrefix(form) {
-                let rest = String(trimmed.dropFirst(form.count)).trimmedStart()
-                if rest.hasPrefix("=") || rest.hasPrefix(".") {
-                    return true
-                }
-            }
-        }
-
-        return false
-    }
-
-    static fn lines(_ text: String) -> String[>..] => SemVersion.splitAll(text.replacing("\r\n", with: "\n"), '\n')
-
-    static fn firstIndex(_ lines: String[>..], _ from: Int, _ end: Int, _ test: (String) -> Bool) -> Int {
-        var i = from
-        while i < end {
-            if test(lines[i]) {
-                return i
-            }
-
-            i += 1
-        }
-
-        return -1
-    }
-
-    /// Sets 'name = value' in '[section]', replacing what was there.
-    static fn setDependency(_ manifestPath: String, _ section: String, _ name: String, _ value: String) throws(PackageError) {
-        let original = Library.source(manifestPath)
-        var lines = ManifestEditor.lines(original)
-        if ManifestEditor.firstIndex(lines, 0, lines.count, { ManifestEditor.header($0) == "\(section).\(name)" }) >= 0 {
-            throw PackageError("\(manifestPath): '\(name)' is written as a [\(section).\(name)] table; edit it by hand")
-        }
-
-        let entry = "\(TomlText.key(name)) = \(value)"
-        let header = ManifestEditor.firstIndex(lines, 0, lines.count, { ManifestEditor.header($0) == section })
-        if header < 0 {
-            while lines.count > 0 && lines[lines.count - 1].trimmed().isEmpty {
-                _ = lines.removeLast()
-            }
-
-            lines.append(contentsOf: ["", "[\(section)]", entry, ""])
-        } else {
-            var end = ManifestEditor.firstIndex(lines, header + 1, lines.count, { ManifestEditor.isAnyHeader($0) })
-            end = end < 0 ? lines.count : end
-            let existing = ManifestEditor.firstIndex(lines, header + 1, end, { ManifestEditor.isKey($0, name) })
-            if existing >= 0 {
-                lines[existing] = entry
-            } else {
-                // After the table's last entry: blank lines and the comments
-                // before the next header belong to what follows.
-                var last = end - 1
-                while last > header && (lines[last].trimmed().isEmpty || lines[last].trimmedStart().hasPrefix("#")) {
-                    last -= 1
-                }
-
-                lines.insert(entry, at: last + 1)
-            }
-        }
-
-        try ManifestEditor.save(manifestPath, original, lines.joined(separator: "\n"))
-    }
-
-    /// Removes a dependency from whichever dependency tables have it; false
-    /// when none does.
-    static fn removeDependency(_ manifestPath: String, _ name: String, _ sections: String[>..]) throws(PackageError) -> Bool {
-        let original = Library.source(manifestPath)
-        var removed = false
-        var current: String? = none
-        var skippingTable = false
-        var kept: String[>..] = []
-        for line in ManifestEditor.lines(original) {
-            if let found = ManifestEditor.header(line) {
-                current = found
-                skippingTable = sections.contains(where: { found == "\($0).\(name)" })
-                removed = removed || skippingTable
-                if skippingTable {
-                    continue
-                }
-            } else if ManifestEditor.isAnyHeader(line) {
-                current = none
-                skippingTable = false
-            }
-
-            if skippingTable {
-                continue
-            }
-
-            if let section = current, sections.contains(section), ManifestEditor.isKey(line, name) {
-                removed = true
-                continue
-            }
-
-            kept.append(line)
-        }
-
-        if removed {
-            try ManifestEditor.save(manifestPath, original, kept.joined(separator: "\n"))
-        }
-
-        return removed
-    }
-
-    /// Adds 'member' to '[workspace] members', before the list's closing
-    /// bracket, laid out as the list is.
-    static fn addWorkspaceMember(_ text: String, _ file: String, _ member: String) throws(PackageError) -> String {
-        var lines = ManifestEditor.lines(text)
-        let header = ManifestEditor.firstIndex(lines, 0, lines.count, { ManifestEditor.header($0) == "workspace" })
-        if header < 0 {
-            throw PackageError("\(file) has no [workspace] table")
-        }
-
-        var end = ManifestEditor.firstIndex(lines, header + 1, lines.count, { ManifestEditor.isAnyHeader($0) })
-        end = end < 0 ? lines.count : end
-        let entry = TomlText.quote(member)
-        let key = ManifestEditor.firstIndex(lines, header + 1, end, { ManifestEditor.isKey($0, "members") })
-        if key < 0 {
-            lines.insert("members = [\(entry)]", at: header + 1)
-            return lines.joined(separator: "\n")
-        }
-
-        // The list's closing bracket: the first ']' after its '[' that is
-        // not in a string or a comment.
-        let joined = lines.joined(separator: "\n").utf8Bytes()
-        var start = 0
-        for i in 0..<key {
-            start += lines[i].utf8Count + 1
-        }
-
-        let equals = SableManifestEditor.index(joined, 0x3D, start)
-        let opening = equals < 0 ? -1 : SableManifestEditor.index(joined, 0x5B, equals)
-        var close = -1
-        var quote: U8 = 0
-        var i = opening + 1
-        while opening > 0 && i < joined.count && close < 0 {
-            let c = joined[i]
-            if quote != 0 {
-                if c == 0x5C && quote == 0x22 {
-                    i += 1
-                } else if c == quote {
-                    quote = 0
-                }
-            } else if c == 0x22 || c == 0x27 {
-                quote = c
-            } else if c == 0x23 {
-                let newline = SableManifestEditor.index(joined, 0x0A, i)
-                i = newline >= 0 ? newline : joined.count
-            } else if c == 0x5D {
-                close = i
-            } else if c == 0x5B {
-                break
-            }
-
-            i += 1
-        }
-
-        if opening < 0 || close < 0 {
-            throw PackageError("\(file): [workspace] members is not written as a list")
-        }
-
-        let inside = SableManifestEditor.slice(joined, opening + 1, close)
-        let body = inside.trimmedEnd()
-        let trailingComma = body.hasSuffix(",")
-        let after = String(inside.dropFirst(body.count))
-        var replacement = ""
-        if body.trimmed().isEmpty {
-            replacement = entry
-        } else if inside.contains("\n") {
-            // One to a line: a new line, indented as the last one.
-            let bodyLines = SemVersion.splitAll(body, '\n')
-            let lastLine = bodyLines[bodyLines.count - 1]
-            let indent = String(lastLine.prefix(lastLine.count - lastLine.trimmedStart().count))
-            replacement = body + (trailingComma ? "" : ",") + "\n\(indent)\(entry)" + (trailingComma ? "," : "") + after
-        } else {
-            var trimmed = body
-            while trimmed.hasSuffix(",") {
-                trimmed = String(trimmed.dropLast(1))
-            }
-
-            replacement = trimmed + ", \(entry)" + (trailingComma ? "," : "") + after
-        }
-
-        return SableManifestEditor.slice(joined, 0, opening + 1) + replacement + SableManifestEditor.slice(joined, close, joined.count)
-    }
-
-    static fn save(_ path: String, _ original: String, _ text: String) throws(PackageError) {
-        try Scaffold.writeText(path, text)
-        do {
-            _ = try ManifestFiles.load(Path.directory(path))
-        } catch {
-            try Scaffold.writeText(path, original)
-            throw error
         }
     }
 }

@@ -212,7 +212,7 @@ extension FunctionEmitter {
     /// SSSE3's) and the AVX2 and AVX-512 builds have, a register at a time;
     /// elsewhere the lanes multiplied, widened, and added.
     fn multiplyAddAdjacent(_ left: VectorType, _ right: VectorType, _ resultType: VectorType, _ a: String, _ b: String) -> String {
-        let words = left.element == SilType.i16
+        let words = left.element == .i16
         if let bytes = onRegisters(left.count * SimdBuiltins.laneBits(left.element) / 8, words ? 16 : 32) {
             var name = "llvm.x86.avx512.pmaddubs.w.512"
             if bytes == 16 && words {
@@ -267,8 +267,8 @@ extension FunctionEmitter {
             return byRegisters(bytes, bytes, resultType, a, b, size, name)
         }
 
-        let words = VectorType(SilType.i16, bytes.count)
-        let longs = VectorType(SilType.u64, bytes.count)
+        let words = VectorType(.i16, bytes.count)
+        let longs = VectorType(.u64, bytes.count)
         let x = fresh()
         let y = fresh()
         let difference = fresh()
@@ -371,13 +371,13 @@ extension FunctionEmitter {
     /// table has none: NEON's tbl of up to four registers, and elsewhere —
     /// SSE2 has no such shuffle — a lane at a time.
     fn lookup(_ table: VectorType, _ resultType: VectorType, _ entries: String, _ indices: String) -> String {
-        let block = VectorType(SilType.u8, 16)
+        let block = VectorType(.u8, 16)
         let tableFits = table.count == 16 || table.count == 32 || table.count == 64
         let resultFits = resultType.count == 16 || resultType.count == 32 || resultType.count == 64
         if emitter.arch == "arm64" && tableFits && resultFits {
             if resultType.count > 16 {
                 // A wider vector of indices by halves.
-                let half = VectorType(SilType.u8, resultType.count / 2)
+                let half = VectorType(.u8, resultType.count / 2)
                 var parts: String[>..] = []
                 for i in 0..<2 {
                     let part = fresh()
@@ -478,7 +478,7 @@ extension FunctionEmitter {
     static fn suffix(_ vector: VectorType) -> String => "v\(vector.count)\(FunctionEmitter.elementSuffix(vector.element))"
 
     static fn elementSuffix(_ element: SilType) -> String {
-        if element == SilType.bf16 {
+        if element == .bf16 {
             return "bf16"
         }
 
@@ -486,7 +486,7 @@ extension FunctionEmitter {
             return "f\(bits)"
         }
 
-        if element == SilType.bool {
+        if element == .bool {
             return "i1"
         }
 
@@ -532,6 +532,30 @@ extension FunctionEmitter {
         return numbers
     }
 
+    /// A comparison of two vectors of halves on wasm32, a lane at a time,
+    /// each lane as the scalar's 'floatCompare' compares it (#625): LLVM
+    /// 19's and 20's WebAssembly backend promotes a half to a float and
+    /// cannot promote a FREEZE of one, which it may push from the mask
+    /// down to the halves. wasm32 has no vector of halves, so LLVM would
+    /// take the vector apart a lane at a time anyway.
+    fn halfLanesCompared(_ predicate: String, _ vector: VectorType, _ a: String, _ b: String) -> String {
+        let t = LlvmEmitter.type(vector)
+        var built = "poison"
+        for i in 0..<vector.count {
+            let laneA = fresh()
+            let laneB = fresh()
+            let compared = fresh()
+            let next = fresh()
+            line("\(laneA) = extractelement \(t) \(a), i64 \(i)")
+            line("\(laneB) = extractelement \(t) \(b), i64 \(i)")
+            floatCompare(compared, predicate, "half", laneA, laneB)
+            line("\(next) = insertelement <\(vector.count) x i1> \(built), i1 \(compared), i64 \(i)")
+            built = next
+        }
+
+        return built
+    }
+
     /// The most negative integer of a width, as text.
     static fn smallest(_ bits: Int) -> String => bits == 64 ? "\(Int.min)" : "\(-(1 << (bits - 1)))"
 
@@ -542,9 +566,9 @@ extension FunctionEmitter {
     fn laneWise(_ op: String, _ vector: VectorType, _ operands: String[>..]) -> String {
         let element = vector.element
         let t = LlvmEmitter.type(vector)
-        if element == SilType.bf16 {
+        if element == .bf16 {
             let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem" || op == "neg" || op == "abs" || op == "min" || op == "max" || op.hasPrefix("cmp_")
-            let wide = VectorType(arithmetic ? SilType.f32 : SilType.f64, vector.count)
+            let wide = VectorType(arithmetic ? .f32 : .f64, vector.count)
             var widened: String[>..] = []
             for o in operands {
                 widened.append(arithmetic ? bf16LanesToFloat(vector.count, o) : bf16LanesToDouble(vector.count, o))
@@ -589,11 +613,15 @@ extension FunctionEmitter {
                 default   => "oge"
             }
 
+            if element == .f16 && emitter.arch == "wasm32" {
+                return halfLanesCompared(predicate, vector, operands[0], operands[1])
+            }
+
             line("\(result) = fcmp \(predicate) \(t) \(operands[0]), \(operands[1])")
             return result
         }
 
-        if element == SilType.bool {
+        if element == .bool {
             match op {
                 case "and", "or", "xor" => {
                     line("\(result) = \(op) \(t) \(operands[0]), \(operands[1])")
@@ -773,17 +801,17 @@ extension FunctionEmitter {
         }
 
         let result = fresh()
-        let wide = VectorType(SilType.f64, from.count)
-        if a == SilType.bf16 {
+        let wide = VectorType(.f64, from.count)
+        if a == .bf16 {
             return convertLanes(wide, to, bf16LanesToDouble(from.count, value))
         }
 
-        if b == SilType.bf16 {
-            return doubleLanesToBf16(to.count, a == SilType.f64 ? value : convertLanes(from, wide, value))
+        if b == .bf16 {
+            return doubleLanesToBf16(to.count, a == .f64 ? value : convertLanes(from, wide, value))
         }
 
-        if b == SilType.f16 && SilType.isInteger(a) {
-            let asDouble = a == SilType.f64 ? value : convertLanes(from, wide, value)
+        if b == .f16 && SilType.isInteger(a) {
+            let asDouble = a == .f64 ? value : convertLanes(from, wide, value)
             line("\(result) = fptrunc \(LlvmEmitter.type(wide)) \(asDouble) to \(LlvmEmitter.type(to))")
             return result
         }
@@ -803,8 +831,8 @@ extension FunctionEmitter {
         if let toInfo = toInteger {
             // A half is widened first, exactly, for the saturating conversion.
             var source = from
-            if a == SilType.f16 {
-                source = VectorType(SilType.f32, from.count)
+            if a == .f16 {
+                source = VectorType(.f32, from.count)
                 let widened = fresh()
                 line("\(widened) = fpext \(LlvmEmitter.type(from)) \(value) to \(LlvmEmitter.type(source))")
                 value = widened
@@ -826,7 +854,7 @@ extension FunctionEmitter {
     // narrowing, lane by lane, so a lane rounds as the scalar does.
 
     /// A constant vector of one i32 in every lane.
-    static fn i32Lanes(_ count: Int, _ value: String) -> String => FunctionEmitter.constant(VectorType(SilType.i32, count), value)
+    static fn i32Lanes(_ count: Int, _ value: String) -> String => FunctionEmitter.constant(VectorType(.i32, count), value)
 
     /// The floats BF16 lanes widen to exactly: each one's bits, the float's
     /// top sixteen.
@@ -898,7 +926,7 @@ extension FunctionEmitter {
         let oddSingle = fresh()
         let isNaN = fresh()
         let result = fresh()
-        let infinity = FunctionEmitter.constant(VectorType(SilType.f32, count), "0x7FF0000000000000")
+        let infinity = FunctionEmitter.constant(VectorType(.f32, count), "0x7FF0000000000000")
         line("\(single) = fptrunc \(d) \(value) to \(f)")
         line("\(back) = fpext \(f) \(single) to \(d)")
         line("\(inexact) = fcmp one \(d) \(back), \(value)")
@@ -916,7 +944,7 @@ extension FunctionEmitter {
         line("\(oddSingle) = bitcast \(i) \(adjusted) to \(f)")
         let narrowed = floatLanesToBf16(count, oddSingle)
         line("\(isNaN) = fcmp uno \(d) \(value), \(value)")
-        line("\(result) = select <\(count) x i1> \(isNaN), <\(count) x i16> \(FunctionEmitter.constant(VectorType(SilType.bf16, count), "32704")), <\(count) x i16> \(narrowed)")
+        line("\(result) = select <\(count) x i1> \(isNaN), <\(count) x i16> \(FunctionEmitter.constant(VectorType(.bf16, count), "32704")), <\(count) x i16> \(narrowed)")
         return result
     }
 }

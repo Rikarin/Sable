@@ -42,7 +42,7 @@ extension FunctionLowering {
             ownedByClass = true
         }
 
-        initializing = symbol.functionKind == .Initializer && function.type.result == SilType.unit && parameterTypes.count > 0 && parameterTypes[0] is ClassType && ownedByClass
+        initializing = symbol.functionKind == .Initializer && function.type.result == .unit && !parameterTypes.isEmpty && parameterTypes[0] is ClassType && ownedByClass
 
         if SilGen.hasSelf(symbol) || initializing {
             let selfArgument = entryBlock.addArgument(parameterTypes[next])
@@ -89,8 +89,8 @@ extension FunctionLowering {
                 let slot = newSlot(argument.type, parameter.name)
                 _ = emit(StoreInst(argument, slot, .Assign))
                 spilled[parameter] = slot
-                _ = spilledArguments.insert(argument)
-                _ = parameters.remove(parameter)
+                spilledArguments.insert(argument)
+                parameters.remove(parameter)
             } else if !FunctionLowering.isByAddress(parameter) && sub(parameter.type) is ExistentialTypeSymbol && !(argument.type is AddressType) && FunctionLowering.changesParameter(body, parameter) {
                 // An existential the body changes — 'value.name = "x"',
                 // 'value.bump()' — lives in a slot of its own, as a 'let'
@@ -106,10 +106,10 @@ extension FunctionLowering {
                 _ = emit(StoreInst(stored, slot, .Init))
                 spilled[parameter] = slot
                 if ownedArgument {
-                    _ = spilledArguments.insert(argument)
+                    spilledArguments.insert(argument)
                 }
 
-                _ = parameters.remove(parameter)
+                parameters.remove(parameter)
             }
         }
 
@@ -119,7 +119,7 @@ extension FunctionLowering {
         // An inout parameter a closure captures is copied in to a box the
         // closures share, and is that box's value for the rest of the
         // call; the exits copy it back out to the caller's storage.
-        let boxedInout: ParameterSymbol[>..] = generator.boxedInoutParameters(symbol, body)
+        let boxedInout = generator.boxedInoutParameters(symbol, body)
         for parameter in boxedInout {
             guard let original = parameters[parameter], let boxedType = lowerType(parameter.type) else {
                 continue
@@ -129,7 +129,7 @@ extension FunctionLowering {
             // reference to what it holds, which the first change of it
             // would have to copy for.
             let box = emit(AllocRefInst(generator.boxType(boxedType)))
-            let kind: LoadKind? = boxedType.isTrivial ? none : LoadKind.Take
+            let kind = boxedType.isTrivial ? none : LoadKind.Take
             _ = emit(StoreInst(emit(LoadInst(original, kind)), emit(RefElementAddrInst(box, 0)), .Assign))
             parameterBoxes[parameter] = (box: box, original: original)
             parameters[parameter] = emit(RefElementAddrInst(box, 0))
@@ -139,7 +139,7 @@ extension FunctionLowering {
         // an instance of a generic local function, which is called
         // directly, as the class it is.
         if let closureInfo = closure {
-            let contextArgument = entryBlock.addArgument(next < parameterTypes.count ? parameterTypes[next] : SilType.object)
+            let contextArgument = entryBlock.addArgument(next < parameterTypes.count ? parameterTypes[next] : .object)
             if let contextType = closureInfo.context {
                 if contextArgument.type == contextType {
                     context = contextArgument
@@ -152,7 +152,7 @@ extension FunctionLowering {
 
             // A mutating member's self, shared in a box: the closure
             // reads and changes it there, holding the box for its call.
-            if let contextValue = context, let capturedSelf = closureInfo.captures[CaptureKey.SelfKey], capturedSelf.boxed {
+            if let contextValue = context, let capturedSelf = closureInfo.captures[.SelfKey], capturedSelf.boxed {
                 let box = emit(LoadInst(emit(RefElementAddrInst(contextValue, capturedSelf.field))))
                 selfBox = box
                 selfAddress = emit(RefElementAddrInst(box, 0))
@@ -165,7 +165,7 @@ extension FunctionLowering {
             // to copy for, and a move-only self may be.
             let boxedSelf = selfPointer.pointee
             let box = emit(AllocRefInst(generator.boxType(boxedSelf)))
-            let kind: LoadKind? = boxedSelf.isTrivial ? none : LoadKind.Take
+            let kind = boxedSelf.isTrivial ? none : LoadKind.Take
             _ = emit(StoreInst(emit(LoadInst(selfAt, kind)), emit(RefElementAddrInst(box, 0)), .Assign))
             selfBox = box
             selfOriginal = selfAt
@@ -190,15 +190,15 @@ extension FunctionLowering {
         }
 
         if isEntry && !generator.globalFields.isEmpty && !SilGen.isGlobalInit(function.name) && !generator.lazyGlobals && !generator.patch {
-            let unit = FunctionType([], SilType.unit)
-            _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsInit, unit)), SilType.unit))
+            let unit = FunctionType([], .unit)
+            _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsInit, unit)), .unit))
         }
 
         // 'var name = "x"': every initialiser of the type that declares it
         // stores the initial value first, before its own body runs — but
         // one that hands the work to another, 'self.init(…)', leaves it
         // to that one.
-        var container: Symbol? = symbol.containingSymbol
+        var container = symbol.containingSymbol
         if let extended = container as? ExtensionSymbol {
             container = extended.extendedType
         }
@@ -242,7 +242,7 @@ extension FunctionLowering {
 
                 if let made = implicitInit, !callsSuper {
                     let call = BoundCall(body.syntax, BoundSuperAccess(body.syntax, superType), made, [], type: core.void)
-                    call.substitution = TypeSubstitution.forType(superType)
+                    call.substitution = .forType(superType)
                     self.statement(BoundExpressionStatement(body.syntax, call))
                 }
             }
@@ -262,7 +262,7 @@ extension FunctionLowering {
                 returnValue(none)
             } else if symbol.functionKind == .Initializer {
                 returnValue(takeSelf())
-            } else if function.type.result == SilType.unit || generatorState != none {
+            } else if function.type.result == .unit || generatorState != none {
                 returnValue(none)
             } else {
                 jump(UnreachableInst())
@@ -278,12 +278,12 @@ extension FunctionLowering {
             deallocate()
             // The program ends once every task has, and then its globals go.
             if isEntry && !SilGen.isGlobalInit(function.name) {
-                _ = emit(BuiltinInst("task_drain", SilType.unit))
+                _ = emit(BuiltinInst("task_drain", .unit))
             }
 
             if isEntry && !generator.globalFields.isEmpty && !SilGen.isGlobalInit(function.name) && !generator.lazyGlobals && !generator.patch && !generator.outlivesMain {
-                let unit = FunctionType([], SilType.unit)
-                _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsDeinit, unit)), SilType.unit))
+                let unit = FunctionType([], .unit)
+                _ = emit(ApplyInst(emit(FunctionRefInst(SilGen.globalsDeinit, unit)), .unit))
             }
 
             // A generator that has finished stays finished.
@@ -340,13 +340,13 @@ extension FunctionLowering {
             var fields: SilValue[>..] = []
             for i in 0..<made.fields.count {
                 let field = emit(StructElementAddrInst(slot, i))
-                fields.append(emit(LoadInst(field, made.fields[i].type.isTrivial ? LoadKind.Trivial : LoadKind.Take)))
+                fields.append(emit(LoadInst(field, made.fields[i].type.isTrivial ? .Trivial : .Take)))
             }
 
             return emit(StructInst(made, fields))
         }
 
-        return emit(LoadInst(slot, type.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+        return emit(LoadInst(slot, type.isTrivial ? .Trivial : .Take))
     }
 
     /// The struct an initialiser builds when it has a deinit: its slot
@@ -359,7 +359,7 @@ extension FunctionLowering {
             return none
         }
 
-        var container: Symbol? = symbol.containingSymbol
+        var container = symbol.containingSymbol
         if let extended = container as? ExtensionSymbol {
             container = extended.extendedType
         }
@@ -450,7 +450,7 @@ extension FunctionLowering {
             return none
         }
 
-        var slotType: SilType = type
+        var slotType = type
         if boxed.contains(local) {
             slotType = generator.boxType(type)
         }
@@ -492,7 +492,7 @@ extension FunctionLowering {
     /// captured, its place in the context. A box is borrowed until the
     /// caller ends 'borrows'.
     fn localAddress(_ local: LocalSymbol, _ at: SyntaxNode, _ borrows: inout SilValue[>..]) -> SilValue? {
-        if let closureInfo = closure, let capture = closureInfo.captures[CaptureKey.Of(local)] {
+        if let closureInfo = closure, let capture = closureInfo.captures[.Of(local)] {
             let field = emit(RefElementAddrInst(context!, capture.field))
             if !capture.boxed {
                 return field
@@ -553,8 +553,8 @@ extension FunctionLowering {
         if let box = selfBox {
             if let original = selfOriginal {
                 let trivial = (original.type as! AddressType).pointee.isTrivial
-                let kind: LoadKind? = trivial ? none : LoadKind.Take
-                _ = emit(StoreInst(emit(LoadInst(emit(RefElementAddrInst(box, 0)), kind)), original, trivial ? StoreKind.Assign : StoreKind.Init))
+                let kind = trivial ? none : LoadKind.Take
+                _ = emit(StoreInst(emit(LoadInst(emit(RefElementAddrInst(box, 0)), kind)), original, trivial ? .Assign : .Init))
             }
 
             _ = emit(DestroyValueInst(box))

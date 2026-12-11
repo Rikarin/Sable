@@ -115,6 +115,27 @@ struct BuildCommand {
         Lines.writeError(message + Platform.newline)
     }
 
+    /// The JavaScript modules '--imports' names, full paths, whose default
+    /// exports give a browser's module the page's imports ('sable run' and
+    /// 'sable test', #619); none, having said why, where one is given
+    /// without a browser's target or is not there.
+    static fn pageImports(_ parsed: ParsedArguments, _ target: NativeTarget?) -> String[>..]? {
+        let imports = parsed.values("imports").map { NativeBuild.fullPath($0) }
+        if !imports.isEmpty && target?.platform != .Browser {
+            BuildCommand.fail("sable: --imports gives a browser's module the page's imports: it is for --target wasm32-browser")
+            return none
+        }
+
+        for page in imports {
+            if !File.exists(page) {
+                BuildCommand.fail("sable: no such file '\(page)'")
+                return none
+            }
+        }
+
+        return imports
+    }
+
     /// What only a file's build takes, of 'build' and 'run'.
     static let fileOnly: String[>..] = ["opt-level", "debug", "exclusivity", "profile-generate", "profile-use", "shared", "plugin-host", "hot", "output", "emit", "vectorize-report"]
 
@@ -153,7 +174,7 @@ struct BuildCommand {
             return none
         }
 
-        var emit: String? = kinds.isEmpty ? (printsIr ? "llvm-ir" : none) : kinds[0]
+        var emit = kinds.isEmpty ? (printsIr ? "llvm-ir" : none) : kinds[0]
         if parsed.flag("vectorize-report") {
             emit = "vectorize-report"
             printsIr = false
@@ -304,8 +325,8 @@ struct BuildCommand {
 
         let timings = options.timings
         var started = BuildTimings.start(timings)
-        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
-        let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+        let tree = SourceFile(Path.fileName(options.input), .parse(Library.source(options.input), parseOptions), directory: BuildCommand.directoryOf(options.input))
         BuildTimings.end(timings, "parse", started)
 
         // A plugin, or a program that loads plugins (#243): what each says
@@ -520,8 +541,8 @@ struct BuildCommand {
 
         var sources: PlannedFile[>..] = [PlannedFile(input, Path.fileName(options.input), [])]
         // What the library's generators write for it is compiled with it.
-        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
-        let tree = SourceFile(Path.fileName(options.input), ParsedFile.parse(Library.source(input), parseOptions), directory: Path.directory(input))
+        let parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+        let tree = SourceFile(Path.fileName(options.input), .parse(Library.source(input), parseOptions), directory: Path.directory(input))
         let generating = BuildTimings.start(options.timings)
         let (_, errors, warnings) = LibraryGenerators.expand([tree])
         BuildCommand.report(warnings)
@@ -550,8 +571,9 @@ struct BuildCommand {
             plans.append(UnitPlan("shared", files))
         }
 
-        let outcome = IncrementalBuild.build(plans, settings, NativeBuild.fullPath(executable), cache, timings: options.timings)
-        BuildCommand.report(outcome.warnings)
+        let warned = BuildWarnings({ BuildCommand.report($0) })
+        let outcome = IncrementalBuild.build(plans, settings, NativeBuild.fullPath(executable), cache, timings: options.timings, warned: warned)
+        warned.rest(outcome.warnings)
         if !outcome.succeeded {
             BuildCommand.report(outcome.errors)
             return 1
@@ -612,6 +634,11 @@ struct RunCommand {
             return 2
         }
 
+        guard let imports = BuildCommand.pageImports(parsed, options.target) else {
+            BuildCommand.fail(RunCommand.usage)
+            return 2
+        }
+
         let target = options.target ?? NativeTarget.host
         let unique = "\(UUID.random())".replacing("-", with: "")
         let executable = Path.join("\(Environment.temporaryDirectory)", "sable-run-\(unique)\(target.executableSuffix)")
@@ -631,7 +658,7 @@ struct RunCommand {
             return BuildCommand.execute(executable, options.programArguments)
         }
 
-        let (outcome, error) = DeviceRun.run(target, executable, options.programArguments, [], capture: false)
+        let (outcome, error) = DeviceRun.run(target, executable, options.programArguments, [], capture: false, imports: imports)
         guard let ran = outcome else {
             BuildCommand.fail("sable: \(error ?? "")")
             return 1

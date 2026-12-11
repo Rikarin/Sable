@@ -209,8 +209,8 @@ incremental reparse to give the tree and diagnostics a full parse gives.
 - A token's value and whether a statement ends after it are the green
   token's (`GreenNode.value`, `isFlagged`); a string's parts are scanned
   again from its text when asked for (`Lexer.partsOf`).
-- What a member's parse read is kept by the index of its first token, not by
-  its node: Sable has no hashing by identity (gap 3 below, #578).
+- What a member's parse read is kept by its node, by identity
+  (`ObjectIdentity`), as the C# keys it by reference.
 
 Where it stands (step 1): over the default corpus (6,028 files of lib/,
 tests/, examples/, benchmarks/ and tools/fuzz/), `tokens` and `tree` are
@@ -488,7 +488,8 @@ runtime profile), `--profile-generate[=<file>]` and `--profile-use
 hint at `sable explain` (`DiagnosticDocs.writeHint`). Without a file they
 build the package found from the current directory (`Packages/`: the
 manifest, `package.sb` evaluated by the SIL interpreter into its
-canonical TOML and cached in `$SABLE_HOME/manifests`, or `sable.toml`;
+canonical TOML and cached in `$SABLE_HOME/manifests` (a `sable.toml`
+was read too until #801);
 `-p`, `--bin`, `--features`, `--no-default-features`, `--all-features`,
 `--locked`, `--`, `--release`, `--profile`, `--target`, `--min-os`,
 `--sysroot`, `--runtime`, `--deny-reflection`, `--deny-unsafe`), each
@@ -527,8 +528,8 @@ packages fetched into `$SABLE_HOME/cache` or read from `vendor/`,
 `--offline` and `-q`; and `sable new`, `init`, `add`, `remove`, `update`,
 `vendor`, `publish`, `yank`, `search`, `owner`, `login` (asking for the
 token on a terminal), `logout`, `install`, `uninstall` and
-`registry serve|token`, `package.sb` edited through its syntax tree and
-`sable.toml` as text, as the C#'s are.
+`registry serve|token`, `package.sb` edited through its syntax tree, as
+the C#'s is (and `sable.toml` as text, until #801).
 
 Where it stands, on Windows x86_64 (`buildcmp.py`, kept beside
 `ircmp.py`: each program built by the C# driver and by the port at `-O0`
@@ -1212,6 +1213,24 @@ release is published, release.yml's `pin` job opens a pull request moving
 language only once it is pinned, and each release moves the pin to itself
 (CONTRIBUTING.md, "Releasing").
 
+0.12.0 (release.yml run 48497822596) is the first release made all this
+way: on each of its four platforms stage 2 and stage 3 were the same
+program, and the slice of tests passed on stage 2 (244 cases of
+`tests/compiler`, then Sable.Core, Sable.Collections and Sable.Text). Each
+`--release` stage took 490–810 s (stage 3: 619 s on Linux x64, 742 s on
+Linux arm64, 490 s on macOS, 789 s on Windows), the whole job about 47
+minutes at most. Its pin job opened the pull request that moved the pin
+(#781). 0.11.0's pin job pushed its branch but could not open the pull
+request, the repository not yet letting workflows open one: the pin was
+moved by hand.
+
+The program is the same bytes only with the same C compiler, whose code it
+is: 0.12.0's v0.12.0 source, built on Windows by the 0.12.0 it shipped
+with clang 23.1.6, is a program of other bytes (66,233,856 against
+66,531,840, every section), which built that source again to itself byte
+for byte (958 s). `bootstrap.py stages` says which C compiler it builds
+with, so that a release's log records it.
+
 The released compiler carries its own library and runtime (the C#'s as
 .NET resources, the port's as `#embed` constants). Up to 0.9.2 neither can
 be told to read the repository's instead, and against its own lib/ 0.9.2
@@ -1240,7 +1259,12 @@ Stages 2 and 3 run without it: stage 1 embeds the checkout's lib/ and
 runtime/, and builds with them.
 
 Stages 2 and 3 are compared byte for byte: two builds of one program by
-one compiler are the same bytes (#686).
+one compiler are the same bytes (#686). When they are not, `bootstrap.py`
+says where: each section, header field and load command that differs, a
+Mach-O's symbol table and debug map entry by entry, and which of the
+objects a macOS stage's debug map names differ, kept beside each stage
+as `objects/`; ci.yml uploads both programs and the first of those
+objects.
 What used to differ was the link's record of where and when it ran and of
 the names its inputs had: the link's time, the PDB's GUID and its path,
 which held the linking process's id (`hello.exe.<pid>.pdb`); the name of
@@ -1262,6 +1286,10 @@ the UUID and code signature hash: its link takes its objects from
 `.<program>.objects` beside it, where they stay for dsymutil and lldb to
 read, under names that are their places among the inputs, and runs with
 `ZERO_AR_DATE`, which writes their times as 0 (lldb checks no time of 0).
+A Linux link asks for a SHA-1 build ID (`--build-id=sha1`), a hash of
+the program alone, so that it is the same whichever clang links it: a
+distribution's adds a build ID of its own, of another hash under lld than
+under GNU ld, and LLVM's own adds none.
 A build with debug information names its source files where they are, for
 a debugger to find: it is the same bytes when built again in the same
 place, and a build without (`--release`) wherever it is built.
@@ -1620,7 +1648,11 @@ To be done after the deletion, each in its issue:
    loopback. Done in #687 with `steps`: `file`/`files` show what a
    command wrote or left, `start`, `send`, `signal`, `wait` and `end`
    drive a program in the background, and `sable dump ir --after-llvm`
-   shows the IR after clang's passes, which item 5 no longer drops.
+   shows the IR after clang's passes, which item 5 no longer drops; the
+   frame sizes of SlotLifetimesTests are read from the assembly clang
+   writes of the optimised IR (a `$ clang` step), and the backtraces,
+   with their addresses, through `stderr: grep -o`. The runner's own
+   steps and views are cases of `tests/compiler/cli/runner-tests.sb`.
 3. **Keep as cases, newly written** what guards the library's interface
    (AGENTS.md "The library's interface"): `LibrarySymbolsTests` and
    `LibrarySourceTests` as `cli/` cases of a build with
@@ -1995,6 +2027,20 @@ each statement and call (Compilation.treeOf, 1%); `Generators.yields` walks
 each body twice, once for its own binding and once for the calls to it
 (1%).
 
+A second profile (10 Dec 2026; a sampler suspending the main thread every
+20 ms and walking its stack with dbghelp, on a `release(debug: true)` build)
+had `sil checks` at about half of a warm check, the root checker a quarter
+of that. Three more fixes, each small: the root checker's four fixed points
+work a function out again only once an entry it reads (one of a function
+it names) has changed, not every function on every turn
+(`FixedPointTurns`); `templateTables` works out the protocols asked about
+once for all the runtime instances, not once for each; and `locate` takes
+where a node starts without where it ends (a walk to its last token). A
+walk of the nodes alone also no longer makes each token it passes over
+(SyntaxWalk). Six interleaved pairs of warm checks, at the same time, on a
+loaded machine: `sil checks` 55.7–66.9 s before, 52.4–59.3 s after, 2.2 to
+7.6 s less in each pair, about 5%; the diagnostics the same.
+
 So a check of `compiler/` takes about two thirds of the processor time it
 did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
 C# now deleted, so not measured again here): at the 0.69 of the cold
@@ -2117,9 +2163,10 @@ casts: in Sable a `union` of value kinds.
    ~0.2 s, so it is done once per executable and kept in
    `$SABLE_HOME/cache/compiler-identity/<hash of its path, size and time>`.
 3. **Hashing by identity**: ~170 `ReferenceEqualityComparer` uses key maps
-   and sets by object. Nothing in Sable hashes a class reference by address
-   (#578).
-4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files; #578).
+   and sets by object. Closed by Sable.Core's `ObjectIdentity` (#578): an
+   object's identity as a `Hashable` key, equal exactly when `===` is.
+4. **Weak-keyed caches** (`ConditionalWeakTable`, 15 files): closed by
+   Sable.Collections' `WeakKeyDictionary` (#578).
 5. **Surviving a crash**: 88 `catch (Exception)`, 16 in the language server,
    keep it alive after a bug in analysis. `Task.catchingPanic`
    (Sable.Diagnostics, #579) catches a panic on the calling thread; the

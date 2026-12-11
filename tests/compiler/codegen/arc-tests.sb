@@ -562,6 +562,411 @@ fn main() {
     print(p.viaGlobal(1))
     print("\(t.styles[0].b) \(t.styles[1].b)")
 }
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+// The call may write the array, so each binding holds the element as it
+// was bound, whatever the call does to the array after (#784).
+// 'outer' reads only fields of bits after the call: its slot holds the
+// element unretained ("array_get_borrowed", no destroy_addr), a copy of its
+// bits; 'handingOn' hands the whole element on, which keeps a copy:
+// "array_get" and its destroy_addr; 'tagged', whose Tag a deinit may see
+// go, the same.
+// After LLVM's passes, 'outer' copies, retains and releases nothing: the
+// fields it reads are loaded as it binds; 'handingOn''s and 'tagged''s
+// elements are copied once each, into the slot (was twice, through a buffer).
+module Test
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Length {
+    var value: F32 = 0
+    var unit: Int = 0
+}
+
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var margins: Length[3] = [Length(), Length(), Length()]
+    var list: Int[>..] = []
+}
+
+struct Tagged {
+    var a: F32 = 0
+    var margins: Length[3] = [Length(), Length(), Length()]
+    var tag: Tag? = none
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var tagged: Tagged[>..] = []
+}
+
+@inline(never)
+fn edgeSum(_ style: Style, _ k: Int) -> String {
+    return "\(style.a) \(style.b) \(style.margins[k].value) \(style.list.count)"
+}
+
+@inline(never)
+fn tagOf(_ t: Tagged) -> String {
+    return "\(t.a) \(t.margins[1].value) \(t.tag?.n ?? 0)"
+}
+
+struct Pass {
+    let tree: Tree
+
+    // Changes the element in place, then replaces it whole.
+    @inline(never)
+    fn restyle(_ i: Int) -> F32 {
+        tree.styles[i].a = 100
+        tree.styles[i].margins[2].value = 200
+        tree.styles[i] = Style(a: 300, b: 400, list: [1, 2, 3, 4, 5])
+        tree.tagged[i].margins[1].value = 600
+        tree.tagged[i] = Tagged(a: 500, tag: Tag(50 + i))
+        return 1
+    }
+
+    @inline(never)
+    fn outer(_ i: Int, _ writes: Bool) -> F32 {
+        let style = tree.styles[i]
+        var size = style.a
+        if writes {
+            size = restyle(i)
+        }
+
+        return size + style.b + style.margins[2].value
+    }
+
+    @inline(never)
+    fn handingOn(_ i: Int, _ writes: Bool) -> String {
+        let style = tree.styles[i]
+        var size = style.a
+        if writes {
+            size = restyle(i)
+        }
+
+        return "\(size) \(edgeSum(style, 2))"
+    }
+
+    @inline(never)
+    fn tagged(_ i: Int, _ writes: Bool) -> String {
+        let t = tree.tagged[i]
+        if writes {
+            _ = restyle(i)
+        }
+
+        return tagOf(t)
+    }
+}
+
+// What 'node' held, written over, holds the array it is read from, and
+// alone its mark, which goes after the next node is copied in.
+struct Node {
+    var tag: Int = 0
+    var pad: F32[2] = [0, 0]
+    var kids: Node[>..] = []
+    var mark: Tag? = none
+}
+
+@inline(never)
+fn chain(_ depth: Int) -> Node {
+    var node = Node(tag: depth)
+    for d in 0..<depth {
+        node = Node(tag: d, kids: [node], mark: Tag(100 + d))
+    }
+    return node
+}
+
+@inline(never)
+fn deepest(_ depth: Int) -> Int {
+    var node = chain(depth)
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return node.tag
+}
+@main
+fn main() {
+    print(deepest(5))
+    let t = Tree()
+    for i in 0..<4 {
+        var style = Style(a: F32(i), b: F32(i * 10))
+        style.margins[2].value = F32(i + 7)
+        style.list = [i, i]
+        t.styles.append(style)
+        var tagged = Tagged(a: F32(i), tag: Tag(i))
+        tagged.margins[1].value = F32(i * 3)
+        t.tagged.append(tagged)
+    }
+    let p = Pass(tree: t)
+    print(p.outer(0, false))
+    print(p.outer(1, true))
+    print(p.handingOn(2, false))
+    print(p.handingOn(3, true))
+    print(p.tagged(0, false))
+    print(p.tagged(2, true))
+    print("\(t.styles[1].a) \(t.styles[3].list.count) \(t.tagged[2].a)")
+}
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+// 'let style = tree.styles[i]', lent to a function out of line, then a
+// callback that may write the array, then a field read (#788). The element
+// is lent where the array holds it, and the fields read after the callback
+// are loaded before it: no slot, no copy ('bound', 'branched', 'heavy').
+// The callback writes the element it is given; the fields read after it
+// are as they were bound. 'wholeAfter' hands the element on after the
+// callback, so it keeps a copy, made once, straight into its slot; 'writes'
+// lends it to a function that writes the array, so keeps a copy too.
+module Test
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var c: F32 = 0
+}
+
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var list: Int[>..] = []
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var heavies: Heavy[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+var current: Tree? = none
+
+@inline(never)
+fn readA(_ style: Style) -> F32 { return style.a + style.edges[3] }
+
+@inline(never)
+fn readHeavy(_ heavy: Heavy) -> F32 { return heavy.a + F32(heavy.list.count) }
+
+@inline(never)
+fn restyle(_ style: Style, _ i: Int) -> F32 {
+    current!.styles[i] = Style(a: 70, b: 80, c: 90)
+    return style.a
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn bound(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        return a + m + style.b + style.edges[5]
+    }
+
+    @inline(never)
+    fn branched(_ i: Int, _ late: Bool) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        if late {
+            return a + m + style.c
+        }
+
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn heavy(_ i: Int) -> F32 {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return a + m + h.b
+    }
+
+    @inline(never)
+    fn wholeAfter(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = readA(style)
+        let m = tree.measure(i)
+        return a + m + readA(style) + style.b
+    }
+
+    @inline(never)
+    fn writes(_ i: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = restyle(style, i)
+        return a + style.b
+    }
+}
+
+@main
+fn main() {
+    let t = Tree()
+    current = t
+    for i in 0..<6 {
+        var style = Style(a: F32(i), b: F32(i * 10), c: F32(i * 100))
+        style.edges[3] = F32(i + 1)
+        style.edges[5] = F32(i + 2)
+        t.styles.append(style)
+        t.heavies.append(Heavy(a: F32(i), b: F32(i * 10), list: [i]))
+    }
+
+    // The callback writes the element bound, and the heavy one beside it.
+    t.measure = { i in
+        current!.styles[i] = Style(a: 1000, b: 2000, c: 3000)
+        current!.heavies[i] = Heavy(a: 1000, b: 2000, list: [1, 2, 3])
+        return 0.5
+    }
+    let p = Pass(tree: t)
+    print(p.bound(1))
+    print(p.branched(2, true))
+    print(p.branched(3, false))
+    print(p.heavy(4))
+    print(p.wholeAfter(5))
+    print(p.writes(0))
+    print("\(t.styles[1].b) \(t.styles[5].a) \(t.styles[0].b) \(t.heavies[4].list.count)")
+    current = none
+}
+//=== an-element-copied-over-a-value-of-any-layout-is-copied-once-and-what-it-held-let-go-of-after
+// 'node = node.kids[0]' writes an element over the value that holds the
+// array it is read from, and alone a mark that goes then: what the slot
+// held is let go of after the element is copied in (#784). Each node has a
+// part the counted references' walk declines: weak and unowned ones, an enum's
+// payload, an inline array of strings, seventeen references, a deinit of
+// its own (which sees what it destroys whole). The marks go deepest last,
+// and each walk ends at the deepest node.
+module Test
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+union Hold {
+    Empty
+    Held(tag: Tag)
+}
+
+struct WeakNode {
+    var pad: F32[2] = [0, 0]
+    weak var owner: Tag? = none
+    unowned var keeper: Tag
+    var kids: WeakNode[>..] = []
+    var mark: Tag? = none
+}
+
+struct HoldNode {
+    var pad: F32[2] = [0, 0]
+    var hold: Hold = .Empty
+    var kids: HoldNode[>..] = []
+}
+
+struct NamedNode {
+    var names: String[4] = ["", "", "", ""]
+    var kids: NamedNode[>..] = []
+    var mark: Tag? = none
+}
+
+struct ManyNode {
+    var pad: F32[2] = [0, 0]
+    var t0: Tag? = none
+    var t1: Tag? = none
+    var t2: Tag? = none
+    var t3: Tag? = none
+    var t4: Tag? = none
+    var t5: Tag? = none
+    var t6: Tag? = none
+    var t7: Tag? = none
+    var t8: Tag? = none
+    var t9: Tag? = none
+    var t10: Tag? = none
+    var t11: Tag? = none
+    var t12: Tag? = none
+    var t13: Tag? = none
+    var t14: Tag? = none
+    var t15: Tag? = none
+    var kids: ManyNode[>..] = []
+}
+
+struct DroppedNode {
+    var n: Int = 0
+    var pad: F32[2] = [0, 0]
+    var kids: DroppedNode[>..] = []
+    deinit { print("drop \(n)") }
+}
+
+@inline(never)
+fn droppedWalk(_ depth: Int) -> Int {
+    var node = DroppedNode(n: depth)
+    for d in 0..<depth {
+        node = DroppedNode(n: 700 + d, kids: [node])
+    }
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return node.n
+}
+
+@inline(never)
+fn weakWalk(_ owner: Tag, _ depth: Int) -> String {
+    var node = WeakNode(pad: [F32(depth), 0], owner: owner, keeper: owner)
+    for d in 0..<depth {
+        node = WeakNode(pad: [F32(d), 0], owner: owner, keeper: owner, kids: [node], mark: Tag(200 + d))
+    }
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return "\(node.pad[0]) \(node.owner?.n ?? -1) \(node.keeper.n)"
+}
+
+@inline(never)
+fn holdWalk(_ depth: Int) -> String {
+    var node = HoldNode(pad: [F32(depth), 0])
+    for d in 0..<depth {
+        node = HoldNode(pad: [F32(d), 0], hold: .Held(tag: Tag(300 + d)), kids: [node])
+    }
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return "\(node.pad[0])"
+}
+
+@inline(never)
+fn namedWalk(_ depth: Int) -> String {
+    var node = NamedNode(names: ["deep", "est", "\(depth)", "!"])
+    for d in 0..<depth {
+        node = NamedNode(names: ["n\(d)", "a", "b", "c"], kids: [node], mark: Tag(400 + d))
+    }
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return "\(node.names[0])\(node.names[1]) \(node.names[2])"
+}
+
+@inline(never)
+fn manyWalk(_ depth: Int) -> String {
+    var node = ManyNode(pad: [F32(depth), 0])
+    for d in 0..<depth {
+        var made = ManyNode(pad: [F32(d), 0], kids: [node])
+        made.t0 = Tag(500 + d)
+        made.t15 = Tag(600 + d)
+        node = made
+    }
+    while !node.kids.isEmpty {
+        node = node.kids[0]
+    }
+    return "\(node.pad[0])"
+}
+@main
+fn main() {
+    let owner = Tag(1)
+    print(weakWalk(owner, 3))
+    print(holdWalk(3))
+    print(namedWalk(3))
+    print(manyWalk(3))
+    print(droppedWalk(2))
+    print("end")
+}
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures
 // Was 1007: 'above' copied the mesh, its array and its tag, into its closure
 // each call.
@@ -1630,7 +2035,7 @@ fn main() {
 //=== an-element-is-borrowed-across-a-call-that-cannot-write-its-array-and-copied-cheaply-where-one-can-in-optimised-ir
 //@ source: an-element-is-borrowed-across-a-call-that-cannot-write-its-array-and-copied-cheaply-where-one-can
 //@ run: dump ir -O --function Test.restyled
-//@ view: grep call i1 @sable\.quiet\(
+//@ view: grep -c call i1 @sable\.quiet\(
 //=== an-element-of-an-object-in-a-structs-let-is-borrowed-across-a-call-that-touches-no-object-in-optimised-sil
 //@ source: an-element-of-an-object-in-a-structs-let-is-borrowed-across-a-call-that-touches-no-object
 //@ run: dump sil -O --function Test.Pass.viaPure --function Test.viaLocal --function Test.Pass.plainPure --function Test.plainLocal --function Test.Pass.viaWrite --function Test.Pass.viaGlobal
@@ -1639,6 +2044,30 @@ fn main() {
 //@ source: an-element-of-an-object-in-a-structs-let-is-borrowed-across-a-call-that-touches-no-object
 //@ run: dump ir -O --function Test.Pass.plainPure --function Test.plainLocal
 //@ view: grep ^define|llvm\.memmove|llvm\.memcpy
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-in-optimised-sil
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump sil -O --function Test.Pass.outer --function Test.Pass.handingOn --function Test.Pass.tagged
+//@ view: grep ^sil @|alloc_stack|"array_get_borrowed"|"array_get"|destroy_|copy_value
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-in-optimised-ir
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump ir -O --after-llvm --function Test.Pass.outer
+//@ view: grep -o ^define[^(]*|llvm\.mem(?:move|cpy)\.p0|@sable_retains|@sable_release\w*
+//=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read-copied-once
+//@ source: an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
+//@ run: dump ir -O --after-llvm --function Test.Pass.handingOn --function Test.Pass.tagged
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-in-optimised-sil
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump sil -O --function Test.Pass.bound --function Test.Pass.branched --function Test.Pass.heavy --function Test.Pass.wholeAfter --function Test.Pass.writes
+//@ view: grep ^sil @|alloc_stack|"array_get_borrowed"|"array_get"|end_borrow|destroy_|copy_value|struct_extract %\d+, #[bc]
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-in-optimised-ir
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump ir -O --after-llvm --function Test.Pass.bound --function Test.Pass.branched --function Test.Pass.heavy
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it-copied-once
+//@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
+//@ run: dump ir -O --function Test.Pass.wholeAfter --function Test.Pass.writes
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures-in-optimised-sil-contexts
 //@ source: a-closure-made-in-the-frame-retains-nothing-it-captures
 //@ run: dump sil -O
@@ -2179,7 +2608,7 @@ fn main() {
 // 'let style = tree.styles[i]' of a struct with an inline array (#643):
 // handed on by address and read by field, it is read in the array, not
 // copied whole into the binding's slot. Written before its last read, it
-// keeps its copy.
+// keeps its copy, of its bits, in a slot that holds it unmanaged (#784).
 module Test
 // 416 bytes of plain data.
 struct Style {

@@ -1,0 +1,549 @@
+module Sable.Text
+
+/// Text encoded in a legacy code page, a scalar or a string at a time, as
+/// the WHATWG Encoding Standard's encoders write it: the first pointer of a
+/// code point the index has more than one of, but Shift_JIS's that are not
+/// NEC's selection of IBM's and Big5's that are not Hong Kong's; GBK's euro
+/// is 0x80; ISO-2022-JP's escapes switch to JIS X 0208 and Roman as a
+/// scalar needs, and `finish` returns it to ASCII.
+///
+/// ```sable
+/// var encoder = CodePageEncoder(.Iso2022Jp)
+/// var bytes: U8[>..] = []
+/// for scalar in "a日" {
+///     assert(encoder.encode(scalar, into: &bytes))
+/// }
+///
+/// encoder.finish(into: &bytes)
+/// assert(bytes == [0x61, 0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42])
+/// assert(!encoder.encode('😀', into: &bytes))
+/// ```
+public struct CodePageEncoder {
+    /// The code page it writes.
+    public let page: CodePage
+
+    // The page's kind of encoder, of a code point and of a text
+    // (encodeShiftJis and the rest), which name that kind's index and no
+    // other's.
+    package let scalarRunner: (inout CodePageEncoder, Int, inout U8[>..]) -> Bool
+    package let textRunner: (inout CodePageEncoder, String, inout U8[>..], Int) -> Bool
+
+    // The bytes of each code point below U+10000 by the encoder's rules
+    // (shiftJisInverse and the rest), once a scalar wants them.
+    var inverse: U16[>..]
+
+    // Big5's entries (big5Entries), for a code point past U+FFFF.
+    var entries: Int[>..]
+
+    // A single-byte code page's byte of each code point it has past ASCII
+    // (singleByteSlots), once a scalar wants them.
+    var slots: U32[>..]
+
+    // ISO-2022-JP: ASCII, Roman or JIS X 0208 (encodeJis0208).
+    var state: Int
+
+    /// An encoder of the code page, at the start of its text.
+    @inline(always)
+    public init(_ page: CodePage) {
+        self.init(page, scalarRunner: codePageScalarEncoder(page), textRunner: codePageTextEncoder(page))
+    }
+
+    /// An encoder of the code page by its kind's encoders, which a
+    /// CodePageEncoding of Sable.IO keeps rather than an encoder.
+    package init(_ page: CodePage, scalarRunner: @escaping (inout CodePageEncoder, Int, inout U8[>..]) -> Bool, textRunner: @escaping (inout CodePageEncoder, String, inout U8[>..], Int) -> Bool) {
+        self.page = page
+        self.scalarRunner = scalarRunner
+        self.textRunner = textRunner
+        self.inverse = []
+        self.entries = []
+        self.slots = []
+        self.state = isoAscii
+    }
+
+    /// Adds the bytes of the scalar to the bytes; false when the code page
+    /// has none for it, which adds none but perhaps an ISO-2022-JP escape
+    /// back to ASCII. U+000E, U+000F and U+001B have none in ISO-2022-JP,
+    /// whose escapes they would make.
+    public mutating fn encode(_ scalar: Char, into bytes: inout U8[>..]) -> Bool {
+        let runner = self.scalarRunner
+        return runner(&self, scalar.codePoint, &bytes)
+    }
+
+    /// Adds the bytes of the text to the bytes, as `encode` of each scalar
+    /// would: each scalar the code page has none for as the replacement,
+    /// which must be ASCII, or, with none, stops there and is false, the
+    /// bytes of the scalars before it added. What `codePageBytes` and an
+    /// EncodingWriter write with: a string read whole rather than a scalar
+    /// at a time, ASCII copied as it is.
+    ///
+    /// ```sable
+    /// var encoder = CodePageEncoder(.EucKr)
+    /// var bytes: U8[>..] = []
+    /// assert(encoder.encode("한글 ok", into: &bytes))
+    /// assert(bytes == [0xC7, 0xD1, 0xB1, 0xDB, 0x20, 0x6F, 0x6B])
+    /// bytes = []
+    /// assert(encoder.encode("a😀b", into: &bytes, replacement: 0x3F))
+    /// assert(bytes == [0x61, 0x3F, 0x62])
+    /// assert(!encoder.encode("😀", into: &bytes))
+    /// ```
+    public mutating fn encode(_ text: String, into bytes: inout U8[>..], replacement: U8? = none) -> Bool {
+        var substitute = -1
+        if let byte = replacement {
+            precondition(byte < 0x80, "a code page's replacement must be ASCII")
+            substitute = Int(byte)
+        }
+
+        let runner = self.textRunner
+        return runner(&self, text, &bytes, substitute)
+    }
+
+    /// Adds what ends the text to the bytes: ISO-2022-JP's escape back to
+    /// ASCII if it is not there; nothing in any other code page.
+    public mutating fn finish(into bytes: inout U8[>..]) {
+        if state != isoAscii {
+            state = isoAscii
+            escape(0x28, 0x42, &bytes)
+        }
+    }
+
+    /// The kind's encoding of the code point, added to the bytes.
+    @inline(always)
+    mutating fn encodeCode(_ code: Int, _ bytes: inout U8[>..], _ kind: Int) -> Bool {
+        if code < 0x80 && kind != iso2022JpKind {
+            bytes.append(U8(code))
+            return true
+        }
+
+        if kind == singleByteKind {
+            return singleByte(code, &bytes)
+        } else if kind == gb18030Kind {
+            return gb18030(code, &bytes)
+        } else if kind == big5Kind {
+            return big5(code, &bytes)
+        } else if kind == eucJpKind {
+            return eucJp(code, &bytes)
+        } else if kind == iso2022JpKind {
+            return iso2022Jp(code, &bytes)
+        } else if kind == shiftJisKind {
+            return shiftJis(code, &bytes)
+        }
+
+        return eucKr(code, &bytes)
+    }
+
+    /// The kind's encoding of the text, added to the bytes: runs of ASCII
+    /// copied at once, and each other scalar read from its UTF-8 in place.
+    @inline(always)
+    mutating fn encodeText(_ text: String, _ bytes: inout U8[>..], _ replacement: Int, _ kind: Int) -> Bool {
+        let count = text.utf8Count
+        bytes.reserveCapacity(bytes.count + encodedCapacity(text, kind))
+        var i = 0
+        while i < count {
+            let word = text.utf8Window(i)
+            if kind != iso2022JpKind && (word & 0x80) == 0 {
+                let high = word & 0x8080_8080_8080_8080
+                var run = high == 0 ? 8 : high.trailingZeroCount / 8
+                if run > count - i {
+                    run = count - i
+                }
+
+                bytes.append(utf8: text, from: i, to: i + run)
+                i += run
+                continue
+            }
+
+            let lead = Int(word & 0xFF)
+            var code = lead
+            var length = 1
+            if lead >= 0xF0 {
+                code = (lead & 0x07) << 18 | Int(word >> 8 & 0x3F) << 12 | Int(word >> 16 & 0x3F) << 6 | Int(word >> 24 & 0x3F)
+                length = 4
+            } else if lead >= 0xE0 {
+                code = (lead & 0x0F) << 12 | Int(word >> 8 & 0x3F) << 6 | Int(word >> 16 & 0x3F)
+                length = 3
+            } else if lead >= 0xC0 {
+                code = (lead & 0x1F) << 6 | Int(word >> 8 & 0x3F)
+                length = 2
+            }
+
+            if !encodeCode(code, &bytes, kind) {
+                if replacement < 0 {
+                    return false
+                }
+
+                _ = encodeCode(replacement, &bytes, kind)
+            }
+
+            i += length
+        }
+
+        return true
+    }
+
+    /// The two bytes of the code point by the kind's inverse, the first
+    /// the high one, or the one byte below 0x100, or 0 for none.
+    @inline(always)
+    mutating fn pair(_ code: Int, _ kind: Int) -> Int {
+        if code > 0xFFFF {
+            return 0
+        }
+
+        if inverse.isEmpty {
+            inverse = codePageKindInverse(kind)
+        }
+
+        return Int(inverse[code])
+    }
+
+    /// The two bytes, the first the high one, or the one below 0x100,
+    /// added to the bytes.
+    @inline(always)
+    fn appendPair(_ pair: Int, _ bytes: inout U8[>..]) {
+        if pair >= 0x100 {
+            bytes.append(U8(pair >> 8))
+        }
+
+        bytes.append(U8(pair & 0xFF))
+    }
+
+    /// Where those of the code point start in Big5's entries: the place
+    /// of the first at or past it.
+    fn firstEntry(_ code: Int) -> Int {
+        let key = code << 16
+        var low = 0
+        var high = entries.count
+        while low < high {
+            let middle = (low + high) >> 1
+            if entries[middle] < key {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    @inline(always)
+    mutating fn singleByte(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        if slots.isEmpty {
+            slots = singleByteSlots(Int(page as U8))
+        }
+
+        var slot = singleByteSlot(code)
+        while true {
+            let entry = Int(slots[slot])
+            if entry == 0 {
+                return false
+            }
+
+            if entry >> 8 == code {
+                bytes.append(U8(0x80 + (entry & 0x7F)))
+                return true
+            }
+
+            slot = (slot + 1) & 0xFF
+        }
+    }
+
+    @inline(always)
+    mutating fn gb18030(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        // The inverse has gb18030's own cases (invertCodePageIndex).
+        if code == 0x20AC && page == .Gbk {
+            bytes.append(0x80)
+            return true
+        }
+
+        let pair = self.pair(code, gb18030Kind)
+        if pair != 0 {
+            appendPair(pair, &bytes)
+            return true
+        }
+
+        if page == .Gbk || code == 0xE5E5 {
+            return false
+        }
+
+        let four = gb18030RangesPointer(code)
+        bytes.append(U8(four / 12600 + 0x81))
+        bytes.append(U8(four % 12600 / 1260 + 0x30))
+        bytes.append(U8(four % 1260 / 10 + 0x81))
+        bytes.append(U8(four % 10 + 0x30))
+        return true
+    }
+
+    @inline(always)
+    mutating fn big5(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        if code <= 0xFFFF {
+            let pair = self.pair(code, big5Kind)
+            if pair == 0 {
+                return false
+            }
+
+            appendPair(pair, &bytes)
+            return true
+        }
+
+        // Past U+FFFF, the first pointer that is not Hong Kong's, below 0xA1
+        // 0x40.
+        if entries.isEmpty {
+            entries = big5Entries()
+        }
+
+        var at = firstEntry(code)
+        while at < entries.count && entries[at] >> 16 == code {
+            let pointer = entries[at] & 0xFFFF
+            if pointer >= big5FirstPointer {
+                appendPair(pointerBytes(pointer, big5Kind), &bytes)
+                return true
+            }
+
+            at += 1
+        }
+
+        return false
+    }
+
+    @inline(always)
+    mutating fn eucJp(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        // The inverse has EUC-JP's own cases (invertCodePageIndex).
+        let pair = self.pair(code, eucJpKind)
+        if pair == 0 {
+            return false
+        }
+
+        appendPair(pair, &bytes)
+        return true
+    }
+
+    mutating fn iso2022Jp(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        while true {
+            if state != encodeJis0208 && (code == 0x0E || code == 0x0F || code == 0x1B) {
+                return false
+            }
+
+            if state == isoAscii && code < 0x80 {
+                bytes.append(U8(code))
+                return true
+            }
+
+            if state == isoRoman && ((code < 0x80 && code != 0x5C && code != 0x7E) || code == 0xA5 || code == 0x203E) {
+                bytes.append(code < 0x80 ? U8(code) : code == 0xA5 ? 0x5C : 0x7E)
+                return true
+            }
+
+            if code < 0x80 {
+                state = isoAscii
+                escape(0x28, 0x42, &bytes)
+                continue
+            }
+
+            if code == 0xA5 || code == 0x203E {
+                state = isoRoman
+                escape(0x28, 0x4A, &bytes)
+                continue
+            }
+
+            var wanted = code == 0x2212 ? 0xFF0D : code
+            if wanted >= 0xFF61 && wanted <= 0xFF9F {
+                wanted = fullwidthKatakana(wanted)
+            }
+
+            let pair = self.pair(wanted, iso2022JpKind)
+            if pair == 0 {
+                if state == encodeJis0208 {
+                    state = isoAscii
+                    escape(0x28, 0x42, &bytes)
+                }
+
+                return false
+            }
+
+            if state != encodeJis0208 {
+                state = encodeJis0208
+                escape(0x24, 0x42, &bytes)
+            }
+
+            // EUC-JP's bytes, each less 0x80.
+            appendPair(pair - 0x8080, &bytes)
+            return true
+        }
+    }
+
+    /// An escape sequence, ESC and the two bytes, added to the bytes.
+    fn escape(_ first: U8, _ second: U8, _ bytes: inout U8[>..]) {
+        bytes.append(0x1B)
+        bytes.append(first)
+        bytes.append(second)
+    }
+
+    @inline(always)
+    mutating fn shiftJis(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        // The inverse has Shift_JIS's own cases (invertCodePageIndex).
+        let pair = self.pair(code, shiftJisKind)
+        if pair == 0 {
+            return false
+        }
+
+        appendPair(pair, &bytes)
+        return true
+    }
+
+    @inline(always)
+    mutating fn eucKr(_ code: Int, _ bytes: inout U8[>..]) -> Bool {
+        let pair = self.pair(code, eucKrKind)
+        if pair == 0 {
+            return false
+        }
+
+        appendPair(pair, &bytes)
+        return true
+    }
+}
+
+// ISO-2022-JP's encoder state past ASCII and Roman (isoAscii, isoRoman).
+const encodeJis0208 = 2
+
+/// The code page's kind of encoder of a code point. Always inlined, so
+/// that a page named where an encoder is made picks one here, and a program
+/// has that kind's index alone.
+@inline(always)
+fn codePageScalarEncoder(_ page: CodePage) -> (inout CodePageEncoder, Int, inout U8[>..]) -> Bool {
+    return match page {
+        case .ShiftJis      => encodeShiftJisScalar
+        case .EucJp         => encodeEucJpScalar
+        case .Iso2022Jp     => encodeIso2022JpScalar
+        case .Gbk, .Gb18030 => encodeGb18030Scalar
+        case .Big5          => encodeBig5Scalar
+        case .EucKr         => encodeEucKrScalar
+        case _              => encodeSingleByteScalar
+    }
+}
+
+/// The code page's kind of encoder of a text, as codePageScalarEncoder.
+@inline(always)
+fn codePageTextEncoder(_ page: CodePage) -> (inout CodePageEncoder, String, inout U8[>..], Int) -> Bool {
+    return match page {
+        case .ShiftJis      => encodeShiftJisText
+        case .EucJp         => encodeEucJpText
+        case .Iso2022Jp     => encodeIso2022JpText
+        case .Gbk, .Gb18030 => encodeGb18030Text
+        case .Big5          => encodeBig5Text
+        case .EucKr         => encodeEucKrText
+        case _              => encodeSingleByteText
+    }
+}
+
+fn encodeSingleByteScalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, singleByteKind)
+}
+
+fn encodeShiftJisScalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, shiftJisKind)
+}
+
+fn encodeEucJpScalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, eucJpKind)
+}
+
+fn encodeIso2022JpScalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, iso2022JpKind)
+}
+
+fn encodeGb18030Scalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, gb18030Kind)
+}
+
+fn encodeBig5Scalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, big5Kind)
+}
+
+fn encodeEucKrScalar(_ encoder: inout CodePageEncoder, _ code: Int, _ bytes: inout U8[>..]) -> Bool {
+    return encoder.encodeCode(code, &bytes, eucKrKind)
+}
+
+fn encodeSingleByteText(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, singleByteKind)
+}
+
+fn encodeShiftJisText(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, shiftJisKind)
+}
+
+fn encodeEucJpText(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, eucJpKind)
+}
+
+fn encodeIso2022JpText(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, iso2022JpKind)
+}
+
+fn encodeGb18030Text(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, gb18030Kind)
+}
+
+fn encodeBig5Text(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, big5Kind)
+}
+
+fn encodeEucKrText(_ encoder: inout CodePageEncoder, _ text: String, _ bytes: inout U8[>..], _ replacement: Int) -> Bool {
+    return encoder.encodeText(text, &bytes, replacement, eucKrKind)
+}
+
+/// The inverse the kind's encoder writes by.
+@inline(always)
+fn codePageKindInverse(_ kind: Int) -> U16[>..] {
+    if kind == shiftJisKind {
+        return shiftJisInverse()
+    } else if kind == gb18030Kind {
+        return gb18030Inverse()
+    } else if kind == big5Kind {
+        return big5Inverse()
+    } else if kind == eucKrKind {
+        return eucKrInverse()
+    }
+
+    return eucJpInverse()
+}
+
+/// How many bytes the text takes in the kind's code page when it has each
+/// scalar: a byte for each in a single-byte code page; in the others a byte
+/// for each in ASCII and two for each of three bytes of UTF-8 (East Asia's),
+/// which is the text's scalars and half its bytes past them. A text of other
+/// scalars may take more (each of two bytes of UTF-8 takes two; ISO-2022-JP
+/// adds escapes; gb18030 writes four bytes for some), and grows as it must.
+@inline(always)
+fn encodedCapacity(_ text: String, _ kind: Int) -> Int {
+    let scalars = text.count
+    if kind == singleByteKind {
+        return scalars
+    }
+
+    return scalars + (text.utf8Count - scalars + 1) / 2
+}
+
+/// The two bytes gb18030 writes a Private Use code point from U+E78D to
+/// U+E864 as, by its encoder's table, or 0 for one it has none for.
+fn gb18030PrivateUse(_ code: Int) -> Int {
+    return match code {
+        case 0xE78D => 0xA6D9
+        case 0xE78E => 0xA6DA
+        case 0xE78F => 0xA6DB
+        case 0xE790 => 0xA6DC
+        case 0xE791 => 0xA6DD
+        case 0xE792 => 0xA6DE
+        case 0xE793 => 0xA6DF
+        case 0xE794 => 0xA6EC
+        case 0xE795 => 0xA6ED
+        case 0xE796 => 0xA6F3
+        case 0xE81E => 0xFE59
+        case 0xE826 => 0xFE61
+        case 0xE82B => 0xFE66
+        case 0xE82C => 0xFE67
+        case 0xE832 => 0xFE6D
+        case 0xE843 => 0xFE7E
+        case 0xE854 => 0xFE90
+        case 0xE864 => 0xFEA0
+        case _      => 0
+    }
+}

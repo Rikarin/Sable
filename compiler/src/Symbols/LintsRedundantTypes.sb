@@ -1,0 +1,1013 @@
+module Compiler.Symbols
+
+// The 'redundant_types' lint (#795): a type written where the program would
+// infer the same one. Each place it reports is tested the way the issue
+// asks: the member it is in is bound again, speculatively, with the type
+// taken out, and reported only where the two bound bodies are the same.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// One way of taking a written type out: the text it deletes, and what the
+/// report and its fix say.
+struct RedundantTypeEdit {
+    let deletions: TextSpan[>..]
+    let message: String
+    let title: String
+}
+
+/// A place a type may be written for nothing: where it is reported, the
+/// member it is bound in, and the edits that would take it out, the most
+/// taken first.
+struct RedundantTypeSpot {
+    let node: SyntaxNode
+    let member: SyntaxNode
+    let rank: Int
+    let edits: RedundantTypeEdit[>..]
+}
+
+/// What one trial binds: a member, with its spots, and for each the index
+/// of the edit tried, or -1 for a spot left as written.
+struct RedundantTypeTrial {
+    let member: SyntaxNode
+    let spots: RedundantTypeSpot[>..]
+    let chosen: Int[>..]
+}
+
+/// 'redundant_types': a type written where it would be inferred, the same,
+/// without it.
+///
+/// - A closure's parameter and result types, where what it is passed to
+///   gives them: '{ (a: Int, b: Int) -> Bool in ... }' is '{ a, b in ... }'.
+/// - A local's annotation that repeats its initial value's type, 'let p:
+///   Parser = Parser(text)', a literal's own among them, 'let n: Int = 0'.
+/// - Generic arguments inference gives: 'Set<String>(["a"])'.
+/// - An 'as' to the type the value has.
+/// - '.Some(x)' where an optional is wanted, which 'x' becomes anyway.
+/// - A type named before a member the context finds: 'Color.red' where a
+///   Color is wanted is '.red'.
+///
+/// Each is tested by taking the type out and binding the member again: it
+/// is reported only where nothing changes, so not where the type picks an
+/// overload, binds a type parameter, converts, or is all the context there
+/// is. A parameter written 'inout' or with an attribute keeps its type. A
+/// stored property's annotation is the property's declared type, part of
+/// its declaration, and is not looked at; nor is anything in an initial
+/// value or an expression body whose type is inferred from it, which
+/// binding the member alone again could not test.
+final class RedundantTypesLint: Lint {
+    init() { }
+
+    public override var name: String => "redundant_types"
+    public override var code: ErrorCode => .LNT_RedundantTypes
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a type written where it would be inferred the same without it"
+
+    public override fn check(_ context: LintContext) {
+        let spots = RedundantTypesLint.spotsIn(context)
+        if spots.isEmpty {
+            return
+        }
+
+        for (spot, edit) in RedundantTypesLint.verified(context, spots) {
+            var changes: TextChange[>..] = []
+            for deletion in edit.deletions {
+                changes.append(TextChange(deletion, ""))
+            }
+
+            context.report(spot.node, edit.message, LintContext.fix(edit.title, changes))
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Where a type may be written for nothing
+    // -----------------------------------------------------------------------
+
+    static fn spotsIn(_ context: LintContext) -> RedundantTypeSpot[>..] {
+        var spots: RedundantTypeSpot[>..] = []
+        for node in context.tree.root.descendantNodes() {
+            var found: (rank: Int, edits: RedundantTypeEdit[>..])? = none
+            if let statement = LocalDeclarationStatementSyntax.cast(node) {
+                found = RedundantTypesLint.localAnnotation(context, statement)
+            } else if BraceClosureExpressionSyntax.cast(node) != none || ClosureExpressionSyntax.cast(node) != none {
+                found = RedundantTypesLint.closureTypes(node)
+            } else if let generic = GenericNameSyntax.cast(node) {
+                found = RedundantTypesLint.genericArguments(generic)
+            } else if let cast = CastExpressionSyntax.cast(node) {
+                found = RedundantTypesLint.sameTypeCast(context, cast)
+            } else if let invocation = InvocationExpressionSyntax.cast(node) {
+                found = RedundantTypesLint.optionalSome(context, invocation)
+            } else if let access = MemberAccessExpressionSyntax.cast(node) {
+                found = RedundantTypesLint.typeBeforeMember(context, access)
+            } else if let array = ArrayExpressionSyntax.cast(node) {
+                found = RedundantTypesLint.arrayOfMembers(context, array)
+            }
+
+            guard let spot = found, !spot.edits.isEmpty, let member = RedundantTypesLint.memberOf(node) else {
+                continue
+            }
+
+            // A local's report is on its type, the rest on what they say.
+            var at = node
+            if let statement = LocalDeclarationStatementSyntax.cast(node), let annotation = statement.declarator.typeAnnotation {
+                at = annotation.node
+            }
+
+            spots.append(RedundantTypeSpot(node: at, member: member, rank: spot.rank, edits: spot.edits))
+        }
+
+        return spots
+    }
+
+    /// The member a node is bound in, the outermost bindable declaration
+    /// around it; none where binding it alone again would not test the
+    /// edit: a property or constant whose type its initial value gives, a
+    /// function whose result its expression body gives.
+    static fn memberOf(_ node: SyntaxNode) -> SyntaxNode? {
+        var member: SyntaxNode? = none
+        var at = node.parent
+        while let current = at {
+            if SemanticModel.isBindableMember(current) {
+                member = current
+            }
+
+            at = current.parent
+        }
+
+        guard let found = member else {
+            return none
+        }
+
+        if let field = FieldDeclarationSyntax.cast(found), field.declarator.typeAnnotation == none {
+            return none
+        }
+
+        if let constant = ConstDeclarationSyntax.cast(found), constant.typeAnnotation == none {
+            return none
+        }
+
+        if let function = FunctionDeclarationSyntax.cast(found), function.expressionBody != none, function.returnClause == none {
+            return none
+        }
+
+        // Only what the member's bodies and initial value hold is bound
+        // again: its parameters' default values, attributes and signature
+        // are the compilation's.
+        for body in RedundantTypesLint.bodiesOf(found) {
+            if body.span.contains(node.span) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// The parts of a member a speculative model binds from its new text:
+    /// bodies, accessors, an initial value.
+    static fn bodiesOf(_ member: SyntaxNode) -> SyntaxNode[>..] {
+        var bodies: SyntaxNode[>..] = []
+        if let function = FunctionDeclarationSyntax.cast(member) {
+            if let body = function.body {
+                bodies.append(body.node)
+            }
+
+            if let expression = function.expressionBody {
+                bodies.append(expression.node)
+            }
+        } else if let initializer = InitDeclarationSyntax.cast(member) {
+            if let body = initializer.body {
+                bodies.append(body.node)
+            }
+        } else if let deinitializer = DeinitDeclarationSyntax.cast(member) {
+            bodies.append(deinitializer.body.node)
+        } else if let operatorDeclaration = OperatorDeclarationSyntax.cast(member) {
+            if let body = operatorDeclaration.body {
+                bodies.append(body.node)
+            }
+
+            if let expression = operatorDeclaration.expressionBody {
+                bodies.append(expression.node)
+            }
+        } else if let subscriptDeclaration = SubscriptDeclarationSyntax.cast(member) {
+            if let accessors = subscriptDeclaration.accessors {
+                bodies.append(accessors.node)
+            }
+
+            if let expression = subscriptDeclaration.expressionBody {
+                bodies.append(expression.node)
+            }
+        } else if let field = FieldDeclarationSyntax.cast(member) {
+            if let initializer = field.declarator.initializer {
+                bodies.append(initializer.node)
+            }
+
+            if let accessors = field.accessors {
+                bodies.append(accessors.node)
+            }
+        } else if let constant = ConstDeclarationSyntax.cast(member) {
+            bodies.append(constant.initializer.node)
+        }
+
+        return bodies
+    }
+
+    /// 'let p: Parser = Parser(text)', 'let n: Int = 0'.
+    static fn localAnnotation(_ context: LintContext, _ statement: LocalDeclarationStatementSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        let declarator = statement.declarator
+        guard statement.asyncKeyword == none, statement.usingKeyword == none, let annotation = declarator.typeAnnotation, let initializer = declarator.initializer,
+            BindingPatternSyntax.cast(declarator.pattern.node) != none else {
+            return none
+        }
+
+        let value = RedundantTypesLint.unparenthesized(initializer.value.node)
+        if !RedundantTypesLint.typesItself(value) {
+            return none
+        }
+
+        guard let declaration = context.model.getBoundNode(statement.node) as? BoundLocalDeclaration, let bound = declaration.initializer else {
+            return none
+        }
+
+        let type = declaration.local.type
+        guard let unconverted = SemanticModel.unconverted(bound) as? BoundExpression, !type.isError, unconverted.type.equals(type) else {
+            return none
+        }
+
+        let written = annotation.type.node.text
+        var message = "'\(written)' is the type of the value '\(declaration.local.name)' is given; leave it out"
+        if let literal = LiteralExpressionSyntax.cast(value) {
+            guard let own = RedundantTypesLint.defaultTypeName(literal), own == type.toDisplayString() else {
+                return none
+            }
+
+            message = "'\(written)' is the literal's own type; leave it out"
+        }
+
+        let deletion = TextSpan(from: declarator.pattern.node.span.end, to: annotation.node.span.end)
+        return (rank: 0, edits: [RedundantTypeEdit(deletions: [deletion], message: message, title: "Remove the type")])
+    }
+
+    /// Whether a value says its own type, so a local given it needs none: not
+    /// 'none', '[]', '[:]' or '.member', which take the type from the
+    /// annotation.
+    static fn typesItself(_ value: SyntaxNode) -> Bool {
+        if let literal = LiteralExpressionSyntax.cast(value) {
+            return literal.token.kind != SableKind.NoneKeyword.raw
+        }
+
+        if let array = ArrayExpressionSyntax.cast(value) {
+            return !array.elements.isEmpty
+        }
+
+        if let dictionary = DictionaryExpressionSyntax.cast(value) {
+            return !dictionary.entries.isEmpty
+        }
+
+        if ImplicitMemberAccessExpressionSyntax.cast(value) != none {
+            return false
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(value) {
+            return ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) == none
+        }
+
+        return true
+    }
+
+    /// The type a literal has where nothing asks for another.
+    static fn defaultTypeName(_ literal: LiteralExpressionSyntax) -> String? {
+        let kind = literal.token.kind
+        if kind == SableKind.IntegerLiteralToken.raw {
+            return "Int"
+        }
+
+        if kind == SableKind.FloatLiteralToken.raw {
+            return "F64"
+        }
+
+        if kind == SableKind.CharLiteralToken.raw {
+            return "Char"
+        }
+
+        if kind == SableKind.StringLiteralToken.raw || kind == SableKind.MultilineStringLiteralToken.raw || kind == SableKind.RawStringLiteralToken.raw {
+            return "String"
+        }
+
+        if kind == SableKind.TrueKeyword.raw || kind == SableKind.FalseKeyword.raw {
+            return "Bool"
+        }
+
+        return none
+    }
+
+    static fn unparenthesized(_ node: SyntaxNode) -> SyntaxNode {
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return RedundantTypesLint.unparenthesized(parenthesized.expression.node)
+        }
+
+        return node
+    }
+
+    /// '{ (a: Int, b: Int) -> Bool in ... }' and '(a: Int) => ...': the
+    /// parameters' and the result's types, together, and failing that each
+    /// alone.
+    static fn closureTypes(_ node: SyntaxNode) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        var parameters = SeparatedSyntaxList<ClosureParameterSyntax>(none)
+        var returnType: TypeSyntax? = none
+        var arrow: SyntaxToken? = none
+        var effects = false
+        var header: ClosureHeaderSyntax? = none
+        var openBrace: SyntaxToken? = none
+        if let brace = BraceClosureExpressionSyntax.cast(node) {
+            guard let written = brace.header else {
+                return none
+            }
+
+            header = written
+            openBrace = brace.openBraceToken
+            parameters = written.parameters
+            returnType = written.returnType
+            arrow = written.arrowToken
+            effects = written.asyncKeyword != none || written.throwsSpec != none
+        } else if let closure = ClosureExpressionSyntax.cast(node) {
+            let signature = closure.signature
+            parameters = signature.parameters
+            returnType = signature.returnType
+            arrow = signature.arrowToken
+            effects = signature.asyncKeyword != none || signature.throwsSpec != none
+        }
+
+        var typed: TextSpan[>..] = []
+        var kept = false
+        for parameter in parameters {
+            guard let type = parameter.type else {
+                continue
+            }
+
+            if parameter.modifierToken != none || type.node.text.contains("@") {
+                kept = true
+                continue
+            }
+
+            typed.append(TextSpan(from: parameter.identifier.span.end, to: type.node.span.end))
+        }
+
+        var result: TextSpan? = none
+        if let type = returnType, let arrowToken = arrow, let before = arrowToken.previous {
+            result = TextSpan(from: before.span.end, to: type.node.span.end)
+        }
+
+        let parameterTypes = kept ? [] : typed
+        var edits: RedundantTypeEdit[>..] = []
+        if !parameterTypes.isEmpty, let resultType = result {
+            var both = parameterTypes
+            both.append(resultType)
+            both.append(contentsOf: RedundantTypesLint.bareHeader(header, openBrace, parameters.count, effects))
+            edits.append(RedundantTypeEdit(deletions: RedundantTypesLint.merged(both), message: "the closure's parameter and result types are what its context gives it; leave them out", title: "Remove the closure's types"))
+        }
+
+        if !parameterTypes.isEmpty {
+            var alone = parameterTypes
+            if result == none {
+                alone.append(contentsOf: RedundantTypesLint.bareHeader(header, openBrace, parameters.count, effects))
+            }
+
+            edits.append(RedundantTypeEdit(deletions: RedundantTypesLint.merged(alone), message: "the closure's parameter types are what its context gives it; leave them out", title: "Remove the closure's parameter types"))
+        }
+
+        if let resultType = result {
+            var alone: TextSpan[>..] = [resultType]
+            if typed.isEmpty && !kept {
+                alone.append(contentsOf: RedundantTypesLint.bareHeader(header, openBrace, parameters.count, effects))
+            }
+
+            edits.append(RedundantTypeEdit(deletions: RedundantTypesLint.merged(alone), message: "the closure's result type is what its context gives it; leave it out", title: "Remove the closure's result type"))
+        }
+
+        return (rank: 1, edits: edits)
+    }
+
+    /// Spans in order, those that overlap or touch made one.
+    static fn merged(_ spans: TextSpan[>..]) -> TextSpan[>..] {
+        var sorted = spans
+        sorted.sort(by: { $0.start < $1.start })
+        var result: TextSpan[>..] = []
+        for span in sorted {
+            if let last = result.last, span.start <= last.end {
+                result[result.count - 1] = TextSpan(from: last.start, to: last.end.max(other: span.end))
+            } else {
+                result.append(span)
+            }
+        }
+
+        return result
+    }
+
+    /// What else goes once a brace closure's header holds nothing but
+    /// names: its parentheses, '{ (a, b) in' being '{ a, b in'; or the whole
+    /// header when it names nothing, '{ () in' being '{'.
+    static fn bareHeader(_ header: ClosureHeaderSyntax?, _ openBrace: SyntaxToken?, _ count: Int, _ effects: Bool) -> TextSpan[>..] {
+        guard let written = header, let openParen = written.openParenToken, let closeParen = written.closeParenToken, !effects else {
+            return []
+        }
+
+        if count == 0 {
+            guard let brace = openBrace else {
+                return []
+            }
+
+            return [TextSpan(from: brace.span.end, to: written.inKeyword.span.end)]
+        }
+
+        return [openParen.span, closeParen.span]
+    }
+
+    /// 'Set<String>(["a"])', 'Box<Int>.make(3)': the generic arguments of a
+    /// type or function a call names.
+    static fn genericArguments(_ generic: GenericNameSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        guard let parent = generic.node.parent else {
+            return none
+        }
+
+        var called = false
+        if let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == generic.node {
+            called = true
+        } else if let access = MemberAccessExpressionSyntax.cast(parent), access.expression.node == generic.node {
+            called = true
+        }
+
+        if !called {
+            return none
+        }
+
+        let arguments = generic.typeArgumentList.node
+        let message = "'\(arguments.text)' is what inference gives '\(generic.identifier.text)'; leave it out"
+        return (rank: 2, edits: [RedundantTypeEdit(deletions: [arguments.span], message: message, title: "Remove the generic arguments")])
+    }
+
+    /// 'x as Int' where 'x' is an Int.
+    static fn sameTypeCast(_ context: LintContext, _ cast: CastExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        // '5 as U8' gives the literal its type, whatever the context would.
+        if cast.questionOrBangToken != none || cast.uncheckedKeyword != none || Binder.isNumberLiteral(cast.expression) {
+            return none
+        }
+
+        var at = context.model.getBoundNode(cast.node)
+        var identity = false
+        while let conversion = at as? BoundConversion {
+            if conversion.syntax == cast.node && conversion.conversionKind == .Identity {
+                identity = true
+                break
+            }
+
+            at = conversion.operand
+        }
+
+        if !identity {
+            return none
+        }
+
+        let deletion = TextSpan(from: cast.expression.node.span.end, to: cast.type.node.span.end)
+        let message = "'\(cast.expression.node.text)' is of type '\(cast.type.node.text)' already; the 'as' changes nothing"
+        return (rank: 3, edits: [RedundantTypeEdit(deletions: [deletion], message: message, title: "Remove the 'as'")])
+    }
+
+    /// '.Some(x)' where an optional is wanted, which 'x' becomes anyway.
+    static fn optionalSome(_ context: LintContext, _ invocation: InvocationExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        guard let member = ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node), let name = IdentifierNameSyntax.cast(member.name.node), name.identifier.text == "Some",
+            invocation.questionToken == none, invocation.trailingClosure == none, invocation.labeledClosures.isEmpty, let list = invocation.argumentList, list.arguments.count == 1 else {
+            return none
+        }
+
+        let argument = list.arguments[0]
+        if argument.nameToken != none || argument.modifierToken != none {
+            return none
+        }
+
+        guard let conversion = context.model.getBoundNode(invocation.node) as? BoundConversion, conversion.conversionKind == .OptionalWrap else {
+            return none
+        }
+
+        let value = argument.expression.node
+        let deletions: TextSpan[>..] = [TextSpan(from: invocation.node.span.start, to: value.span.start), TextSpan(from: value.span.end, to: invocation.node.span.end)]
+        let message = "'\(value.text)' is made an optional where one is wanted; write it without '.Some'"
+        return (rank: 4, edits: [RedundantTypeEdit(deletions: deletions, message: message, title: "Remove '.Some'")])
+    }
+
+    /// 'Color.red' or 'Shape.circle(r)' where a Color or a Shape is wanted:
+    /// '.red', '.circle(r)'.
+    static fn typeBeforeMember(_ context: LintContext, _ access: MemberAccessExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        guard let found = RedundantTypesLint.memberValue(context, access), RedundantTypesLint.wantsAType(found.value) else {
+            return none
+        }
+
+        let written = found.written
+
+        let message = "'\(written.text)' is the type the context wants; write '.\(access.name.node.text)'"
+        return (rank: 5, edits: [RedundantTypeEdit(deletions: [written.span], message: message, title: "Remove '\(written.text)'")])
+    }
+
+    /// '[Color.Red, Color.Green]' where Colors are wanted: the elements
+    /// together, '[.Red, .Green]', or none of them, as one left with its
+    /// type would be the only one to say what the array holds.
+    static fn arrayOfMembers(_ context: LintContext, _ array: ArrayExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        var deletions: TextSpan[>..] = []
+        for element in array.elements {
+            var callee = element.node
+            if let invocation = InvocationExpressionSyntax.cast(callee) {
+                callee = invocation.expression.node
+            }
+
+            guard let access = MemberAccessExpressionSyntax.cast(callee), let found = RedundantTypesLint.memberValue(context, access), found.value == element.node else {
+                continue
+            }
+
+            deletions.append(found.written.span)
+        }
+
+        if deletions.isEmpty {
+            return none
+        }
+
+        let message = "the type of the elements is the type the context wants; write each as '.member'"
+        return (rank: 5, edits: [RedundantTypeEdit(deletions: deletions, message: message, title: "Remove the elements' type")])
+    }
+
+    /// 'Color.Red' or 'Shape.Circle(r)', a member of a type named before it
+    /// that is a value of that type: the value (the call, where the member
+    /// is called) and the type's name.
+    static fn memberValue(_ context: LintContext, _ access: MemberAccessExpressionSyntax) -> (value: SyntaxNode, written: SyntaxNode)? {
+        if access.operatorToken.kind != SableKind.DotToken.raw || IdentifierNameSyntax.cast(access.name.node) == none || !RedundantTypesLint.isTypeName(access.expression.node) {
+            return none
+        }
+
+        guard let base = context.model.getBoundNode(access.expression.node), let typeExpression = SemanticModel.unconverted(base) as? BoundTypeExpression,
+            let type = typeExpression.referencedType as? NamedTypeSymbol else {
+            return none
+        }
+
+        var value = access.node
+        if let parent = value.parent, let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == access.node {
+            value = parent
+        }
+
+        guard let bound = context.model.getBoundNode(value), let expression = SemanticModel.unconverted(bound) as? BoundExpression, expression.type.equals(type) else {
+            return none
+        }
+
+        return (value: value, written: access.expression.node)
+    }
+
+    /// Whether a value stands where a type is wanted of it, so that
+    /// '.member' would be looked up there: an argument, a returned or thrown
+    /// value, a value assigned or given to a local or property with a type,
+    /// a branch of '?:', an operand of '==' or '!='. Not an element of an
+    /// array or dictionary literal (arrayOfMembers), an operand of any
+    /// other operator ('(.max - n) / 10' reads as nothing), the start of a
+    /// longer chain, a statement of its own, or a local's value with no
+    /// type written.
+    static fn wantsAType(_ value: SyntaxNode) -> Bool {
+        var at = value
+        while let parent = at.parent, ParenthesizedExpressionSyntax.cast(parent) != none {
+            at = parent
+        }
+
+        // Lists are nodes: an element's parent is its list.
+        var parent = at.parent
+        while let list = parent, list.isList {
+            parent = list.parent
+        }
+
+        guard let above = parent else {
+            return false
+        }
+
+        if ExpressionStatementSyntax.cast(above) != none || MemberAccessExpressionSyntax.cast(above) != none || InvocationExpressionSyntax.cast(above) != none
+            || ElementAccessExpressionSyntax.cast(above) != none || PrefixUnaryExpressionSyntax.cast(above) != none || PostfixUnaryExpressionSyntax.cast(above) != none
+            || RangeExpressionSyntax.cast(above) != none || CastExpressionSyntax.cast(above) != none || TypeTestExpressionSyntax.cast(above) != none
+            || ArrayExpressionSyntax.cast(above) != none || DictionaryExpressionSyntax.cast(above) != none || KeyValuePairSyntax.cast(above) != none {
+            return false
+        }
+
+        if let binary = BinaryExpressionSyntax.cast(above) {
+            let kind = binary.operatorToken.kind
+            return kind == SableKind.EqualsEqualsToken.raw || kind == SableKind.BangEqualsToken.raw
+        }
+
+        if let assignment = AssignmentExpressionSyntax.cast(above) {
+            return assignment.operatorToken.kind == SableKind.EqualsToken.raw && assignment.right.node == at
+        }
+
+        if let conditional = ConditionalExpressionSyntax.cast(above) {
+            return conditional.condition.node != at
+        }
+
+        if let clause = EqualsValueClauseSyntax.cast(above), let declarator = clause.node.parent.flatMap({ VariableDeclaratorSyntax.cast($0) }) {
+            return declarator.typeAnnotation != none
+        }
+
+        return true
+    }
+
+    /// A name, or names joined by dots, without generic arguments: what can
+    /// name a type before a member.
+    static fn isTypeName(_ node: SyntaxNode) -> Bool {
+        if IdentifierNameSyntax.cast(node) != none {
+            return true
+        }
+
+        if let access = MemberAccessExpressionSyntax.cast(node) {
+            return access.operatorToken.kind == SableKind.DotToken.raw && IdentifierNameSyntax.cast(access.name.node) != none && RedundantTypesLint.isTypeName(access.expression.node)
+        }
+
+        return false
+    }
+
+    // -----------------------------------------------------------------------
+    // The test: the member bound again without the type
+    // -----------------------------------------------------------------------
+
+    /// The spots whose edits leave their members meaning what they meant,
+    /// each with the edit taken. A member's spots are tried together first;
+    /// where that changes something, one by one in rank order, each kept if
+    /// it changes nothing with those kept before it, so that the fixes
+    /// together change nothing either.
+    static fn verified(_ context: LintContext, _ spots: RedundantTypeSpot[>..]) -> (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[>..] {
+        // Each member's spots in rank order, then where they are.
+        var members: SyntaxNode[>..] = []
+        var byMember: Dictionary<SyntaxNode, RedundantTypeSpot[>..]> = [:]
+        for spot in spots {
+            if byMember[spot.member] == none {
+                members.append(spot.member)
+                byMember[spot.member] = []
+            }
+
+            byMember[spot.member]!.append(spot)
+        }
+
+        var trials: RedundantTypeTrial[>..] = []
+        for member in members {
+            var own = byMember[member]!
+            own.sort(by: { a, b in a.rank < b.rank || (a.rank == b.rank && a.node.span.start < b.node.span.start) })
+            trials.append(RedundantTypeTrial(member: member, spots: own, chosen: Int[>..](repeating: 0, count: own.count)))
+        }
+
+        // All of them, each by its first edit.
+        let together = RedundantTypesLint.attempt(context, trials)
+        var kept: RedundantTypeTrial[>..] = []
+        var pending: RedundantTypeTrial[>..] = []
+        for (i, trial) in trials.enumerated() {
+            if together[i] {
+                kept.append(trial)
+            } else if trial.spots.count > 1 || trial.spots[0].edits.count > 1 {
+                pending.append(RedundantTypeTrial(member: trial.member, spots: trial.spots, chosen: Int[>..](repeating: -1, count: trial.spots.count)))
+            }
+        }
+
+        // One by one: each step tries, in each member still pending, its next
+        // spot's next edit on top of what it has kept.
+        var spotAt = Int[>..](repeating: 0, count: pending.count)
+        var editAt = Int[>..](repeating: 0, count: pending.count)
+        while true {
+            var stepIndices: Int[>..] = []
+            var stepTrials: RedundantTypeTrial[>..] = []
+            for (i, trial) in pending.enumerated() {
+                if spotAt[i] >= trial.spots.count {
+                    continue
+                }
+
+                var chosen = trial.chosen
+                chosen[spotAt[i]] = editAt[i]
+                stepIndices.append(i)
+                stepTrials.append(RedundantTypeTrial(member: trial.member, spots: trial.spots, chosen: chosen))
+            }
+
+            if stepIndices.isEmpty {
+                break
+            }
+
+            let passed = RedundantTypesLint.attempt(context, stepTrials)
+            for (j, i) in stepIndices.enumerated() {
+                if passed[j] {
+                    pending[i] = stepTrials[j]
+                    spotAt[i] += 1
+                    editAt[i] = 0
+                } else if editAt[i] + 1 < pending[i].spots[spotAt[i]].edits.count {
+                    editAt[i] += 1
+                } else {
+                    spotAt[i] += 1
+                    editAt[i] = 0
+                }
+            }
+        }
+
+        kept.append(contentsOf: pending)
+        var accepted: (spot: RedundantTypeSpot, edit: RedundantTypeEdit)[>..] = []
+        for trial in kept {
+            for (i, spot) in trial.spots.enumerated() {
+                let chosen = trial.chosen[i]
+                if chosen >= 0 {
+                    accepted.append((spot: spot, edit: spot.edits[chosen]))
+                }
+            }
+        }
+
+        return accepted
+    }
+
+    /// Applies each trial's edits to the file, parses it once, binds each
+    /// trial's member again from the new text, and says of each whether it
+    /// is bound as it was.
+    static fn attempt(_ context: LintContext, _ trials: RedundantTypeTrial[>..]) -> Bool[>..] {
+        var deletions: TextSpan[>..] = []
+        for trial in trials {
+            for (i, spot) in trial.spots.enumerated() {
+                let chosen = trial.chosen[i]
+                if chosen >= 0 {
+                    deletions.append(contentsOf: spot.edits[chosen].deletions)
+                }
+            }
+        }
+
+        deletions.sort(by: { $0.start < $1.start })
+        let text = context.tree.text
+        let builder = TextBuilder()
+        var from = 0
+        var overlapping = false
+        for deletion in deletions {
+            if deletion.start < from {
+                overlapping = true
+                break
+            }
+
+            builder.append(TextSpan(from: from, to: deletion.start).of(text))
+            from = deletion.end
+        }
+
+        var results: Bool[>..] = []
+        if overlapping {
+            for _ in trials {
+                results.append(false)
+            }
+
+            return results
+        }
+
+        builder.append(TextSpan(from: from, to: text.utf8Count).of(text))
+        let file = SourceFile(context.tree.path, .parse(builder.build(), context.tree.options))
+        let map = RedundantTypeMap(deletions)
+        for trial in trials {
+            results.append(RedundantTypesLint.bindsTheSame(context, trial.member, file.root, map))
+        }
+
+        return results
+    }
+
+    static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap) -> Bool {
+        let start = map.start(member.span.start)
+        let end = map.end(member.span.end)
+        guard let replacement = RedundantTypesLint.nodeAt(root, member.kind, start, end), !replacement.containsDiagnostics else {
+            return false
+        }
+
+        let speculative = SemanticModel(context.compilation, context.tree, member: replacement, original: member, capturePosition: -1)
+        for diagnostic in speculative.getDiagnostics() {
+            if diagnostic.severity == .Error {
+                return false
+            }
+        }
+
+        let before = RedundantTypesLint.dump(context.model, member, member.span, map)
+        let after = RedundantTypesLint.dump(speculative, replacement, member.span, RedundantTypeMap([]))
+        return before == after
+    }
+
+    /// The node of a kind that spans exactly 'start' to 'end'.
+    static fn nodeAt(_ root: SyntaxNode, _ kind: U16, _ start: Int, _ end: Int) -> SyntaxNode? {
+        var node = root.node(covering: TextSpan(from: start, to: end), innermost: true)
+        while let at = node {
+            if at.kind == kind && at.span.start == start && at.span.end == end {
+                return at
+            }
+
+            if at.span.start < start || at.span.end > end {
+                return none
+            }
+
+            node = at.parent
+        }
+
+        return none
+    }
+
+    /// The bodies and initial values a model bound for a member, as text: a
+    /// line a node, its kind, its type and what it settled, but not where it
+    /// is written; a local's place mapped through 'map'. A conversion that
+    /// changes nothing ('x as Int' of an Int) is left out.
+    static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan, _ map: RedundantTypeMap) -> String {
+        model.ensureBound()
+        let builder = TextBuilder()
+        for node in member.descendantNodesAndSelf() {
+            if DeclarationSyntax.cast(node) == none && AccessorSyntax.cast(node) == none {
+                continue
+            }
+
+            if let parent = Compilation.syntaxParent(node), DeclarationStatementSyntax.cast(parent) != none {
+                continue
+            }
+
+            if let body = model.bound[node], body is BoundBlock {
+                builder.append("body\n")
+                RedundantTypesLint.write(builder, body, 1, map)
+            }
+        }
+
+        for field in model.initializerFields {
+            if let owner = field.declarations.first, declared.contains(owner.span.start), let value = model.initializers[field] {
+                builder.append("initializer \(field.name)\n")
+                RedundantTypesLint.write(builder, value, 1, map)
+            }
+        }
+
+        return builder.build()
+    }
+
+    /// A conversion that changes nothing is left out; so is one that gives
+    /// an array or dictionary literal the type wanted of it, the literal
+    /// written as made of that type, as it is where that type is wanted to
+    /// begin with.
+    static fn write(_ builder: TextBuilder, _ node: BoundNode, _ depth: Int, _ map: RedundantTypeMap, typed: TypeSymbol? = none) {
+        if let conversion = node as? BoundConversion {
+            if conversion.conversionKind == .Identity {
+                RedundantTypesLint.write(builder, conversion.operand, depth, map, typed: typed)
+                return
+            }
+
+            if conversion.conversionKind == .LiteralTyping && (conversion.operand is BoundArray || conversion.operand is BoundDictionary) {
+                RedundantTypesLint.write(builder, conversion.operand, depth, map, typed: typed ?? conversion.type)
+                return
+            }
+        }
+
+        for _ in 0..<depth {
+            builder.append(" ")
+        }
+
+        builder.append(BoundDump.kind(node))
+        if let expression = node as? BoundExpression {
+            builder.append(" : ")
+            builder.append((typed ?? expression.type).toDisplayString())
+        } else if let pattern = node as? BoundPattern {
+            builder.append(" : ")
+            builder.append(pattern.inputType.toDisplayString())
+        }
+
+        let details = TextBuilder()
+        BoundDump.details(details, node)
+        let settled = details.build()
+        builder.append(node is BoundLiteral || node is BoundLiteralPattern ? settled : map.places(settled))
+        if let call = node as? BoundCall {
+            RedundantTypesLint.write(builder, call.substitution)
+        } else if let access = node as? BoundFieldAccess {
+            RedundantTypesLint.write(builder, access.substitution)
+        } else if let index = node as? BoundIndexAccess {
+            RedundantTypesLint.write(builder, index.substitution)
+        } else if let reference = node as? BoundFunctionReference {
+            RedundantTypesLint.write(builder, reference.substitution)
+        }
+
+        if let declaration = node as? BoundLocalDeclaration {
+            builder.append(" : ")
+            builder.append(declaration.local.type.toDisplayString())
+        }
+
+        builder.append("\n")
+        if let switchStatement = node as? BoundSwitch {
+            RedundantTypesLint.write(builder, switchStatement.subject, depth + 1, map)
+            for each in switchStatement.cases {
+                builder.append(each.values.isEmpty ? "default\n" : "case\n")
+                for value in each.values {
+                    RedundantTypesLint.write(builder, value, depth + 2, map)
+                }
+
+                for statement in each.statements {
+                    RedundantTypesLint.write(builder, statement, depth + 2, map)
+                }
+            }
+
+            return
+        }
+
+        if let doStatement = node as? BoundDo {
+            RedundantTypesLint.write(builder, doStatement.body, depth + 1, map)
+            for each in doStatement.catches {
+                builder.append("catch")
+                if let error = each.errorLocal {
+                    builder.append(" \(error.name) : \(error.type.toDisplayString())")
+                }
+
+                builder.append("\n")
+                if let pattern = each.pattern {
+                    RedundantTypesLint.write(builder, pattern, depth + 2, map)
+                }
+
+                if let guardExpression = each.guardExpression {
+                    RedundantTypesLint.write(builder, guardExpression, depth + 2, map)
+                }
+
+                RedundantTypesLint.write(builder, each.body, depth + 2, map)
+            }
+
+            return
+        }
+
+        for child in node.children {
+            RedundantTypesLint.write(builder, child, depth + 1, map)
+        }
+    }
+}
+
+extension RedundantTypesLint {
+    /// What a call's or a member's type parameters stand for, in the order
+    /// of their names.
+    static fn write(_ builder: TextBuilder, _ substitution: TypeSubstitution) {
+        var pairs: String[>..] = []
+        for parameter in substitution.parameters {
+            pairs.append("\(parameter.name)=\(substitution.lookup(parameter)?.toDisplayString() ?? "?")")
+        }
+
+        pairs.sort(by: { $0 < $1 })
+        for pair in pairs {
+            builder.append(" ")
+            builder.append(pair)
+        }
+    }
+}
+
+/// Where a place in a file is once some of its text is deleted.
+struct RedundantTypeMap {
+    /// The deletions, in order, none overlapping.
+    let deletions: TextSpan[>..]
+
+    init(_ deletions: TextSpan[>..]) {
+        self.deletions = deletions
+    }
+
+    /// Where a node starting at 'offset' starts: a start inside a deletion
+    /// moves to where the deletion was.
+    fn start(_ offset: Int) -> Int {
+        var removed = 0
+        for deletion in deletions {
+            if deletion.start >= offset {
+                break
+            }
+
+            removed += offset < deletion.end ? offset - deletion.start : deletion.length
+        }
+
+        return offset - removed
+    }
+
+    /// Where a node ending at 'offset' ends: the same, for an end.
+    fn end(_ offset: Int) -> Int => start(offset)
+
+    /// Text with each '@<offset>' a local's place is written as moved.
+    fn places(_ text: String) -> String {
+        if deletions.isEmpty || !text.contains("@") {
+            return text
+        }
+
+        let bytes = text.utf8
+        let builder = TextBuilder()
+        var at = 0
+        var copied = 0
+        while at < bytes.count {
+            if bytes[at] != 0x40 {
+                at += 1
+                continue
+            }
+
+            var digits = at + 1
+            var number = 0
+            while digits < bytes.count && bytes[digits] >= 0x30 && bytes[digits] <= 0x39 {
+                number = number * 10 + Int(bytes[digits] - 0x30)
+                digits += 1
+            }
+
+            if digits == at + 1 {
+                at += 1
+                continue
+            }
+
+            builder.append(TextSpan(from: copied, to: at + 1).of(text))
+            builder.append("\(start(number))")
+            copied = digits
+            at = digits
+        }
+
+        builder.append(TextSpan(from: copied, to: bytes.count).of(text))
+        return builder.build()
+    }
+}

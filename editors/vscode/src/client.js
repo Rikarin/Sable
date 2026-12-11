@@ -41,9 +41,9 @@ async function start(context) {
       initializationOptions: serverSettings(context),
       synchronize: {
         // Sources, and what decides how they are compiled: a manifest
-        // (package.sb, or sable.toml) or the lock file changing makes the
+        // (package.sb, workspace.sb) or the lock file changing makes the
         // server read the packages again.
-        fileEvents: vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.toml,sable.lock}"),
+        fileEvents: vscode.workspace.createFileSystemWatcher("**/{*.sb,sable.lock}"),
         // The server's settings ('sable.diagnostics.*', hints and lints),
         // sent again whenever they change.
         configurationSection: "sable",

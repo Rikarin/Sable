@@ -105,9 +105,48 @@ fn asciiAloneIsWrittenWhenAskedFor(_ text: String, _ json: String) {
     }, "{\(json):null}")
 }
 
+// What .NET's Utf8JsonWriter writes with JavaScriptEncoder.Default.
+@test(arguments: [
+    ("plain", "\"plain\""), ("<a href='x'>", "\"\\u003Ca href=\\u0027x\\u0027\\u003E\""),
+    ("&+`\"\\/", "\"\\u0026\\u002B\\u0060\\u0022\\\\/\""), ("\n\r\t\u{8}\u{C}\u{1}\u{7F}", "\"\\n\\r\\t\\b\\f\\u0001\\u007F\""),
+    ("é€😀", "\"\\u00E9\\u20AC\\uD83D\\uDE00\""), ("a long text, and then </script> in it", "\"a long text, and then \\u003C/script\\u003E in it\""),
+])
+fn anEncoderDecidesWhatIsEscaped(_ text: String, _ json: String) {
+    let options = PrintOptions(encoder: TextEncoder(.JavaScript))
+    assertEqual(written(options) { w in w.writeString(text) }, json)
+    assertEqual(written(options) { w in w.writeString(utf8: bytes(text)) }, json)
+    assertEqual(written(options) { w in
+        w.writeBeginObject()
+        w.writeKey(text)
+        w.writeNull()
+        w.writeEndObject()
+    }, "{\(json):null}")
+
+    var reader = JsonReader(json)
+    _ = try! reader.next()
+    assertEqual(try! reader.string(), text)
+}
+
+@test
+fn anEncoderAllowsItsRanges() {
+    let latin = TextEncoder(.JavaScript, allowing: [UnicodeRange.basicLatin, UnicodeRange.latin1Supplement])
+    expect(written(PrintOptions(encoder: latin)) { w in w.writeString("é😀\u{A0}\u{AD}") } == "\"é\\uD83D\\uDE00\u{A0}\\u00AD\"", "a soft hyphen is a format character")
+    expect(written(PrintOptions(asciiOnly: true, encoder: latin)) { w in w.writeString("é<") } == "\"\\u00E9\\u003C\"")
+    expect(written(PrintOptions(encoder: TextEncoder.relaxedJson)) { w in w.writeString("<é😀\"\\\u{7F}\u{2028}") } == "\"<é😀\\\"\\\\\\u007F\\u2028\"")
+}
+
+@test
+fn anEncoderWritesLongTextsAndThePrinterUsesIt() {
+    let long = "<é".repeated(3000)
+    let json = written(PrintOptions(encoder: TextEncoder(.JavaScript))) { w in w.writeString(long) }
+    expect(json == "\"" + "\\u003C\\u00E9".repeated(3000) + "\"")
+    let value = object([member("b", text("</script>")), member("a", array([text("&")]))])
+    expect(renderWith(value, PrintOptions(sortKeys: true, encoder: TextEncoder(.JavaScript))) == "{\"a\":[\"\\u0026\"],\"b\":\"\\u003C/script\\u003E\"}")
+}
+
 @test
 fn unsignedNumbersAndFloatsAreWrittenInFull() throws {
-    let wide: U64[>..] = [0, 9999999999999999999, 10000000000000000000, U64.max]
+    let wide: U64[>..] = [0, 9999999999999999999, 10000000000000000000, .max]
     for value in wide {
         expect(written { w in w.writeUInt(value) } == "\(value)")
     }
@@ -128,7 +167,7 @@ fn unsignedNumbersAndFloatsAreWrittenInFull() throws {
     writer.writeEndArray()
     let back = itemsOf(try parse(writer.toString()))
     assertEqual(back.map({ asNumber($0)! }), [0.1, -2.5, 1e300, 5e-324, 3.0])
-    for value in [F64.nan, F64.infinity, -F64.infinity] {
+    for value in [.nan, .infinity, -F64.infinity] {
         expectThrows(saying: "$: JSON has no \(value)") { try writer.writeFloat(value) }
     }
 }
@@ -281,7 +320,7 @@ fn aWriterWritesDocumentsOneAfterAnother() {
 
 @test
 fn anyTreeComesBackTheSame() {
-    forAll(Gen<JsonValue>((choices) => tree(choices, 0)), cases: 200) { (value: JsonValue) in
+    forAll(Gen((choices) => tree(choices, 0)), cases: 200) { value in
         for options in [compact(), pretty(2), PrintOptions(asciiOnly: true, spaced: true), PrintOptions(indent: 3, tabs: true)] {
             let written = renderWith(value, options)
             expect(render(try parse(written)) == render(value), written)
@@ -293,11 +332,11 @@ fn tree(_ choices: Choices, _ depth: Int) -> JsonValue {
     let kind = choices.below(depth > 4 ? 4 : 6)
     let count = choices.below(5)
     if kind == 0 {
-        return number(Gen<F64>.float(in: -1e6...1e6).value(from: choices))
+        return number(Gen.float(in: -1e6...1e6).value(from: choices))
     }
 
     if kind == 1 {
-        return integer(Gen<Int>.number(in: -1000...999).value(from: choices))
+        return integer(Gen.number(in: -1000...999).value(from: choices))
     }
 
     if kind < 4 {
@@ -323,7 +362,7 @@ fn tree(_ choices: Choices, _ depth: Int) -> JsonValue {
 
 fn someText(_ choices: Choices) -> String {
     let pieces: String[>..] = ["a", "plain text of sixteen", "\"", "\\", "\n", "\u{1}", "é", "€", "😀", "\u{7F}", " "]
-    return Gen<String>.element(of: pieces).array(count: 0...7).value(from: choices).joined(separator: "")
+    return Gen.element(of: pieces).array(count: 0...7).value(from: choices).joined(separator: "")
 }
 
 // ---- What a debug build refuses ----------------------------------------------
@@ -398,6 +437,11 @@ fn bytesWrittenAsAStringAreUtf8() {
     writer.writeString(utf8: [0xFF])
 }
 #endif
+
+@test(traps: "not a JavaScript one")
+fn anEncoderOfJsonIsAJavaScriptOne() {
+    _ = JsonWriter(options: PrintOptions(encoder: TextEncoder(.Html)))
+}
 
 @test(traps: "has its end in its text")
 fn aCommentDoesNotEndItself() {
@@ -497,7 +541,7 @@ fn everyByteToEscapeAtEveryPlaceFromEveryStartIsEscapedAsAByteLoopDoes() {
     let kinds: U8[>..][>..] = [[0x22], [0x5C], [0x00], [0x1F], [0x0A], [0x7F], [0xFF], [0xFE], [0xFD]]
     var controls: U8[>..] = []
     for code in 0x01...0x1E {
-        controls.append(U8.truncating(code))
+        controls.append(.truncating(code))
     }
 
     let nearMisses: U8[>..] = [0x7F, 0x20, 0x21, 0x23, 0x2F, 0x3C, 0x5B, 0x5D, 0x7E]

@@ -66,6 +66,14 @@ static void terminal_restore(void) {
         terminal_write("\x1b[?25h");
     }
 
+    // The lines of status on standard error's console erased.
+    int lines = (int)(shown >> TERMINAL_STATUS_SHIFT);
+    if (lines > 0) {
+        char text[32];
+        DWORD written;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)terminal_status_erasing(lines, text), &written, NULL);
+    }
+
     if (InterlockedExchange(&terminal_mode_now, 0) != 0) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), terminal_before);
     }

@@ -205,7 +205,7 @@ struct TestHarness {
             }
 
             let library = wanted.library
-            let measured = { (file: String) -> Bool in
+            let measured = { (file: String) in
                 measuredFiles.contains(file) || (library != none && !own.contains(file) && library(file))
             }
 
@@ -281,7 +281,7 @@ struct TestHarness {
     /// The file that gives every test build Sable.Testing, whether or not a
     /// file of it imports it. TestHarness.TestingImport.
     static fn testingImport(_ primary: SourceFile) -> SourceFile {
-        return SourceFile("<harness>", ParsedFile.parse("module \(TestHarness.harnessModule)\nimport Sable.Testing\n", TestHarness.harnessOptions(primary)))
+        return SourceFile("<harness>", .parse("module \(TestHarness.harnessModule)\nimport Sable.Testing\n", TestHarness.harnessOptions(primary)))
     }
 
     /// The compilation's errors, each against its own file, the first
@@ -343,7 +343,7 @@ struct TestHarness {
     static fn neverLowered(_ compilation: Compilation, _ measured: (String) -> Bool, _ map: CoverageMap) -> CoverageCounter[>..] {
         var lowered: Dictionary<String, Set<Int>> = [:]
         for counter in map.counters {
-            var lines = lowered[counter.file] ?? Set<Int>()
+            var lines = lowered[counter.file] ?? Set()
             for line in counter.lines {
                 lines.insert(line)
             }
@@ -358,7 +358,7 @@ struct TestHarness {
             }
 
             let text = SourceLines(tree.text)
-            let ran = lowered[tree.path] ?? Set<Int>()
+            let ran = lowered[tree.path] ?? Set()
             for declaration in tree.root.descendantNodes() {
                 var body: SyntaxNode? = none
                 if let function = FunctionDeclarationSyntax.cast(declaration) {
@@ -441,7 +441,7 @@ struct TestHarness {
     }
 
     static fn parse(_ text: String, _ name: String, _ options: ParseOptions) -> SourceFile {
-        return SourceFile(name, ParsedFile.parse(text, options))
+        return SourceFile(name, .parse(text, options))
     }
 
     /// The harness's files: one per module with tests, then the entry
@@ -541,30 +541,65 @@ struct TestHarness {
         let (replayImports, replays) = TestHarness.writeReplays(replayed, &files, options)
         main.append(replayImports)
         let caseType = kind == .Test ? "TestCase" : "BenchCase"
+        let closure = kind == .Test ? "async (FixtureScope) throws -> Void" : "async (Bencher) -> Void"
         let run = kind == .Test ? "runTests" : "runBenchmarks"
-        // The entry point is async: 'runTests' and 'runBenchmarks' await each one.
-        main.append("\n@main\nasync fn \(TestHarness.entryName)() -> Int {\n    var all: \(caseType)[>..] = []\n")
+        // The cases are made by functions that are not async, each for so
+        // many tests of one module, in the order of the tests: the entry
+        // point is async ('runTests' and 'runBenchmarks' await each one),
+        // and an async function's resumption holds every value it makes,
+        // which for a case each would grow with the tests past what
+        // WebAssembly lets a function have (50,000 locals).
+        let batches = TextBuilder()
+        let calls = TextBuilder()
+        var batch = 0
         for m in 0..<modules.count {
-            main.append("    let list\(m) = sableHarnessList\(m)()\n")
+            calls.append("    let list\(m) = sableHarnessList\(m)()\n")
             for i in 0..<modules[m].tests.count {
+                if i % TestHarness.casesPerFunction == 0 {
+                    if i > 0 {
+                        batches.append("}\n")
+                    }
+
+                    batches.append("\nfn sableHarnessCases\(batch)(_ all: inout \(caseType)[>..], _ list\(m): (\(closure))[>..]) {\n")
+                    calls.append("    sableHarnessCases\(batch)(&all, list\(m))\n")
+                    batch += 1
+                }
+
                 let test = modules[m].tests[i]
                 let suffix = TestHarness.suffix(m, i)
                 if kind == .Test {
                     let runWith = !test.fixtures.isEmpty && test.arguments.isEmpty ? TestHarness.runName + suffix : "list\(m)[\(i)]"
-                    main.append("    if wantsTest(\(TestHarness.quote(test.qualifiedName))) {\n        all.append(TestCase(\(TestHarness.describeCase(test, runWith, suffix))))\n    }\n")
+                    batches.append("    if wantsTest(\(TestHarness.quote(test.qualifiedName))) {\n        all.append(TestCase(\(TestHarness.describeCase(test, runWith, suffix))))\n    }\n")
                 } else {
                     let cases = test.arguments.isEmpty ? "none" : TestHarness.casesName + suffix
                     let tags = test.tags.map { TestHarness.quote($0) }.joined(separator: ", ")
-                    main.append("    all.append(\(caseType) { name: \(TestHarness.quote(test.qualifiedName)), location: \(TestHarness.quote(test.location)), run: list\(m)[\(i)], tags: [\(tags)], cases: \(cases) })\n")
+                    batches.append("    all.append(\(caseType) { name: \(TestHarness.quote(test.qualifiedName)), location: \(TestHarness.quote(test.location)), run: list\(m)[\(i)], tags: [\(tags)], cases: \(cases) })\n")
                 }
+            }
+
+            if !modules[m].tests.isEmpty {
+                batches.append("}\n")
             }
         }
 
-        main.append(replays)
+        // The fuzz targets' replays, likewise.
+        if !replays.isEmpty {
+            batches.append("\nfn sableHarnessReplays(_ all: inout \(caseType)[>..]) {\n\(replays)}\n")
+            calls.append("    sableHarnessReplays(&all)\n")
+        }
+
+        main.append(batches.build())
+        main.append("\n@main\nasync fn \(TestHarness.entryName)() -> Int {\n    var all: \(caseType)[>..] = []\n")
+        main.append(calls.build())
         main.append("    return await \(run)(all)\n}\n")
         files.append(TestHarness.parse(main.build(), "<harness>", options))
         return files
     }
+
+    /// How many tests' cases one function of the harness makes: few enough
+    /// that its locals are far from WebAssembly's limit however many tests
+    /// there are, many enough that a module's tests take few calls.
+    static let casesPerFunction = 64
 
     static fn suffix(_ named: Int, _ test: Int) -> String => "\(named)_\(test)"
 

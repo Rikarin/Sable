@@ -26,23 +26,36 @@ fn densityExp(_ x: F64) -> F64 {
         n -= 1.0
     }
 
-    return sum.scaled(byPowerOfTwo: Int.fromWideValue(k))
+    return sum.scaled(byPowerOfTwo: .fromWideValue(k))
 }
 
 // The top 53 bits as a fraction in [0, 1).
 fn fraction(_ bits: U64) -> F64 => F64.converting(bits >> 11) * 1.1102230246251565e-16
 
-// A draw of the normal distribution of mean 0 and standard deviation 1.
+// A draw of the normal distribution of mean 0 and standard deviation 1. The
+// first try, nearly always the draw, is all that is inlined; the rest is
+// out of line (normalBeyond), so that a loop drawing both distributions
+// keeps its generator in registers.
 fn standardNormal<G: RandomNumberGenerator>(_ generator: inout G) -> F64 {
-    while true {
-        let bits = generator.next()
-        let layer = Int(U8.truncating(bits))
-        let x = fraction(bits) * normalWidths[layer]
-        let negative = ((bits >> 8) & 1) == 1
-        if x < normalWidths[layer + 1] {
-            return negative ? -x : x
-        }
+    let bits = generator.next()
+    let layer = Int(U8.truncating(bits))
+    let x = fraction(bits) * normalWidths[layer]
+    if x < normalWidths[layer + 1] {
+        return ((bits >> 8) & 1) == 1 ? -x : x
+    }
 
+    return normalBeyond(&generator, bits, x)
+}
+
+// The normal draw on from a first try that fell outside its layer's box:
+// the try's bits and its point.
+@inline(never)
+fn normalBeyond<G: RandomNumberGenerator>(_ generator: inout G, _ first: U64, _ point: F64) -> F64 {
+    var bits = first
+    var x = point
+    while true {
+        let layer = Int(U8.truncating(bits))
+        let negative = ((bits >> 8) & 1) == 1
         if layer == 0 {
             let y = normalTail(&generator)
             return negative ? -y : y
@@ -51,6 +64,13 @@ fn standardNormal<G: RandomNumberGenerator>(_ generator: inout G) -> F64 {
         let height = normalHeights[layer] + (normalHeights[layer + 1] - normalHeights[layer]) * fraction(generator.next())
         if height < densityExp(-0.5 * x * x) {
             return negative ? -x : x
+        }
+
+        bits = generator.next()
+        let next = Int(U8.truncating(bits))
+        x = fraction(bits) * normalWidths[next]
+        if x < normalWidths[next + 1] {
+            return ((bits >> 8) & 1) == 1 ? -x : x
         }
     }
 }
@@ -68,25 +88,41 @@ fn normalTail<G: RandomNumberGenerator>(_ generator: inout G) -> F64 {
     }
 }
 
-// A draw of the exponential distribution of mean 1.
+// A draw of the exponential distribution of mean 1: the first try inlined,
+// the rest out of line (exponentialBeyond), as the normal's.
 fn standardExponential<G: RandomNumberGenerator>(_ generator: inout G) -> F64 {
-    var from = 0.0
-    while true {
-        let bits = generator.next()
-        let layer = Int(U8.truncating(bits))
-        let x = fraction(bits) * exponentialWidths[layer]
-        if x < exponentialWidths[layer + 1] {
-            return from + x
-        }
+    let bits = generator.next()
+    let layer = Int(U8.truncating(bits))
+    let x = fraction(bits) * exponentialWidths[layer]
+    if x < exponentialWidths[layer + 1] {
+        return x
+    }
 
+    return exponentialBeyond(&generator, layer, x)
+}
+
+// The exponential draw on from a first try that fell outside its layer's
+// box: the try's layer and its point.
+@inline(never)
+fn exponentialBeyond<G: RandomNumberGenerator>(_ generator: inout G, _ first: Int, _ point: F64) -> F64 {
+    var from = 0.0
+    var layer = first
+    var x = point
+    while true {
         if layer == 0 {
             // Beyond the base the distribution is itself again, moved along.
             from += exponentialWidths[1]
-            continue
+        } else {
+            let height = exponentialHeights[layer] + (exponentialHeights[layer + 1] - exponentialHeights[layer]) * fraction(generator.next())
+            if height < densityExp(-x) {
+                return from + x
+            }
         }
 
-        let height = exponentialHeights[layer] + (exponentialHeights[layer + 1] - exponentialHeights[layer]) * fraction(generator.next())
-        if height < densityExp(-x) {
+        let bits = generator.next()
+        layer = Int(U8.truncating(bits))
+        x = fraction(bits) * exponentialWidths[layer]
+        if x < exponentialWidths[layer + 1] {
             return from + x
         }
     }

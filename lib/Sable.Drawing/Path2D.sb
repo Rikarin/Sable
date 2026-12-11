@@ -73,7 +73,7 @@ public struct Path2D: Sendable {
     public init() {
         verbs = []
         points = []
-        start = PointF.zero
+        start = .zero
         drawing = false
     }
 
@@ -99,7 +99,7 @@ public struct Path2D: Sendable {
     public mutating fn removeAll(keepingCapacity: Bool = false) {
         verbs.removeAll(keepingCapacity: keepingCapacity)
         points.removeAll(keepingCapacity: keepingCapacity)
-        start = PointF.zero
+        start = .zero
         drawing = false
     }
 
@@ -362,12 +362,27 @@ public struct Path2D: Sendable {
     /// control points move it as the transform moves the curve.
     public fn transformed(by transform: Matrix3x2) -> Path2D {
         var result = self
+        result.transform(by: transform)
+        return result
+    }
+
+    /// Moves every point by the transform, in place, as `transformed(by:)`
+    /// makes a moved copy: the path's own buffers, so a path moved every
+    /// frame allocates nothing.
+    ///
+    /// ```sable
+    /// var path = Path2D.rect(RectF(x: 0, y: 0, width: 4, height: 2))
+    /// path.transform(by: Matrix3x2(scale: Vector2(2, 3)))
+    /// assert(path.bounds == RectF(x: 0, y: 0, width: 8, height: 6))
+    /// path.transform(by: Matrix3x2(translation: Vector2(1, 1)))
+    /// assert(path.bounds == RectF(x: 1, y: 1, width: 8, height: 6) && path.currentPoint == PointF(x: 1, y: 1))
+    /// ```
+    public mutating fn transform(by transform: Matrix3x2) {
         for i in 0..<points.count {
-            result.points[i] = transform.transform(points[i])
+            points[i] = transform.transform(points[i])
         }
 
-        result.start = transform.transform(start)
-        return result
+        start = transform.transform(start)
     }
 
     /// The smallest rectangle along the axes that holds the path: the curves'
@@ -375,7 +390,7 @@ public struct Path2D: Sendable {
     public var bounds: RectF {
         get {
             if points.isEmpty {
-                return RectF.zero
+                return .zero
             }
 
             var box = Extent(points[0])
@@ -388,11 +403,11 @@ public struct Path2D: Sendable {
                         let c = points[at]
                         let e = points[at + 1]
                         box.add(e)
-                        for t in quadExtremes(last.x, c.x, e.x) {
+                        if let t = quadExtreme(last.x, c.x, e.x) {
                             box.add(quadAt(last, c, e, t))
                         }
 
-                        for t in quadExtremes(last.y, c.y, e.y) {
+                        if let t = quadExtreme(last.y, c.y, e.y) {
                             box.add(quadAt(last, c, e, t))
                         }
                     }
@@ -401,13 +416,8 @@ public struct Path2D: Sendable {
                         let c2 = points[at + 1]
                         let e = points[at + 2]
                         box.add(e)
-                        for t in cubicExtremes(last.x, c1.x, c2.x, e.x) {
-                            box.add(cubicAt(last, c1, c2, e, t))
-                        }
-
-                        for t in cubicExtremes(last.y, c1.y, c2.y, e.y) {
-                            box.add(cubicAt(last, c1, c2, e, t))
-                        }
+                        box.addExtremes(last, c1, c2, e, cubicExtremes(last.x, c1.x, c2.x, e.x))
+                        box.addExtremes(last, c1, c2, e, cubicExtremes(last.y, c1.y, c2.y, e.y))
                     }
                     case .Close => { }
                 }
@@ -433,9 +443,32 @@ public struct Path2D: Sendable {
     /// assert(flat.elements.count > 40 && flat.elements.count < 200)
     /// ```
     public fn flattened(tolerance: F32 = 0.02) -> Path2D {
-        var sink = PathSink(path: Path2D())
-        walk(Matrix3x2.identity, tolerance, &sink)
-        return sink.path
+        var result = Path2D()
+        flatten(tolerance: tolerance, into: &result)
+        return result
+    }
+
+    /// The path with each curve made lines, as `flattened(tolerance:)`
+    /// makes it, written over `result` in its own buffers, which are kept:
+    /// so a path flattened every frame into the same one allocates nothing
+    /// once that has grown.
+    ///
+    /// ```sable
+    /// var flat = Path2D()
+    /// for radius in [10, 20, 30] {
+    ///     Path2D.circle(center: PointF(x: 0, y: 0), radius: F32(radius)).flatten(tolerance: 0.25, into: &flat)
+    /// }
+    /// assert(flat.bounds.width > 59.9 && flat.bounds.width <= 60.001)
+    /// assert(flat == Path2D.circle(center: PointF(x: 0, y: 0), radius: 30).flattened(tolerance: 0.25))
+    /// ```
+    public fn flatten(tolerance: F32 = 0.02, into result: inout Path2D) {
+        result.removeAll(keepingCapacity: true)
+        // The sink takes the buffers over, so they are not shared as they
+        // grow, and gives them back.
+        var sink = PathSink(path: result)
+        result = Path2D()
+        walk(.identity, tolerance, &sink)
+        result = sink.path
     }
 
     /// Each contour moved by the transform and made lines, to the sink: a
@@ -646,38 +679,41 @@ fn cubicAt(_ p0: PointF, _ c1: PointF, _ c2: PointF, _ p1: PointF, _ t: F32) -> 
     return PointF(x: a * p0.x + b * c1.x + c * c2.x + d * p1.x, y: a * p0.y + b * c1.y + c * c2.y + d * p1.y)
 }
 
-/// Where in (0, 1) a quadratic's coordinate turns.
-fn quadExtremes(_ a: F32, _ b: F32, _ c: F32) -> F32[>..] {
+/// Where in (0, 1) a quadratic's coordinate turns, if it does.
+fn quadExtreme(_ a: F32, _ b: F32, _ c: F32) -> F32? {
     let den = a - 2 * b + c
     if den == 0 {
-        return []
+        return none
     }
 
     let t = (a - b) / den
-    return t > 0 && t < 1 ? [t] : []
+    return t > 0 && t < 1 ? t : none
 }
 
 /// Where in (0, 1) a cubic's coordinate turns: the roots of its derivative,
-/// 3((b - a)(1-t)² + 2(c - b)t(1-t) + (d - c)t²).
-fn cubicExtremes(_ a: F32, _ b: F32, _ c: F32, _ d: F32) -> F32[>..] {
+/// 3((b - a)(1-t)² + 2(c - b)t(1-t) + (d - c)t²), as two of them, a root
+/// outside (0, 1) or none at all given as -1, so that a path's bounds
+/// allocate nothing.
+fn cubicExtremes(_ a: F32, _ b: F32, _ c: F32, _ d: F32) -> (F32, F32) {
     let qa = -a + 3 * b - 3 * c + d
     let qb = 2 * (a - 2 * b + c)
     let qc = b - a
-    var roots: F32[>..] = []
+    var first: F32 = -1
+    var second: F32 = -1
     if qa.abs() < 1e-12 {
         if qb != 0 {
-            roots.append(-qc / qb)
+            first = -qc / qb
         }
     } else {
         let disc = qb * qb - 4 * qa * qc
         if disc >= 0 {
             let s = disc.squareRoot()
-            roots.append((-qb + s) / (2 * qa))
-            roots.append((-qb - s) / (2 * qa))
+            first = (-qb + s) / (2 * qa)
+            second = (-qb - s) / (2 * qa)
         }
     }
 
-    return roots.filter { $0 > 0 && $0 < 1 }
+    return (first, second)
 }
 
 /// The least and greatest coordinates seen.
@@ -699,6 +735,17 @@ struct Extent {
         minY = minimumF(minY, point.y)
         maxX = maximumF(maxX, point.x)
         maxY = maximumF(maxY, point.y)
+    }
+
+    /// The cubic's points at the two t, those in (0, 1).
+    mutating fn addExtremes(_ p0: PointF, _ c1: PointF, _ c2: PointF, _ p1: PointF, _ ts: (F32, F32)) {
+        if ts.0 > 0 && ts.0 < 1 {
+            add(cubicAt(p0, c1, c2, p1, ts.0))
+        }
+
+        if ts.1 > 0 && ts.1 < 1 {
+            add(cubicAt(p0, c1, c2, p1, ts.1))
+        }
     }
 
     var rect: RectF => RectF(x: minX, y: minY, width: maxX - minX, height: maxY - minY)

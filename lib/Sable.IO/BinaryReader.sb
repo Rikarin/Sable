@@ -1,0 +1,330 @@
+module Sable.IO
+
+/// Binary data read value by value from a stream: integers and floats in the
+/// reader's byte order, runs of bytes, UTF-8 text and LEB128 variable-length
+/// integers, as `ByteReader` reads them from bytes in memory (.NET's
+/// `BinaryReader` over a `Stream`). A value the stream ends inside of is
+/// `.UnexpectedEof`, its bytes read. Each value is a read of the stream:
+/// one that is the system's goes through a `BufferedReader`.
+///
+/// ```sable
+/// var reader = BinaryReader(MemoryStream([0xCA, 0xFE, 0xAC, 0x02]), endian: .Big)
+/// assert(try! reader.readU16() == 0xCAFE)
+/// assert(try! reader.readVarUInt() == 300)
+/// assert(try! reader.readToEnd().isEmpty)
+/// ```
+public struct BinaryReader<Inner: Reader>: Reader {
+    var inner: Inner
+
+    // Where a value's bytes are read to, before they are one.
+    var scratch: U8[>..]
+
+    /// The order multi-byte values are read in.
+    public var endian: Endian
+
+    /// Reading the stream, in the byte order given: little-endian unless
+    /// told otherwise.
+    public init(_ inner: Inner, endian: Endian = .Little) {
+        self.inner = inner
+        self.scratch = U8[>..](repeating: 0, count: 16)
+        self.endian = endian
+    }
+
+    /// The stream it reads, given back, where it was left.
+    public fn intoInner() -> Inner {
+        return inner
+    }
+
+    /// Bytes read as they are, as the stream gives them.
+    public mutating fn read(into bytes: inout U8[:]) throws(IoError) -> Int {
+        return try inner.read(into: &bytes)
+    }
+
+    // The next 'count' bytes (16 at most) read into the scratch's start.
+    mutating fn fill(_ count: Int) throws(IoError) {
+        _ = try inner.readAtLeast(count, into: &scratch[0..<count])
+    }
+
+    /// Reads one byte.
+    public mutating fn readU8() throws(IoError) -> U8 {
+        try self.fill(1)
+        return scratch[0]
+    }
+
+    /// Reads one byte, as the I8 whose two's complement it is.
+    public mutating fn readI8() throws(IoError) -> I8 {
+        return try self.readU8() unchecked as I8
+    }
+
+    /// Reads a U16, in the reader's order.
+    public mutating fn readU16() throws(IoError) -> U16 {
+        try self.fill(2)
+        return scratch.readU16(at: 0, endian: endian)
+    }
+
+    /// Reads an I16, two's complement, in the reader's order.
+    public mutating fn readI16() throws(IoError) -> I16 {
+        try self.fill(2)
+        return scratch.readI16(at: 0, endian: endian)
+    }
+
+    /// Reads a U32, in the reader's order.
+    public mutating fn readU32() throws(IoError) -> U32 {
+        try self.fill(4)
+        return scratch.readU32(at: 0, endian: endian)
+    }
+
+    /// Reads an I32, two's complement, in the reader's order.
+    public mutating fn readI32() throws(IoError) -> I32 {
+        try self.fill(4)
+        return scratch.readI32(at: 0, endian: endian)
+    }
+
+    /// Reads a U64, in the reader's order.
+    public mutating fn readU64() throws(IoError) -> U64 {
+        try self.fill(8)
+        return scratch.readU64(at: 0, endian: endian)
+    }
+
+    /// Reads an I64, two's complement, in the reader's order.
+    public mutating fn readI64() throws(IoError) -> I64 {
+        try self.fill(8)
+        return scratch.readI64(at: 0, endian: endian)
+    }
+
+    /// Reads a U128, in the reader's order.
+    public mutating fn readU128() throws(IoError) -> U128 {
+        try self.fill(16)
+        return scratch.readU128(at: 0, endian: endian)
+    }
+
+    /// Reads an I128, two's complement, in the reader's order.
+    public mutating fn readI128() throws(IoError) -> I128 {
+        try self.fill(16)
+        return scratch.readI128(at: 0, endian: endian)
+    }
+
+    /// Reads an F16 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF16() throws(IoError) -> F16 {
+        try self.fill(2)
+        return scratch.readF16(at: 0, endian: endian)
+    }
+
+    /// Reads an F32 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF32() throws(IoError) -> F32 {
+        try self.fill(4)
+        return scratch.readF32(at: 0, endian: endian)
+    }
+
+    /// Reads an F64 from its IEEE 754 bits, in the reader's order.
+    public mutating fn readF64() throws(IoError) -> F64 {
+        try self.fill(8)
+        return scratch.readF64(at: 0, endian: endian)
+    }
+
+    /// Reads exactly 'count' bytes, as an array of their own.
+    public mutating fn readBytes(_ count: Int) throws(IoError) -> U8[>..] {
+        precondition(count >= 0, "\(count) bytes")
+        return try inner.readExactly(count)
+    }
+
+    /// Reads 'byteCount' bytes as UTF-8 text; a byte that cannot begin a
+    /// scalar, or a sequence cut short, reads as U+FFFD.
+    ///
+    /// ```sable
+    /// var reader = BinaryReader(MemoryStream([0x68, 0xC3, 0xA9]))
+    /// assert(try! reader.readUtf8(byteCount: 3) == "hé")
+    /// ```
+    public mutating fn readUtf8(byteCount: Int) throws(IoError) -> String {
+        return (try self.readBytes(byteCount)).toString()
+    }
+
+    /// Reads an unsigned LEB128 variable-length integer, as
+    /// `BinaryWriter.writeVarUInt` and `ByteBuffer.writeVarUInt` write one.
+    /// More than ten bytes, or a tenth with bits past the 64th, is
+    /// `.InvalidData`, the bytes up to it read.
+    public mutating fn readVarUInt() throws(IoError) -> U64 {
+        var result: U64 = 0
+        var shift: U64 = 0
+        while true {
+            let byte = try self.readU8()
+
+            // The tenth byte holds the 64th bit alone.
+            if shift == 63 && byte > 1 {
+                throw .InvalidData(what: "a variable-length integer longer than 64 bits")
+            }
+
+            result = result | U64(byte & 0x7F) << shift
+            if byte < 0x80 {
+                return result
+            }
+
+            shift = shift + 7
+        }
+    }
+
+    /// Reads a ZigZag-encoded variable-length integer, as
+    /// `BinaryWriter.writeVarInt` writes one.
+    public mutating fn readVarInt() throws(IoError) -> I64 {
+        let zigzag = try self.readVarUInt()
+        return I64(zigzag >> 1) ^ -I64(zigzag & 1)
+    }
+}
+
+/// Binary data written value by value to a stream: integers and floats in
+/// the writer's byte order, bytes, UTF-8 text and LEB128 variable-length
+/// integers, as `ByteBuffer` writes them to memory (.NET's `BinaryWriter`
+/// over a `Stream`). Each value is a write of the stream: one that is the
+/// system's goes through a `BufferedWriter`.
+///
+/// ```sable
+/// var writer = BinaryWriter(MemoryStream(), endian: .Big)
+/// try! writer.writeU16(0xCAFE)
+/// try! writer.writeVarUInt(300)
+/// assert(writer.intoInner().bytes == [0xCA, 0xFE, 0xAC, 0x02])
+/// ```
+public struct BinaryWriter<Inner: Writer>: Writer {
+    var inner: Inner
+
+    // Where a value's bytes are put, before they are written.
+    var scratch: U8[>..]
+
+    /// The order multi-byte values are written in.
+    public var endian: Endian
+
+    /// Writing to the stream, in the byte order given: little-endian unless
+    /// told otherwise.
+    public init(_ inner: Inner, endian: Endian = .Little) {
+        self.inner = inner
+        self.scratch = U8[>..](repeating: 0, count: 16)
+        self.endian = endian
+    }
+
+    /// The stream it writes, given back.
+    public fn intoInner() -> Inner {
+        return inner
+    }
+
+    /// The bytes written as they are.
+    public mutating fn write(_ bytes: U8[:]) throws(IoError) {
+        try inner.write(bytes)
+    }
+
+    public mutating fn flush() throws(IoError) {
+        try inner.flush()
+    }
+
+    // The scratch's first 'count' bytes written.
+    mutating fn put(_ count: Int) throws(IoError) {
+        try inner.write(scratch[0..<count])
+    }
+
+    /// Writes one byte.
+    public mutating fn writeU8(_ value: U8) throws(IoError) {
+        scratch[0] = value
+        try self.put(1)
+    }
+
+    /// Writes one byte, the I8's two's complement.
+    public mutating fn writeI8(_ value: I8) throws(IoError) {
+        try self.writeU8(value unchecked as U8)
+    }
+
+    /// Writes a U16, in the writer's order.
+    public mutating fn writeU16(_ value: U16) throws(IoError) {
+        scratch.writeU16(value, at: 0, endian: endian)
+        try self.put(2)
+    }
+
+    /// Writes an I16, two's complement, in the writer's order.
+    public mutating fn writeI16(_ value: I16) throws(IoError) {
+        scratch.writeI16(value, at: 0, endian: endian)
+        try self.put(2)
+    }
+
+    /// Writes a U32, in the writer's order.
+    public mutating fn writeU32(_ value: U32) throws(IoError) {
+        scratch.writeU32(value, at: 0, endian: endian)
+        try self.put(4)
+    }
+
+    /// Writes an I32, two's complement, in the writer's order.
+    public mutating fn writeI32(_ value: I32) throws(IoError) {
+        scratch.writeI32(value, at: 0, endian: endian)
+        try self.put(4)
+    }
+
+    /// Writes a U64, in the writer's order.
+    public mutating fn writeU64(_ value: U64) throws(IoError) {
+        scratch.writeU64(value, at: 0, endian: endian)
+        try self.put(8)
+    }
+
+    /// Writes an I64, two's complement, in the writer's order.
+    public mutating fn writeI64(_ value: I64) throws(IoError) {
+        scratch.writeI64(value, at: 0, endian: endian)
+        try self.put(8)
+    }
+
+    /// Writes a U128, in the writer's order.
+    public mutating fn writeU128(_ value: U128) throws(IoError) {
+        scratch.writeU128(value, at: 0, endian: endian)
+        try self.put(16)
+    }
+
+    /// Writes an I128, two's complement, in the writer's order.
+    public mutating fn writeI128(_ value: I128) throws(IoError) {
+        scratch.writeI128(value, at: 0, endian: endian)
+        try self.put(16)
+    }
+
+    /// Writes an F16's IEEE 754 bits, in the writer's order.
+    public mutating fn writeF16(_ value: F16) throws(IoError) {
+        scratch.writeF16(value, at: 0, endian: endian)
+        try self.put(2)
+    }
+
+    /// Writes an F32's IEEE 754 bits, in the writer's order.
+    public mutating fn writeF32(_ value: F32) throws(IoError) {
+        scratch.writeF32(value, at: 0, endian: endian)
+        try self.put(4)
+    }
+
+    /// Writes an F64's IEEE 754 bits, in the writer's order.
+    public mutating fn writeF64(_ value: F64) throws(IoError) {
+        scratch.writeF64(value, at: 0, endian: endian)
+        try self.put(8)
+    }
+
+    /// Writes the text's UTF-8 encoding, with no length or terminator.
+    ///
+    /// ```sable
+    /// var writer = BinaryWriter(MemoryStream())
+    /// try! writer.writeUtf8("hé")
+    /// assert(writer.intoInner().bytes == [0x68, 0xC3, 0xA9])
+    /// ```
+    public mutating fn writeUtf8(_ text: String) throws(IoError) {
+        try inner.write(text.utf8.toArray())
+    }
+
+    /// Writes a U64 as an unsigned LEB128 variable-length integer, as
+    /// `ByteBuffer.writeVarUInt` does: one to ten bytes, in one write.
+    public mutating fn writeVarUInt(_ value: U64) throws(IoError) {
+        var rest = value
+        var count = 0
+        while rest >= 0x80 {
+            scratch[count] = U8(rest & 0x7F) | 0x80
+            rest = rest >> 7
+            count += 1
+        }
+
+        scratch[count] = U8(rest)
+        try self.put(count + 1)
+    }
+
+    /// Writes an I64 as a ZigZag-encoded variable-length integer, as
+    /// `ByteBuffer.writeVarInt` does.
+    public mutating fn writeVarInt(_ value: I64) throws(IoError) {
+        try self.writeVarUInt((value << 1 ^ value >> 63) unchecked as U64)
+    }
+}

@@ -2288,6 +2288,67 @@ static PlatformFile file_standard(int which) {
     return (PlatformFile)(intptr_t)GetStdHandle(id);
 }
 
+// What a standard stream was: the C library's descriptor of it, kept, and
+// the system's handle.
+typedef struct SavedStream {
+    int descriptor;
+    HANDLE handle;
+} SavedStream;
+
+// The stream's C descriptor made one of the file's own handle, and the
+// system's standard handle that one, which a program started then inherits.
+static int64_t stream_redirect(int which, PlatformFile file, FileError *error) {
+    DWORD id = which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE;
+    SavedStream *saved = malloc(sizeof *saved);
+    if (saved == NULL) {
+        sable_trap("out of memory");
+    }
+
+    saved->handle = GetStdHandle(id);
+    saved->descriptor = descriptor_duplicate(which, error);
+    if (saved->descriptor < 0) {
+        free(saved);
+        return 0;
+    }
+
+    HANDLE copy;
+    int descriptor = -1;
+    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(intptr_t)file, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)
+        || (descriptor = _open_osfhandle((intptr_t)copy, _O_BINARY)) < 0) {
+        file_failed(error);
+        _close(saved->descriptor);
+        free(saved);
+        return 0;
+    }
+
+    bool made = _dup2(descriptor, which) == 0;
+    _close(descriptor);
+    if (!made) {
+        descriptor_failed(error);
+        _close(saved->descriptor);
+        free(saved);
+        return 0;
+    }
+
+    _setmode(which, _O_BINARY);
+    SetStdHandle(id, (HANDLE)_get_osfhandle(which));
+    return (int64_t)(intptr_t)saved;
+}
+
+static bool stream_restore(int which, int64_t saved, FileError *error) {
+    SavedStream *was = (SavedStream *)(intptr_t)saved;
+    bool made = _dup2(was->descriptor, which) == 0;
+    if (!made) {
+        descriptor_failed(error);
+    }
+
+    _setmode(which, _O_BINARY);
+    SetStdHandle(which == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, was->handle);
+    _close(was->descriptor);
+    free(was);
+    return made;
+}
+
 static char *file_canonical(const char *name, FileError *error) {
     wchar_t *wide = to_wide_path(name);
     // Opened for nothing but its name, a directory too (backup semantics).
@@ -2564,6 +2625,15 @@ static char *os_version(void) {
 
     char text[64];
     snprintf(text, sizeof text, "%lu.%lu.%lu", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
+    // The update build revision, which only the registry has (Windows 10
+    // and later): 10.0.22631.4602. Without it, the three parts.
+    DWORD revision = 0;
+    DWORD size = sizeof revision;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, NULL, &revision, &size) == ERROR_SUCCESS) {
+        size_t length = strlen(text);
+        snprintf(text + length, sizeof text - length, ".%lu", revision);
+    }
+
     return strdup(text);
 }
 

@@ -1,0 +1,480 @@
+module StartTests
+
+// How a program is started (Command's detached, processGroup, noWindow,
+// userId, groupId, user, priority and affinity; Child.signalGroup) and a file
+// opened by its application (Process.open, openCommand), from
+// Sable.Process, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Process
+//
+// No test opens a file with an application, which would start one on a
+// desktop: what is tested is what is refused before it would, and the
+// command it would run. Every program started is the test's own child, and
+// every signal sent goes to the group of one.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+// The interpreter cannot call the runtime's functions that are '@extern'.
+fn interpreted() -> Bool {
+    return Runtime.executablePath().isEmpty
+}
+
+#if os(wasi)
+
+@test
+fn nothingIsOpenedOnWasi() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { try Process.open("https://example.com") }
+    expect(Process.openCommand("notes.txt") == none)
+}
+
+#else
+
+/// A file of the test's own, of the extension, removed after it.
+final class Scratch: Fixture {
+    var paths: String[>..] = []
+
+    init() { }
+
+    fn file(_ suffix: String) throws -> String {
+        let path = "\(Environment.temporaryDirectory)/sable-start-\(Process.id())-\(paths.count).\(suffix)"
+        try File.write(path, "text")
+        paths.append(path)
+        return path
+    }
+
+    async fn tearDown() throws {
+        for path in paths {
+            try? File.remove(path)
+        }
+    }
+}
+
+fn sorted(_ command: Command) async throws -> Completed {
+    return try await command.output(input: "b\na\n")
+}
+
+// ---- Opening a file --------------------------------------------------------
+
+@test
+fn aPathThatIsNotThereIsNotOpened() {
+    let missing = "surely-no-such-file-\(Process.id()).txt"
+    expectThrows(saying: ProcessError.NotFound(program: missing).description()) { try Process.open(missing) }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "").description()) { try Process.open("") }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "a\u{0}b").description()) { try Process.open("a\u{0}b") }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "o\u{0}").description()) { try Process.open("https://example.com", verb: "o\u{0}") }
+}
+
+#if os(windows)
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's open"))
+fn aFileNothingOpensIsSaidToBeSo(_ scratch: Scratch) throws {
+    // Of a type no application is registered for: the shell, asked for no
+    // dialog, says so and starts nothing.
+    let path = try scratch.file("sable-no-such-type")
+    expectThrows(saying: ProcessError.NoApplication(target: path).description()) { try Process.open(path) }
+    expectThrows(saying: ProcessError.NoApplication(target: path).description()) { try Process.open(path, verb: "surely-no-such-verb") }
+}
+
+@test
+fn windowsHasNoOpenCommand() {
+    expect(Process.openCommand("notes.txt") == none)
+}
+
+#else
+
+@test
+fn theOpenerIsGivenTheTarget() throws {
+    let command = require(Process.openCommand("notes.txt"))
+    #if os(macos)
+    assertEqual(command.program, "open")
+    #else
+    assertEqual(command.program, "xdg-open")
+    #endif
+    assertEqual(command.argumentList, ["notes.txt"])
+    assertEqual(require(Process.openCommand("-n.txt")).argumentList, ["./-n.txt"])
+    assertEqual(require(Process.openCommand("https://example.com/a?b")).argumentList, ["https://example.com/a?b"])
+}
+
+@test
+fn aVerbButOpenIsNotPosixs(_ scratch: Scratch) throws {
+    let path = try scratch.file("txt")
+    expectThrows(saying: ProcessError.Unsupported.description()) { try Process.open(path, verb: "print") }
+}
+
+@test
+fn withNoOpenerNothingIsOpened(_ scratch: Scratch) async throws {
+    // Where there is an opener, it would open the file with an application.
+    let found = try await Command("sh").arguments(["-c", "command -v xdg-open || command -v open"]).output()
+    try skip(if: found.succeeded, "this system has an opener, which would start an application")
+    let path = try scratch.file("txt")
+    expectThrows(saying: ProcessError.NotFound(program: "xdg-open").description()) { try Process.open(path) }
+}
+
+#endif
+
+// ---- Detached, and without a window ----------------------------------------------
+
+@test
+fn aDetachedChildHasNoneOfThisProgramsStreams() async throws {
+    let child = try Command("sort").detached().spawn()
+    expect(child.stdin == none && child.stdout == none && child.stderr == none)
+    // Its input is nothing, so it ends at once.
+    expect(try await child.wait().success)
+}
+
+@test
+fn aDetachedChildIsGivenTheStreamsSaid() async throws {
+    let done = try await sorted(Command("sort").detached())
+    expect(done.succeeded)
+    assertEqual(done.output.replacing("\r\n", with: "\n"), "a\nb\n")
+}
+
+@test
+fn aChildWithNoWindowRunsAsAnyOther() async throws {
+    let done = try await sorted(Command("sort").noWindow())
+    expect(done.succeeded)
+    assertEqual(done.output.replacing("\r\n", with: "\n"), "a\nb\n")
+}
+
+// ---- Process groups --------------------------------------------------------------
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aChildOfThisProgramsGroupIsNotSignalledAsOne() async throws {
+    let child = try Command("sort").stdin(.Piped).stdout(.Null).spawn()
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Kill) }
+    child.stdin!.close()
+    _ = try await child.wait()
+}
+
+@test
+fn aGroupIdIsNotNegative() {
+    expectThrows(saying: ProcessError.InvalidArgument(text: "-2").description()) { _ = try Command("sort").processGroup(-2).spawn() }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "-1").description()) { _ = try Command("sort").userId(-1).spawn() }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "4294967296").description()) { _ = try Command("sort").groupId(4294967296).spawn() }
+}
+
+// ---- Another user ----------------------------------------------------------------
+
+// No account of this machine's: no password logs it on, and none is locked
+// out by trying.
+fn nobody() -> String {
+    return "sable-nobody-\(Process.id())"
+}
+
+@test
+fn anAccountIsNamed() {
+    expectThrows(saying: ProcessError.InvalidArgument(text: "").description()) { _ = try Command("whoami").user("", password: "x").spawn() }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "a\u{0}b").description()) { _ = try Command("whoami").user("a\u{0}b", password: "x").spawn() }
+    expect(Command("whoami").userName == none)
+    expect(Command("whoami").user("CORP\\build", password: "x").userName == "CORP\\build")
+}
+
+@test
+fn aCommandPrintedDoesNotShowItsPassword() {
+    let command = Command("whoami").user("build", password: "hunter2-secret")
+    let printed = "\(command)"
+    expect(printed.contains("build"))
+    expect(!printed.contains("hunter2"))
+    expect(!Reflect.fieldDescriptions(command).contains { $0.contains("hunter2") })
+}
+
+@test
+fn aPasswordWithANulIsRefusedUnshown() {
+    do {
+        _ = try Command("whoami").user(nobody(), password: "secret\u{0}word").spawn()
+        expect(false)
+    } catch {
+        expect(error.description() == ProcessError.InvalidArgument(text: "a password with a NUL in it").description())
+        expect(!error.description().contains("secret"))
+    }
+}
+
+// ---- Priority and processors -------------------------------------------------------
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aChildRunsAtThePriorityGiven() async throws {
+    // A lower one than this program's is anyone's to give. Windows says
+    // its class's base: idle's 4, below normal's 6.
+    #if os(windows)
+    let given: (ThreadPriority, Int)[>..] = [(.Lowest, 4), (.Low, 6)]
+    #else
+    let given: (ThreadPriority, Int)[>..] = [(.Lowest, 19), (.Low, 10)]
+    #endif
+    for (priority, expected) in given {
+        let child = try Command("sort").stdin(.Piped).stdout(.Null).priority(priority).spawn()
+        let found = require(try Process.find(id: child.id))
+        assertEqual(found.priority, expected)
+        child.stdin!.close()
+        expect(try await child.wait().success)
+    }
+}
+
+@test
+fn noProcessorsAreNone() {
+    expectThrows(saying: ProcessError.InvalidArgument(text: "no processor").description()) { _ = try Command("sort").affinity([]).spawn() }
+    expectThrows(saying: ProcessError.InvalidArgument(text: "-1").description()) { _ = try Command("sort").affinity([-1]).spawn() }
+}
+
+#if os(macos)
+
+@test
+fn macOSBindsNoProcessToProcessors() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").affinity([0]).spawn() }
+}
+
+#else
+
+@test
+fn aChildRunsOnTheProcessorsGiven() async throws {
+    let first = require(Thread.affinity?.first ?? ProcessorTopology.current.processors.first?.id)
+    #if os(windows)
+    try skip(if: first >= 64, "the processor is not of the first group's")
+    let done = try await sorted(Command("sort").affinity([first]))
+    expect(done.succeeded)
+    #else
+    let done = try await Command("sh").arguments(["-c", "grep Cpus_allowed_list /proc/$$/status"]).affinity([first]).output()
+    assertEqual(done.output.trimmed(), "Cpus_allowed_list:\t\(first)")
+    #endif
+}
+
+@test
+fn processorsThatAreNotTheMachinesAreRefused() {
+    expect((try? Command("sort").affinity([5000]).spawn()) == none)
+}
+
+#endif
+
+#if os(windows)
+
+// ---- Windows ---------------------------------------------------------------------
+
+@test
+fn windowsJoinsNoOtherGroupNorRunsAsAnotherUser() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").processGroup(4).spawn() }
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").userId(0).spawn() }
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").groupId(0).spawn() }
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot start a program as another user"))
+fn aWrongPasswordIsRefused() async throws {
+    for name in [nobody(), ".\\\(nobody())", "\(nobody())@sable.invalid"] {
+        do {
+            _ = try Command("whoami").stdout(.Null).user(name, password: "not-the-password").spawn()
+            expect(false)
+        } catch .Logon(let user, let code) {
+            expect(user == name)
+            expect(code != 0)
+            expect(!ProcessError.Logon(user: user, code: code).description().contains("not-the-password"))
+        } catch {
+            expect(false, "\(error.description())")
+        }
+    }
+
+    // Nothing else is said of the program till the user is logged on.
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("whoami").user(nobody(), password: "x").userId(0).spawn() }
+}
+
+// Whether this program may make an account: an administrator's, elevated
+// (the high mandatory level, S-1-16-12288).
+fn elevated() -> Bool {
+    if let done = try? Process.run("whoami", ["/groups"], input: "") {
+        return done.succeeded && done.output.contains("S-1-16-12288")
+    }
+
+    return false
+}
+
+// Whether the test may make an account, and remove it after: only where it
+// is asked to, on a CI runner (CI set) or by SABLE_TEST_MAKE_ACCOUNTS=1,
+// never on a machine just because its shell is elevated; and only there in
+// an elevated shell, without which making one fails.
+fn mayMakeAccounts() -> Bool {
+    let asked = Environment.variable("SABLE_TEST_MAKE_ACCOUNTS") == "1" || !(Environment.variable("CI") ?? "").isEmpty
+    return asked && elevated()
+}
+
+@test(skip(if: interpreted() || !mayMakeAccounts(), "making an account to run as is done only when asked (CI, or SABLE_TEST_MAKE_ACCOUNTS=1), in an administrator's elevated shell"))
+fn aProgramRunsAsTheUserGiven() async throws {
+    let name = "sable\(Process.id() % 1_000_000)"
+    let password = "Sb-\(Int.random(in: 100_000_000..<1_000_000_000))!x"
+    let made = try await Command("net").arguments(["user", name, password, "/add"]).output()
+    require(made.succeeded, "net user /add: \(made.errors)")
+    defer {
+        _ = try? Process.run("net", ["user", name, "/delete"], input: "")
+    }
+
+    let root = Environment.variable("SystemRoot") ?? "C:\\Windows"
+    let done = try await Command("whoami").workingDirectory(root).user(name, password: password).output()
+    expect(done.succeeded, "\(done.errors)")
+    expect(done.output.trimmed().lowercased().hasSuffix("\\\(name)"))
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aGroupIsEndedByItsJob() async throws {
+    let child = try Command("sort").stdin(.Piped).stdout(.Null).processGroup(0).spawn()
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Interrupt) }
+    expect(try child.signalGroup(.Kill))
+    expect(try await child.wait() == ExitStatus(code: 1))
+    // Its job let go with it.
+    expect(!(try child.signalGroup(.Terminate)))
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aDetachedChildLeadsAGroup() async throws {
+    let child = try Command("sort").stdin(.Piped).detached().spawn()
+    expect(try child.signalGroup(.Terminate))
+    expect(!(try await child.wait().success))
+}
+
+#else
+
+// ---- POSIX -----------------------------------------------------------------------
+
+@test
+fn posixRunsAsAnotherUserByIdNotByPassword() {
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try Command("sort").user(nobody(), password: "x").spawn() }
+}
+
+fn sh(_ script: String) -> Command {
+    return Command("sh").arguments(["-c", script])
+}
+
+fn said(_ command: Command) async throws -> String {
+    let done = try await command.stderr(.Inherit).output()
+    require(done.succeeded)
+    return done.output.trimmed()
+}
+
+/// Whether the process has ended within a bounded number of tries, reaped
+/// or not (a zombie, Z, or on macOS E on its way out).
+fn hasEnded(_ id: String) async -> Bool {
+    var tries = 0
+    while tries < 400 {
+        let asked = try! await Command("ps").arguments(["-o", "stat=", "-p", id]).stderr(.Null).output()
+        let state = asked.output.trimmed()
+        if state.isEmpty || state.hasPrefix("Z") || state.hasPrefix("E") {
+            return true
+        }
+
+        try? await Task.sleep(for: Duration.milliseconds(10))
+        tries += 1
+    }
+
+    return false
+}
+
+@test
+fn aDetachedChildLeadsASessionAndAGroup() async throws {
+    let group = try await said(sh("ps -o pgid= -p $$").stdout(.Piped).detached())
+    let leader = try await said(sh("echo $$; ps -o pgid= -p $$").stdout(.Piped).detached())
+    let lines = leader.split(separator: '\n').map { String($0).trimmed() }
+    assertEqual(lines.count, 2)
+    assertEqual(lines[0], lines[1])
+    expect(group != "\(Process.id())")
+    #if os(linux)
+    let session = try await said(sh("echo $$; ps -o sid= -p $$").stdout(.Piped).detached())
+    let ids = session.split(separator: '\n').map { String($0).trimmed() }
+    assertEqual(ids.count, 2)
+    assertEqual(ids[0], ids[1])
+    #endif
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aGroupIsSignalledWithAllItStarted() async throws {
+    let child = try sh("sleep 60 & echo $!; wait").stdout(.Piped).processGroup(0).spawn()
+    var lines = child.stdout!.lines().makeAsyncIterator()
+    let started = require(try await lines.next())
+    let group = try await said(Command("ps").arguments(["-o", "pgid=", "-p", started]).stdout(.Piped))
+    assertEqual(group, "\(child.id)")
+    expect(try child.signalGroup(.Kill))
+    expect(try await child.wait() == ExitStatus(signal: .Kill))
+    expect(await hasEnded(started))
+    expectThrows(saying: ProcessError.Unsupported.description()) { _ = try child.signalGroup(.Other(number: 0)) }
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's group signal"))
+fn aChildJoinsTheGroupGiven() async throws {
+    let leader = try Command("cat").stdin(.Piped).stdout(.Null).processGroup(0).spawn()
+    let group = try await said(sh("ps -o pgid= -p $$").stdout(.Piped).processGroup(leader.id))
+    assertEqual(group, "\(leader.id)")
+    expect(try leader.signalGroup(.Terminate))
+    expect(try await leader.wait() == ExitStatus(signal: .Terminate))
+    // None of it is left.
+    expect(!(try leader.signalGroup(.Terminate)))
+}
+
+@test
+fn aGroupOfNoOneIsNotJoined() async {
+    // A group of no process of this session: one that is not there.
+    expect((try? Command("true").processGroup(0x7FFF_FFF0).spawn()) == none)
+}
+
+@test
+fn aChildRunsAsThisUserAndGroup() async throws {
+    let user = require((try await said(sh("id -u").stdout(.Piped))).toInt())
+    let group = require((try await said(sh("id -g").stdout(.Piped))).toInt())
+    assertEqual(try await said(sh("id -u; id -g").stdout(.Piped).userId(user).groupId(group)), "\(user)\n\(group)")
+}
+
+@test
+fn anotherUserIsRootsToGive() async throws {
+    let user = require((try await said(sh("id -u").stdout(.Piped))).toInt())
+    try skip(if: user == 0, "root may give a child any user")
+    expectThrows(saying: ProcessError.PermissionDenied(program: "true").description()) { _ = try Command("true").userId(0).spawn() }
+    expectThrows(saying: ProcessError.PermissionDenied(program: "true").description()) { _ = try Command("true").groupId(0).spawn() }
+}
+
+@test
+fn rootGivesAChildAnotherUser() async throws {
+    let user = require((try await said(sh("id -u").stdout(.Piped))).toInt())
+    try skip(if: user != 0, "only root may give a child another user")
+    assertEqual(try await said(sh("id -u; id -G").stdout(.Piped).userId(65534).groupId(65534)), "65534\n65534")
+}
+
+// Whether this program may raise a process's priority, as the system
+// says when asked to: a shell of its own renices itself to -10 (High's
+// nice is -5, Highest's -10). Root may, and so may another user where the
+// system lets it (Linux's RLIMIT_NICE, or a macOS that does), which the
+// user's id alone does not say.
+fn mayRaisePriority() async throws -> Bool {
+    return try await sh("renice -n -10 -p $$").stdout(.Null).stderr(.Null).status().success
+}
+
+// Where renice is refused, a higher priority is refused too, or the system
+// lets the child have it all the same: macOS runners refuse a shell's
+// renice of itself and yet start a child at -10. Either way the child never
+// runs at a priority other than the one asked for.
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aHigherPriorityIsRefusedOrGivenWithoutPrivilege() async throws {
+    try skip(if: try await mayRaisePriority(), "this user may raise a process's priority (renice -n -10 succeeded)")
+    for (priority, expected) in [(ThreadPriority.Highest, -10), (ThreadPriority.High, -5)] {
+        do {
+            let child = try Command("sort").stdin(.Piped).stdout(.Null).priority(priority).spawn()
+            let found = require(try Process.find(id: child.id))
+            assertEqual(found.priority, expected)
+            child.stdin!.close()
+            expect(try await child.wait().success)
+        } catch .PermissionDenied(let program) {
+            assertEqual(program, "sort")
+        }
+    }
+}
+
+@test(skip(if: interpreted(), "the interpreter cannot call the runtime's list"))
+fn aHigherPriorityIsGivenWithPrivilege() async throws {
+    try skip(if: !(try await mayRaisePriority()), "only a user who may raise a process's priority (renice -n -10) may give it to a child")
+    for (priority, expected) in [(ThreadPriority.Highest, -10), (ThreadPriority.High, -5)] {
+        let child = try Command("sort").stdin(.Piped).stdout(.Null).priority(priority).spawn()
+        let found = require(try Process.find(id: child.id))
+        assertEqual(found.priority, expected)
+        child.stdin!.close()
+        expect(try await child.wait().success)
+    }
+}
+
+#endif
+
+#endif

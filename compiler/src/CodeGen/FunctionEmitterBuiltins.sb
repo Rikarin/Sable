@@ -26,7 +26,7 @@ extension FunctionEmitter {
             operands.append(name(operand))
         }
 
-        let result: () -> String = {
+        let result = {
             let made = self.fresh()
             self.names[builtin] = made
             return made
@@ -41,7 +41,7 @@ extension FunctionEmitter {
             }
 
             let call = "@\(builtin.name)(\(passed.joined(separator: ", ")))"
-            if builtin.type == SilType.unit {
+            if builtin.type == .unit {
                 line("call void \(call)")
             } else {
                 line("\(result()) = call \(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.type)!)) \(call)")
@@ -444,8 +444,20 @@ extension FunctionEmitter {
                 }
 
                 let align = builtin.name == "raw_load_unaligned" ? 1 : TypeLayout.align(builtin.type).max(other: 1)
+                let type = LlvmEmitter.type(builtin.type)
                 let value = result()
-                line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(at), align \(align)")
+                // Frozen (LlvmEmitterFacts.sb): raw memory may never have
+                // been written, and its undefined bits would make the
+                // value, passed on as 'noundef', undefined behaviour. A
+                // reference read so is the program's to have put there.
+                if type == "ptr" {
+                    line("\(value) = load ptr, ptr \(at), align \(align)")
+                } else {
+                    let loaded = fresh()
+                    line("\(loaded) = load \(type), ptr \(at), align \(align)")
+                    line("\(value) = freeze \(type) \(loaded)")
+                }
+
                 if builtin.name != "raw_take" {
                     own(true, builtin.type, value)
                 }
@@ -646,7 +658,7 @@ extension FunctionEmitter {
             case "closure_context" => {
                 let context = result()
                 line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
-                own(true, SilType.object, context)
+                own(true, .object, context)
                 return
             }
 
@@ -692,7 +704,7 @@ extension FunctionEmitter {
                         passed.append("i64 \(slicePart(operands[i], slice, 1))")
                         passed.append("i64 \(slicePart(operands[i], slice, 2))")
                     } else {
-                        passed.append((type == SilType.int ? "i64 " : type == SilType.bool ? "i1 zeroext " : "ptr ") + operands[i])
+                        passed.append((type == .int ? "i64 " : type == .bool ? "i1 zeroext " : "ptr ") + operands[i])
                     }
                 }
 
@@ -701,11 +713,11 @@ extension FunctionEmitter {
                 }
 
                 let call = "@sable_\(net)(\(passed.joined(separator: ", ")))"
-                if builtin.type == SilType.unit {
+                if builtin.type == .unit {
                     line("call void \(call)")
-                } else if builtin.type == SilType.int {
+                } else if builtin.type == .int {
                     line("\(result()) = call i64 \(call)")
-                } else if builtin.type == SilType.bool {
+                } else if builtin.type == .bool {
                     line("\(result()) = call zeroext i1 \(call)")
                 } else {
                     line("\(result()) = call ptr \(call)")
@@ -793,6 +805,12 @@ extension FunctionEmitter {
 
         // Exclusivity markers: kept in checked builds, gone in the others.
         if builtin.name.hasPrefix("access_") {
+            // A table's global is checked for the store that sets it, which
+            // is not emitted (StaticObjects.stores): nothing writes it.
+            if let global = builtin.operands[0] as? GlobalAddrInst, builtin.name == "access_check_modify", emitter.staticObjects.tableGlobals.contains(global.global) {
+                return
+            }
+
             if emitter.checkExclusivity && builtin.name.hasPrefix("access_check_") {
                 checkAccess(builtin.operands[0], builtin.name == "access_check_modify")
             } else if emitter.checkExclusivity && builtin.name == "access_end" {
@@ -1057,7 +1075,7 @@ extension FunctionEmitter {
 
             // Each object an '@immortal' global holds.
             case "make_immortal" => {
-                emitter.ownership(output, "  ", Witnessing.Immortal, builtin.operands[0].type, operands[0], dbg: dbg)
+                emitter.ownership(output, "  ", .Immortal, builtin.operands[0].type, operands[0], dbg: dbg)
                 return
             }
 
@@ -1548,7 +1566,7 @@ extension FunctionEmitter {
     /// The C#'s 'case "ref_is_unique" when builtin.Operands[0].Type is
     /// AddressType { Pointee: ArrayType }': an array's buffer, the only
     /// reference to it: the empty array, which has none, is.
-    fn refIsUniqueArray(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+    fn refIsUniqueArray(_ _builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         let array = fresh()
         let isNull = fresh()
         let empty = newLabel("unique.empty")

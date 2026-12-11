@@ -1,13 +1,15 @@
 module Main
 
-// src/Sable.Driver/Packages/Manifest.cs: 'sable.toml' (docs/05 §5.2), read
-// and validated. Every error names the file, the line and the key; a
+// src/Sable.Driver/Packages/Manifest.cs: a manifest (docs/05 §5.2) as the
+// canonical TOML 'package.sb' and 'workspace.sb' evaluate to, read and
+// validated. Every error names the file, the line and the key; a
 // manifest with any error is refused whole, with all of them.
 //
-// '[lints]' is read for its levels against the built-in lints' names, as
-// LintConfiguration.FromTable reads it.
+// '[lints]' is read for its levels against the lints the compiler has, as
+// LintConfiguration.fromTable reads them.
 
 import Compiler.CodeGen
+import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
@@ -80,7 +82,7 @@ struct GitReference {
 /// A dependency as a manifest declares it.
 struct DependencySpec {
     var name: String
-    var version: VersionReq?
+    var version: VersionRequirement?
     var path: String?
     var git: String?
     var optional: Bool
@@ -93,7 +95,7 @@ struct DependencySpec {
 
     /// What a resolver holds it to: the version written, or any version of a
     /// path dependency.
-    var requirement: VersionReq => version ?? VersionReq.anything
+    var requirement: VersionRequirement => version ?? VersionRequirement.anyVersion
 
     /// Whether it applies to a build for this machine: always, unless its
     /// 'when' names another operating system or architecture.
@@ -131,12 +133,10 @@ struct DependencyCondition {
     }
 
     static fn parse(_ text: String) -> (String, String)? {
-        guard let opening = SemVersion.indexOf(text, '('), opening > 0, text.hasSuffix(")") else {
+        guard let (kind, inside) = text.splitOnce("("), !kind.isEmpty, text.hasSuffix(")") else {
             return none
         }
 
-        let kind = SemVersion.before(text, opening)
-        let inside = SemVersion.after(text, opening)
         let value = String(inside.prefix(inside.count - 1))
         if kind == "os" && ["macos", "linux", "windows", "wasi", "browser", "ios", "android"].contains(value) {
             return (kind, value)
@@ -227,6 +227,10 @@ final class WorkspaceSpec {
     /// workspace's directory.
     var dependencies: DependencySpec[>..] = []
 
+    /// '[workspace.lints]', the `lints:` of a workspace's `shared:`: each
+    /// lint's level for every member, under the member's own.
+    var lints: ManifestLints = ManifestLints()
+
     init(_ members: String[>..], _ exclude: String[>..]) {
         self.members = members
         self.exclude = exclude
@@ -286,7 +290,11 @@ struct ManifestTestSettings {
 /// '[build]': a build script and what it may touch (docs/05 §5.6).
 struct BuildSpec {
     let script: String
+
+    // Read by compiler/tests alone, which the package's lint does not see.
+    @allow(unused_internal)
     let allowNet: Bool
+
     let allowExec: String[>..]
     let allowRead: String[>..]
     let allowWrite: String[>..]
@@ -295,12 +303,17 @@ struct BuildSpec {
 /// '[package]'.
 struct PackageInfo {
     let name: String
-    let version: SemVersion
+    let version: Version
+
+    // Read by compiler/tests alone, which the package's lint does not see.
+    @allow(unused_internal)
     let edition: String
+
+    // Read by compiler/tests alone, which the package's lint does not see.
+    @allow(unused_internal)
     let authors: String[>..]
-    let license: String?
+
     let description: String?
-    let repository: String?
     var readme: String? = none
     var keywords: String[>..] = []
     var include: String[>..] = []
@@ -313,8 +326,22 @@ struct PackageInfo {
 struct ManifestLints {
     var levels: (name: String, level: String)[>..] = []
 
-    /// The built-in lints, in the order Lints.All has them.
-    static var names: String[>..] => ["unused_local", "unused_parameter", "unused_import", "var_never_mutated", "shadowed_parameter", "unused_result", "let_discard", "copy_and_write_back", "shadowed_local", "self_assignment", "unused_private", "constant_arithmetic"]
+    /// The lints the compiler has, in the order it runs them: the one list
+    /// a new lint is added to is its registration (Lints.all).
+    static var names: String[>..] => LintConfiguration.`default`.all.map { $0.name }
+
+    static fn unknown(_ name: String) -> String => "no lint named '\(name)'; 'sable lint --list' lists them"
+
+    static fn notALevel(_ name: String, _ level: String) -> String => "lint '\(name)': '\(level)' is not a level; use \"allow\", \"warn\", \"error\" or \"deny\""
+
+    /// The workspace's levels with these over them: what a member is
+    /// linted at.
+    fn over(_ shared: ManifestLints) -> ManifestLints {
+        var both = ManifestLints()
+        both.levels = shared.levels
+        both.levels.append(contentsOf: levels)
+        return both
+    }
 
     static fn level(_ text: String) -> String? {
         if text == "allow" || text == "warn" {
@@ -329,7 +356,8 @@ struct ManifestLints {
     }
 }
 
-/// 'sable.toml', read and validated.
+/// A manifest, as the canonical TOML its package.sb and workspace.sb
+/// evaluate to, read and validated.
 final class Manifest {
     let file: String
 
@@ -354,8 +382,8 @@ final class Manifest {
     /// Each feature and what it turns on, as written.
     var features: Dictionary<String, String[>..]> = [:]
 
-    var dev: Profile = Profile.dev
-    var release: Profile = Profile.release
+    var dev: Profile = .dev
+    var release: Profile = .release
 
     /// The package's own profiles, by name.
     var profiles: Dictionary<String, Profile> = [:]
@@ -393,8 +421,6 @@ final class Manifest {
         self.file = file
     }
 
-    var packageName: String? => pkg?.name
-
     /// The settings for a build for 'target', if the manifest has any.
     fn targetSettingsFor(_ target: NativeTarget) -> TargetSettings? {
         for settings in targets {
@@ -404,45 +430,6 @@ final class Manifest {
         }
 
         return none
-    }
-
-    /// Whether a manifest's text takes anything from its workspace:
-    /// '(^|[\s{,.])workspace\s*=\s*true', matched by hand.
-    static fn usesInheritance(_ text: String) -> Bool {
-        let chars = Toml.charsOf(text)
-        let word = Toml.charsOf("workspace")
-        var i = 0
-        while i + word.count <= chars.count {
-            var matched = true
-            for j in 0..<word.count {
-                if chars[i + j] != word[j] {
-                    matched = false
-                    break
-                }
-            }
-
-            if matched && (i == 0 || chars[i - 1].isWhitespace || chars[i - 1] == '{' || chars[i - 1] == ',' || chars[i - 1] == '.' || chars[i - 1] == '\n') {
-                var k = i + word.count
-                while k < chars.count && chars[k].isWhitespace {
-                    k += 1
-                }
-
-                if k < chars.count && chars[k] == '=' {
-                    k += 1
-                    while k < chars.count && chars[k].isWhitespace {
-                        k += 1
-                    }
-
-                    if k + 4 <= chars.count && chars[k] == 't' && chars[k + 1] == 'r' && chars[k + 2] == 'u' && chars[k + 3] == 'e' {
-                        return true
-                    }
-                }
-            }
-
-            i += 1
-        }
-
-        return false
     }
 
     /// The profile a build asks for by name.
@@ -509,13 +496,13 @@ final class Manifest {
 
     /// '^([a-z][a-z0-9_-]*/)?[a-z][a-z0-9_-]*$'.
     static fn isValidPackageName(_ name: String) -> Bool {
-        let parts = SemVersion.splitAll(name, '/')
+        let parts = name.split(separator: '/')
         if parts.count > 2 {
             return false
         }
 
         for part in parts {
-            if !Manifest.isLowerName(part, maximum: Int.max) {
+            if !Manifest.isLowerName(part, maximum: .max) {
                 return false
             }
         }
@@ -555,13 +542,13 @@ final class Manifest {
         return true
     }
 
-    /// Reads the manifest TOML 'text', from 'file'.
-    static fn parse(_ text: String, _ file: String = "sable.toml", _ inheritance: WorkspaceInheritance? = none) throws(PackageError) -> Manifest {
+    /// Reads the canonical TOML 'text' a manifest evaluated to, from 'file'.
+    static fn parse(_ text: String, _ file: String = "package.sb", _ inheritance: WorkspaceInheritance? = none) throws(PackageError) -> Manifest {
         var root = TomlValue.table(TomlPosition(line: 1, column: 1))
         do {
             root = try Toml.parse(text, file)
         } catch {
-            throw PackageError.manifest([ManifestError(file: file, line: error.position.line, key: "(syntax)", message: error.reason)])
+            throw .manifest([ManifestError(file: file, line: error.position.line, key: "(syntax)", message: error.reason)])
         }
 
         let reader = ManifestReader(file, inheritance)
@@ -763,19 +750,7 @@ final class ManifestReader {
 
         var lints = ManifestLints()
         if let lintTable = table(root, "lints", "lints") {
-            for key in lintTable.keys {
-                guard let level = string(lintTable, key, "lints.\(key)") else {
-                    continue
-                }
-
-                if !ManifestLints.names.contains(key) {
-                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "no lint named '\(key)'; the lints are \(ManifestLints.names.joined(separator: ", "))"))
-                } else if let parsed = ManifestLints.level(level) {
-                    lints.levels.append((name: key, level: parsed))
-                } else {
-                    errors.append(ManifestError(file: file, line: lintTable.position.line, key: "lints", message: "lint '\(key)': '\(level)' is not a level; use \"allow\", \"warn\" or \"error\""))
-                }
-            }
+            lints = readLints(lintTable, "lints")
         }
 
         var generatorInputs: String[>..] = []
@@ -823,7 +798,7 @@ final class ManifestReader {
         }
 
         if !errors.isEmpty {
-            throw PackageError.manifest(errors)
+            throw .manifest(errors)
         }
 
         let manifest = Manifest(file)
@@ -995,27 +970,26 @@ final class ManifestReader {
         }
 
         let versionText = string(table, "version", "package.version")
-        var version: SemVersion? = none
+        var version: Version? = none
         if versionText == none && table.get("version") == none {
             error(table, "package", "package.version", "a package needs a version")
         } else if let text = versionText {
-            let (parsed, problem) = SemVersion.parse(text)
-            if let v = parsed {
-                version = v
-            } else {
-                error(table, "version", "package.version", "'\(text)' is not a semantic version: \(problem)")
+            do {
+                version = try Version.parse(text)
+            } catch {
+                self.error(table, "version", "package.version", "'\(text)' is not a semantic version: \(error.description())")
             }
         }
 
         let edition = string(table, "edition", "package.edition") ?? Manifest.defaultEdition
-        if edition.count != 4 || !SemVersion.allDigits(edition) {
+        if edition.count != 4 || !edition.toArray().allSatisfy({ $0.isAsciiDigit }) {
             error(table, "edition", "package.edition", "'\(edition)' is not an edition: an edition is a year, like \"\(Manifest.defaultEdition)\"")
         }
 
         let authors = strings(table, "authors", "package.authors") ?? []
-        let license = string(table, "license", "package.license")
+        _ = string(table, "license", "package.license")
         let description = string(table, "description", "package.description")
-        let repository = string(table, "repository", "package.repository")
+        _ = string(table, "repository", "package.repository")
         let readme = string(table, "readme", "package.readme")
         if let readmePath = readme, !ManifestReader.isRelativeWithin(readmePath) {
             error(table, "readme", "package.readme", "'\(readmePath)' is not a path inside the package")
@@ -1039,7 +1013,7 @@ final class ManifestReader {
             return none
         }
 
-        var info = PackageInfo(name: packageName, version: packageVersion, edition: edition, authors: authors, license: license, description: description, repository: repository)
+        var info = PackageInfo(name: packageName, version: packageVersion, edition: edition, authors: authors, description: description)
         info.readme = readme
         info.keywords = keywords
         info.include = include
@@ -1060,12 +1034,33 @@ final class ManifestReader {
         return patterns
     }
 
+    /// A '[lints]' table: each lint's level, checked against the lints
+    /// there are.
+    fn readLints(_ lintTable: TomlValue, _ path: String) -> ManifestLints {
+        var lints = ManifestLints()
+        for key in lintTable.keys {
+            guard let level = string(lintTable, key, "\(path).\(key)") else {
+                continue
+            }
+
+            if !ManifestLints.names.contains(key) {
+                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.unknown(key)))
+            } else if let parsed = ManifestLints.level(level) {
+                lints.levels.append((name: key, level: parsed))
+            } else {
+                errors.append(ManifestError(file: file, line: lintTable.position.line, key: path, message: ManifestLints.notALevel(key, level)))
+            }
+        }
+
+        return lints
+    }
+
     static fn isRelativeWithin(_ path: String) -> Bool =>
-        !path.isEmpty && !FileGlob.isRooted(path) && !SemVersion.splitAll(path.replacing("\\", with: "/"), '/').contains("..")
+        !path.isEmpty && !FileGlob.isRooted(path) && !path.replacing("\\", with: "/").split(separator: '/').contains("..")
 
     fn readWorkspace(_ table: TomlValue) -> WorkspaceSpec {
         for key in table.keys {
-            if key == "members" || key == "exclude" || key == "package" || key == "dependencies" {
+            if key == "members" || key == "exclude" || key == "package" || key == "dependencies" || key == "lints" {
                 continue
             }
 
@@ -1090,9 +1085,10 @@ final class ManifestReader {
             }
 
             if let version = shared.get("version"), version.isString {
-                let (_, problem) = SemVersion.parse(version.text)
-                if !problem.isEmpty {
-                    error(shared, "version", "workspace.package.version", "'\(version.text)' is not a semantic version: \(problem)")
+                do {
+                    _ = try Version.parse(version.text)
+                } catch {
+                    self.error(shared, "version", "workspace.package.version", "'\(version.text)' is not a semantic version: \(error.description())")
                 }
             }
         }
@@ -1107,6 +1103,10 @@ final class ManifestReader {
         let spec = WorkspaceSpec(strings(table, "members", "workspace.members") ?? [], strings(table, "exclude", "workspace.exclude") ?? [])
         spec.pkg = pkg
         spec.dependencies = dependencies
+        if let lintTable = self.table(table, "lints", "workspace.lints") {
+            spec.lints = readLints(lintTable, "workspace.lints")
+        }
+
         return spec
     }
 
@@ -1175,7 +1175,7 @@ final class ManifestReader {
             }
 
             let versionText = string(detail, "version", "\(path).version")
-            var version: VersionReq? = none
+            var version: VersionRequirement? = none
             if let text = versionText {
                 version = requirement(text, detail.get("version")!, "\(path).version")
             }
@@ -1219,7 +1219,7 @@ final class ManifestReader {
             let optional = bool(detail, "optional", "\(path).optional") ?? false
             let defaultFeatures = bool(detail, "default-features", "\(path).default-features") ?? true
             let features = strings(detail, "features", "\(path).features") ?? []
-            let executables: String[>..]? = tools ? strings(detail, "executables", "\(path).executables") ?? [] : none
+            let executables = tools ? strings(detail, "executables", "\(path).executables") ?? [] : none
             result.append(DependencySpec(name: name, version: version, path: dependencyPath, git: git, optional: optional, defaultFeatures: defaultFeatures, features: features, line: line, when: when, reference: reference, executables: executables))
         }
 
@@ -1275,14 +1275,13 @@ final class ManifestReader {
         return made
     }
 
-    fn requirement(_ text: String, _ value: TomlValue, _ path: String) -> VersionReq? {
-        let (requirement, problem) = VersionReq.parse(text)
-        if let found = requirement {
-            return found
+    fn requirement(_ text: String, _ value: TomlValue, _ path: String) -> VersionRequirement? {
+        do {
+            return try VersionRequirement.parse(text)
+        } catch {
+            errorAt(value, path, "'\(text)' is not a version requirement: \(error.description())")
+            return none
         }
-
-        errorAt(value, path, problem)
-        return none
     }
 
     fn readFeatures(_ root: TomlValue, _ dependencies: DependencySpec[>..]) -> Dictionary<String, String[>..]> {
@@ -1321,8 +1320,8 @@ final class ManifestReader {
                     if !optional.contains(named) {
                         error(featureTable, name, path, all.contains(named) ? "'\(value)' names a dependency that is not optional: mark it 'optional = true'" : "'\(value)' names no dependency")
                     }
-                } else if let slash = SemVersion.indexOf(value, '/'), slash > 0 {
-                    var dependency = SemVersion.before(value, slash)
+                } else if let (before, _) = value.splitOnce("/"), !before.isEmpty {
+                    var dependency = before
                     while dependency.hasSuffix("?") {
                         dependency = String(dependency.prefix(dependency.count - 1))
                     }
@@ -1413,7 +1412,7 @@ final class ManifestReader {
     /// Why a profile of the package's own cannot be called 'name'; none
     /// when it can.
     static fn profileNameProblem(_ name: String) -> String? {
-        if !Manifest.isLowerName(name, maximum: Int.max) {
+        if !Manifest.isLowerName(name, maximum: .max) {
             return "'\(name)' is not a profile name: lower-case letters, digits, '-' and '_', starting with a letter"
         }
 

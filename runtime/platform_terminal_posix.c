@@ -98,9 +98,31 @@ static void terminal_undo(void) {
     }
 }
 
+// The lines of status on standard error's terminal erased, as the program
+// ends: not as it is stopped, when they stay as they are drawn.
+static void terminal_erase_status(int shown) {
+    int lines = shown >> TERMINAL_STATUS_SHIFT;
+    if (lines <= 0 || terminal_owner != getpid()) {
+        return;
+    }
+
+    char text[32];
+    const char *left = text;
+    size_t count = terminal_status_erasing(lines, text);
+    while (count > 0) {
+        ssize_t put = write(STDERR_FILENO, left, count);
+        if (put > 0) {
+            left += put;
+            count -= (size_t)put;
+        } else if (errno != EINTR) {
+            return;
+        }
+    }
+}
+
 static void terminal_restore(void) {
     terminal_undo();
-    __atomic_store_n(&terminal_shown, 0, __ATOMIC_RELEASE);
+    terminal_erase_status(__atomic_exchange_n(&terminal_shown, 0, __ATOMIC_ACQ_REL));
     __atomic_store_n(&terminal_mode_now, 0, __ATOMIC_RELEASE);
 }
 

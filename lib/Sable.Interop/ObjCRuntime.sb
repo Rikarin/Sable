@@ -135,7 +135,7 @@ public struct ObjCRuntime: Sendable {
     /// The selector of the name, registered: `@selector(add:to:)` is
     /// `selector("add:to:")`.
     public fn selector(_ name: String) -> ObjCSelector {
-        return ObjCSelector(raw: name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.registerSelector(text.pointer) })
+        return ObjCSelector(raw: name.withCString { text in functions.registerSelector(text.pointer) })
     }
 
     /// The selector's name.
@@ -148,7 +148,7 @@ public struct ObjCRuntime: Sendable {
     /// The class of the name, if one is loaded: `NSObject` is libobjc's, the
     /// others are those of the frameworks the program has loaded.
     public fn classNamed(_ name: String) -> ObjCClass? {
-        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.lookUpClass(text.pointer) }
+        let found = name.withCString { text in functions.lookUpClass(text.pointer) }
         return found.isNull ? none : ObjCClass(raw: found)
     }
 
@@ -173,7 +173,7 @@ public struct ObjCRuntime: Sendable {
     /// The protocol of the name, if a loaded image declares it: Foundation's
     /// `NSCopying` once Foundation is loaded.
     public fn protocolNamed(_ name: String) -> ObjCProtocol? {
-        let found = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.lookUpProtocol(text.pointer) }
+        let found = name.withCString { text in functions.lookUpProtocol(text.pointer) }
         return found.isNull ? none : ObjCProtocol(raw: found)
     }
 
@@ -193,25 +193,25 @@ public struct ObjCRuntime: Sendable {
     /// class loaded may have. Its methods, protocols and instance variables
     /// are added, then it is registered, after which its objects are made.
     public fn defineClass(_ name: String, superclass: ObjCClass) throws(ObjCError) -> ObjCClassDefinition {
-        let pair = name.withCString { (text: CStr) -> RawPtr<Opaque> in functions.allocateClassPair(superclass.raw, text.pointer, 0) }
+        let pair = name.withCString { text in functions.allocateClassPair(superclass.raw, text.pointer, 0) }
         if pair.isNull {
-            throw ObjCError.ClassNotDefined(name: name)
+            throw .ClassNotDefined(name: name)
         }
 
         // A place for the Sable value of each object, and a dealloc that lets
         // it go: one, in the first of a line of classes Sable defines.
-        let inherited = sableValueIvar.withCString { (ivar: CStr) -> RawPtr<Opaque> in functions.instanceVariable(superclass.raw, ivar.pointer) }
+        let inherited = sableValueIvar.withCString { ivar in functions.instanceVariable(superclass.raw, ivar.pointer) }
         if inherited.isNull {
             let alignment = U8.truncating(MemoryLayout<Int>.size.trailingZeroCount)
-            let added = sableValueIvar.withCString { (ivar: CStr) -> U8 in
-                return "^v".withCString { (types: CStr) -> U8 in
+            let added = sableValueIvar.withCString { ivar in
+                return "^v".withCString { types in
                     functions.addIvar(pair, ivar.pointer, CSize(MemoryLayout<Int>.size), alignment, types.pointer)
                 }
             }
 
             precondition(added != 0, "a new class has no instance variable of the name yet")
-            let dealloc: CFunction<(ObjCObject, ObjCSelector) -> ()> = cFunction(deallocSableObject)
-            _ = "v@:".withCString { (types: CStr) -> U8 in functions.addMethod(pair, selector("dealloc").raw, dealloc.pointer, types.pointer) }
+            let dealloc = cFunction(deallocSableObject)
+            _ = "v@:".withCString { types in functions.addMethod(pair, selector("dealloc").raw, dealloc.pointer, types.pointer) }
         }
 
         return ObjCClassDefinition(functions: functions, raw: pair, name: name)
@@ -319,9 +319,9 @@ let sableValueIvar = "sable.value"
 // class not defined by Sable has none of.
 fn sableValuePlace(_ functions: ObjCFunctions, _ object: ObjCObject) -> RawPtr<Int> {
     precondition(!object.isNull, "a Sable value attached to nil")
-    let ivar = sableValueIvar.withCString { (name: CStr) -> RawPtr<Opaque> in functions.instanceVariable(functions.objectClass(object.raw), name.pointer) }
+    let ivar = sableValueIvar.withCString { name in functions.instanceVariable(functions.objectClass(object.raw), name.pointer) }
     precondition(!ivar.isNull, "a Sable value is attached to an object of a class Sable defined")
-    return RawPtr<Int>(address: object.raw.address + functions.ivarOffset(ivar))
+    return RawPtr(address: object.raw.address + functions.ivarOffset(ivar))
 }
 
 fn releaseSableValue(_ held: Int) {
@@ -346,7 +346,7 @@ fn deallocSableObject(_ me: ObjCObject, _ command: ObjCSelector) {
         releaseSableValue(held)
     }
 
-    let own: CFunction<(ObjCObject, ObjCSelector) -> ()> = cFunction(deallocSableObject)
+    let own = cFunction(deallocSableObject)
     var above = functions.objectClass(me.raw)
     while functions.methodImplementation(above, command.raw) == own.pointer {
         above = functions.superclass(above)
@@ -358,7 +358,7 @@ fn deallocSableObject(_ me: ObjCObject, _ command: ObjCSelector) {
         let receiverAndClass = RawPtr<RawPtr<Opaque>>.allocate(count: 2)
         receiverAndClass.initialize(to: me.raw, at: 0)
         receiverAndClass.initialize(to: above, at: 1)
-        let sendSuper: (RawPtr<RawPtr<Opaque>>, ObjCSelector) -> () = CFunction<(RawPtr<RawPtr<Opaque>>, ObjCSelector) -> ()>(
+        let sendSuper = CFunction<(RawPtr<RawPtr<Opaque>>, ObjCSelector) -> ()>(
             pointer: functions.messageSendSuper).function()
         sendSuper(receiverAndClass, command)
         receiverAndClass.deallocate()
@@ -388,7 +388,7 @@ unsafe fn loadObjCRuntime() -> ObjCLoad {
         return .Failed(error: error)
     }
     #else
-    return .Failed(error: LibraryError.NotLoaded(library: "libobjc", reason: "Objective-C's runtime is Apple's systems', which this is none of"))
+    return .Failed(error: .NotLoaded(library: "libobjc", reason: "Objective-C's runtime is Apple's systems', which this is none of"))
     #endif
 }
 
@@ -464,5 +464,5 @@ fn symbolAddress(_ library: DynamicLibrary, _ name: String) throws(LibraryError)
         }
     }
 
-    throw LibraryError.NoSymbol(name: name, library: "\(library.path)")
+    throw .NoSymbol(name: name, library: "\(library.path)")
 }

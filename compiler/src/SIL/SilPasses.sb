@@ -65,9 +65,10 @@ public struct SilPassManager {
     /// made direct, and those it answers with one of a few small overrides
     /// test for each first; loads only borrowed for a call are borrowed
     /// before the call is inlined, as afterwards the borrow would span the
-    /// callee's blocks; then small callees are inlined, then the
-    /// '@autoclosure' closures they call or drop (InlineClosures), and the
-    /// chain of blocks each call leaves merged, so that the passes after
+    /// callee's blocks; then small callees are inlined, each function's
+    /// paths that never come back moved out of line as it is (OutlineCold),
+    /// then the '@autoclosure' closures they call or drop (InlineClosures),
+    /// and the chain of blocks each call leaves merged, so that the passes after
     /// see the callee's body in the caller's; a loop too big to inline that
     /// is given a closure with no context is called as a copy made for
     /// that code (SpecialiseClosures); an owned parameter a function only
@@ -97,8 +98,11 @@ public struct SilPassManager {
     /// - 's': 'optimisingPasses' without loop versioning, which copies a
     ///   loop for its fast path, or speculative devirtualisation, which
     ///   copies a call for each guess; generic code is specialised only
-    ///   where it is small or called in a loop.
-    /// - 'z': without the inliner too, which copies callees into every caller.
+    ///   where it is small or called in a loop, and copies of it that differ
+    ///   only in the classes they hold references to share one body
+    ///   (ShareLayouts).
+    /// - 'z': without the inliner too, which copies callees into every
+    ///   caller; copies shared as at 's'.
     ///
     /// The same, with a profile's pass (CallProfile) — one that counts the
     /// calls, or one that guesses from the counts — where the static
@@ -144,13 +148,13 @@ public struct SilPassManager {
             }
             case "2", "3" => return SilPassManager.optimisingPasses
             case "s" => {
-                var passes: (any SilPass)[>..] = [Specialise(forSize: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
+                var passes: (any SilPass)[>..] = [Specialise(forSize: true), ShareLayouts(inlining: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
                 passes.append(contentsOf: [ProveNoOverflow(), Simplify(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
             }
             case "z" => {
-                var passes: (any SilPass)[>..] = [Devirtualise(), Simplify(), ExpandViews()]
+                var passes: (any SilPass)[>..] = [ShareLayouts(), Devirtualise(), Simplify(), ExpandViews()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
                 passes.append(contentsOf: [Simplify(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
@@ -169,7 +173,7 @@ public struct SilPassManager {
 
         for function in silModule.functions {
             if !reached.contains(function.name) {
-                _ = silModule.unreached.insert(function.name)
+                silModule.unreached.insert(function.name)
             }
         }
 
@@ -635,7 +639,7 @@ public final class PromoteSlots: SilPass {
             // A slot needing a value from nowhere: leave it in memory and
             // promote the rest.
             if let at = candidates.firstIndex(of: refused) {
-                _ = candidates.remove(at: at)
+                candidates.remove(at: at)
             }
         }
     }
@@ -664,7 +668,7 @@ public final class PromoteSlots: SilPass {
                     // Stored to, not stored somewhere.
                     let fine = instruction is LoadInst || (instruction is StoreInst && i == 1) || instruction is DeallocStackInst
                     if !fine {
-                        _ = disqualified.insert(used)
+                        disqualified.insert(used)
                     }
                 }
             }
@@ -697,7 +701,7 @@ public final class PromoteSlots: SilPass {
         for slot in slots {
             for block in blocks {
                 if block != function.entry && predecessors[block]!.count > 1 && liveIn[slot]!.contains(block) {
-                    _ = arguments.insert(BlockSlot(block, slot))
+                    arguments.insert(BlockSlot(block, slot))
                     if taking.insert(block) {
                         takingArguments.append(block)
                     }
@@ -743,16 +747,16 @@ public final class PromoteSlots: SilPass {
             for instruction in block.instructions {
                 if let load = instruction as? LoadInst, load.address == slot {
                     if !writes.contains(block) {
-                        _ = readsFirst.insert(block)
+                        readsFirst.insert(block)
                     }
                 } else if let store = instruction as? StoreInst, store.address == slot {
-                    _ = writes.insert(block)
+                    writes.insert(block)
                 }
             }
         }
 
         var live = readsFirst
-        let pending = Queue<SilBlock>(readsFirst.toArray())
+        let pending = Queue(readsFirst.toArray())
         while let next = pending.dequeue() {
             for predecessor in predecessors[next]! {
                 if !writes.contains(predecessor) && live.insert(predecessor) {
@@ -866,7 +870,7 @@ public final class PromoteSlots: SilPass {
 
         var valueOut: Dictionary<BlockSlot, SilValue> = [:]
         var replace: Dictionary<SilValue, SilValue> = [:]
-        let isSlot = Set<AllocStackInst>(slots)
+        let isSlot = Set(slots)
 
         fn valueIn(_ block: SilBlock, _ slot: AllocStackInst) -> SilValue? {
             if let argument = argumentOf[BlockSlot(block, slot)] {
@@ -961,7 +965,7 @@ public final class PromoteSlots: SilPass {
     /// The C#'s List.Remove: the instruction, gone from its block.
     static fn remove(_ instruction: SilInstruction, _ block: SilBlock) {
         if let at = block.instructions.firstIndex(of: instruction) {
-            _ = block.instructions.remove(at: at)
+            block.instructions.remove(at: at)
         }
     }
 

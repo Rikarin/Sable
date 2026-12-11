@@ -1,0 +1,959 @@
+module Sable.Core
+
+// Number patterns: .NET's custom numeric format strings and the CLDR's
+// decimal patterns (UTS #35 part 3, §3), which are the same language but for
+// a few marks, read by one parser. Sable.Globalization reads its locales'
+// patterns through it, and writes a pattern of the program's own with a
+// locale's symbols through 'formatDecimal(negative:digits:scale:symbols:)'.
+
+/// A piece of a number pattern's section, in the order it is written.
+public union NumberPatternPiece {
+    /// Text written as it is: a quoted or escaped run, or any scalar that
+    /// is no mark.
+    Text(String)
+
+    /// A digit's place: `0` writes a zero where the number has no digit
+    /// there, `#` nothing.
+    Digit(zero: Bool)
+
+    /// `.`: the decimal point, written only where a fraction follows it.
+    Point
+
+    /// `%`: a percent sign, the number written a hundred times larger.
+    Percent
+
+    /// `‰`: a per mille sign, the number written a thousand times larger.
+    PerMille
+
+    /// `-` beside the digits: the minus sign.
+    Minus
+
+    /// `+` beside the digits: the plus sign.
+    Plus
+
+    /// `¤`: the currency's symbol.
+    Currency
+
+    /// `E0`, `E+00`, `e-0`: the exponent, its letter in upper case or not,
+    /// a sign before a positive one or not, and its least number of digits.
+    Exponent(upper: Bool, signed: Bool, digits: Int)
+}
+
+extension NumberPatternPiece: Equatable {
+    public operator == (lhs: NumberPatternPiece, rhs: NumberPatternPiece) -> Bool {
+        return match (lhs, rhs) {
+            case (.Text(let a), .Text(let b))                                     => a == b
+            case (.Digit(let a), .Digit(let b))                                   => a == b
+            case (.Point, .Point)                                                 => true
+            case (.Percent, .Percent)                                             => true
+            case (.PerMille, .PerMille)                                           => true
+            case (.Minus, .Minus)                                                 => true
+            case (.Plus, .Plus)                                                   => true
+            case (.Currency, .Currency)                                           => true
+            case (.Exponent(let u, let s, let d), .Exponent(let v, let t, let e)) => u == v && s == t && d == e
+            case _                                                                => false
+        }
+    }
+}
+
+extension NumberPatternPiece: Debug {
+    /// The case as source writes it: `.Digit(zero: true)`, `.Text("kg")`.
+    ///
+    /// ```sable
+    /// assert(NumberPatternPiece.Exponent(upper: true, signed: false, digits: 2).debugDescription() == ".Exponent(upper: true, signed: false, digits: 2)")
+    /// ```
+    public fn debugDescription() -> String {
+        return match self {
+            case .Text(let text)                              => ".Text(\(text:?))"
+            case .Digit(let zero)                             => ".Digit(zero: \(zero))"
+            case .Point                                       => ".Point"
+            case .Percent                                     => ".Percent"
+            case .PerMille                                    => ".PerMille"
+            case .Minus                                       => ".Minus"
+            case .Plus                                        => ".Plus"
+            case .Currency                                    => ".Currency"
+            case .Exponent(let upper, let signed, let digits) => ".Exponent(upper: \(upper), signed: \(signed), digits: \(digits))"
+        }
+    }
+}
+
+/// One of a number pattern's sections: what the positive numbers, the
+/// negative ones or zero are written as. Its pieces, and what they say of
+/// the digits.
+public struct NumberPatternSection {
+    /// The pieces in order, the commas left out: what they did is
+    /// `groupingSize` and `scale`.
+    public let pieces: NumberPatternPiece[>..]
+
+    /// How many places the whole part has, `#` and `0`.
+    public let integerPlaces: Int
+
+    /// The fewest digits the whole part is written with: the places from the
+    /// first `0` on.
+    public let minimumIntegerDigits: Int
+
+    /// The fewest digits after the point: the places up to the last `0`.
+    public let minimumFractionDigits: Int
+
+    /// The most digits after the point: every place after it.
+    public let maximumFractionDigits: Int
+
+    /// Digits in the group nearest the point, the places after the last
+    /// comma between the whole part's places: 0 when there is none, and the
+    /// number is not grouped.
+    public let primaryGroupSize: Int
+
+    /// Digits in each group before that one: the places between the last two
+    /// commas, or the primary size when there is one comma.
+    public let secondaryGroupSize: Int
+
+    /// The power of ten the number is written times: 2 for `%`, 3 for `‰`,
+    /// and 3 less for each comma right before the point, .NET's scaling one.
+    public let scale: Int
+
+    init(_ pieces: NumberPatternPiece[>..], integerPlaces: Int, minimumIntegerDigits: Int, minimumFractionDigits: Int,
+        maximumFractionDigits: Int, primaryGroupSize: Int, secondaryGroupSize: Int, scale: Int) {
+        self.pieces = pieces
+        self.integerPlaces = integerPlaces
+        self.minimumIntegerDigits = minimumIntegerDigits
+        self.minimumFractionDigits = minimumFractionDigits
+        self.maximumFractionDigits = maximumFractionDigits
+        self.primaryGroupSize = primaryGroupSize
+        self.secondaryGroupSize = secondaryGroupSize
+        self.scale = scale
+    }
+
+    /// The pieces before the first place: the CLDR's prefix.
+    ///
+    /// ```sable
+    /// let money = try! NumberPattern.parse("¤#,##0.00 'net'")
+    /// assert(money.positive.leading == [.Currency])
+    /// assert(money.positive.trailing == [.Text(" net")])
+    /// ```
+    public var leading: NumberPatternPiece[>..] {
+        get {
+            var taken: NumberPatternPiece[>..] = []
+            for piece in pieces {
+                if piece.isPlace {
+                    break
+                }
+
+                taken.append(piece)
+            }
+
+            return taken
+        }
+    }
+
+    /// The pieces after the last place, point or exponent: the CLDR's suffix.
+    public var trailing: NumberPatternPiece[>..] {
+        get {
+            var start = pieces.count
+            while start > 0 && !pieces[start - 1].isPlace {
+                start -= 1
+            }
+
+            var taken: NumberPatternPiece[>..] = []
+            var i = start
+            while i < pieces.count {
+                taken.append(pieces[i])
+                i += 1
+            }
+
+            return taken
+        }
+    }
+
+    /// The exponent the section has, if any.
+    var exponent: (upper: Bool, signed: Bool, digits: Int)? {
+        get {
+            for piece in pieces {
+                if case .Exponent(let upper, let signed, let digits) = piece {
+                    return (upper: upper, signed: signed, digits: digits)
+                }
+            }
+
+            return none
+        }
+    }
+}
+
+extension NumberPatternPiece {
+    /// Whether it is a digit's place, the point or the exponent: the body
+    /// that the prefix and suffix are around.
+    var isPlace: Bool {
+        get {
+            return match self {
+                case .Digit(_), .Point, .Exponent(_, _, _) => true
+                case _                                     => false
+            }
+        }
+    }
+}
+
+/// What a number pattern writes its marks as: the invariant ones that
+/// `NumberSymbols()` has, or a locale's (Sable.Globalization). .NET's
+/// `NumberFormatInfo`, as far as patterns use it.
+///
+/// ```sable
+/// var german = NumberSymbols()
+/// german.decimal = ","
+/// german.group = "."
+/// let pattern = try! NumberPattern.parse("#,##0.00")
+/// assert(pattern.formatDecimal(negative: false, digits: "1234567", scale: 1, symbols: german) == "123.456,70")
+/// ```
+public struct NumberSymbols {
+    /// The decimal point.
+    public var decimal: String = "."
+
+    /// What goes between groups of digits.
+    public var group: String = ","
+
+    /// The minus sign.
+    public var minus: String = "-"
+
+    /// The plus sign.
+    public var plus: String = "+"
+
+    /// The percent sign.
+    public var percent: String = "%"
+
+    /// The per mille sign.
+    public var perMille: String = "‰"
+
+    /// The currency's symbol.
+    public var currency: String = "¤"
+
+    /// What an exponent is written after; none for the letter the pattern
+    /// has, `E` or `e`.
+    public var exponent: String? = none
+
+    /// Not a number, and infinity.
+    public var notANumber: String = "nan"
+    public var infinity: String = "inf"
+
+    /// The digits 0 to 9, in order.
+    public var digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+
+    /// Digits in the group nearest the point, and in each before it, where
+    /// a pattern groups them: three and three, or two before the first
+    /// three in India.
+    public var primaryGroupSize: Int = 3
+    public var secondaryGroupSize: Int = 3
+
+    /// The invariant symbols.
+    public init() { }
+}
+
+/// A number pattern, parsed once to write many numbers: .NET's custom
+/// numeric format strings, `"#,##0.00"`, and the CLDR's decimal patterns,
+/// which are the same language. `pattern.format(x)` writes an integer or a
+/// float with it, in the invariant symbols; Sable.Globalization's
+/// `pattern.format(x, locale:)` in a locale's.
+///
+/// - `0` is a digit's place that writes a zero where the number has none,
+///   `#` one that writes nothing. Whole digits beyond the places are written
+///   at the first; the fraction is rounded to the places after the point,
+///   from the number's exact value, a tie to even, and its zeros at the end
+///   dropped as far as the last `0`.
+/// - `.` is the decimal point.
+/// - `,` between the whole part's places groups its digits: in threes, as
+///   the symbols say; right before the point (or the end), each divides the
+///   number by a thousand.
+/// - `%` and `‰` multiply it by a hundred and a thousand and are written as
+///   the percent and per mille signs; `¤` is the currency's symbol.
+/// - `E0`, `E+0`, `e-00` write it in scientific notation: the places before
+///   the point are its whole digits, and the exponent has at least as many
+///   digits as zeros, a `+` before a positive one only for `E+`.
+/// - `'…'` and `"…"` are text as it is (`''` a quote), `\` writes the next
+///   scalar as it is, and any other scalar is itself.
+/// - `;` separates sections: the first for positive numbers (and every one,
+///   with a minus sign before a negative one, when it is alone), the second
+///   for negative ones, which then write no minus sign of their own, and the
+///   third for numbers that are zero once rounded. An empty one is the
+///   first's.
+///
+/// ```sable
+/// let money = try! NumberPattern.parse("#,##0.00;(#,##0.00);zero")
+/// assert(money.format(1234.5) == "1,234.50")
+/// assert(money.format(-1234.5) == "(1,234.50)")
+/// assert(money.format(0.001) == "zero")
+/// assert(try! NumberPattern.parse("[##-##-##]").format(123456) == "[12-34-56]")
+/// assert(try! NumberPattern.parse("#0.##%").format(0.086) == "8.6%")
+/// assert(try! NumberPattern.parse("0.###E+0").format(86000) == "8.6E+4")
+/// ```
+public struct NumberPattern {
+    /// What a positive number is written as, and a negative one where the
+    /// pattern has no second section.
+    public let positive: NumberPatternSection
+
+    /// What a negative number is written as, without a minus sign but what
+    /// it says, or none for the positive section with one.
+    public let negative: NumberPatternSection?
+
+    /// What a number that is zero once rounded is written as, or none for
+    /// the section of its sign.
+    public let zero: NumberPatternSection?
+
+    init(_ positive: NumberPatternSection, _ negative: NumberPatternSection?, _ zero: NumberPatternSection?) {
+        self.positive = positive
+        self.negative = negative
+        self.zero = zero
+    }
+
+    /// A decimal number written by the pattern, from its sign and its
+    /// coefficient's decimal digits, `scale` of them after the point: how a
+    /// base-10 type such as Sable.Math's `Decimal` writes itself with a
+    /// pattern, and how one is written in a locale's symbols.
+    ///
+    /// ```sable
+    /// let pattern = try! NumberPattern.parse("#,##0.0#")
+    /// assert(pattern.formatDecimal(negative: false, digits: "1234567", scale: 3) == "1,234.57")
+    /// assert(pattern.formatDecimal(negative: true, digits: "5", scale: 0) == "-5.0")
+    /// ```
+    public fn formatDecimal(negative: Bool, digits: String, scale: Int, symbols: NumberSymbols = NumberSymbols()) -> String {
+        let (normalized, point) = normalizedDecimal(digits, digits.count - scale)
+        return written(negative, normalized, point, symbols)
+    }
+
+    /// Not a number, or an infinity, as the pattern writes it: by its name,
+    /// the minus sign before a negative one.
+    fn special(_ isNaN: Bool, _ negative: Bool, _ symbols: NumberSymbols) -> String {
+        if isNaN {
+            return symbols.notANumber
+        }
+
+        return negative ? symbols.minus + symbols.infinity : symbols.infinity
+    }
+
+    /// The section a number of the sign is written by, and whether a minus
+    /// sign goes before it.
+    fn section(negative: Bool) -> (NumberPatternSection, Bool) {
+        if negative {
+            if let own = self.negative {
+                return (own, false)
+            }
+        }
+
+        return (positive, negative)
+    }
+
+    /// A number written: its exact digits, standing for 0.digits × 10^point.
+    fn written(_ negative: Bool, _ digits: String, _ point: Int, _ symbols: NumberSymbols) -> String {
+        let (section, signed) = self.section(negative: negative)
+        let (rounded, power) = section.rounded(digits, point)
+        return finished(section, signed, rounded, power, symbols)
+    }
+
+    /// A number written that the section of its sign has rounded already:
+    /// the integer divided by 10^places.
+    fn written(_ negative: Bool, integer: Int, places: Int, _ symbols: NumberSymbols) -> String {
+        let (section, signed) = self.section(negative: negative)
+        return finished(section, signed, PlacedDigits(integer, places), 0, symbols)
+    }
+
+    /// The rounded digits in the section's places, or in the zero section's
+    /// where they are none.
+    fn finished(_ section: NumberPatternSection, _ signed: Bool, _ digits: PlacedDigits, _ power: Int, _ symbols: NumberSymbols) -> String {
+        if digits.count == 0 {
+            if let own = zero {
+                let nothing = PlacedDigits("", 0)
+                var sink = NumberText(symbols, own.estimatedBytes(nothing, symbols))
+                own.write(nothing, 0, &sink)
+                return sink.finished()
+            }
+        }
+
+        var sink = NumberText(symbols, section.estimatedBytes(digits, symbols))
+
+        if signed {
+            sink.text(symbols.minus)
+        }
+
+        section.write(digits, power, &sink)
+        return sink.finished()
+    }
+}
+
+/// Rounded decimal digits, standing for 0.digits × 10^point, without
+/// zeros at either end: a string of them, or, as most numbers have them, an
+/// integer's.
+struct PlacedDigits {
+    let text: String
+    let integer: Int
+    let small: Bool
+    let count: Int
+    let point: Int
+
+    init(_ text: String, _ point: Int) {
+        self.text = text
+        self.integer = 0
+        self.small = false
+        self.count = text.utf8Count
+        self.point = point
+    }
+
+    /// The integer divided by 10^places.
+    init(_ integer: Int, _ places: Int) {
+        var rest = integer
+        var after = places
+        while rest != 0 && after > 0 && rest % 10 == 0 {
+            rest = rest / 10
+            after -= 1
+        }
+
+        var count = 0
+        var left = rest
+        while left > 0 {
+            left = left / 10
+            count += 1
+        }
+
+        self.text = ""
+        self.integer = rest
+        self.small = true
+        self.count = count
+        self.point = count - after
+    }
+
+    /// The digit at the index, from the first, as an ASCII byte; '0' past
+    /// either end.
+    fn at(_ index: Int) -> U8 {
+        if index < 0 || index >= count {
+            return 0x30
+        }
+
+        if !small {
+            return text.utf8[index]
+        }
+
+        var rest = integer
+        var i = count - 1
+        while i > index {
+            rest = rest / 10
+            i -= 1
+        }
+
+        return U8(0x30 + rest % 10)
+    }
+}
+
+extension NumberPatternSection {
+    /// The digits rounded as the section writes them, and the exponent, 0
+    /// where it has none.
+    fn rounded(_ digits: String, _ point: Int) -> (PlacedDigits, Int) {
+        let scaled = digits.isEmpty ? 0 : point + scale
+        if exponent != none {
+            // As many whole digits as the places before the point, and the
+            // exponent what is left of the point.
+            let whole = integerPlaces < 1 ? 1 : integerPlaces
+            let (kept, at) = roundedDecimal(digits, scaled, whole + maximumFractionDigits - scaled)
+            if kept.isEmpty {
+                return (PlacedDigits("", whole), 0)
+            }
+
+            return (PlacedDigits(kept, whole), at - whole)
+        }
+
+        let (kept, at) = roundedDecimal(digits, scaled, maximumFractionDigits)
+        return (PlacedDigits(kept, at), 0)
+    }
+
+    /// Whether the section has an exponent.
+    var hasExponent: Bool => exponent != none
+
+    /// About how many bytes the digits take written, a few more rather
+    /// than fewer: room made once for them.
+    fn estimatedBytes(_ digits: PlacedDigits, _ symbols: NumberSymbols) -> Int {
+        let natural = digits.point > 0 ? digits.point : 0
+        let wholeCount = natural < minimumIntegerDigits ? minimumIntegerDigits : natural
+        let fraction = digits.count > digits.point ? digits.count - digits.point : 0
+        let fractionCount = fraction < minimumFractionDigits ? minimumFractionDigits : fraction
+        let digitBytes = symbols.digits[0] == '0' ? 1 : 3
+        var bytes = (wholeCount + fractionCount + 4) * digitBytes + symbols.decimal.utf8Count + symbols.minus.utf8Count
+        if primaryGroupSize > 0 {
+            bytes += wholeCount / 2 * symbols.group.utf8Count
+        }
+
+        for piece in pieces {
+            bytes += match piece {
+                case .Text(let literal) => literal.utf8Count
+                case .Percent           => symbols.percent.utf8Count
+                case .PerMille          => symbols.perMille.utf8Count
+                case .Minus             => symbols.minus.utf8Count
+                case .Plus              => symbols.plus.utf8Count
+                case .Currency          => symbols.currency.utf8Count
+                case .Exponent(_, _, _) => 2 + symbols.minus.utf8Count
+                case _                  => 0
+            }
+        }
+
+        return bytes
+    }
+
+    /// The pieces written, with the digits in their places.
+    fn write(_ digits: PlacedDigits, _ power: Int, _ sink: inout NumberText) {
+        // The whole digits, as many as the number has or the section wants;
+        // the fraction's, zeros up to the first digit, those after the
+        // point, then zeros to the least.
+        let point = digits.point
+        let natural = point > 0 ? point : 0
+        let wholeCount = natural < minimumIntegerDigits ? minimumIntegerDigits : natural
+        let leading = wholeCount - natural
+        let naturalFraction = digits.count > point ? digits.count - point : 0
+        let fractionCount = naturalFraction < minimumFractionDigits ? minimumFractionDigits : naturalFraction
+        let grouped = primaryGroupSize > 0
+        var place = 0
+        var fractionPlace = 0
+        var inFraction = false
+        var wholeWritten = false
+        for piece in pieces {
+            // A section with no whole places writes the whole digits before
+            // its point, or whatever comes first of its body.
+            if !wholeWritten && integerPlaces == 0 && piece.isPlace {
+                sink.whole(digits, leading, 0, wholeCount, wholeCount, grouped)
+                wholeWritten = true
+            }
+
+            match piece {
+                case .Text(let literal) => sink.text(literal)
+                case .Digit(_) => {
+                    if inFraction {
+                        if fractionPlace < fractionCount {
+                            sink.digit(digits.at(point + fractionPlace))
+                        }
+
+                        fractionPlace += 1
+                    } else {
+                        // This place's digit, counted from the left of the
+                        // whole digits; the first place writes all those
+                        // beyond the places too.
+                        let at = wholeCount - integerPlaces + place
+                        if at >= 0 {
+                            sink.whole(digits, leading, place == 0 ? 0 : at, at + 1, wholeCount, grouped)
+                        }
+
+                        place += 1
+                    }
+                }
+                case .Point => {
+                    inFraction = true
+                    if fractionCount > 0 {
+                        sink.text(sink.symbols.decimal)
+                    }
+                }
+                case .Percent  => sink.text(sink.symbols.percent)
+                case .PerMille => sink.text(sink.symbols.perMille)
+                case .Minus    => sink.text(sink.symbols.minus)
+                case .Plus     => sink.text(sink.symbols.plus)
+                case .Currency => sink.text(sink.symbols.currency)
+                case .Exponent(let upper, let signed, let least) => {
+                    inFraction = true
+                    if let mark = sink.symbols.exponent {
+                        sink.text(mark)
+                    } else {
+                        sink.text(upper ? "E" : "e")
+                    }
+
+                    if power < 0 {
+                        sink.text(sink.symbols.minus)
+                    } else if signed {
+                        sink.text(sink.symbols.plus)
+                    }
+
+                    let size = PlacedDigits(power < 0 ? 0 - power : power, 0)
+                    let count = size.count < least ? least : size.count
+                    sink.whole(size, count - size.count, 0, count, count, false)
+                }
+            }
+        }
+    }
+}
+
+/// A number's text being written: UTF-8 straight into the string it
+/// becomes, the digits in the symbols' digits and grouped as they say.
+struct NumberText {
+    let symbols: NumberSymbols
+    var writer: StringWriter
+    let ascii: Bool
+
+    init(_ symbols: NumberSymbols, _ capacity: Int) {
+        self.symbols = symbols
+        self.ascii = symbols.digits.count == 10 && symbols.digits[0] == '0' && symbols.digits[9] == '9'
+        unsafe {
+            self.writer = .allocate(capacity: capacity)
+        }
+    }
+
+    mutating fn text(_ text: String) {
+        writer.append(utf8: text, from: 0, to: text.utf8Count)
+    }
+
+    mutating fn digit(_ ascii: U8) {
+        if self.ascii {
+            writer.append(byte: ascii)
+        } else {
+            writer.append(codePoint: symbols.digits[Int(ascii) - 48].codePoint)
+        }
+    }
+
+    /// The whole digits from 'from' up to 'to' of 'count' — the first
+    /// 'leading' of them zeros the number does not have — with the group
+    /// separator after each that ends a group, counted from the end.
+    mutating fn whole(_ digits: PlacedDigits, _ leading: Int, _ from: Int, _ to: Int, _ count: Int, _ grouped: Bool) {
+        var i = from
+        while i < to {
+            digit(i < leading ? 0x30 : digits.at(i - leading))
+            let after = count - 1 - i
+            if grouped && after > 0 && endsGroup(after) {
+                text(symbols.group)
+            }
+
+            i += 1
+        }
+    }
+
+    /// Whether a group ends with so many digits after it.
+    fn endsGroup(_ after: Int) -> Bool {
+        let primary = symbols.primaryGroupSize
+        let secondary = symbols.secondaryGroupSize < 1 ? primary : symbols.secondaryGroupSize
+        if primary < 1 {
+            return false
+        }
+
+        return after == primary || after > primary && (after - primary) % secondary == 0
+    }
+
+    /// The text written: the writer is done with.
+    mutating fn finished() -> String {
+        unsafe {
+            return writer.finish()
+        }
+    }
+}
+
+extension NumberPattern: Parsable {
+    /// The pattern the text writes, or where it is wrong: `Empty` for no
+    /// text, `Invalid(at:)` for a quote left open, a `\` at the end, a second
+    /// point in a section or a fourth section.
+    ///
+    /// ```sable
+    /// let pattern = try! NumberPattern.parse("#,##0.00")
+    /// assert(pattern.positive.minimumFractionDigits == 2 && pattern.positive.primaryGroupSize == 3)
+    /// assert(pattern.negative == none)
+    /// assert(try! NumberPattern.parse("#,##,##0").positive.secondaryGroupSize == 2)
+    /// do {
+    ///     _ = try NumberPattern.parse("0.0.0")
+    /// } catch {
+    ///     assert(error == .Invalid(at: 3))
+    /// }
+    /// ```
+    public static fn parse<S: StringProtocol>(_ source: S) throws(ParseError) -> NumberPattern {
+        let scalars = source.toString().toArray()
+        if scalars.isEmpty {
+            throw .Empty
+        }
+
+        var sections: NumberPatternSection?[>..] = []
+        var start = 0
+        while true {
+            let (section, end) = try readSection(scalars, start)
+            sections.append(section)
+            if end >= scalars.count {
+                break
+            }
+
+            if sections.count == 3 {
+                throw .Invalid(at: end)
+            }
+
+            start = end + 1
+        }
+
+        let positive = sections[0] ?? emptySection()
+        let negative = sections.count > 1 ? sections[1] : none
+        let zero = sections.count > 2 ? sections[2] : none
+        return NumberPattern(positive, negative, zero)
+    }
+}
+
+/// A section with nothing in it.
+fn emptySection() -> NumberPatternSection {
+    return NumberPatternSection([], integerPlaces: 0, minimumIntegerDigits: 0, minimumFractionDigits: 0, maximumFractionDigits: 0,
+        primaryGroupSize: 0, secondaryGroupSize: 0, scale: 0)
+}
+
+/// The section from 'start' up to the ';' or the end that ends it, and
+/// where that is; none for an empty one.
+fn readSection(_ scalars: Char[>..], _ start: Int) throws(ParseError) -> (NumberPatternSection?, Int) {
+    var pieces: NumberPatternPiece[>..] = []
+    var literal: Char[>..] = []
+    var integerPlaces = 0
+    var firstZero = -1
+    var fractionPlaces = 0
+    var lastFractionZero = 0
+    var inFraction = false
+    var seenExponent = false
+    var scale = 0
+    // Commas since the last whole place, and the places after each comma
+    // that is followed by one.
+    var pendingCommas = 0
+    var groupStarts: Int[>..] = []
+    var i = start
+    let n = scalars.count
+    while i < n && scalars[i] != ';' {
+        let c = scalars[i]
+        if c == '\\' {
+            if i + 1 >= n {
+                throw .Invalid(at: i)
+            }
+
+            literal.append(scalars[i + 1])
+            i += 2
+            continue
+        }
+
+        if c == '\'' || c == '"' {
+            // A quoted run; in the CLDR's quotes, '' is a quote.
+            if c == '\'' && i + 1 < n && scalars[i + 1] == '\'' {
+                literal.append('\'')
+                i += 2
+                continue
+            }
+
+            var j = i + 1
+            while true {
+                if j >= n {
+                    throw .Invalid(at: i)
+                }
+
+                if scalars[j] == c {
+                    if c == '\'' && j + 1 < n && scalars[j + 1] == '\'' {
+                        literal.append('\'')
+                        j += 2
+                        continue
+                    }
+
+                    break
+                }
+
+                literal.append(scalars[j])
+                j += 1
+            }
+
+            i = j + 1
+            continue
+        }
+
+        var piece: NumberPatternPiece? = none
+        if (c == '#' || c == '0') && !seenExponent {
+            if inFraction {
+                fractionPlaces += 1
+                if c == '0' {
+                    lastFractionZero = fractionPlaces
+                }
+            } else {
+                if pendingCommas > 0 && integerPlaces > 0 {
+                    groupStarts.append(integerPlaces)
+                }
+
+                pendingCommas = 0
+                if c == '0' && firstZero < 0 {
+                    firstZero = integerPlaces
+                }
+
+                integerPlaces += 1
+            }
+
+            piece = .Digit(zero: c == '0')
+        } else if c == ',' && !inFraction && !seenExponent {
+            pendingCommas += 1
+            i += 1
+            continue
+        } else if c == ',' && (inFraction || seenExponent) {
+            i += 1
+            continue
+        } else if c == '.' && !seenExponent {
+            if inFraction {
+                throw .Invalid(at: i)
+            }
+
+            inFraction = true
+            scale -= 3 * pendingCommas
+            pendingCommas = 0
+            piece = .Point
+        } else if (c == 'E' || c == 'e') && !seenExponent && integerPlaces + fractionPlaces > 0 {
+            // An exponent only where zeros follow, a sign between.
+            var j = i + 1
+            var signed = false
+            if j < n && (scalars[j] == '+' || scalars[j] == '-') {
+                signed = scalars[j] == '+'
+                j += 1
+            }
+
+            var digits = 0
+            while j < n && scalars[j] == '0' {
+                digits += 1
+                j += 1
+            }
+
+            if digits > 0 {
+                flushLiteral(&literal, &pieces)
+                if !inFraction {
+                    scale -= 3 * pendingCommas
+                    pendingCommas = 0
+                }
+
+                pieces.append(.Exponent(upper: c == 'E', signed: signed, digits: digits))
+                seenExponent = true
+                i = j
+                continue
+            }
+        } else if c == '%' {
+            scale += 2
+            piece = .Percent
+        } else if c == '‰' {
+            scale += 3
+            piece = .PerMille
+        } else if c == '¤' {
+            piece = .Currency
+        } else if c == '-' {
+            piece = .Minus
+        } else if c == '+' {
+            piece = .Plus
+        }
+
+        if let found = piece {
+            flushLiteral(&literal, &pieces)
+            pieces.append(found)
+        } else {
+            literal.append(c)
+        }
+
+        i += 1
+    }
+
+    flushLiteral(&literal, &pieces)
+    if !inFraction {
+        scale -= 3 * pendingCommas
+    }
+
+    if pieces.isEmpty {
+        return (none, i)
+    }
+
+    // A sign between the places is text: "###-####".
+    var first = -1
+    var last = -1
+    var k = 0
+    while k < pieces.count {
+        if case .Digit(_) = pieces[k] {
+            if first < 0 {
+                first = k
+            }
+
+            last = k
+        }
+
+        k += 1
+    }
+
+    k = first + 1
+    while first >= 0 && k < last {
+        if pieces[k] == .Minus {
+            pieces[k] = .Text("-")
+        } else if pieces[k] == .Plus {
+            pieces[k] = .Text("+")
+        }
+
+        k += 1
+    }
+
+    var primary = 0
+    var secondary = 0
+    if !groupStarts.isEmpty {
+        primary = integerPlaces - groupStarts[groupStarts.count - 1]
+        secondary = groupStarts.count > 1 ? groupStarts[groupStarts.count - 1] - groupStarts[groupStarts.count - 2] : primary
+    }
+
+    let section = NumberPatternSection(pieces, integerPlaces: integerPlaces, minimumIntegerDigits: firstZero < 0 ? 0 : integerPlaces - firstZero,
+        minimumFractionDigits: lastFractionZero, maximumFractionDigits: fractionPlaces, primaryGroupSize: primary,
+        secondaryGroupSize: secondary, scale: scale)
+    return (section, i)
+}
+
+/// The text gathered, as a piece, if there is any.
+fn flushLiteral(_ literal: inout Char[>..], _ pieces: inout NumberPatternPiece[>..]) {
+    if literal.isEmpty {
+        return
+    }
+
+    let text = String(literal)
+    literal = []
+    // Text after text is one piece.
+    if !pieces.isEmpty {
+        if case .Text(let before) = pieces[pieces.count - 1] {
+            pieces[pieces.count - 1] = .Text(before + text)
+            return
+        }
+    }
+
+    pieces.append(.Text(text))
+}
+
+extension NumberPattern {
+    /// The integer as the pattern writes it, in the invariant symbols.
+    ///
+    /// ```sable
+    /// assert(try! NumberPattern.parse("#,##0,,").format(1234567890) == "1,235")
+    /// assert(try! NumberPattern.parse("000").format(5) == "005")
+    /// assert(try! NumberPattern.parse("#").format(0) == "")
+    /// ```
+    public fn format<T: BinaryInteger>(_ value: T) -> String {
+        // An Int's digits as they are, where the section has no fraction
+        // to round them to.
+        if let small = Int.exactly(value) {
+            let (section, _) = self.section(negative: small < 0)
+            if small != .min && section.scale >= 0 && section.scale <= 18 && !section.hasExponent {
+                let magnitude = small < 0 ? 0 - small : small
+                let factor = exactPowerOfTen(section.scale)
+                if section.scale == 0 || F64(magnitude) * factor < 1e18 {
+                    return written(small < 0, integer: magnitude * Int(factor), places: 0, NumberSymbols())
+                }
+            }
+        }
+
+        let text = "\(value)"
+        let negative = text.hasPrefix("-")
+        return formatDecimal(negative: negative, digits: negative ? text.slice(from: 1, to: text.count) : text, scale: 0)
+    }
+
+    /// The float as the pattern writes it, in the invariant symbols, from
+    /// its exact value: 0.125 to two places is "0.12", a tie to even, and
+    /// 2.675, a little less as a float, is "2.67". Not a number is "nan",
+    /// and an infinity "inf" or "-inf".
+    ///
+    /// ```sable
+    /// assert(try! NumberPattern.parse("00000").format(1234.5678) == "01235")
+    /// assert(try! NumberPattern.parse("0.00").format(0.45678) == "0.46")
+    /// assert(try! NumberPattern.parse("0.0;(0.0)").format(-0.5) == "(0.5)")
+    /// ```
+    public fn format<T: FloatingPoint>(_ value: T) -> String {
+        let wide = value.wideValue
+        let negative = wide.isSignMinus
+        if !wide.isFinite {
+            return special(wide.isNaN, negative, NumberSymbols())
+        }
+
+        // Most floats: rounded to the section's places without their exact
+        // digits.
+        let (section, _) = self.section(negative: negative)
+        let places = section.maximumFractionDigits + section.scale
+        if !section.hasExponent, let (integer, _) = scaledInteger(wide.abs(), places, .ToNearestOrEven) {
+            return written(negative, integer: Int(integer), places: section.maximumFractionDigits, NumberSymbols())
+        }
+
+        let (digits, point) = exactDecimal(wide.abs())
+        return written(negative, digits, point, NumberSymbols())
+    }
+}

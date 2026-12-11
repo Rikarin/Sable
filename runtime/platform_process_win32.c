@@ -476,9 +476,99 @@ static wchar_t *environment_block(char **environment) {
     return block;
 }
 
+// The processors' ids, with ',' between, as the mask of the process's
+// processor group: 0 for an id that is none, or past the group's 64.
+static DWORD_PTR processor_mask(const char *ids) {
+    DWORD_PTR mask = 0;
+    while (*ids != '\0') {
+        char *end;
+        long id = strtol(ids, &end, 10);
+        if (end == ids || id < 0 || id >= (long)(8 * sizeof mask) || (*end != ',' && *end != '\0')) {
+            return 0;
+        }
+
+        mask |= (DWORD_PTR)1 << id;
+        ids = *end == ',' ? end + 1 : end;
+    }
+
+    return mask;
+}
+
+// Sable.Concurrency's ThreadPriority's classes, Lowest to Highest.
+static DWORD priority_class(const ProcessSpec *spec) {
+    static const DWORD classes[] = { IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
+        HIGH_PRIORITY_CLASS };
+    return spec->has_priority ? classes[spec->priority + 2] : 0;
+}
+
+// Whether the system would not log the user on: the name or password, or
+// what the account may do.
+static bool is_logon_error(DWORD code) {
+    switch (code) {
+    case ERROR_LOGON_FAILURE:
+    case ERROR_ACCOUNT_RESTRICTION:
+    case ERROR_INVALID_LOGON_HOURS:
+    case ERROR_INVALID_WORKSTATION:
+    case ERROR_PASSWORD_EXPIRED:
+    case ERROR_ACCOUNT_DISABLED:
+    case ERROR_ACCOUNT_EXPIRED:
+    case ERROR_PASSWORD_MUST_CHANGE:
+    case ERROR_ACCOUNT_LOCKED_OUT:
+    case ERROR_LOGON_TYPE_NOT_GRANTED:
+    case ERROR_NO_SUCH_USER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The program started as the account of spec->logon_user, logged on by
+// its password (CreateProcessWithLogonW), which is made UTF-16 here alone
+// and zeroed after. The service that starts it gives it copies of the
+// streams, and the window station and desktop to the account; it has no
+// list of handles to inherit, and no job to leave.
+static bool create_process_logon(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
+    STARTUPINFOW *startup, DWORD how, PROCESS_INFORMATION *child) {
+    // "DOMAIN\name"; "name@domain", a principal's, with no domain apart;
+    // else the name of an account of this machine's, ".".
+    wchar_t *user = to_wide(spec->logon_user);
+    wchar_t *name = user;
+    const wchar_t *domain = L".";
+    wchar_t *slash = wcschr(user, L'\\');
+    if (slash != NULL) {
+        *slash = L'\0';
+        domain = user;
+        name = slash + 1;
+    } else if (wcschr(user, L'@') != NULL) {
+        domain = NULL;
+    }
+
+    int units = MultiByteToWideChar(CP_UTF8, 0, spec->logon_password, -1, NULL, 0);
+    wchar_t *password = units > 0 ? calloc((size_t)units, sizeof *password) : NULL;
+    if (password == NULL || MultiByteToWideChar(CP_UTF8, 0, spec->logon_password, -1, password, units) != units) {
+        free(password);
+        free(user);
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    bool started = CreateProcessWithLogonW(name, domain, password, 0, program, command, how, environment, directory, startup, child) != FALSE;
+    DWORD code = GetLastError();
+    SecureZeroMemory(password, (size_t)units * sizeof *password);
+    free(password);
+    free(user);
+    SetLastError(code);
+    return started;
+}
+
 // Suspended until it is in its job, which then has everything it starts.
-static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory, const HANDLE streams[3],
-    PlatformProcess *process, ProcessError *error) {
+static bool create_process(const ProcessSpec *spec, const wchar_t *program, wchar_t *command, wchar_t *environment, const wchar_t *directory,
+    const HANDLE streams[3], PlatformProcess *process, ProcessError *error) {
+    DWORD_PTR processors = spec->processors == NULL ? 0 : processor_mask(spec->processors);
+    if (spec->processors != NULL && processors == 0) {
+        return process_failed(error, PROCESS_ERROR_OTHER, ERROR_INVALID_PARAMETER);
+    }
+
     // The handles it inherits, and no others, however many this program
     // has to be inherited; each named once.
     HANDLE inherited[3];
@@ -509,10 +599,28 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
     }
 
     startup.lpAttributeList = attributes;
+    // Detached, it has no console, and leaves a job this program is in
+    // where the job lets it, so that it outlives this program.
+    DWORD how = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | priority_class(spec)
+                | (spec->session ? DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP : 0) | (spec->group == PROCESS_GROUP_OWN ? CREATE_NEW_PROCESS_GROUP : 0)
+                | (spec->no_window && !spec->session ? CREATE_NO_WINDOW : 0);
     PROCESS_INFORMATION child = { 0 };
-    bool started = ready
-                   && CreateProcessW(program, command, NULL, NULL, count > 0, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                          environment, directory, &startup.StartupInfo, &child) != FALSE;
+    bool started = false;
+    if (spec->logon_user != NULL) {
+        startup.StartupInfo.cb = sizeof startup.StartupInfo;
+        started = create_process_logon(spec, program, command, environment, directory, &startup.StartupInfo, how & ~(DWORD)EXTENDED_STARTUPINFO_PRESENT,
+            &child);
+    } else {
+        started = ready
+                  && CreateProcessW(program, command, NULL, NULL, count > 0, how | (spec->session ? CREATE_BREAKAWAY_FROM_JOB : 0), environment, directory,
+                         &startup.StartupInfo, &child) != FALSE;
+    }
+
+    if (ready && !started && spec->logon_user == NULL && spec->session && GetLastError() == ERROR_ACCESS_DENIED) {
+        // A job that lets nothing leave it.
+        started = CreateProcessW(program, command, NULL, NULL, count > 0, how, environment, directory, &startup.StartupInfo, &child) != FALSE;
+    }
+
     DWORD code = GetLastError();
     if (listed) {
         DeleteProcThreadAttributeList(attributes);
@@ -520,6 +628,10 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
 
     free(attributes);
     if (!started) {
+        if (spec->logon_user != NULL && is_logon_error(code)) {
+            return process_failed(error, PROCESS_ERROR_LOGON, code);
+        }
+
         switch (code) {
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND:
@@ -537,6 +649,15 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
         }
     }
 
+    if (processors != 0 && !SetProcessAffinityMask(child.hProcess, processors)) {
+        // None of the processors is the machine's: it never runs.
+        code = GetLastError();
+        TerminateProcess(child.hProcess, 1);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        return process_failed(error, PROCESS_ERROR_OTHER, code);
+    }
+
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (job != NULL && !AssignProcessToJobObject(job, child.hProcess)) {
         CloseHandle(job);
@@ -548,6 +669,7 @@ static bool create_process(const wchar_t *program, wchar_t *command, wchar_t *en
     process->id = (int64_t)child.dwProcessId;
     process->process = child.hProcess;
     process->job = job;
+    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? process->id : 0;
     return true;
 }
 
@@ -557,6 +679,13 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
     if (spec->directory != NULL && !is_directory(spec->directory)) {
         return process_failed(error, PROCESS_ERROR_DIRECTORY, ERROR_DIRECTORY);
+    }
+
+    // A user is another's by a password (spec->logon_user), not an id; a
+    // group to join is not Windows' (whose groups are each one program's and
+    // those it starts).
+    if (spec->has_user || spec->has_user_group || spec->group > 0) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
     }
 
     wchar_t *program = find_program(spec->argv[0]);
@@ -595,7 +724,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
 
     fflush(stdout);
     fflush(stderr);
-    started = started && create_process(program, command, environment, directory, streams, process, error);
+    started = started && create_process(spec, program, command, environment, directory, streams, process, error);
     for (int i = 0; i < 3; i++) {
         if (streams[i] != NULL) {
             CloseHandle(streams[i]);
@@ -650,6 +779,363 @@ static bool process_kill_tree(const PlatformProcess *process) {
     }
 
     return process_signal(process, 9);
+}
+
+// Its group is its job's: what it started, and they did. Once it has been
+// reaped, its job is let go, and none is left to signal.
+static int process_signal_group(const PlatformProcess *process, int signal) {
+    if (signal != 9 && signal != 15) {
+        return 3;
+    }
+
+    if (process->process == NULL) {
+        return 1;
+    }
+
+    return process_kill_tree(process) ? 0 : 2;
+}
+
+// Whether an application opens the file, URL or directory by the verb (NULL
+// for the default): asked first, as the shell offers to find one where none
+// does — a window, which no dialog being asked for does not keep away. A
+// file's type is its extension's, a URL's its scheme's.
+static bool has_application(const wchar_t *file, const wchar_t *verb) {
+    DWORD attributes = GetFileAttributesW(file);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        // Explorer's.
+        return true;
+    }
+
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const wchar_t *colon = wcschr(file, L':');
+        size_t length = colon == NULL ? 0 : (size_t)(colon - file);
+        wchar_t scheme[64];
+        if (length == 0 || length >= sizeof scheme / sizeof *scheme) {
+            return false;
+        }
+
+        memcpy(scheme, file, length * sizeof *scheme);
+        scheme[length] = L'\0';
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, scheme, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+            return false;
+        }
+
+        RegCloseKey(key);
+        return true;
+    }
+
+    // shlwapi's AssocQueryStringW, loaded as it is needed: the command, or
+    // the COM object an app's type has instead (ASSOCSTR_COMMAND,
+    // ASSOCSTR_DELEGATEEXECUTE), with no unknown type's (ASSOCF_INIT_IGNOREUNKNOWN).
+    typedef HRESULT(WINAPI * QueryCall)(DWORD, int, LPCWSTR, LPCWSTR, LPWSTR, DWORD *);
+    HMODULE shell = LoadLibraryExW(L"shlwapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    QueryCall query = shell == NULL ? NULL : (QueryCall)(void *)GetProcAddress(shell, "AssocQueryStringW");
+    if (query == NULL) {
+        // Not to be asked: the shell is.
+        return true;
+    }
+
+    const wchar_t *name = file;
+    for (const wchar_t *at = file; *at != L'\0'; at++) {
+        if (*at == L'\\' || *at == L'/') {
+            name = at + 1;
+        }
+    }
+
+    const wchar_t *extension = wcsrchr(name, L'.');
+    if (extension == NULL) {
+        return false;
+    }
+
+    DWORD size = 0;
+    return query(0x400, 1, extension, verb, NULL, &size) == S_FALSE || (size = 0, query(0x400, 18, extension, verb, NULL, &size)) == S_FALSE;
+}
+
+static bool process_open(const char *target, const char *verb, ProcessError *error) {
+    error->kind = PROCESS_ERROR_NONE;
+    error->code = 0;
+    wchar_t *file = to_wide(target);
+    wchar_t *how = verb == NULL ? NULL : to_wide(verb);
+    if (!has_application(file, how)) {
+        free(how);
+        free(file);
+        return process_failed(error, PROCESS_ERROR_NO_APPLICATION, ERROR_NO_ASSOCIATION);
+    }
+
+    // The shell's extensions may be COM's, in an apartment of the thread's;
+    // ole32 loaded as it is needed (COINIT_APARTMENTTHREADED,
+    // COINIT_DISABLE_OLE1DDE).
+    typedef HRESULT(WINAPI * InitializeCall)(LPVOID, DWORD);
+    typedef void(WINAPI * UninitializeCall)(void);
+    HMODULE ole = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    InitializeCall initialize = ole == NULL ? NULL : (InitializeCall)(void *)GetProcAddress(ole, "CoInitializeEx");
+    UninitializeCall uninitialize = ole == NULL ? NULL : (UninitializeCall)(void *)GetProcAddress(ole, "CoUninitialize");
+    bool initialized = initialize != NULL && uninitialize != NULL && SUCCEEDED(initialize(NULL, 0x2 | 0x4));
+    // No dialog: not for a file nothing opens, nor for an error. Done
+    // before it returns, should this program end soon after.
+    SHELLEXECUTEINFOW info = { 0 };
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = how;
+    info.lpFile = file;
+    info.nShow = SW_SHOWNORMAL;
+    bool opened = ShellExecuteExW(&info) != FALSE;
+    DWORD code = opened ? 0 : GetLastError();
+    free(how);
+    free(file);
+    if (initialized) {
+        uninitialize();
+    }
+
+    if (opened) {
+        return true;
+    }
+
+    switch (code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return process_failed(error, PROCESS_ERROR_NOT_FOUND, code);
+    case ERROR_ACCESS_DENIED:
+        return process_failed(error, PROCESS_ERROR_PERMISSION, code);
+    case ERROR_NO_ASSOCIATION:
+        return process_failed(error, PROCESS_ERROR_NO_APPLICATION, code);
+    default:
+        return process_failed(error, PROCESS_ERROR_OTHER, code);
+    }
+}
+
+// ---- Other processes -------------------------------------------------------
+
+static int process_signal_id(int64_t id, int signal) {
+    if (signal != 9 && signal != 15) {
+        return 3;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)id);
+    if (process == NULL) {
+        return GetLastError() == ERROR_INVALID_PARAMETER ? 1 : 2;
+    }
+
+    int result = WaitForSingleObject(process, 0) == WAIT_OBJECT_0 ? 1 : TerminateProcess(process, 1) ? 0 : 2;
+    CloseHandle(process);
+    return result;
+}
+
+// A FILETIME's count of 100 ns, from 1601.
+static int64_t filetime_ticks(FILETIME time) {
+    return (int64_t)(((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime);
+}
+
+// NtQueryInformationProcess's answer to ProcessCommandLineInformation (60,
+// Windows 8.1 on): winternl.h's UNICODE_STRING, and the text after it.
+typedef struct ProcessCommandLine {
+    USHORT length, room; // in bytes
+    wchar_t *text;
+} ProcessCommandLine;
+
+typedef LONG(WINAPI *NtQueryInformationProcessCall)(HANDLE, int, void *, ULONG, ULONG *);
+
+// Its command line, as the C runtime reads it back (CommandLineToArgvW),
+// each argument with a NUL after it, in memory the caller frees: NULL where
+// it may not be read.
+static char *process_arguments(HANDLE process, size_t *length) {
+    static NtQueryInformationProcessCall query;
+    if (query == NULL) {
+        query = (NtQueryInformationProcessCall)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+        if (query == NULL) {
+            return NULL;
+        }
+    }
+
+    ULONG size = 0;
+    query(process, 60, NULL, 0, &size);
+    ProcessCommandLine *line = size >= sizeof(ProcessCommandLine) ? malloc((size_t)size + sizeof(wchar_t)) : NULL;
+    if (line == NULL || query(process, 60, line, size, &size) < 0) {
+        free(line);
+        return NULL;
+    }
+
+    // Copied, so that it ends in a NUL.
+    size_t units = line->length / sizeof(wchar_t);
+    wchar_t *whole = malloc((units + 1) * sizeof(wchar_t));
+    if (whole == NULL) {
+        free(line);
+        return NULL;
+    }
+
+    memcpy(whole, line->text, units * sizeof(wchar_t));
+    whole[units] = L'\0';
+    free(line);
+    // An empty line would be read as this program's own.
+    int count = 0;
+    wchar_t **arguments = units == 0 ? NULL : CommandLineToArgvW(whole, &count);
+    size_t total = 0;
+    char **each = count > 0 ? calloc((size_t)count, sizeof(char *)) : NULL;
+    for (int i = 0; each != NULL && i < count; i++) {
+        each[i] = from_wide(arguments[i]);
+        total += strlen(each[i]) + 1;
+    }
+
+    char *joined = malloc(total + 1);
+    size_t at = 0;
+    for (int i = 0; each != NULL && i < count; i++) {
+        size_t bytes = strlen(each[i]) + 1;
+        if (joined != NULL) {
+            memcpy(joined + at, each[i], bytes);
+        }
+
+        at += bytes;
+        free(each[i]);
+    }
+
+    free(each);
+    LocalFree(arguments);
+    free(whole);
+    *length = at;
+    return joined;
+}
+
+// The names of the users a listing has looked up, by their SIDs: each
+// lookup asks the system's security service, which takes its time.
+typedef struct ProcessUsers {
+    int count;
+    struct {
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+        char *name; // NULL for one that has none
+    } known[16];
+} ProcessUsers;
+
+// The name of the user it runs as, in memory the caller frees: NULL where
+// its token may not be read.
+static char *process_user(HANDLE process, ProcessUsers *users) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        return NULL;
+    }
+
+    char *name = NULL;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &size);
+    TOKEN_USER *user = size > 0 ? malloc(size) : NULL;
+    if (user != NULL && GetTokenInformation(token, TokenUser, user, size, &size)) {
+        int i = 0;
+        while (i < users->count && !EqualSid(users->known[i].sid, user->User.Sid)) {
+            i++;
+        }
+
+        if (i == users->count) {
+            wchar_t account[256], domain[256];
+            DWORD account_size = 256, domain_size = 256;
+            SID_NAME_USE use;
+            char *found = LookupAccountSidW(NULL, user->User.Sid, account, &account_size, domain, &domain_size, &use) ? from_wide(account) : NULL;
+            if (users->count == 16 || !CopySid(SECURITY_MAX_SID_SIZE, users->known[i].sid, user->User.Sid)) {
+                name = found;
+                i = -1;
+            } else {
+                users->known[i].name = found;
+                users->count++;
+            }
+        }
+
+        if (i >= 0 && users->known[i].name != NULL) {
+            name = strdup(users->known[i].name);
+        }
+    }
+
+    free(user);
+    CloseHandle(token);
+    return name;
+}
+
+// What the snapshot's entry and the process say of it: false for one that
+// has ended, though something holds it still.
+static bool process_record_win32(const PROCESSENTRY32W *entry, ProcessFound *found, void *context, ProcessUsers *users) {
+    ProcessRecord record = { .id = entry->th32ProcessID, .parent = entry->th32ParentProcessID, .started = -1,
+        .started_nanosecond = -1, .processor = -1, .resident = -1, .private_bytes = -1,
+        .threads = entry->cntThreads, .priority = entry->pcPriClassBase };
+    // Its name as .NET's ProcessName: its file's, without '.exe'.
+    char *name = from_wide(entry->szExeFile);
+    size_t length = strlen(name);
+    if (length > 4 && _stricmp(name + length - 4, ".exe") == 0) {
+        name[length - 4] = '\0';
+    }
+
+    record.name = name;
+    // The System Idle Process and the System's are not to be opened.
+    HANDLE process = entry->th32ProcessID == 0 ? NULL : OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry->th32ProcessID);
+    if (process == NULL && entry->th32ProcessID != 0) {
+        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry->th32ProcessID);
+    }
+
+    char *path = NULL, *user = NULL, *arguments = NULL;
+    if (process != NULL) {
+        DWORD code;
+        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE)) {
+            CloseHandle(process);
+            free(name);
+            return false;
+        }
+
+        FILETIME created, exited, kernel, used;
+        if (GetProcessTimes(process, &created, &exited, &kernel, &used)) {
+            // From 1601 to 1970, in 100 ns.
+            int64_t since = filetime_ticks(created) - 116444736000000000LL;
+            record.started = since / 10000000;
+            record.started_nanosecond = since % 10000000 * 100;
+            record.processor = (filetime_ticks(kernel) + filetime_ticks(used)) * 100;
+        }
+
+        PROCESS_MEMORY_COUNTERS_EX memory;
+        if (K32GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS *)&memory, sizeof memory)) {
+            record.resident = (int64_t)memory.WorkingSetSize;
+            record.private_bytes = (int64_t)memory.PrivateUsage;
+        }
+
+        wchar_t *image = malloc(32768 * sizeof(wchar_t));
+        DWORD size = 32768;
+        if (image != NULL && QueryFullProcessImageNameW(process, 0, image, &size)) {
+            path = from_wide(image);
+        }
+
+        free(image);
+        user = process_user(process, users);
+        arguments = process_arguments(process, &record.arguments_length);
+        CloseHandle(process);
+    }
+
+    record.path = path;
+    record.user = user;
+    record.arguments = arguments;
+    found(context, &record);
+    free(arguments);
+    free(user);
+    free(path);
+    free(name);
+    return true;
+}
+
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+
+    int64_t told = 0;
+    ProcessUsers users = { 0 };
+    PROCESSENTRY32W entry = { .dwSize = sizeof entry };
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (id < 0 || (int64_t)entry.th32ProcessID == id) {
+            told += process_record_win32(&entry, found, context, &users) ? 1 : 0;
+        }
+    }
+
+    for (int i = 0; i < users.count; i++) {
+        free(users.known[i].name);
+    }
+
+    CloseHandle(snapshot);
+    return told;
 }
 
 // ---- Signals ---------------------------------------------------------------

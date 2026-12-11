@@ -15,7 +15,10 @@ module Compiler.CodeGen
 // every part, makes it internal again. What has no address of its own to
 // keep, a constant of literal data ('unnamed_addr') or a function that is
 // always inlined, is copied into each part that uses it, so that each part
-// still inlines and folds it before the link.
+// still inlines and folds it before the link. Any other function small
+// enough to inline is given to each part that calls it as
+// 'available_externally': the part inlines it as the whole module did, and
+// the link keeps the definition of the part that owns it (#783).
 //
 // The text is read by its bytes, its entities and their names kept as
 // offsets into it, and each part written by copying runs of it (#747): no
@@ -141,6 +144,11 @@ public struct NativeSplit {
     /// The most bytes of IR of a function copied into each part that calls
     /// it, as one always inlined is.
     static let smallBytes: Int = 512
+
+    /// The most bytes of IR of another part's function given a part that
+    /// calls it to inline ('available_externally'): about what LLVM's
+    /// inliner takes at -O2.
+    static let importBytes: Int = 4096
 
     /// The most parts a module is split into.
     static let mostParts: Int = 16
@@ -287,13 +295,67 @@ public struct NativeSplit {
             }
         }
 
+        // The functions of other parts each part's own functions call,
+        // given it as 'available_externally' to inline before the link, as
+        // the whole module did: a part that only declared them left each a
+        // call, which the link's optimisation, after the part's own, did
+        // not take back (#783: Anbu's draw pass, 10 % more instructions).
+        // What such a body uses of a third part is that part's to export.
+        let imports = NativeSplit.imports(bytes, pieces, refers, owner, parts)
+        for p in 0..<parts {
+            for r in imports[p] {
+                for s in refers[r] {
+                    if (pieces[s].entity == .Function || pieces[s].entity == .First) && owner[s] != p {
+                        exported[s] = true
+                    }
+                }
+            }
+        }
+
         var made: String[>..] = []
         for p in 0..<parts {
             let heading = p < headings.count ? headings[p] : ""
-            made.append(NativeSplit.part(ir, pieces, refers, owner, exported, p, heading, total / parts))
+            made.append(NativeSplit.part(ir, pieces, refers, owner, exported, imports[p], p, heading, total / parts))
         }
 
         return made
+    }
+
+    /// For each part, the functions another part defines that its own
+    /// functions call and that are small enough to inline
+    /// ('importBytes'), each once, in the module's order.
+    static fn imports(_ bytes: Utf8View, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ parts: Int) -> Int[>..][>..] {
+        var importable = Bool[>..](repeating: false, count: pieces.count)
+        for k in 0..<pieces.count {
+            let piece = pieces[k]
+            if piece.entity == .Function && piece.end - piece.start <= NativeSplit.importBytes {
+                let header = NativeSplit.lineEnd(bytes, piece.start)
+                importable[k] = !NativeSplit.contains(bytes, piece.start, header, " noinline") && !NativeSplit.contains(bytes, piece.start, header, " comdat")
+            }
+        }
+
+        var imports = Int[>..][>..](repeating: [], count: parts)
+        var taken = Int[>..](repeating: -1, count: pieces.count)
+        for p in 0..<parts {
+            var wanted: Int[>..] = []
+            for k in 0..<pieces.count {
+                if pieces[k].entity != .Function || owner[k] != p {
+                    continue
+                }
+
+                for r in refers[k] {
+                    if importable[r] && owner[r] != p && taken[r] != p {
+                        taken[r] = p
+                        wanted.append(r)
+                    }
+                }
+            }
+
+            wanted.sort()
+            imports[p] = wanted
+        }
+
+        return imports
     }
 
     /// The group piece 'k' is in: the piece that leads it, the path to it
@@ -311,9 +373,10 @@ public struct NativeSplit {
     /// Part 'p': every entity it has, in the order of the module, and a
     /// declaration of each it uses that another part defines. What another
     /// part uses ('exported') is made hidden, the rest left as it is.
-    static fn part(_ ir: String, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ exported: Bool[>..], _ p: Int, _ heading: String, _ expected: Int) -> String {
+    static fn part(_ ir: String, _ pieces: IrPiece[>..], _ refers: Int[>..][>..], _ owner: Int[>..], _ exported: Bool[>..], _ imported: Int[>..], _ p: Int, _ heading: String, _ expected: Int) -> String {
         var present = Bool[>..](repeating: false, count: pieces.count)
         var declared = Bool[>..](repeating: false, count: pieces.count)
+        var given = Bool[>..](repeating: false, count: pieces.count)
         var work: Int[>..] = []
         for k in 0..<pieces.count {
             if owner[k] == p {
@@ -322,6 +385,11 @@ public struct NativeSplit {
             } else if pieces[k].entity == .Shared {
                 work.append(k)
             }
+        }
+
+        for r in imported {
+            given[r] = true
+            work.append(r)
         }
 
         while !work.isEmpty {
@@ -344,7 +412,9 @@ public struct NativeSplit {
             text.append(utf8: heading, from: 0, to: heading.utf8Count)
             for k in 0..<pieces.count {
                 let piece = pieces[k]
-                if piece.entity == .Shared || present[k] && (piece.entity == .Copied || !exported[k]) {
+                if given[k] {
+                    NativeSplit.writeAvailable(&text, ir, bytes, piece)
+                } else if piece.entity == .Shared || present[k] && (piece.entity == .Copied || !exported[k]) {
                     text.append(utf8: ir, from: piece.start, to: piece.end)
                 } else if present[k] {
                     NativeSplit.writeHidden(&text, ir, bytes, piece)
@@ -360,6 +430,29 @@ public struct NativeSplit {
 
             return text.finish()
         }
+    }
+
+    /// Another part's function written as 'available_externally': its
+    /// linkage and visibility words replaced, so that the part may inline it
+    /// and the link keeps the definition of the part that owns it.
+    static fn writeAvailable(_ text: inout StringWriter, _ ir: String, _ bytes: Utf8View, _ piece: IrPiece) {
+        var at = piece.start + "define ".utf8Count
+        while true {
+            var stop = at
+            while stop < piece.end && bytes[stop] != 0x20 {
+                stop += 1
+            }
+
+            if stop == at || !NativeSplit.leading.contains(RuntimeProfiles.piece(ir, at, stop)) {
+                break
+            }
+
+            at = stop + 1
+        }
+
+        let leading = "define available_externally "
+        text.append(utf8: leading, from: 0, to: leading.utf8Count)
+        text.append(utf8: ir, from: at, to: piece.end)
     }
 
     /// The definition written with an internal or private symbol made

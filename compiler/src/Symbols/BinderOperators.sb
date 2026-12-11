@@ -846,7 +846,7 @@ extension Binder {
             // 'c ? x : (d ? y : none)': the nested conditional is an optional
             // of the first branch's type, as 'none' is.
             whenTrue = bindExpression(syntax.whenTrue, expectedType: expectedType)
-            var falseExpected: TypeSymbol? = expectedType
+            var falseExpected = expectedType
             if falseExpected == none {
                 falseExpected = Binder.mayBeNone(syntax.whenFalse) ? Binder.optional(whenTrue.type) : whenTrue.type
             }
@@ -946,11 +946,11 @@ extension Binder {
     static fn isEmptyCollection(_ expression: ExpressionSyntax) -> Bool {
         let node = expression.node
         if let array = ArrayExpressionSyntax.cast(node) {
-            return array.elements.count == 0
+            return array.elements.isEmpty
         }
 
         if let dictionary = DictionaryExpressionSyntax.cast(node) {
-            return dictionary.entries.count == 0
+            return dictionary.entries.isEmpty
         }
 
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
@@ -981,9 +981,22 @@ extension Binder {
                 error(.ERR_AwaitOutsideAsync, syntax.operatorToken.span, "'await' is only available in an async context")
             }
 
+            let outerSuspended = suspendedInAwait
+            suspendedInAwait = false
             awaitDepth += 1
             let awaited = bindExpression(syntax.operand)
             awaitDepth -= 1
+            let suspends = suspendedInAwait
+            suspendedInAwait = outerSuspended || suspends
+
+            // The async twin of S3036: nothing under the 'await' suspends.
+            if !suspends && inAsyncContext && !awaited.hasError {
+                diagnosticBag.add(QuickFixes.needlessAwait(
+                    .warning(.WRN_NothingAwaitedHere, syntax.operatorToken.span, "nothing in this expression is async, so it needs no 'await'"),
+                    syntax.operatorToken,
+                    syntax.operand.node
+                ))
+            }
 
             return BoundUnaryOperator(node, awaited.type, .Await, awaited)
         }
@@ -995,7 +1008,7 @@ extension Binder {
         // '&x' is written by the call it is passed to: a subscript chosen
         // for it, or for what it is a part of, must store, and a range of
         // an array is a place.
-        let passed: SyntaxNode[>..] = operatorKind == SableKind.AmpersandToken.raw ? Binder.spine(syntax.operand) : []
+        let passed = operatorKind == SableKind.AmpersandToken.raw ? Binder.spine(syntax.operand) : []
         Binder.addAll(&inoutSpine, passed)
 
         // '-', '+' and '~' give their operand's type, so it is the one the
@@ -1042,7 +1055,7 @@ extension Binder {
 
         guard let resolved = found else {
             if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
-                let owner: TypeSubstitution? = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
+                let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
                 return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
             }
 
@@ -1094,26 +1107,26 @@ extension Binder {
         }
 
         match known {
-            case .Int64(let l) => return LiteralValue.Int64(0 &- l)
+            case .Int64(let l) => return .Int64(0 &- l)
             case .Int128(_)    => return none
             case .Token(let token) => {
                 match token {
                     case .Integer(let n) => {
                         if n <= U128(1) << 63 {
-                            return LiteralValue.Int64(Int(0 &- I128(n)))
+                            return .Int64(Int(0 &- I128(n)))
                         }
 
                         if n < U128(1) << 127 {
-                            return LiteralValue.Int128(0 &- I128(n))
+                            return .Int128(0 &- I128(n))
                         }
 
                         if n == U128(1) << 127 {
-                            return LiteralValue.Int128(I128.min)
+                            return .Int128(.min)
                         }
 
                         return none
                     }
-                    case .Float(let d) => return LiteralValue.Token(SyntaxValue.Float(-d))
+                    case .Float(let d) => return .Token(.Float(-d))
                     default            => return none
                 }
             }
@@ -1174,7 +1187,7 @@ extension Binder {
         }
 
         if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
-            let owner: TypeSubstitution? = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
+            let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
             return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
         }
 
@@ -1197,7 +1210,7 @@ extension Binder {
         // type the context asks for to it, so a literal there takes it:
         // 'let x: U128 = 1 << 127' shifts a U128, and the right side then
         // follows the left, as it always does.
-        let operandExpected: TypeSymbol? = Binder.passesContextToLeft(operatorKind) ? expectedType : none
+        let operandExpected = Binder.passesContextToLeft(operatorKind) ? expectedType : none
 
         // 'Complex.i + z', 'two() * x', '.zero == v': a left operand whose
         // type only its context can say takes it from the right, which is
@@ -1334,7 +1347,7 @@ extension Binder {
                 return true
             }
 
-            guard let list = invocation.argumentList, list.arguments.count == 0, invocation.trailingClosure == none else {
+            guard let list = invocation.argumentList, list.arguments.isEmpty, invocation.trailingClosure == none else {
                 return false
             }
 
@@ -1606,6 +1619,23 @@ extension Binder {
             return BoundBinaryOperator(syntax, core.bool, kind, left, right)
         }
 
+        // 'x == none' of an 'x' that cannot be none (#793): it would always
+        // be false, so it is no comparison, and it says so rather than
+        // naming the none's type, which nothing gave.
+        let comparesNone = Binder.isEquality(kind) || kind == .ReferenceEqual || kind == .ReferenceNotEqual
+        if comparesNone && Binder.isNone(left) != Binder.isNone(right) {
+            let value = Binder.isNone(left) ? right : left
+            if !(value.type is OptionalTypeSymbol) && !value.type.isError {
+                let always = kind == .Equal || kind == .ReferenceEqual ? "false" : "true"
+                error(
+                    .ERR_OperatorNotDefined,
+                    syntax.span,
+                    "'\(value.syntax.text.trimmed())' is '\(value.type.toDisplayString())', which is never none, so comparing it with 'none' would always be \(always); drop the comparison, or make the value optional"
+                )
+                return BoundError(syntax, [left, right])
+            }
+        }
+
         // 'parent === none': the none is the other side's optional.
         if kind == .ReferenceEqual || kind == .ReferenceNotEqual {
             if Binder.isNone(right) && left.type is OptionalTypeSymbol {
@@ -1710,7 +1740,7 @@ extension Binder {
 
         var equal: BoundExpression
         if compared.equals(core.void) {
-            equal = BoundLiteral(syntax, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+            equal = BoundLiteral(syntax, core.bool, .Token(.Boolean(true)))
         } else if let tuple = compared as? TupleTypeSymbol {
             var all: BoundExpression? = none
             for i in 0..<tuple.elementTypes.count {
@@ -1722,7 +1752,7 @@ extension Binder {
                 }
             }
 
-            equal = all ?? BoundLiteral(syntax, core.bool, LiteralValue.Token(SyntaxValue.Boolean(true)))
+            equal = all ?? BoundLiteral(syntax, core.bool, .Token(.Boolean(true)))
         } else {
             equal = bindBinaryOperator(syntax, .Equal, leftAccess, rightAccess, operatorToken, symbolOverride: "==")
         }

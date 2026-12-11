@@ -1,0 +1,140 @@
+module VersionSetTests
+
+// VersionSet (Sable.Core): the interval algebra the package resolver's
+// terms rest on, held to the cases the package manager's own Semver tests
+// had. Run with
+//     tools/stdlib-coverage.sh Sable.Core
+
+import Sable.Testing
+
+fn versions(_ text: String) -> VersionSet {
+    return (try! VersionRequirement.parse(text)).versions
+}
+
+fn version(_ text: String) -> Version {
+    return try! Version.parse(text)
+}
+
+@test
+fn setsAreClosedUnderTheBooleanOperations() {
+    let a = versions("^1.2")
+    let b = versions(">=1.5, <3")
+
+    let both = a.intersection(b)
+    expect(both.contains(version("1.5.0")))
+    expect(!both.contains(version("1.4.0")))
+    expect(!both.contains(version("2.1.0")))
+
+    let either = a.union(b)
+    expect(either.contains(version("1.2.0")) && either.contains(version("2.5.0")))
+
+    let neither = either.complement()
+    expect(neither.contains(version("1.0.0")) && neither.contains(version("3.0.0")))
+    expect(!neither.contains(version("2.0.0")))
+    expect(neither.complement() == either)
+    expect(neither != either)
+
+    expect(VersionSet.anyVersion.complement().isEmpty)
+    expect(VersionSet.noVersion.complement().isAnyVersion)
+    expect(both.isSubset(of: a) && !a.isSubset(of: both))
+    expect(a.subtracting(b).isDisjoint(with: b) && !a.isDisjoint(with: b))
+}
+
+@test(arguments: [
+    ("1.2", "^1.2.0"),
+    ("0.6", "^0.6.0"),
+    ("0.0.3", "^0.0.3"),
+    ("~1.2.3", "~1.2.3"),
+    ("=1.4.0", "1.4.0"),
+    (">=1.0, <1.5", ">=1.0.0, <1.5.0"),
+    (">1.0.0, <=1.5.0", ">1.0.0, <=1.5.0"),
+    ("<2.0.0-beta", "<2.0.0-beta"),
+    (">=1.0.0, <2.0.0-beta", ">=1.0.0, <2.0.0-beta"),
+    ("*", "any version"),
+    (">2, <1", "no version"),
+    ("~1.2 || >=3", "~1.2.0 or >=3.0.0"),
+    ("1.2 || 1.4", "^1.2.0"),
+])
+fn setsAreWrittenLikeRequirements(_ text: String, _ written: String) {
+    expect(versions(text).toString() == written, "'\(text)' is written \(versions(text))")
+}
+
+/// A set whose bounds have the largest numbers there are is written
+/// without a next version past them, which there is not.
+@test
+fn aSetAtTheLargestNumbersIsWritten() {
+    expect(versions(">=9223372036854775807.0.0, <9223372036854775807.1.0").toString() == "~9223372036854775807.0.0")
+    expect(versions(">=0.0.9223372036854775807, <1.0.0").toString() == ">=0.0.9223372036854775807, <1.0.0")
+    expect(versions(">=0.9223372036854775807.0, <1.0.0").toString() == ">=0.9223372036854775807.0, <1.0.0")
+    expect(versions(">=9223372036854775807.0.0").toString() == ">=9223372036854775807.0.0")
+    let top = VersionSet.atLeast(version("9223372036854775807.9223372036854775807.9223372036854775807"))
+    expect(top.complement().toString() == "<9223372036854775807.9223372036854775807.9223372036854775807")
+}
+
+@test
+fn aSetKnowsItsOneVersionAndItsLowestBound() {
+    expect(VersionSet.exactly(Version(1, 2, 3)).single == Version(1, 2, 3))
+    expect(versions("^1").single == none && VersionSet.noVersion.single == none)
+    expect(VersionSet.between(Version(1, 0, 0), lowerInclusive: false, Version(1, 0, 0), upperInclusive: true).isEmpty)
+    expect(VersionSet.between(Version(1, 0, 0), lowerInclusive: true, Version(1, 0, 0), upperInclusive: true).single == Version(1, 0, 0))
+    expect(versions(">=3 || <1").lowerBound == none)
+    expect(versions(">1.4.0 || ^2").lowerBound == Version(1, 4, 0))
+    expect(VersionSet.noVersion.lowerBound == none)
+}
+
+@test
+fn intervalsThatTouchAreMerged() {
+    let below = VersionSet.below(Version(2, 0, 0))
+    let from = VersionSet.atLeast(Version(2, 0, 0))
+    expect(below.union(from).isAnyVersion)
+    expect(VersionSet.exactly(Version(2, 0, 0)).union(VersionSet.between(Version(2, 0, 0), lowerInclusive: false, none, upperInclusive: false)) == from)
+    let upTo = VersionSet.between(none, lowerInclusive: false, Version(2, 0, 0), upperInclusive: true)
+    expect(upTo.union(VersionSet.below(Version(2, 0, 0))) == upTo)
+    expect(VersionSet.below(Version(2, 0, 0)).union(upTo) == upTo)
+    expect(versions("^1").union(versions("1.5.*")) == versions("^1"))
+    expect(versions("1.5.*").union(versions("^1")) == versions("^1"))
+    expect(versions(">=1, <3").union(versions(">=2")) == versions(">=1"))
+    expect(below.union(VersionSet.atLeast(Version(3, 0, 0))).toString() == "<2.0.0 or >=3.0.0")
+    expect(versions(">=1.0.0, <2.0.0") != versions(">=1.0.0, <=2.0.0"))
+    expect(versions("^1") != versions("^1 || ^3"))
+}
+
+@test
+fn aSetFormatsAsItIsWritten() {
+    let set = versions("~1.2")
+    expect("[\(set:>8)]" == "[  ~1.2.0]")
+    expect(set.debugDescription() == "~1.2.0")
+}
+
+/// The requirement's set holds the pre-releases between its bounds, which
+/// the requirement itself refuses until one is named.
+@test
+fn theSetOfARequirementHoldsItsPreReleases() {
+    let req = try! VersionRequirement.parse("^1.2")
+    expect(req.versions.contains(version("1.5.0-rc.1")) && !req.matches(version("1.5.0-rc.1")))
+    expect(!req.versions.contains(version("2.0.0-rc.1")))
+}
+
+let samples: Gen<Version> = Gen.element(of: [
+    Version(0, 0, 0), Version(0, 1, 0), Version(0, 1, 3), Version(1, 0, 0), Version(1, 2, 0), Version(1, 3, 0, preRelease: ["0"]), Version(1, 5, 1), Version(2, 0, 0, preRelease: ["alpha"]),
+    Version(2, 0, 0), Version(2, 1, 0, preRelease: ["rc", "1"]), Version(3, 0, 0), Version(9, 9, 9),
+])
+
+let texts: Gen<String> = Gen.element(of: ["^1", "~1.2", ">=1.3", "<2", ">0.4.1", "<=1.2.3", "=1.2", "1.*", "*", "^0.2", "~0", ">2, <1", "~1.2 || >=3", "=1.5.1 || <0.1"])
+
+@test
+fn theAlgebraAgreesWithMembership() {
+    forAll(texts, texts, samples) { x, y, v in
+        let a = versions(x)
+        let b = versions(y)
+        let inA = a.contains(v)
+        let inB = b.contains(v)
+        expect(a.union(b).contains(v) == (inA || inB))
+        expect(a.intersection(b).contains(v) == (inA && inB))
+        expect(a.complement().contains(v) != inA)
+        expect(a.subtracting(b).contains(v) == (inA && !inB))
+        expect(!(a.isSubset(of: b) && inA && !inB))
+        expect(!(a.isDisjoint(with: b) && inA && inB))
+        expect(a.complement().complement() == a)
+    }
+}

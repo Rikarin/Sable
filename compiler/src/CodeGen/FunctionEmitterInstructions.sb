@@ -137,7 +137,7 @@ extension FunctionEmitter {
             // One a closure captures lives in a box, which the slot
             // points to: the variable is the value inside it.
             // A unit variable has no storage for a debugger to show.
-            if scope != none, let variable = alloc.variableName, alloc.elementType != SilType.unit {
+            if scope != none, let variable = alloc.variableName, alloc.elementType != .unit {
                 let variableLine = alloc.location?.line ?? function.line
                 let variableScope = scopeNode(alloc.location?.scope ?? 0)
 
@@ -170,12 +170,12 @@ extension FunctionEmitter {
         }
 
         // A unit value takes no storage: nothing to read or write.
-        if let unitLoad = instruction as? LoadInst, unitLoad.type == SilType.unit {
+        if let unitLoad = instruction as? LoadInst, unitLoad.type == .unit {
             names[unitLoad] = "zeroinitializer"
             return
         }
 
-        if let unitStore = instruction as? StoreInst, unitStore.value.type == SilType.unit {
+        if let unitStore = instruction as? StoreInst, unitStore.value.type == .unit {
             return
         }
 
@@ -260,7 +260,8 @@ extension FunctionEmitter {
         if let store = instruction as? StoreInst {
             // Assigning destroys what was there, after the new value is in.
             var old: String? = none
-            if store.kind == .Assign && !store.value.type.isTrivial && !FunctionEmitter.isUnmanagedSlot(store.address) {
+            // A slot of inline blocks with no header (StackHeaders.findBlocks) holds nothing to destroy.
+            if store.kind == .Assign && !store.value.type.isTrivial && !FunctionEmitter.isUnmanagedSlot(store.address) && !(store.value.type is StructType && bareBlocks.slots.contains(store.address)) {
                 let loaded = fresh()
                 old = loaded
                 line("\(loaded) = load \(LlvmEmitter.type(store.value.type)), ptr \(name(store.address))\(LlvmEmitter.accessAlign(store.address, store.value.type))\(LlvmEmitter.tbaaAt(store.address, store.value.type))")
@@ -418,12 +419,33 @@ extension FunctionEmitter {
 
         if let copy = instruction as? CopyValueInst {
             names[copy] = name(copy.value)
-            own(true, copy.type, names[copy]!)
+            // One a release takes (ReuseMemory.copiedOut) is retained there, where the box is not unique.
+            if !isTakenCopy(copy) {
+                own(true, copy.type, names[copy]!)
+            }
+
             return
         }
 
         // A slice of a headerless array, or the slot that held one: nothing counted to let go of.
-        if (instruction is DestroyValueInst || instruction is DestroyAddrInst) && frameArrays.sliceDestroys.contains(instruction) {
+        if (instruction is DestroyValueInst || instruction is DestroyAddrInst), let viewed = frameArrays.sliceDestroys[instruction] {
+            // One of an array its slices hold: one fewer counted.
+            if frameArrays.held.contains(viewed) {
+                var slice: String
+                var type: SliceType
+                if let destroy = instruction as? DestroyAddrInst {
+                    type = (destroy.address as! AllocStackInst).elementType as! SliceType
+                    slice = fresh()
+                    line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(name(destroy.address))")
+                } else {
+                    let destroy = instruction as! DestroyValueInst
+                    type = destroy.value.type as! SliceType
+                    slice = name(destroy.value)
+                }
+
+                letGoOfFrameArray(viewed, slicePart(slice, type, 0))
+            }
+
             return
         }
 
@@ -471,8 +493,10 @@ extension FunctionEmitter {
             return
         }
 
-        // A slot that holds without owning gives nothing back.
-        if let destroy = instruction as? DestroyAddrInst, FunctionEmitter.isUnmanagedSlot(destroy.address) {
+        // A slot that holds without owning gives nothing back, nor one of
+        // inline blocks with no header (StackHeaders.findBlocks), which
+        // stay in the frame and hold nothing to release.
+        if let destroy = instruction as? DestroyAddrInst, FunctionEmitter.isUnmanagedSlot(destroy.address) || destroy.uncounted && bareBlocks.slots.contains(destroy.address) {
             return
         }
 
@@ -617,8 +641,8 @@ extension FunctionEmitter {
 
         if let apply = instruction as? ApplyInst {
             let (target, arguments) = callee(apply.callee, apply.arguments)
-            let call = "call \(LlvmEmitter.type(apply.type)) \(target)(\(arguments))"
-            if apply.type == SilType.unit {
+            let call = "call \(LlvmEmitter.callResultAttributes(apply.callee.type))\(LlvmEmitter.type(apply.type)) \(target)(\(arguments))"
+            if apply.type == .unit {
                 line(call)
             } else {
                 let name = fresh()
@@ -725,7 +749,7 @@ extension FunctionEmitter {
         }
 
         // A unit part takes no storage: there is nothing to read.
-        if (instruction is StructExtractInst || instruction is TupleExtractInst) && instruction.type == SilType.unit {
+        if (instruction is StructExtractInst || instruction is TupleExtractInst) && instruction.type == .unit {
             names[instruction] = "zeroinitializer"
             return
         }
@@ -793,7 +817,7 @@ extension FunctionEmitter {
         // A niche: the payload as the scalar, or the case's spare value.
         if let nicheInst = instruction as? EnumInst, let niche = LlvmEmitter.niche(nicheInst.enumType) {
             if let payload = nicheInst.payload {
-                if niche.payload == SilType.bool {
+                if niche.payload == .bool {
                     let widened = fresh()
                     names[nicheInst] = widened
                     line("\(widened) = zext i1 \(name(payload)) to i8")
@@ -815,7 +839,7 @@ extension FunctionEmitter {
             // A payload of no bytes, an empty struct's, has no area to
             // go in; one laid out as nothing (Unit — Never's, say, in
             // a generic union's case) has no value to store.
-            if let payload = enumInst.payload, LlvmEmitter.area(enumInst.enumType).count > 0 && payload.type != SilType.unit {
+            if let payload = enumInst.payload, LlvmEmitter.area(enumInst.enumType).count > 0 && payload.type != .unit {
                 let area = fresh()
                 line("\(area) = getelementptr inbounds \(type), ptr \(slot), i32 0, i32 1")
                 line("store \(LlvmEmitter.type(payload.type)) \(name(payload)), ptr \(area)")
@@ -855,21 +879,21 @@ extension FunctionEmitter {
     /// A number's literal as LLVM writes it; none for any other value.
     static fn numberLiteral(_ value: SilValue) -> String? {
         if let literal = value as? IntegerLiteralInst {
-            return literal.type == SilType.bool
+            return literal.type == .bool
                 ? literal.value != 0 ? "true" : "false"
                 : "\(literal.wideValue)"
         }
 
         // A BF16's is its own bits, the i16 it is lowered to.
-        if let literal = value as? FloatLiteralInst, literal.type == SilType.bf16 {
+        if let literal = value as? FloatLiteralInst, literal.type == .bf16 {
             return "\(I16.truncating(BF16(literal.value).bits))"
         }
 
         if let literal = value as? FloatLiteralInst {
             // The bit pattern: exact, whatever the value.
             // An F32 or F16 one is written as the double of the value it rounds to, as LLVM wants.
-            let exact = literal.type == SilType.f32 ? F64(F32(literal.value))
-                : literal.type == SilType.f16 ? F64(F16(literal.value))
+            let exact = literal.type == .f32 ? F64(F32(literal.value))
+                : literal.type == .f16 ? F64(F16(literal.value))
                 : literal.value
             return "0x\(exact.bits:016X)"
         }
@@ -907,7 +931,8 @@ extension FunctionEmitter {
     /// the object if it turns out the last after all.
     fn takeFields(_ destroy: SilInstruction, _ object: String, _ alloc: AllocRefInst) {
         let taken = takenLoads(destroy)
-        if taken.isEmpty {
+        let copies = takenCopies(destroy)
+        if taken.isEmpty && copies.isEmpty {
             return
         }
 
@@ -922,14 +947,67 @@ extension FunctionEmitter {
             line("store ptr null, ptr \(name(load.address))\(LlvmEmitter.accessAlign(load.address, load.type))\(LlvmEmitter.tbaaAt(load.address, load.type))")
         }
 
+        // A box's payload element, emptied where it is in the box.
+        for copy in copies {
+            let extract = copy.value as! TupleExtractInst
+            let field = (extract.value as! LoadBorrowInst).address
+            let at = fresh()
+            line("\(at) = getelementptr inbounds \(LlvmEmitter.type(extract.value.type)), ptr \(name(field)), i32 0, i32 \(extract.element)")
+            line("store ptr null, ptr \(at)")
+        }
+
         line("br label %\(done)")
         continueAt(share)
         for load in taken {
             own(true, load.type, name(load))
         }
 
+        for copy in copies {
+            own(true, copy.type, name(copy))
+        }
+
         line("br label %\(done)")
         continueAt(done)
+    }
+
+    /// The copies of a box's payload elements a paired release of the union
+    /// taken apart takes (ReuseMemory.copiedOut), where its 'taking' list
+    /// still holds as ReuseMemory made it; otherwise none.
+    fn takenCopies(_ destroy: SilInstruction) -> CopyValueInst[>..] {
+        guard let release = destroy as? DestroyValueInst, release.reuse, !release.taking.isEmpty, LlvmEmitter.type(release.value.type) == "ptr", let block = release.block,
+            ReuseMemory.isTakenApart(release, block), reusingAlloc(release) != none, let at = block.instructions.firstIndex(of: release) else {
+            return []
+        }
+
+        let found = ReuseMemory.copiedOut(block, at)
+        var copies: CopyValueInst[>..] = []
+        for value in release.taking {
+            guard let copy = value as? CopyValueInst, found.contains(where: { $0 == copy }), LlvmEmitter.type(copy.type) == "ptr", let extract = copy.value as? TupleExtractInst,
+                !SilType.isInMemory(extract.value.type) else {
+                return []
+            }
+
+            copies.append(copy)
+        }
+
+        return copies
+    }
+
+    /// Whether a release after the copy in its block takes it
+    /// ('takenCopies'): its retain is then made there, where the box is
+    /// not unique.
+    fn isTakenCopy(_ copy: CopyValueInst) -> Bool {
+        guard let block = copy.block, let at = block.instructions.firstIndex(of: copy) else {
+            return false
+        }
+
+        for k in (at + 1)..<block.instructions.count {
+            if let release = block.instructions[k] as? DestroyValueInst, release.reuse, release.taking.contains(where: { $0 == copy }) {
+                return takenCopies(release).contains(where: { $0 === copy })
+            }
+        }
+
+        return false
     }
 
     /// The loads a paired release takes, where all of its 'taking' list
@@ -1047,7 +1125,7 @@ extension FunctionEmitter {
 
         // An async function's frame: on its task's slab, never counted (AsyncLowering).
         if alloc.classType.isCoroutineFrame {
-            if alloc.classType.tailSlots.count == 0 {
+            if alloc.classType.tailSlots.isEmpty {
                 line("\(name) = call ptr @sable_frame_alloc(i64 \(size))")
                 return
             }
@@ -1093,7 +1171,7 @@ extension FunctionEmitter {
         // metadata made at run time, which says how large it is.
         // One in the frame is laid out as any is (PromoteToStack).
         let madeAtRunTime = alloc.classType.isGenericInstance && SilType.mentionsOpaque(alloc.classType)
-        let runTimeMetadata = { () -> String in
+        let runTimeMetadata = {
             let classMetadata = self.opaqueMetadata(alloc.classType)
             let objectField = self.fresh()
             self.line("\(objectField) = getelementptr inbounds %SableTypeMetadata, ptr \(classMetadata), i32 0, i32 13")
@@ -1120,7 +1198,7 @@ extension FunctionEmitter {
                 let fieldsType = LlvmEmitter.fieldsType(alloc.classType)
                 let fields = scratch(fieldsType, align: LlvmEmitter.heapAlign)
                 names[alloc] = fields
-                if alloc.classType.fields.count > 0 {
+                if !alloc.classType.fields.isEmpty {
                     line("call void @llvm.memset.p0.i64(ptr align \(TypeLayout.pointerBytes) \(fields), i8 0, i64 ptrtoint (ptr getelementptr (\(fieldsType), ptr null, i32 1) to i64), i1 false)")
                 }
 
@@ -1187,7 +1265,7 @@ extension FunctionEmitter {
             }
         }
 
-        if opaque.count > 0 {
+        if !opaque.isEmpty {
             let saved = output
             output = moves
             var sources: String[>..] = []
@@ -1249,7 +1327,7 @@ extension FunctionEmitter {
         if value is StructInst || value is TupleInst {
             let layout = value.type is StructType ? LlvmEmitter.layoutOf(value.type as! StructType) : LlvmEmitter.layoutOf(value.type as! TupleType)
             let operands = (value as! SilInstruction).operands
-            if layout.explicit || operands.count == 0 {
+            if layout.explicit || operands.isEmpty {
                 return none
             }
 
@@ -1270,7 +1348,7 @@ extension FunctionEmitter {
 
     /// An aggregate built by inserting each part into the previous, from poison.
     fn aggregate(_ type: String, _ parts: SilValue[>..], slots: Int[>..]? = none) -> String {
-        if parts.count == 0 {
+        if parts.isEmpty {
             return "zeroinitializer"
         }
 
@@ -1288,7 +1366,7 @@ extension FunctionEmitter {
     /// A throwing function's return value: the flag, and the result or the error.
     fn discriminated(_ thrown: Bool, _ value: SilValue?) -> String {
         let type = LlvmEmitter.returnType(function.type)
-        let withResult = function.type.result != SilType.unit && !LlvmEmitter.returnsInMemory(function.type)
+        let withResult = function.type.result != .unit && !LlvmEmitter.returnsInMemory(function.type)
         let flag = fresh()
         line("\(flag) = insertvalue \(type) poison, i1 \(thrown ? "true" : "false"), 0")
         guard let value = value else {
@@ -1317,7 +1395,7 @@ extension FunctionEmitter {
     fn placePart(_ type: SilType, _ value: String, _ at: String) {
         if LlvmEmitter.held(type) {
             opaqueMove(type, at, value)
-        } else if type != SilType.unit {
+        } else if type != .unit {
             line("store \(LlvmEmitter.type(type)) \(value), ptr \(at)")
         }
     }
@@ -1389,7 +1467,7 @@ extension FunctionEmitter {
 
         var arms: String[>..] = []
         for (caseIndex, target) in switchEnum.cases {
-            guard let payload = enumType.cases[caseIndex].payload, target.arguments.count != 0 else {
+            guard let payload = enumType.cases[caseIndex].payload, !target.arguments.isEmpty else {
                 arms.append("i64 \(caseIndex), label %\(labels[target]!)")
                 continue
             }
@@ -1400,7 +1478,7 @@ extension FunctionEmitter {
             let at = enumPayloadAt(value, enumType)
             if LlvmEmitter.held(payload) {
                 opaqueMove(payload, name(target.arguments[0]), at)
-            } else if payload == SilType.unit {
+            } else if payload == .unit {
                 addIncoming(target.arguments[0], "zeroinitializer", edge)
             } else {
                 let unpacked = fresh()
@@ -1428,7 +1506,7 @@ extension FunctionEmitter {
             return
         }
 
-        emitter.ownership(output, "  ", Witnessing.Share, type, value, dbg: dbg)
+        emitter.ownership(output, "  ", .Share, type, value, dbg: dbg)
     }
 
     /// Goes to 'yes' where 'also' holds and the object's count is one,
@@ -1563,7 +1641,7 @@ extension FunctionEmitter {
             return address
         }
 
-        if part == SilType.unit {
+        if part == .unit {
             return "zeroinitializer"
         }
 
@@ -1585,7 +1663,7 @@ extension FunctionEmitter {
         // A nullable reference: null or not, the reference its own payload.
         if LlvmEmitter.isNullable(enumType) {
             let someIndex = LlvmEmitter.someCase(enumType)
-            let target = { (caseIndex: Int, payload: Bool) -> String in
+            let target = { (caseIndex: Int, payload: Bool) in
                 for (listed, block) in switchEnum.cases {
                     if listed != caseIndex {
                         continue
@@ -1649,7 +1727,7 @@ extension FunctionEmitter {
 
             // A payload of no bytes is all of its one value; one laid
             // out as nothing (Unit — Never's, say) has no value to pass.
-            if payload == SilType.unit {
+            if payload == .unit {
                 arms.append("\(tagType) \(caseIndex), label %\(labels[target]!)")
                 continue
             }
@@ -1710,7 +1788,7 @@ extension FunctionEmitter {
             let unpacked = fresh()
             extra.append(edge)
             extra.append(":\n")
-            extra.append(niche.payload == SilType.bool ? "  \(unpacked) = trunc i8 \(value) to i1\n" : "  \(unpacked) = add i32 \(value), 0\n")
+            extra.append(niche.payload == .bool ? "  \(unpacked) = trunc i8 \(value) to i1\n" : "  \(unpacked) = add i32 \(value), 0\n")
             extra.append("  br label %\(labels[target]!)\n")
             addIncoming(target.arguments[0], unpacked, edge)
             payloadTarget = edge
@@ -1760,7 +1838,7 @@ extension FunctionEmitter {
 
     /// An argument as its parameter takes it (LlvmEmitter.parameterType).
     fn passed(_ argument: SilValue) -> String {
-        if argument.type == SilType.unit {
+        if argument.type == .unit {
             return "zeroinitializer"
         }
 
@@ -1800,7 +1878,7 @@ extension FunctionEmitter {
     /// Copies what a call left in the aligned slots back to the fields they stood for.
     fn writeBack() {
         for entry in writeBacks {
-            let parts = entry.split("|", maxSplits: Int.max, omittingEmpty: false)
+            let parts = entry.split("|", maxSplits: .max, omittingEmpty: false)
             let value = fresh()
             line("\(value) = load \(parts[0]), ptr \(parts[1]), align \(parts[4])")
             line("store \(parts[0]) \(value), ptr \(parts[2])\(parts[3])")
@@ -1831,7 +1909,7 @@ extension FunctionEmitter {
         writeBack()
         line("\(flag) = extractvalue \(type) \(result), 0")
 
-        let withResult = callee.result != SilType.unit && !LlvmEmitter.returnsInMemory(callee)
+        let withResult = callee.result != .unit && !LlvmEmitter.returnsInMemory(callee)
 
         let normal = newLabel("normal")
         extra.append(normal)

@@ -13,13 +13,21 @@
 // descriptor the child is not to have from it, whoever opened it
 // (POSIX_SPAWN_CLOEXEC_DEFAULT); by fork and exec elsewhere, which says why
 // an exec failed on every libc and under emulation. (-DPROCESS_FORK=1 has
-// macOS fork too, which is how that path is tried off Linux.)
+// macOS fork too, which is how that path is tried off Linux.) macOS forks
+// as well for what posix_spawn cannot do: a session or process group, a
+// user, a priority (PROCESS_CAN_FORK).
 #ifndef PROCESS_FORK
 #if defined(__APPLE__)
 #define PROCESS_FORK 0
 #else
 #define PROCESS_FORK 1
 #endif
+#endif
+
+#if PROCESS_FORK || (defined(__APPLE__) && !SABLE_IOS)
+#define PROCESS_CAN_FORK 1
+#else
+#define PROCESS_CAN_FORK 0
 #endif
 
 // ---- Pipes -----------------------------------------------------------------
@@ -248,18 +256,36 @@ static void close_all(int *fds, int count) {
     }
 }
 
-#if PROCESS_FORK
-// Where the child stopped, and why, for the parent.
+#if PROCESS_CAN_FORK
+// Where the child stopped — its exec, its directory, or becoming what it was
+// asked to be — and why, for the parent.
+enum { START_AT_EXEC = 0, START_AT_DIRECTORY = 1, START_AT_SETUP = 2 };
+
 typedef struct StartFailure {
-    int at_directory;
+    int at;
     int code;
 } StartFailure;
 
+// A user's and a group's ids, and a process's groups, set by the system
+// call itself on Linux: glibc's functions have every thread of the program
+// set them too, and a vfork child is no program of its own until its exec.
+#if defined(__linux__)
+#define child_setgid(id) syscall(SYS_setgid, (long)(id))
+#define child_setuid(id) syscall(SYS_setuid, (long)(id))
+#define child_drop_groups() syscall(SYS_setgroups, 0L, (long)0)
+#else
+#define child_setgid(id) setgid(id)
+#define child_setuid(id) setuid(id)
+#define child_drop_groups() setgroups(0, NULL)
+#endif
+
 // What the child does, every call safe after a fork of a program with many
 // threads: no memory made, no lock taken. 'failed' is closed by the exec,
-// which is how the parent hears it was done.
-__attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], int failed) {
-    StartFailure failure = { 0, 0 };
+// which is how the parent hears it was done. 'processors' is Linux's
+// cpu_set_t of those it may run on, or NULL.
+__attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *spec, const char *program, char **environment, const int streams[3],
+    const void *processors, int failed) {
+    StartFailure failure = { START_AT_SETUP, 0 };
 
     // This program's handlers are not the new one's, and are not to run
     // here: signals are blocked until they are all gone. A signal it
@@ -278,6 +304,39 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
 
+    // Its session or group, and its priority and processors, while it is
+    // still this program's user, who may have more of them than it will.
+    if (spec->session ? setsid() < 0 : spec->group != 0 && setpgid(0, spec->group == PROCESS_GROUP_OWN ? 0 : (pid_t)spec->group) != 0) {
+        goto stopped;
+    }
+
+    if (spec->has_priority) {
+        // Sable.Concurrency's ThreadPriority's nice values, Lowest to Highest.
+        static const int nice_values[] = { 19, 10, 0, -5, -10 };
+        if (setpriority(PRIO_PROCESS, 0, nice_values[spec->priority + 2]) != 0) {
+            goto stopped;
+        }
+    }
+
+#if defined(__linux__)
+    if (processors != NULL && sched_setaffinity(0, sizeof(cpu_set_t), processors) != 0) {
+        goto stopped;
+    }
+#else
+    (void)processors;
+#endif
+
+    // Its group, then its user: once that is not root, nothing else may be
+    // changed. Root's other groups are not given to another user.
+    if (spec->has_user_group && child_setgid((gid_t)spec->user_group) != 0) {
+        goto stopped;
+    }
+
+    if (spec->has_user && ((getuid() == 0 && child_drop_groups() != 0) || child_setuid((uid_t)spec->user) != 0)) {
+        goto stopped;
+    }
+
+    failure.at = START_AT_EXEC;
     for (int i = 0; i < 3; i++) {
         if (streams[i] >= 0) {
             while (dup2(streams[i], i) < 0) {
@@ -295,10 +354,17 @@ __attribute__((noinline)) _Noreturn static void child_start(const ProcessSpec *s
 #define SYS_close_range 436
 #endif
     syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */);
+#elif defined(__APPLE__)
+    // macOS has no close_range: each that may be open marked, one by one,
+    // as far as a program may open them by default.
+    int last = getdtablesize();
+    for (int fd = 3; fd < (last < 65536 ? last : 65536); fd++) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
 #endif
 
     if (spec->directory != NULL && chdir(spec->directory) != 0) {
-        failure.at_directory = 1;
+        failure.at = START_AT_DIRECTORY;
         goto stopped;
     }
 
@@ -333,7 +399,8 @@ stopped:
 #endif
 
 // Under the spawn lock: the child forked, and its exec waited for.
-static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
+static bool fork_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], const void *processors, pid_t *pid,
+    ProcessError *error) {
     int failed[2];
     if (!make_pipe(failed)) {
         return process_failed(error, PROCESS_ERROR_OTHER, errno);
@@ -345,7 +412,7 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     pthread_sigmask(SIG_SETMASK, &all, &before);
     pid_t child = failed[1] < 0 ? -1 : fork_to_exec();
     if (child == 0) {
-        child_start(spec, program, environment, streams, failed[1]);
+        child_start(spec, program, environment, streams, processors, failed[1]);
     }
 
     int code = errno;
@@ -379,12 +446,21 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
     }
 
-    return failure.at_directory ? process_failed(error, PROCESS_ERROR_DIRECTORY, failure.code)
-                                : process_failed(error, exec_error(failure.code), failure.code);
+    switch (failure.at) {
+    case START_AT_DIRECTORY:
+        return process_failed(error, PROCESS_ERROR_DIRECTORY, failure.code);
+    case START_AT_SETUP:
+        // Its user, group or priority refused: this user may not give them.
+        return process_failed(error, failure.code == EPERM || failure.code == EACCES ? PROCESS_ERROR_PERMISSION : PROCESS_ERROR_OTHER, failure.code);
+    default:
+        return process_failed(error, exec_error(failure.code), failure.code);
+    }
 }
-#else
+#endif
+
+#if !PROCESS_FORK
 // Under the spawn lock: the child started, or why it could not be.
-static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
+static bool spawn_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], pid_t *pid, ProcessError *error) {
     // posix_spawn gives one error for a directory it cannot start in and a
     // program it cannot run: which it was, asked first.
     if (spec->directory != NULL && (!is_directory(spec->directory) || access(spec->directory, X_OK) != 0)) {
@@ -431,6 +507,43 @@ static bool start_child(const ProcessSpec *spec, const char *program, char **env
 }
 #endif
 
+// Under the spawn lock: the child started, or why it could not be.
+static bool start_child(const ProcessSpec *spec, const char *program, char **environment, const int streams[3], const void *processors, pid_t *pid,
+    ProcessError *error) {
+#if PROCESS_FORK
+    return fork_child(spec, program, environment, streams, processors, pid, error);
+#else
+#if PROCESS_CAN_FORK
+    // What posix_spawn cannot give it, a fork can.
+    if (spec->session || spec->group != 0 || spec->has_user || spec->has_user_group || spec->has_priority) {
+        return fork_child(spec, program, environment, streams, processors, pid, error);
+    }
+#endif
+    (void)processors;
+    return spawn_child(spec, program, environment, streams, pid, error);
+#endif
+}
+
+#if defined(__linux__)
+// The processors' ids, with ',' between, as a set; false for an id that is
+// none.
+static bool processor_set(const char *ids, cpu_set_t *set) {
+    CPU_ZERO(set);
+    while (*ids != '\0') {
+        char *end;
+        long id = strtol(ids, &end, 10);
+        if (end == ids || id < 0 || id >= CPU_SETSIZE || (*end != ',' && *end != '\0')) {
+            return false;
+        }
+
+        CPU_SET((int)id, set);
+        ids = *end == ',' ? end + 1 : end;
+    }
+
+    return true;
+}
+#endif
+
 // A child's stream opened: nothing, a file, or its end of a pipe, whose
 // other is put in 'pipe'. The stream is -1 for one inherited; false when it
 // cannot be opened.
@@ -471,11 +584,33 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     error->kind = PROCESS_ERROR_NONE;
     error->code = 0;
     pipes[0] = pipes[1] = pipes[2] = PIPE_NONE;
+    // A user is another's here by privilege (its uid), not by a password.
+    if (spec->logon_user != NULL) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+    }
+
 #if SABLE_IOS
     // An iOS app starts no other program: its sandbox lets no fork or
     // spawn through, as WASI has none.
     return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
 #endif
+    const void *processors = NULL;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    if (spec->processors != NULL) {
+        if (!processor_set(spec->processors, &allowed)) {
+            return process_failed(error, PROCESS_ERROR_OTHER, EINVAL);
+        }
+
+        processors = &allowed;
+    }
+#else
+    // macOS binds no process to processors.
+    if (spec->processors != NULL) {
+        return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+    }
+#endif
+
     char *program = find_program(spec->argv[0]);
     if (program == NULL) {
         bool there = strchr(spec->argv[0], '/') != NULL && file_exists(spec->argv[0]);
@@ -511,7 +646,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
         }
     }
 
-    started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, &pid, error);
+    started = started && start_child(spec, program, spec->environment != NULL ? spec->environment : environ, streams, processors, &pid, error);
     pthread_mutex_unlock(&spawn_lock);
     close_all(streams, 3);
     free(program);
@@ -525,6 +660,7 @@ static bool process_start(const ProcessSpec *spec, PlatformProcess *process, Pla
     }
 
     process->id = pid;
+    process->group = spec->session || spec->group == PROCESS_GROUP_OWN ? pid : spec->group;
     return started;
 }
 
@@ -680,6 +816,392 @@ static bool process_kill_tree(const PlatformProcess *process) {
     kill_tree((pid_t)process->id);
     return true;
 }
+
+static int process_signal_group(const PlatformProcess *process, int signal) {
+    if (kill(-(pid_t)process->group, signal) == 0) {
+        return 0;
+    }
+
+    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+// The system has a program for it, which Sable.Process runs: xdg-open, open.
+static bool process_open(const char *target, const char *verb, ProcessError *error) {
+    (void)target, (void)verb;
+    return process_failed(error, PROCESS_ERROR_UNSUPPORTED, 0);
+}
+
+// ---- Other processes -------------------------------------------------------
+
+static int process_signal_id(int64_t id, int signal) {
+    if (kill((pid_t)id, signal) == 0) {
+        return 0;
+    }
+
+    return errno == ESRCH ? 1 : errno == EPERM ? 2 : 3;
+}
+
+// The name of the user of the identifier, into 'name': NULL where the user
+// database has none.
+static const char *process_user(uid_t user, char *name, size_t size) {
+    struct passwd entry, *found = NULL;
+    char text[1024];
+    if (getpwuid_r(user, &entry, text, sizeof text, &found) != 0 || found == NULL || found->pw_name == NULL) {
+        return NULL;
+    }
+
+    snprintf(name, size, "%s", found->pw_name);
+    return name;
+}
+
+#if SABLE_IOS
+
+// An iOS app sees no other process.
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    (void)id, (void)found, (void)context;
+    return -1;
+}
+
+#elif defined(__APPLE__)
+
+#include <mach/mach_time.h>
+
+#ifndef SZOMB
+#define SZOMB 5 // sys/proc.h's: ended, and not yet reaped
+#endif
+
+// What libproc and sysctl say of the process: false for one that is no more,
+// or has ended and is not yet reaped.
+static bool process_record_apple(pid_t pid, ProcessFound *found, void *context, const mach_timebase_info_data_t *timebase) {
+    ProcessRecord record = { .id = pid, .parent = -1, .started = -1, .started_nanosecond = -1, .processor = -1,
+        .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN };
+    char name[2 * MAXCOMLEN + 1];
+    uid_t user;
+    struct proc_bsdinfo bsd;
+    struct proc_bsdshortinfo brief;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, PROC_PIDTBSDINFO_SIZE) == PROC_PIDTBSDINFO_SIZE) {
+        if (bsd.pbi_status == SZOMB) {
+            return false;
+        }
+
+        record.parent = bsd.pbi_ppid;
+        record.started = (int64_t)bsd.pbi_start_tvsec;
+        record.started_nanosecond = (int64_t)bsd.pbi_start_tvusec * 1000;
+        record.priority = bsd.pbi_nice;
+        user = bsd.pbi_uid;
+        snprintf(name, sizeof name, "%s", bsd.pbi_name[0] != '\0' ? bsd.pbi_name : bsd.pbi_comm);
+    } else if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &brief, PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE) {
+        if (brief.pbsi_status == SZOMB) {
+            return false;
+        }
+
+        record.parent = brief.pbsi_ppid;
+        user = brief.pbsi_uid;
+        snprintf(name, sizeof name, "%s", brief.pbsi_comm);
+    } else {
+        return false;
+    }
+
+    record.name = name;
+    // Another user's are told of to root alone.
+    struct proc_taskinfo task;
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, PROC_PIDTASKINFO_SIZE) == PROC_PIDTASKINFO_SIZE) {
+        record.resident = (int64_t)task.pti_resident_size;
+        record.threads = task.pti_threadnum;
+        // In the clock's ticks, which are not nanoseconds on arm64.
+        uint64_t ticks = task.pti_total_user + task.pti_total_system;
+        record.processor = (int64_t)(ticks / timebase->denom * timebase->numer + ticks % timebase->denom * timebase->numer / timebase->denom);
+    }
+
+    struct rusage_info_v2 usage;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
+        record.private_bytes = (int64_t)usage.ri_phys_footprint;
+    }
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, path, sizeof path) > 0) {
+        record.path = path;
+    }
+
+    char who[256];
+    record.user = process_user(user, who, sizeof who);
+    // Its arguments as exec gave them: their count, the executable's path,
+    // NULs, and the arguments, each with a NUL after it, then its variables.
+    int most = 0;
+    size_t size = sizeof most;
+    int mib_most[] = { CTL_KERN, KERN_ARGMAX };
+    char *all = NULL;
+    if (sysctl(mib_most, 2, &most, &size, NULL, 0) == 0 && most > 0 && (all = malloc((size_t)most)) != NULL) {
+        int mib[] = { CTL_KERN, KERN_PROCARGS2, pid };
+        size = (size_t)most;
+        int count;
+        if (sysctl(mib, 3, all, &size, NULL, 0) == 0 && size >= sizeof count) {
+            memcpy(&count, all, sizeof count);
+            char *at = all + sizeof count, *end = all + size;
+            at = memchr(at, '\0', (size_t)(end - at));
+            while (at != NULL && at < end && *at == '\0') {
+                at++;
+            }
+
+            char *start = at;
+            for (int i = 0; at != NULL && i < count && at < end; i++) {
+                char *after = memchr(at, '\0', (size_t)(end - at));
+                at = after == NULL ? NULL : after + 1;
+            }
+
+            if (at != NULL && start != NULL) {
+                record.arguments = start;
+                record.arguments_length = (size_t)(at - start);
+            }
+        }
+    }
+
+    found(context, &record);
+    free(all);
+    return true;
+}
+
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.denom == 0) {
+        timebase.numer = timebase.denom = 1;
+    }
+
+    if (id >= 0) {
+        return id <= INT32_MAX && process_record_apple((pid_t)id, found, context, &timebase) ? 1 : 0;
+    }
+
+    // Room for more than there are, or as many as there was room for.
+    int capacity = 1024, count = 0;
+    pid_t *pids = NULL;
+    while (true) {
+        free(pids);
+        pids = malloc((size_t)capacity * sizeof(pid_t));
+        if (pids == NULL) {
+            return -1;
+        }
+
+        count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+        if (count < capacity) {
+            break;
+        }
+
+        capacity *= 2;
+    }
+
+    int64_t told = 0;
+    for (int i = 0; i < count; i++) {
+        told += process_record_apple(pids[i], found, context, &timebase) ? 1 : 0;
+    }
+
+    free(pids);
+    return count < 0 ? -1 : told;
+}
+
+#else
+
+// The whole of a file of /proc/<id>/ (of /proc for an id -1), a NUL after
+// it, in memory the caller frees: NULL where it cannot be read.
+static char *proc_file(int64_t id, const char *what, size_t *length) {
+    char name[64];
+    if (id < 0) {
+        snprintf(name, sizeof name, "/proc/%s", what);
+    } else {
+        snprintf(name, sizeof name, "/proc/%lld/%s", (long long)id, what);
+    }
+
+    int file = open(name, O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return NULL;
+    }
+
+    size_t capacity = 4096, used = 0;
+    char *text = malloc(capacity);
+    while (text != NULL) {
+        ssize_t got = read(file, text + used, capacity - used - 1);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (got <= 0) {
+            if (got < 0) {
+                free(text);
+                text = NULL;
+            }
+
+            break;
+        }
+
+        used += (size_t)got;
+        if (used + 1 == capacity) {
+            char *grown = realloc(text, capacity * 2);
+            if (grown == NULL) {
+                free(text);
+            }
+
+            text = grown;
+            capacity *= 2;
+        }
+    }
+
+    close(file);
+    if (text != NULL) {
+        text[used] = '\0';
+        *length = used;
+    }
+
+    return text;
+}
+
+// The line of /proc/<id>/status that starts with the key, its number: -1
+// where there is none.
+static int64_t proc_status_number(const char *status, const char *key) {
+    size_t length = strlen(key);
+    for (const char *line = status; line != NULL && *line != '\0';) {
+        if (strncmp(line, key, length) == 0) {
+            return strtoll(line + length, NULL, 10);
+        }
+
+        line = strchr(line, '\n');
+        line = line == NULL ? NULL : line + 1;
+    }
+
+    return -1;
+}
+
+// What /proc says of the process: false for one that is no more, or a
+// zombie. 'boot' is when the system started, in seconds since 1970.
+static bool process_record_linux(int64_t id, ProcessFound *found, void *context, int64_t boot) {
+    size_t length;
+    char *fields = proc_file(id, "stat", &length);
+    if (fields == NULL) {
+        return false;
+    }
+
+    // "id (name) state parent ...", and the name may hold anything. Its
+    // state, parent, processor time, nice, threads, start and resident
+    // pages are fields 3, 4, 14, 15, 19, 20, 22 and 24 of proc(5).
+    char *opening = strchr(fields, '('), *closing = strrchr(fields, ')');
+    char state = 0;
+    long long parent = -1, threads = -1, nice = 0, resident = -1;
+    unsigned long long user_ticks = 0, system_ticks = 0, start_ticks = 0;
+    int parsed = opening == NULL || closing == NULL || closing < opening ? 0
+        : sscanf(closing + 1, " %c %lld %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu %*s %*s %*s %lld %lld %*s %llu %*s %lld",
+            &state, &parent, &user_ticks, &system_ticks, &nice, &threads, &start_ticks, &resident);
+    if (parsed < 2 || state == 'Z' || state == 'X' || state == 'x') {
+        free(fields);
+        return false;
+    }
+
+    *closing = '\0';
+    ProcessRecord record = { .id = id, .parent = parent, .started = -1, .started_nanosecond = -1, .processor = -1,
+        .resident = -1, .private_bytes = -1, .threads = -1, .priority = INT64_MIN, .name = opening + 1 };
+    if (parsed == 8) {
+        long hertz = sysconf(_SC_CLK_TCK);
+        long page = sysconf(_SC_PAGESIZE);
+        record.threads = threads;
+        record.priority = nice;
+        record.resident = page > 0 ? resident * page : -1;
+        if (hertz > 0) {
+            unsigned long long tick = 1000000000ULL / (unsigned long long)hertz;
+            record.processor = (int64_t)((user_ticks + system_ticks) * tick);
+            if (boot >= 0) {
+                record.started = boot + (int64_t)(start_ticks / (unsigned long long)hertz);
+                record.started_nanosecond = (int64_t)(start_ticks % (unsigned long long)hertz * tick);
+            }
+        }
+    }
+
+    char *status = proc_file(id, "status", &length);
+    char who[256];
+    int64_t group = status == NULL ? -1 : proc_status_number(status, "Tgid:");
+    if (group >= 0 && group != id) {
+        // A thread's, which /proc has too, though it lists only processes.
+        free(status);
+        free(fields);
+        return false;
+    }
+
+    if (status != NULL) {
+        // What is its own of its resident set: its anonymous pages (Linux 4.5).
+        int64_t anonymous = proc_status_number(status, "RssAnon:");
+        record.private_bytes = anonymous < 0 ? -1 : anonymous * 1024;
+        int64_t user = proc_status_number(status, "Uid:");
+        record.user = user < 0 ? NULL : process_user((uid_t)user, who, sizeof who);
+    }
+
+    char exe[64], path[PATH_MAX + 1];
+    snprintf(exe, sizeof exe, "/proc/%lld/exe", (long long)id);
+    ssize_t linked = readlink(exe, path, sizeof path - 1);
+    if (linked > 0) {
+        path[linked] = '\0';
+        record.path = path;
+    }
+
+    char *arguments = proc_file(id, "cmdline", &record.arguments_length);
+    if (arguments != NULL && record.arguments_length == 0 && linked > 0) {
+        // A program's, not the kernel's (which has no exe), mid-exec: its
+        // new image is in place, its arguments not yet. Not said: none,
+        // rather than the kernel's empty list.
+        free(arguments);
+        arguments = NULL;
+    }
+
+    record.arguments = arguments;
+    // The kernel keeps 15 bytes of a name: the program's own, where that
+    // is longer and begins with them.
+    char *program = NULL;
+    if (strlen(record.name) == 15 && arguments != NULL && record.arguments_length > 0) {
+        const char *slash = strrchr(arguments, '/');
+        const char *base = slash == NULL ? arguments : slash + 1;
+        if (strncmp(base, record.name, 15) == 0 && (program = strdup(base)) != NULL) {
+            record.name = program;
+        }
+    }
+
+    found(context, &record);
+    free(program);
+    free(arguments);
+    free(status);
+    free(fields);
+    return true;
+}
+
+static int64_t processes_list(int64_t id, ProcessFound *found, void *context) {
+    // When the system started, from which /proc counts a process's start.
+    int64_t boot = -1;
+    size_t length;
+    char *stat = proc_file(-1, "stat", &length);
+    const char *line = stat == NULL ? NULL : strstr(stat, "\nbtime ");
+    if (line != NULL) {
+        boot = strtoll(line + 7, NULL, 10);
+    }
+
+    free(stat);
+    if (id >= 0) {
+        return process_record_linux(id, found, context, boot) ? 1 : 0;
+    }
+
+    DIR *processes = opendir("/proc");
+    if (processes == NULL) {
+        return -1;
+    }
+
+    int64_t told = 0;
+    struct dirent *entry;
+    while ((entry = readdir(processes)) != NULL) {
+        char *end;
+        long long each = strtoll(entry->d_name, &end, 10);
+        if (each > 0 && *end == '\0') {
+            told += process_record_linux(each, found, context, boot) ? 1 : 0;
+        }
+    }
+
+    closedir(processes);
+    return told;
+}
+
+#endif
 
 // ---- Signals ---------------------------------------------------------------
 

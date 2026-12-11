@@ -1,0 +1,346 @@
+module Main
+
+// 'sable <name>' for a name that is no built-in command (#786): the
+// executable 'sable-<name>', as git and cargo run theirs, so that a package
+// can add a command of its own ('sable db migrate'). It is looked for among
+// the workspace's tools (docs/05 §5.2.2), built for this machine at the
+// version the lock file holds on first use, as 'sable tool run' builds them
+// (ToolBuilder), then in '$SABLE_HOME/bin', where 'sable install' puts a
+// package's binaries; never on PATH (docs/05 §5.1, "Commands of packages").
+// A built-in always wins. The command is given the arguments after its name
+// as they are, and the global options before it through the environment;
+// its exit status is sable's. 'sable --help' lists those found, 'sable help
+// <name>' runs 'sable-<name> --help', and 'sable completions' completes
+// their names.
+
+import Compiler.CodeGen
+import Sable.CommandLine
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+/// Where 'sable-<name>' is looked for from this directory: the tools of the
+/// workspace's member, and '$SABLE_HOME/bin'.
+final class ExternalCommands {
+    /// The workspace this directory is in, if any.
+    var workspace: Workspace? = none
+
+    /// The member whose tools are looked at, when it has any.
+    var member: String? = none
+
+    /// What builds them, and what they are: only when running one.
+    var builder: ToolBuilder? = none
+    var tools: ToolSet = ToolSet()
+
+    /// The names of the tools' executables known without resolving,
+    /// building or fetching anything, for a list (ExternalCommands.local).
+    var known: String[>..] = []
+
+    /// Why the workspace's tools could not be read, when they could not.
+    var problem: String? = none
+
+    /// The places, from this directory. A workspace is read only where a
+    /// manifest is. To run a command ('resolving'), the workspace is
+    /// resolved where its member has tools; to list them ('sable --help',
+    /// 'sable completions'), which must be quick and work offline, only
+    /// what the manifests on disk say is read.
+    init(resolving: Bool) {
+        if Workspace.findManifestDirectory(".") == none {
+            return
+        }
+
+        do {
+            let found = try PackageCommand.loadWorkspace()
+            workspace = found
+            let chosen = try PackageOperations.member(found, none)
+            if chosen.manifest.tools.isEmpty {
+                return
+            }
+
+            member = chosen.name
+            if !resolving {
+                known = ExternalCommands.local(chosen)
+                return
+            }
+
+            let made = try ToolBuilder.forMember(found, chosen.name)
+            tools = try made.toolsOf(chosen.name)
+            builder = made
+        } catch {
+            member = none
+            problem = error.message
+        }
+    }
+
+    /// The executables of a member's tools that can be known locally: those
+    /// a tool's 'executables' names, else a path tool's, from its manifest
+    /// on disk. A registry or git tool that names none is left out: what it
+    /// has is known only once it is fetched.
+    static fn local(_ member: LocalPackage) -> String[>..] {
+        var names: String[>..] = []
+        for spec in member.manifest.tools {
+            if !spec.appliesHere {
+                continue
+            }
+
+            if let listed = spec.executables, !listed.isEmpty {
+                names.append(contentsOf: listed)
+                continue
+            }
+
+            guard let path = spec.path, spec.git == none else {
+                continue
+            }
+
+            let directory = Path.join(member.directory, path)
+            guard let manifest = try? ManifestFiles.load(directory), let tool = try? LocalPackage.of(directory, manifest) else {
+                continue
+            }
+
+            for bin in tool.bins {
+                names.append(bin.name)
+            }
+        }
+
+        return names
+    }
+
+    /// '$SABLE_HOME/bin'.
+    static var binDirectory: String => Installer.binDirectory()
+
+    /// The executable a command of this name is: 'sable-<name>'.
+    static fn executable(_ name: String) -> String => "sable-" + name
+
+    /// Whether a name is one sable takes itself: a command, or 'help'.
+    static fn isBuiltIn(_ name: String) -> Bool => name == "help" || Commands.find(name) != none
+
+    /// The executable of the command 'name': the workspace's tool, built;
+    /// else the one in '$SABLE_HOME/bin'; none if neither has it. A tool
+    /// that does not build is an error.
+    fn find(_ name: String) throws(PackageError) -> String? {
+        let executable = ExternalCommands.executable(name)
+        if let made = builder, let tool = tools.offered[executable] {
+            return try made.build(tool)
+        }
+
+        let installed = Path.join(ExternalCommands.binDirectory, executable + NativeTarget.host.executableSuffix)
+        if File.exists(installed) {
+            return installed
+        }
+
+        return none
+    }
+
+    /// The commands found, apart from the built-ins, by name in ordinal
+    /// order, each once (a tool before what is installed), with where it
+    /// is.
+    fn found() -> (name: String, place: String)[>..] {
+        var seen: Dictionary<String, String> = [:]
+        for name in known {
+            if name.hasPrefix("sable-") {
+                seen[name.slice(from: 6, to: name.count)] = "a tool of \(member ?? "")"
+            }
+        }
+
+        let suffix = NativeTarget.host.executableSuffix
+        let bin = ExternalCommands.binDirectory
+        if let names = try? Directory.list(bin) {
+            for file in names {
+                if !file.hasPrefix("sable-") || !file.hasSuffix(suffix) || !File.exists(Path.join(bin, file)) {
+                    continue
+                }
+
+                let name = file.slice(from: 6, to: file.count - suffix.count)
+                if seen[name] == none {
+                    seen[name] = "in \(bin)"
+                }
+            }
+        }
+
+        var listed: (name: String, place: String)[>..] = []
+        for (name, place) in seen {
+            if !name.isEmpty && !ExternalCommands.isBuiltIn(name) {
+                listed.append((name: name, place: place))
+            }
+        }
+
+        listed.sort(by: { $0.name < $1.name })
+        return listed
+    }
+
+    /// The names of the commands found, for 'sable completions'.
+    static fn names() -> String[>..] => ExternalCommands(resolving: false).found().map { $0.name }
+
+    /// 'sable --help': the built-in commands, those found, then the
+    /// options every command takes.
+    static fn help() -> String {
+        let listed = ExternalCommands(resolving: false).found()
+        if listed.isEmpty {
+            return ToolCommands.help()
+        }
+
+        var text = Platform.newline + "Commands of packages, each 'sable-<name>' run as 'sable <name>':" + Platform.newline
+        for (name, place) in listed {
+            var shown = name
+            while shown.utf8Count < 12 {
+                shown += " "
+            }
+
+            text += "  \(shown) \(place)" + Platform.newline
+        }
+
+        return ToolCommands.help(with: text)
+    }
+
+    /// Where 'sable-<name>' was looked for, for a name found nowhere.
+    fn looked(_ name: String) -> String {
+        var places = ""
+        if let named = member {
+            places = "among \(named)'s tools and "
+        }
+
+        var line = "sable: looked for \(ExternalCommands.executable(name)) \(places)in \(ExternalCommands.binDirectory)"
+        if let why = problem {
+            line += "; the package's tools could not be read: \(why)"
+        }
+
+        return line
+    }
+
+    /// 'sable <name> [arguments]' for a name that is no built-in: the
+    /// global options before the name read, the command found and run with
+    /// the arguments after it; today's message and where it looked for a
+    /// name found nowhere. A workspace that pins another toolchain hands it
+    /// to that one first.
+    static fn run(_ name: String, _ suggestion: String?, _ arguments: String[>..]) -> Int {
+        if let code = Toolchains.redirect(Environment.arguments()) {
+            return code
+        }
+
+        // The first place the name is, with sable's options alone before
+        // it: what follows is the command's.
+        var after: String[>..]? = none
+        for (at, argument) in arguments.enumerated() {
+            if argument != name {
+                continue
+            }
+
+            var before: String[>..] = []
+            var rest: String[>..] = []
+            for (k, other) in arguments.enumerated() {
+                if k < at {
+                    before.append(other)
+                } else if k > at {
+                    rest.append(other)
+                }
+            }
+
+            guard let parsed = try? GlobalOptions.declare(ArgumentParser("sable")).parse(before) else {
+                continue
+            }
+
+            let (global, badOption) = GlobalOptions.read(parsed)
+            guard let options = global else {
+                Lines.error(badOption ?? "")
+                return 2
+            }
+
+            GlobalOptions.apply(options)
+            after = rest
+            break
+        }
+
+        let places = ExternalCommands(resolving: true)
+        var path: String? = none
+        do {
+            path = try places.find(name)
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        guard let program = path, let given = after else {
+            let meant = suggestion == none ? "" : " (did you mean '\(suggestion!)'?)"
+            Lines.error("sable: no command '\(name)'\(meant); 'sable --help' lists them")
+            Lines.error(places.looked(name))
+            return 2
+        }
+
+        return places.start(program, given)
+    }
+
+    /// 'sable help <name>' for a name that is no built-in: 'sable-<name>
+    /// --help', or what 'sable <name>' says of a name found nowhere.
+    static fn help(_ name: String, _ suggestion: String?) -> Int {
+        if let code = Toolchains.redirect(Environment.arguments()) {
+            return code
+        }
+
+        let places = ExternalCommands(resolving: true)
+        var path: String? = none
+        do {
+            path = try places.find(name)
+        } catch {
+            return PackageCommand.report(error)
+        }
+
+        guard let program = path else {
+            let meant = suggestion == none ? "" : " (did you mean '\(suggestion!)'?)"
+            Lines.error("sable: no command '\(name)'\(meant); 'sable --help' lists them")
+            Lines.error(places.looked(name))
+            return 2
+        }
+
+        return places.start(program, ["--help"])
+    }
+
+    /// The command run with its arguments, and its exit status. It is
+    /// given 'SABLE', this compiler, to call back into the same toolchain;
+    /// the global options as 'SABLE_COLOR', 'SABLE_VERBOSITY',
+    /// 'SABLE_MESSAGE_FORMAT', 'SABLE_JOBS' and 'SABLE_OFFLINE' ('NO_COLOR'
+    /// too for '--color never'); and the workspace's root as
+    /// 'SABLE_WORKSPACE_ROOT', in one.
+    fn start(_ program: String, _ arguments: String[>..]) -> Int {
+        let options = GlobalOptions.current
+        var command = Command(program).arguments(arguments)
+        if let running = Environment.executablePath, let compiler = running.string {
+            command = command.environment("SABLE", compiler)
+        }
+
+        let verbosity = match options.verbosity {
+            case .Quiet   => "quiet"
+            case .Verbose => "verbose"
+            case _        => "normal"
+        }
+
+        command = command.environment("SABLE_COLOR", options.color)
+            .environment("SABLE_VERBOSITY", verbosity)
+            .environment("SABLE_MESSAGE_FORMAT", options.messageFormat)
+        if options.color == "never" {
+            command = command.environment("NO_COLOR", "1")
+        }
+
+        if let jobs = options.jobs {
+            command = command.environment("SABLE_JOBS", "\(jobs)")
+        }
+
+        if options.offline {
+            command = command.environment("SABLE_OFFLINE", "1")
+        }
+
+        if let found = workspace {
+            command = command.environment("SABLE_WORKSPACE_ROOT", found.root)
+        }
+
+        let ran = command
+        do {
+            let status = try Thread.blockOn {
+                try await ran.status()
+            }
+
+            return status.shellStatus
+        } catch {
+            Lines.error("sable: could not run '\(program)'")
+            return 1
+        }
+    }
+}

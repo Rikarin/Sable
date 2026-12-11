@@ -44,7 +44,7 @@ struct QuicShared {
     /// Wakes every waiting call.
     mutating fn wake() {
         for waiter in waiters {
-            _ = waiter.send(true)
+            waiter.send(true)
         }
 
         waiters = []
@@ -91,7 +91,7 @@ public final class QuicConnection {
     let sockets: Mutex<UdpSocket>
     let ownsSocket: Bool
     let shared: Mutex<QuicShared>
-    let inbox: Channel<QuicInbound> = Channel<QuicInbound>()
+    let inbox: Channel<QuicInbound> = Channel()
 
     let listener: QuicListener?
     let options: QuicConnectionOptions
@@ -127,11 +127,11 @@ public final class QuicConnection {
     /// The buffers datagrams are handed to a connection's task in, each
     /// handed back once the task has taken its bytes: as many kept as tasks
     /// may be behind their sockets, for every connection of the process.
-    static let handedBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 256)
+    static let handedBuffers: Channel<U8[>..]> = Channel(capacity: 256)
 
     /// The buffers sockets are read into, each its reading task's while it
     /// reads, for every connection and listener of the process.
-    static let receiveBuffers: Channel<U8[>..]> = Channel<U8[>..]>(capacity: 16)
+    static let receiveBuffers: Channel<U8[>..]> = Channel(capacity: 16)
 
     /// A buffer to read a socket into: one handed back, or a new one.
     static fn receiveBuffer() -> U8[>..] {
@@ -168,8 +168,8 @@ public final class QuicConnection {
             outcome = try await HappyEyeballs().connect(
                 host: host,
                 port: port,
-                resolve: { (name: String, family: IpFamily) throws(IoError) -> IpAddress[>..] in try await Dns.resolve(name, family: family) },
-                connect: { (address: SocketAddress) throws(IoError) -> Outcome<QuicConnection, QuicError> in
+                resolve: { (name, family) throws(IoError) in try await Dns.resolve(name, family: family) },
+                connect: { (address) throws(IoError) -> Outcome<QuicConnection, QuicError> in
                     do {
                         return .Ok(try await QuicConnection.connect(to: address, host: host, options: options))
                     } catch {
@@ -188,7 +188,7 @@ public final class QuicConnection {
                 throw kept
             }
 
-            throw QuicError.Io(error)
+            throw .Io(error)
         }
 
         return try outcome!.get()
@@ -203,12 +203,12 @@ public final class QuicConnection {
     public static async fn connect(to address: SocketAddress, host: String, options: QuicClientOptions = QuicClientOptions()) throws(QuicError) -> QuicConnection {
         var socket: UdpSocket? = none
         do {
-            socket = try UdpSocket.bind(SocketAddress(address.ip.isV4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+            socket = try .bind(SocketAddress(address.ip.isV4 ? .v4Any : .v6Any, port: 0))
         } catch {
-            throw QuicError.Io(error)
+            throw .Io(error)
         }
 
-        let engine = QuicEngine(host: host, address: address, options: options, now: Instant.now())
+        let engine = QuicEngine(host: host, address: address, options: options, now: .now())
         // Datagrams are not broken up on the way, so that a probe of the
         // path's MTU too large is lost, as it must be.
         _ = try? socket!.setDontFragment(true)
@@ -337,15 +337,15 @@ public final class QuicConnection {
         let old = socket
         var fresh: UdpSocket? = none
         do {
-            fresh = try UdpSocket.bind(SocketAddress(old.localAddress.ip.isV4 ? IpAddress.v4Any : IpAddress.v6Any, port: 0))
+            fresh = try .bind(SocketAddress(old.localAddress.ip.isV4 ? .v4Any : .v6Any, port: 0))
         } catch {
-            throw QuicError.Io(error)
+            throw .Io(error)
         }
 
         let moved = fresh!
         _ = try? moved.setDontFragment(true)
         use(moved)
-        let started = shared.withLock { state in state.engine.migrate(now: Instant.now()) }
+        let started = shared.withLock { state in state.engine.migrate(now: .now()) }
         if !started {
             use(old)
             moved.close()
@@ -400,7 +400,7 @@ public final class QuicConnection {
                 return false
             }
 
-            state.engine.close(errorCode: errorCode, reason: reason, now: Instant.now())
+            state.engine.close(errorCode: errorCode, reason: reason, now: .now())
             return true
         }
 
@@ -414,7 +414,7 @@ public final class QuicConnection {
 
     /// The connection given up without a word to the peer: its task ends.
     fn abandon() {
-        shared.withLock { $0.engine.drain(QuicError.Closed, Instant.now()) }
+        shared.withLock { $0.engine.drain(.Closed, .now()) }
         kick()
     }
 
@@ -423,7 +423,7 @@ public final class QuicConnection {
     /// The connection's task woken: something changed that it may have to
     /// send.
     fn kick() {
-        _ = inbox.trySend(.Wake)
+        inbox.trySend(.Wake)
     }
 
     /// The value the check gives, once it gives one: it is asked again at
@@ -462,7 +462,7 @@ public final class QuicConnection {
             }
 
             if Task.isCancelled {
-                throw QuicError.Io(IoError.Cancelled)
+                throw .Io(.Cancelled)
             }
 
             if let waiter = waiting {
@@ -485,7 +485,7 @@ public final class QuicConnection {
     fn receive(from socket: UdpSocket) async {
         var buffer = QuicConnection.receiveBuffer()
         defer {
-            _ = QuicConnection.receiveBuffers.trySend(buffer)
+            QuicConnection.receiveBuffers.trySend(buffer)
         }
 
         while true {
@@ -527,7 +527,7 @@ public final class QuicConnection {
             while more {
                 outgoing.removeAll(keepingCapacity: true)
                 sizes.removeAll(keepingCapacity: true)
-                let (address, next, ended, ecn) = shared.withLock { (state: inout QuicShared) -> (SocketAddress, Instant?, Bool, EcnCodepoint) in
+                let (address, next, ended, ecn) = shared.withLock { (state: inout QuicShared) in
                     while sizes.count < QuicConnection.sendBatch {
                         guard let size = state.engine.poll(now: now, appendingTo: &outgoing) else {
                             break
@@ -595,7 +595,7 @@ public final class QuicConnection {
 
             item = none
             while !spent.isEmpty {
-                _ = QuicConnection.handedBuffers.trySend(spent.removeLast())
+                QuicConnection.handedBuffers.trySend(spent.removeLast())
             }
         }
     }
@@ -747,7 +747,7 @@ public final class QuicConnection {
                 return try read.get()
             }
 
-            _ = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) -> Bool? in engine.isReadable(id) ? true : none }
+            _ = try await waitUntil { (engine: inout QuicEngine) throws(QuicError) in engine.isReadable(id) ? true : none }
         }
     }
 

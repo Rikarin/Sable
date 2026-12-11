@@ -28,6 +28,12 @@ module Sable.Text
 /// nothing, as `(a*?)+`: there the automata choose as RE2 and Rust do, and
 /// the backtracker as Perl and .NET do.
 ///
+/// A backtracking search can be given a budget, `stepLimit`: one that
+/// runs out of it stops as if it found nothing, and `exceededStepLimit`
+/// says so — .NET's match timeout, counted in steps rather than timed, so
+/// that a search stops at the same place on every machine and under any
+/// load.
+///
 /// A Regex is a `Pattern`, so String's and Substring's searches take one:
 /// `firstIndex(of:)`, `contains`, `split`, `replacing` (whose templates
 /// may name groups, `$1` or `${name}`), `trimmingPrefix`.
@@ -48,6 +54,12 @@ public class Regex: Pattern {
 
     /// The options it was made with.
     public let options: RegexOptions
+
+    /// How many steps a search of the backtracking engine may take — an
+    /// instruction run or a choice gone back to, each — before it stops as
+    /// if it found nothing; none for no limit. The linear engines take no
+    /// more than a few steps a character, and are not limited.
+    public let stepLimit: Int?
 
     let root: RegexNode
     let classes: RegexCharClass[>..]
@@ -73,9 +85,11 @@ public class Regex: Pattern {
     var wholeEngine: RegexPikeVM? = none
     var wholeBacktracker: RegexBacktracker? = none
     var slots: Int[>..] = []
+    let budget: RegexBudget
 
     /// The regex of the pattern, read with the options; a mistake in it
-    /// is a `RegexError`.
+    /// is a `RegexError`. With `.Backtracking`, 'stepLimit' bounds each
+    /// search (`stepLimit`).
     ///
     /// ```sable
     /// let words = try! Regex(#"\w+"#)
@@ -83,22 +97,24 @@ public class Regex: Pattern {
     /// let error = try? Regex("a{3,1}")
     /// assert(error == none)
     /// ```
-    public init(_ pattern: String, options: RegexOptions = .None) throws(RegexError) {
+    public init(_ pattern: String, options: RegexOptions = .None, stepLimit: Int? = none) throws(RegexError) {
         let parser = RegexParser(options)
         parser.load(pattern)
         let root = try parser.parse()
         self.pattern = pattern
         self.options = options
+        self.stepLimit = stepLimit
+        budget = RegexBudget(stepLimit ?? 9223372036854775807)
         self.root = root
         classes = parser.classes
         names = parser.names
         backtracking = options.contains(.Backtracking)
-        program = try RegexProgram.compile(root, classes: parser.classes, groupCount: parser.groupCount, names: parser.names, reverse: false)
+        program = try .compile(root, classes: parser.classes, groupCount: parser.groupCount, names: parser.names, reverse: false)
         anchoredStart = anchoredAtStart(root)
         var codes: Int[>..] = []
-        literal = literalPrefix(root, into: &codes) && parser.groupCount == 0 && codes.count > 0
+        literal = literalPrefix(root, into: &codes) && parser.groupCount == 0 && !codes.isEmpty
         leading = stringOfScalars(codes)
-        inner = codes.count == 0 && !anchoredStart && !backtracking ? innerLiteral(root, classes: parser.classes, names: parser.names) : none
+        inner = codes.isEmpty && !anchoredStart && !backtracking ? innerLiteral(root, classes: parser.classes, names: parser.names) : none
         slots = filled(-1, program.slotCount)
     }
 
@@ -123,8 +139,48 @@ public class Regex: Pattern {
         }
 
         unsafe {
-            return String.fromUtf8Unchecked(bytes)
+            return .fromUtf8Unchecked(bytes)
         }
+    }
+
+    /// The text with each escape of a character a pattern may have put in
+    /// its place: `\n`, `\t`, `\x41`, `\u{1F600}`, `\.` and the rest — the
+    /// opposite of `escape`, as .NET's `Regex.Unescape`. An escape that is
+    /// a class or an assertion (`\d`, `\b`), or none at all, is a
+    /// `RegexError` saying where.
+    ///
+    /// ```sable
+    /// assert(try! Regex.unescape(#"\$1\.50\tA\x42\u{43}"#) == "$1.50\tABC")
+    /// assert(try! Regex.unescape(Regex.escape("a.b(c)")) == "a.b(c)")
+    /// assert((try? Regex.unescape(#"\d"#)) == none)
+    /// ```
+    public static fn unescape(_ text: String) throws(RegexError) -> String {
+        if !text.utf8.contains(0x5C) {
+            return text
+        }
+
+        let parser = RegexParser(.None)
+        parser.load(text)
+        var codes: Int[>..] = []
+        codes.reserveCapacity(parser.codes.count)
+        while !parser.atEnd() {
+            let code = parser.codes[parser.at]
+            if code != 0x5C {
+                codes.append(code)
+                parser.at += 1
+                continue
+            }
+
+            let start = parser.at
+            parser.at += 1
+            if parser.atEnd() {
+                throw parser.error(.InvalidEscape, start, "a pattern cannot end in '\\'")
+            }
+
+            codes.append(try parser.parseEscapedCharacter(start))
+        }
+
+        return stringOfScalars(codes)
     }
 
     // ---- Groups ------------------------------------------------------------
@@ -150,6 +206,19 @@ public class Regex: Pattern {
     /// The name of each group by its number, "" for a group with none; the
     /// whole match, 0, has none.
     public var groupNames: String[>..] => names
+
+    /// Whether the last search ran out of the steps `stepLimit` allows,
+    /// and so stopped as if it found nothing: .NET's
+    /// `RegexMatchTimeoutException`. A search that finishes in time sets
+    /// it back to false.
+    ///
+    /// ```sable
+    /// let nested = try! Regex("(a+)+b", options: .Backtracking, stepLimit: 10_000)
+    /// assert(!nested.isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    /// assert(nested.exceededStepLimit)
+    /// assert(nested.isMatch("aab") && !nested.exceededStepLimit)
+    /// ```
+    public var exceededStepLimit: Bool => budget.exceeded
 
     // ---- Searching -----------------------------------------------------------
 
@@ -282,7 +351,7 @@ public class Regex: Pattern {
         var found = filled(-1, program.slotCount)
         if backtracking {
             if wholeBacktracker == none {
-                wholeBacktracker = RegexBacktracker(program)
+                wholeBacktracker = RegexBacktracker(program, budget)
             }
 
             if !wholeBacktracker!.search(base, start, end, start, anchored: true, requiredEnd: end, leading: "", &found) {
@@ -299,7 +368,7 @@ public class Regex: Pattern {
             }
         }
 
-        return RegexCaptures(base: base, slots: found, names: names)
+        return RegexCaptures(base: base, slots: found, names: names, searchStart: start, searchEnd: end)
     }
 
     // ---- Pattern -------------------------------------------------------------
@@ -366,7 +435,7 @@ public class Regex: Pattern {
                     return String.Index(utf8Offset: from)
                 }
 
-                if from == at {
+                if from == at || budget.exceeded {
                     break
                 }
 
@@ -418,7 +487,7 @@ public class Regex: Pattern {
             return engine
         }
 
-        let engine = RegexBacktracker(program)
+        let engine = RegexBacktracker(program, budget)
         backtrackEngine = engine
         return engine
     }
@@ -496,7 +565,7 @@ public class Regex: Pattern {
             _ = pike().search(text, start, end, span.0, anchored: true, &found)
         }
 
-        return RegexCaptures(base: text, slots: found, names: names)
+        return RegexCaptures(base: text, slots: found, names: names, searchStart: start, searchEnd: end)
     }
 
     /// The next match for an iteration over the text, from 'at', which it

@@ -324,8 +324,8 @@ fn main() {
 //   moved out before the error is made: the caught error's note is whole.
 // - M.trapped's, kept in a global just before a trap, is '[stack]' too,
 //   moved out before the optional that holds it is made.
-// - M.usedAfter's is not: it is read after it is kept, on the way to the
-//   trap, and a move would leave that read the frame's.
+// - M.usedAfter's too, though it is read after it is kept: that path is a
+//   function of its own (#785), handed the note, moved out at the call.
 // - M.returned's escapes where the function returns: on the heap.
 // thrown and trapped run on the path that returns; the error is caught.
 module M
@@ -492,3 +492,170 @@ async fn main() {
 //@ run: run
 //@ env: SABLE_STATS=1
 //@ view: grep allocations
+//=== in-aggregates
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #710: an object held by a struct or a tuple that does not escape is made
+// in the frame too, and so is one stored in a field of a struct kept in a
+// local slot (optimised, the initialisers inlined, so that the stores are
+// seen).
+// - M.wrapped's, M.inTuple's and M.fieldSet's objects, read out of the
+//   struct or tuple holding them, are '[stack]'; so is M.lent's, its struct
+//   given to M.readPair, which only reads the field (a parameter's summary
+//   follows what is taken out of a struct).
+// - M.returnedPair's is returned in its struct, and M.keptPair's struct is
+//   given to M.keep, which stores its field in a global: both on the heap.
+// - M.loud's, of a class with a deinit, is '[stack]' and its deinit runs as
+//   its struct goes, before the function returns.
+// - In a loop: M.eachTurn's, its struct gone within the turn, is
+//   '[stack]'; M.keptTurnToTurn's, its struct kept into the next turn, and
+//   M.fieldEachTurn's, stored in a field of a struct the loop keeps, are not
+//   (their first, made before the loop and stored over in it, are).
+// - M.waited's, its struct held across a suspension, is on the heap in the
+//   end (M.waited$resume's); so are those M.main, async, keeps in a slot
+//   of its frame, where they are inlined.
+// wrapped = 6, inTuple = 7, fieldSet = 9, lent = 11, returnedPair = 2,
+// keptPair = 4, loud = 5, eachTurn = 6, keptTurnToTurn = 5,
+// fieldEachTurn = 5, waited = 8.
+module M
+final class Counter {
+    var count: Int
+    init(_ count: Int) {
+        self.count = count
+    }
+}
+
+final class Loud {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("loud goes") }
+}
+
+struct Pair {
+    var counter: Counter
+    var extra: Int
+}
+
+struct LoudPair {
+    var loud: Loud
+    var extra: Int
+}
+
+var global: Counter? = none
+
+fn wrapped() -> Int {
+    let p = Pair(counter: Counter(5), extra: 1)
+    return p.counter.count + p.extra
+}
+
+fn inTuple() -> Int {
+    let t = (Counter(3), 4)
+    return t.0.count + t.1
+}
+
+fn fieldSet(_ n: Int) -> Int {
+    var p = Pair(counter: Counter(1), extra: 0)
+    if n > 0 {
+        p.counter = Counter(n)
+    }
+    p.extra = 1
+    return p.counter.count + p.extra - 1
+}
+
+@inline(never) fn readPair(_ p: Pair) -> Int {
+    return p.counter.count + p.extra
+}
+
+fn lent() -> Int {
+    let p = Pair(counter: Counter(10), extra: 1)
+    return readPair(p)
+}
+
+fn returnedPair() -> Pair {
+    return Pair(counter: Counter(2), extra: 0)
+}
+
+@inline(never) fn keep(_ p: Pair) -> Int {
+    global = p.counter
+    return p.extra
+}
+
+fn keptPair() -> Int {
+    let p = Pair(counter: Counter(3), extra: 1)
+    return keep(p) + global!.count
+}
+
+fn loud() -> Int {
+    let p = LoudPair(loud: Loud(4), extra: 1)
+    let n = p.loud.n + p.extra
+    print("loud read")
+    return n
+}
+
+fn eachTurn() -> Int {
+    var total = 0
+    for i in 0..<4 {
+        let p = Pair(counter: Counter(i), extra: 0)
+        total += readPair(p)
+    }
+    return total
+}
+
+fn keptTurnToTurn() -> Int {
+    var last = Pair(counter: Counter(0), extra: 0)
+    var total = 0
+    for i in 0..<3 {
+        let p = Pair(counter: Counter(i), extra: 0)
+        total += p.counter.count
+        last = p
+    }
+    return total + last.counter.count
+}
+
+fn fieldEachTurn() -> Int {
+    var holder = Pair(counter: Counter(0), extra: 0)
+    var total = 0
+    for i in 0..<3 {
+        holder.counter = Counter(i)
+        total += holder.counter.count
+    }
+    return total + holder.counter.count
+}
+
+@inline(never) async fn pause() {
+    await Task.yield()
+}
+
+@inline(never) async fn waited(_ n: Int) -> Int {
+    let p = Pair(counter: Counter(n), extra: 1)
+    await pause()
+    return p.counter.count + p.extra
+}
+
+@main
+async fn main() {
+    print("wrapped = \(wrapped())")
+    print("inTuple = \(inTuple())")
+    print("fieldSet = \(fieldSet(9))")
+    print("lent = \(lent())")
+    print("returnedPair = \(returnedPair().counter.count)")
+    print("keptPair = \(keptPair())")
+    global = none
+    print("loud = \(loud())")
+    print("eachTurn = \(eachTurn())")
+    print("keptTurnToTurn = \(keptTurnToTurn())")
+    print("fieldEachTurn = \(fieldEachTurn())")
+    print("waited = \(await waited(7))")
+}
+//=== in-aggregates-sil
+//@ source: in-aggregates
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.|alloc_ref
+//@ check: clean
+//=== in-aggregates-trace
+//@ source: in-aggregates
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted

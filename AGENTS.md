@@ -104,6 +104,14 @@ tools/stdlib-coverage.sh Sable.Core
 - Judge by instruction and allocation counts (`sable bench --counters`) on a
   loaded machine, and by the Benchmarks CI table; no change may make a
   benchmark slower, bigger or allocate more.
+- A Benchmarks run dispatched on a branch holds it to its base on the same
+  runners (*Branch over base*, benchmarks/README.md): a rise in a
+  benchmark's allocations, bytes, retains or releases, or in its
+  instructions beyond the tolerance, fails it, unless
+  `benchmarks/allowed-increases.tsv` lists it with a reason (a line for the
+  change that needs it, removed by the next). A time there is flagged when
+  it is outside the spread, never failed: read it, don't wave it off.
+  `tools/bench/compare.py --base <base's sable>` runs the same locally.
 
 ## The library's interface
 
@@ -137,6 +145,12 @@ others. Mistakes that have broken CI before:
 ## Language habits
 
 - `_ = expr` discards a value; `let _ = expr` is a lint warning.
+- A function called for what it does, whose result is extra information
+  (a collection's `insert`/`remove`/`removeLast`, a writer's `write`/`flush`,
+  a builder returning itself), is `@discardable`, and its calls write no
+  `_ =`. A function whose result is the point (a query, a parse, a handle,
+  task, process or file to keep or close) is not, so dropping it is still
+  caught (S3308). One method name gets one answer across types (#791).
 - An `if let`/`while let` binding ends with the statement or the loop turn.
 
 ## Commits and issues
@@ -175,7 +189,7 @@ sharded), the bootstrap, WASI, iOS, Android, the VS Code extension, the
 NumPy conformance job) runs on every push to master and every pull request.
 `coverage.yml` (the thresholds), `benchmarks.yml` (the comparison tables),
 `compiler-tests.yml` (the `tests/compiler` cases marked `nightly`) and
-`fuzz.yml` run nightly at 04:00 UTC on master. All can be
+`fuzz.yml` run nightly at 03:42 UTC on master. All can be
 dispatched on a pushed branch (`gh workflow run <file> --ref <branch>`)
 before merging to master: dispatch coverage for library changes and
 benchmarks for changes that can move them, rather than waiting for the night.

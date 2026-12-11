@@ -52,7 +52,10 @@ import Sable.Collections
 /// be on the stack, but in the caller's loop only if it is gone before the
 /// loop comes round, which the callee's blocks may not let it be. What it
 /// returns has left its frame anyway, so an initialiser is inlined, and the
-/// caller may then keep the object in its frame.
+/// caller may then keep the object in its frame. An '@immortal' global's
+/// initialiser, which runs once, inlines whatever makes the value it stores
+/// in the global, whatever its size, so that the objects are made there and
+/// laid out in memory of their own (inlinableOnce, StaticObjects).
 ///
 /// Callees are inlined into their callers bottom up, so a small function
 /// is inlined with what it has inlined already; a recursive call stays a
@@ -93,7 +96,19 @@ public final class Inliner: SilPass {
         Inliner.runFunction(function, none)
     }
 
+    /// Inlines the function's callees, then makes its cold paths what its
+    /// callers will copy: a closure it calls only there is inlined there
+    /// (InlineClosures.runCold), so that the hot path neither makes nor
+    /// destroys it, and each path that costs more than a call is moved out
+    /// of line (OutlineCold), so that what is left is the check, a branch
+    /// and a call, and the callers share one copy of the path.
     static fn runFunction(_ function: SilFunction, _ references: Dictionary<String, Int>?) {
+        Inliner.inlineCalls(function, references)
+        InlineClosures.runCold(function)
+        _ = OutlineCold.run(function)
+    }
+
+    static fn inlineCalls(_ function: SilFunction, _ references: Dictionary<String, Int>?) {
         guard let silModule = function.owningModule else {
             return
         }
@@ -102,6 +117,22 @@ public final class Inliner: SilPass {
         let calls = Inliner.calls(function, silModule, { _ in true }, references)
         for (call, callee) in calls {
             Inliner.inline(function, call, callee)
+        }
+
+        // In an '@immortal' global's initialiser, a call a callee copied in
+        // makes the global's value with is inlined in its turn, until the
+        // objects are made there (inlinableOnce).
+        if !calls.isEmpty {
+            for _ in 0..<4 {
+                let made = Inliner.immortalCalls(function, silModule)
+                if made.isEmpty {
+                    break
+                }
+
+                for (call, callee) in made {
+                    Inliner.inline(function, call, callee)
+                }
+            }
         }
 
         if calls.isEmpty {
@@ -121,7 +152,7 @@ public final class Inliner: SilPass {
             for block in function.blocks {
                 for instruction in block.instructions {
                     if instruction is FunctionRefInst {
-                        _ = before.insert(instruction)
+                        before.insert(instruction)
                     }
                 }
             }
@@ -150,6 +181,7 @@ public final class Inliner: SilPass {
     /// reference is one 'named' takes.
     static fn calls(_ function: SilFunction, _ silModule: SilModule, _ named: (FunctionRefInst) -> Bool, _ references: Dictionary<String, Int>?) -> (call: SilInstruction, callee: SilFunction)[>..] {
         var found: (call: SilInstruction, callee: SilFunction)[>..] = []
+        let immortal = Inliner.immortalValues(function)
         for block in function.blocks {
             for call in block.instructions {
                 if !(call is ApplyInst) && !(call is TryApplyInst) {
@@ -160,7 +192,7 @@ public final class Inliner: SilPass {
                     continue
                 }
 
-                if Inliner.inlinable(callee, function, call, references) {
+                if Inliner.inlinable(callee, function, call, references) || immortal.contains(call) && Inliner.inlinableOnce(callee, function) {
                     found.append((call: call, callee: callee))
                 }
             }
@@ -209,6 +241,103 @@ public final class Inliner: SilPass {
 
         budget += Inliner.constantBonus * Inliner.decidingConstants(callee, call)
         return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && (!Inliner.loops(callee) || Inliner.adaptor(callee))
+    }
+
+    /// Whether to inline a call an '@immortal' global's initialiser makes for
+    /// the value it stores in the global (immortalValues), whatever the
+    /// callee's size: the initialiser runs once, and the objects the callee
+    /// makes, made there, are laid out in memory of their own
+    /// (StaticObjects, #761). Not a callee that calls itself, never comes
+    /// back or loops, which makes no object once.
+    static fn inlinableOnce(_ callee: SilFunction, _ caller: SilFunction) -> Bool {
+        if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised {
+            return false
+        }
+
+        return !Inliner.callsItself(callee) && callee.blocks.contains(where: { $0.terminator is ReturnInst }) && !Inliner.loops(callee)
+    }
+
+    /// The calls of an '@immortal' global's initialiser that make its value
+    /// and are to be inlined so (inlinableOnce).
+    static fn immortalCalls(_ function: SilFunction, _ silModule: SilModule) -> (call: SilInstruction, callee: SilFunction)[>..] {
+        var found: (call: SilInstruction, callee: SilFunction)[>..] = []
+        let immortal = Inliner.immortalValues(function)
+        if immortal.isEmpty {
+            return found
+        }
+
+        for block in function.blocks {
+            for call in block.instructions {
+                guard call is ApplyInst, immortal.contains(call), let reference = call.operands[0] as? FunctionRefInst,
+                    let callee = silModule.find(reference.function), Inliner.inlinableOnce(callee, function) else {
+                    continue
+                }
+
+                found.append((call: call, callee: callee))
+            }
+        }
+
+        return found
+    }
+
+    /// In an '@immortal' global's initialiser (the globals' initialiser, or
+    /// a global's own, set up on first use), the values its value is made
+    /// of: what is stored in the global, a struct's fields, and what is
+    /// stored in a slot, or a field of one, it is loaded from. Empty in any
+    /// other function.
+    static fn immortalValues(_ function: SilFunction) -> Set<SilValue> {
+        var found = Set<SilValue>()
+        if function.name != SilGen.globalsInit && !function.name.hasPrefix(SilGen.globalInitPrefix) {
+            return found
+        }
+
+        var immortal = Set<String>()
+        var stores: StoreInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, builtin.name == "make_immortal", builtin.operands.count == 1,
+                    let borrowed = builtin.operands[0] as? LoadBorrowInst, let global = borrowed.address as? GlobalAddrInst {
+                    immortal.insert(global.global)
+                } else if let store = instruction as? StoreInst {
+                    stores.append(store)
+                }
+            }
+        }
+
+        if immortal.isEmpty {
+            return found
+        }
+
+        var work: SilValue[>..] = []
+        for store in stores {
+            if let global = store.address as? GlobalAddrInst, immortal.contains(global.global) {
+                work.append(store.value)
+            }
+        }
+
+        while !work.isEmpty {
+            let value = work.removeLast()
+            if !found.insert(value) {
+                continue
+            }
+
+            if let made = value as? StructInst {
+                work.append(contentsOf: made.operands)
+            } else if let load = value as? LoadInst, let slot = load.address as? AllocStackInst {
+                for store in stores {
+                    var root = store.address
+                    while let field = root as? StructElementAddrInst {
+                        root = field.address
+                    }
+
+                    if root === slot {
+                        work.append(store.value)
+                    }
+                }
+            }
+        }
+
+        return found
     }
 
     /// What inlining the function costs on the way that comes back: its
@@ -327,7 +456,7 @@ public final class Inliner: SilPass {
         var cold = Set<SilBlock>()
         for block in function.blocks {
             if !warm.contains(block) {
-                _ = cold.insert(block)
+                cold.insert(block)
             }
         }
 
@@ -372,7 +501,7 @@ public final class Inliner: SilPass {
                 }
 
                 if instruction.hasResult && SilType.mentionsOpaque(instruction.type)
-                    || instruction.operands.contains(where: { SilType.mentionsOpaque($0.type) || $0.type == SilType.metadata }) {
+                    || instruction.operands.contains(where: { SilType.mentionsOpaque($0.type) || $0.type == .metadata }) {
                     return false
                 }
             }
@@ -414,9 +543,9 @@ public final class Inliner: SilPass {
             }
 
             if value is UpcastInst || value is UncheckedRefCastInst {
-                _ = returned.insert((value as! SilInstruction).operands[0])
+                returned.insert((value as! SilInstruction).operands[0])
             } else {
-                _ = returned.insert(value)
+                returned.insert(value)
             }
         }
 
@@ -720,7 +849,7 @@ public final class Inliner: SilPass {
                     continue
                 }
 
-                _ = stack.removeLast()
+                stack.removeLast()
                 order.append(function)
             }
         }
@@ -752,7 +881,7 @@ public final class Inliner: SilPass {
             // A call that can throw returns to its normal block and throws to its error block.
             rest = tryApply.normal
             failed = tryApply.error
-            _ = block.instructions.remove(at: at)
+            block.instructions.remove(at: at)
         } else {
             // The rest of the call's block becomes a block of its own, which
             // takes the result.
@@ -766,13 +895,13 @@ public final class Inliner: SilPass {
             }
 
             while block.instructions.count > at {
-                _ = block.instructions.removeLast()
+                block.instructions.removeLast()
             }
 
             if apply.hasResult {
                 let result = rest.addArgument(apply.type)
                 Uses.replace(caller, apply, result)
-            } else if apply.type == SilType.unit {
+            } else if apply.type == .unit {
                 // A call that gives '()' may still be stored: the rest is given a '()' of its own.
                 let unit = SilEdit.placed(TupleInst(TupleType([]), []), rest, apply.location)
                 rest.instructions.insert(unit, at: 0)
@@ -816,7 +945,7 @@ public final class Inliner: SilPass {
                 var copy: SilInstruction
                 if let returned = instruction as? ReturnInst {
                     var passed: SilValue[>..] = []
-                    if let value = returned.value, rest.arguments.count > 0 {
+                    if let value = returned.value, !rest.arguments.isEmpty {
                         passed.append(value)
                     }
 

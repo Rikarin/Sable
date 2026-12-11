@@ -52,7 +52,6 @@ public final class XzDecoder: Decompressor {
     /// The stream's flags and how many bytes its check is.
     var flags: Int
     var checkSize: Int
-    var hadStream: Bool
 
     /// This block's: the filters before LZMA2, in the order they are undone;
     /// what its header says it is, and what it is so far.
@@ -107,7 +106,6 @@ public final class XzDecoder: Decompressor {
         stage = .Start
         flags = 0
         checkSize = 0
-        hadStream = false
         filters = []
         headerSize = 0
         expectedPacked = -1
@@ -141,9 +139,29 @@ public final class XzDecoder: Decompressor {
     public var isFinished: Bool => (stage == .Padding && input.count == 0 || stage == .Finished) && !self.hasPending
 
     /// Whether there are bytes that may be given out now.
-    var hasPending: Bool => window.pending > 0 || (filters.count > 0 && staged < done[filters.count - 1])
+    var hasPending: Bool => window.pending > 0 || (!filters.isEmpty && staged < done[filters.count - 1])
 
-    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> CompressionProgress {
+    @discardable
+    public fn decompress(_ source: U8[:], into output: inout ByteBuffer, limit: Int = Int.max) throws(CompressionError) -> CompressionProgress {
+        // The buffer is the decoder's while it runs, and the caller's again
+        // after, if it throws too.
+        var end = BufferEnd(buffer: output)
+        output = ByteBuffer(endian: end.buffer.endian)
+        defer {
+            output = end.buffer
+        }
+
+        return try self.decode(source, into: &end, limit: limit)
+    }
+
+    @discardable
+    public fn decompress(_ source: U8[:], into target: inout U8[:]) throws(CompressionError) -> CompressionProgress {
+        return try SliceRoom.write(into: &target) { (room: inout SliceRoom) throws(CompressionError) in
+            return try self.decode(source, into: &room, limit: room.capacity)
+        }
+    }
+
+    fn decode<Output: DecodedBytes>(_ source: U8[:], into output: inout Output, limit: Int) throws(CompressionError) -> CompressionProgress {
         precondition(limit >= 0, "a limit of \(limit) bytes")
         var consumed = 0
         var produced = 0
@@ -167,7 +185,7 @@ public final class XzDecoder: Decompressor {
 
             let taken = consumed < source.count ? input.fill(source, from: consumed) : 0
             if taken == 0 {
-                let status = isFinished ? CompressionStatus.Finished : CompressionStatus.NeedsInput
+                let status = isFinished ? .Finished : CompressionStatus.NeedsInput
                 return CompressionProgress(consumed: consumed, produced: produced, status: status)
             }
 
@@ -178,11 +196,11 @@ public final class XzDecoder: Decompressor {
 
     /// What is written given out, through the filters where there are any:
     /// how many bytes.
-    fn pump(into output: inout ByteBuffer, limit: Int) throws(CompressionError) -> Int {
-        if filters.count == 0 {
+    fn pump<Output: DecodedBytes>(into output: inout Output, limit: Int) throws(CompressionError) -> Int {
+        if filters.isEmpty {
             let before = window.drained
             let n = window.drain(into: &output, limit: limit)
-            try self.checked(before, n, &output)
+            try self.checked(before, n)
             return n
         }
 
@@ -193,8 +211,8 @@ public final class XzDecoder: Decompressor {
                 let ready = done[filters.count - 1]
                 if staged < ready {
                     let n = ready - staged < limit - produced ? ready - staged : limit - produced
-                    output.write(from: RawPtr<U8>(address: base + staged), byteCount: n)
-                    try self.checked(base + staged, n, &output)
+                    output.add(raw: base + staged, n)
+                    try self.checked(base + staged, n)
                     staged += n
                     produced += n
                     if staged < ready {
@@ -250,7 +268,7 @@ public final class XzDecoder: Decompressor {
     }
 
     /// The block's check and length kept up with bytes given out.
-    fn checked(_ address: Int, _ count: Int, _ output: inout ByteBuffer) throws(CompressionError) {
+    fn checked(_ address: Int, _ count: Int) throws(CompressionError) {
         if count == 0 {
             return
         }
@@ -267,7 +285,9 @@ public final class XzDecoder: Decompressor {
             } else if id == 4 {
                 crc64.update(at: address, count: count)
             } else if id == 10 {
-                sha256.update(output.bytes[output.count - count...])
+                withForeignArray(RawPtr<U8>(address: address), count: count) { (bytes: inout U8[>..]) in
+                    sha256.update(bytes)
+                }
             }
         }
     }
@@ -315,7 +335,6 @@ public final class XzDecoder: Decompressor {
         }
 
         checkSize = XzCheck.size(flags & 0xF)
-        hadStream = true
         blocks = 0
         blocksPacked = 0
         blocksLength = 0
@@ -432,7 +451,7 @@ public final class XzDecoder: Decompressor {
             input.position = p + size
             filters = states
             done = Int[>..](repeating: 0, count: states.count)
-            window.setHistory(dictionary, total: expectedLength >= 0 ? expectedLength : Int.max)
+            window.setHistory(dictionary, total: expectedLength >= 0 ? expectedLength : .max)
         }
 
         staged = 0

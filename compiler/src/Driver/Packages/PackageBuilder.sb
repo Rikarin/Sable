@@ -61,7 +61,6 @@ struct BuildRequest {
 /// A binary built: its package's name and its own, its path, and the
 /// profile it was built with.
 struct BuiltBinary {
-    let packageName: String
     let name: String
     let path: String
     let profile: Profile
@@ -256,7 +255,7 @@ struct PackageBuilder {
         options.targetOs = on.os
         options.targetArch = on.arch
         options.minimumOs = on.minimumOs
-        let tree = SourceFile(PackageGenerators.fileName(graph, pkg, file), ParsedFile.parse(Library.source(file), options), packageName: pkg.name, directory: Path.directory(file))
+        let tree = SourceFile(PackageGenerators.fileName(graph, pkg, file), .parse(Library.source(file), options), packageName: pkg.name, directory: Path.directory(file))
         return tree
     }
 
@@ -264,14 +263,14 @@ struct PackageBuilder {
     /// repository and commit a git one's came from.
     static fn describe(_ pkg: ResolvedPackage, _ workspace: Workspace) -> String {
         if pkg.isLocal {
-            return "\(pkg.name) v\(pkg.version.description) (\(workspace.relative(pkg.pkg.directory)))"
+            return "\(pkg.name) v\(pkg.version) (\(workspace.relative(pkg.pkg.directory)))"
         }
 
         if let git = pkg.git {
-            return "\(pkg.name) v\(pkg.version.description) (\(git.url)#\(git.shortCommit))"
+            return "\(pkg.name) v\(pkg.version) (\(git.url)#\(git.shortCommit))"
         }
 
-        return "\(pkg.name) v\(pkg.version.description)"
+        return "\(pkg.name) v\(pkg.version)"
     }
 
     /// Errors or warnings, each followed by an empty line (Report).
@@ -328,7 +327,7 @@ struct PackageBuilder {
     static fn build(_ workspace: Workspace, _ given: BuildRequest) throws(PackageError) -> BuiltBinary[>..]? {
         let request = try PackageBuilder.withMinimumOs(workspace, given)
         let clock = Stopwatch(clock: MonotonicClock())
-        let timings: BuildTimings? = request.timings ? BuildTimings() : none
+        let timings = request.timings ? BuildTimings() : none
         let resolving = BuildTimings.start(timings)
         let graph = try PackageBuilder.resolve(workspace, request)
         BuildTimings.end(timings, "resolve", resolving)
@@ -442,8 +441,9 @@ struct PackageBuilder {
                 _ = try? Directory.create(output, recursive: true)
                 let executable = Path.join(output, bin.name + target.executableSuffix)
                 let settings = PackageUnits.settingsFor(graph, member.name, profile, request, profile.debug ? workspace.root : none)
-                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated), settings, executable, Path.join(output, "cache"), timings: timings)
-                PackageBuilder.report(outcome.warnings)
+                let warned = BuildWarnings({ PackageBuilder.report($0) })
+                let outcome = IncrementalBuild.build(try PackageUnits.of(graph, member.name, bin, generated), settings, executable, Path.join(output, "cache"), timings: timings, warned: warned)
+                warned.rest(outcome.warnings)
                 if !outcome.succeeded {
                     PackageBuilder.failed(outcome.errors, member.name)
                     return none
@@ -465,7 +465,7 @@ struct PackageBuilder {
                     NativeBuild.discardLocalSymbols(executable, target)
                 }
 
-                built.append(BuiltBinary(packageName: member.name, name: bin.name, path: executable, profile: profile))
+                built.append(BuiltBinary(name: bin.name, path: executable, profile: profile))
             }
         }
 
@@ -510,8 +510,9 @@ struct PackageBuilder {
         var request = BuildRequest()
         request.profile = profile.name
         let settings = PackageUnits.settingsFor(graph, tool.name, profile, request, none)
-        let outcome = IncrementalBuild.build(try PackageUnits.of(graph, tool.name, bin, generated), settings, executable, Path.join(directory, "cache"))
-        PackageBuilder.report(outcome.warnings)
+        let warned = BuildWarnings({ PackageBuilder.report($0) })
+        let outcome = IncrementalBuild.build(try PackageUnits.of(graph, tool.name, bin, generated), settings, executable, Path.join(directory, "cache"), warned: warned)
+        warned.rest(outcome.warnings)
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
             DiagnosticDocs.writeHint(outcome.errors)
@@ -542,8 +543,9 @@ struct PackageBuilder {
         var native = settings.native
         native.positionIndependent = true
         settings.nativeGiven = native
-        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, Path.join(output, "cache"), timings: timings)
-        PackageBuilder.report(outcome.warnings)
+        let warned = BuildWarnings({ PackageBuilder.report($0) })
+        let outcome = IncrementalBuild.build(try PackageUnits.libraryUnits(graph, member.name, generated), settings, path, Path.join(output, "cache"), timings: timings, warned: warned)
+        warned.rest(outcome.warnings)
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
             DiagnosticDocs.writeHint(outcome.errors)
@@ -562,8 +564,10 @@ struct PackageBuilder {
     }
 
     /// 'sable run': builds the one binary there is (or the one asked for),
-    /// runs it, and returns its exit code.
-    static fn run(_ workspace: Workspace, _ request: BuildRequest, _ arguments: String[>..]) throws(PackageError) -> Int {
+    /// runs it, and returns its exit code. Built for a phone or a module,
+    /// it runs where DeviceRun runs it, a browser's given the page's
+    /// imports the modules 'imports' name (#619).
+    static fn run(_ workspace: Workspace, _ request: BuildRequest, _ arguments: String[>..], imports: String[>..] = []) throws(PackageError) -> Int {
         var candidates: (member: LocalPackage, bin: BinTarget)[>..] = []
         for member in try PackageBuilder.selected(workspace, request.packageName) {
             for bin in member.bins {
@@ -590,6 +594,15 @@ struct PackageBuilder {
 
         // Path.GetRelativePath: with this machine's separator.
         GlobalOptions.status("     Running `\(workspace.relative(built[0].path).replacing("/", with: Workspace.separator))`")
+        if let target = request.target, target.runsOnDevice {
+            let (outcome, error) = DeviceRun.run(target, built[0].path, arguments, [], capture: false, imports: imports)
+            guard let ran = outcome else {
+                Lines.writeError("sable: \(error ?? "")\n")
+                return 1
+            }
+
+            return ran.exitCode
+        }
 
         // leak-check: the runtime walks the heap at exit and reports what
         // is left.

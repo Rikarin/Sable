@@ -48,13 +48,16 @@ extension LanguageServer {
 
         var tokens = SemanticTokenData()
         let model = analysis.model(document.file)
+        let inactive = LanguageServer.inactiveDirectives(document.file.root, document.file.options)
         for token in document.file.root.descendantTokens() {
             if token.fullSpan.end < start || token.fullSpan.start > end {
                 continue
             }
 
             for trivia in token.leadingTrivia {
-                if trivia.kind == SableKind.DisabledTextTrivia.raw && trivia.span.end > start && trivia.span.start < end {
+                let excluded = trivia.kind == SableKind.DisabledTextTrivia.raw
+                    || (trivia.kind == SableKind.DirectiveTrivia.raw && inactive.contains(trivia.span.start))
+                if excluded && trivia.span.end > start && trivia.span.start < end {
                     tokens.exclude(trivia.span, document.lines)
                 }
             }
@@ -78,6 +81,79 @@ extension LanguageServer {
         }
 
         return object([member("data", array(tokens.data))])
+    }
+
+    /// Where the directive lines start that are inside a branch of '#if'
+    /// not taken: '#if B' within '#if A' when A does not hold. The lexer
+    /// keeps them as directives, not disabled text, but they are as dead as
+    /// the lines around them, so they are dimmed with them. The conditionals
+    /// are followed as the lexer follows them (Lexer.applyDirective).
+    static fn inactiveDirectives(_ root: SyntaxNode, _ options: Compiler.Syntax.ParseOptions) -> Set<Int> {
+        // Each '#if' still open: 0 taking its branch, 1 skipping it while a
+        // later one may be taken, 2 done (a branch was taken, or it is
+        // enclosed by one not taken).
+        var states: Int[>..] = []
+        var inactive = Set<Int>()
+        for trivia in root.descendantTrivia() {
+            if trivia.kind != SableKind.DirectiveTrivia.raw {
+                continue
+            }
+
+            // '#name argument', the name's letters ASCII.
+            let line = trivia.text.trimmed()
+            let bytes = line.utf8Bytes()
+            var nameEnd = 1
+            while nameEnd < bytes.count {
+                let c = bytes[nameEnd]
+                if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F) {
+                    break
+                }
+
+                nameEnd += 1
+            }
+
+            let name = line.slice(from: 1, to: nameEnd)
+            let argument = line.slice(from: nameEnd, to: line.count).trimmed()
+            var enclosingTaken = true
+            var i = 0
+            while i < states.count - 1 {
+                enclosingTaken = enclosingTaken && states[i] == 0
+                i += 1
+            }
+
+            let taken = enclosingTaken && (states.isEmpty || states[states.count - 1] == 0)
+            if name == "if" {
+                if !taken {
+                    inactive.insert(trivia.span.start)
+                }
+
+                states.append(taken ? (options.takes(argument) ? 0 : 1) : 2)
+            } else if name == "elseif" || name == "else" || name == "endif" {
+                if states.isEmpty {
+                    continue
+                }
+
+                if !enclosingTaken {
+                    inactive.insert(trivia.span.start)
+                }
+
+                let state = states[states.count - 1]
+                if name == "endif" {
+                    states.removeLast()
+                } else if state == 0 || state == 2 {
+                    states[states.count - 1] = 2
+                } else if name == "else" {
+                    states[states.count - 1] = enclosingTaken ? 0 : 2
+                } else {
+                    states[states.count - 1] = enclosingTaken && options.takes(argument) ? 0 : 1
+                }
+            } else if !taken {
+                // '#error', '#warning': reported only where taken.
+                inactive.insert(trivia.span.start)
+            }
+        }
+
+        return inactive
     }
 
     /// A symbol's token type and modifiers, where the token is a use of it

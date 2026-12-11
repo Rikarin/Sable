@@ -61,35 +61,42 @@ public struct Html {
     /// scalar as U+FFFD and one of C1 controls as windows-1252 has it. What
     /// is no reference stays as it is. In an attribute's value, a legacy
     /// name followed by '=', a letter or a digit is no reference, as there.
+    /// The text itself, with nothing allocated, when it has no '&'.
     ///
     /// ```sable
     /// assert(Html.unescape("&lt;p&gt; &#60;&#x3c &copy 2&#128;") == "<p> << © 2€")
     /// assert(Html.unescape("?a=1&copy=2", inAttribute: true) == "?a=1&copy=2")
     /// ```
     public static fn unescape(_ text: String, inAttribute: Bool = false) -> String {
-        let bytes = text.utf8
         let end = text.utf8Count
-        var i = 0
-        while i < end && bytes[i] != 0x26 {
-            i += 1
-        }
-
+        var i = nextAmpersand(text, 0, end)
         if i == end {
             return text
         }
 
+        // The room it takes first, so that it is one allocation of that.
+        var count = end
+        var at = i
+        while at < end {
+            let (after, first, second) = reference(text, at, inAttribute)
+            if after < 0 {
+                at = nextAmpersand(text, at + 1, end)
+                continue
+            }
+
+            count += utf8Width(first) + (second != 0 ? utf8Width(second) : 0) - (after - at)
+            at = nextAmpersand(text, after, end)
+        }
+
         unsafe {
-            var writer = StringWriter.allocate(capacity: end)
+            // And three, for a code point is appended where there is room
+            // for four bytes.
+            var writer = StringWriter.allocate(capacity: count + 3)
             var run = 0
             while i < end {
-                if bytes[i] != 0x26 {
-                    i += 1
-                    continue
-                }
-
                 let (after, first, second) = reference(text, i, inAttribute)
                 if after < 0 {
-                    i += 1
+                    i = nextAmpersand(text, i + 1, end)
                     continue
                 }
 
@@ -99,8 +106,8 @@ public struct Html {
                     writer.append(codePoint: second)
                 }
 
-                i = after
                 run = after
+                i = nextAmpersand(text, after, end)
             }
 
             writer.append(utf8: text, from: run, to: end)
@@ -111,6 +118,11 @@ public struct Html {
     // The reference whose '&' is at the offset: where it ends and the one or
     // two code points it stands for (the second 0 if none); -1 if it is none.
     static fn reference(_ text: String, _ at: Int, _ inAttribute: Bool) -> (Int, Int, Int) {
+        let (common, character) = commonReference(text, at)
+        if common != 0 {
+            return (at + common, character, 0)
+        }
+
         let bytes = text.utf8
         let end = text.utf8Count
         let start = at + 1
@@ -171,6 +183,67 @@ public struct Html {
 
         return (-1, 0, 0)
     }
+}
+
+// The reference at the offset when it is one of those escaping writes
+// (&lt;, &gt;, &amp;, &quot;, &#x27; and &#39;), found by a word without
+// the table: how many bytes it takes and its character, or 0 and 0.
+@inline(always)
+fn commonReference(_ text: String, _ at: Int) -> (Int, Int) {
+    let word = text.utf8Window(at)
+    let four = word & 0xFFFF_FFFF
+    if four == 0x3B74_6C26 {
+        return (4, 0x3C)
+    }
+
+    if four == 0x3B74_6726 {
+        return (4, 0x3E)
+    }
+
+    if (word & 0xFF_FFFF_FFFF) == 0x3B_706D_6126 {
+        return (5, 0x26)
+    }
+
+    let six = word & 0xFFFF_FFFF_FFFF
+    if six == 0x3B74_6F75_7126 {
+        return (6, 0x22)
+    }
+
+    if six == 0x3B37_3278_2326 {
+        return (6, 0x27)
+    }
+
+    if (word & 0xFF_FFFF_FFFF) == 0x3B_3933_2326 {
+        return (5, 0x27)
+    }
+
+    return (0, 0)
+}
+
+// Where the first '&' from the offset is, or the end: eight bytes at a
+// time, each marked by its top bit where it is '&' (a borrow marks others
+// only above one that is).
+fn nextAmpersand(_ text: String, _ from: Int, _ end: Int) -> Int {
+    let ones: U64 = 0x0101_0101_0101_0101
+    var i = from
+    while i < end {
+        let word = text.utf8Window(i) ^ 0x2626_2626_2626_2626
+        let marks = (word &- ones) & ~word & 0x8080_8080_8080_8080
+        if marks != 0 {
+            let found = i + (marks.trailingZeroCount >> 3)
+            return found < end ? found : end
+        }
+
+        i += 8
+    }
+
+    return end
+}
+
+// How many bytes a scalar's UTF-8 takes.
+@inline(always)
+fn utf8Width(_ code: Int) -> Int {
+    return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
 }
 
 // What a numeric reference's number stands for.

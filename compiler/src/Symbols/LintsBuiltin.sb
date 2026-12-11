@@ -39,13 +39,13 @@ enum LocalOrigin {
 /// as a 'let'.
 final class BodyFacts {
     var declared: (local: LocalSymbol, origin: LocalOrigin)[>..] = []
-    var read: Set<Symbol> = Set<Symbol>()
-    var changed: Set<Symbol> = Set<Symbol>()
+    var read: Set<Symbol> = Set()
+    var changed: Set<Symbol> = Set()
 
     /// The names written in the body's code that is not compiled: the
     /// branches of an '#if' not taken. What another platform or profile
     /// reads or changes there is neither unused nor unchanged.
-    var inactiveNames: Set<String> = Set<String>()
+    var inactiveNames: Set<String> = Set()
 
     /// Local functions in the body, whose parameters are the body's to check
     /// too.
@@ -103,6 +103,13 @@ final class BodyFacts {
                 walk(assignment.target, patternOrigin)
             }
 
+            // 'n += 1' reads 'n' only to write it back: a local nothing else
+            // reads is written and never read, as after 'n = 1' (#793).
+            if assignment.target is BoundLocalAccess, let compound = BodyFacts.unconverted(assignment.value) as? BoundBinaryOperator, BodyFacts.unconverted(compound.left) === assignment.target {
+                walk(compound.right, patternOrigin)
+                return
+            }
+
             walk(assignment.value, patternOrigin)
             return
         } else if let call = node as? BoundCall {
@@ -141,6 +148,14 @@ final class BodyFacts {
             }
         } else if let local = node as? BoundLocalFunction {
             localFunctions.append(local.symbol)
+        } else if let attempt = node as? BoundDo {
+            // A catch's 'where' reads what it names, though it is no child
+            // of the 'do': 'catch E.Busy where tries < 100'.
+            for each in attempt.catches {
+                if let guarded = each.guardExpression {
+                    walk(guarded, patternOrigin)
+                }
+            }
         }
 
         for child in node.children {
@@ -171,6 +186,16 @@ final class BodyFacts {
                 }
             }
         }
+    }
+
+    /// An expression without the conversions the binder put around it.
+    static fn unconverted(_ expression: BoundExpression) -> BoundExpression {
+        var at = expression
+        while let conversion = at as? BoundConversion {
+            at = conversion.operand
+        }
+
+        return at
     }
 
     /// The binding a place ultimately belongs to: 'x' for 'x.a[1].b'.
@@ -301,6 +326,16 @@ final class UnusedLocalLint: Lint {
                     default                                   => local.isMutable ? "variable" : "constant"
                 }
 
+                // Assigned after its declaration, never read: the writes are
+                // dead, or are there for what the value's lifetime does (a
+                // value held to be destroyed later). Renaming the declaration
+                // alone would leave the assignments naming nothing, so there
+                // is no fix (#800).
+                if facts.changed.contains(local) {
+                    context.report(declarations[0], "\(what) '\(local.name)' is written to, but never read; remove it with its assignments, or start its name with '_' where the writes are meant")
+                    continue
+                }
+
                 let message = "\(what) '\(local.name)' is never read; use '_' for a value nobody needs"
                 if let name = BodyFacts.nameToken(declarations[0], local.name) {
                     context.report(declarations[0], message, LintContext.fix("Prefix '\(local.name)' with '_'", [TextChange(TextSpan(start: name.span.start, length: 0), "_")]))
@@ -381,10 +416,17 @@ final class UnusedParameterLint: Lint {
             return true
         }
 
+        return UnusedParameterLint.namedBySupertype(function)
+    }
+
+    /// Whether a member of a type or an extension may be what a protocol of
+    /// its type requires, or what a base class's member of that name is: a
+    /// supertype names it.
+    static fn namedBySupertype(_ member: Symbol) -> Bool {
         var owner: NamedTypeSymbol? = none
-        if let extended = function.containingSymbol as? ExtensionSymbol {
+        if let extended = member.containingSymbol as? ExtensionSymbol {
             owner = extended.extendedType
-        } else if let type = function.containingSymbol as? NamedTypeSymbol {
+        } else if let type = member.containingSymbol as? NamedTypeSymbol {
             owner = type
         }
 
@@ -418,7 +460,7 @@ final class UnusedParameterLint: Lint {
             seen.insert(definition)
             // A protocol's requirement, or a base class's method an override
             // would replace.
-            if !definition.members(named: function.name).isEmpty {
+            if !definition.members(named: member.name).isEmpty {
                 return true
             }
 
@@ -444,7 +486,7 @@ final class UnusedImportLint: Lint {
     public override var description: String => "an import from which the file uses nothing"
 
     public override fn check(_ context: LintContext) {
-        guard let unit = CompilationUnitSyntax.cast(context.tree.root), unit.imports.count > 0 else {
+        guard let unit = CompilationUnitSyntax.cast(context.tree.root), !unit.imports.isEmpty else {
             return
         }
 
@@ -471,7 +513,7 @@ final class UnusedImportLint: Lint {
         // And every name its doc examples write, which are compiled with
         // the file's imports.
         for example in DocExampleBlocks.codes(in: context.tree.text) {
-            let (tokens, _) = Lexer.tokenize(example, ParseOptions.host)
+            let (tokens, _) = Lexer.tokenize(example, .host)
             for token in tokens {
                 written.insert(token.text)
             }
@@ -990,28 +1032,63 @@ final class UnusedResultLint: Lint {
 
     public override fn check(_ context: LintContext) {
         for body in context.bodies {
-            UnusedResultLint.walk(context, body.body)
+            UnusedResultLint.eachStatement(body.body, false) { statement, isValue in
+                if isValue {
+                    return
+                }
+
+                // 'try f()' and 'try? f()' discard what f gives as much as
+                // 'f()' does.
+                var expression = statement.expression
+                while let attempt = expression as? BoundTry {
+                    expression = attempt.expression
+                }
+
+                if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
+                    let name = call.function.name
+                    context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
+                        LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: statement.syntax.span.start, length: 0), "_ = ")]))
+                }
+            }
         }
     }
 
-    static fn walk(_ context: LintContext, _ node: BoundNode) {
+    /// Each expression statement under a node, with whether it is the value
+    /// of a block whose value is used: the last line of 'unsafe { … }' or of
+    /// a branch of an 'if' that gives a value, which is not left unused
+    /// (#799).
+    static fn eachStatement(_ node: BoundNode, _ isValue: Bool, _ visit: (BoundExpressionStatement, Bool) -> Void) {
         if let statement = node as? BoundExpressionStatement {
-            // 'try f()' and 'try? f()' discard what f gives as much as 'f()'
-            // does.
-            var expression = statement.expression
-            while let attempt = expression as? BoundTry {
-                expression = attempt.expression
-            }
-
-            if let call = expression as? BoundCall, UnusedResultLint.discards(context.compilation, call) {
-                let name = call.function.name
-                context.report(call.syntax, "the result of '\(name)' is unused; write '_ = ...' if that is meant, or mark '\(name)' '@discardable'",
-                    LintContext.fix("Drop the result with '_ ='", [TextChange(TextSpan(start: node.syntax.span.start, length: 0), "_ = ")]))
-            }
+            visit(statement, isValue)
+        } else if let value = node as? BoundUnsafeExpression {
+            UnusedResultLint.eachValueStatement(value.body.body, visit)
+            return
+        } else if let value = node as? BoundIfExpression {
+            UnusedResultLint.eachValueStatement(value.body, visit)
+            return
         }
 
         for child in node.children {
-            UnusedResultLint.walk(context, child)
+            UnusedResultLint.eachStatement(child, false, visit)
+        }
+    }
+
+    /// A block, or a branch of an 'if', that gives a value: its last line is
+    /// that value.
+    static fn eachValueStatement(_ branch: BoundStatement, _ visit: (BoundExpressionStatement, Bool) -> Void) {
+        if let choice = branch as? BoundIf {
+            UnusedResultLint.eachStatement(choice.condition, false, visit)
+            UnusedResultLint.eachValueStatement(choice.consequence, visit)
+            if let other = choice.alternative {
+                UnusedResultLint.eachValueStatement(other, visit)
+            }
+        } else if let block = branch as? BoundBlock {
+            let statements = block.statements
+            for (i, statement) in statements.enumerated() {
+                UnusedResultLint.eachStatement(statement, i == statements.count - 1, visit)
+            }
+        } else {
+            UnusedResultLint.eachStatement(branch, false, visit)
         }
     }
 
@@ -1027,18 +1104,79 @@ final class UnusedResultLint: Lint {
             return false
         }
 
-        let declarations = call.function.declarations
+        return !UnusedResultLint.isDiscardable(call.function)
+    }
+
+    /// Whether the function says its result may be dropped: '@discardable'.
+    static fn isDiscardable(_ function: FunctionSymbol) -> Bool {
+        let declarations = function.declarations
         if declarations.isEmpty {
-            return true
+            return false
         }
 
         for attribute in Compilation.attributesOf(declarations[0]) {
             if Compilation.attributeName(attribute) == "discardable" {
-                return false
+                return true
             }
         }
 
-        return true
+        return false
+    }
+}
+
+/// 'needless_discard': '_ = f()' where 'f' is '@discardable', whose result
+/// may be left unused without it.
+final class NeedlessDiscardLint: Lint {
+    init() { }
+
+    public override var name: String => "needless_discard"
+    public override var code: ErrorCode => .LNT_NeedlessDiscard
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'_ = f()' where 'f' is '@discardable'; write 'f()'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            // '_ = f()' as the value of a block whose value is used makes it
+            // 'Void': without '_ =' it would give f's result.
+            UnusedResultLint.eachStatement(body.body, false) { statement, isValue in
+                if !isValue, let discard = statement.expression as? BoundDiscard, let assignment = AssignmentExpressionSyntax.cast(discard.syntax),
+                    let call = NeedlessDiscardLint.call(discard.value),
+                    call.function.functionKind == .Ordinary && UnusedResultLint.isDiscardable(call.function) && !NeedlessDiscardLint.isClosureValue(statement.syntax) {
+                    let name = call.function.name
+                    context.report(discard.syntax, "'\(name)' is '@discardable': its result needs no '_ ='",
+                        LintContext.fix("Remove '_ ='", [TextChange(TextSpan(from: assignment.left.node.span.start, to: assignment.right.node.span.start), "")]))
+                }
+            }
+        }
+    }
+
+    /// The call a dropped value is the result of, through 'try', 'try?',
+    /// 'try!', 'await' and an optional chain; none for anything else.
+    static fn call(_ value: BoundExpression) -> BoundCall? {
+        var at = value
+        while true {
+            if let attempt = at as? BoundTry, attempt.fallback == none {
+                at = attempt.expression
+            } else if let awaited = at as? BoundUnaryOperator, awaited.operatorKind == .Await {
+                at = awaited.operand
+            } else if let wrap = at as? BoundConversion, wrap.conversionKind == .OptionalWrap, wrap.operand is BoundCall, wrap.syntax == wrap.operand.syntax {
+                at = wrap.operand
+            } else {
+                break
+            }
+        }
+
+        return at as? BoundCall
+    }
+
+    /// Whether the statement is the whole body of a brace closure, '{ _ =
+    /// f() }', where '_ =' keeps the closure from giving 'f''s result.
+    static fn isClosureValue(_ statement: SyntaxNode) -> Bool {
+        guard let parent = Compilation.syntaxParent(statement), let brace = BraceClosureExpressionSyntax.cast(parent) else {
+            return false
+        }
+
+        return brace.statements.count == 1
     }
 }
 

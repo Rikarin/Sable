@@ -1,0 +1,236 @@
+module Sable.Core
+
+/// A version of two to four dot-separated numbers, `major.minor[.build[.revision]]`:
+/// .NET's `System.Version`, for what is not a package's semantic `Version` —
+/// an operating system's (macOS's 15.2, Linux's kernel 6.8.0, Windows's
+/// 10.0.22631.4602), a file's, an assembly's or a protocol's.
+///
+/// A part not written is 0 in every comparison: `15.2` is `15.2.0`, so a
+/// system that writes two parts and a check that names three agree, where
+/// .NET's rule (an absent part below 0, `1.0 < 1.0.0`) would have macOS 15.2
+/// not at least 15.2.0. `partCount` keeps how many parts were written, and
+/// `toString` writes that many, so equal versions may be written apart, as
+/// `1.0` and `1.0.0` are.
+///
+/// ```sable
+/// let version = try! DottedVersion.parse("10.0.22631.4602")
+/// assert(version.major == 10 && version.build == 22631 && version.revision == 4602)
+/// assert(DottedVersion(15, 2) > DottedVersion(14, 7, 1))
+/// assert(DottedVersion(15, 2) == DottedVersion(15, 2, 0))
+/// assert(DottedVersion.leading(in: "6.8.0-45-generic").toString() == "6.8.0")
+/// ```
+public struct DottedVersion {
+    /// The first part.
+    public let major: Int
+
+    /// The second part.
+    public let minor: Int
+
+    /// The third part, 0 where it is not written: a patch, or Windows's build.
+    public let build: Int
+
+    /// The fourth part, 0 where it is not written: Windows's update build
+    /// revision.
+    public let revision: Int
+
+    /// How many parts it has: 2, 3 or 4.
+    public let partCount: Int
+
+    /// The version of these parts, as many as are given. Each is at least 0,
+    /// and a revision needs a build.
+    ///
+    /// ```sable
+    /// assert(DottedVersion(10, 0, 22631).partCount == 3)
+    /// assert(DottedVersion(1, 2).build == 0)
+    /// ```
+    public init(_ major: Int, _ minor: Int, _ build: Int? = none, _ revision: Int? = none) {
+        precondition(build != none || revision == none, "a version's revision needs a build")
+        let third = build ?? 0
+        let fourth = revision ?? 0
+        precondition(major >= 0 && minor >= 0 && third >= 0 && fourth >= 0, "a version's parts are at least 0")
+        self.major = major
+        self.minor = minor
+        self.build = third
+        self.revision = fourth
+        self.partCount = revision != none ? 4 : build != none ? 3 : 2
+    }
+
+    // The version of the first 'count' of 'parts', at least 2 of them.
+    static fn of(_ parts: Int[>..], _ count: Int) -> DottedVersion {
+        if count >= 4 {
+            return DottedVersion(parts[0], parts[1], parts[2], parts[3])
+        }
+
+        return count == 3 ? DottedVersion(parts[0], parts[1], parts[2]) : DottedVersion(parts[0], parts[1])
+    }
+
+    /// The version a text begins with, as a system writes its own: up to
+    /// four dot-separated numbers from its start, read until anything else,
+    /// what follows ignored. Where fewer than two numbers begin it, the rest
+    /// are 0; a number too large ends the reading before it.
+    ///
+    /// ```sable
+    /// assert(DottedVersion.leading(in: "6.8.0-45-generic") == DottedVersion(6, 8, 0))
+    /// assert(DottedVersion.leading(in: "7").toString() == "7.0")
+    /// assert(DottedVersion.leading(in: "1.2.3.4.5").toString() == "1.2.3.4")
+    /// assert(DottedVersion.leading(in: "Darwin").toString() == "0.0")
+    /// ```
+    public static fn leading(in text: String) -> DottedVersion {
+        let scalars = text.toArray()
+        var parts: Int[>..] = [0, 0, 0, 0]
+        var count = 0
+        var i = 0
+        while count < 4 && i < scalars.count && scalars[i].isAsciiDigit {
+            var n = 0
+            var fits = true
+            while i < scalars.count && scalars[i].isAsciiDigit {
+                let digit = scalars[i].codePoint - 0x30
+                if n > (Int.max - digit) / 10 {
+                    fits = false
+                    break
+                }
+
+                n = n * 10 + digit
+                i += 1
+            }
+
+            if !fits {
+                break
+            }
+
+            parts[count] = n
+            count += 1
+            if i + 1 >= scalars.count || scalars[i] != '.' {
+                break
+            }
+
+            i += 1
+        }
+
+        return .of(parts, count)
+    }
+
+    // The version the scalars write, strictly.
+    static fn parse(_ scalars: Char[>..]) throws(ParseError) -> DottedVersion {
+        if scalars.isEmpty {
+            throw .Empty
+        }
+
+        var parts: Int[>..] = [0, 0, 0, 0]
+        var count = 0
+        var start = 0
+        while true {
+            if count == 4 {
+                throw .Malformed(at: start - 1, reason: "a dotted version has at most four parts")
+            }
+
+            var i = start
+            var n = 0
+            while i < scalars.count && scalars[i] != '.' {
+                let c = scalars[i]
+                if !c.isAsciiDigit {
+                    throw .Malformed(at: i, reason: "'\(c)' is not a digit of a dotted version")
+                }
+
+                let digit = c.codePoint - 0x30
+                if n > (Int.max - digit) / 10 {
+                    throw .Malformed(at: start, reason: "a dotted version's part is too large")
+                }
+
+                n = n * 10 + digit
+                i += 1
+            }
+
+            if i == start {
+                throw .Malformed(at: start, reason: "a dotted version's part is missing")
+            }
+
+            parts[count] = n
+            count += 1
+            if i == scalars.count {
+                break
+            }
+
+            start = i + 1
+        }
+
+        if count < 2 {
+            throw .Malformed(at: scalars.count, reason: "a dotted version has at least major.minor")
+        }
+
+        return .of(parts, count)
+    }
+
+    /// Its order against another, part by part, a part not written 0.
+    ///
+    /// ```sable
+    /// assert(DottedVersion(15, 2).compare(DottedVersion(15, 10)) == .Less)
+    /// ```
+    public fn compare(_ other: DottedVersion) -> Ordering {
+        return major.compare(other.major).then(minor.compare(other.minor)).then(build.compare(other.build)).then(revision.compare(other.revision))
+    }
+}
+
+extension DottedVersion: Comparable, Hashable {
+    /// The same parts, a part not written 0: `1.0` is `1.0.0`.
+    public operator == (lhs: DottedVersion, rhs: DottedVersion) -> Bool {
+        return lhs.compare(rhs) == .Equal
+    }
+
+    /// Before, part by part.
+    public operator < (lhs: DottedVersion, rhs: DottedVersion) -> Bool {
+        return lhs.compare(rhs) == .Less
+    }
+
+    /// The four parts: what '==' compares.
+    public fn hash(into hasher: inout Hasher) {
+        hasher.combine(major)
+        hasher.combine(minor)
+        hasher.combine(build)
+        hasher.combine(revision)
+    }
+}
+
+extension DottedVersion: Parsable {
+    /// The version the whole text writes: two to four dot-separated decimal
+    /// numbers, each fitting an Int, and nothing else (no sign, no space, no
+    /// suffix). Leading zeros are read, as .NET reads them: `1.01` is `1.1`.
+    /// `leading(in:)` reads a system's text that goes on after its numbers.
+    ///
+    /// ```sable
+    /// assert((try! DottedVersion.parse("15.2")).partCount == 2)
+    /// assert((try? DottedVersion.parse("7")) == none)
+    /// assert((try? DottedVersion.parse("1.2.3.4.5")) == none)
+    /// assert((try? DottedVersion.parse("6.8.0-45-generic")) == none)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> DottedVersion {
+        return try DottedVersion.parse(text.toString().toArray())
+    }
+}
+
+extension DottedVersion: Formattable {
+    /// The version as `parse` reads it.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(toString())
+    }
+
+    /// Its parts, as many as it has: `10.0.22631.4602`, `15.2`.
+    public fn toString() -> String {
+        var text = "\(major).\(minor)"
+        if partCount >= 3 {
+            text += ".\(build)"
+        }
+
+        if partCount == 4 {
+            text += ".\(revision)"
+        }
+
+        return text
+    }
+}
+
+extension DottedVersion: Debug {
+    public fn debugDescription() -> String {
+        return toString()
+    }
+}

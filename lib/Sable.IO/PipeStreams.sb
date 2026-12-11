@@ -1,0 +1,145 @@
+module Sable.IO
+
+// A pipe's ends copied to and from streams: .NET's PipeReader.CopyToAsync
+// and Stream.CopyToAsync(PipeWriter). What a server's connection is pumped
+// through: a task copies the socket into a pipe's writer while another
+// parses from its reader, and the response the other way. A pipe carries
+// no error from one end to the other, so its ends are not streams of their
+// own (.NET's PipeReader.Create(Stream)): the task that copies is given the
+// stream's.
+
+extension PipeReader {
+    /// Every byte written to the pipe, until its writer completes, written
+    /// to the stream as it is read, a segment at a time: how many.
+    /// `.Cancelled` where a read is canceled (`cancelPendingRead`); what the
+    /// stream throws, with the bytes it was given not consumed.
+    ///
+    /// ```sable
+    /// fn echo<W: AsyncWriter>(_ pipe: Pipe, to socket: W) async throws(IoError) -> Int {
+    ///     return try await pipe.reader.copy(to: socket)
+    /// }
+    /// ```
+    @discardable
+    public fn copy<W: AsyncWriter>(to writer: W) async throws(IoError) -> Int {
+        var total = 0
+        while true {
+            let result = await read()
+            if result.isCanceled {
+                throw .Cancelled
+            }
+
+            let buffer = result.buffer
+            for i in 0..<buffer.segmentCount {
+                try await writer.write(buffer.segment(i))
+            }
+
+            total += buffer.count
+            await advance(consumed: buffer.count)
+            if result.isCompleted {
+                return total
+            }
+        }
+    }
+
+    /// Every byte written to the pipe, until its writer completes, written
+    /// to the stream, which is flushed at the end: how many.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// let writing = Task.spawn {
+    ///     try! await pipe.writer.write([1, 2, 3])
+    ///     await pipe.writer.complete()
+    /// }
+    /// var memory = MemoryStream()
+    /// assert(try! await pipe.reader.copy(to: &memory) == 3 && memory.bytes == [1, 2, 3])
+    /// await writing.value
+    /// ```
+    @discardable
+    public fn copy<W: Writer>(to writer: inout W) async throws(IoError) -> Int {
+        var total = 0
+        while true {
+            let result = await read()
+            if result.isCanceled {
+                throw .Cancelled
+            }
+
+            let buffer = result.buffer
+            for i in 0..<buffer.segmentCount {
+                try writer.write(buffer.segment(i))
+            }
+
+            total += buffer.count
+            await advance(consumed: buffer.count)
+            if result.isCompleted {
+                try writer.flush()
+                return total
+            }
+        }
+    }
+}
+
+extension PipeWriter {
+    /// Every byte of the stream, to its end, read into the pipe's own
+    /// buffers and flushed to its reader as each is read: how many. The
+    /// pipe is not completed, so more may follow. `.Disconnected` once the
+    /// reader has completed; what the stream throws.
+    ///
+    /// ```sable
+    /// fn pump<R: AsyncReader>(_ socket: R, into pipe: Pipe) async throws(IoError) {
+    ///     _ = try await pipe.writer.copy(from: socket)
+    ///     await pipe.writer.complete()
+    /// }
+    /// ```
+    @discardable
+    public fn copy<R: AsyncReader>(from reader: R) async throws(IoError) -> Int {
+        var total = 0
+        while true {
+            var buffer = await rentBuffer(minimumCapacity: pipe.segmentSize)
+            let room = buffer.capacity
+            buffer.append(repeating: 0, count: room)
+            let got = try await reader.read(into: &buffer[0...])
+            if got == 0 {
+                return total
+            }
+
+            buffer.removeLast(room - got)
+            total += got
+            await commit(move buffer)
+            if (await flush()).isCompleted {
+                throw .Disconnected
+            }
+        }
+    }
+
+    /// Every byte of the stream, to its end, read into the pipe's own
+    /// buffers and flushed to its reader: how many. The pipe is not
+    /// completed.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// var file = MemoryStream([7, 8, 9])
+    /// assert(try! await pipe.writer.copy(from: &file) == 3)
+    /// await pipe.writer.complete()
+    /// assert(try! await pipe.reader.read(upTo: 8) == [7, 8, 9])
+    /// ```
+    @discardable
+    public fn copy<R: Reader>(from reader: inout R) async throws(IoError) -> Int {
+        var total = 0
+        while true {
+            var buffer = await rentBuffer(minimumCapacity: pipe.segmentSize)
+            let room = buffer.capacity
+            buffer.append(repeating: 0, count: room)
+            let got = try reader.read(into: &buffer[0...])
+            if got == 0 {
+                return total
+            }
+
+            buffer.removeLast(room - got)
+            total += got
+            await commit(move buffer)
+            if (await flush()).isCompleted {
+                throw .Disconnected
+            }
+        }
+    }
+}

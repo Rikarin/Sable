@@ -66,7 +66,7 @@ final class WriteBack: SilValue {
         action()
     }
 
-    public override var type: SilType => SilType.unit
+    public override var type: SilType => .unit
 }
 
 extension FunctionLowering {
@@ -106,7 +106,7 @@ extension FunctionLowering {
     }
 
     fn expressionHere(_ bound: BoundExpression) -> SilValue? {
-        if evaluated.count > 0, let once = evaluated[bound] {
+        if !evaluated.isEmpty, let once = evaluated[bound] {
             if once.type.isTrivial {
                 return once
             }
@@ -186,7 +186,7 @@ extension FunctionLowering {
             return optionalChain(
                 access,
                 receiver,
-                { (through: BoundExpression) -> BoundExpression in BoundFieldAccess(access.syntax, through, access.field, type: flatten ? reached : reached.underlyingType) },
+                { through in BoundFieldAccess(access.syntax, through, access.field, type: flatten ? reached : reached.underlyingType) },
                 flatten: flatten
             )
         }
@@ -197,7 +197,7 @@ extension FunctionLowering {
             return optionalChain(
                 chainedElement,
                 chainedElement.receiver,
-                { (through: BoundExpression) -> BoundExpression in BoundTupleElementAccess(chainedElement.syntax, elementType, through, chainedElement.index) },
+                { through in BoundTupleElementAccess(chainedElement.syntax, elementType, through, chainedElement.index) },
                 flatten: sub(elementType) is OptionalTypeSymbol
             )
         }
@@ -208,7 +208,7 @@ extension FunctionLowering {
             return optionalChain(
                 bound,
                 chainedFrom,
-                { (through: BoundExpression) -> BoundExpression in
+                { through in
                     let made = BoundIndexAccess(flatIndex.syntax, flatIndex.type, through, flatIndex.indices)
                     made.subscriptFunction = flatIndex.subscriptFunction
                     made.substitution = flatIndex.substitution
@@ -231,7 +231,7 @@ extension FunctionLowering {
             return optionalChain(
                 bound,
                 flatIndirect.callee,
-                { (through: BoundExpression) -> BoundExpression in BoundIndirectCall(flatIndirect.syntax, flatIndirect.type, through, flatIndirect.arguments) },
+                { through in BoundIndirectCall(flatIndirect.syntax, flatIndirect.type, through, flatIndirect.arguments) },
                 flatten: true
             )
         }
@@ -299,7 +299,7 @@ extension FunctionLowering {
             return loadLocal(access)
         }
 
-        if let access = bound as? BoundParameterAccess, let info = closure, let captured = info.captures[CaptureKey.Of(access.parameter)] {
+        if let access = bound as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(access.parameter)] {
             var borrows: SilValue[>..] = []
             let value = emit(LoadInst(capturedParameterAddress(captured, &borrows)))
             endAll(borrows)
@@ -343,14 +343,17 @@ extension FunctionLowering {
             return assignmentValue(assigning)
         }
 
-        // '_ = f()': nothing is left of it once the value is made.
+        // '_ = f()': nothing is left of it once the value is made. Its '()'
+        // is the marker, not an instruction: 'f()' as a statement makes
+        // none, and one here would cost the inliner what 'f()' does not
+        // (#804).
         if let discard = bound as? BoundDiscard {
             guard let dropped = expression(discard.value) else {
                 return none
             }
 
             destroy(dropped)
-            return emit(TupleInst(TupleType([]), []))
+            return UnitValue.instance
         }
 
         if let access = bound as? BoundFieldAccess {
@@ -428,7 +431,7 @@ extension FunctionLowering {
         }
 
         // Two arrays or optionals of a type parameter's values in unspecialised code, neither the literal none.
-        if let held = bound as? BoundBinaryOperator, held.method == none, held.operatorKind == .Equal || held.operatorKind == .NotEqual, genericMetadata.count > 0,
+        if let held = bound as? BoundBinaryOperator, held.method == none, held.operatorKind == .Equal || held.operatorKind == .NotEqual, !genericMetadata.isEmpty,
             !FunctionLowering.isLiteralNone(held.left), !FunctionLowering.isLiteralNone(held.right) {
             let leftType = sub(held.left.type)
             if leftType is ArrayTypeSymbol || leftType is OptionalTypeSymbol, SilGen.mentions(leftType, metadataParameters()), !FunctionLowering.isNoneLiteral(held.left), !FunctionLowering.isNoneLiteral(held.right) {
@@ -520,7 +523,7 @@ extension FunctionLowering {
             // A reference a mutating member gives is into its receiver,
             // which it holds until its last use (RootChecker.CheckExclusive).
             if let reference = result, reference.type is AddressType, callNode.function.isMutating, sub(callNode.type) is ReferenceTypeSymbol {
-                _ = function.exclusiveReferences.insert(reference)
+                function.exclusiveReferences.insert(reference)
             }
 
             // A call to a function that gives Never does not come back:
@@ -601,7 +604,7 @@ extension FunctionLowering {
             return ExpressionCase(optionalChain(
                 conversion,
                 chainedFrom,
-                { (through: BoundExpression) -> BoundExpression in
+                { through in
                     let made = BoundIndexAccess(chainedIndex.syntax, chainedIndex.type, through, chainedIndex.indices)
                     made.subscriptFunction = chainedIndex.subscriptFunction
                     made.substitution = chainedIndex.substitution
@@ -616,7 +619,7 @@ extension FunctionLowering {
             return ExpressionCase(optionalChain(
                 conversion,
                 wrappedCall.callee,
-                { (through: BoundExpression) -> BoundExpression in BoundIndirectCall(wrappedCall.syntax, wrappedCall.type, through, wrappedCall.arguments) }
+                { through in BoundIndirectCall(wrappedCall.syntax, wrappedCall.type, through, wrappedCall.arguments) }
             ))
         }
 
@@ -727,7 +730,7 @@ extension FunctionLowering {
         }
 
         // 't as? any P.Type': the type itself, if it conforms.
-        if marked, let existential = castTo(conversion) as? ExistentialTypeSymbol, let conformed = existential.metatypeOf, lowerType(conversion.operand.type) == SilType.metadata {
+        if marked, let existential = castTo(conversion) as? ExistentialTypeSymbol, let conformed = existential.metatypeOf, lowerType(conversion.operand.type) == .metadata {
             return ExpressionCase(metatypeDowncast(conversion, conformed))
         }
 
@@ -761,7 +764,7 @@ extension FunctionLowering {
         }
 
         // 'value as? T', T here a type only its metadata knows.
-        if marked && genericMetadata.count > 0 && (isExistential(conversion.operand.type) || isAnyError(conversion.operand.type)) && SilGen.mentions(castTo(conversion), metadataParameters()) {
+        if marked && !genericMetadata.isEmpty && (isExistential(conversion.operand.type) || isAnyError(conversion.operand.type)) && SilGen.mentions(castTo(conversion), metadataParameters()) {
             return ExpressionCase(opaqueDowncast(conversion))
         }
 
@@ -974,7 +977,7 @@ extension FunctionLowering {
     /// here, from the context of a closure that captured it, or — in its
     /// own code, calling itself — remade from its own context.
     fn localFunctionValue(_ local: FunctionSymbol, _ at: BoundNode) -> SilValue? {
-        if let info = closure, let captured = info.captures[CaptureKey.Of(local)] {
+        if let info = closure, let captured = info.captures[.Of(local)] {
             return emit(LoadInst(emit(RefElementAddrInst(context!, captured.field))))
         }
 
@@ -1038,7 +1041,7 @@ extension FunctionLowering {
     /// local is, and the original is then taken out as the result. Most
     /// stores — a setter's, a subscript's, 'array_set', a non-trivial
     /// value's — give nothing back of their own.
-    fn assignmentValue(_ assigning: BoundAssignment) -> SilValue? => onActorFor(assigning, { () -> SilValue? in self.assignmentValueHere(assigning) })
+    fn assignmentValue(_ assigning: BoundAssignment) -> SilValue? => onActorFor(assigning, { self.assignmentValueHere(assigning) })
 
     fn assignmentValueHere(_ assigning: BoundAssignment) -> SilValue? {
         var heldNodes: BoundExpression[>..] = []
@@ -1072,7 +1075,7 @@ extension FunctionLowering {
         }
 
         destroy(done)
-        return emit(LoadInst(slot, type.isTrivial ? LoadKind.Trivial : LoadKind.Take))
+        return emit(LoadInst(slot, type.isTrivial ? .Trivial : .Take))
     }
 
     /// 'xs[next()] += 1' reads the target, then stores to it, and
@@ -1312,7 +1315,7 @@ extension FunctionLowering {
 
         let pointee = addressType.pointee
         beginDeferred(borrows)
-        let currentValue = emit(LoadInst(targetAddress, pointee.isTrivial ? LoadKind.Trivial : LoadKind.Copy))
+        let currentValue = emit(LoadInst(targetAddress, pointee.isTrivial ? .Trivial : .Copy))
         evaluated[target] = hold(currentValue)
         heldNodes.append(target)
         let combined = expression(assigning.value)
@@ -1433,7 +1436,7 @@ extension FunctionLowering {
 
             beginDeferred(ends)
             _ = unhold(value)
-            _ = emit(BuiltinInst("array_set", SilType.unit, [arrayAddress, index, value]))
+            _ = emit(BuiltinInst("array_set", .unit, [arrayAddress, index, value]))
             endAll(ends)
             return UnitValue.instance
         }
@@ -1492,7 +1495,7 @@ extension FunctionLowering {
 
         let entries = BoundArray(dictionary.syntax, ArrayTypeSymbol(pair, .Grow), elements)
         let initializerCall = BoundCall(dictionary.syntax, none, made.initializer, [entries], type: type)
-        initializerCall.substitution = TypeSubstitution.forType(type)
+        initializerCall.substitution = .forType(type)
         return expression(initializerCall)
     }
 
@@ -1526,7 +1529,7 @@ extension FunctionLowering {
 
         if let found = place(bound) {
             if let referred = FunctionLowering.slotUnder(found), referred.elementType.isTrivial {
-                _ = self.referred.insert(referred)
+                self.referred.insert(referred)
             }
 
             return found
@@ -1554,13 +1557,13 @@ extension FunctionLowering {
         // closure holds the box any more — 'assert(xs.isEmpty)' has come
         // and gone — so that 'move' gives the only reference to it, and
         // copied where one does, which may read it yet.
-        if let access = operand as? BoundLocalAccess, boxed.contains(access.local), !(closure?.captures.contains(CaptureKey.Of(access.local)) ?? false),
+        if let access = operand as? BoundLocalAccess, boxed.contains(access.local), !(closure?.captures.contains(.Of(access.local)) ?? false),
             let boxSlot = slots[access.local], let array = lowerType(access.local.type) as? ArrayType {
             let shared = access.local
             let taken = function.addBlock()
             let copied = function.addBlock()
             let moved = function.addBlock()
-            jump(CondBranchInst(emit(BuiltinInst("ref_is_unique", SilType.bool, [boxSlot])), taken, [], copied, []))
+            jump(CondBranchInst(emit(BuiltinInst("ref_is_unique", .bool, [boxSlot])), taken, [], copied, []))
 
             current = taken
             var borrows: SilValue[>..] = []
@@ -1578,7 +1581,7 @@ extension FunctionLowering {
         }
 
         var slot: AllocStackInst? = none
-        if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(CaptureKey.Of(local.local)) ?? false) {
+        if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(.Of(local.local)) ?? false) {
             slot = found
         } else if let parameter = operand as? BoundParameterAccess, let spilledSlot = spilled[parameter.parameter] {
             slot = spilledSlot
@@ -1675,7 +1678,7 @@ extension FunctionLowering {
             }
 
             let extracted = emit(StructExtractInst(borrowed, borrowedIndex))
-            let read = SilGen.outOfField(extracted, { (instruction: SilInstruction) -> SilValue in self.emit(instruction) })
+            let read = SilGen.outOfField(extracted, { instruction in self.emit(instruction) })
             var copy = read
             if read === extracted {
                 copy = owned(extracted)
@@ -1793,7 +1796,7 @@ extension FunctionLowering {
         jump(SwitchEnumInst(value, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "unwrapped a none"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "unwrapped a none"))
         jump(UnreachableInst())
 
         current = present
@@ -1845,7 +1848,7 @@ extension FunctionLowering {
             return emit(GlobalAddrInst(global.name, global.type))
         }
 
-        if placed.count > 0, let placedAt = placed[target] {
+        if !placed.isEmpty, let placedAt = placed[target] {
             return placedAt
         }
 
@@ -1861,7 +1864,7 @@ extension FunctionLowering {
             return byAddress
         }
 
-        if let access = target as? BoundParameterAccess, let info = closure, let captured = info.captures[CaptureKey.Of(access.parameter)], captured.boxed {
+        if let access = target as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(access.parameter)], captured.boxed {
             return capturedParameterAddress(captured, &borrows)
         }
 
@@ -1957,11 +1960,11 @@ extension FunctionLowering {
         if let element = target as? BoundIndexAccess, element.subscriptFunction == none, element.indices.count == 1, sub(element.receiver.type) is ArrayTypeSymbol, !isInlineArray(element.receiver) {
             let indexExpression = element.indices[0]
             guard let array = address(element.receiver, &borrows), let arrayAddressType = array.type as? AddressType, let elementType = ArrayType.elementOf(arrayAddressType.pointee),
-                let index = unmodifying({ () -> SilValue? in self.expression(indexExpression) }) else {
+                let index = unmodifying({ self.expression(indexExpression) }) else {
                 return none
             }
 
-            return emit(BuiltinInst("array_element_addr", SilType.address(elementType), [array, index]))
+            return emit(BuiltinInst("array_element_addr", .address(elementType), [array, index]))
         }
 
         if let subscripted = target as? BoundIndexAccess, let written = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none {

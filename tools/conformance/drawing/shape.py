@@ -17,7 +17,9 @@ guess (that of the first character of a script, Arabic's and Hebrew's right
 to left), and its glyphs written as hb-shape writes them: names from the
 font's `post` table (or gidN), clusters as code point indices, offsets and
 advances at the font size (OpenTypeShaper's `size`, which scales each of the
-font's values as HarfBuzz does). A case is skipped, with the reason, when
+font's values as HarfBuzz does). Given --remove-default-ignorables, the
+default ignorables the shaper draws as the space without an advance are
+deleted as hb-shape deletes them. A case is skipped, with the reason, when
 it needs what the tiers have not: a script of tier 3 not shaped yet
 (Indic, Hangul jamo...), a vertical direction, variations, AAT tables, a
 cluster level other than 0, context before or after the text, a font
@@ -322,7 +324,7 @@ def features_of(text):
 
 def read_case(font_path, options, codes):
     """What to ask and how to write the answer, or Skip."""
-    want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False}
+    want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False, "remove": False}
     features, script, language, direction = "", "-", "-", guessed_direction(codes)
     for option in shlex.split(options):
         key, _, value = option.partition("=")
@@ -368,6 +370,7 @@ def read_case(font_path, options, codes):
         elif key == "--bot" and codes and unicodedata.category(chr(codes[0]))[0] == "M":
             raise Skip("the beginning of the text before a mark (a dotted circle)")
         elif key in ("--remove-default-ignorables", "--bot", "--eot", "--preserve-default-ignorables"):
+            want["remove"] = want["remove"] or key == "--remove-default-ignorables"
             if any(unicodedata.category(chr(c)) == "Cf" or 0xFE00 <= c <= 0xFE0F or c == 0xAD for c in codes):
                 raise Skip("default ignorables handled otherwise")
         else:
@@ -542,7 +545,8 @@ def main(args):
             tally.skip(part, str(why))
             continue
         size = str(want["size"]) if want["size"] else "-"
-        requests.append("\t".join(["shape", str(load), features, script, language, direction, ",".join(f"{c:X}" for c in codes), size]))
+        remove = "1" if want["remove"] else "-"
+        requests.append("\t".join(["shape", str(load), features, script, language, direction, ",".join(f"{c:X}" for c in codes), size, remove]))
         pending.append((part, path, number, font, codes, want, expected))
         request_features[f"{path.name}:{number}"] = features
         request_directions[f"{path.name}:{number}"] = direction

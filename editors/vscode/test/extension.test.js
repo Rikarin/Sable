@@ -208,6 +208,12 @@ test("a third '/' typed asks the server, and its skeleton is inserted as a snipp
   await recorded.changeListeners.fire(typed("a"));
   await recorded.changeListeners.fire({ ...typed("/"), document: { ...active.document, languageId: "plaintext" } });
   assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+
+  // A '/' an undo or a redo puts back was not typed: the skeleton is not brought back.
+  await recorded.changeListeners.fire({ ...typed("/"), reason: vscode.TextDocumentChangeReason.Undo });
+  await recorded.changeListeners.fire({ ...typed("/"), reason: vscode.TextDocumentChangeReason.Redo });
+  assert.equal(recorded.sent.filter((s) => s.method === "sable/onAutoInsert").length, 1);
+  assert.equal(active.inserted.length, 1);
 });
 
 test("an answer for text typed on since is not inserted", async () => {
@@ -698,7 +704,7 @@ test("the view is read again as a manifest or the lock file changes", async () =
   const { modules, recorded } = load({ folders: [w.root], settings: w.settings });
   await modules.extension.activate(context(os.tmpdir()));
   await modules.packages.refresh();
-  const watcher = recorded.watchers.find((x) => x.glob === "**/{package.sb,sable.toml,workspace.sb,sable.lock}");
+  const watcher = recorded.watchers.find((x) => x.glob === "**/{package.sb,workspace.sb,sable.lock}");
   const before = w.calls().length;
   await watcher.fire("change", Uri.file(w.at("sable.lock")));
   await watcher.fire("change", Uri.file(w.at("app", "package.sb")));
@@ -732,20 +738,20 @@ test("a file's package is the nearest manifest inside its folder", () => {
   const root = tree({
     "package.sb": PACKAGE,
     "src/main.sb": MAIN,
-    "nested/sable.toml": '[package]\nname = "inner/nested"\n',
+    "nested/package.sb": 'import Sable.Build\n\nlet manifest = Package { name: "inner/nested", version: "0.1.0" }\n',
     "nested/src/lib.sb": MAIN,
-    "ws/sable.toml": '[workspace]\nmembers = ["a"]\n',
+    "ws/workspace.sb": 'import Sable.Build\n\nlet workspace = Workspace { members: ["a"] }\n',
     "ws/loose.sb": MAIN,
   });
   const { modules } = load({ folders: [path.join(root, "nested"), path.join(root, "ws")] });
   const { sable } = modules;
 
   assert.equal(sable.packageRoot(Uri.file(path.join(root, "nested", "src", "lib.sb"))), path.join(root, "nested"));
-  // A workspace root's sable.toml is no package, and the search stops at the folder.
+  // A workspace root's workspace.sb is no package, and the search stops at the folder.
   assert.equal(sable.packageRoot(Uri.file(path.join(root, "ws", "loose.sb"))), undefined);
   assert.equal(sable.packageName(root), "demo");
   assert.equal(sable.packageName(path.join(root, "nested")), "nested");
-  assert.equal(sable.isPackage(path.join(root, "ws", "sable.toml")), false);
+  assert.equal(sable.isPackage(path.join(root, "ws", "workspace.sb")), false);
 });
 
 test("tasks are offered for every package of every folder", async () => {
@@ -1136,7 +1142,6 @@ test("every snippet and grammar the manifest names exists", () => {
     ...manifest.contributes.grammars.map((g) => g.path),
     ...manifest.contributes.snippets.map((s) => s.path),
     ...manifest.contributes.languages.map((l) => l.configuration),
-    ...manifest.contributes.tomlValidation.map((t) => t.url),
     manifest.main,
   ]) {
     assert.ok(fs.existsSync(path.join(__dirname, "..", file)), `${file} exists`);

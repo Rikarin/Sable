@@ -178,6 +178,88 @@ struct SilLocationKey: Hashable {
     }
 }
 
+/// The functions each function names (its FunctionRefInsts): all a
+/// function's anchors, and what the fixed points of RootChecker.check work
+/// out from them, read of the summaries, results, escapes and stores of
+/// other functions is read by those names. Each function's, gathered once.
+final class NamedCallees {
+    var byFunction: Dictionary<String, String[>..]> = [:]
+
+    init() { }
+
+    fn of(_ function: SilFunction) -> String[>..] {
+        if let known = byFunction[function.name] {
+            return known
+        }
+
+        var seen = Set<String>()
+        var names: String[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let reference = instruction as? FunctionRefInst, seen.insert(reference.function) {
+                    names.append(reference.function)
+                }
+            }
+        }
+
+        byFunction[function.name] = names
+        return names
+    }
+}
+
+/// The turns of one of RootChecker.check's fixed points over some
+/// functions: a function is worked out again only once an entry of the
+/// table being filled that it reads — one of a function it names — has
+/// changed since it last was. What it would work out is otherwise what it
+/// did, so each turn walked every function again for nothing; a large
+/// program's check spent much of its root checks there (#706).
+struct FixedPointTurns {
+    let names: String[>..][>..]
+
+    /// When each function was last worked out, by 'clock'; -1 for never.
+    var workedAt: Int[>..]
+
+    /// When each function's entry of the table last changed.
+    var changedAt: Dictionary<String, Int> = [:]
+    var clock: Int = 0
+
+    init(_ functions: SilFunction[>..], _ named: NamedCallees) {
+        var names: String[>..][>..] = []
+        for function in functions {
+            names.append(named.of(function))
+        }
+
+        self.names = names
+        workedAt = Int[>..](repeating: -1, count: functions.count)
+    }
+
+    /// Whether the function at 'index' may work out something else now.
+    fn isStale(_ index: Int) -> Bool {
+        let at = workedAt[index]
+        if at < 0 {
+            return true
+        }
+
+        for name in names[index] {
+            if let changed = changedAt[name], changed > at {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    mutating fn worked(_ index: Int) {
+        clock += 1
+        workedAt[index] = clock
+    }
+
+    mutating fn changed(_ name: String) {
+        clock += 1
+        changedAt[name] = clock
+    }
+}
+
 /// A variable that may hold what was taken from a slot before it died: the
 /// C#'s (Holder, Dead).
 struct HeldDead: Hashable {
@@ -244,7 +326,7 @@ struct SlotUse: Hashable {
 /// The objects made as closures' contexts, and the boxes they capture,
 /// with the variables a box is kept in until it is captured.
 final class ContextSet {
-    var members: Set<AllocRefInst> = Set<AllocRefInst>()
+    var members: Set<AllocRefInst> = Set()
     var slots: Dictionary<AllocStackInst, AllocRefInst> = [:]
 
     init() { }
@@ -252,7 +334,7 @@ final class ContextSet {
     fn contains(_ box: AllocRefInst) -> Bool => members.contains(box)
 
     fn add(_ box: AllocRefInst) {
-        _ = members.insert(box)
+        members.insert(box)
     }
 
     /// The object made here that a reference is: itself, a copy, or read from the variable it is kept in.
@@ -323,7 +405,7 @@ public struct RootChecker {
 
     /// A closure's body: given its context, an object of no type of its own ('$Object'), as an argument.
     static fn isClosureBody(_ function: SilFunction) -> Bool {
-        return function.blocks.count > 0 && function.entry.arguments.contains(where: { $0.type == SilType.object })
+        return !function.blocks.isEmpty && function.entry.arguments.contains(where: { $0.type == .object })
     }
 
     /// Whether a type is a box: the one-field class lowering keeps a captured variable in.
@@ -360,7 +442,7 @@ public struct RootChecker {
         let reference = element.reference
         if let cast = reference as? UncheckedRefCastInst {
             if let context = cast.value as? SilArgument {
-                return context.block == function.entry && context.type == SilType.object
+                return context.block == function.entry && context.type == .object
             }
 
             return false
@@ -477,20 +559,30 @@ public struct RootChecker {
         _ reported: ((Int, SourceLines) -> Void)? = none) {
         // Summaries to a fixed point: each pass may let a caller see more of its callee.
         var summaries: Dictionary<String, Set<Int>> = [:]
+        var returning: SilFunction[>..] = []
+        for function in silModule.functions {
+            if RootChecker.holdsReference(function.type.result) && !function.blocks.isEmpty {
+                returning.append(function)
+            }
+        }
+
+        let named = NamedCallees()
+        var turns = FixedPointTurns(returning, named)
         var round = 0
         while round < silModule.functions.count + 2 {
             var changed = false
-            for function in silModule.functions {
-                if !RootChecker.holdsReference(function.type.result) || function.blocks.isEmpty {
+            for (i, function) in returning.enumerated() {
+                if !turns.isStale(i) {
                     continue
                 }
 
+                turns.worked(i)
                 let anchors = RootChecker.anchors(function, summaries)
                 var summary = Set<Int>()
                 for returned in RootChecker.returned(function) {
-                    for anchor in anchors[returned.value] ?? Set<Anchor>() {
+                    for anchor in anchors[returned.value] ?? Set() {
                         if case .Parameter(let index) = anchor {
-                            _ = summary.insert(index)
+                            summary.insert(index)
                         }
                     }
                 }
@@ -500,6 +592,7 @@ public struct RootChecker {
                 }
 
                 summaries[function.name] = summary
+                turns.changed(function.name)
                 changed = true
             }
 
@@ -516,18 +609,24 @@ public struct RootChecker {
         var localResults: Dictionary<String, String> = [:]
         var unspecialised: SilFunction[>..] = []
         for function in silModule.functions {
-            if function.isUnspecialised && function.blocks.count > 0 {
+            if function.isUnspecialised && !function.blocks.isEmpty {
                 unspecialised.append(function)
             }
         }
 
+        turns = FixedPointTurns(unspecialised, named)
         round = 0
         while round < unspecialised.count + 2 {
             var changed = false
-            for function in unspecialised {
-                if localResults[function.name] == none,
-                    let root = RootChecker.localGenericResult(function, RootChecker.anchors(function, summaries, localResults)) {
+            for (i, function) in unspecialised.enumerated() {
+                if localResults[function.name] != none || !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
+                if let root = RootChecker.localGenericResult(function, RootChecker.anchors(function, summaries, localResults)) {
                     localResults[function.name] = root
+                    turns.changed(function.name)
                     changed = true
                 }
             }
@@ -543,23 +642,30 @@ public struct RootChecker {
         var escapes: Dictionary<String, Set<Int>> = [:]
         var takingClosures: SilFunction[>..] = []
         for function in silModule.functions {
-            if function.blocks.count > 0
+            if !function.blocks.isEmpty
                 && (function.entry.arguments.contains(where: { RootChecker.isClosureArgument($0.type) }) || RootChecker.isClosureBody(function)) {
                 takingClosures.append(function)
             }
         }
 
+        turns = FixedPointTurns(takingClosures, named)
         round = 0
         while round < takingClosures.count + 2 {
             var changed = false
-            for function in takingClosures {
+            for (i, function) in takingClosures.enumerated() {
+                if !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
                 let kept = RootChecker.escaping(function, RootChecker.anchors(function, summaries, localResults), escapes)
-                if kept.count > 0 {
+                if !kept.isEmpty {
                     if let old = escapes[function.name], old == kept {
                         continue
                     }
 
                     escapes[function.name] = kept
+                    turns.changed(function.name)
                     changed = true
                 }
             }
@@ -575,22 +681,29 @@ public struct RootChecker {
         var stores: Dictionary<String, Set<Int>> = [:]
         var lending: SilFunction[>..] = []
         for function in silModule.functions {
-            if function.blocks.count > 0 && function.entry.arguments.contains(where: { $0.type is AddressType }) {
+            if !function.blocks.isEmpty && function.entry.arguments.contains(where: { $0.type is AddressType }) {
                 lending.append(function)
             }
         }
 
+        turns = FixedPointTurns(lending, named)
         round = 0
         while round < lending.count + 2 {
             var changed = false
-            for function in lending {
+            for (i, function) in lending.enumerated() {
+                if !turns.isStale(i) {
+                    continue
+                }
+
+                turns.worked(i)
                 let into = RootChecker.heapStores(function, RootChecker.anchors(function, summaries, localResults, heapStores: stores), stores)
-                if into.count > 0 {
+                if !into.isEmpty {
                     if let old = stores[function.name], old == into {
                         continue
                     }
 
                     stores[function.name] = into
+                    turns.changed(function.name)
                     changed = true
                 }
             }
@@ -702,7 +815,7 @@ public struct RootChecker {
             var grew = false
             for slot in slots {
                 if stored[slot] == none {
-                    stored[slot] = Set<Anchor>()
+                    stored[slot] = Set()
                 }
 
                 for anchor in held {
@@ -760,7 +873,7 @@ public struct RootChecker {
             var held: Anchor[>..] = []
             for argument in list {
                 if !(argument is AllocStackInst) && !parts.contains(where: { $0 === argument })
-                    && (RootChecker.holdsReference(argument.type) || argument.type == SilType.regionType) {
+                    && (RootChecker.holdsReference(argument.type) || argument.type == .regionType) {
                     held.append(contentsOf: of(argument))
                 }
             }
@@ -783,7 +896,7 @@ public struct RootChecker {
             if !(callee is FunctionRefInst) && !indirect.isEmpty {
                 var held: Anchor[>..] = []
                 for argument in arguments {
-                    if argument.type == SilType.regionType {
+                    if argument.type == .regionType {
                         held.append(contentsOf: of(argument))
                     }
                 }
@@ -797,9 +910,9 @@ public struct RootChecker {
             // Generic code compiled once that may give back what is rooted in a
             // region of its own, given metadata not yet known: so may this call.
             if let reference = callee as? FunctionRefInst, let results = localResults, let genericRoot = results[reference.function],
-                arguments.contains(where: { $0.type == SilType.metadata && !($0 is MetadataInst) }) {
+                arguments.contains(where: { $0.type == .metadata && !($0 is MetadataInst) }) {
                 let generic = RootChecker.genericName(function, reference.function)
-                if hold([Anchor.Value(call, "\(genericRoot) (in '\(generic)')")], indirect) {
+                if hold([.Value(call, "\(genericRoot) (in '\(generic)')")], indirect) {
                     grew = true
                 }
             }
@@ -823,7 +936,7 @@ public struct RootChecker {
         }
 
         fn arrayElementSlot(_ address: SilValue) -> AllocStackInst? {
-            if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name), element.operands.count > 0 {
+            if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name), !element.operands.isEmpty {
                 return element.operands[0] as? AllocStackInst
             }
 
@@ -832,7 +945,7 @@ public struct RootChecker {
 
         fn step(_ instruction: SilInstruction) -> Bool {
             if let slot = instruction as? AllocStackInst {
-                return add(slot, [Anchor.Local(slot)])
+                return add(slot, [.Local(slot)])
             }
 
             if let element = instruction as? StructElementAddrInst {
@@ -851,7 +964,7 @@ public struct RootChecker {
             // A region captured is as a reference into it: it ends with its block. A
             // box captured — an 'inout' parameter's, a 'var's — holds what is put in it.
             if let captured = instruction as? StoreInst, let capturedAt = captured.address as? RefElementAddrInst, let context = contexts.of(capturedAt.reference),
-                regionCaptures || captured.value.type != SilType.regionType {
+                regionCaptures || captured.value.type != .regionType {
                 var more = of(captured.value)
                 if let inner = contexts.of(captured.value) {
                     more.append(contentsOf: of(inner))
@@ -1053,15 +1166,15 @@ public struct RootChecker {
             }
 
             // A region read out of its variable is rooted there: it ends with that scope.
-            if let regionLoad = instruction as? LoadInst, let regionSlot = regionLoad.address as? AllocStackInst, regionLoad.type == SilType.regionType {
-                return add(regionLoad, [Anchor.Local(regionSlot)])
+            if let regionLoad = instruction as? LoadInst, let regionSlot = regionLoad.address as? AllocStackInst, regionLoad.type == .regionType {
+                return add(regionLoad, [.Local(regionSlot)])
             }
 
-            if let regionBorrow = instruction as? LoadBorrowInst, let regionSlot = regionBorrow.address as? AllocStackInst, regionBorrow.type == SilType.regionType {
-                return add(regionBorrow, [Anchor.Local(regionSlot)])
+            if let regionBorrow = instruction as? LoadBorrowInst, let regionSlot = regionBorrow.address as? AllocStackInst, regionBorrow.type == .regionType {
+                return add(regionBorrow, [.Local(regionSlot)])
             }
 
-            if let copy = instruction as? CopyValueInst, copy.type == SilType.regionType {
+            if let copy = instruction as? CopyValueInst, copy.type == .regionType {
                 return add(copy, of(copy.value))
             }
 
@@ -1175,8 +1288,8 @@ public struct RootChecker {
         // A reference parameter, a region the caller lends and a closure it gives are rooted in the caller.
         for i in 0..<function.entry.arguments.count {
             let type = function.entry.arguments[i].type
-            if type is AddressType || type is InlinePointerType || RootChecker.isClosureArgument(type) || type == SilType.regionType {
-                _ = add(function.entry.arguments[i], [Anchor.Parameter(i)])
+            if type is AddressType || type is InlinePointerType || RootChecker.isClosureArgument(type) || type == .regionType {
+                _ = add(function.entry.arguments[i], [.Parameter(i)])
             }
         }
 
@@ -1200,7 +1313,7 @@ public struct RootChecker {
     static fn blockAnchors(_ block: SilValue, _ function: SilFunction, _ of: (SilValue) -> Anchor[>..]) -> Anchor[>..] {
         if let load = block as? LoadInst {
             if let slot = load.address as? AllocStackInst {
-                return [Anchor.Local(slot)]
+                return [.Local(slot)]
             }
 
             return of(load.address)
@@ -1208,7 +1321,7 @@ public struct RootChecker {
 
         if let borrowed = block as? LoadBorrowInst {
             if let slot = borrowed.address as? AllocStackInst {
-                return [Anchor.Local(slot)]
+                return [.Local(slot)]
             }
 
             return of(borrowed.address)
@@ -1221,10 +1334,10 @@ public struct RootChecker {
         if let argument = block as? SilArgument, argument.block == function.entry {
             let i = function.entry.arguments.firstIndex(where: { $0 === argument }) ?? -1
             let name = i < function.parameterNames.count ? function.parameterNames[i] : "?"
-            return [Anchor.Value(argument, "parameter '\(name)', which is passed by value")]
+            return [.Value(argument, "parameter '\(name)', which is passed by value")]
         }
 
-        return [Anchor.Value(block, "a temporary value")]
+        return [.Value(block, "a temporary value")]
     }
 
     /// The variables a call's generic results are given back in: its arguments that are the address of an opaque value.
@@ -1265,7 +1378,7 @@ public struct RootChecker {
             return RootChecker.rootSlot(element.address)
         }
 
-        if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name), element.operands.count > 0, element.operands[0].type is AddressType {
+        if let element = address as? BuiltinInst, RootChecker.isElementAddress(element.name), !element.operands.isEmpty, element.operands[0].type is AddressType {
             return RootChecker.rootSlot(element.operands[0])
         }
 
@@ -1281,11 +1394,11 @@ public struct RootChecker {
         }
 
         if case .Local(let slot) = anchor {
-            return slot.elementType == SilType.regionType
+            return slot.elementType == .regionType
         }
 
         if case .Parameter(let i) = anchor {
-            return i < function.entry.arguments.count && function.entry.arguments[i].type == SilType.regionType
+            return i < function.entry.arguments.count && function.entry.arguments[i].type == .regionType
         }
 
         return false
@@ -1337,7 +1450,7 @@ public struct RootChecker {
             return true
         }
 
-        if let element = store.address as? BuiltinInst, RootChecker.isElementAddress(element.name), element.operands.count > 0, element.operands[0] is AllocStackInst {
+        if let element = store.address as? BuiltinInst, RootChecker.isElementAddress(element.name), !element.operands.isEmpty, element.operands[0] is AllocStackInst {
             return true
         }
 
@@ -1384,13 +1497,13 @@ public struct RootChecker {
         var kept = Set<Int>()
         let contexts = RootChecker.contexts(function)
         fn keep(_ value: SilValue, _ captures: Bool) {
-            for anchor in anchors[value] ?? Set<Anchor>() {
+            for anchor in anchors[value] ?? Set() {
                 if RootChecker.isClosureParameter(anchor, function) {
                     if case .Parameter(let index) = anchor {
-                        _ = kept.insert(index)
+                        kept.insert(index)
                     }
                 } else if anchor.isCaptures && captures {
-                    _ = kept.insert(RootChecker.keepsCaptures)
+                    kept.insert(RootChecker.keepsCaptures)
                 }
             }
         }
@@ -1401,9 +1514,9 @@ public struct RootChecker {
                 // back), is not kept: the caller's variable holds it as it did. What
                 // is put in a variable the closure captured lives as its captures do.
                 for put in RootChecker.puts(instruction, contexts) {
-                    let into = anchors[put.address] ?? Set<Anchor>()
+                    let into = anchors[put.address] ?? Set()
                     if into.isEmpty || !into.allSatisfy({ RootChecker.isStorageParameter($0, function) })
-                        || !(anchors[put.value] ?? Set<Anchor>()).allSatisfy({ into.contains($0) }) {
+                        || !(anchors[put.value] ?? Set()).allSatisfy({ into.contains($0) }) {
                         keep(put.value, into.isEmpty || !into.allSatisfy({ $0.isCaptures }))
                     }
                 }
@@ -1451,7 +1564,7 @@ public struct RootChecker {
             return (keeper: none, arguments: [])
         }
 
-        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), known.blocks.count > 0 {
+        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), !known.blocks.isEmpty {
             guard let keeps = escapes[reference.function] else {
                 return (keeper: none, arguments: [])
             }
@@ -1511,7 +1624,7 @@ public struct RootChecker {
                     }
 
                     var root: String? = none
-                    for anchor in given ?? Set<Anchor>() {
+                    for anchor in given ?? Set() {
                         if RootChecker.isClosureParameter(anchor, function) {
                             continue
                         }
@@ -1593,8 +1706,8 @@ public struct RootChecker {
                 }
 
                 if !same {
-                    _ = boxes.remove(slot)
-                    _ = mixed.insert(slot)
+                    boxes.remove(slot)
+                    mixed.insert(slot)
                 }
             }
         }
@@ -1648,7 +1761,7 @@ public struct RootChecker {
                 passed = RootChecker.holdsReference(address.pointee)
             }
 
-            if passed || argument.type == SilType.regionType {
+            if passed || argument.type == .regionType {
                 all.append(contentsOf: RootChecker.given(argument, lent, of, contents))
             }
         }
@@ -1718,7 +1831,7 @@ public struct RootChecker {
             return "a temporary value"
         }
 
-        if slot.elementType == SilType.regionType {
+        if slot.elementType == .regionType {
             return "region '\(name)'"
         }
 
@@ -1751,7 +1864,7 @@ public struct RootChecker {
 
     /// The local, region or temporary a value may be rooted in, which dies with the function, described.
     static fn localRoot(_ value: SilValue, _ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>) -> String? {
-        for anchor in anchors[value] ?? Set<Anchor>() {
+        for anchor in anchors[value] ?? Set() {
             if case .Local(let slot) = anchor {
                 return RootChecker.describe(slot, function)
             }
@@ -1884,7 +1997,7 @@ public struct RootChecker {
         for block in function.blocks {
             for instruction in block.instructions {
                 for put in RootChecker.puts(instruction, contexts) {
-                    let destination = anchors[put.address] ?? Set<Anchor>()
+                    let destination = anchors[put.address] ?? Set()
 
                     // The indirect result is the caller's variable, given back as a
                     // result is: no region's memory. What is stored there is held
@@ -1895,7 +2008,7 @@ public struct RootChecker {
                     }
 
                     let lent = RootChecker.isCallersStorage(destination, function)
-                    for anchor in anchors[put.value] ?? Set<Anchor>() {
+                    for anchor in anchors[put.value] ?? Set() {
                         if lent && anchor.isHeap {
                             continue
                         }
@@ -1922,13 +2035,13 @@ public struct RootChecker {
                 // holds it after (anchors), the caller's storage is its caller's
                 // to check, and other memory is held to rule 4 here.
                 for given in RootChecker.givenTheHeap(instruction, function, stores) {
-                    let destination = anchors[given.argument] ?? Set<Anchor>()
+                    let destination = anchors[given.argument] ?? Set()
                     if RootChecker.rootSlot(given.argument) != none || destination.isEmpty || RootChecker.isResult(destination, function)
                         || RootChecker.isCallersStorage(destination, function) {
                         continue
                     }
 
-                    guard let into = RootChecker.refused(destination, Anchor.Heap, function) else {
+                    guard let into = RootChecker.refused(destination, .Heap, function) else {
                         continue
                     }
 
@@ -1948,7 +2061,7 @@ public struct RootChecker {
     /// The indirect result alone: the caller's variable, given back as a result is.
     static fn isResult(_ destination: Set<Anchor>, _ function: SilFunction) -> Bool {
         let result = function.parameterNames.firstIndex(of: "$out") ?? -1
-        return destination.count > 0 && result >= 0 && destination.allSatisfy({ a in
+        return !destination.isEmpty && result >= 0 && destination.allSatisfy({ a in
             if case .Parameter(let i) = a {
                 return i == result
             }
@@ -1959,14 +2072,14 @@ public struct RootChecker {
 
     /// Only the caller's storage, given by address.
     static fn isCallersStorage(_ destination: Set<Anchor>, _ function: SilFunction) -> Bool {
-        return destination.count > 0 && destination.allSatisfy({ RootChecker.isStorageParameter($0, function) })
+        return !destination.isEmpty && destination.allSatisfy({ RootChecker.isStorageParameter($0, function) })
     }
 
     /// Rule 4 for one anchor of what is put in memory of the destination's
     /// anchors: none when it may be put there, else what the memory is.
     static fn refused(_ destination: Set<Anchor>, _ anchor: Anchor, _ function: SilFunction) -> String? {
-        let heap = destination.contains(Anchor.Heap)
-        let captured = destination.count > 0 && destination.allSatisfy({ $0.isCaptures })
+        let heap = destination.contains(.Heap)
+        let captured = !destination.isEmpty && destination.allSatisfy({ $0.isCaptures })
 
         // A closure parameter kept is the caller's to check, and what a
         // closure captured is checked where it is made (checkEscapingClosures).
@@ -2013,7 +2126,7 @@ public struct RootChecker {
             if let given = destination, RootChecker.isCallersStorage(given, function) {
                 for anchor in given {
                     if case .Parameter(let index) = anchor, index != result {
-                        _ = into.insert(index)
+                        into.insert(index)
                     }
                 }
             }
@@ -2023,7 +2136,7 @@ public struct RootChecker {
         for block in function.blocks {
             for instruction in block.instructions {
                 for put in RootChecker.puts(instruction, contexts) {
-                    if (anchors[put.value] ?? Set<Anchor>()).contains(Anchor.Heap) {
+                    if (anchors[put.value] ?? Set()).contains(.Heap) {
                         mark(anchors[put.address])
                     }
                 }
@@ -2062,7 +2175,7 @@ public struct RootChecker {
         }
 
         var all: (argument: SilValue, callee: String?, parameter: String)[>..] = []
-        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), known.blocks.count > 0 {
+        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), !known.blocks.isEmpty {
             guard let into = stores[reference.function] else {
                 return []
             }
@@ -2181,7 +2294,7 @@ public struct RootChecker {
         // What can be invalidated under a reference: a region's slot, a block's variable or parameter.
         fn regionsOf(_ value: SilValue) -> Anchor[>..] {
             var all: Anchor[>..] = []
-            for anchor in anchors[value] ?? Set<Anchor>() {
+            for anchor in anchors[value] ?? Set() {
                 if anchor.isLocal || anchor.isParameter {
                     all.append(anchor)
                 }
@@ -2211,11 +2324,11 @@ public struct RootChecker {
             for instruction in block.instructions {
                 if let stored = instruction as? StoreInst, let holder = stored.address as? AllocStackInst, RootChecker.holdsReference(stored.value.type) {
                     if holderAnchors[holder] == none {
-                        holderAnchors[holder] = Set<Anchor>()
+                        holderAnchors[holder] = Set()
                     }
 
                     for anchor in regionsOf(stored.value) {
-                        _ = holderAnchors[holder, default: Set<Anchor>()].insert(anchor)
+                        holderAnchors[holder, default: Set<Anchor>()].insert(anchor)
                     }
                 }
             }
@@ -2281,7 +2394,7 @@ public struct RootChecker {
                     }
                 }
 
-                var fresh = meet ?? Set<SilValue>()
+                var fresh = meet ?? Set()
 
                 // A block argument is fresh when every edge into it passes a fresh value.
                 fn passedOn(_ from: SilBlock, _ index: Int) -> SilValue? {
@@ -2307,14 +2420,14 @@ public struct RootChecker {
 
                 for a in 0..<block.arguments.count {
                     let index = a
-                    if into.count > 0 && into.allSatisfy({ p in
+                    if !into.isEmpty && into.allSatisfy({ p in
                         guard let passed = passedOn(p, index), let passedFresh = exitFresh[p] else {
                             return false
                         }
 
                         return passedFresh.contains(passed)
                     }) {
-                        _ = fresh.insert(block.arguments[a])
+                        fresh.insert(block.arguments[a])
                     }
                 }
 
@@ -2336,7 +2449,7 @@ public struct RootChecker {
                             // A closure called or passed on after a reset of a region it took a reference from.
                             var under: Anchor[>..] = []
                             if isClosure {
-                                for anchor in resetAnchors[operand] ?? Set<Anchor>() {
+                                for anchor in resetAnchors[operand] ?? Set() {
                                     if anchor.isLocal || anchor.isParameter {
                                         under.append(anchor)
                                     }
@@ -2403,7 +2516,7 @@ public struct RootChecker {
                         var mayHold = Set<AllocStackInst>()
                         for pair in unclean {
                             if pair.holder === from {
-                                _ = mayHold.insert(pair.dead)
+                                mayHold.insert(pair.dead)
                             }
                         }
 
@@ -2423,7 +2536,7 @@ public struct RootChecker {
                         let anchor = Anchor.Local(slot)
                         for (holder, held) in holderAnchors {
                             if held.contains(anchor) {
-                                _ = unclean.insert(HeldDead(holder, slot))
+                                unclean.insert(HeldDead(holder, slot))
                             }
                         }
 
@@ -2431,19 +2544,19 @@ public struct RootChecker {
                     }
 
                     if let stored = instruction as? StoreInst, let slot = stored.address as? AllocStackInst {
-                        _ = dead.remove(slot)
+                        dead.remove(slot)
                         var given = Set<AllocStackInst>()
                         for anchor in regionsOf(stored.value) {
                             if case .Local(let givenSlot) = anchor {
-                                _ = given.insert(givenSlot)
+                                given.insert(givenSlot)
                             }
                         }
 
                         unclean.retain(where: { p in !(p.holder === slot && !given.contains(p.dead)) })
                         if fresh.contains(stored.value) || !regionsOf(stored.value).contains(where: { resets.contains($0) }) {
-                            _ = stale.remove(slot)
+                            stale.remove(slot)
                         } else {
-                            _ = stale.insert(slot)
+                            stale.insert(slot)
                         }
                     } else if RootChecker.invalidates(instruction) {
                         // 'arena.reset()', or a block changed: what was taken from it is
@@ -2452,7 +2565,7 @@ public struct RootChecker {
                         if RootChecker.isBuiltin(instruction, "region_reset") || !(instruction.operands[0] is AllocStackInst) {
                             changedAnchors = regionsOf(instruction.operands[0])
                         } else {
-                            changedAnchors = [Anchor.Local(instruction.operands[0] as! AllocStackInst)]
+                            changedAnchors = [.Local(instruction.operands[0] as! AllocStackInst)]
                         }
 
                         for changedAnchor in changedAnchors {
@@ -2460,33 +2573,33 @@ public struct RootChecker {
                             fresh.retain(where: { v in !regionsOf(v).contains(changedAnchor) })
                             for (holder, held) in holderAnchors {
                                 if held.contains(changedAnchor) {
-                                    _ = stale.insert(holder)
+                                    stale.insert(holder)
                                 }
                             }
                         }
 
                         if RootChecker.holdsReference(instruction.type) {
-                            _ = fresh.insert(instruction)
+                            fresh.insert(instruction)
                         }
                     } else if (RootChecker.isBuiltin(instruction, "region_alloc") || RootChecker.isBuiltin(instruction, "inline_base") || instruction is ApplyInst)
                         && RootChecker.holdsReference(instruction.type) {
                         // Made by the region, or taken from a block: fresh, whatever changed before.
-                        _ = fresh.insert(instruction)
+                        fresh.insert(instruction)
                     } else if let made = instruction as? PartialApplyInst, RootChecker.capturedFresh(made, captures, fresh) {
                         // A closure is fresh when what it captured is.
-                        _ = fresh.insert(made)
+                        fresh.insert(made)
                     } else if let load = instruction as? LoadInst, let holder = load.address as? AllocStackInst, RootChecker.holdsReference(load.type), !stale.contains(holder) {
-                        _ = fresh.insert(load)
+                        fresh.insert(load)
                     } else if (instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst
                         || instruction is StructExtractInst || instruction is TupleExtractInst || instruction is CopyValueInst || instruction is LoadBorrowInst)
-                        && instruction.operands.count > 0 && fresh.contains(instruction.operands[0]) {
-                        _ = fresh.insert(instruction)
+                        && !instruction.operands.isEmpty && fresh.contains(instruction.operands[0]) {
+                        fresh.insert(instruction)
                     } else if let view = instruction as? BuiltinInst, view.type is InlinePointerType, view.name.hasPrefix("inline_"),
                         fresh.contains(view.name == "inline_next" ? view.operands[1] : view.operands[0]) {
-                        _ = fresh.insert(instruction)
+                        fresh.insert(instruction)
                     } else if (instruction is StructInst || instruction is TupleInst || instruction is EnumInst) && RootChecker.holdsReference(instruction.type)
                         && instruction.operands.allSatisfy({ o in !RootChecker.holdsReference(o.type) || fresh.contains(o) }) {
-                        _ = fresh.insert(instruction)
+                        fresh.insert(instruction)
                     }
 
                     if round == 0 {
@@ -2504,7 +2617,7 @@ public struct RootChecker {
                             continue
                         }
 
-                        for anchor in anchors[operand] ?? Set<Anchor>() {
+                        for anchor in anchors[operand] ?? Set() {
                             // 'r.v' reads through 'r' and then through the field's
                             // address: one use, said once. A variable read after it
                             // was given something else holds none of what it had.
@@ -2542,7 +2655,7 @@ public struct RootChecker {
 
                             if ended is LoadInst {
                                 message += "its value was moved out"
-                            } else if slot.elementType == SilType.regionType {
+                            } else if slot.elementType == .regionType {
                                 message += "the region ended"
                             } else {
                                 message += "its scope ended"
@@ -2653,11 +2766,11 @@ public struct RootChecker {
         var present = Set<SilValue>()
         for block in function.blocks {
             for argument in block.arguments {
-                _ = present.insert(argument)
+                present.insert(argument)
             }
 
             for instruction in block.instructions {
-                _ = present.insert(instruction)
+                present.insert(instruction)
             }
         }
 
@@ -2668,7 +2781,7 @@ public struct RootChecker {
                 continue
             }
 
-            let roots = anchors[reference] ?? Set<Anchor>()
+            let roots = anchors[reference] ?? Set()
             let held = RootChecker.holders(reference, uses, summaries, anchors)
             var owned = Set<Anchor>()
             var first: Anchor? = none
@@ -2680,7 +2793,7 @@ public struct RootChecker {
                 }
             }
 
-            if owned.isEmpty || roots.contains(Anchor.Heap) {
+            if owned.isEmpty || roots.contains(.Heap) {
                 if let keeper = held.kept, reported.insert(keeper) {
                     diagnostics.error(
                         .ERR_ElementReferenceKept,
@@ -2743,7 +2856,7 @@ public struct RootChecker {
     static fn holders(_ reference: SilValue, _ uses: Uses, _ summaries: Dictionary<String, Set<Int>>, _ _anchors: Dictionary<SilValue, Set<Anchor>>)
         -> (holders: Set<SilValue>, used: Set<SilInstruction>, kept: SilInstruction?) {
         var holders = Set<SilValue>()
-        _ = holders.insert(reference)
+        holders.insert(reference)
         var used = Set<SilInstruction>()
         var kept: SilInstruction? = none
         var pending: SilValue[>..] = [reference]
@@ -2767,7 +2880,7 @@ public struct RootChecker {
                     continue
                 }
 
-                _ = used.insert(user)
+                used.insert(user)
                 if user is StructElementAddrInst || user is TupleElementAddrInst || user is EnumPayloadAddrInst || user is CopyValueInst {
                     hold(user)
                 } else if let element = user as? BuiltinInst, RootChecker.isElementAddress(element.name), element.operands[0] === holder {
@@ -2910,7 +3023,7 @@ public struct RootChecker {
                 }
 
                 if instruction.operands.contains(where: { o in
-                    !holders.contains(o) && (anchors[o] ?? Set<Anchor>()).contains(where: { roots.contains($0) })
+                    !holders.contains(o) && (anchors[o] ?? Set()).contains(where: { roots.contains($0) })
                 }) {
                     found.append(instruction)
                 }

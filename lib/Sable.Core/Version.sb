@@ -58,7 +58,7 @@ public struct Version {
     }
 
     /// Whether it is a pre-release: whether it has pre-release identifiers.
-    public var isPreRelease: Bool => preRelease.count > 0
+    public var isPreRelease: Bool => !preRelease.isEmpty
 
     /// The release of its numbers, without pre-release or build.
     ///
@@ -111,11 +111,7 @@ public struct Version {
     // The number from..<to writes: digits, no leading zero.
     static fn number(_ scalars: Char[>..], _ from: Int, _ to: Int) throws(ParseError) -> Int {
         if from >= to {
-            throw .InvalidDigit(at: from)
-        }
-
-        if scalars[from] == '0' && to - from > 1 {
-            throw .Invalid(at: from)
+            throw .Malformed(at: from, reason: "a version number is missing")
         }
 
         var n = 0
@@ -123,16 +119,20 @@ public struct Version {
         while i < to {
             let c = scalars[i]
             if !c.isAsciiDigit {
-                throw .InvalidDigit(at: i)
+                throw .Malformed(at: i, reason: "'\(String(scalars[from..<to]))' is not a version number")
             }
 
             let digit = c.codePoint - 0x30
             if n > (Int.max - digit) / 10 {
-                throw .Overflow
+                throw .Malformed(at: from, reason: "the version number '\(String(scalars[from..<to]))' is too large")
             }
 
             n = n * 10 + digit
             i += 1
+        }
+
+        if scalars[from] == '0' && to - from > 1 {
+            throw .Malformed(at: from, reason: "the version number '\(String(scalars[from..<to]))' has a leading zero")
         }
 
         return n
@@ -146,7 +146,7 @@ public struct Version {
         while true {
             let stop = Version.find(scalars, '.', start, to)
             if stop == start {
-                throw .Invalid(at: start)
+                throw preRelease ? .Malformed(at: start, reason: "a pre-release identifier is empty") : Version.badBuild(scalars, from, to, start)
             }
 
             var digits = true
@@ -154,7 +154,7 @@ public struct Version {
             while i < stop {
                 let c = scalars[i]
                 if !c.isAsciiAlphanumeric && c != '-' {
-                    throw .Invalid(at: i)
+                    throw preRelease ? .Malformed(at: i, reason: "'\(String(scalars[start..<stop]))' is not a valid pre-release identifier") : Version.badBuild(scalars, from, to, i)
                 }
 
                 digits = digits && c.isAsciiDigit
@@ -162,7 +162,7 @@ public struct Version {
             }
 
             if preRelease && digits && stop - start > 1 && scalars[start] == '0' {
-                throw .Invalid(at: start)
+                throw .Malformed(at: start, reason: "the pre-release identifier '\(String(scalars[start..<stop]))' has a leading zero")
             }
 
             result.append(String(scalars[start..<stop]))
@@ -174,6 +174,11 @@ public struct Version {
         }
     }
 
+    // Build metadata from..<to that is not valid, wrong at 'at'.
+    static fn badBuild(_ scalars: Char[>..], _ from: Int, _ to: Int, _ at: Int) -> ParseError {
+        return .Malformed(at: at, reason: "'\(String(scalars[from..<to]))' is not valid build metadata")
+    }
+
     // The version from..<to writes.
     static fn parse(_ scalars: Char[>..], _ from: Int, _ to: Int) throws(ParseError) -> Version {
         if from >= to {
@@ -183,13 +188,14 @@ public struct Version {
         let plus = Version.find(scalars, '+', from, to)
         let dash = Version.find(scalars, '-', from, plus)
         let first = Version.find(scalars, '.', from, dash)
-        if first == dash {
-            throw .InvalidDigit(at: dash)
+        let second = first == dash ? dash : Version.find(scalars, '.', first + 1, dash)
+        if second == dash {
+            throw .Malformed(at: dash, reason: "it needs major.minor.patch")
         }
 
-        let second = Version.find(scalars, '.', first + 1, dash)
-        if second == dash {
-            throw .InvalidDigit(at: dash)
+        let third = Version.find(scalars, '.', second + 1, dash)
+        if third < dash {
+            throw .Malformed(at: third, reason: "it has more numbers than major.minor.patch")
         }
 
         let major = try Version.number(scalars, from, first)
@@ -298,7 +304,7 @@ extension Version: Formattable {
             text += "-" + preRelease.joined(separator: ".")
         }
 
-        if build.count > 0 {
+        if !build.isEmpty {
             text += "+" + build.joined(separator: ".")
         }
 

@@ -25,7 +25,7 @@ public struct File {
         let text = Path.text(file)
         let handle = Runtime.fileOpen(try file.given(), options.flags, options.permissions)
         if handle == -1 {
-            throw IoError.lastFileError(text)
+            throw .lastFileError(text)
         }
 
         return FileHandle(handle: handle, path: text, owned: true)
@@ -37,13 +37,13 @@ public struct File {
         // Read into room for its length, then on to the end in case it
         // grew: 64 KiB for a file that says it has none (/proc's).
         let size = try file.metadata().size
-        return try file.readAll(expecting: size > 0 ? size : 65536)
+        return try file.readAll(expecting: size > 0 ? size : 65536, exact: size > 0)
     }
 
     /// The file's contents as UTF-8 text, each ill-formed sequence made
     /// U+FFFD.
     public static fn read(_ path: some PathLike) throws(IoError) -> String {
-        return String.fromUtf8Lossy(try File.readBytes(path))
+        return .fromUtf8Lossy(try File.readBytes(path))
     }
 
     /// The file's lines, without their endings; a last empty line is not one.
@@ -133,7 +133,7 @@ public struct File {
     public static fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool = true) throws(IoError) {
         let from = source.filePath
         if !Runtime.fileCopy(try from.given(), try target.filePath.named(), overwrite) {
-            throw IoError.lastFileError(Path.text(from))
+            throw .lastFileError(Path.text(from))
         }
     }
 
@@ -144,7 +144,7 @@ public struct File {
     public static fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool = true) throws(IoError) {
         let from = source.filePath
         if !Runtime.renamePath(try from.named(), try target.filePath.named(), overwrite) {
-            throw IoError.lastFileError(Path.text(from))
+            throw .lastFileError(Path.text(from))
         }
     }
 
@@ -169,13 +169,50 @@ public struct File {
         }
     }
 
+    /// The file at 'target' replaced by the one at 'source', which is renamed
+    /// there, and what was there kept at 'backup' (what is at the backup's
+    /// path replaced), or, with none, gone: .NET's `File.Replace`. Each step
+    /// is a rename, so all three are on one file system; the target must be
+    /// there (`.NotFound`). Where the source cannot be renamed, the backup
+    /// is renamed back.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let config = temp.path.appending("config")
+    /// try! File.write(config, "old")
+    /// try! File.write(temp.path.appending("config.new"), "new")
+    /// try! File.replace(config, with: temp.path.appending("config.new"), backup: temp.path.appending("config.bak"))
+    /// assert(try! File.read(config) == "new")
+    /// assert(try! File.read(temp.path.appending("config.bak")) == "old")
+    /// ```
+    public static fn replace<Target: PathLike, Source: PathLike>(_ target: Target, with source: Source, backup: FilePath? = none) throws(IoError) {
+        let to = target.filePath
+        let from = source.filePath
+        if FileMetadata.kind(of: to) == none {
+            throw .NotFound(path: Path.text(to))
+        }
+
+        guard let kept = backup else {
+            try File.rename(from: from, to: to)
+            return
+        }
+
+        try File.rename(from: to, to: kept)
+        do {
+            try File.rename(from: from, to: to)
+        } catch {
+            _ = try? File.rename(from: kept, to: to)
+            throw error
+        }
+    }
+
     static fn moveByCopy(_ from: FilePath, _ to: FilePath, _ overwrite: Bool) throws(IoError) {
         let metadata = try FileMetadata.of(from, followLinks: false)
         let beside = Temp.path(".sable-move-", "", to.absolute().parent)
         match metadata.kind {
             case .File         => try File.copy(from: from, to: beside, overwrite: false)
             case .SymbolicLink => try File.createSymlink(at: beside, to: try File.readLink(from))
-            case _             => throw IoError.CrossesFileSystems(path: Path.text(from))
+            case _             => throw .CrossesFileSystems(path: Path.text(from))
         }
 
         do {
@@ -195,7 +232,7 @@ public struct File {
     /// What is at the path, its length, times and permissions: of what a
     /// link there leads to, or, unless 'followLinks', the link's own.
     public static fn metadata(_ path: some PathLike, followLinks: Bool = true) throws(IoError) -> FileMetadata {
-        return try FileMetadata.of(path.filePath, followLinks: followLinks)
+        return try .of(path.filePath, followLinks: followLinks)
     }
 
     /// Who may read, write and execute the file, set: that a link leads to,
@@ -208,7 +245,7 @@ public struct File {
     /// ```
     public static fn setPermissions(_ path: some PathLike, _ permissions: FilePermissions) throws(IoError) {
         if !Runtime.setPathPermissions(try path.filePath.given(), permissions.mode) {
-            throw IoError.lastFileError(Path.text(path.filePath))
+            throw .lastFileError(Path.text(path.filePath))
         }
     }
 
@@ -229,9 +266,52 @@ public struct File {
         try File.setTime(path.filePath, 1, time)
     }
 
+    /// When the file was made, set: on macOS and Windows. Linux keeps the
+    /// time and lets nothing set it: `.Unsupported` there.
+    ///
+    /// ```sable
+    /// let file = try! Temp.file()
+    /// #if os(linux)
+    /// #else
+    /// try! File.setCreated(file.path, UtcDateTime.fromUnix(1000000000))
+    /// assert((try! File.metadata(file.path)).created == UtcDateTime.fromUnix(1000000000))
+    /// #endif
+    /// ```
+    public static fn setCreated(_ path: some PathLike, _ time: UtcDateTime) throws(IoError) {
+        try File.setTime(path.filePath, 2, time)
+    }
+
+    /// The attributes of the file, or of what a link there leads to, set
+    /// (.NET's `File.SetAttributes`): those a file can be given — read-only,
+    /// hidden, system, archive, temporary, offline, not indexed — on
+    /// Windows. Elsewhere read-only takes away everyone's writing, or gives
+    /// the owner it back; hidden is the Finder's flag on macOS; the rest
+    /// are not kept, as a name is what hides a file on Linux.
+    ///
+    /// ```sable
+    /// let file = try! Temp.file()
+    /// try! File.setAttributes(file.path, .readOnly)
+    /// assert((try! File.metadata(file.path)).attributes.contains(.readOnly))
+    /// try! File.setAttributes(file.path, .empty)
+    /// assert(!(try! File.metadata(file.path)).permissions.isReadOnly)
+    /// ```
+    public static fn setAttributes(_ path: some PathLike, _ attributes: FileAttributes) throws(IoError) {
+        let file = path.filePath
+        let name = try file.given()
+        let set = withBytes(name) { at, count in
+            unsafe {
+                return setPathAttributes(at.address, count, attributes.bits)
+            }
+        }
+
+        if !set {
+            throw .lastFileError(Path.text(file))
+        }
+    }
+
     static fn setTime(_ path: FilePath, _ which: Int, _ time: UtcDateTime) throws(IoError) {
         if !Runtime.setPathTime(try path.given(), which, time.secondsSinceEpoch, time.nanosecond) {
-            throw IoError.lastFileError(Path.text(path))
+            throw .lastFileError(Path.text(path))
         }
     }
 
@@ -256,7 +336,7 @@ public struct File {
         let from = link.parent ?? FilePath("")
         let directory = Directory.exists(from.isEmpty ? to : from.appending(to))
         if !Runtime.linkPath(try to.given(), try link.named(), directory ? 2 : 1) {
-            throw IoError.lastFileError(Path.text(link))
+            throw .lastFileError(Path.text(link))
         }
     }
 
@@ -264,7 +344,7 @@ public struct File {
     /// there until the last is removed.
     public static fn createHardLink<Link: PathLike, Target: PathLike>(at path: Link, to target: Target) throws(IoError) {
         if !Runtime.linkPath(try target.filePath.given(), try path.filePath.named(), 0) {
-            throw IoError.lastFileError(Path.text(path.filePath))
+            throw .lastFileError(Path.text(path.filePath))
         }
     }
 
@@ -274,7 +354,7 @@ public struct File {
     public static fn readLink(_ path: some PathLike) throws(IoError) -> FilePath {
         let target = Runtime.readLink(try path.filePath.named())
         if target.isEmpty {
-            throw IoError.lastFileError(Path.text(path.filePath))
+            throw .lastFileError(Path.text(path.filePath))
         }
 
         return FilePath(bytes: target)
@@ -291,7 +371,12 @@ public struct File {
     /// `Directory.remove`.
     public static fn remove(_ path: some PathLike) throws(IoError) {
         if !Runtime.removePath(try path.filePath.named(), false) {
-            throw IoError.lastFileError(Path.text(path.filePath))
+            throw .lastFileError(Path.text(path.filePath))
         }
     }
 }
+
+// The runtime's sable_fs_set_attributes (runtime/fs.c): the path's bytes
+// passed by their address and count.
+@builtin("fs_set_attributes")
+unsafe fn setPathAttributes(_ path: Int, _ length: Int, _ attributes: Int) -> Bool

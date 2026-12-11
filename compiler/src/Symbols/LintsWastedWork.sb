@@ -1,0 +1,849 @@
+module Compiler.Symbols
+
+// The lints of wasted work and repeats (#794): a count compared with zero,
+// 'filter' then 'first', 'last', 'count' or 'isEmpty', 'sorted()' then
+// 'first' or 'last', 'map' then 'joined()', the same operand twice, the
+// same condition twice in an 'if' chain, the same key twice in a
+// dictionary literal, 'x ?? none', 'if let _ = x' and an 'enumerated()'
+// whose offset is dropped; and, off by default, the force unwrap, 'try!'
+// and 'as!'. Each names a call of Sable.Core only where the replacement is
+// Sable.Core's too and means the same.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What the lints of wasted work share: which Sable.Core member a call or
+/// a property is, the text a fix writes, and whether an expression gives
+/// the same value each time it is worked out.
+struct WastedWork {
+    /// Every node of a body, the body's own first.
+    static fn each(_ node: BoundNode, _ visit: (BoundNode) -> Void) {
+        visit(node)
+        for child in node.children {
+            WastedWork.each(child, visit)
+        }
+    }
+
+    /// An expression without the conversions that change nothing.
+    static fn stripped(_ expression: BoundExpression) -> BoundExpression {
+        var at = expression
+        while let conversion = at as? BoundConversion, conversion.conversionKind == .Identity {
+            at = conversion.operand
+        }
+
+        return at
+    }
+
+    /// Whether a function or property is Sable.Core's, declared on the
+    /// type named or an extension of it.
+    static fn isCoreMember(_ symbol: Symbol, of owner: String) -> Bool {
+        var container = symbol.containingSymbol
+        if let extended = container as? ExtensionSymbol {
+            container = extended.extendedType
+        }
+
+        guard let type = container as? NamedTypeSymbol, type.name == owner else {
+            return false
+        }
+
+        var around = type.containingSymbol
+        while let at = around, !(at is ModuleSymbol) {
+            around = at.containingSymbol
+        }
+
+        guard let unit = around else {
+            return false
+        }
+
+        return unit.name == "Sable.Core"
+    }
+
+    /// A call of Sequence's own member of that name and that many
+    /// arguments, as Sable.Core declares it.
+    static fn sequenceCall(_ expression: BoundExpression, _ name: String, arguments: Int) -> BoundCall? {
+        guard let call = WastedWork.stripped(expression) as? BoundCall, call.function.name == name, call.arguments.count == arguments,
+            WastedWork.isCoreMember(call.function, of: "Sequence") else {
+            return none
+        }
+
+        return call
+    }
+
+    /// A property read through '.', 'xs.first', or on 'self' by its bare
+    /// name: none for '?.', whose result is another optional.
+    static fn property(_ node: BoundNode, _ name: String) -> BoundFieldAccess? {
+        guard let access = node as? BoundFieldAccess, access.field.name == name, !access.field.isStatic, access.receiver != none else {
+            return none
+        }
+
+        if let member = MemberAccessExpressionSyntax.cast(access.syntax) {
+            return member.operatorToken.text == "." ? access : none
+        }
+
+        return IdentifierNameSyntax.cast(access.syntax) != none ? access : none
+    }
+
+    /// The name a member is read or called by: 'first' of 'xs.first',
+    /// 'filter' of 'xs.filter { … }'.
+    static fn nameOf(_ node: SyntaxNode) -> SyntaxNode? {
+        if let member = MemberAccessExpressionSyntax.cast(node) {
+            return member.operatorToken.text == "." ? member.name.node : none
+        }
+
+        if IdentifierNameSyntax.cast(node) != none {
+            return node
+        }
+
+        if let invocation = InvocationExpressionSyntax.cast(node), invocation.questionToken == none {
+            return WastedWork.nameOf(invocation.expression.node)
+        }
+
+        return none
+    }
+
+    /// The edits that make the call 'r.old(f)' or 'r.old { f }', and what
+    /// follows it up to 'end', 'r.new(label: f)'. None for a call of another
+    /// shape.
+    static fn relabel(_ call: SyntaxNode, _ name: String, _ label: String, through end: Int) -> TextChange[>..]? {
+        guard let invocation = InvocationExpressionSyntax.cast(call), invocation.questionToken == none, invocation.labeledClosures.isEmpty,
+            let old = WastedWork.nameOf(call) else {
+            return none
+        }
+
+        var changes: TextChange[>..] = [TextChange(old.span, name)]
+        if let closure = invocation.trailingClosure {
+            if invocation.argumentList != none {
+                return none
+            }
+
+            changes.append(TextChange(TextSpan(from: old.span.end, to: closure.node.span.start), "(\(label): "))
+            changes.append(TextChange(TextSpan(from: closure.node.span.end, to: end), ")"))
+            return changes
+        }
+
+        guard let list = invocation.argumentList, list.arguments.count == 1, list.arguments[0].nameToken == none else {
+            return none
+        }
+
+        changes.append(TextChange(TextSpan(start: list.arguments[0].node.span.start, length: 0), "\(label): "))
+        if list.closeToken.span.end < end {
+            changes.append(TextChange(TextSpan(from: list.closeToken.span.end, to: end), ""))
+        }
+
+        return changes
+    }
+
+    /// The text of an expression with its whitespace taken out, which two
+    /// expressions written alike share.
+    static fn words(_ text: String) -> String {
+        return text.replacing(" ", with: "").replacing("\t", with: "").replacing("\r", with: "").replacing("\n", with: "")
+    }
+
+    /// An expression that gives the same value each time it is worked out,
+    /// while nothing between changes what it reads: locals, parameters,
+    /// 'self', literals, properties and elements of those, put together by
+    /// the built-in operators, and the calls of a value's methods that do
+    /// not change it. A call through an object, or of a free function, may
+    /// give something else each time.
+    static fn isStable(_ expression: BoundExpression) -> Bool {
+        if expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundLiteral || expression is BoundSelfAccess
+            || expression is BoundTypeExpression {
+            return true
+        }
+
+        if let field = expression as? BoundFieldAccess {
+            guard let receiver = field.receiver else {
+                return !field.field.isComputed
+            }
+
+            return WastedWork.isStable(receiver)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return WastedWork.isStable(element.receiver)
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            return index.subscriptFunction == none && WastedWork.isStable(index.receiver) && index.indices.allSatisfy({ WastedWork.isStable($0) })
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return binary.method == none && WastedWork.isStable(binary.left) && WastedWork.isStable(binary.right)
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            let kind = unary.operatorKind
+            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && WastedWork.isStable(unary.operand)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            return WastedWork.isStable(conversion.operand)
+        }
+
+        if let test = expression as? BoundTypeTest {
+            return WastedWork.isStable(test.operand)
+        }
+
+        if let binding = expression as? BoundConditionBinding {
+            return WastedWork.isStable(binding.source)
+        }
+
+        if let call = expression as? BoundCall {
+            guard let receiver = call.receiver, !receiver.type.isReferenceType, !call.function.isMutating, !call.function.isAsync, !call.function.isStatic else {
+                return false
+            }
+
+            return WastedWork.isStable(receiver) && call.arguments.allSatisfy({ WastedWork.isStable($0) })
+        }
+
+        return false
+    }
+
+    /// The line a position is on, from 1.
+    static fn lineOf(_ context: LintContext, _ position: Int) -> Int {
+        return SourceLines(context.tree.tree.text.text).linePosition(position).line
+    }
+}
+
+/// 'empty_count': 'x.count == 0', 'x.count > 0' and the like, where 'x'
+/// has an 'isEmpty' that says the same: 'x.isEmpty', '!x.isEmpty'.
+///
+/// A sequence's count may walk all of it, where 'isEmpty' looks at the
+/// start. Only a count compared with 0 (or 1, as '< 1' and '>= 1') is
+/// reported, of a type whose 'count' is declared beside an 'isEmpty', or
+/// that is a Collection; not inside an 'isEmpty' itself, which may be
+/// written so.
+final class EmptyCountLint: Lint {
+    init() { }
+
+    public override var name: String => "empty_count"
+    public override var code: ErrorCode => .LNT_EmptyCount
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a count compared with zero, as 'x.count == 0', where 'x.isEmpty' says the same"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            if EmptyCountLint.insideIsEmpty(context, body.declaration) {
+                continue
+            }
+
+            WastedWork.each(body.body, { node in EmptyCountLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let binary = node as? BoundBinaryOperator, binary.method == none, BinaryExpressionSyntax.cast(binary.syntax) != none,
+            let found = EmptyCountLint.comparison(binary, "count"), EmptyCountLint.hasIsEmpty(context, found.access) else {
+            return
+        }
+
+        let access = found.access
+        let empty = found.empty
+
+        // 'xs.filter { … }.count > 0' is 'filter_count''s.
+        if let receiver = access.receiver, WastedWork.sequenceCall(receiver, "filter", arguments: 1) != none {
+            return
+        }
+
+        guard let name = WastedWork.nameOf(access.syntax) else {
+            return
+        }
+
+        let accessText = access.syntax.text.trimmed()
+        let replacement = accessText.slice(from: 0, to: accessText.count - 5) + "isEmpty"
+        let written = empty ? replacement : "!" + replacement
+        var changes: TextChange[>..] = []
+        if binary.syntax.span.start < access.syntax.span.start || !empty {
+            changes.append(TextChange(TextSpan(from: binary.syntax.span.start, to: access.syntax.span.start), empty ? "" : "!"))
+        }
+
+        changes.append(TextChange(name.span, "isEmpty"))
+        if access.syntax.span.end < binary.syntax.span.end {
+            changes.append(TextChange(TextSpan(from: access.syntax.span.end, to: binary.syntax.span.end), ""))
+        }
+
+        context.report(binary.syntax, "'\(binary.syntax.text.trimmed())' asks the count only to compare it with zero; '\(written)' says the same without counting",
+            LintContext.fix("Use '\(written)'", changes))
+    }
+
+    /// A property of that name compared with zero: the property, and whether
+    /// the comparison is true when it is zero. '== 0', '!= 0', '> 0',
+    /// '< 1', '>= 1', '<= 0' and the same the other way round.
+    static fn comparison(_ binary: BoundBinaryOperator, _ name: String) -> (access: BoundFieldAccess, empty: Bool)? {
+        var kind = binary.operatorKind
+        var left = WastedWork.stripped(binary.left)
+        var right = WastedWork.stripped(binary.right)
+        if WastedWork.property(left, name) == none {
+            let swapped = left
+            left = right
+            right = swapped
+            kind = match kind {
+                case .LessThan           => .GreaterThan
+                case .GreaterThan        => .LessThan
+                case .LessThanOrEqual    => .GreaterThanOrEqual
+                case .GreaterThanOrEqual => .LessThanOrEqual
+                default                  => kind
+            }
+        }
+
+        guard let access = WastedWork.property(left, name), let literal = right as? BoundLiteral, literal.value != none else {
+            return none
+        }
+
+        let value = literal.syntax.text.trimmed()
+        if value == "0" && (kind == .Equal || kind == .LessThanOrEqual) || value == "1" && kind == .LessThan {
+            return (access: access, empty: true)
+        }
+
+        if value == "0" && (kind == .NotEqual || kind == .GreaterThan) || value == "1" && kind == .GreaterThanOrEqual {
+            return (access: access, empty: false)
+        }
+
+        return none
+    }
+
+    /// Whether the count's type has an 'isEmpty' beside it: declared with
+    /// the 'count', or the type's a Collection.
+    static fn hasIsEmpty(_ context: LintContext, _ access: BoundFieldAccess) -> Bool {
+        let core = context.compilation.core
+        guard access.field.type.equals(core.int), let receiver = access.receiver else {
+            return false
+        }
+
+        var owner = access.field.containingSymbol
+        if let extended = owner as? ExtensionSymbol {
+            owner = extended.extendedType
+        }
+
+        if let type = owner as? NamedTypeSymbol {
+            for member in type.members(named: "isEmpty") {
+                if let field = member as? FieldSymbol, !field.isStatic, field.type.equals(core.bool) {
+                    return true
+                }
+            }
+        }
+
+        guard let collection = core.collection else {
+            return false
+        }
+
+        return Conversions.satisfies(receiver.type, collection)
+    }
+
+    /// Whether a body is that of an 'isEmpty', which may well be written as
+    /// its count compared with zero.
+    static fn insideIsEmpty(_ context: LintContext, _ declaration: SyntaxNode) -> Bool {
+        var at: SyntaxNode? = declaration
+        while let node = at {
+            if DeclarationSyntax.cast(node) != none, let symbol = context.compilation.getDeclaredSymbol(node), symbol.name == "isEmpty" {
+                return true
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+}
+
+/// 'filter_first': 'xs.filter { p }.first' and '.last', which make an
+/// array of every match to keep one: 'xs.first(where: p)',
+/// 'xs.last(where: p)'.
+///
+/// Only Sequence's own 'filter' is looked at; the predicate is then called
+/// until the first match rather than for every element, which is the
+/// point.
+final class FilterFirstLint: Lint {
+    init() { }
+
+    public override var name: String => "filter_first"
+    public override var code: ErrorCode => .LNT_FilterFirst
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'xs.filter { p }.first' or '.last', which makes an array of every match; 'xs.first(where: p)' or 'xs.last(where: p)'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in FilterFirstLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        for (property, replacement) in [("first", "first"), ("last", "last")] {
+            guard let access = WastedWork.property(node, property), let receiver = access.receiver,
+                let filter = WastedWork.sequenceCall(receiver, "filter", arguments: 1) else {
+                continue
+            }
+
+            let message = "'filter' makes an array of every match to read its \(property); '\(replacement)(where:)' finds the one without it"
+            if let changes = WastedWork.relabel(filter.syntax, replacement, "where", through: access.syntax.span.end) {
+                context.report(access.syntax, message, LintContext.fix("Use '\(replacement)(where:)'", changes))
+            } else {
+                context.report(access.syntax, message)
+            }
+        }
+    }
+}
+
+/// 'filter_count': 'xs.filter { p }.count > 0' and '!xs.filter { p
+/// }.isEmpty', which make an array of every match to ask whether there is
+/// one: 'xs.contains(where: p)'; and their negations, '!xs.contains(where:
+/// p)'.
+final class FilterCountLint: Lint {
+    init() { }
+
+    public override var name: String => "filter_count"
+    public override var code: ErrorCode => .LNT_FilterCount
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'xs.filter { p }.count > 0' or '.isEmpty', which makes an array of every match; 'xs.contains(where: p)'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in FilterCountLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        // 'filter { … }.count' compared with zero.
+        if let binary = node as? BoundBinaryOperator, binary.method == none, BinaryExpressionSyntax.cast(binary.syntax) != none,
+            let found = EmptyCountLint.comparison(binary, "count"), let receiver = found.access.receiver,
+            let filter = WastedWork.sequenceCall(receiver, "filter", arguments: 1) {
+            FilterCountLint.report(context, binary.syntax, found.access.syntax, filter, negated: found.empty)
+            return
+        }
+
+        // 'filter { … }.isEmpty', and '!' of it.
+        guard let access = WastedWork.property(node, "isEmpty"), let receiver = access.receiver,
+            let filter = WastedWork.sequenceCall(receiver, "filter", arguments: 1) else {
+            return
+        }
+
+        if let parent = access.syntax.parent, let not = PrefixUnaryExpressionSyntax.cast(parent), not.operatorToken.text == "!" {
+            FilterCountLint.report(context, parent, access.syntax, filter, negated: false)
+            return
+        }
+
+        FilterCountLint.report(context, access.syntax, access.syntax, filter, negated: true)
+    }
+
+    /// Reports 'whole', of which 'access' reads the filtered array's
+    /// property, with the edits that make it a 'contains(where:)'.
+    static fn report(_ context: LintContext, _ whole: SyntaxNode, _ access: SyntaxNode, _ filter: BoundCall, negated: Bool) {
+        let written = negated ? "!contains(where:)" : "contains(where:)"
+        let message = "'filter' makes an array of every match to ask whether there is one; '\(written)' stops at the first"
+        guard var changes = WastedWork.relabel(filter.syntax, "contains", "where", through: whole.span.end) else {
+            context.report(whole, message)
+            return
+        }
+
+        if whole.span.start < access.span.start || negated {
+            changes.insert(TextChange(TextSpan(from: whole.span.start, to: access.span.start), negated ? "!" : ""), at: 0)
+        }
+
+        context.report(whole, message, LintContext.fix("Use '\(written)'", changes))
+    }
+}
+
+/// 'sorted_first': 'xs.sorted().first' and '.last', which sort every
+/// element to keep one: 'xs.min()', 'xs.max()'.
+///
+/// The sort is stable, and 'min()' keeps the first of equal least elements
+/// and 'max()' the last of equal greatest ones, so they give the same
+/// element. Not reported where the elements are floating-point, whose NaN
+/// orders neither way, or a type parameter, which may be one.
+final class SortedFirstLint: Lint {
+    init() { }
+
+    public override var name: String => "sorted_first"
+    public override var code: ErrorCode => .LNT_SortedFirst
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'xs.sorted().first' or '.last', which sorts every element to keep one; 'xs.min()' or 'xs.max()'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in SortedFirstLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        for (property, replacement) in [("first", "min"), ("last", "max")] {
+            guard let access = WastedWork.property(node, property), let receiver = access.receiver,
+                let sorted = WastedWork.sequenceCall(receiver, "sorted", arguments: 0), let optional = access.type as? OptionalTypeSymbol else {
+                continue
+            }
+
+            let element = optional.underlyingType
+            let core = context.compilation.core
+            if element is TypeParameterSymbol || element is DependentMemberTypeSymbol || (core.isNumeric(element) && !core.isInteger(element)) {
+                continue
+            }
+
+            let message = "'sorted()' sorts every element to read the \(property); '\(replacement)()' finds it in one pass"
+            guard let name = WastedWork.nameOf(sorted.syntax) else {
+                context.report(access.syntax, message)
+                continue
+            }
+
+            context.report(access.syntax, message, LintContext.fix("Use '\(replacement)()'", [TextChange(TextSpan(from: name.span.start, to: access.syntax.span.end), "\(replacement)()")]))
+        }
+    }
+}
+
+/// 'map_joined': 'xs.map { f }.joined()', which makes an array of arrays
+/// to join: 'xs.flatMap { f }' makes the one array.
+final class MapJoinedLint: Lint {
+    init() { }
+
+    public override var name: String => "map_joined"
+    public override var code: ErrorCode => .LNT_MapJoined
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'xs.map { f }.joined()', which makes an array of arrays to join; 'xs.flatMap { f }'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in MapJoinedLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let joined = node as? BoundCall, joined.function.name == "joined", joined.arguments.isEmpty, WastedWork.isCoreMember(joined.function, of: "Sequence"),
+            let receiver = joined.receiver, let map = WastedWork.sequenceCall(receiver, "map", arguments: 1) else {
+            return
+        }
+
+        let message = "'map' makes an array of arrays that 'joined()' copies into one; 'flatMap' makes the one array"
+        guard let name = WastedWork.nameOf(map.syntax), InvocationExpressionSyntax.cast(joined.syntax) != none else {
+            context.report(joined.syntax, message)
+            return
+        }
+
+        context.report(joined.syntax, message,
+            LintContext.fix("Use 'flatMap'", [TextChange(name.span, "flatMap"), TextChange(TextSpan(from: map.syntax.span.end, to: joined.syntax.span.end), "")]))
+    }
+}
+
+/// 'identical_operands': the same operand on both sides of a comparison,
+/// '&&', '||', '-' or '^': 'a == a' is always true, 'x - x' always zero.
+/// Usually another operand was meant.
+///
+/// Only an operand that gives the same value each time, and is no literal,
+/// is looked at, and only the built-in operators: a type's own '==' may be what a test of it
+/// asks. A floating-point comparison is left alone, as 'x != x' is how a
+/// NaN is found; so is one of a type parameter, which may be a float.
+final class IdenticalOperandsLint: Lint {
+    init() { }
+
+    public override var name: String => "identical_operands"
+    public override var code: ErrorCode => .LNT_IdenticalOperands
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "the same operand on both sides of a comparison, '&&', '||', '-' or '^', as 'a == a'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in IdenticalOperandsLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let binary = node as? BoundBinaryOperator, binary.method == none, let syntax = BinaryExpressionSyntax.cast(binary.syntax) else {
+            return
+        }
+
+        let kind = binary.operatorKind
+        let logical = kind == .LogicalAnd || kind == .LogicalOr
+        let comparison = kind == .Equal || kind == .NotEqual || kind == .LessThan || kind == .LessThanOrEqual || kind == .GreaterThan || kind == .GreaterThanOrEqual
+            || kind == .ReferenceEqual || kind == .ReferenceNotEqual
+        let arithmetic = kind == .Subtract || kind == .ExclusiveOr
+        if !logical && !comparison && !arithmetic {
+            return
+        }
+
+        let core = context.compilation.core
+        let operandType = WastedWork.stripped(binary.left).type
+        if !logical && (operandType is TypeParameterSymbol || operandType is DependentMemberTypeSymbol || (core.isNumeric(operandType) && !core.isInteger(operandType))) {
+            return
+        }
+
+        // Numbers written out, '2 - 2', are as meant: nothing else is there
+        // to have been meant.
+        if WastedWork.stripped(binary.left) is BoundLiteral {
+            return
+        }
+
+        let left = WastedWork.words(syntax.left.node.text)
+        if left.isEmpty || left != WastedWork.words(syntax.right.node.text) || !WastedWork.isStable(binary.left) || !WastedWork.isStable(binary.right) {
+            return
+        }
+
+        context.report(binary.syntax, "both sides of '\(syntax.operatorToken.text)' are '\(syntax.left.node.text.trimmed())'; was another operand meant?")
+    }
+}
+
+/// 'duplicate_condition': a condition of an 'if' chain repeated in an
+/// 'else if' after it, whose branch can then never run.
+///
+/// Only a condition that gives the same value each time it is worked out
+/// is looked at, written the same, whitespace aside.
+final class DuplicateConditionLint: Lint {
+    init() { }
+
+    public override var name: String => "duplicate_condition"
+    public override var code: ErrorCode => .LNT_DuplicateCondition
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "an 'else if' whose condition an 'if' before it in the chain has already, so its branch never runs"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in DuplicateConditionLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let first = node as? BoundIf, IfStatementSyntax.cast(first.syntax) != none, !DuplicateConditionLint.isElseIf(first) else {
+            return
+        }
+
+        var chain: (bound: BoundIf, conditions: SyntaxNode, words: String)[>..] = []
+        var at: BoundIf? = first
+        while let current = at {
+            if let statement = IfStatementSyntax.cast(current.syntax), let conditions = statement.conditions.node {
+                chain.append((bound: current, conditions: conditions, words: WastedWork.words(conditions.text)))
+            }
+
+            at = DuplicateConditionLint.elseIf(current)
+        }
+
+        for i in 1..<chain.count.max(other: 1) {
+            for j in 0..<i {
+                if chain[i].words == chain[j].words && WastedWork.isStable(chain[j].bound.condition) {
+                    let line = WastedWork.lineOf(context, chain[j].conditions.span.start)
+                    context.report(chain[i].conditions, "'\(chain[i].conditions.text.trimmed())' is the condition of the 'if' on line \(line) too, so this branch never runs")
+                    break
+                }
+            }
+        }
+    }
+
+    /// Whether an 'if' is the 'else if' of another.
+    static fn isElseIf(_ statement: BoundIf) -> Bool {
+        guard let parent = statement.syntax.parent else {
+            return false
+        }
+
+        return ElseClauseSyntax.cast(parent) != none
+    }
+
+    /// The 'if' of an 'else if' after this one.
+    static fn elseIf(_ statement: BoundIf) -> BoundIf? {
+        var at = statement.alternative
+        while let current = at {
+            if let next = current as? BoundIf {
+                return DuplicateConditionLint.isElseIf(next) ? next : none
+            }
+
+            guard let block = current as? BoundBlock, block.statements.count == 1 else {
+                return none
+            }
+
+            at = block.statements[0]
+        }
+
+        return none
+    }
+}
+
+/// 'duplicate_key': a key given twice in a dictionary literal, where the
+/// later value replaces the earlier: one of them was likely meant to be
+/// another key.
+final class DuplicateKeyLint: Lint {
+    init() { }
+
+    public override var name: String => "duplicate_key"
+    public override var code: ErrorCode => .LNT_DuplicateKey
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a key given twice in a dictionary literal, where the later value replaces the earlier"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in DuplicateKeyLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let dictionary = node as? BoundDictionary, DictionaryExpressionSyntax.cast(dictionary.syntax) != none else {
+            return
+        }
+
+        var seen: Dictionary<String, Int> = [:]
+        for entry in dictionary.entries {
+            let key = WastedWork.words(entry.key.syntax.text)
+            if key.isEmpty || !WastedWork.isStable(entry.key) {
+                continue
+            }
+
+            if let earlier = seen[key] {
+                context.report(entry.key.syntax, "the key '\(entry.key.syntax.text.trimmed())' is given on line \(WastedWork.lineOf(context, earlier)) already; this value replaces that one")
+            } else {
+                seen[key] = entry.key.syntax.span.start
+            }
+        }
+    }
+}
+
+/// 'none_coalescing': 'x ?? none', which is 'x'.
+final class NoneCoalescingLint: Lint {
+    init() { }
+
+    public override var name: String => "none_coalescing"
+    public override var code: ErrorCode => .LNT_NoneCoalescing
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'x ?? none', which is 'x'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in NoneCoalescingLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let binary = node as? BoundBinaryOperator, binary.operatorKind == .Coalesce, let syntax = BinaryExpressionSyntax.cast(binary.syntax),
+            let literal = WastedWork.stripped(binary.right) as? BoundLiteral, literal.value == none, syntax.right.node.text.trimmed() == "none",
+            !(binary.left is BoundConversion), binary.left.type.equals(binary.type) else {
+            return
+        }
+
+        let left = syntax.left.node.text.trimmed()
+        context.report(binary.syntax, "'?? none' gives what '\(left)' is already; write '\(left)'",
+            LintContext.fix("Remove '?? none'", [TextChange(TextSpan(from: syntax.left.node.span.end, to: syntax.node.span.end), "")]))
+    }
+}
+
+/// 'wildcard_binding': 'if let _ = x', which binds nothing to ask
+/// whether 'x' has a value: 'x != none'.
+final class WildcardBindingLint: Lint {
+    init() { }
+
+    public override var name: String => "wildcard_binding"
+    public override var code: ErrorCode => .LNT_WildcardBinding
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'if let _ = x', which binds nothing; 'x != none'"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            guard let condition = OptionalBindingConditionSyntax.cast(node) else {
+                continue
+            }
+
+            let declarator = condition.declarator
+            guard WildcardPatternSyntax.cast(declarator.pattern.node) != none, declarator.typeAnnotation == none, let initializer = declarator.initializer else {
+                continue
+            }
+
+            let value = initializer.value.node
+            let text = value.text.trimmed()
+            let simple = IdentifierNameSyntax.cast(value) != none || MemberAccessExpressionSyntax.cast(value) != none || InvocationExpressionSyntax.cast(value) != none
+                || ElementAccessExpressionSyntax.cast(value) != none || ParenthesizedExpressionSyntax.cast(value) != none || SelfExpressionSyntax.cast(value) != none
+            let written = simple ? "\(text) != none" : "(\(text)) != none"
+            var changes: TextChange[>..] = []
+            if simple {
+                changes.append(TextChange(TextSpan(from: condition.node.span.start, to: value.span.start), ""))
+                changes.append(TextChange(TextSpan(start: value.span.end, length: 0), " != none"))
+            } else {
+                changes.append(TextChange(TextSpan(from: condition.node.span.start, to: value.span.start), "("))
+                changes.append(TextChange(TextSpan(start: value.span.end, length: 0), ") != none"))
+            }
+
+            context.report(condition.node, "'\(condition.letOrVarKeyword.text) _ =' binds nothing; '\(written)' asks the same", LintContext.fix("Use '!= none'", changes))
+        }
+    }
+}
+
+/// 'unused_enumerated': 'for (_, v) in xs.enumerated()', which counts
+/// offsets nobody reads: 'for v in xs'.
+final class UnusedEnumeratedLint: Lint {
+    init() { }
+
+    public override var name: String => "unused_enumerated"
+    public override var code: ErrorCode => .LNT_UnusedEnumerated
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "'for (_, v) in xs.enumerated()', whose offset nobody reads; 'for v in xs'"
+
+    public override fn check(_ context: LintContext) {
+        for body in context.bodies {
+            WastedWork.each(body.body, { node in UnusedEnumeratedLint.visit(context, node) })
+        }
+    }
+
+    static fn visit(_ context: LintContext, _ node: BoundNode) {
+        guard let call = node as? BoundCall, WastedWork.sequenceCall(call, "enumerated", arguments: 0) != none, let parent = call.syntax.parent, let loop = ForStatementSyntax.cast(parent), loop.sequence.node == call.syntax, loop.awaitKeyword == none,
+            let tuple = TuplePatternSyntax.cast(loop.pattern.node), tuple.elements.count == 2, WildcardPatternSyntax.cast(tuple.elements[0].node) != none,
+            let invocation = InvocationExpressionSyntax.cast(call.syntax) else {
+            return
+        }
+
+        let element = tuple.elements[1].node.text.trimmed()
+        var changes: TextChange[>..] = [TextChange(tuple.node.span, element)]
+        if let member = MemberAccessExpressionSyntax.cast(invocation.expression.node) {
+            changes.append(TextChange(TextSpan(from: member.expression.node.span.end, to: invocation.node.span.end), ""))
+        } else {
+            changes.append(TextChange(invocation.node.span, "self"))
+        }
+
+        context.report(tuple.node, "the offset 'enumerated()' counts is never read; go through the elements themselves", LintContext.fix("Drop 'enumerated()'", changes))
+    }
+}
+
+/// 'force_unwrap', off by default: 'x!', which traps when 'x' is none.
+final class ForceUnwrapLint: Lint {
+    init() { }
+
+    public override var name: String => "force_unwrap"
+    public override var code: ErrorCode => .LNT_ForceUnwrap
+    public override var defaultLevel: LintLevel => .Allow
+    public override var description: String => "'x!', which traps when 'x' is none"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            if let unwrap = PostfixUnaryExpressionSyntax.cast(node), unwrap.operatorToken.text == "!" {
+                context.report(node, "'\(node.text.trimmed())' traps when '\(unwrap.operand.node.text.trimmed())' is none; unwrap it with 'if let', 'guard let' or '??'")
+            }
+        }
+    }
+}
+
+/// 'force_try', off by default: 'try!', which traps when the call throws.
+final class ForceTryLint: Lint {
+    init() { }
+
+    public override var name: String => "force_try"
+    public override var code: ErrorCode => .LNT_ForceTry
+    public override var defaultLevel: LintLevel => .Allow
+    public override var description: String => "'try!', which traps when what it calls throws"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            if let attempt = TryExpressionSyntax.cast(node), let bang = attempt.questionOrBangToken, bang.text == "!" {
+                context.report(node, "'try!' traps when '\(attempt.expression.node.text.trimmed())' throws; handle the error, or pass it on with 'try'")
+            }
+        }
+    }
+}
+
+/// 'force_cast', off by default: 'as!', which traps when the value is not
+/// of the type.
+final class ForceCastLint: Lint {
+    init() { }
+
+    public override var name: String => "force_cast"
+    public override var code: ErrorCode => .LNT_ForceCast
+    public override var defaultLevel: LintLevel => .Allow
+    public override var description: String => "'x as! T', which traps when 'x' is not a 'T'"
+
+    public override fn check(_ context: LintContext) {
+        for node in context.tree.root.descendantNodes() {
+            if let cast = CastExpressionSyntax.cast(node), let bang = cast.questionOrBangToken, bang.text == "!" {
+                context.report(node, "'as!' traps when '\(cast.expression.node.text.trimmed())' is not of type '\(cast.type.node.text.trimmed())'; test it with 'as?'")
+            }
+        }
+    }
+}

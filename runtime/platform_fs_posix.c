@@ -5,6 +5,13 @@
 
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/mount.h>
+#elif !defined(__wasi__)
+#include <sys/statvfs.h>
 #endif
 
 #ifndef O_CLOEXEC
@@ -28,7 +35,21 @@ static void metadata_of(const struct stat *info, FileMetadata *metadata) {
     metadata->permissions = info->st_mode & 07777;
     metadata->has_created = 0;
     metadata->created[0] = metadata->created[1] = 0;
+    metadata->attributes = 0;
+    metadata->inode = (int64_t)info->st_ino;
+    metadata->device = (int64_t)info->st_dev;
+    metadata->links = (int64_t)info->st_nlink;
+    metadata->has_identity = 1;
+#if defined(__wasi__)
+    // No user owns a file WASI shows.
+    metadata->uid = metadata->gid = metadata->has_owner = 0;
+#else
+    metadata->uid = (int64_t)info->st_uid;
+    metadata->gid = (int64_t)info->st_gid;
+    metadata->has_owner = 1;
+#endif
 #if defined(__APPLE__)
+    metadata->attributes = (info->st_flags & UF_HIDDEN) ? FILE_ATTRIBUTES_HIDDEN : 0;
     metadata->modified[0] = info->st_mtimespec.tv_sec;
     metadata->modified[1] = info->st_mtimespec.tv_nsec;
     metadata->accessed[0] = info->st_atimespec.tv_sec;
@@ -66,6 +87,14 @@ static int statx_metadata(int fd, const char *name, int flags, FileMetadata *met
     metadata->has_created = (info.stx_mask & STATX_BTIME) != 0;
     metadata->created[0] = metadata->has_created ? info.stx_btime.tv_sec : 0;
     metadata->created[1] = metadata->has_created ? info.stx_btime.tv_nsec : 0;
+    metadata->attributes = 0;
+    metadata->inode = (int64_t)info.stx_ino;
+    metadata->device = (int64_t)makedev(info.stx_dev_major, info.stx_dev_minor);
+    metadata->links = (int64_t)info.stx_nlink;
+    metadata->has_identity = 1;
+    metadata->uid = (int64_t)info.stx_uid;
+    metadata->gid = (int64_t)info.stx_gid;
+    metadata->has_owner = 1;
     return 1;
 }
 #endif
@@ -132,6 +161,28 @@ static bool fs_set_permissions(const char *name, int permissions, FileError *err
 }
 
 static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t nanoseconds, FileError *error) {
+    if (which == FILE_TIME_CREATED) {
+#if defined(__APPLE__)
+        // setattrlist's ATTR_CMN_CRTIME: the time as a timespec alone.
+        struct attrlist list = { 0 };
+        list.bitmapcount = ATTR_BIT_MAP_COUNT;
+        list.commonattr = ATTR_CMN_CRTIME;
+        struct timespec made = { (time_t)seconds, (long)nanoseconds };
+        if (setattrlist(name, &list, &made, sizeof made, 0) != 0) {
+            file_failed(error);
+            return false;
+        }
+
+        return true;
+#else
+        // Linux keeps when a file was made, and lets no call set it.
+        (void)name, (void)seconds, (void)nanoseconds;
+        error->kind = FILE_ERROR_UNSUPPORTED;
+        error->code = ENOTSUP;
+        return false;
+#endif
+    }
+
     struct timespec times[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
     struct timespec *set = &times[which == FILE_TIME_ACCESSED ? 0 : 1];
     set->tv_sec = (time_t)seconds;
@@ -142,6 +193,38 @@ static bool fs_set_time(const char *name, int which, int64_t seconds, int64_t na
     }
 
     return true;
+}
+
+static bool fs_set_attributes(const char *name, int64_t attributes, FileError *error) {
+#if defined(__wasi__)
+    (void)name, (void)attributes;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    error->code = ENOTSUP;
+    return false;
+#else
+    struct stat info;
+    if (stat(name, &info) != 0) {
+        file_failed(error);
+        return false;
+    }
+
+    // Read-only is no one's writing; taken away, the owner may write.
+    mode_t mode = info.st_mode & 07777;
+    bool read_only = (attributes & FILE_ATTRIBUTES_READ_ONLY) != 0;
+    mode_t wanted = read_only ? (mode & ~(mode_t)0222) : (mode & 0222) == 0 ? (mode | 0200) : mode;
+    if (wanted != mode && chmod(name, wanted) != 0) {
+        file_failed(error);
+        return false;
+    }
+#if defined(__APPLE__)
+    bool hidden = (attributes & FILE_ATTRIBUTES_HIDDEN) != 0;
+    if (hidden != ((info.st_flags & UF_HIDDEN) != 0) && chflags(name, hidden ? (info.st_flags | UF_HIDDEN) : (info.st_flags & ~(uint32_t)UF_HIDDEN)) != 0) {
+        file_failed(error);
+        return false;
+    }
+#endif
+    return true;
+#endif
 }
 
 static bool fs_make_directory(const char *name, int permissions, FileError *error) {
@@ -775,3 +858,218 @@ static char *directory_next(void *directory, int *kind, FileError *error) {
 static void directory_close(void *directory) {
     closedir(directory);
 }
+
+// ---- Drives --------------------------------------------------------------------
+
+#if defined(__wasi__)
+static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
+    (void)name, (void)space;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    return false;
+}
+
+static char *fs_drives(size_t *length, FileError *error) {
+    (void)length;
+    error->kind = FILE_ERROR_UNSUPPORTED;
+    return NULL;
+}
+#else
+// The root added to those of 'fs_drives', each ended by a NUL, unless it
+// is there already (a mount over another at one point).
+static void drives_add(char **roots, size_t *length, size_t *room, const char *root) {
+    size_t size = strlen(root) + 1;
+    for (size_t at = 0; at < *length; at += strlen(*roots + at) + 1) {
+        if (strcmp(*roots + at, root) == 0) {
+            return;
+        }
+    }
+
+    if (*length + size > *room) {
+        *room = (*length + size) * 2;
+        *roots = realloc(*roots, *room);
+        if (*roots == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    memcpy(*roots + *length, root, size);
+    *length += size;
+}
+
+static char *fs_copy(const char *text) {
+    char *copy = strdup(text);
+    if (copy == NULL) {
+        sable_trap("out of memory");
+    }
+    return copy;
+}
+
+// A drive's kind, by what its format says, as the system says it no other
+// way: a network's (or one not on this machine), a disc's, memory's (the
+// system's own, proc and the like, too); any other a fixed disk's.
+static int64_t drive_kind_of(const char *format, bool local) {
+    static const char *const network[] = { "nfs", "nfs4", "cifs", "smb3", "smbfs", "afpfs", "webdav", "ncpfs", "fuse.sshfs", "ceph", "glusterfs", "lustre" };
+    static const char *const optical[] = { "iso9660", "udf", "cd9660" };
+    static const char *const memory[] = { "tmpfs", "ramfs", "devtmpfs", "devfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2" };
+    for (size_t i = 0; i < sizeof network / sizeof network[0]; i++) {
+        if (strcmp(format, network[i]) == 0) {
+            return DRIVE_KIND_NETWORK;
+        }
+    }
+    for (size_t i = 0; i < sizeof optical / sizeof optical[0]; i++) {
+        if (strcmp(format, optical[i]) == 0) {
+            return DRIVE_KIND_OPTICAL;
+        }
+    }
+    for (size_t i = 0; i < sizeof memory / sizeof memory[0]; i++) {
+        if (strcmp(format, memory[i]) == 0) {
+            return DRIVE_KIND_RAM;
+        }
+    }
+    if (!local) {
+        return DRIVE_KIND_NETWORK;
+    }
+    return *format == '\0' ? DRIVE_KIND_UNKNOWN : DRIVE_KIND_FIXED;
+}
+
+#if defined(__APPLE__)
+static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
+    struct statfs info;
+    if (statfs(name, &info) != 0) {
+        file_failed(error);
+        return false;
+    }
+
+    space->total = (int64_t)info.f_blocks * (int64_t)info.f_bsize;
+    space->free = (int64_t)info.f_bfree * (int64_t)info.f_bsize;
+    space->available = (int64_t)info.f_bavail * (int64_t)info.f_bsize;
+    space->kind = drive_kind_of(info.f_fstypename, (info.f_flags & MNT_LOCAL) != 0);
+    space->root = fs_copy(info.f_mntonname);
+    space->format = fs_copy(info.f_fstypename);
+    return true;
+}
+
+static char *fs_drives(size_t *length, FileError *error) {
+    struct statfs *mounts = NULL;
+    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    if (count <= 0) {
+        file_failed(error);
+        return NULL;
+    }
+
+    char *roots = NULL;
+    size_t room = 0;
+    *length = 0;
+    for (int i = 0; i < count; i++) {
+        drives_add(&roots, length, &room, mounts[i].f_mntonname);
+    }
+
+    return roots;
+}
+#else
+// A field of a line of /proc/self/mounts, its octal escapes (a space is
+// "\040") made the bytes they stand for, in place: the next field.
+static char *mount_field(char *field) {
+    char *end = field;
+    while (*end != '\0' && *end != ' ' && *end != '\n') {
+        end++;
+    }
+    char *next = *end == '\0' ? end : end + 1;
+    *end = '\0';
+    char *to = field;
+    for (char *from = field; *from != '\0'; from++) {
+        if (from[0] == '\\' && from[1] >= '0' && from[1] <= '3' && from[2] >= '0' && from[2] <= '7' && from[3] >= '0' && from[3] <= '7') {
+            *to++ = (char)((from[1] - '0') * 64 + (from[2] - '0') * 8 + (from[3] - '0'));
+            from += 3;
+        } else {
+            *to++ = *from;
+        }
+    }
+    *to = '\0';
+    return next;
+}
+
+// Whether the mount point holds the path: is it, or a directory of it.
+static bool mount_holds(const char *point, const char *path) {
+    size_t length = strlen(point);
+    if (strncmp(point, path, length) != 0) {
+        return false;
+    }
+    return length == 1 || path[length] == '\0' || path[length] == '/';
+}
+
+static bool fs_space(const char *name, DriveSpace *space, FileError *error) {
+    struct statvfs info;
+    if (statvfs(name, &info) != 0) {
+        file_failed(error);
+        return false;
+    }
+
+    space->total = (int64_t)info.f_blocks * (int64_t)info.f_frsize;
+    space->free = (int64_t)info.f_bfree * (int64_t)info.f_frsize;
+    space->available = (int64_t)info.f_bavail * (int64_t)info.f_frsize;
+
+    // The mount the path is on: the last of those whose point holds it
+    // most closely, as a later mount there hides an earlier one. Where
+    // there is no /proc, its root and format are not known.
+    FileError ignored = { 0, 0 };
+    char *path = file_canonical(name, &ignored);
+    char *root = NULL;
+    char *format = NULL;
+    FILE *mounts = path == NULL ? NULL : fopen("/proc/self/mounts", "rb");
+    if (mounts != NULL) {
+        char *line = NULL;
+        size_t room = 0;
+        size_t best = 0;
+        while (getline(&line, &room, mounts) > 0) {
+            char *point = mount_field(line);
+            char *type = mount_field(point);
+            mount_field(type);
+            size_t length = strlen(point);
+            if (mount_holds(point, path) && (root == NULL || length >= best)) {
+                free(root);
+                free(format);
+                root = fs_copy(point);
+                format = fs_copy(type);
+                best = length;
+            }
+        }
+        free(line);
+        fclose(mounts);
+    }
+
+    free(path);
+    space->root = root != NULL ? root : fs_copy("");
+    space->format = format != NULL ? format : fs_copy("");
+    space->kind = drive_kind_of(space->format, true);
+    return true;
+}
+
+static char *fs_drives(size_t *length, FileError *error) {
+    FILE *mounts = fopen("/proc/self/mounts", "rb");
+    if (mounts == NULL) {
+        file_failed(error);
+        return NULL;
+    }
+
+    char *roots = NULL;
+    size_t room = 0;
+    *length = 0;
+    char *line = NULL;
+    size_t size = 0;
+    while (getline(&line, &size, mounts) > 0) {
+        char *point = mount_field(line);
+        mount_field(point);
+        drives_add(&roots, length, &room, point);
+    }
+
+    free(line);
+    fclose(mounts);
+    if (roots == NULL) {
+        drives_add(&roots, length, &room, "/");
+    }
+
+    return roots;
+}
+#endif
+#endif

@@ -15,7 +15,7 @@ import Sable.IO
 /// it installed.
 struct InstalledPackage {
     let name: String
-    let version: SemVersion
+    let version: Version
     let binaries: String[>..]
 }
 
@@ -33,14 +33,13 @@ struct Installer {
             throw PackageError("'\(name)' is not a package name")
         }
 
-        var requirement: VersionReq? = none
+        var requirement: VersionRequirement? = none
         if let text = requirementText {
-            let (parsed, error) = VersionReq.parse(text)
-            guard let found = parsed else {
-                throw PackageError("'\(text)': \(error)")
+            do {
+                requirement = try VersionRequirement.parse(text)
+            } catch {
+                throw PackageError("'\(text)' is not a version requirement: \(error.description())")
             }
-
-            requirement = found
         }
 
         if !registry.isAvailable {
@@ -54,12 +53,12 @@ struct Installer {
                 continue
             }
 
-            let fits = requirement != none ? requirement!.matches(entry.version) : !entry.version.isPrerelease
+            let fits = requirement != none ? requirement!.matches(entry.version) : !entry.version.isPreRelease
             if !fits {
                 continue
             }
 
-            if let best = chosen, best.version.compare(entry.version) >= 0 {
+            if let best = chosen, best.version >= entry.version {
                 continue
             }
 
@@ -70,7 +69,7 @@ struct Installer {
             throw PackageError(all.isEmpty ? "the registry has no package called '\(name)'" : "no version of \(name) matches '\(requirement?.text ?? "a release")'")
         }
 
-        GlobalOptions.status("  Installing \(name) v\(entry.version.description)")
+        GlobalOptions.status("  Installing \(name) v\(entry.version)")
         let files = try Registry.unpack(try registry.download(entry))
         guard let made = try? Temp.directory(startingWith: "sable-install-") else {
             throw PackageError("cannot make a temporary directory")
@@ -95,7 +94,7 @@ struct Installer {
         let workspace = try Workspace.load(source)
         let member = workspace.members[0]
         if member.bins.isEmpty {
-            throw PackageError("\(name) v\(entry.version.description) has no binaries to install; it is a library")
+            throw PackageError("\(name) v\(entry.version) has no binaries to install; it is a library")
         }
 
         // Its dependencies come from the registry it came from.
@@ -110,7 +109,7 @@ struct Installer {
         }
 
         guard let built = try PackageBuilder.build(workspace, request) else {
-            throw PackageError("could not build \(name) v\(entry.version.description)")
+            throw PackageError("could not build \(name) v\(entry.version)")
         }
 
         let target = Installer.binDirectory()
@@ -150,10 +149,10 @@ struct Installer {
         kept.append(pkg)
         try Installer.save(kept)
         let searched = Environment.variable("PATH") ?? ""
-        let separator: Char = Library.hostOs() == "windows" ? ';' : ':'
+        let separator = Library.hostOs() == "windows" ? ';' : ':'
         let wanted = BuildScripts.withoutTrailingSeparator(target)
         var onPath = false
-        for entry in SemVersion.splitAll(searched, separator) {
+        for entry in searched.split(separator: separator) {
             if BuildScripts.withoutTrailingSeparator(entry) == wanted {
                 onPath = true
             }
@@ -211,7 +210,7 @@ struct Installer {
 
         var packages: InstalledPackage[>..] = []
         for (name, value) in ClangJson.members(root) {
-            guard let text = ClangJson.string(value, "version"), let version = SemVersion.parse(text).0, let binaries = RegistryJson.stringsOf(ClangJson.get(value, "binaries")) else {
+            guard let text = ClangJson.string(value, "version"), let version = try? Version.parse(text), let binaries = RegistryJson.stringsOf(ClangJson.get(value, "binaries")) else {
                 throw PackageError("\(path) is damaged")
             }
 
@@ -227,7 +226,7 @@ struct Installer {
         packages.sort(by: { $0.name < $1.name })
         var members: (String, ClangNode)[>..] = []
         for pkg in packages {
-            members.append((pkg.name, RegistryJson.object([("version", RegistryJson.string(pkg.version.description)), ("binaries", RegistryJson.strings(pkg.binaries))])))
+            members.append((pkg.name, RegistryJson.object([("version", RegistryJson.string(pkg.version.toString())), ("binaries", RegistryJson.strings(pkg.binaries))])))
         }
 
         let path = Installer.recordPath()

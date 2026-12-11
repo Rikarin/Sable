@@ -37,6 +37,28 @@ extension PackageBuilder {
         return files
     }
 
+    /// The JavaScript modules under a package's 'tests/' named
+    /// '*.imports.mjs', sorted: what a browser's test harness is given as
+    /// the page's imports, before '--imports''s (#619).
+    static fn pageImports(_ member: LocalPackage) -> String[>..] {
+        var files: String[>..] = []
+        let directory = Path.join(member.directory, "tests")
+        if !Directory.exists(directory) {
+            return files
+        }
+
+        do {
+            for try entry in try Directory.glob(directory, "**/*.imports.mjs") {
+                files.append(NativeBuild.fullPath(entry.path.string ?? ""))
+            }
+        } catch {
+            return files
+        }
+
+        files.sort()
+        return files
+    }
+
     /// The program 'sable test' builds of a member: its library's files
     /// and what its generators wrote for them, its dependencies' and
     /// dev-dependencies' libraries, then its 'tests/' and 'benches/' files.
@@ -68,7 +90,7 @@ extension PackageBuilder {
     /// code. PackageBuilder.Check.
     static fn check(_ workspace: Workspace, _ request: BuildRequest) throws(PackageError) -> Int {
         let clock = Stopwatch(clock: MonotonicClock())
-        let timings: BuildTimings? = request.timings ? BuildTimings() : none
+        let timings = request.timings ? BuildTimings() : none
         var started = BuildTimings.start(timings)
         let graph = try PackageBuilder.resolve(workspace, request)
         BuildTimings.end(timings, "resolve", started)
@@ -109,11 +131,19 @@ extension PackageBuilder {
                 started = BuildTimings.start(timings)
                 let trees = try PackageBuilder.program(graph, member.name, target, generated)
                 BuildTimings.end(timings, "read", started)
+                // A package with a binary has its library's files linted
+                // with the first binary, whose program has them too: a use
+                // in its entry file is a use (unused_internal).
                 var linted: SourceFile[>..] = []
                 if target == none {
-                    linted = trees.filter { ownLibrary.contains($0.path) }
+                    if member.bins.isEmpty {
+                        linted = trees.filter { ownLibrary.contains($0.path) }
+                    }
                 } else {
                     linted = [trees[0]]
+                    if target.path == member.bins[0].path {
+                        linted.append(contentsOf: trees.filter { ownLibrary.contains($0.path) })
+                    }
                 }
 
                 // Unchanged sources, the same lints: the same answer, read
@@ -197,7 +227,7 @@ extension PackageBuilder {
         }
 
         let clean = found.isEmpty
-        let before = Set<String>(reported)
+        let before = Set(reported)
         found = found.filter { !before.contains($0) }
         warnings = warnings.filter { !before.contains($0) }
         CheckCommand.write(found)
@@ -209,10 +239,11 @@ extension PackageBuilder {
 
     /// 'sable fix': applies what the lints of 'sable check' say how to
     /// fix, at the levels of each member's '[lints]' table, to the member's
-    /// own files, never a dependency's, nor what the generators wrote.
-    /// With 'check', says what it would change instead, and fails if
-    /// anything. The exit code. PackageBuilder.Fix.
-    static fn fix(_ workspace: Workspace, _ given: BuildRequest, _ check: Bool) throws(PackageError) -> Int {
+    /// own files, never a dependency's, nor what the generators wrote;
+    /// 'levels', the command line's, over those. With 'check', says what it
+    /// would change instead, and fails if anything. The exit code.
+    /// PackageBuilder.Fix.
+    static fn fix(_ workspace: Workspace, _ given: BuildRequest, _ check: Bool, _ levels: (name: String, level: LintLevel)[>..] = []) throws(PackageError) -> Int {
         let request = try PackageBuilder.withMinimumOs(workspace, given)
         let graph = try PackageBuilder.resolve(workspace, request)
         var failed = false
@@ -241,6 +272,13 @@ extension PackageBuilder {
                 own[workspace.relative(file)] = FixCommand.fullPath(file)
             }
 
+            var configuration = member.manifest.lints.configuration
+            for (name, level) in levels {
+                if let leveled = configuration.with(name, level) {
+                    configuration = leveled
+                }
+            }
+
             for target in targets {
                 var files = own
                 if let bin = target {
@@ -254,7 +292,7 @@ extension PackageBuilder {
                     { (try? PackageBuilder.program(graph, member.name, target, generated, target: request.target)) ?? [] },
                     { $0.filter { files[$0.path] != none } },
                     { files[$0.path]! },
-                    member.manifest.lints.configuration,
+                    configuration,
                     check,
                     toError: true)
                 failed = failed || code != 0

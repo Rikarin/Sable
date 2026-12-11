@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A package's manifest is `package.sb` (and `workspace.sb`) alone: the extension no longer
+  activates on `sable.toml` or ships its JSON schema. Lint names and levels complete in `lints:`,
+  from the language server, which has the one list of the lints.
 - **The Sable Packages view**: each package's targets, modules and dependencies (`sable tree
   --json`), with build, run, test, bench and debug on each; dependencies added (the registry
   searched with `sable search --json`, or a package on disk), updated and removed through `sable`;
@@ -15,7 +18,8 @@
   name); the status-bar item is shown only while the server is down.
 - Typing `///` above a declaration inserts a doc comment's skeleton (the server's
   `sable/onAutoInsert`), with the cursor on the summary.
-- Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), and a
+- Branches of `#if` that are not taken are dimmed (the `excludedCode` semantic token), the
+  directive lines inside them too, and a
   language status item chooses the system, architecture and conditions each package is analysed
   for (`sable.chooseTarget`), kept in the workspace's state.
 - The Test Explorer shows tests under their suites, with their tags (`@sable:slow` filters) and why

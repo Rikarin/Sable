@@ -117,8 +117,12 @@ struct LintCommand {
                 }
             }
 
+            // A package with a binary has its library's files linted with
+            // the first binary, whose program has them too: a use in its
+            // entry file is a use (unused_internal).
             var targets: BinTarget?[>..] = []
-            if !member.librarySources().isEmpty {
+            let library = member.librarySources().count
+            if library > 0 && member.bins.isEmpty {
                 targets.append(none)
             }
 
@@ -127,13 +131,14 @@ struct LintCommand {
             }
 
             // As 'sable check' lints: the library's files with the library,
-            // a binary's entry file with the binary, each file once. What
-            // their generators write is compiled with them, and not linted.
+            // or with the first binary, a binary's entry file with the
+            // binary, each file once. What their generators write is
+            // compiled with them, and not linted.
             let generated = PackageGenerators.run(graph, member.name, optimise: false)
-            for target in targets {
+            for (index, target) in targets.enumerated() {
                 let program = try PackageBuilder.program(graph, member.name, target, generated)
-                let written = try PackageBuilder.program(graph, member.name, target, GeneratedSources.nothing)
-                let count = target == none ? member.librarySources().count : 1
+                let written = try PackageBuilder.program(graph, member.name, target, .nothing)
+                let count = target == none ? library : index == 0 ? 1 + library : 1
                 var own = Set<String>()
                 for i in 0..<(count < written.count ? count : written.count) {
                     own.insert(written[i].path)
@@ -153,10 +158,11 @@ struct LintCommand {
     }
 
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
-    /// for the host with no symbol defined, named as given.
+    /// for the host with no symbol defined, named as given, in its
+    /// directory, which what it '#embed's is found from (#805).
     static fn parse(_ path: String, _ name: String) -> SourceFile {
         let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch())
-        return SourceFile(name, ParsedFile.parse(Library.source(path), options))
+        return SourceFile(name, .parse(Library.source(path), options), directory: Path.directory(NativeBuild.fullPath(path)))
     }
 
     /// The program compiled with what the library's generators write for
@@ -232,9 +238,14 @@ struct FixCommand {
     static fn run(_ parsed: ParsedArguments) -> Int {
         let check = parsed.flag("check")
         let paths = parsed.values("paths")
+        guard let levels = LintCommand.levels(parsed, "fix") else {
+            return 2
+        }
+
         if PackageCommand.gives(parsed, PackageCommand.selectionOptions) {
-            // A package's own files, at its levels: no paths, no levels.
-            if !paths.isEmpty || PackageCommand.gives(parsed, ["allow", "warn", "error"]) {
+            // A package's own files, at its levels with the command line's
+            // over them, as 'sable lint' has them: no paths.
+            if !paths.isEmpty {
                 return ToolCommands.badUsage("fix")
             }
 
@@ -242,21 +253,18 @@ struct FixCommand {
                 return ToolCommands.badUsage("fix")
             }
 
-            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check) })
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), selected, check, levels) })
         }
 
-        guard let levels = LintCommand.levels(parsed, "fix") else {
-            return 2
+        // No paths in a package: its own files, as 'sable lint' takes them
+        // (#805: with a level given, they were the directory's loose files).
+        if paths.isEmpty && Workspace.findManifestDirectory(".") != none {
+            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check, levels) })
         }
 
         var configuration = LintConfiguration.`default`
         for (name, level) in levels {
             configuration = configuration.with(name, level)!
-        }
-
-        // Paths, or lint options only loose files take, or no package here: loose files.
-        if paths.isEmpty && levels.isEmpty && Workspace.findManifestDirectory(".") != none {
-            return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check) })
         }
 
         var files: String[>..] = []
@@ -451,7 +459,7 @@ struct LintFixer {
         for file in fixedNames {
             total += fixedCount[file]!
             if !check {
-                say("    Fixed \(fixedCount[file]!) in \(file)")
+                say("    Fixed \(fixedCount[file]!) in \(file.replacing("\\", with: "/"))")
             }
         }
 

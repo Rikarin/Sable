@@ -1,21 +1,25 @@
 module Sable.Core
 
-/// Which versions will do: a version requirement in the syntax the `sable`
-/// package manager reads (Cargo's). A comparator is a version, whole or
-/// partial, after an operator:
+/// Which versions will do: a version requirement, read in the syntax the
+/// `sable` package manager reads (Cargo's) by `parse`, or in npm's by
+/// `parse(npm:)`. A comparator is a version, whole or partial, after an
+/// operator:
 ///
-/// - `^1.2.3` or bare `1.2.3`: up to the next change that may break, the
-///   first nonzero number's (`>=1.2.3, <2.0.0`; `^0.2.3` is `<0.3.0`,
-///   `^0.0.3` is `<0.0.4`);
+/// - `^1.2.3` (or bare `1.2.3` in Cargo's syntax): up to the next change
+///   that may break, the first nonzero number's (`>=1.2.3, <2.0.0`;
+///   `^0.2.3` is `<0.3.0`, `^0.0.3` is `<0.0.4`);
 /// - `~1.2.3`: up to the next minor (`<1.3.0`), `~1` to the next major;
 /// - `=1.2.3`, `>1.2.3`, `>=1.2.3`, `<1.2.3`, `<=1.2.3`; a partial version
 ///   stands for all of its versions there: `=1.2` is `>=1.2.0, <1.3.0` and
 ///   `>1.2` is `>=1.3.0`;
 /// - `*`, `1.*`, `1.2.x`: any version, or any of those numbers.
 ///
-/// Comparators joined with `,` must all hold. An upper bound excludes the
-/// pre-releases of its version too (`<2.0.0` refuses `2.0.0-rc.1`), and a
-/// pre-release matches only when a comparator names one.
+/// Comparators joined with `,` must all hold; requirements joined with `||`
+/// are alternatives, one of which must. NuGet's interval notation is read
+/// as a comparator in both syntaxes: `[1.0,2.0)` is `>=1.0.0, <2.0.0`,
+/// `(,1.5]` is `<=1.5.0` and `[1.2]` is `=1.2.0`. An upper bound excludes
+/// the pre-releases of its version too (`<2.0.0` refuses `2.0.0-rc.1`), and
+/// a pre-release matches only when a comparator names one.
 ///
 /// ```sable
 /// let req = try! VersionRequirement.parse("^1.2, <1.8")
@@ -24,28 +28,28 @@ module Sable.Core
 /// assert(!req.matches(try! Version.parse("1.5.0-rc.1")))
 /// let available = [Version(1, 1, 0), Version(1, 4, 2), Version(1, 9, 0)]
 /// assert(req.best(of: available) == Version(1, 4, 2))
+/// assert((try! VersionRequirement.parse("~1.1 || >=1.9")).best(of: available) == Version(1, 9, 0))
 /// ```
 public struct VersionRequirement {
     /// The requirement as it was written, without surrounding white space.
     public let text: String
 
-    // The versions it holds: from 'lower' to 'upper', 'none' for no bound.
-    let lower: Version?
-    let lowerInclusive: Bool
-    let upper: Version?
-    let upperInclusive: Bool
+    // Its alternatives: a version matches the requirement when it matches one.
+    let alternatives: VersionBounds[>..]
 
     /// Whether a comparator names a pre-release, which lets the
     /// requirement match pre-releases.
     public let mentionsPreRelease: Bool
 
-    init(text: String, lower: Version?, lowerInclusive: Bool, upper: Version?, upperInclusive: Bool, mentionsPreRelease: Bool) {
+    init(text: String, alternatives: VersionBounds[>..]) {
+        var mentions = false
+        for bounds in alternatives {
+            mentions = mentions || bounds.anyPreRelease || !bounds.preReleases.isEmpty
+        }
+
         self.text = text
-        self.lower = lower
-        self.lowerInclusive = lowerInclusive
-        self.upper = upper
-        self.upperInclusive = upperInclusive
-        self.mentionsPreRelease = mentionsPreRelease
+        self.alternatives = alternatives
+        self.mentionsPreRelease = mentions
     }
 
     /// Every version: `*`.
@@ -55,7 +59,7 @@ public struct VersionRequirement {
     /// ```
     public static var anyVersion: VersionRequirement {
         get {
-            return VersionRequirement(text: "*", lower: none, lowerInclusive: false, upper: none, upperInclusive: false, mentionsPreRelease: false)
+            return VersionRequirement(text: "*", alternatives: [.everything("*")])
         }
     }
 
@@ -67,47 +71,51 @@ public struct VersionRequirement {
     /// assert(req.toString() == "=1.2.3")
     /// ```
     public static fn exactly(_ version: Version) -> VersionRequirement {
-        return VersionRequirement(text: "=\(version)", lower: version, lowerInclusive: true, upper: version, upperInclusive: true, mentionsPreRelease: version.isPreRelease)
+        let bounds = VersionBounds {
+            text: "=\(version)", lower: version, lowerInclusive: true, upper: version, upperInclusive: true, anyPreRelease: version.isPreRelease, preReleases: [],
+        }
+        return VersionRequirement(text: bounds.text, alternatives: [bounds])
     }
 
-    /// Whether no version can match it: `>2, <1`.
+    /// Whether no version can match it: `>2, <1`, or npm's `<0.0.0`, below
+    /// which are only pre-releases it does not let in.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse(">2, <1 || >3, <=3")).isEmpty)
+    /// assert(!(try! VersionRequirement.parse(">2, <1 || 3")).isEmpty)
+    /// assert((try! VersionRequirement.parse(npm: "<0.0.0")).isEmpty && (try! VersionRequirement.parse("<0.0.0-0")).isEmpty)
+    /// assert(!(try! VersionRequirement.parse(npm: ">=1.0.0-rc.1 <1.0.0")).isEmpty)
+    /// ```
     public var isEmpty: Bool {
         get {
-            if let low = lower {
-                if let high = upper {
-                    return low > high || (low == high && !(lowerInclusive && upperInclusive))
+            for bounds in alternatives {
+                if !bounds.isEmpty {
+                    return false
                 }
             }
 
-            return false
+            return true
         }
     }
 
-    /// Whether the version is one it allows: between its bounds, and a
-    /// release unless the requirement names a pre-release.
+    /// Whether the version is one it allows: between the bounds of one of
+    /// its alternatives, and a release unless that alternative names a
+    /// pre-release (in npm's syntax, a pre-release of the same numbers).
     ///
     /// ```sable
     /// let req = try! VersionRequirement.parse(">=1.0.0-beta")
     /// assert(req.matches(try! Version.parse("1.0.0-rc.1")) && req.matches(Version(3, 0, 0)))
+    /// let npm = try! VersionRequirement.parse(npm: ">=1.0.0-beta")
+    /// assert(npm.matches(try! Version.parse("1.0.0-rc.1")) && !npm.matches(try! Version.parse("1.1.0-rc.1")))
     /// ```
     public fn matches(_ version: Version) -> Bool {
-        if version.isPreRelease && !mentionsPreRelease {
-            return false
-        }
-
-        if let low = lower {
-            if lowerInclusive ? version < low : version <= low {
-                return false
+        for bounds in alternatives {
+            if bounds.contains(version) {
+                return true
             }
         }
 
-        if let high = upper {
-            if upperInclusive ? version > high : version >= high {
-                return false
-            }
-        }
-
-        return true
+        return false
     }
 
     /// The highest of the versions that it matches, or `none` if it matches
@@ -135,14 +143,696 @@ public struct VersionRequirement {
         return best
     }
 
-    /// What both allow: the two written as one, joined by `,`.
+    /// What both allow: the two written as one, joined by `,` (each
+    /// alternative of one with each of the other's, when they have
+    /// alternatives).
     ///
     /// ```sable
     /// let both = (try! VersionRequirement.parse("^1.2")).intersection(try! VersionRequirement.parse("<1.5"))
     /// assert(both.toString() == "^1.2, <1.5")
     /// assert(both.matches(Version(1, 4, 0)) && !both.matches(Version(1, 5, 0)))
+    /// let spread = (try! VersionRequirement.parse("1 || 3")).intersection(try! VersionRequirement.parse("<3.2"))
+    /// assert(spread.toString() == "1, <3.2 || 3, <3.2")
     /// ```
     public fn intersection(_ other: VersionRequirement) -> VersionRequirement {
+        var result: VersionBounds[>..] = []
+        for ours in alternatives {
+            for theirs in other.alternatives {
+                result.append(ours.intersection(theirs))
+            }
+        }
+
+        var texts: String[>..] = []
+        for bounds in result {
+            texts.append(bounds.text)
+        }
+
+        return VersionRequirement(text: texts.joined(separator: " || "), alternatives: result)
+    }
+
+    /// What either allows: the two joined by `||`.
+    ///
+    /// ```sable
+    /// let either = (try! VersionRequirement.parse("~1.2")).union(try! VersionRequirement.parse(">=2"))
+    /// assert(either.toString() == "~1.2 || >=2")
+    /// assert(either.matches(Version(1, 2, 7)) && either.matches(Version(4, 0, 0)) && !either.matches(Version(1, 3, 0)))
+    /// ```
+    public fn union(_ other: VersionRequirement) -> VersionRequirement {
+        var result = alternatives
+        for bounds in other.alternatives {
+            result.append(bounds)
+        }
+
+        return VersionRequirement(text: "\(text) || \(other.text)", alternatives: result)
+    }
+
+    // Whether the scalar is white space between comparators: Unicode's, and
+    // in npm's syntax U+FEFF too, as JavaScript's '\s' that node-semver
+    // reads with has it.
+    static fn isSpace(_ c: Char, npm: Bool) -> Bool {
+        return c.isWhitespace || (npm && c == '\u{FEFF}')
+    }
+
+    // One more than the number: past the largest there is no next version,
+    // and the comparator at 'at' cannot end a range there.
+    static fn next(_ n: Int, at: Int) throws(ParseError) -> Int {
+        if n == .max {
+            throw .Malformed(at: at, reason: "its numbers are too large to have a next version")
+        }
+
+        return n + 1
+    }
+
+    // The first version past what a partial version names: past 1.2 is 1.3.0.
+    static fn past(_ numbers: Int[>..], at: Int) throws(ParseError) -> Version {
+        if numbers.count == 1 {
+            return Version(try VersionRequirement.next(numbers[0], at: at), 0, 0)
+        }
+
+        if numbers.count == 2 {
+            return Version(numbers[0], try VersionRequirement.next(numbers[1], at: at), 0)
+        }
+
+        return Version(numbers[0], numbers[1], try VersionRequirement.next(numbers[2], at: at))
+    }
+
+    // The version, whole or partial, from..<to: up to three numbers, the
+    // last of them maybe '*', 'x' or 'X' and nothing but those after one,
+    // then a pre-release (after three numbers only) and build metadata,
+    // which is checked and dropped. In npm's syntax a pre-release may
+    // follow three parts that end in wildcards ('1.x.x-alpha', as its
+    // grammar has it), and is checked and dropped too, as node-semver
+    // drops it.
+    static fn partial(_ scalars: Char[>..], _ from: Int, _ to: Int, npm: Bool) throws(ParseError) -> PartialVersion {
+        if from >= to {
+            throw .Malformed(at: from, reason: "a version is missing")
+        }
+
+        // Build metadata goes first: a '-' in it ('1.0.0+b-2') starts no
+        // pre-release.
+        let plus = Version.find(scalars, '+', from, to)
+        if plus < to {
+            _ = try Version.identifiers(scalars, plus + 1, to, preRelease: false)
+        }
+
+        let dash = Version.find(scalars, '-', from, plus)
+        var numbers: Int[>..] = []
+        var parts = 0
+        var wildcard = false
+        var at = from
+        while true {
+            let stop = Version.find(scalars, '.', at, dash)
+            parts += 1
+            if parts > 3 {
+                throw .Malformed(at: at, reason: "a version has at most major.minor.patch")
+            }
+
+            let c = scalars[at]
+            if stop == at + 1 && (c == '*' || c == 'x' || c == 'X') {
+                wildcard = true
+            } else if wildcard {
+                // Nothing but a wildcard may follow one.
+                throw .Malformed(at: at, reason: "nothing may follow a wildcard")
+            } else {
+                numbers.append(try Version.number(scalars, at, stop))
+            }
+
+            if stop == dash {
+                break
+            }
+
+            at = stop + 1
+            if at >= dash {
+                throw .Malformed(at: at, reason: "a number is missing after a '.'")
+            }
+        }
+
+        if dash < plus && (npm ? parts : numbers.count) < 3 {
+            // A pre-release needs major.minor.patch.
+            throw .Malformed(at: dash, reason: "a pre-release needs major.minor.patch")
+        }
+
+        let preRelease = dash < plus ? try Version.identifiers(scalars, dash + 1, plus, preRelease: true) : []
+        return PartialVersion { numbers: numbers, wildcard: wildcard, preRelease: wildcard ? [] : preRelease }
+    }
+
+    // The comparator from..<to writes, white space trimmed; npm's rules
+    // where 'npm' says so.
+    static fn comparator(_ scalars: Char[>..], _ from: Int, _ to: Int, npm: Bool) throws(ParseError) -> VersionBounds {
+        var start = from
+        let c0 = scalars[start]
+        let c1 = start + 1 < to ? scalars[start + 1] : ' '
+        var op = ""
+        if (c0 == '>' || c0 == '<') && c1 == '=' {
+            op = c0 == '>' ? ">=" : "<="
+        } else if c0 == '>' || c0 == '<' || c0 == '=' || c0 == '^' || c0 == '~' {
+            op = String([c0])
+        }
+
+        start += op.count
+        if npm && op == "~" && start < to && scalars[start] == '>' {
+            // Ruby's '~>', which npm reads as '~'.
+            start += 1
+        }
+
+        while start < to && VersionRequirement.isSpace(scalars[start], npm: npm) {
+            start += 1
+        }
+
+        if npm && start < to && scalars[start] == 'v' {
+            start += 1
+        }
+
+        if start >= to {
+            throw .Malformed(at: start, reason: !op.isEmpty ? "'\(op)' has no version after it" : "a version is missing")
+        }
+
+        let version = try VersionRequirement.partial(scalars, start, to, npm: npm)
+        let numbers = version.numbers
+        if numbers.isEmpty {
+            if !op.isEmpty && !npm {
+                throw .Malformed(at: start, reason: "a wildcard cannot follow '\(op)'")
+            }
+
+            // Nothing is below or above every version.
+            return op == "<" || op == ">" ? .nothing : .everything("")
+        }
+
+        if version.wildcard && !op.isEmpty && !npm {
+            throw .Malformed(at: start, reason: "a wildcard cannot follow '\(op)'")
+        }
+
+        let major = numbers[0]
+        let minor = numbers.count > 1 ? numbers[1] : 0
+        let low = version.low
+        let exact = numbers.count == 3
+        var result = VersionBounds.everything("")
+        if version.wildcard && op == "" {
+            result = .range(low, try VersionRequirement.past(numbers, at: start))
+        } else if op == "^" || (op == "" && !npm) {
+            let high = major > 0 ? Version(try VersionRequirement.next(major, at: start), 0, 0)
+                : numbers.count == 1 ? Version(1, 0, 0)
+                : minor > 0 ? Version(0, try VersionRequirement.next(minor, at: start), 0)
+                : numbers.count == 2 ? Version(0, 1, 0)
+                : Version(0, 0, try VersionRequirement.next(numbers[2], at: start))
+            result = .range(low, high)
+        } else if op == "~" {
+            result = .range(low, numbers.count == 1 ? Version(try VersionRequirement.next(major, at: start), 0, 0) : Version(major, try VersionRequirement.next(minor, at: start), 0))
+        } else if op == "=" || op == "" {
+            result = exact ? .bounded(low, true, low, true) : .range(low, try VersionRequirement.past(numbers, at: start))
+        } else if op == ">=" {
+            result = .bounded(low, true, none, false)
+        } else if op == ">" {
+            result = exact ? .bounded(low, false, none, false) : .bounded(try VersionRequirement.past(numbers, at: start), true, none, false)
+        } else if op == "<" {
+            // Cargo's '<1.2.3' refuses 1.2.3's pre-releases; npm's leaves
+            // them to its rule for pre-releases.
+            result = .bounded(none, false, exact && (npm || low.isPreRelease) ? low : low.firstPreRelease, false)
+        } else {
+            result = exact ? .bounded(none, false, low, true) : .bounded(none, false, (try VersionRequirement.past(numbers, at: start)).firstPreRelease, false)
+        }
+
+        return result.naming(low, npm: npm)
+    }
+
+    // npm's hyphen range 'a - b': from a, its missing numbers 0, up to b,
+    // or up to and not with past it when b is partial.
+    static fn hyphen(_ scalars: Char[>..], _ aFrom: Int, _ aTo: Int, _ bFrom: Int, _ bTo: Int) throws(ParseError) -> VersionBounds {
+        let first = try VersionRequirement.partial(scalars, aFrom < aTo && scalars[aFrom] == 'v' ? aFrom + 1 : aFrom, aTo, npm: true)
+        let last = try VersionRequirement.partial(scalars, bFrom < bTo && scalars[bFrom] == 'v' ? bFrom + 1 : bFrom, bTo, npm: true)
+        let lower = !first.numbers.isEmpty ? first.low : none
+        var upper: Version? = none
+        var upperInclusive = false
+        if last.numbers.count == 3 {
+            upper = last.low
+            upperInclusive = true
+        } else if !last.numbers.isEmpty {
+            upper = (try VersionRequirement.past(last.numbers, at: bFrom)).firstPreRelease
+        }
+
+        var result = VersionBounds.bounded(lower, true, upper, upperInclusive)
+        if !first.numbers.isEmpty {
+            result = result.naming(first.low, npm: true)
+        }
+
+        return !last.numbers.isEmpty ? result.naming(last.low, npm: true) : result
+    }
+
+    // NuGet's interval from..<to: '[1.0,2.0)', '(,1.5]', '[1.2]'.
+    static fn interval(_ scalars: Char[>..], _ from: Int, _ to: Int, npm: Bool) throws(ParseError) -> VersionBounds {
+        let opening = scalars[from]
+        let close = scalars[to - 1]
+        if to - from < 3 || (close != ']' && close != ')') {
+            throw .Malformed(at: to - 1, reason: "an interval ends with ']' or ')'")
+        }
+
+        let comma = Version.find(scalars, ',', from + 1, to - 1)
+        let lower = try VersionRequirement.intervalEnd(scalars, from + 1, comma)
+        if comma == to - 1 {
+            // '[1.2]': that version alone.
+            guard let only = lower else {
+                throw .Malformed(at: from, reason: "an interval needs a version")
+            }
+
+            if opening != '[' || close != ']' {
+                throw .Malformed(at: from, reason: "an interval of one version is written '[x.y.z]'")
+            }
+
+            return VersionBounds.bounded(only, true, only, true).naming(only, npm: npm)
+        }
+
+        let upper = try VersionRequirement.intervalEnd(scalars, comma + 1, to - 1)
+        if lower == none && upper == none {
+            throw .Malformed(at: from, reason: "an interval needs at least one end")
+        }
+
+        var result = VersionBounds.bounded(lower, opening == '[', upper, close == ']')
+        if let low = lower {
+            result = result.naming(low, npm: npm)
+        }
+
+        if let high = upper {
+            result = result.naming(high, npm: npm)
+        }
+
+        return result
+    }
+
+    // An end of an interval, white space trimmed: none where there is no
+    // version, a partial one's missing numbers 0.
+    static fn intervalEnd(_ scalars: Char[>..], _ from: Int, _ to: Int) throws(ParseError) -> Version? {
+        var first = from
+        var last = to
+        while first < last && scalars[first].isWhitespace {
+            first += 1
+        }
+
+        while last > first && scalars[last - 1].isWhitespace {
+            last -= 1
+        }
+
+        if first == last {
+            return none
+        }
+
+        let version = try VersionRequirement.partial(scalars, first, last, npm: false)
+        if version.wildcard {
+            throw .Malformed(at: first, reason: "an interval's end cannot be a wildcard")
+        }
+
+        return version.low
+    }
+
+    // Past the first ']' or ')' from 'from', or 'to': the end of an interval.
+    static fn closing(_ scalars: Char[>..], _ from: Int, _ to: Int) -> Int {
+        var i = from
+        while i < to {
+            if scalars[i] == ']' || scalars[i] == ')' {
+                return i + 1
+            }
+
+            i += 1
+        }
+
+        return to
+    }
+
+    // The comparator or interval from..<to.
+    static fn single(_ scalars: Char[>..], _ from: Int, _ to: Int, npm: Bool) throws(ParseError) -> VersionBounds {
+        if scalars[from] == '[' || scalars[from] == '(' {
+            return try VersionRequirement.interval(scalars, from, to, npm: npm)
+        }
+
+        return try VersionRequirement.comparator(scalars, from, to, npm: npm)
+    }
+
+    // Cargo's comparators (or intervals) from..<to, joined by ','.
+    static fn cargoAlternative(_ scalars: Char[>..], _ first: Int, _ last: Int) throws(ParseError) -> VersionBounds {
+        var result = VersionBounds.everything("")
+        var start = first
+        while true {
+            var from = start
+            while from < last && scalars[from].isWhitespace {
+                from += 1
+            }
+
+            // An interval's comma is its own.
+            let scan = from < last && (scalars[from] == '[' || scalars[from] == '(') ? VersionRequirement.closing(scalars, from, last) : from
+            let comma = Version.find(scalars, ',', scan, last)
+            var to = comma
+            while to > from && scalars[to - 1].isWhitespace {
+                to -= 1
+            }
+
+            if from == to {
+                throw .Malformed(at: from, reason: "it has an empty comparator")
+            }
+
+            result = result.intersection(try VersionRequirement.single(scalars, from, to, npm: false))
+            if comma == last {
+                return result
+            }
+
+            start = comma + 1
+        }
+    }
+
+    // Whether from..<to is an operator alone, which takes the word after it.
+    static fn isOperator(_ scalars: Char[>..], _ from: Int, _ to: Int) -> Bool {
+        for i in from..<to {
+            let c = scalars[i]
+            if c != '<' && c != '>' && c != '=' && c != '^' && c != '~' {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // npm's comparators from..<to, apart by white space, with 'a - b' a
+    // hyphen range. A ',' is no separator (node-semver refuses
+    // '1.2.3, <2.0.0'), but an interval's own.
+    static fn npmAlternative(_ scalars: Char[>..], _ first: Int, _ last: Int) throws(ParseError) -> VersionBounds {
+        var starts: Int[>..] = []
+        var ends: Int[>..] = []
+        var i = first
+        while i < last {
+            let c = scalars[i]
+            if VersionRequirement.isSpace(c, npm: true) {
+                i += 1
+            } else {
+                var end = i
+                if c == '[' || c == '(' {
+                    end = VersionRequirement.closing(scalars, i, last)
+                }
+
+                while end < last && !VersionRequirement.isSpace(scalars[end], npm: true) {
+                    end += 1
+                }
+
+                starts.append(i)
+                ends.append(end)
+                i = end
+            }
+        }
+
+        var result = VersionBounds.everything("")
+        var w = 0
+        while w < starts.count {
+            if w + 2 < starts.count && ends[w + 1] - starts[w + 1] == 1 && scalars[starts[w + 1]] == '-' {
+                result = result.intersection(try VersionRequirement.hyphen(scalars, starts[w], ends[w], starts[w + 2], ends[w + 2]))
+                w += 3
+            } else if w + 1 < starts.count && VersionRequirement.isOperator(scalars, starts[w], ends[w]) {
+                result = result.intersection(try VersionRequirement.comparator(scalars, starts[w], ends[w + 1], npm: true))
+                w += 2
+            } else {
+                result = result.intersection(try VersionRequirement.single(scalars, starts[w], ends[w], npm: true))
+                w += 1
+            }
+        }
+
+        return result
+    }
+
+    // The first '||' in from..<to, or 'to'.
+    static fn findBars(_ scalars: Char[>..], _ from: Int, _ to: Int) -> Int {
+        var i = from
+        while i + 1 < to {
+            if scalars[i] == '|' && scalars[i + 1] == '|' {
+                return i
+            }
+
+            i += 1
+        }
+
+        return to
+    }
+
+    // The requirement the text writes, in npm's syntax or Cargo's.
+    static fn read(_ text: String, npm: Bool) throws(ParseError) -> VersionRequirement {
+        let scalars = text.toArray()
+        var first = 0
+        var last = scalars.count
+        while first < last && VersionRequirement.isSpace(scalars[first], npm: npm) {
+            first += 1
+        }
+
+        while last > first && VersionRequirement.isSpace(scalars[last - 1], npm: npm) {
+            last -= 1
+        }
+
+        if first == last && !npm {
+            throw .Malformed(at: first, reason: "it is empty")
+        }
+
+        var alternatives: VersionBounds[>..] = []
+        var start = first
+        while true {
+            let bars = VersionRequirement.findBars(scalars, start, last)
+            var from = start
+            var to = bars
+            while from < to && VersionRequirement.isSpace(scalars[from], npm: npm) {
+                from += 1
+            }
+
+            while to > from && VersionRequirement.isSpace(scalars[to - 1], npm: npm) {
+                to -= 1
+            }
+
+            var bounds = VersionBounds.everything("")
+            if npm {
+                bounds = try VersionRequirement.npmAlternative(scalars, from, to)
+            } else if from == to {
+                throw .Malformed(at: from, reason: "it has an empty alternative")
+            } else {
+                bounds = try VersionRequirement.cargoAlternative(scalars, from, to)
+            }
+
+            alternatives.append(bounds.named(String(scalars[from..<to])))
+            if bars == last {
+                break
+            }
+
+            start = bars + 2
+        }
+
+        return VersionRequirement(text: String(scalars[first..<last]), alternatives: alternatives)
+    }
+
+    /// The requirement the whole text writes in npm's syntax (node-semver's,
+    /// strictly): comparators apart by white space must all hold, `a - b` is
+    /// from `a` to `b`, a bare version is that version (`1.2` is `1.2.x`),
+    /// an operator may take a wildcard (`>=1.x`) and a version a leading
+    /// `v`; and a pre-release matches only when a comparator of its
+    /// alternative names a pre-release of the same three numbers. Empty
+    /// text, or an empty alternative, is any version.
+    ///
+    /// ```sable
+    /// let req = try! VersionRequirement.parse(npm: "1.2.3 - 2.3 || >=4.0.0-beta.1 <4.1")
+    /// assert(req.matches(Version(1, 2, 3)) && req.matches(Version(2, 3, 9)) && !req.matches(Version(2, 4, 0)))
+    /// assert(req.matches(try! Version.parse("4.0.0-beta.2")) && !req.matches(try! Version.parse("4.0.1-beta.1")))
+    /// assert(!(try! VersionRequirement.parse(npm: "1.2")).matches(Version(1, 3, 0)))
+    /// ```
+    public static fn parse<S: StringProtocol>(npm text: S) throws(ParseError) -> VersionRequirement {
+        return try .read(text.toString(), npm: true)
+    }
+}
+
+extension VersionRequirement: Parsable {
+    /// The requirement the whole text writes, in Cargo's syntax:
+    /// comparators joined by `,`, alternatives by `||`, white space allowed
+    /// around each.
+    ///
+    /// ```sable
+    /// assert((try! VersionRequirement.parse(" >= 1.2 , < 2 ")).toString() == ">= 1.2 , < 2")
+    /// assert((try? VersionRequirement.parse("^1.2,")) == none)
+    /// assert((try? VersionRequirement.parse(">=1.*")) == none)
+    /// assert((try! VersionRequirement.parse("[1.0,2.0)")).matches(Version(1, 9, 9)))
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> VersionRequirement {
+        return try .read(text.toString(), npm: false)
+    }
+}
+
+extension VersionRequirement: Formattable {
+    /// The requirement as it was written.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(text)
+    }
+
+    /// The requirement as it was written: what `parse` reads back.
+    public fn toString() -> String {
+        return text
+    }
+}
+
+extension VersionRequirement: Debug {
+    public fn debugDescription() -> String {
+        return text
+    }
+}
+
+// A version as a comparator writes it: up to three numbers, maybe a
+// wildcard after them, and a pre-release after three.
+struct PartialVersion {
+    let numbers: Int[>..]
+    let wildcard: Bool
+    let preRelease: String[>..]
+
+    // The lowest version it stands for, its missing numbers 0.
+    var low: Version {
+        get {
+            return Version(numbers[0], numbers.count > 1 ? numbers[1] : 0, numbers.count > 2 ? numbers[2] : 0, preRelease: preRelease)
+        }
+    }
+}
+
+// One alternative of a requirement: the versions from 'lower' to 'upper'
+// ('none' for no bound), and which of their pre-releases it lets in.
+struct VersionBounds {
+    // The alternative as it was written.
+    let text: String
+    let lower: Version?
+    let lowerInclusive: Bool
+    let upper: Version?
+    let upperInclusive: Bool
+
+    // Every pre-release between the bounds, as in Cargo's syntax when a
+    // comparator names one.
+    let anyPreRelease: Bool
+
+    // The releases whose pre-releases it lets in, as in npm's syntax: those
+    // its comparators name a pre-release of.
+    let preReleases: Version[>..]
+
+    static fn everything(_ text: String) -> VersionBounds {
+        return VersionBounds { text: text, lower: none, lowerInclusive: false, upper: none, upperInclusive: false, anyPreRelease: false, preReleases: [] }
+    }
+
+    // No version: above 1.0.0 and below 0.0.0.
+    static var nothing: VersionBounds {
+        get {
+            return .bounded(Version(1, 0, 0), false, Version(0, 0, 0), false)
+        }
+    }
+
+    static fn bounded(_ lower: Version?, _ lowerInclusive: Bool, _ upper: Version?, _ upperInclusive: Bool) -> VersionBounds {
+        return VersionBounds {
+            text: "", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: false, preReleases: [],
+        }
+    }
+
+    // The versions from 'low' up to, and not with, 'high' and its pre-releases.
+    static fn range(_ low: Version, _ high: Version) -> VersionBounds {
+        return .bounded(low, true, high.firstPreRelease, false)
+    }
+
+    // These bounds written as the text says.
+    fn named(_ text: String) -> VersionBounds {
+        return VersionBounds {
+            text: text, lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: anyPreRelease, preReleases: preReleases,
+        }
+    }
+
+    // These bounds with a comparator's version named: if it is a pre-release,
+    // they let in every pre-release (Cargo) or that version's (npm).
+    fn naming(_ version: Version, npm: Bool) -> VersionBounds {
+        if !version.isPreRelease {
+            return self
+        }
+
+        var releases = preReleases
+        if npm {
+            releases.append(version.release)
+        }
+
+        return VersionBounds {
+            text: text, lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, anyPreRelease: anyPreRelease || !npm, preReleases: releases,
+        }
+    }
+
+    // Whether no version is between the bounds, whatever its pre-release.
+    // The lowest version there is, 0.0.0-0, is the lower bound of none.
+    var isEmptyInterval: Bool {
+        get {
+            guard let high = upper else {
+                return false
+            }
+
+            let low = lower ?? Version(0, 0, 0).firstPreRelease
+            let inclusive = lower == none || lowerInclusive
+            return low > high || (low == high && !(inclusive && upperInclusive))
+        }
+    }
+
+    // The lowest release above the lower bound (or on it, when it is
+    // included), or none past the largest.
+    var lowestRelease: Version? {
+        get {
+            guard let low = lower else {
+                return Version(0, 0, 0)
+            }
+
+            if low.isPreRelease || lowerInclusive {
+                // A pre-release is below its release.
+                return low.release
+            }
+
+            return low.patch < Int.max ? low.nextPatch : low.minor < Int.max ? low.nextMinor : low.major < Int.max ? low.nextMajor : none
+        }
+    }
+
+    // Whether no version can be in it: none between the bounds, or only
+    // pre-releases it does not let in (npm's '<0.0.0', and '<0.0.0-0',
+    // which nothing is below).
+    var isEmpty: Bool {
+        get {
+            if isEmptyInterval {
+                return true
+            }
+
+            if let release = lowestRelease {
+                if contains(release) {
+                    return false
+                }
+            }
+
+            if anyPreRelease {
+                return false
+            }
+
+            for release in preReleases {
+                if !intersection(.bounded(release.firstPreRelease, true, release, false)).isEmptyInterval {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    fn contains(_ version: Version) -> Bool {
+        if version.isPreRelease && !anyPreRelease && !preReleases.contains(version.release) {
+            return false
+        }
+
+        if let low = lower {
+            if lowerInclusive ? version < low : version <= low {
+                return false
+            }
+        }
+
+        if let high = upper {
+            if upperInclusive ? version > high : version >= high {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // What both hold, written as the two joined by ','.
+    fn intersection(_ other: VersionBounds) -> VersionBounds {
         var lower = self.lower
         var lowerInclusive = self.lowerInclusive
         if let theirs = other.lower {
@@ -171,223 +861,14 @@ public struct VersionRequirement {
             }
         }
 
-        return VersionRequirement(text: "\(text), \(other.text)", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive,
-            mentionsPreRelease: mentionsPreRelease || other.mentionsPreRelease)
-    }
-
-    // The versions from 'low' up to, and not with, 'high' and its pre-releases.
-    static fn range(_ low: Version, _ high: Version) -> VersionRequirement {
-        return VersionRequirement(text: "", lower: low, lowerInclusive: true, upper: high.firstPreRelease, upperInclusive: false, mentionsPreRelease: false)
-    }
-
-    static fn bounded(_ lower: Version?, _ lowerInclusive: Bool, _ upper: Version?, _ upperInclusive: Bool) -> VersionRequirement {
-        return VersionRequirement(text: "", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive, mentionsPreRelease: false)
-    }
-
-    // One more than the number, or Overflow: past the largest there is no next version.
-    static fn next(_ n: Int) throws(ParseError) -> Int {
-        if n == Int.max {
-            throw .Overflow
+        var releases = preReleases
+        for release in other.preReleases {
+            releases.append(release)
         }
 
-        return n + 1
-    }
-
-    // The first version past what a partial version names: past 1.2 is 1.3.0.
-    static fn past(_ numbers: Int[>..]) throws(ParseError) -> Version {
-        if numbers.count == 1 {
-            return Version(try VersionRequirement.next(numbers[0]), 0, 0)
+        return VersionBounds {
+            text: "\(text), \(other.text)", lower: lower, lowerInclusive: lowerInclusive, upper: upper, upperInclusive: upperInclusive,
+            anyPreRelease: anyPreRelease || other.anyPreRelease, preReleases: releases,
         }
-
-        if numbers.count == 2 {
-            return Version(numbers[0], try VersionRequirement.next(numbers[1]), 0)
-        }
-
-        return Version(numbers[0], numbers[1], try VersionRequirement.next(numbers[2]))
-    }
-
-    // The comparator from..<to writes, white space trimmed.
-    static fn comparator(_ scalars: Char[>..], _ from: Int, _ to: Int) throws(ParseError) -> VersionRequirement {
-        var start = from
-        let c0 = scalars[start]
-        let c1: Char = start + 1 < to ? scalars[start + 1] : ' '
-        var op = ""
-        if (c0 == '>' || c0 == '<') && c1 == '=' {
-            op = c0 == '>' ? ">=" : "<="
-        } else if c0 == '>' || c0 == '<' || c0 == '=' || c0 == '^' || c0 == '~' {
-            op = String([c0])
-        }
-
-        start += op.count
-        while start < to && scalars[start].isWhitespace {
-            start += 1
-        }
-
-        if start >= to {
-            throw .Invalid(at: start)
-        }
-
-        // Build metadata goes first: a '-' in it ('1.0.0+b-2') starts no
-        // pre-release. It is checked, and ignored as a version's is.
-        let plus = Version.find(scalars, '+', start, to)
-        if plus < to {
-            _ = try Version.identifiers(scalars, plus + 1, to, preRelease: false)
-        }
-
-        let dash = Version.find(scalars, '-', start, plus)
-        var numbers: Int[>..] = []
-        var parts = 0
-        var wildcard = false
-        var at = start
-        while true {
-            let stop = Version.find(scalars, '.', at, dash)
-            parts += 1
-            if parts > 3 {
-                throw .Invalid(at: at)
-            }
-
-            let c = scalars[at]
-            if stop == at + 1 && (c == '*' || c == 'x' || c == 'X') {
-                wildcard = true
-            } else if wildcard {
-                // Nothing but a wildcard may follow one.
-                throw .Invalid(at: at)
-            } else {
-                numbers.append(try Version.number(scalars, at, stop))
-            }
-
-            if stop == dash {
-                break
-            }
-
-            at = stop + 1
-            if at >= dash {
-                throw .InvalidDigit(at: at)
-            }
-        }
-
-        if dash < plus && numbers.count < 3 {
-            // A pre-release needs major.minor.patch.
-            throw .Invalid(at: dash)
-        }
-
-        if numbers.count == 0 {
-            if op.count > 0 {
-                throw .Invalid(at: start)
-            }
-
-            return VersionRequirement.anyVersion
-        }
-
-        if wildcard && op.count > 0 {
-            throw .Invalid(at: start)
-        }
-
-        let preRelease = dash < plus ? try Version.identifiers(scalars, dash + 1, plus, preRelease: true) : []
-        let major = numbers[0]
-        let minor = numbers.count > 1 ? numbers[1] : 0
-        let patch = numbers.count > 2 ? numbers[2] : 0
-        let low = Version(major, minor, patch, preRelease: preRelease)
-        let exact = numbers.count == 3
-        var result = VersionRequirement.anyVersion
-        if wildcard {
-            result = VersionRequirement.range(low, try VersionRequirement.past(numbers))
-        } else if op == "" || op == "^" {
-            let high = major > 0 ? Version(try VersionRequirement.next(major), 0, 0)
-                : numbers.count == 1 ? Version(1, 0, 0)
-                : minor > 0 ? Version(0, try VersionRequirement.next(minor), 0)
-                : numbers.count == 2 ? Version(0, 1, 0)
-                : Version(0, 0, try VersionRequirement.next(patch))
-            result = VersionRequirement.range(low, high)
-        } else if op == "~" {
-            result = VersionRequirement.range(low, numbers.count == 1 ? Version(try VersionRequirement.next(major), 0, 0) : Version(major, try VersionRequirement.next(minor), 0))
-        } else if op == "=" {
-            result = exact ? VersionRequirement.bounded(low, true, low, true) : VersionRequirement.range(low, try VersionRequirement.past(numbers))
-        } else if op == ">=" {
-            result = VersionRequirement.bounded(low, true, none, false)
-        } else if op == ">" {
-            result = exact ? VersionRequirement.bounded(low, false, none, false) : VersionRequirement.bounded(try VersionRequirement.past(numbers), true, none, false)
-        } else if op == "<" {
-            result = VersionRequirement.bounded(none, false, exact && low.isPreRelease ? low : low.firstPreRelease, false)
-        } else {
-            result = exact ? VersionRequirement.bounded(none, false, low, true) : VersionRequirement.bounded(none, false, (try VersionRequirement.past(numbers)).firstPreRelease, false)
-        }
-
-        return VersionRequirement(text: "", lower: result.lower, lowerInclusive: result.lowerInclusive, upper: result.upper, upperInclusive: result.upperInclusive,
-            mentionsPreRelease: low.isPreRelease)
-    }
-}
-
-extension VersionRequirement: Parsable {
-    /// The requirement the whole text writes: comparators joined by `,`,
-    /// white space allowed around each.
-    ///
-    /// ```sable
-    /// assert((try! VersionRequirement.parse(" >= 1.2 , < 2 ")).toString() == ">= 1.2 , < 2")
-    /// assert((try? VersionRequirement.parse("^1.2,")) == none)
-    /// assert((try? VersionRequirement.parse(">=1.*")) == none)
-    /// ```
-    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> VersionRequirement {
-        let scalars = text.toString().toArray()
-        var first = 0
-        var last = scalars.count
-        while first < last && scalars[first].isWhitespace {
-            first += 1
-        }
-
-        while last > first && scalars[last - 1].isWhitespace {
-            last -= 1
-        }
-
-        if first == last {
-            throw .Empty
-        }
-
-        var result = VersionRequirement.anyVersion
-        var start = first
-        while true {
-            let comma = Version.find(scalars, ',', start, last)
-            var from = start
-            var to = comma
-            while from < to && scalars[from].isWhitespace {
-                from += 1
-            }
-
-            while to > from && scalars[to - 1].isWhitespace {
-                to -= 1
-            }
-
-            if from == to {
-                throw .Invalid(at: from)
-            }
-
-            result = result.intersection(try VersionRequirement.comparator(scalars, from, to))
-            if comma == last {
-                break
-            }
-
-            start = comma + 1
-        }
-
-        return VersionRequirement(text: String(scalars[first..<last]), lower: result.lower, lowerInclusive: result.lowerInclusive, upper: result.upper,
-            upperInclusive: result.upperInclusive, mentionsPreRelease: result.mentionsPreRelease)
-    }
-}
-
-extension VersionRequirement: Formattable {
-    /// The requirement as it was written.
-    public fn format(_ spec: FormatSpec) -> String {
-        return spec.padded(text)
-    }
-
-    /// The requirement as it was written: what `parse` reads back.
-    public fn toString() -> String {
-        return text
-    }
-}
-
-extension VersionRequirement: Debug {
-    public fn debugDescription() -> String {
-        return text
     }
 }

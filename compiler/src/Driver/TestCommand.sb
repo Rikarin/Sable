@@ -31,6 +31,10 @@ struct TestOptions {
     var exclusivity: Bool? = none
     var bless: Bool = false
     var output: String? = none
+
+    /// '--emit llvm-ir': the harness's LLVM IR written to 'output' in
+    /// place of the harness, for any target, with no C compiler or sysroot.
+    var emitsIr: Bool = false
     var packageName: String? = none
 
     /// The JavaScript modules that give a browser's harness the page's
@@ -76,7 +80,7 @@ struct TestCommand {
 
     /// The options each run of the selection is given as they were, after
     /// its own: how the harness is built and run.
-    static let passedNames: String[>..] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out"]
+    static let passedNames: String[>..] = ["exact", "show-output", "in-process", "explicit", "seed", "cases-scale", "debug", "exclusivity", "target", "bless", "opt-level", "release", "harness-out", "emit"]
 
     static fn badUsage() -> Int {
         Lines.writeError("\(TestCommand.usage)\(Platform.newline)")
@@ -201,24 +205,23 @@ struct TestCommand {
             options.target = found
         }
 
-        options.imports = parsed.values("imports").map { NativeBuild.fullPath($0) }
-        if !options.imports.isEmpty && (options.target == none || options.target!.platform != .Browser) {
-            Lines.writeError("sable: --imports gives a browser's module the page's imports: it is for --target wasm32-browser\(Platform.newline)")
+        guard let imports = BuildCommand.pageImports(parsed, options.target) else {
             return TestCommand.badUsage()
         }
 
-        for page in options.imports {
-            if !File.exists(page) {
-                Lines.writeError("sable: no such file '\(page)'\(Platform.newline)")
-                return TestCommand.badUsage()
-            }
-        }
+        options.imports = imports
 
         options.docExamples = parsed.flag("doc")
         options.bless = parsed.flag("bless")
         options.packageName = parsed.value("package")
         if let path = parsed.value("harness-out") {
             options.output = NativeBuild.fullPath(path)
+        }
+
+        options.emitsIr = parsed.value("emit") == "llvm-ir"
+        if options.emitsIr && options.output == none {
+            Lines.writeError("sable: --emit llvm-ir writes the harness's IR to --harness-out's path\(Platform.newline)")
+            return TestCommand.badUsage()
         }
 
         options.harnessArguments.append(contentsOf: TestCommand.written(parsed, TestCommand.harnessOptions))
@@ -301,7 +304,7 @@ struct TestCommand {
         if path.hasPrefix("lib/") {
             within = String(path.dropFirst(4))
         } else {
-            let parts = path.split("/lib/", maxSplits: Int.max, omittingEmpty: false)
+            let parts = path.split("/lib/", maxSplits: .max, omittingEmpty: false)
             if parts.count > 1 {
                 within = String(parts[parts.count - 1])
             }
@@ -328,9 +331,9 @@ struct TestCommand {
             }
         }
 
-        var parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]))
+        var parseOptions = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]))
         if let target = options.target {
-            parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
+            parseOptions = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([options.optimise ? "RELEASE" : "DEBUG"]), minimumOs: target.minimumOs)
         }
 
         let directory = Path.directory(NativeBuild.fullPath(options.files[0]))
@@ -338,7 +341,7 @@ struct TestCommand {
         var own = Set<String>()
         for file in options.files {
             let name = (Path.relative(NativeBuild.fullPath(file), to: directory) ?? file).replacing("\\", with: "/")
-            let tree = SourceFile(name, ParsedFile.parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
+            let tree = SourceFile(name, .parse(Library.source(file), parseOptions), directory: BuildCommand.directoryOf(file))
             trees.append(tree)
             own.insert(name)
         }
@@ -360,6 +363,14 @@ struct TestCommand {
         if options.target != none {
             request = try PackageBuilder.withMinimumOs(workspace, request)
             options.target = request.target
+        }
+
+        // A browser's harness is given the page's imports of the package's
+        // own 'tests/**/*.imports.mjs' first, then '--imports''s (#619).
+        if options.target?.platform == .Browser {
+            var all = PackageBuilder.pageImports(member)
+            all.append(contentsOf: options.imports)
+            options.imports = all
         }
 
         let graph = try PackageBuilder.resolve(workspace, request)
@@ -393,6 +404,15 @@ struct TestCommand {
         }
 
         return TestCommand.runHarness(options, trees, workspace.root, workspace.targetDirectory, own, executables, cache: Path.join(Path.join(workspace.targetDirectory, "harness"), ResultCache.fileName(member.name)))
+    }
+
+    /// Whether a harness built for the target is run by this command: the
+    /// host's system and processor run it here, and a phone, WASI and the
+    /// browser have their runners ('executeOnDevice'); another machine's
+    /// (Linux's on Windows, arm64's on x86-64) is only built.
+    static fn runsHere(_ target: NativeTarget) -> Bool {
+        let host = NativeTarget.host
+        return target.runsOnDevice || (target.platform == host.platform && target.arch == host.arch)
     }
 
     /// Whether a package has a library or 'tests/' or 'benches/' files:
@@ -430,7 +450,7 @@ struct TestCommand {
         // same options, is run again (TestCommandMembers.sb).
         let kept = TestCommand.keptHarness(options, trees, cache)
         var measuring: CoverageMap? = none
-        if !TestCommand.reuseHarness(kept, executable) {
+        if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
             var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target)
 
             for warning in result.warnings {
@@ -444,6 +464,15 @@ struct TestCommand {
 
                 DiagnosticDocs.writeHint(result.errors)
                 return 1
+            }
+
+            if options.emitsIr {
+                if (try? File.write(executable, result.llvmIr!)) == none {
+                    Lines.writeError("sable: cannot write '\(executable)'\(Platform.newline)")
+                    return 1
+                }
+
+                return 0
             }
 
             if !NativeObjects.compilerAvailable {
@@ -481,6 +510,14 @@ struct TestCommand {
         }
 
         if options.output != none {
+            return 0
+        }
+
+        // A harness for another machine's system or processor, with no
+        // runner here for it (#618), is built, which checks it, and said
+        // not to have run.
+        if !TestCommand.runsHere(target) {
+            Lines.writeError("sable: the tests were built for \(target.given), which this machine (\(NativeTarget.host.os) on \(NativeTarget.host.arch)) does not run, so none ran: --harness-out <path> keeps the harness to run there\(Platform.newline)")
             return 0
         }
 

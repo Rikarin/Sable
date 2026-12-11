@@ -1,0 +1,58 @@
+module Sable.IO.Compression
+
+/// Where a decoder writes what it decompresses: a `ByteBuffer`, at its end,
+/// as it grows, or the caller's slice, from its start, as far as it goes. A
+/// decoder's step is written once for both and made for each.
+protocol DecodedBytes {
+    /// So many bytes at an address added after those written.
+    unsafe mutating fn add(raw address: Int, _ count: Int)
+
+    /// Room made for so many more bytes, where room can be made: at least
+    /// twice what there is if 'doubling', so that short runs do not each
+    /// move it.
+    mutating fn expect(_ count: Int, doubling: Bool)
+}
+
+/// A buffer, written at its end as it grows.
+struct BufferEnd: DecodedBytes {
+    var buffer: ByteBuffer
+
+    unsafe mutating fn add(raw address: Int, _ count: Int) {
+        buffer.write(from: RawPtr<U8>(address: address), byteCount: count)
+    }
+
+    mutating fn expect(_ count: Int, doubling: Bool) {
+        if !doubling {
+            buffer.reserveCapacity(count)
+        } else if count > buffer.capacity - buffer.count {
+            let doubled = 2 * buffer.capacity - buffer.count
+            buffer.reserveCapacity(count > doubled ? count : doubled)
+        }
+    }
+}
+
+/// The memory of the caller's slice, written from its start: no more than
+/// it has room for, which the decoder's limit is.
+struct SliceRoom: DecodedBytes {
+    let address: Int
+    let capacity: Int
+    var written: Int
+
+    unsafe mutating fn add(raw address: Int, _ count: Int) {
+        precondition(count <= capacity - written, "\(count) bytes after \(written) of \(capacity)")
+        copyBytes(from: address, to: self.address + written, count)
+        written += count
+    }
+
+    mutating fn expect(_ count: Int, doubling: Bool) { }
+
+    /// What the body decompresses, written into the slice where it lies: the
+    /// body is given its room, and the most it may write is its capacity.
+    static fn write(into target: inout U8[:], _ body: (inout SliceRoom) throws(CompressionError) -> CompressionProgress) throws(CompressionError) -> CompressionProgress {
+        let capacity = target.count
+        return try target.withMutablePointer { (start) throws(CompressionError) in
+            var room = SliceRoom(address: start.address, capacity: capacity, written: 0)
+            return try body(&room)
+        }
+    }
+}

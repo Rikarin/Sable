@@ -5,12 +5,8 @@ module Compiler.Syntax
 // around the members it did not reach, and gives the tree a full parse
 // would have given.
 //
-// The C# keys what each member's parse read by the member's node, by
-// reference. Here it is keyed by the index of the member's first token in
-// the stream it was parsed from, which names the same member: two members
-// with width never start at the same token, and one without is never
-// reused, so none is recorded for it. Until a class instance can be a key
-// by identity (#578), when it goes back to the node.
+// What each member's parse read is kept by the member's node, by identity
+// (ObjectIdentity), as the C# keys it by reference.
 
 import Sable.Syntax
 
@@ -20,6 +16,21 @@ struct TokenExtent {
     let lowest: Int
     let highest: Int
     let nesting: Int
+}
+
+/// What each member's parse read, by the member's node. A key's node is
+/// held with its extent, so that while the table lives no other node is
+/// given its identity.
+struct MemberExtents {
+    var extents: Dictionary<ObjectIdentity, (node: GreenNode, extent: TokenExtent)> = [:]
+
+    fn extent(of member: GreenNode) -> TokenExtent? {
+        return extents[ObjectIdentity(member)]?.extent
+    }
+
+    mutating fn record(_ member: GreenNode, _ extent: TokenExtent) {
+        extents[ObjectIdentity(member)] = (node: member, extent: extent)
+    }
 }
 
 /// What an incremental lex gives: the tokens, which old ones survived, and
@@ -108,7 +119,7 @@ struct IncrementalLexer {
             }
         }
 
-        let diagnostics = IncrementalLexer.mergeDiagnostics(oldDiagnostics, lexer.diagnostics, prefixEnd, oldSuffixStart < oldTokens.count ? oldPositions[oldSuffixStart] : Int.max, change.delta)
+        let diagnostics = IncrementalLexer.mergeDiagnostics(oldDiagnostics, lexer.diagnostics, prefixEnd, oldSuffixStart < oldTokens.count ? oldPositions[oldSuffixStart] : .max, change.delta)
         return IncrementalLexResult(tokens: tokens, diagnostics: diagnostics, reusedPrefixCount: prefixCount, reusedSuffixCount: reusedSuffix, oldSuffixStartIndex: oldSuffixStart, oldPositions: oldPositions, reflaggedIndices: reflagged)
     }
 
@@ -220,11 +231,9 @@ final class IncrementalReuse {
     var cursor: Int = 0
     var diagnosticPositions: Int[>..] = []
     var oldTokens: GreenNode[>..] = []
-    var extents: Dictionary<Int, TokenExtent> = [:]
+    var extents = MemberExtents()
     var newTokenCount: Int = 0
     var reflagged: Int[>..] = []
-
-    var count: Int => entries.count
 
     /// The member to reuse at a token index, parsed in the same context and
     /// at the same nesting.
@@ -237,7 +246,7 @@ final class IncrementalReuse {
     }
 
     /// The members of an old tree that survive an edit, by new token index.
-    static fn build(_ oldRoot: GreenNode, _ oldTokens: GreenNode[>..], _ oldExtents: Dictionary<Int, TokenExtent>, _ oldDiagnostics: SableDiagnostic[:], _ lexResult: IncrementalLexResult) -> IncrementalReuse {
+    static fn build(_ oldRoot: GreenNode, _ oldTokens: GreenNode[>..], _ oldExtents: MemberExtents, _ oldDiagnostics: SableDiagnostic[:], _ lexResult: IncrementalLexResult) -> IncrementalReuse {
         let reuse = IncrementalReuse()
         reuse.oldTokens = oldTokens
         reuse.extents = oldExtents
@@ -326,7 +335,7 @@ final class IncrementalReuse {
         }
 
         // A member with no note of what it read is not known to be safe.
-        guard let extent = extents[startIndex] else {
+        guard let extent = extents.extent(of: child) else {
             return
         }
 
@@ -437,9 +446,9 @@ public final class ParsedFile {
     /// old lexical ones and makes the parser's again.
     let lexicalDiagnostics: SableDiagnostic[>..]
     let parserDiagnostics: SableDiagnostic[>..]
-    let memberExtents: Dictionary<Int, TokenExtent>
+    let memberExtents: MemberExtents
 
-    init(_ text: String, _ root: GreenNode, _ options: ParseOptions, _ tokens: GreenNode[>..], _ hasDirectives: Bool, _ lexical: SableDiagnostic[>..], _ parser: SableDiagnostic[>..], _ memberExtents: Dictionary<Int, TokenExtent>) {
+    init(_ text: String, _ root: GreenNode, _ options: ParseOptions, _ tokens: GreenNode[>..], _ hasDirectives: Bool, _ lexical: SableDiagnostic[>..], _ parser: SableDiagnostic[>..], _ memberExtents: MemberExtents) {
         self.text = text
         self.root = root
         self.options = options
@@ -451,7 +460,7 @@ public final class ParsedFile {
         var all: SableDiagnostic[>..] = []
         all.append(contentsOf: lexical)
         all.append(contentsOf: parser)
-        all.sort(by: { (a: SableDiagnostic, b: SableDiagnostic) -> Bool in
+        all.sort(by: { a, b in
             if a.span.start != b.span.start {
                 return a.span.start < b.span.start
             }
@@ -470,7 +479,7 @@ public final class ParsedFile {
     public static fn parse(_ text: String, _ options: ParseOptions) -> ParsedFile {
         let lexer = Lexer(text, options)
         let tokens = lexer.lexAll()
-        return ParsedFile.parseFrom(text, options, tokens, lexer.diagnostics, lexer.sawDirective, none)
+        return .parseFrom(text, options, tokens, lexer.diagnostics, lexer.sawDirective, none)
     }
 
     /// An already lexed file, reusing old members where it may.
@@ -488,7 +497,7 @@ public final class ParsedFile {
         let reuse = IncrementalReuse.build(root, tokens, memberExtents, parserDiagnostics, lexResult)
         // Conservative: an added '#' may have made a directive.
         let directives = hasDirectives || change.newText.contains("#")
-        return ParsedFile.parseFrom(newText, options, lexResult.tokens, lexResult.diagnostics, directives, reuse)
+        return .parseFrom(newText, options, lexResult.tokens, lexResult.diagnostics, directives, reuse)
     }
 
     /// Several edits in order.

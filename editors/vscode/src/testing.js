@@ -184,7 +184,7 @@ function register(context) {
   const pending = new Map();
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((document) => {
-      const isManifest = ["package.sb", "workspace.sb", "sable.toml"].includes(path.basename(document.fileName));
+      const isManifest = ["package.sb", "workspace.sb"].includes(path.basename(document.fileName));
       if (document.languageId !== "sable" && !isManifest) {
         return;
       }

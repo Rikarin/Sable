@@ -74,8 +74,8 @@ extension LocalizableNumber {
         bare.sign = .Negative
         bare.zeroPadded = false
         var text = self.format(bare)
-        var format = NumberFormat(kind == .Percent ? NumberKind.Percent : NumberKind.Decimal)
-        format.grouping = spec.separator == none ? NumberGrouping.Never : NumberGrouping.Automatic
+        var format = NumberFormat(kind == .Percent ? .Percent : .Decimal)
+        format.grouping = spec.separator == none ? .Never : .Automatic
         format.sign = spec.sign
         if kind == .Percent && text.hasSuffix("%") {
             text = text.slice(from: 0, to: text.count - 1)
@@ -91,7 +91,7 @@ extension LocalizableNumber {
         var padding = FormatSpec()
         padding.width = spec.width
         padding.fill = spec.fill
-        padding.alignment = spec.alignment == .Automatic ? FormatAlignment.Right : spec.alignment
+        padding.alignment = spec.alignment == .Automatic ? .Right : spec.alignment
         return padding.padded(written)
     }
 
@@ -276,3 +276,65 @@ extension Decimal: LocalizableNumber {
 
 // Powers of ten that are floats exactly.
 const exactPowersOfTen: F64[13] = [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12]
+
+extension NumberPattern {
+    /// The number as the pattern writes it in the locale's symbols: its
+    /// digits, point, group separator — between groups of the sizes the
+    /// locale's own pattern has — and its signs. The pattern says where they go and how many digits
+    /// there are, as .NET's custom format strings do with a culture's
+    /// `NumberFormatInfo`; `¤` is written as it is.
+    ///
+    /// ```sable
+    /// let pattern = try! NumberPattern.parse("#,##0.00;(#,##0.00)")
+    /// assert(pattern.format(1234567.891, locale: Locale.of("de")!) == "1.234.567,89")
+    /// assert(pattern.format(-1234567, locale: Locale.of("en-IN")!) == "(12,34,567.00)")
+    /// ```
+    public fn format<T: LocalizableNumber>(_ value: T, locale: Locale) -> String {
+        let (symbols, patterns) = locale.data.numbers(locale.numberingSystem)
+        var written = NumberSymbols()
+        written.decimal = symbols[0]
+        written.group = symbols[1]
+        written.minus = symbols[2]
+        written.plus = symbols[3]
+        written.percent = symbols[4]
+        written.perMille = symbols[5]
+        written.notANumber = symbols[7]
+        written.infinity = symbols[8]
+        written.digits = (listed(numberingSystems, locale.numberingSystem) ?? "0123456789").toArray()
+        let own = try! NumberPattern.parse(patterns[0])
+        written.primaryGroupSize = own.positive.primaryGroupSize < 1 ? 3 : own.positive.primaryGroupSize
+        written.secondaryGroupSize = own.positive.secondaryGroupSize < 1 ? written.primaryGroupSize : own.positive.secondaryGroupSize
+
+        // The digits to as many places as the section of the number's sign
+        // writes, rounded there once; all of them for an exponent.
+        var parts = NumberParts(value.plainDigits(places: none, percent: false))
+        if !parts.isFinite {
+            return parts.isNaN ? written.notANumber : (parts.negative ? written.minus : "") + written.infinity
+        }
+
+        let section = parts.negative ? negative ?? positive : positive
+        var hasExponent = false
+        for piece in section.pieces {
+            if case .Exponent(_, _, _) = piece {
+                hasExponent = true
+            }
+        }
+
+        if !hasExponent && parts.power == none {
+            let places = section.maximumFractionDigits + section.scale
+            parts = NumberParts(value.plainDigits(places: places < 0 ? 0 : places, percent: false))
+        }
+
+        var digits = parts.whole + parts.fraction
+        var scale = parts.fraction.count
+        if let power = parts.power {
+            scale -= power
+            if scale < 0 {
+                digits = digits.paddedEnd(toWidth: digits.count - scale, with: '0')
+                scale = 0
+            }
+        }
+
+        return formatDecimal(negative: parts.negative, digits: digits, scale: scale, symbols: written)
+    }
+}

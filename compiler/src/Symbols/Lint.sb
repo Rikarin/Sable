@@ -75,6 +75,112 @@ final class ImportNames {
     init() { }
 }
 
+/// Where the files of one run of the lints write each name, and the names
+/// in the code their '#if's leave out: found once for each module, for the
+/// lints that look for a declaration's uses in every file
+/// (unused_private, unused_internal), which would otherwise read every
+/// file again for each declaration.
+final class NameUses {
+    var modules: Dictionary<String, NameIndex> = [:]
+
+    /// The files the run lints, whose bodies are bound whole anyway.
+    var linted: Set<SourceFile> = Set()
+
+    init(linted: SourceFile[>..] = []) {
+        for tree in linted {
+            self.linted.insert(tree)
+        }
+    }
+
+    /// The names of the files of a module and of those that import it, as
+    /// its tests do: a declaration that is not public is used there or
+    /// nowhere. What decides it is each file's header, so a file of
+    /// another module is not parsed for it.
+    fn of(_ compilation: Compilation, _ moduleName: String) -> NameIndex {
+        if let known = modules[moduleName] {
+            return known
+        }
+
+        let index = NameIndex()
+        modules[moduleName] = index
+        for tree in compilation.syntaxTrees {
+            if Lints.isCoreLibrary(tree) {
+                continue
+            }
+
+            let header = tree.header
+            if (header.moduleName ?? "") != moduleName && !header.imports.contains(moduleName) {
+                continue
+            }
+
+            if CompilationUnitSyntax.cast(tree.root) == none {
+                continue
+            }
+
+            let whole = linted.contains(tree)
+            for token in tree.root.descendantTokens() {
+                BodyFacts.addNames(token.leadingTrivia, &index.inactive)
+                BodyFacts.addNames(token.trailingTrivia, &index.inactive)
+                // A keyword may be a name too: 'Pass.region(x)'.
+                guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) else {
+                    continue
+                }
+
+                let name = Compilation.identifierName(token)
+                if index.places[name] == none {
+                    index.places[name] = []
+                }
+
+                index.places[name]!.append(NamePlace(tree, token, whole))
+            }
+        }
+
+        return index
+    }
+}
+
+/// The names one module's files write.
+final class NameIndex {
+    /// Each identifier's and keyword's places, by its name.
+    var places: Dictionary<String, NamePlace[>..]> = [:]
+    var inactive: Set<String> = Set()
+
+    init() { }
+}
+
+/// A place a name is written, and what it names there, asked of the model
+/// once: declarations of one name share their places.
+final class NamePlace {
+    let tree: SourceFile
+    let token: SyntaxToken
+
+    /// Whether the run lints the file, which binds its bodies whole: the
+    /// model asked binds them so, rather than each member again on its own.
+    let whole: Bool
+    var asked: Bool = false
+    var named: Symbol? = none
+
+    init(_ tree: SourceFile, _ token: SyntaxToken, _ whole: Bool) {
+        self.tree = tree
+        self.token = token
+        self.whole = whole
+    }
+
+    fn symbol(_ compilation: Compilation) -> Symbol? {
+        if !asked {
+            asked = true
+            let model = compilation.getSemanticModel(tree)
+            if whole {
+                model.ensureBound()
+            }
+
+            named = model.getSymbolOfToken(token)
+        }
+
+        return named
+    }
+}
+
 /// One file, as a lint sees it.
 public final class LintContext {
     public let compilation: Compilation
@@ -96,10 +202,15 @@ public final class LintContext {
     /// quadratic (#706).
     let importNames: ImportNames
 
-    init(_ compilation: Compilation, _ tree: SourceFile, importNames: ImportNames = ImportNames()) {
+    /// Where every file of the run writes each name, found when a lint
+    /// first asks (nameUses).
+    let names: NameUses
+
+    init(_ compilation: Compilation, _ tree: SourceFile, importNames: ImportNames = ImportNames(), names: NameUses = NameUses()) {
         self.compilation = compilation
         self.tree = tree
         self.importNames = importNames
+        self.names = names
         model = compilation.getSemanticModel(tree)
     }
 
@@ -155,6 +266,10 @@ public final class LintContext {
 
         return TextSpan(from: start, to: length.min(other: end + 1))
     }
+
+    /// Where the files of the run that can use the file's declarations
+    /// write each name.
+    var nameUses: NameIndex => names.of(compilation, tree.moduleName ?? "")
 
     fn takeReports() -> LintReport[>..] {
         let taken = reports

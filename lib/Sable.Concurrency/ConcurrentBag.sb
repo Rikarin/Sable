@@ -1,0 +1,151 @@
+module Sable.Concurrency
+
+// An unordered bag for many threads at once, spread over stripes, each an
+// array behind a lock of its own. A thread adds to and takes from the
+// stripe its runtime index picks, so threads that each add and take what
+// they added (.NET's case for the bag) seldom meet on a lock; a thread
+// whose stripe is empty takes from the others in turn.
+
+/// An unordered collection that many threads add to and take from at
+/// once: .NET's `ConcurrentBag`. A thread takes back first what it added
+/// itself, latest first; then what others added. Its values cross from
+/// thread to thread, so they are Sendable.
+///
+/// ```sable
+/// let spare = ConcurrentBag<Int>()
+/// spare.add(1)
+/// spare.add(2)
+/// assert(spare.count == 2)
+/// assert(spare.take() == 2)
+/// assert(spare.peek() == 1)
+/// assert(spare.take() == 1 && spare.take() == none)
+/// ```
+@immutable
+public final class ConcurrentBag<Element: Sendable> {
+    let stripes: Mutex<Element[>..]>[>..]
+
+    /// An empty bag.
+    public init() {
+        var count = 1
+        while count < Platform.processorCount && count < 64 {
+            count *= 2
+        }
+
+        var stripes: Mutex<Element[>..]>[>..] = []
+        for _ in 0..<count {
+            stripes.append(Mutex<Element[>..]>([]))
+        }
+
+        self.stripes = stripes
+    }
+
+    // The stripe the calling thread adds to, and takes from first.
+    fn home() -> Int {
+        return Runtime.threadIndex() & (stripes.count - 1)
+    }
+
+    /// Adds the value.
+    public fn add(_ value: Element) {
+        stripes[home()].withLock { $0.append(value) }
+    }
+
+    /// Adds each of the values, as one step on the thread's own stripe.
+    public fn add(contentsOf values: Element[:]) {
+        stripes[home()].withLock { stripe in
+            for value in values {
+                stripe.append(value)
+            }
+        }
+    }
+
+    /// Takes a value: the latest the thread added that is left, else one
+    /// another thread added; none when the bag is empty.
+    public fn take() -> Element? {
+        let first = home()
+        for offset in 0..<stripes.count {
+            let taken = stripes[(first + offset) & (stripes.count - 1)].withLock { stripe in
+                stripe.isEmpty ? none : stripe.removeLast()
+            }
+
+            if taken.isSome {
+                return taken
+            }
+        }
+
+        return none
+    }
+
+    /// The value 'take()' would take now, left in the bag.
+    public fn peek() -> Element? {
+        let first = home()
+        for offset in 0..<stripes.count {
+            let found = stripes[(first + offset) & (stripes.count - 1)].withLock { $0.last }
+            if found.isSome {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// How many values it holds: each stripe counted in turn, so values
+    /// added and taken meanwhile may or may not be.
+    public var count: Int {
+        get {
+            var total = 0
+            for stripe in stripes {
+                total += stripe.withLock { $0.count }
+            }
+
+            return total
+        }
+    }
+
+    /// Whether it holds no value, as 'count' sees it.
+    public var isEmpty: Bool {
+        get {
+            for stripe in stripes {
+                if !stripe.withLock({ $0.isEmpty }) {
+                    return false
+                }
+            }
+
+            return true
+        }
+    }
+
+    /// Every value it holds, in no order, left in it.
+    ///
+    /// ```sable
+    /// let bag = ConcurrentBag<Int>()
+    /// bag.add(contentsOf: [3, 4])
+    /// assert(bag.toArray().sorted() == [3, 4])
+    /// ```
+    public fn toArray() -> Element[>..] {
+        var all: Element[>..] = []
+        for stripe in stripes {
+            stripe.withLock { all.append(contentsOf: $0) }
+        }
+
+        return all
+    }
+
+    /// Takes every value it holds, in no order.
+    ///
+    /// ```sable
+    /// let bag = ConcurrentBag<Int>()
+    /// bag.add(5)
+    /// assert(bag.drain() == [5] && bag.isEmpty)
+    /// ```
+    public fn drain() -> Element[>..] {
+        var all: Element[>..] = []
+        for stripe in stripes {
+            stripe.withLock { values in
+                all.append(contentsOf: values)
+                values.removeAll()
+            }
+        }
+
+        return all
+    }
+}

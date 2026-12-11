@@ -21,7 +21,7 @@ final class Timeline: Sendable {
     init<C: Clock>(_ clock: C) {
         let start = clock.now()
         elapsed = { clock.now().durationSince(start) }
-        sleep = { (at: Duration) in try await clock.sleep(until: start.saturatingAdding(at)) }
+        sleep = { at in try await clock.sleep(until: start.saturatingAdding(at)) }
     }
 }
 
@@ -95,7 +95,7 @@ struct LimiterState<B: PermitBank> {
     // Grants the queue, in its order, what the bank has free.
     mutating fn drain(_ order: QueueProcessingOrder, at now: Duration) {
         while !queue.isEmpty {
-            let at = order == QueueProcessingOrder.OldestFirst ? 0 : queue.count - 1
+            let at = order == .OldestFirst ? 0 : queue.count - 1
             let waiter = queue[at]
             // Zero permits waits for any to be free, and takes none.
             if bank.available < (waiter.permits > 0 ? waiter.permits : 1) {
@@ -103,7 +103,7 @@ struct LimiterState<B: PermitBank> {
             }
 
             bank.take(waiter.permits, at: now)
-            _ = queue.remove(at: at)
+            queue.remove(at: at)
             queued -= waiter.permits
             succeeded += 1
             waiter.status.store(1)
@@ -116,7 +116,7 @@ struct LimiterState<B: PermitBank> {
         var i = 0
         while i < queue.count {
             if queue[i].id == waiter.id {
-                _ = queue.remove(at: i)
+                queue.remove(at: i)
                 queued -= waiter.permits
                 return true
             }
@@ -144,7 +144,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
 
     init(_ bank: B, queueLimit: Int, order: QueueProcessingOrder, timeline: Timeline) {
         precondition(queueLimit >= 0, "a queue cannot hold \(queueLimit) permits")
-        state = Mutex(LimiterState<B>(bank))
+        state = Mutex(LimiterState(bank))
         self.queueLimit = queueLimit
         self.order = order
         self.timeline = timeline
@@ -167,7 +167,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
 
     fn giveBack(_ count: Int) {
         let now = timeline.elapsed()
-        state.withLock { (s: inout LimiterState<B>) -> Void in
+        state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
             s.bank.giveBack(count, at: now)
             s.drain(order, at: now)
@@ -177,9 +177,9 @@ final class LimiterCore<B: PermitBank>: Sendable {
     fn tryAcquire(_ permits: Int) -> RateLimitLease {
         check(permits)
         let now = timeline.elapsed()
-        let taken = state.withLock { (s: inout LimiterState<B>) -> Bool in
+        let taken = state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
-            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == QueueProcessingOrder.NewestFirst) {
+            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == .NewestFirst) {
                 s.bank.take(permits, at: now)
                 s.succeeded += 1
                 return true
@@ -208,7 +208,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
         let now = timeline.elapsed()
         let admission = state.withLock { (s: inout LimiterState<B>) -> Admission in
             s.bank.refresh(at: now)
-            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == QueueProcessingOrder.NewestFirst) {
+            if s.bank.available >= (permits > 0 ? permits : 1) && (s.queued == 0 || order == .NewestFirst) {
                 s.bank.take(permits, at: now)
                 s.succeeded += 1
                 return .Decided(RateLimitLease())
@@ -219,7 +219,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
                 return .Decided(RateLimitLease(failedWithRetryAfter: s.bank.retryAfter(permits, queued: s.queued, at: now)))
             }
 
-            if order == QueueProcessingOrder.NewestFirst {
+            if order == .NewestFirst {
                 while s.queued + permits > queueLimit {
                     let oldest = s.queue.remove(at: 0)
                     s.queued -= oldest.permits
@@ -270,17 +270,17 @@ final class LimiterCore<B: PermitBank>: Sendable {
             let ticket = waiter.woken.ticket
             let status = waiter.status.load()
             if status == 1 {
-                _ = registration.unregister()
+                registration.unregister()
                 return granted(waiter.permits)
             }
 
             if status == 2 {
-                _ = registration.unregister()
+                registration.unregister()
                 return RateLimitLease(failedWithRetryAfter: none, reason: "put out of the queue by a newer request")
             }
 
             if Task.isCancelled || cancellation.isCancellationRequested {
-                _ = registration.unregister()
+                registration.unregister()
                 cancel(waiter)
                 throw CancellationError()
             }
@@ -294,7 +294,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     // with time are then spent, as .NET's are.)
     fn cancel(_ waiter: Waiter) {
         let now = timeline.elapsed()
-        state.withLock { (s: inout LimiterState<B>) -> Void in
+        state.withLock { (s: inout LimiterState<B>) in
             s.bank.refresh(at: now)
             if !s.withdraw(waiter) && waiter.status.load() == 1 && s.bank.givesBackOnRelease {
                 s.bank.giveBack(waiter.permits, at: now)
@@ -309,7 +309,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     fn pump() async {
         while true {
             let now = timeline.elapsed()
-            let next = state.withLock { (s: inout LimiterState<B>) -> Duration? in
+            let next = state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 s.drain(order, at: now)
                 let refill = s.queue.isEmpty ? none : s.bank.nextRefill(at: now)
@@ -336,7 +336,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     var statistics: RateLimiterStatistics {
         get {
             let now = timeline.elapsed()
-            return state.withLock { (s: inout LimiterState<B>) -> RateLimiterStatistics in
+            return state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 return RateLimiterStatistics(availablePermits: s.bank.available, queuedPermits: s.queued, successfulLeases: s.succeeded, failedLeases: s.failed)
             }
@@ -346,7 +346,7 @@ final class LimiterCore<B: PermitBank>: Sendable {
     var idleDuration: Duration? {
         get {
             let now = timeline.elapsed()
-            return state.withLock { (s: inout LimiterState<B>) -> Duration? in
+            return state.withLock { (s: inout LimiterState<B>) in
                 s.bank.refresh(at: now)
                 if !s.queue.isEmpty {
                     return none

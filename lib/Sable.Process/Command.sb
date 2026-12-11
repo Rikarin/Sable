@@ -1,5 +1,6 @@
 module Sable.Process
 
+import Sable.Concurrency
 import Sable.IO
 
 /// A program to run, and how: Rust's `Command`, .NET's `ProcessStartInfo`.
@@ -33,16 +34,43 @@ public struct Command {
     var directory: String
     var streams: Stdio?[>..]
 
+    // How it is started, platform.h's ProcessSpec: none for as this
+    // program is.
+    var detaching: Bool
+    var windowless: Bool
+    var group: Int?
+    var user: Int?
+    var userGroup: Int?
+    var scheduling: ThreadPriority?
+    var processors: Int[>..]?
+
+    // The account it runs as on Windows, and its password's UTF-8 bytes,
+    // each XORed with 0xA5: a description of the command (Reflect's, which
+    // a value printed is) shows numbers, never the password's text. That
+    // keeps it out of logs, and is no encryption. Bytes, not a function
+    // returning the text, so that a Command stays Sendable.
+    var account: String?
+    var secret: U8[>..]?
+
     /// The program run with no arguments, as this program is run: its
     /// directory, its variables, its streams.
     public init(_ program: String) {
         self.program = program
         given = []
-        variables = Dictionary<String, OsString>()
+        variables = Dictionary()
         removed = []
         cleared = false
         directory = ""
         streams = [none, none, none]
+        detaching = false
+        windowless = false
+        group = none
+        user = none
+        userGroup = none
+        scheduling = none
+        processors = none
+        account = none
+        secret = none
     }
 
     /// The arguments it is given, after its own name, as text: what in one
@@ -101,7 +129,7 @@ public struct Command {
     /// Windows program needs SystemRoot.)
     public fn clearEnvironment() -> Command {
         var command = self
-        command.variables = Dictionary<String, OsString>()
+        command.variables = Dictionary()
         command.cleared = true
         return command
     }
@@ -138,6 +166,249 @@ public struct Command {
         return command
     }
 
+    // ---- How it is started -------------------------------------------------
+
+    /// Started detached, a daemon that outlives this program and is not
+    /// ended with it: in a session of its own on POSIX (`setsid`), so no
+    /// terminal's hangup or Ctrl-C reaches it, and on Windows with no
+    /// console (`DETACHED_PROCESS`) and out of a job this program is in,
+    /// where the job lets it leave. Its streams not said to be anything are
+    /// nothing (`Stdio.Null`), not this program's, which a program reading
+    /// them would otherwise wait on. It leads its own process group, so
+    /// `Child.signalGroup` reaches what it starts; and is a `Child` as any
+    /// other is, to be waited for while this program runs, or let go.
+    ///
+    /// ```sable
+    /// fn startServer() throws -> Int {
+    ///     let server = try Command("server").arguments(["--port", "8080"]).stdout(.File(path: "server.log")).detached().spawn()
+    ///     return server.id
+    /// }
+    /// ```
+    public fn detached() -> Command {
+        var command = self
+        command.detaching = true
+        return command
+    }
+
+    /// Started in a process group: of its own for 0 (it leads it, its id the
+    /// group's), else the group of that id, which must be one of this
+    /// program's session: POSIX's `setpgid`, Rust's `process_group`. Ctrl-C
+    /// at a terminal reaches the terminal's foreground group alone, and
+    /// `Child.signalGroup` reaches all of the group. Windows starts it in a
+    /// group of its own (`CREATE_NEW_PROCESS_GROUP`, which no Ctrl-C
+    /// reaches) and has no other to join: one given throws Unsupported.
+    ///
+    /// ```sable
+    /// // Interrupted, as Ctrl-C would, with the compilers it started.
+    /// fn interrupt(_ build: Child) throws {
+    ///     _ = try build.signalGroup(.Interrupt)
+    /// }
+    ///
+    /// let make = Command("make").argument("-j8").processGroup(0)
+    /// assert(make.argumentList == ["-j8"])
+    /// ```
+    public fn processGroup(_ id: Int) -> Command {
+        var command = self
+        command.group = id
+        return command
+    }
+
+    /// Started with no console window on Windows (`CREATE_NO_WINDOW`): a
+    /// console program a GUI program starts shows none. Its streams are
+    /// still what they are said to be. Elsewhere, where no program is given
+    /// a window by being started, it is started as it would be.
+    ///
+    /// ```sable
+    /// let command = Command("git").arguments(["status", "--short"]).noWindow()
+    /// assert(command.program == "git")
+    /// ```
+    public fn noWindow() -> Command {
+        var command = self
+        command.windowless = true
+        return command
+    }
+
+    /// Run as the user of the id (POSIX's `setuid`, Rust's `uid`): only
+    /// root may give it another than its own, and root's other groups are
+    /// then not its. Windows, which has no user ids and starts a program as
+    /// another user by the user's password, `user(_:password:)`, throws
+    /// Unsupported.
+    ///
+    /// ```sable
+    /// fn runAsNobody() async throws -> Bool {
+    ///     return try await Command("id").userId(65534).groupId(65534).status().success
+    /// }
+    /// ```
+    public fn userId(_ id: Int) -> Command {
+        var command = self
+        command.user = id
+        return command
+    }
+
+    /// Run in the group of the id (POSIX's `setgid`, Rust's `gid`): only
+    /// root may give it one that is not its own. Windows throws Unsupported.
+    public fn groupId(_ id: Int) -> Command {
+        var command = self
+        command.userGroup = id
+        return command
+    }
+
+    /// Run as the Windows account of the name, logged on by its password:
+    /// .NET's `UserName`, `Domain` and `Password`, Windows'
+    /// `CreateProcessWithLogonW`. The name is the account's on this machine
+    /// ("build"), a domain's ("CORP\\build") or a principal's
+    /// ("build@corp.example"). Its profile is not loaded, as .NET's is not
+    /// unless asked; its environment is the account's own, unless the
+    /// command is given one (`environment`, `clearEnvironment`), and its
+    /// directory must be one the account may enter. A name or password the
+    /// system will not log on by, or an account that may not log on
+    /// (disabled, expired, locked out), is refused with `ProcessError.Logon`;
+    /// a program running as the system's own account (LocalSystem, a
+    /// service's) may not start one so.
+    ///
+    /// The password is kept by the command, as the text given is, until it
+    /// is started; the copies made to start it are zeroed once the system
+    /// has it, and it is never shown: not by an error, not in a description.
+    ///
+    /// POSIX starts a program as another user by privilege, not by a
+    /// password (`userId(_:)` and `groupId(_:)`, as root), and has no call
+    /// that checks one but PAM, a library: it throws Unsupported there.
+    ///
+    /// ```sable
+    /// fn runAsBuild(_ password: String) async throws -> Bool {
+    ///     return try await Command("cmd.exe").arguments(["/c", "whoami"]).user("build", password: password).status().success
+    /// }
+    ///
+    /// let command = Command("whoami").user("CORP\\build", password: "not shown")
+    /// assert(command.userName == "CORP\\build")
+    /// ```
+    public fn user(_ name: String, password: String) -> Command {
+        var command = self
+        command.account = name
+        var masked: U8[>..] = []
+        masked.reserveCapacity(password.utf8.count)
+        for byte in password.utf8 {
+            masked.append(byte ^ 0xA5)
+        }
+
+        command.secret = masked
+        return command
+    }
+
+    /// The account it is to run as (`user(_:password:)`), if one is given.
+    public var userName: String? => account
+
+    /// Run at the priority: as `ThreadPriority` says for a thread, the nice
+    /// value on POSIX (19, 10, 0, -5, -10, `Lowest` to `Highest`) and on
+    /// Windows the priority class (idle, below normal, normal, above
+    /// normal, high), .NET's `PriorityClass`. On POSIX one above this
+    /// program's own, as any above `Normal` is, needs privilege, and its
+    /// start is refused without it (PermissionDenied).
+    ///
+    /// ```sable
+    /// fn compress() async throws -> Bool {
+    ///     return try await Command("xz").argument("backup.tar").priority(.Lowest).status().success
+    /// }
+    /// ```
+    public fn priority(_ priority: ThreadPriority) -> Command {
+        var command = self
+        command.scheduling = priority
+        return command
+    }
+
+    /// Run on the processors alone, by id (`LogicalProcessor.id`), as
+    /// `Thread.setAffinity` binds a thread: Linux's `sched_setaffinity`,
+    /// Windows' process affinity mask, which has the ids below 64 of its
+    /// processor group. A set none of the machine's processors is of
+    /// throws. macOS binds no process to processors, and throws
+    /// Unsupported.
+    ///
+    /// ```sable
+    /// fn benchmark() async throws -> Bool {
+    ///     return try await Command("bench").affinity([0, 1]).status().success
+    /// }
+    /// ```
+    public fn affinity(_ processors: Int[>..]) -> Command {
+        var command = self
+        command.processors = processors
+        return command
+    }
+
+    // What 'files' has after the streams' for the runtime, as
+    // sable_process_spawn reads it, and the flags that say so.
+    fn startFlags(_ files: inout String[>..]) throws(ProcessError) -> Int {
+        var flags = (detaching ? 1024 : 0) | (windowless ? 2048 : 0)
+        if group == none && user == none && userGroup == none && scheduling == none && processors == none && account == none {
+            return flags
+        }
+
+        for id in [group, user, userGroup] {
+            if let id = id {
+                if id < 0 || id > 0x7FFF_FFFF {
+                    throw .InvalidArgument(text: "\(id)")
+                }
+            }
+        }
+
+        var ids: String[>..] = []
+        if let processors = processors {
+            if processors.isEmpty {
+                throw .InvalidArgument(text: "no processor")
+            }
+
+            for id in processors {
+                if id < 0 {
+                    throw .InvalidArgument(text: "\(id)")
+                }
+
+                ids.append("\(id)")
+            }
+        }
+
+        flags = flags | 4096
+        files.append(Command.number(group))
+        files.append(Command.number(user))
+        files.append(Command.number(userGroup))
+        files.append(Command.number(scheduling.map { Command.level($0) }))
+        files.append(ids.joined(separator: ","))
+        return flags
+    }
+
+    // The account's name refused where the system could not log on by it.
+    fn checkAccount() throws(ProcessError) {
+        if let name = account {
+            if name.isEmpty || name.contains('\u{0}') {
+                throw .InvalidArgument(text: name)
+            }
+
+            if let secret = secret {
+                if secret.contains(0xA5) {
+                    // Not the password itself, which nothing shows.
+                    throw .InvalidArgument(text: "a password with a NUL in it")
+                }
+            }
+        }
+    }
+
+    static fn number(_ value: Int?) -> String {
+        if let value = value {
+            return "\(value)"
+        }
+
+        return ""
+    }
+
+    // Sable.Concurrency's ThreadPriority's level, -2 to 2.
+    static fn level(_ priority: ThreadPriority) -> Int {
+        return match priority {
+            case .Lowest  => -2
+            case .Low     => -1
+            case .Normal  => 0
+            case .High    => 1
+            case .Highest => 2
+        }
+    }
+
     // ---- Running it --------------------------------------------------------
 
     /// Started, and running as this program goes on.
@@ -163,12 +434,12 @@ public struct Command {
         var files: String[>..] = []
         var i = 0
         for stream in streams {
-            let chosen = stream ?? Stdio.Inherit
+            let chosen = stream ?? (detaching ? .Null : .Inherit)
             try ProcessError.check(chosen.path)
             flags = flags | (chosen.kind << (2 * i))
             if chosen.isPipe {
                 if chosen.path == "-1" {
-                    throw ProcessError.InvalidArgument(text: "a pipe's end, closed")
+                    throw .InvalidArgument(text: "a pipe's end, closed")
                 }
 
                 flags = flags | (128 << i)
@@ -184,9 +455,37 @@ public struct Command {
             entries = try environmentEntries()
         }
 
-        let handle = Runtime.spawn(program, given.map { Command.system($0) }, entries, flags, directory, files)
+        flags = flags | (try startFlags(&files))
+        try checkAccount()
+        let arguments = given.map { Command.system($0) }
+        var handle = 0
+        if let name = account {
+            // The password's bytes, with a NUL after them, read by the runtime
+            // by their address while it starts the program, which then zeroes
+            // them: no text of them is made, and the array never grows, so
+            // no copy of them is let go of unzeroed.
+            let masked = secret ?? []
+            let count = masked.count
+            var bytes: U8[>..] = []
+            bytes.reserveCapacity(count + 1)
+            for byte in masked {
+                bytes.append(byte ^ 0xA5)
+            }
+
+            bytes.append(0)
+            files.append(name)
+            handle = bytes.withMutablePointer { start in
+                var all = files
+                all.append("\(start.address)")
+                all.append("\(count)")
+                return Runtime.spawn(program, arguments, entries, flags | 8192, directory, all)
+            }
+        } else {
+            handle = Runtime.spawn(program, arguments, entries, flags, directory, files)
+        }
+
         if handle == 0 {
-            throw ProcessError.last(program: program, directory: directory, files: files)
+            throw .last(program: program, directory: directory, files: files, user: account ?? "")
         }
 
         return Child(handle: handle)
@@ -201,7 +500,7 @@ public struct Command {
         while i < 3 {
             if let stream = streams[i] {
                 if stream.kind == Stdio.Piped.kind {
-                    command.streams[i] = Stdio.Null
+                    command.streams[i] = .Null
                 }
             }
 
@@ -230,12 +529,12 @@ public struct Command {
 
     /// Run to its end, with the text to read, as UTF-8.
     public fn output(input: String) async throws(ProcessError) -> Completed {
-        return try await capture(input.utf8.toArray(), stdin: Stdio.Piped)
+        return try await capture(input.utf8.toArray(), stdin: .Piped)
     }
 
     /// Run to its end, with the bytes to read.
     public fn output(input: U8[>..]) async throws(ProcessError) -> Completed {
-        return try await capture(input, stdin: Stdio.Piped)
+        return try await capture(input, stdin: .Piped)
     }
 
     fn capture(_ input: U8[>..], stdin: Stdio) async throws(ProcessError) -> Completed {
@@ -291,7 +590,7 @@ public struct Command {
             while let end = bytes[start...].firstIndex(of: 0) {
                 let entry = bytes[start..<(start + end)]
                 let name = entry.firstIndex(of: 0x3D) ?? entry.count
-                if !isReplaced(String.fromUtf8Lossy(entry[..<name])) {
+                if !isReplaced(.fromUtf8Lossy(entry[..<name])) {
                     entries.append(Command.system(OsString(bytes: entry)))
                 }
 
@@ -301,7 +600,7 @@ public struct Command {
 
         for (name, value) in variables {
             if name.isEmpty || name.contains('=') {
-                throw ProcessError.InvalidArgument(text: name)
+                throw .InvalidArgument(text: name)
             }
 
             try ProcessError.check(name)
@@ -341,7 +640,7 @@ public struct Command {
     // hands them to the system as they are.
     static fn system(_ text: OsString) -> String {
         unsafe {
-            return String.fromUtf8Unchecked(text.bytes)
+            return .fromUtf8Unchecked(text.bytes)
         }
     }
 }

@@ -822,8 +822,8 @@ so the caller owns the allocation; then `alloc_ref [stack]`,
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
 elements on the heap once it grows past the room it was given. A number's
-text (`string_from_Int` and the like, an integer of up to 64 bits or an
-F64) is written into the frame as `string_from_frame_Int`: a string's header
+text (`string_from_Int` and the like, an integer of up to 64 bits or any
+float) is written into the frame as `string_from_frame_Int`: a string's header
 and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
 comes round, however many blocks the body has: every value holding it is
 made where the allocation's block dominates (or made and gone in one
@@ -887,21 +887,52 @@ moves to the heap and no header is needed for the runtime to grow it. A
 literal of constants, a constant of the program that is copied to the
 heap the first time it is changed, is made in the frame when it is
 changed there (written, or appended to so), so that the change allocates
-nothing. One appended to in a loop, sliced, changed while a loop goes
-over it, handed to the runtime or to a callee that may keep or grow it,
-of elements of a size known only at run time, or built with debug
-information keeps the runtime's header. Appended to in a loop, it may
-outgrow any room, and the runtime's growth reads and rewrites the header
-(its count, capacity, elements' address and the flag that it is in the
-frame) and moves the elements to the heap; one appended to a counted
-number of times that also keeps its header (sliced, say) is still given
-room in the frame for the appends (`StackHeaders.Room`), its capacity
-theirs too, and appends there, inline. Sliced, it is
-made in the frame when no slice outlives the function (a slice followed
-as a copy is): a slice is a counted reference to the header, through
-which it reads the elements' address, so its destroys stay counted and a
-write through the slice copies the run first; before, a slice kept the
-literal on the heap. An
+nothing. One appended to in a loop, or more times than 16, is laid out as
+one lent, with room for 128 bytes of elements more
+(`StackHeaders.grownRoom`), its elements' address read from the header for
+each element: past that room the runtime moves the elements to a buffer
+of their own, or resizes it (`sable_frame_array_grow`), and its destroy
+frees that buffer. Where every object is tracked (`SABLE_CHECK_LEAKS`, for
+the heap's snapshots, `sable_heap_tracked`) they move instead to an array
+of the heap, the same in layout, which the slot holds from then on and
+its destroy releases; one of counted elements is then given no room, so
+that its first append makes that array. Given room (`reserveCapacity`),
+appended to from a slice or cut short (`array_reserve`,
+`array_append_all`, `array_truncate`), it grows so too, through the
+runtime's frame forms of those calls; emptied (`= []`) and appended to
+again, it is in the frame again, empty. Sliced, it is lent to its slices,
+which view it through the header written in the frame and hold it
+uncounted, made with no retain and let go of with no release, when its
+elements are trivial and never written. Written, or of counted elements,
+it is held: the header's first word of counts, which nothing else reads,
+counts it and its slices, the last of them to go releasing the elements,
+so that a slice reads them after the array is let go of; a write while a
+slice holds it first moves it to an array of the heap
+(`sable_frame_array_copy`), which the slot holds from then on as any
+array, retained by the slices made of it, so that the slices see the
+elements as they were. One sliced that also grows or is emptied, changed
+while a loop goes over it, handed to a callee that may keep or write it,
+or built with debug information keeps the runtime's header, as
+does one handed to the runtime other than to read, write, slice or grow
+it as above: `array_address`, `array_append_holes`, `array_append_raw`,
+`array_append_repeating`, `array_append_utf8`, `array_capacity`,
+`array_clear`, `array_get_in_bounds`, `array_lend_range`,
+`array_mismatch`, `array_of_slice`, `array_of_slice_take`,
+`array_remove_last`, `array_return_range`, `array_rotate`,
+`array_shares`, `array_store_slice`, `array_take` and `array_unshare`. One
+appended to a counted number of times that also keeps its header is still
+given room in the frame for the appends (`StackHeaders.Room`), its
+capacity theirs too, and appends there, inline. Kept on the heap, a slice
+is a counted reference to the header, through which it reads the
+elements' address, so its destroys stay counted and a write through the
+slice copies the run first. One of elements whose size is known only at
+run time (a generic function compiled once, docs/06 §6.2) that is only
+counted, read, written in place and destroyed is its elements alone too
+(#765): a block made where the function starts, as large as its count of
+them by the stride their metadata gives, each element reached by that
+stride and copied, assigned and destroyed by its witnesses; lent, sliced
+or appended to, it is the runtime's array, as before, since the header
+those need is laid out by types known here. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test
@@ -914,7 +945,13 @@ at a fixed offset from its address, the same for a block in the frame
 and one on the heap, which its slot may come to hold; a callee it is lent
 to may copy it, counting it in the header (the copy on write that follows
 releases that count); and the runtime's growth of it reads the count and
-the flags. What the header holds for a slice, the runtime or a callee
+the flags. One none of these reach (`StackHeaders.findBlocks`, #765) —
+whose empty value fits the frame, and that it and its slots only reach
+its bytes, in place, move it from slot to slot and destroy it uncounted —
+never grows, is never counted and never leaves the frame: its header is
+never written, the frame has room for its empty value alone, past the
+header's bytes, where every view of it expects its bytes, and its destroy,
+and a store over it, are nothing. What the header holds for a slice, the runtime or a callee
 that keeps or grows the array is the array itself: an array value is the
 address of its header, and each of these is handed that address and may
 keep it, so a frame array without one would need a value of another
@@ -1008,6 +1045,20 @@ copy is retained then. The tree of `reuse-tests`, bumped 10 times and
 inserted into 100 times, allocates 1,123 objects rather than 12,715 — the
 1,023 it is built of and the 100 leaves inserted — and retains none rather
 than 12,820, releasing 12,825 times rather than 25,645.
+
+A union of an empty case and a boxed one (`Leaf`, `Node(Tree, Int,
+Tree)`) is a nullable reference to its box, and is paired as an optional
+class reference is. A `match` takes it apart differently: `case .Node(let
+l, let v, let r) => .Node(bump(l), v + 1, bump(r))` copies the box's
+fields into the bindings' slots and releases the union before the calls,
+where the slots end only after the arms join. The binding is moved into
+its consuming call all the same, its slot left holding the empty case
+(`ForwardCopies.tryMoveLeavingEmpty`), and the release of the union a
+switch has just taken apart is paired across the calls with the box made
+after them (`ReuseMemory.isTakenApart`), the copies of the box's fields
+taken where it is unique. A depth-8 tree bumped 10 times (`reuse-tests`)
+allocates 255 objects rather than 2,805, and retains none rather than
+2,540.
 
 ### 3.8 Exit criteria
 
@@ -2639,8 +2690,9 @@ Full design in [05-toolchain.md](05-toolchain.md).
 - A manifest, `sable.lock`, semver resolution (PubGrub), workspaces,
   feature flags, build scripts with a capability sandbox. The manifest is
   `package.sb` (and `workspace.sb`) — Sable, evaluated in the interpreter
-  under docs/05 §5.2.4's rules to the canonical `sable.toml`, which is cached
-  by content and published in its place; `sable new`, `init`, `add` and
+  under docs/05 §5.2.4's rules to canonical TOML, which is cached by
+  content; a package is published with its `package.sb`, and no
+  `sable.toml` is read as a manifest (#801); `sable new`, `init`, `add` and
   `remove` write and edit it through the syntax tree
 - Registry: content-addressed, immutable versions, signed, with a mirror story
 - **Incremental compilation** on a query-based engine (Salsa / `rustc`-style),
@@ -2826,8 +2878,8 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
   arrays, comments; dates checked and kept as text) whose errors carry file,
   line and column, held to the library's parser (Sable.Serialize's Toml) by
   `TomlAgreementTests`: the driver reads its manifests before it can compile
-  a library to read them with. `sable.toml` (written by hand, or what a `package.sb` evaluates
-  to) is read into a `Manifest` — `[package]`, `[lib]`,
+  a library to read them with. What a `package.sb` evaluates to is read
+  into a `Manifest` — `[package]`, `[lib]`,
   `[[bin]]`, the three dependency tables, `[features]`, `[profile.dev]` and
   `[profile.release]`, `[workspace]`, `[build]`, `[registry] path` — and
   every validation error names the file, the line and the key. Profiles act
@@ -2938,7 +2990,7 @@ merge; the cache has no garbage collection; there is no network registry.
 JSON-RPC 2.0 over stdio with `Content-Length` framing, System.Text.Json and
 nothing else. The workspace is the open documents plus the `.sb` files under
 the root (less `target/`, `vendor/` and hidden directories). Each package
-under the root — found by its manifest, `package.sb` or `sable.toml`, and
+under the root — found by its manifest, `package.sb` or `workspace.sb`, and
 resolved as `sable check` resolves it — is a compilation of its own: its
 files, parsed with the features it is built with by default, and every
 library file of every package it depends on (path, registry or vendored,
@@ -2958,7 +3010,7 @@ member at a time.
   member. Declaration and signature diagnostics carry no file
   (`GetAllDiagnosticsByFile` says so); they are placed by span and the name
   their message quotes. The type errors go out first; then the lints (at the
-  package's `[lints]` levels, on a file with no errors of its own) and the
+  levels of the package's `lints:`, on a file with no errors of its own) and the
   checks on SIL (moves, exclusivity, roots: each package lowered once its types
   are right). Each diagnostic links to its `docs/diagnostics/` page
   (`codeDescription`) when it has one; unused code is tagged as such. A client
@@ -2969,7 +3021,7 @@ member at a time.
 - The workspace is every folder the editor has open, kept as folders are added
   and removed (`didChangeWorkspaceFolders`); a manifest saved, changed on disk
   or the lock file changing reads the packages again. A client that allows it
-  is asked to watch `*.sb`, `sable.toml` and `sable.lock`; one that shows
+  is asked to watch `*.sb` and `sable.lock`; one that shows
   progress is shown the loading. The setting `sable.diagnostics.workspace`
   (initialisation options or `didChangeConfiguration`) turns off the files
   nobody opened.
@@ -3106,8 +3158,10 @@ the toolchain:
   the new `sable debug --write-plugin`, and becomes an `lldb-dap` (or
   CodeLLDB) configuration that imports the plugin.
 - A grammar (raw and multi-line strings, interpolation, directives, doc
-  comments), Sable blocks in Markdown, snippets (each checked to type-check),
-  and a `sable.toml` schema for Even Better TOML.
+  comments), Sable blocks in Markdown, and snippets (each checked to
+  type-check). The names of the lints complete in a manifest's `lints:` from
+  the language server, whose list is the compiler's; the `sable.toml`
+  schema it shipped went with `sable.toml` (#801).
 
 `npm test` runs the grammar under `vscode-textmate` against 50 expectations
 and over every `.sb` file in the repository, and checks that none ends inside
@@ -3204,14 +3258,14 @@ loaded in any test.
   takes their modules (`--no-package` for a session without).
 - **Lints** (`src/Sable.Symbols/Lints/`): `Lint` over a file's
   `SemanticModel` and bound bodies, `LintConfiguration` (levels by name,
-  `FromTable` for a `[lints]` table), `@allow(name)`/`@warn(name)` on any
+  `fromTable` for a manifest's levels), `@allow(name)`/`@warn(name)` on any
   declaration, unknown names reported (S3399). Five lints, S3300-S3304:
   `unused_local`, `unused_parameter` (not for overrides or protocol
   requirements), `unused_import`, `var_never_mutated`, `shadowed_parameter`.
   Unreachable code is already the compiler's warning S6005. Entry point
   `Lints.Run(compilation, configuration)`. `sable check` runs them over the
   package's own files (not its dependencies'), at the levels of the
-  manifest's `[lints]` table, once the package type-checks; a lint at
+  manifest's `lints:` (and its workspace's shared ones), once the package type-checks; a lint at
   `error` fails the check. `sable lint` does the same without the rest of
   the check, with levels from the command line over the manifest's; `sable
   lint <paths>` lints loose files with levels given on the command line.
@@ -3225,14 +3279,41 @@ loaded in any test.
   already the compiler's S3201). Then `copy_and_write_back` (S3310,
   #746: a dictionary's value copied into a `var`, changed and set back
   under the same key, which copies its buffer; the subscript's `modify`
-  changes it in place). Deprecated use, unknown and misplaced
+  changes it in place), and `needless_discard` (S3311, #790: `_ = f()`
+  where `f` is `@discardable`, its fix removing `_ =`). Then the lints of wasted work and repeats
+  (#794, S3320-S3333): `empty_count`, `filter_first`, `filter_count`,
+  `sorted_first` and `map_joined` name the Sable.Core call that does the
+  work once (`isEmpty`, `first(where:)`, `contains(where:)`, `min()`,
+  `flatMap`); `identical_operands`, `duplicate_condition` and
+  `duplicate_key` the same thing said twice; `none_coalescing`,
+  `wildcard_binding` and `unused_enumerated` code that says
+  nothing; and, off by default, `force_unwrap`, `force_try` and
+  `force_cast`. Then, after Swift's correctness warnings (#793):
+  `infinite_recursion` (S3314: every path through a function, initialiser
+  or accessor calls it again before anything could return),
+  `optional_interpolation` (S3312: an optional in a string's hole) and
+  `unused_capture` (S3313: a capture-list entry the closure never names,
+  which `sable fix` drops); `unused_local` counts `n += 1` as no read, so
+  a variable written and never read is one never read. The type checker
+  warns of a checked cast or an `is` whose answer the types give (S3240,
+  S3241) and an `await` over nothing that suspends (S3242, the twin of
+  S3036), and refuses `x == none` of an `x` that cannot be none (S3009). Then `redundant_types` (S3340, #795: a type
+  written where it would be inferred the same without it: a closure's
+  parameter and result types, a local's annotation, generic arguments, a
+  no-op `as`, `.Some(x)`, a type before an implicit member; each is checked
+  by binding the member again without the type and comparing the bound
+  bodies, so only bodies are looked at). Then (#792) `unused_private` also
+  reports private properties, constants and variables never read, and
+  `unused_internal` (S3315) declarations not public that no file of their
+  module uses, and the cases of an enum or a union not public that nothing
+  makes. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,
   renaming a parameter but keeping its label, removing an import or a
   self-assignment, `var` to `let`, `_ =` before a dropped result.
   **`sable fix`** applies them to the package's own files (or to loose
-  files, with `sable lint`'s options), compiling and linting again after
+  files), at the levels `sable lint` would report them at, compiling and linting again after
   each round until nothing is left, putting the files back if a round ever
   broke the program; `--check` says what it would do. The language server
   offers each lint's fix as its preferred quick fix. Plugins (.NET

@@ -44,9 +44,10 @@ import Sable.Collections
 /// Common subexpressions go: of two instructions computing the same trivial
 /// value from the same operands — a literal, a field, a pure or
 /// only-trapping builtin — the one dominated by the other uses the other's
-/// result. (If the first would trap, it traps first.) One of a block's
-/// argument, where every branch to the block has computed the same of what
-/// it passes, is passed those results. A block argument every branch passes
+/// result. (If the first would trap, it traps first.) So does the address
+/// of a global set up on first use, whose token the first has tested. One
+/// of a block's argument, where every branch to the block has computed the
+/// same of what it passes, is passed those results. A block argument every branch passes
 /// the same value is that value, and a trivial one nothing uses is dropped,
 /// from the block and from each branch to it.
 public final class Simplify: SilPass {
@@ -125,7 +126,7 @@ public final class Simplify: SilPass {
                 }
 
                 let target = SilEdit.placed(FunctionRefInst(code.function, thick.implementation), block, instruction.location)
-                let noContext = SilEdit.placed(BuiltinInst("no_context", SilType.object, []), block, instruction.location)
+                let noContext = SilEdit.placed(BuiltinInst("no_context", .object, []), block, instruction.location)
                 var arguments: SilValue[>..] = []
                 for k in 1..<instruction.operands.count {
                     arguments.append(instruction.operands[k])
@@ -401,7 +402,7 @@ public final class Simplify: SilPass {
             return left.described == right.described ? 1 : 0
         }
 
-        if builtin.operands.count == 0 || builtin.operands.count > 2 || builtin.operands.contains(where: { !($0 is IntegerLiteralInst) }) {
+        if builtin.operands.isEmpty || builtin.operands.count > 2 || builtin.operands.contains(where: { !($0 is IntegerLiteralInst) }) {
             return none
         }
 
@@ -416,8 +417,8 @@ public final class Simplify: SilPass {
             case "wrapping_mul_Int"                         => return a &* b
             case "wrapping_neg_Int"                         => return 0 &- a
             case "wrapping_abs_Int"                         => return a < 0 ? 0 &- a : a
-            case "div_Int"                                  => return b != 0 && !(a == Int.min && b == -1) ? a / b : none
-            case "rem_Int"                                  => return b != 0 && !(a == Int.min && b == -1) ? a % b : none
+            case "div_Int"                                  => return b != 0 && !(a == .min && b == -1) ? a / b : none
+            case "rem_Int"                                  => return b != 0 && !(a == .min && b == -1) ? a % b : none
             case "shl_Int"                                  => return b >= 0 && b <= 63 ? a << b : none
             case "shr_Int"                                  => return b >= 0 && b <= 63 ? a >> b : none
             case "and_Int", "and_Bool"                      => return a & b
@@ -464,7 +465,7 @@ public final class Simplify: SilPass {
                 }
 
                 replaced[instruction] = Simplify.resolved(replaced, found)
-                _ = block.instructions.remove(at: i)
+                block.instructions.remove(at: i)
             }
         }
 
@@ -602,14 +603,14 @@ public final class Simplify: SilPass {
                     }
                 }
 
-                _ = block.instructions.removeLast()
+                block.instructions.removeLast()
                 for moved in next.instructions {
                     moved.block = block
                     block.instructions.append(moved)
                 }
 
                 next.instructions = []
-                _ = merged.insert(next)
+                merged.insert(next)
             }
         }
 
@@ -759,7 +760,7 @@ public final class Simplify: SilPass {
         for block in function.blocks {
             for instruction in block.instructions {
                 if uses[instruction] == none && Simplify.removable(instruction) {
-                    _ = dead.insert(instruction)
+                    dead.insert(instruction)
                     pending.append(instruction)
                 }
             }
@@ -805,7 +806,7 @@ public final class Simplify: SilPass {
         for block in function.blocks {
             for instruction in block.instructions {
                 for operand in instruction.operands {
-                    _ = used.insert(operand)
+                    used.insert(operand)
                 }
             }
         }
@@ -841,10 +842,10 @@ public final class Simplify: SilPass {
 
                 if passed.count == 1 {
                     Uses.replace(function, argument, passed[0])
-                    _ = used.insert(passed[0])
+                    used.insert(passed[0])
                 }
 
-                _ = block.arguments.remove(at: i)
+                block.arguments.remove(at: i)
                 for k in 0..<incoming.count {
                     incoming[k] = Simplify.dropPassed(incoming[k], block, i)
                 }
@@ -940,7 +941,7 @@ public final class Simplify: SilPass {
             // Leaving a block's subtree: what it computed is no longer available.
             if let added = item.added {
                 for key in added {
-                    _ = available.remove(key)
+                    available.remove(key)
                 }
 
                 continue
@@ -1200,6 +1201,10 @@ public final class Simplify: SilPass {
 
     /// What an instruction would compute of these operands in place of its own.
     static fn keyWith(_ instruction: SilInstruction, _ of: SilValue[>..], _ ids: ValueIds) -> ComputedKey? {
+        if let global = instruction as? GlobalAddrInst {
+            return Simplify.setsUp(global) ? ComputedKey(9, ids.type(global.type), global.global, 0, []) : none
+        }
+
         if !instruction.hasResult || !instruction.type.isTrivial || of.contains(where: { $0.type is AddressType }) {
             return none
         }
@@ -1241,6 +1246,24 @@ public final class Simplify: SilPass {
         }
 
         return none
+    }
+
+    /// Whether reaching a global sets it up, the first time
+    /// (SilModule.lazyGlobals): its 'global_addr' tests a token, with an
+    /// acquire load, and calls the initialiser while the token says not
+    /// done. Once one has run the global is set up and stays so —
+    /// 'sable_global_once' returns only then, and traps where the
+    /// initialiser needs the global itself — so another it dominates is the
+    /// same address with nothing to test, and goes (#796): a loop's test
+    /// leaves the loop where its preheader reads the global. One read only
+    /// in the loop's body, or in one branch, is kept: the loop may not turn,
+    /// or the branch not be taken, and the initialiser is then not to run.
+    static fn setsUp(_ global: GlobalAddrInst) -> Bool {
+        guard let silModule = global.block?.function.owningModule else {
+            return false
+        }
+
+        return silModule.lazyGlobals.contains(global.global)
     }
 
     /// A builtin that computes its result from its operands alone, and does nothing else but perhaps trap.
@@ -1423,9 +1446,10 @@ final class ValueIds {
 
 /// What an instruction computes (Simplify.key): its kind (0 an integer
 /// literal, 1 a float literal, 2 a function_ref, 3 a struct field, 4 a
-/// tuple element, 5 a struct, 6 a tuple, 7 an enum, 8 a builtin), type,
-/// name and number — a literal's value, a field's index, a case's, a builtin's
-/// flags — and its operands, each by its ValueIds number.
+/// tuple element, 5 a struct, 6 a tuple, 7 an enum, 8 a builtin, 9 the
+/// address of a global set up on first use), type, name and number — a
+/// literal's value, a field's index, a case's, a builtin's flags — and its
+/// operands, each by its ValueIds number.
 struct ComputedKey: Hashable {
     let kind: Int
     let type: Int

@@ -18,14 +18,79 @@ static void *lock_memory(size_t size) {
     return sable_raw_alloc(((int64_t)size + LOCK_ALIGNMENT - 1) / LOCK_ALIGNMENT * LOCK_ALIGNMENT, LOCK_ALIGNMENT);
 }
 
+// A timed acquire (sable_lock_acquire_within): glibc's mutex waits until a
+// time of the monotonic clock itself (pthread_mutex_clocklock). Elsewhere —
+// macOS has no timed lock, Windows' slim lock none, musl and Bionic count
+// on the wall clock — a thread that waits with a deadline waits on a
+// condition beside the mutex, made by the first that does, and tries the
+// mutex each time it wakes; a release that finds such a thread there wakes
+// it. A release it does not hear of (inside a condition's wait, or one that
+// raced its arrival) it finds within a slice of its wait, two milliseconds
+// at most: it sleeps, it does not spin. (-DLOCK_TIMED_NATIVE=0 builds the
+// second on Linux too, to test there what macOS and Windows run; so does
+// ThreadSanitizer, which does not see a mutex taken by clocklock.)
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) && !defined(LOCK_TIMED_NATIVE)
+#define LOCK_TIMED_NATIVE 0
+#endif
+#endif
+#ifdef LOCK_TIMED_NATIVE
+#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+#define LOCK_TIMED_NATIVE 1
+#else
+#define LOCK_TIMED_NATIVE 0
+#endif
+
+typedef struct TimedWaiters {
+    int32_t count; // those waiting, changed under 'lock', read without it
+    PlatformMutex lock;
+    PlatformCondition freed;
+} TimedWaiters;
+
+// Where a lock keeps its TimedWaiters: the pointer after the mutex, in the
+// lock's own memory, NULL until a timed acquire makes them. A mutex that is
+// part of a structure (RwLock's 'exclusive') has the pointer after it there.
+#define TIMED_OFFSET ((sizeof(PlatformMutex) + sizeof(void *) - 1) / sizeof(void *) * sizeof(void *))
+
+static inline TimedWaiters **timed_slot(void *mutex) {
+    return (TimedWaiters **)((char *)mutex + TIMED_OFFSET);
+}
+
 void *sable_lock_new(void) {
-    char *room = lock_memory(LOCK_ROOM + sizeof(PlatformMutex));
+    char *room = lock_memory(LOCK_ROOM + TIMED_OFFSET + sizeof(TimedWaiters *));
     mutex_init((PlatformMutex *)(room + LOCK_ROOM));
+    *timed_slot(room + LOCK_ROOM) = NULL;
     return room + LOCK_ROOM;
 }
 
+static void timed_free(void *mutex) {
+    TimedWaiters *waiters = *timed_slot(mutex);
+    if (waiters != NULL) {
+        free(waiters);
+    }
+}
+
 void sable_lock_free(void *mutex) {
+    timed_free(mutex);
     sable_raw_free((char *)mutex - LOCK_ROOM);
+}
+
+// The mutex let go: a thread waiting for it with a deadline is woken. A lock
+// no timed acquire has met pays a load from its own cache line.
+static inline void lock_wake_timed(void *mutex) {
+#if LOCK_TIMED_NATIVE
+    (void)mutex;
+#else
+    TimedWaiters *waiters = __atomic_load_n(timed_slot(mutex), __ATOMIC_ACQUIRE);
+    if (__builtin_expect(waiters != NULL, 0)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&waiters->count, __ATOMIC_RELAXED) != 0) {
+            mutex_lock(&waiters->lock);
+            condition_broadcast(&waiters->freed);
+            mutex_unlock(&waiters->lock);
+        }
+    }
+#endif
 }
 
 // A lock held by another thread is usually let go within a few hundred
@@ -105,6 +170,7 @@ bool sable_lock_try_acquire(void *mutex) {
 
 void sable_lock_release(void *mutex) {
     mutex_unlock(mutex);
+    lock_wake_timed(mutex);
 }
 
 void *sable_condition_new(void) {
@@ -177,7 +243,10 @@ typedef struct SableRwLock {
     PlatformMutex inner;
     PlatformCondition readers_go, writer_goes;
     PlatformMutex exclusive;
+    TimedWaiters *exclusive_waiters; // its timed_slot
 } SableRwLock;
+
+_Static_assert(offsetof(SableRwLock, exclusive_waiters) - offsetof(SableRwLock, exclusive) == TIMED_OFFSET, "a timed acquire finds 'exclusive_waiters' after 'exclusive'");
 
 // How many slots: one a core, and a power of two.
 static int rw_slot_count(void) {
@@ -210,6 +279,7 @@ void sable_rwlock_free(void *pointer) {
         sable_raw_free(lock->slots);
     }
 
+    timed_free(&lock->exclusive);
     sable_raw_free(lock);
 }
 
@@ -266,42 +336,61 @@ static __attribute__((noinline)) void rw_make_slots(SableRwLock *lock) {
     __atomic_store_n(&lock->slots, slots, __ATOMIC_SEQ_CST);
 }
 
-// Waits until no writer is there.
-static __attribute__((noinline)) void rw_await_writers(SableRwLock *lock) {
+// Waits until no writer is there — or, 'until' not negative, until that
+// time of the monotonic clock at the latest: whether none is.
+static __attribute__((noinline)) bool rw_await_writers(SableRwLock *lock, int64_t until) {
     for (int round = 0; spin_backoff(&round);) {
         if (__atomic_load_n(&lock->writers, __ATOMIC_RELAXED) == 0) {
-            return;
+            return true;
         }
     }
 
+    bool gone = true;
     mutex_lock(&lock->inner);
     __atomic_fetch_add(&lock->readers_asleep, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&lock->writers, __ATOMIC_SEQ_CST) != 0) {
-        condition_wait(&lock->readers_go, &lock->inner, -1);
+        if (until >= 0 && sable_time_monotonic() >= until) {
+            gone = false;
+            break;
+        }
+
+        condition_wait(&lock->readers_go, &lock->inner, until);
     }
 
     __atomic_fetch_sub(&lock->readers_asleep, 1, __ATOMIC_RELAXED);
     mutex_unlock(&lock->inner);
+    return gone;
+}
+
+// Counted in to read, if no writer is there: where, for
+// 'sable_rwlock_read_done'; NULL, counted out again, if one is.
+static inline int64_t *rw_try_read(SableRwLock *lock) {
+    RwSlot *slots = __atomic_load_n(&lock->slots, __ATOMIC_SEQ_CST);
+    int64_t *counted = slots != NULL ? &slots[current_thread()->index & (rw_slot_count() - 1)].readers : &lock->readers;
+    int64_t others = __atomic_fetch_add(counted, 1, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&lock->writers, __ATOMIC_SEQ_CST) == 0, 1)) {
+        // One reader alone counts to RW_CROWDED: it makes the slots.
+        if (slots == NULL && others != 0 && PLATFORM_THREADS && __atomic_add_fetch(&lock->crowded, 1, __ATOMIC_RELAXED) == RW_CROWDED) {
+            rw_make_slots(lock);
+        }
+
+        return counted;
+    }
+
+    rw_reader_gone(lock, counted);
+    return NULL;
 }
 
 // In to read: where it counted itself, for 'sable_rwlock_read_done'.
 void *sable_rwlock_read(void *pointer) {
     SableRwLock *lock = pointer;
     for (;;) {
-        RwSlot *slots = __atomic_load_n(&lock->slots, __ATOMIC_SEQ_CST);
-        int64_t *counted = slots != NULL ? &slots[current_thread()->index & (rw_slot_count() - 1)].readers : &lock->readers;
-        int64_t others = __atomic_fetch_add(counted, 1, __ATOMIC_SEQ_CST);
-        if (__builtin_expect(__atomic_load_n(&lock->writers, __ATOMIC_SEQ_CST) == 0, 1)) {
-            // One reader alone counts to RW_CROWDED: it makes the slots.
-            if (slots == NULL && others != 0 && PLATFORM_THREADS && __atomic_add_fetch(&lock->crowded, 1, __ATOMIC_RELAXED) == RW_CROWDED) {
-                rw_make_slots(lock);
-            }
-
+        int64_t *counted = rw_try_read(lock);
+        if (__builtin_expect(counted != NULL, 1)) {
             return counted;
         }
 
-        rw_reader_gone(lock, counted);
-        rw_await_writers(lock);
+        rw_await_writers(lock, -1);
     }
 }
 
@@ -331,12 +420,206 @@ void sable_rwlock_write(void *pointer) {
     }
 }
 
-void sable_rwlock_write_done(void *pointer) {
-    SableRwLock *lock = pointer;
-    mutex_unlock(&lock->exclusive);
+// A writer counted out, writing or not: the readers it held back go.
+static void rw_writer_gone(SableRwLock *lock) {
     if (__atomic_sub_fetch(&lock->writers, 1, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&lock->readers_asleep, __ATOMIC_SEQ_CST) > 0) {
         mutex_lock(&lock->inner);
         condition_broadcast(&lock->readers_go);
         mutex_unlock(&lock->inner);
     }
+}
+
+void sable_rwlock_write_done(void *pointer) {
+    SableRwLock *lock = pointer;
+    mutex_unlock(&lock->exclusive);
+    lock_wake_timed(&lock->exclusive);
+    rw_writer_gone(lock);
+}
+
+// ---- Tried and timed acquires ------------------------------------------------------
+
+#if !LOCK_TIMED_NATIVE
+// The mutex's TimedWaiters, made by the first that needs them.
+static TimedWaiters *timed_waiters(void *mutex) {
+    TimedWaiters *waiters = __atomic_load_n(timed_slot(mutex), __ATOMIC_ACQUIRE);
+    if (waiters != NULL) {
+        return waiters;
+    }
+
+    TimedWaiters *made = malloc(sizeof *made);
+    if (made == NULL) {
+        sable_trap("out of memory");
+    }
+
+    made->count = 0;
+    mutex_init(&made->lock);
+    condition_init(&made->freed);
+    if (__atomic_compare_exchange_n(timed_slot(mutex), &waiters, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return made;
+    }
+
+    free(made);
+    return waiters;
+}
+#endif
+
+// The longest a thread waiting with a deadline sleeps before it tries the
+// mutex again, unwoken; the first sleep is shorter, each twice the last.
+enum { TIMED_FIRST_SLICE = 100000, TIMED_LONGEST_SLICE = 2000000 };
+
+// Takes the mutex by 'until', a time of the monotonic clock: whether it did.
+static bool lock_acquire_until(PlatformMutex *mutex, int64_t until) {
+    if (mutex_try_lock(mutex)) {
+        return true;
+    }
+
+    for (int round = 0; spin_backoff(&round);) {
+        if (mutex_looks_free(mutex) && mutex_try_lock(mutex)) {
+            return true;
+        }
+    }
+
+#if LOCK_TIMED_NATIVE
+    struct timespec deadline = { (time_t)(until / 1000000000), (long)(until % 1000000000) };
+    int result;
+    do {
+        result = pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, &deadline);
+    } while (result == EINTR);
+    return result == 0;
+#else
+    TimedWaiters *waiters = timed_waiters(mutex);
+    bool taken = false;
+    int64_t slice = TIMED_FIRST_SLICE;
+    mutex_lock(&waiters->lock);
+    __atomic_fetch_add(&waiters->count, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+        if (mutex_try_lock(mutex)) {
+            taken = true;
+            break;
+        }
+
+        int64_t now = sable_time_monotonic();
+        if (now >= until) {
+            break;
+        }
+
+        condition_wait(&waiters->freed, &waiters->lock, until - now > slice ? now + slice : until);
+        slice = slice * 2 < TIMED_LONGEST_SLICE ? slice * 2 : TIMED_LONGEST_SLICE;
+    }
+
+    __atomic_fetch_sub(&waiters->count, 1, __ATOMIC_RELAXED);
+    mutex_unlock(&waiters->lock);
+    return taken;
+#endif
+}
+
+// The deadline of a wait of so many nanoseconds from now.
+static int64_t lock_deadline(int64_t nanoseconds) {
+    int64_t now = sable_time_monotonic();
+    return nanoseconds > INT64_MAX - now ? INT64_MAX : now + nanoseconds;
+}
+
+// The rest are called by '@builtin' declarations of Runtime (Sable.Core),
+// which give a lock as the Int it is held in.
+
+// Takes the lock, waiting no longer than so many nanoseconds (none: it only
+// tries): whether it did.
+bool sable_lock_acquire_within(int64_t lock, int64_t nanoseconds) {
+    PlatformMutex *mutex = (PlatformMutex *)(intptr_t)lock;
+    return nanoseconds <= 0 ? mutex_try_lock(mutex) : lock_acquire_until(mutex, lock_deadline(nanoseconds));
+}
+
+// In to read if no writer is there or waits: where it counted itself, for
+// 'sable_rwlock_read_done'; 0 if one is.
+int64_t sable_rwlock_try_read(int64_t pointer) {
+    SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
+    if (__atomic_load_n(&lock->writers, __ATOMIC_RELAXED) != 0) {
+        return 0;
+    }
+
+    return (int64_t)(intptr_t)rw_try_read(lock);
+}
+
+// In to read, waiting for the writers no longer than so many nanoseconds:
+// as sable_rwlock_try_read.
+int64_t sable_rwlock_read_within(int64_t pointer, int64_t nanoseconds) {
+    SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
+    int64_t until = lock_deadline(nanoseconds > 0 ? nanoseconds : 0);
+    for (;;) {
+        int64_t *counted = rw_try_read(lock);
+        if (counted != NULL) {
+            return (int64_t)(intptr_t)counted;
+        }
+
+        if (nanoseconds <= 0 || sable_time_monotonic() >= until || !rw_await_writers(lock, until)) {
+            return 0;
+        }
+    }
+}
+
+// In to write if no one reads or writes: whether it is.
+bool sable_rwlock_try_write(int64_t pointer) {
+    SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
+    if (__atomic_load_n(&lock->writers, __ATOMIC_RELAXED) != 0) {
+        return false;
+    }
+
+    __atomic_fetch_add(&lock->writers, 1, __ATOMIC_SEQ_CST);
+    if (!mutex_try_lock(&lock->exclusive)) {
+        rw_writer_gone(lock);
+        return false;
+    }
+
+    if (rw_has_readers(lock)) {
+        sable_rwlock_write_done(lock);
+        return false;
+    }
+
+    return true;
+}
+
+// In to write, waiting for the others no longer than so many nanoseconds:
+// whether it is. While it waits, readers that come wait too, as for
+// sable_rwlock_write; once it gives up they go on.
+bool sable_rwlock_write_within(int64_t pointer, int64_t nanoseconds) {
+    if (nanoseconds <= 0) {
+        return sable_rwlock_try_write(pointer);
+    }
+
+    SableRwLock *lock = (SableRwLock *)(intptr_t)pointer;
+    int64_t until = lock_deadline(nanoseconds);
+    __atomic_fetch_add(&lock->writers, 1, __ATOMIC_SEQ_CST);
+    if (!lock_acquire_until(&lock->exclusive, until)) {
+        rw_writer_gone(lock);
+        return false;
+    }
+
+    for (int round = 0; rw_has_readers(lock);) {
+        if (spin_backoff(&round)) {
+            continue;
+        }
+
+        bool gone = true;
+        mutex_lock(&lock->inner);
+        __atomic_store_n(&lock->writer_asleep, 1, __ATOMIC_SEQ_CST);
+        while (rw_has_readers(lock)) {
+            if (sable_time_monotonic() >= until) {
+                gone = false;
+                break;
+            }
+
+            condition_wait(&lock->writer_goes, &lock->inner, until);
+        }
+
+        __atomic_store_n(&lock->writer_asleep, 0, __ATOMIC_RELAXED);
+        mutex_unlock(&lock->inner);
+        if (!gone) {
+            sable_rwlock_write_done(lock);
+            return false;
+        }
+
+        break;
+    }
+
+    return true;
 }

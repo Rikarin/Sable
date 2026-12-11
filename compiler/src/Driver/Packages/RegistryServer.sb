@@ -8,8 +8,8 @@ module Main
 //
 // It checks what it is given as a client would, and more: the token, the
 // namespace, the owner's signature, the checksum, and that the archive's
-// 'sable.toml' is the package and version its entry claims. Writes to the
-// store (publish, yank, owners) are made one at a time (the C#'s lock on
+// 'package.sb', evaluated, is the package and version its entry claims.
+// Writes to the store (publish, yank, owners) are made one at a time (the C#'s lock on
 // '_writing'). A '--listen' URL with a path serves under it: a request's
 // path is taken relative to it, as the C#'s is; one outside it, which
 // HttpListener would not take, is routed by its path alone.
@@ -144,7 +144,7 @@ struct RegistryServer {
 
         let host = RegistryServer.hostOf(address)
         let basePath = RegistryServer.basePathOf(address)
-        let endpoint = host == "127.0.0.1" || host == "localhost" ? ServerEndpoint.loopback(port: port) : ServerEndpoint.any(port: port)
+        let endpoint = host == "127.0.0.1" || host == "localhost" ? .loopback(port: port) : ServerEndpoint.any(port: port)
         let failure: String? = Thread.blockOn {
             let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { request in
                 let reply = await RegistryServer.handle(root, basePath, request)
@@ -154,7 +154,7 @@ struct RegistryServer {
             }
 
             do {
-                try await server.start(cancellation: CancellationToken.never)
+                try await server.start(cancellation: .never)
             } catch {
                 return "cannot listen at \(address): \(error)"
             }
@@ -163,7 +163,7 @@ struct RegistryServer {
             let bound = port == 0 ? address.replacing("://\(host):0", with: "://\(host):\(server.ports.first ?? 0)") : address
             Lines.error("     Serving the registry in \(root) at \(bound)")
             do {
-                try await server.run(cancellation: CancellationToken.never)
+                try await server.run(cancellation: .never)
             } catch {
                 return "\(error)"
             }
@@ -178,16 +178,16 @@ struct RegistryServer {
 
     static fn hostOf(_ address: String) -> String {
         var rest = address
-        if let at = SemVersion.indexOf(rest, ':'), rest.hasPrefix("http") {
-            rest = String(SemVersion.after(rest, at).dropFirst(2))
+        if let (_, after) = rest.splitOnce(":"), rest.hasPrefix("http") {
+            rest = String(after.dropFirst(2))
         }
 
-        if let slash = SemVersion.indexOf(rest, '/') {
-            rest = SemVersion.before(rest, slash)
+        if let (before, _) = rest.splitOnce("/") {
+            rest = before
         }
 
-        if let colon = SemVersion.indexOf(rest, ':') {
-            rest = SemVersion.before(rest, colon)
+        if let (before, _) = rest.splitOnce(":") {
+            rest = before
         }
 
         return rest
@@ -202,11 +202,11 @@ struct RegistryServer {
             rest = String(address.dropFirst(7))
         }
 
-        guard let slash = SemVersion.indexOf(rest, '/') else {
+        guard let (_, after) = rest.splitOnce("/") else {
             return "/"
         }
 
-        return RegistryServer.unescape(SemVersion.after(rest, slash - 1))
+        return RegistryServer.unescape("/" + after)
     }
 
     static fn portOf(_ address: String) -> Int? {
@@ -215,15 +215,15 @@ struct RegistryServer {
         }
 
         var rest = String(address.dropFirst(7))
-        if let slash = SemVersion.indexOf(rest, '/') {
-            rest = SemVersion.before(rest, slash)
+        if let (before, _) = rest.splitOnce("/") {
+            rest = before
         }
 
-        guard let colon = SemVersion.indexOf(rest, ':') else {
+        guard let (_, port) = rest.splitOnce(":") else {
             return 80
         }
 
-        return try? Int.parse(SemVersion.after(rest, colon))
+        return try? Int.parse(port)
     }
 
     /// One request answered, and logged.
@@ -311,7 +311,7 @@ struct RegistryServer {
             for hit in try store.search(query, limit) {
                 hits.append(RegistryJson.object([
                     ("name", RegistryJson.string(hit.name)),
-                    ("version", RegistryJson.string(hit.version.description)),
+                    ("version", RegistryJson.string(hit.version.toString())),
                     ("description", hit.description == none ? RegistryJson.nothing : RegistryJson.string(hit.description!)),
                 ]))
             }
@@ -340,13 +340,14 @@ struct RegistryServer {
 
             try RegistryServer.checkArchive(entry, archive)
             _ = try RegistryServer.writing.withLock { (_: inout Int) throws in try store.publishSigned(entry, archive) }
-            return RegistryServer.json(RegistryJson.object([("published", RegistryJson.string("\(entry.name) \(entry.version.description)"))]))
+            return RegistryServer.json(RegistryJson.object([("published", RegistryJson.string("\(entry.name) \(entry.version)"))]))
         }
 
         if method == "POST" && path == "api/v1/yank" {
             _ = try RegistryServer.user(root, request)
             let body = try RegistryServer.read(given)
-            guard let version = SemVersion.parse(try RegistryServer.field(body, "version")).0, let yanked = ClangJson.bool(body, "yanked") else {
+            let versionText = try RegistryServer.field(body, "version")
+            guard let version = try? Version.parse(versionText), let yanked = ClangJson.bool(body, "yanked") else {
                 throw RegistryRefusal(status: 400, message: "a malformed request: no version or yanked")
             }
 
@@ -377,7 +378,7 @@ struct RegistryServer {
     }
 
     static fn read(_ body: U8[>..]) throws(RegistryRefusal) -> ClangNode {
-        let (parsed, why) = RegistryJson.parse(String.fromUtf8Lossy(body))
+        let (parsed, why) = RegistryJson.parse(.fromUtf8Lossy(body))
         guard let root = parsed, ClangJson.isObject(root) else {
             throw RegistryRefusal(status: 400, message: "a malformed request: \(why)")
         }
@@ -414,7 +415,7 @@ struct RegistryServer {
             throw RegistryRefusal(status: 400, message: "'\(name)' is not a package name")
         }
 
-        guard let slash = SemVersion.indexOf(name, '/') else {
+        guard let (organisation, _) = name.splitOnce("/") else {
             if !user.reserved {
                 throw RegistryRefusal(status: 403, message: "'\(name)' has no namespace, and names without one are reserved for the standard ecosystem (docs/05 §5.5): publish it as '\(user.name)/\(name)'")
             }
@@ -422,7 +423,6 @@ struct RegistryServer {
             return
         }
 
-        let organisation = SemVersion.before(name, slash)
         if organisation != user.name && !user.organisations.contains(organisation) {
             let others = user.organisations.isEmpty ? "" : " or under \(user.organisations.map { $0 + "/" }.joined(separator: ", "))"
             throw RegistryRefusal(status: 403, message: "'\(user.name)' may not publish under '\(organisation)/': only as '\(user.name)/…'\(others)")
@@ -437,20 +437,24 @@ struct RegistryServer {
         }
 
         let files = try Registry.unpack(archive)
-        guard let toml = files[ManifestFiles.tomlFile] else {
-            throw RegistryRefusal(status: 400, message: "the archive has no \(ManifestFiles.tomlFile): a published package carries its evaluated manifest (docs/05 §5.2.6)")
+        guard let written = files[ManifestFiles.packageFile] else {
+            throw RegistryRefusal(status: 400, message: "the archive has no \(ManifestFiles.packageFile): a published package carries its manifest (docs/05 §5.2.6)")
         }
 
+        // Evaluated as a client evaluates it, beside nothing else.
+        let directory = try Toolchains.temporaryDirectory("sable-registry-")
+        let path = "\(directory.path)"
+        try File.writeBytes(Path.join(path, ManifestFiles.packageFile), written)
         var manifest: Manifest
         do {
-            manifest = try Manifest.parse(String.fromUtf8Lossy(toml), ManifestFiles.tomlFile, none)
+            manifest = try ManifestFiles.load(path)
         } catch {
-            throw RegistryRefusal(status: 400, message: "the archive's \(ManifestFiles.tomlFile) is not valid: \(error.message)")
+            throw RegistryRefusal(status: 400, message: "the archive's \(ManifestFiles.packageFile) is not valid: \(error.message)")
         }
 
         guard let info = manifest.pkg, info.name == entry.name, info.version == entry.version else {
-            let held = manifest.pkg == none ? " " : "\(manifest.pkg!.name) \(manifest.pkg!.version.description)"
-            throw RegistryRefusal(status: 400, message: "the archive holds \(held), not \(entry.name) \(entry.version.description)")
+            let held = manifest.pkg == none ? " " : "\(manifest.pkg!.name) \(manifest.pkg!.version)"
+            throw RegistryRefusal(status: 400, message: "the archive holds \(held), not \(entry.name) \(entry.version)")
         }
     }
 
@@ -486,7 +490,7 @@ struct RegistryServer {
             }
         }
 
-        return String.fromUtf8Lossy(made)
+        return .fromUtf8Lossy(made)
     }
 
     static fn hexValue(_ b: U8) -> U8? {

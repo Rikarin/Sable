@@ -44,6 +44,7 @@ sable toolchain <install|list|default|pin|uninstall>  manage toolchain versions
 sable target <add|list|remove>     provide another machine's C library (§5.2.14)
 sable completions <bash|zsh|fish>  print a shell completion script
 sable help <command>               a command's arguments, as <command> --help
+sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
 
 Every command also takes, before or after its name: `-q` (no status lines),
@@ -53,6 +54,38 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `line`, `column`, `rendered` — for editors and CI), `-j <n>` and
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
+
+**Commands of packages.** A name that is no built-in command runs the
+executable `sable-<name>`, as git and cargo run theirs (#786): `sable db
+migrate` is `sable-db migrate`. It is looked for, in order, among the
+`tools:` of the workspace's member this directory is in (§5.2.2), built for
+this machine at the version the lock file holds on first use, as `sable tool
+run` builds it, and found up to date after; then in `$SABLE_HOME/bin`, where
+`sable install` puts a published package's binaries (`sable-<name>.exe` on
+Windows). A built-in always wins: a `sable-build` is never run. A workspace
+that pins another toolchain hands the call to that one first, as it does
+every command. The command is given the arguments after its name as they
+are, options among them; sable's own options, written before the name,
+through the environment: `SABLE_COLOR` (`auto`, `always`, `never`; `never`
+sets `NO_COLOR` too), `SABLE_VERBOSITY` (`quiet`, `normal`, `verbose`),
+`SABLE_MESSAGE_FORMAT`, `SABLE_JOBS` and `SABLE_OFFLINE=1` when given; `SABLE`,
+the path of the compiler running, to call back into the same toolchain; and
+`SABLE_WORKSPACE_ROOT`, in a workspace. Its exit status is sable's. `sable
+--help` lists the commands found from where it is run, `sable help <name>`
+runs `sable-<name> --help`, and `sable completions` writes their names into
+the script. Listing resolves, builds and fetches nothing, so that it is
+instant and works offline: it reads the manifests on disk alone, so a tool's
+command is listed when its `executables` names it or the tool is a `.path`
+package. A registry or git tool that names none is left out, though `sable
+<name>` still runs it. A name found nowhere is `sable: no command '<name>'`, as for any
+unknown command, followed by where it was looked for.
+
+`PATH` is not looked in. Build scripts refuse `PATH` on purpose (§5.6,
+`allowExec`), and for the same reason here: what `sable <name>` runs is what
+the workspace locked or what `sable install` put in place, the same on every
+machine the workspace is built on, never whatever executable of that name a
+`PATH` happens to reach first. A command meant for every workspace is
+installed with `sable install`; one a workspace needs is one of its tools.
 
 Where standard error is a terminal, `sable build` draws a progress line
 while units compile (`Building [====>   ] 14/31 Sable.Collections, clang
@@ -73,7 +106,7 @@ with status 1, after `error: N warnings, and --deny-warnings makes any
 warning an error`. The warnings are still written as warnings, and nothing
 else about the build changes; `sable test` runs no test then. Only `sable
 check` runs the lints, so a lint alone fails `check`, not `build`; the
-`[lints]` table makes a lint an error everywhere it runs. A build that
+manifest's `lints:` makes a lint an error everywhere it runs (§5.2.2). A build that
 reuses what it compiled says that unit's warnings again — kept beside its
 object, and with the build's record — so a second build is denied as the
 first was.
@@ -391,7 +424,9 @@ takes `Vulkan.VkInstance`; without it, `RawPtr<VkInstance_T>` of its own);
 `--dynamic <Table>`, for a library opened as the program runs, writes no
 `@extern` function but a struct `Table` of every function, looked up in a
 `DynamicLibrary` as it is made, or by a context's loader of a name alone
-(`Table(loader:)`, for GL's `eglGetProcAddress`); `--internal` makes the declarations the
+(`Table(loader:)`, for GL's `eglGetProcAddress`), and none where the headers
+declare no C function (an Objective-C header's messages are sent through
+`ObjCRuntime` already); `--internal` makes the declarations the
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
@@ -568,6 +603,7 @@ let manifest = Package {
         .dev(arcChecks: true, exclusivity: .checked, leakCheck: true),
     ],
 
+    lints: ["unused_import": "deny", "force_unwrap": "error", "shadowed_local": "allow"],
 
     build: .script("build.sb",
                    allowExec: ["pkg-config", "ravenc"],
@@ -604,8 +640,7 @@ let manifest = Package {
   executables: [...])`, where the dependency is written as any other
   (`.registry`, `.path` or `.git`) and `executables` names those of the
   package's `.executable(...)` targets that may be run (with none, every
-  one). In TOML they are `[tools]`, each a dependency with
-  `executables = ["ravenc"]`. They are resolved and locked with the other
+  one). They are resolved and locked with the other
   dependencies (the lock file lists a tool among its package's
   `dependencies`, at an exact version and checksum), `sable tree` shows them
   under `[tools]`, and they are not part of the package's program. A tool is
@@ -615,10 +650,12 @@ let manifest = Package {
   binary is. It is built when it is first needed, by `sable tool run <name>
   [args...]`, `sable tool list` or a build script that runs it (§5.6), and
   found up to date after; there is no separate restore step. `sable install`
-  (the global tools in `$SABLE_HOME/bin`) is apart from this.
-- `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`; in TOML,
-  `[lib] kind = "static"` or `"dynamic"`) also builds the library as one C
-  links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
+  (the global tools in `$SABLE_HOME/bin`) is apart from this. A tool's
+  executable called `sable-<name>`, like one `sable install` put in
+  `$SABLE_HOME/bin`, is also run as `sable <name>` (§5.1, "Commands of
+  packages"), the tool first.
+- `.library(path:, native: .staticLibrary)` (or `.dynamicLibrary`) also
+  builds the library as one C links: `sable build` writes `libname.a` or `libname.so`/`.dylib`
   (`name.lib`, `name.dll` on Windows) to `target/<profile>/`, named for the
   package with `-` made `_`. It holds the library, its dependencies and the
   runtime, compiled whole with no entry point; C calls its `@export`
@@ -643,10 +680,17 @@ let manifest = Package {
   program taking any of it takes all of it. Where the profile compiles whole
   (`lto = "fat"`), and for a static library on Windows, whose linker makes
   no relocatable object, the library is compiled whole.
-- Field names are the TOML keys in Sable's spelling (`defaultFeatures`,
-  `optLevel`); every table of the TOML format has a field. Enumerated
+- Field names are the canonical TOML's keys (§5.2.6) in Sable's spelling
+  (`defaultFeatures`, `optLevel`); every table of it has a field. Enumerated
   settings are enum cases (`.fat`, `.abort`), so a misspelling is a type
   error, not a silently ignored string.
+- `lints:` sets each lint's level by its name, as `sable lint --list` names
+  them: `"allow"`, `"warn"`, `"error"` or `"deny"` (the same as `"error"`),
+  over the lint's default and the workspace's shared levels (§5.2.3), with
+  `@allow(...)` and `@warn(...)` over it in the code (§5.7). `sable check`,
+  `lint`, `fix`, `build` and the language server read them. A name the
+  compiler has no lint by, or a level there is not, is an error at its line,
+  as S3399 is for `@allow`; the editor completes the names and the levels.
 - What `sable publish` does with the package is said in it too:
   `readme: "README.md"` (a file inside the package, always published, an
   error at publish if it is missing); `keywords:` (at most five, lower-case,
@@ -676,7 +720,7 @@ let workspace = Workspace {
         edition: 2027,
         dependencies: [sableMath, .registry("image", "0.6")],
         profiles: [.release(optLevel: 3, lto: .thin)],
-        lints: Lints { deny: ["unused_import"] },
+        lints: ["unused_import": "deny"],
     },
 }
 ```
@@ -684,14 +728,18 @@ let workspace = Workspace {
 A member takes a shared setting with `.workspace`: `version: .workspace`,
 `dependencies: [.workspace("image")]`. A `package.sb` cannot import its
 workspace's file. Inheritance goes through these named references, so a
-member stays readable on its own. (Not built yet: `Workspace` has `members`
-and `exclude`; `shared` and `.workspace` are not in `Sable.Build` yet.
-`sable.toml` has the inheritance, as Cargo writes it: `[workspace.package]`
-and `[workspace.dependencies]` in the root, and `version.workspace = true` or
+member stays readable on its own.
+
+The shared `lints:` are each member's without a reference: every member is
+linted at them, its own `lints:` over them, as the workspace's policy. They
+are the one part of `Shared` built; the rest, and `.workspace`, are not in
+`Sable.Build` yet (§5.2.10). The canonical TOML's reader has Cargo's
+inheritance, which they will evaluate to: `[workspace.package]` and
+`[workspace.dependencies]` in the root, and `version.workspace = true` or
 `image = { workspace = true, features = [...] }` in a member, which may add
 features, `optional` and `when`; a shared path dependency is relative to the
 workspace. A member that inherits cannot be published until it writes its
-settings out, since a consumer has no workspace to take them from.)
+settings out, since a consumer has no workspace to take them from.
 
 A package that is also its workspace's root has both files in one directory.
 
@@ -768,19 +816,21 @@ against the manifest with the setting's path (`package.version`).
 
 1. `sable` parses `package.sb`, checks the rules above, compiles it with
    `Sable.Build` and a `main` that prints `renderManifest(manifest)`, and runs
-   that in the SIL interpreter. What it prints is the **canonical TOML** —
-   the `sable.toml` format — which the package model reads and validates as
-   it always has. The result is cached by content in
+   that in the SIL interpreter. What it prints is the **canonical TOML**,
+   which the package model reads and validates (`Manifest.sb`); it is never
+   a file of the package, and no `sable.toml` is read as a manifest. The
+   result is cached by content in
    `$SABLE_HOME/manifests/<hash>.toml` (default `~/.sable`), keyed by the
    manifest's text, `Sable.Build`'s, and the toolchain build: evaluated once,
    then read.
 2. The resolution cache hashes every manifest file of every local package, so
-   a changed `package.sb` re-resolves, as an edited `sable.toml` did.
-3. **Published packages carry the evaluated form.** `sable publish` puts the
-   canonical `sable.toml` in the archive in place of `package.sb`, and the
-   registry, the resolver and any third-party tool read only that. Nothing
-   outside the toolchain ever needs to run Sable to learn what a package
-   depends on, and anything that already reads `sable.toml` keeps working.
+   a changed `package.sb` or `workspace.sb` re-resolves.
+3. **Published packages carry their `package.sb`.** `sable publish` puts it in
+   the archive as it is written, and the client that unpacks it evaluates it
+   as any other; the registry server evaluates it too, to check that it is
+   the package and version the entry claims. What a package depends on is
+   in the registry's index entry (its dependencies and features), so the
+   resolver and any third-party tool learn it without running Sable.
 4. A dependency's `when:` is kept as data (`when = "os(macos)"`): the resolver
    and the lock file keep it on every machine, and only the build leaves out
    what does not apply to the target.
@@ -815,13 +865,13 @@ keeps working for manifests of the old edition. This is what Swift needs
 field newer than the running toolchain gets an error naming the toolchain
 version that has it.
 
-### 5.2.9 `sable.toml`
+### 5.2.9 The canonical TOML
 
-`sable.toml` is the canonical form a manifest evaluates to, and it is still
-read where it is found: in a published package, which carries it in place of
-`package.sb`, and in a directory where someone wrote it by hand. There is no
-migration step; `sable new` and `init` write `package.sb`, and a directory
-with both kinds is an error, so there is never a question which one applies.
+The canonical TOML is what a manifest evaluates to, read by the package
+model and cached; it is not a manifest. A package has one spelling of its
+manifest, `package.sb` (and a workspace's root `workspace.sb`): a
+`sable.toml` is not read, the editor extension neither activates on one nor
+validates one, and nothing is migrated (#801).
 
 The driver reads it, and `sable.lock`, with a TOML reader of its own
 (`compiler/src/Driver/Packages/Toml.sb`) and not with the library's
@@ -842,8 +892,9 @@ went (#695).
 
 ### 5.2.10 Not built yet
 
-- Workspace inheritance in `package.sb` and `workspace.sb`: `shared` and
-  `.workspace` (§5.2.3); `sable.toml` has it.
+- Workspace inheritance in `package.sb` and `workspace.sb`: `shared` (but
+  its `lints:`) and `.workspace` (§5.2.3); the canonical TOML's reader has
+  what they will evaluate to.
 - `when:` covers `os()` and `arch()` only. `sable build --target <triple>`
   builds for another machine, and `when:` is tested against that target.
   The per-target settings are built: `reflection = false` builds for that
@@ -862,16 +913,16 @@ went (#695).
 
 ### 5.2.11 Build profiles
 
-`[profile.dev]` is every build but `--release`, `[profile.release]` that
-one; `package.sb` writes them as `.dev(...)` and `.release(...)`. A value
+`.dev(...)` is every build but `--release`, `.release(...)` that one
+(`[profile.dev]` and `[profile.release]` in the canonical TOML, whose keys
+the table below names). A value
 the compiler cannot use is an error naming the key; a setting it cannot
 act on is a warning the build prints, never taken silently.
 
 A package may have profiles of its own, as Cargo's custom profiles:
-`[profile.profiling]` with `inherits = "release"` (or `"dev"`) starts from
-that profile's settings as the manifest has them and changes what it
-writes; `.named("profiling", inherits: .release, debug: true)` in
-package.sb. `sable build --profile profiling` (and `run`, `check`,
+`.named("profiling", inherits: .release, debug: true)` (or `.dev`) starts
+from that profile's settings as the manifest has them and changes what it
+writes. `sable build --profile profiling` (and `run`, `check`,
 `debug`) uses it, and the build goes to `target/profiling/`. A name is
 lower-case, and not one of target/'s own directories (`check`, `doc`,
 `harness`, `coverage`, `bench`, `generated`); a profile of the package's
@@ -921,8 +972,11 @@ processor by default), and the link, which merges them before it
 optimises, generates its code in as many partitions. An internal symbol
 another part uses is hidden in the parts and internal again after the
 link; a function always inlined, or a constant of literal data, is copied
-into each part that uses it. With debug information, for a library or a
-plugin host, the module stays whole, as `--emit llvm-ir` prints it.
+into each part that uses it, and another part's function small enough to
+inline is given to each part that calls it as `available_externally`, so
+that the part inlines it as the whole module did (#783). With debug
+information, for a library or a plugin host, the module stays whole, as
+`--emit llvm-ir` prints it.
 `SABLE_LLVM_PARTS=<n>` sets the number of parts (a test's, to split a
 small program).
 
@@ -1286,12 +1340,15 @@ run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
 returns; the harness runs its tests in the one process, as for WASI. The
-page's imports are what `sable test --imports <module.mjs>` gives (#619):
-each module's default export is what `load` takes as `imports` (an object
-of modules of functions, or a function given the program that returns
-one), a later module's function standing over an earlier one's. A
-JavaScript function none gives stops the program when it is called,
-naming it. In CI the selfhost-browser job installs Node and runs
+page's imports are what the modules `--imports <module.mjs>` names give,
+to `sable run` and `sable test` alike (#619), and to a package's tests
+also its `tests/**/*.imports.mjs`, in the order of their paths, before
+the command line's: each module's default export is what `load` takes as
+`imports` (an object of modules of functions, or a function given the
+program that returns one), a later module's function standing over an
+earlier one's. `--imports` without `--target wasm32-browser` is a usage
+error. A JavaScript function none gives stops the program when it is
+called, naming it. In CI the selfhost-browser job installs Node and runs
 `tests/compiler/cli/browser-tests.sb` — the example built, and called back
 a frame at a time from a stand-in for `requestAnimationFrame`, the pixels
 read where the program says they are — and the WASI job Sable.Math's
@@ -2629,7 +2686,7 @@ every version, yank and owner change — the last two over text naming the
 state they change, so a request cannot be replayed. The client verifies
 every entry and archive as it does a directory's, so the server is trusted
 to keep packages, not to vouch for them; the server checks besides that an
-archive's `sable.toml` is the package and version its entry claims.
+archive's `package.sb`, evaluated, is the package and version its entry claims.
 `sable registry serve --root <dir>` is the reference server, and `sable
 registry token` issues its tokens (only their hashes are kept).
 
@@ -2718,8 +2775,9 @@ the declarations but cannot read, write or run anything.
 - `sable fmt` has **no options**. One style, enforced, settled by argument once
   and then never again. Go's decision, and it was correct.
 - `sable check` runs the lint set. Lints are in three tiers: `error` (always
-  fatal), `warn` (default on), `allow` (opt in). Configured per-package in
-  `[lints]`, with `@allow(...)` / `@warn(...)` attributes for local override.
+  fatal), `warn` (default on), `allow` (opt in). Configured per package by
+  the manifest's `lints:` (and for a workspace's members by its `shared:`,
+  §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
 - The lints are built into the compiler. Third-party lints, as packages

@@ -1,5 +1,7 @@
 module Sable.Serialize.Xml
 
+import Sable.IO
+
 // The bytes of a document as UTF-8 without a byte order mark, whichever
 // encoding they are in (Appendix F): told by a byte order mark, by the
 // zeros around the first '<', or by the declaration's encoding. UTF-8,
@@ -10,17 +12,18 @@ fn xmlUtf8(_ bytes: U8[>..], _ encoding: inout String, _ origin: inout Int) thro
     let b1 = count > 1 ? Int(bytes[1]) : 256
     let b2 = count > 2 ? Int(bytes[2]) : 256
     let b3 = count > 3 ? Int(bytes[3]) : 256
-    if b0 == 0xFE && b1 == 0xFF || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
+    let mark = try xmlMark(bytes[0..<count])
+    if mark == xmlMarkUtf16BigEndian || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
         encoding = "UTF-16BE"
-        return try xmlFromUtf16(bytes, bigEndian: true, skip: b0 == 0xFE ? 2 : 0)
+        return try xmlFromUtf16(bytes, bigEndian: true, skip: mark > 0 ? 2 : 0)
     }
 
-    if b0 == 0xFF && b1 == 0xFE || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
+    if mark == xmlMarkUtf16LittleEndian || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
         encoding = "UTF-16LE"
-        return try xmlFromUtf16(bytes, bigEndian: false, skip: b0 == 0xFF ? 2 : 0)
+        return try xmlFromUtf16(bytes, bigEndian: false, skip: mark > 0 ? 2 : 0)
     }
 
-    if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+    if mark == xmlMarkUtf8 {
         encoding = "UTF-8"
         try xmlCheckUtf8(bytes[3..<count], 0)
         origin = 3
@@ -286,17 +289,18 @@ struct XmlInput {
         let b2 = count > 2 ? Int(pending[2]) : 256
         let b3 = count > 3 ? Int(pending[3]) : 256
         var skip = 0
-        if b0 == 0xFE && b1 == 0xFF || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
+        let mark = try xmlMark(pending[0..<count])
+        if mark == xmlMarkUtf16BigEndian || b0 == 0 && b1 == 0x3C && b2 == 0 && b3 == 0x3F {
             form = 1
             encoding = "UTF-16BE"
             detected = encoding
-            skip = b0 == 0xFE ? 2 : 0
-        } else if b0 == 0xFF && b1 == 0xFE || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
+            skip = mark > 0 ? 2 : 0
+        } else if mark == xmlMarkUtf16LittleEndian || b0 == 0x3C && b1 == 0 && b2 == 0x3F && b3 == 0 {
             form = 2
             encoding = "UTF-16LE"
             detected = encoding
-            skip = b0 == 0xFF ? 2 : 0
-        } else if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+            skip = mark > 0 ? 2 : 0
+        } else if mark == xmlMarkUtf8 {
             detected = "UTF-8"
             skip = 3
         } else {
@@ -333,4 +337,33 @@ struct XmlInput {
 
         return true
     }
+}
+
+// What a byte order mark says (TextEncoding.detect): none, UTF-16 either
+// way round, UTF-8.
+const xmlMarkNone = 0
+const xmlMarkUtf16BigEndian = 1
+const xmlMarkUtf16LittleEndian = 2
+const xmlMarkUtf8 = 3
+
+/// Which byte order mark the bytes start with; UTF-32's, an encoding not
+/// read, is an error.
+fn xmlMark(_ bytes: U8[:]) throws(XmlError) -> Int {
+    guard let mark = TextEncoding.detect(byteOrderMark: bytes) else {
+        return xmlMarkNone
+    }
+
+    if mark.encoding == .Utf8 {
+        return xmlMarkUtf8
+    }
+
+    if mark.encoding == .Utf16BigEndian {
+        return xmlMarkUtf16BigEndian
+    }
+
+    if mark.encoding == .Utf16LittleEndian {
+        return xmlMarkUtf16LittleEndian
+    }
+
+    throw XmlError { line: 0, column: 0, reason: "a UTF-32 byte order mark: UTF-8, UTF-16, US-ASCII and ISO-8859-1 are read" }
 }

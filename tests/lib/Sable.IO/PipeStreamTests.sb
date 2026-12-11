@@ -1,0 +1,137 @@
+module PipeStreamTests
+
+// PipeReader.copy(to:) and PipeWriter.copy(from:) (Sable.IO): a pipe's ends
+// copied to and from streams, sync and async, more than a pipe holds at
+// once so that the writer is held back while its reader catches up.
+
+import Sable.IO
+import Sable.Testing
+
+fn pattern(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for i in 0..<count {
+        bytes.append(.truncating(i * 7 + i / 251))
+    }
+
+    return bytes
+}
+
+@test
+fn aStreamIsCopiedIntoAPipe() async throws {
+    let pipe = Pipe(pauseWriterThreshold: 8192, resumeWriterThreshold: 4096, segmentSize: 1024)
+    let bytes = pattern(100_000)
+    let writing = Task.spawn {
+        var source = MemoryStream(bytes)
+        let copied = try! await pipe.writer.copy(from: &source)
+        await pipe.writer.complete()
+        return copied
+    }
+
+    var memory = MemoryStream()
+    expect(try await pipe.reader.copy(to: &memory) == bytes.count)
+    expect(await writing.value == bytes.count)
+    expect(memory.bytes == bytes)
+}
+
+@test
+fn onePipeIsCopiedIntoAnother() async throws {
+    let first = Pipe(pauseWriterThreshold: 4096, resumeWriterThreshold: 1024, segmentSize: 512)
+    let second = Pipe(pauseWriterThreshold: 4096, resumeWriterThreshold: 1024, segmentSize: 512)
+    let bytes = pattern(30_000)
+    let writing = Task.spawn {
+        var at = 0
+        while at < bytes.count {
+            let end = (at + 777).min(other: bytes.count)
+            try! await first.writer.write(bytes[at..<end])
+            at = end
+        }
+
+        await first.writer.complete()
+    }
+
+    // The first's reader written to the second's writer, which reads the
+    // first as an AsyncReader in turn: both async copies.
+    let between = Pipe()
+    let forwarding = Task.spawn {
+        let copied = try! await first.reader.copy(to: between.writer)
+        await between.writer.complete()
+        return copied
+    }
+
+    let pumping = Task.spawn {
+        let copied = try! await second.writer.copy(from: between.reader)
+        await second.writer.complete()
+        return copied
+    }
+
+    var got: U8[>..] = []
+    while true {
+        let part = try await second.reader.read(upTo: 4096)
+        if part.isEmpty {
+            break
+        }
+
+        got.append(contentsOf: part)
+    }
+
+    await writing.value
+    expect(await forwarding.value == bytes.count)
+    expect(await pumping.value == bytes.count)
+    expect(got == bytes)
+}
+
+@test
+fn anEmptyStreamCopiesNothing() async throws {
+    let pipe = Pipe()
+    var empty = NullStream()
+    expect(try await pipe.writer.copy(from: &empty) == 0)
+    expect(try await pipe.writer.copy(from: NullAsync()) == 0)
+    await pipe.writer.complete()
+    var sink = NullStream()
+    expect(try await pipe.reader.copy(to: &sink) == 0)
+}
+
+@test
+fn aCanceledReadEndsTheCopy() async {
+    let pipe = Pipe()
+    await pipe.reader.cancelPendingRead()
+    var sink = MemoryStream()
+    assertEqual(await thrown { _ = try await pipe.reader.copy(to: &sink) }, "IoError.Cancelled")
+    await pipe.reader.cancelPendingRead()
+    assertEqual(await thrown { _ = try await pipe.reader.copy(to: NullAsync()) }, "IoError.Cancelled")
+}
+
+@test
+fn aCompletedReaderEndsTheCopy() async {
+    let pipe = Pipe()
+    await pipe.reader.complete()
+    var source = MemoryStream([1, 2, 3])
+    assertEqual(await thrown { _ = try await pipe.writer.copy(from: &source) }, "IoError.Disconnected")
+    assertEqual(await thrown { _ = try await pipe.writer.copy(from: OneAsync()) }, "IoError.Disconnected")
+}
+
+/// What the body threw, as it is written; "nothing" if it threw nothing.
+fn thrown(_ body: async () throws(IoError) -> Void) async -> String {
+    do {
+        try await body()
+        return "nothing"
+    } catch {
+        return "\(error:?)"
+    }
+}
+
+/// An async stream with nothing in it, that takes whatever is written.
+struct NullAsync: AsyncReader, AsyncWriter {
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        return []
+    }
+
+    fn write(_ bytes: U8[:]) async throws(IoError) { }
+}
+
+/// An async stream of one byte, again and again.
+struct OneAsync: AsyncReader {
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        return [1]
+    }
+}

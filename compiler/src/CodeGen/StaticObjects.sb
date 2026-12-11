@@ -9,7 +9,9 @@ import Sable.Collections
 /// constant, so that a read of it folds and a field of one of its objects
 /// is one load from a known address.
 ///
-/// Found in the globals' initialiser of a whole program: a global made
+/// Found in a whole program, or in a unit for a global it alone defines
+/// (definedApart), in the function that makes the global
+/// immortal (its initialiser, or where that was inlined): a global made
 /// immortal there, stored once and nowhere else, whose value is objects
 /// made in that function, once each (no block of theirs in a loop), or a
 /// struct of such, field by field. Such an object is still made there,
@@ -28,30 +30,69 @@ final class StaticObjects {
     var constants: Dictionary<String, String> = [:]
 
     /// The stores to those globals, which are not emitted.
-    var stores: Set<StoreInst> = Set<StoreInst>()
+    var stores: Set<StoreInst> = Set()
 
     /// Each inline array made in the globals' initialiser only to be stored
     /// as a table's value (#768): it is not built (FunctionEmitter.fixedBuiltin).
-    var tables: Set<BuiltinInst> = Set<BuiltinInst>()
+    var tables: Set<BuiltinInst> = Set()
 
     /// The globals whose values are tables of numbers (SilModule.constantTables).
-    var tableGlobals: Set<String> = Set<String>()
+    var tableGlobals: Set<String> = Set()
 
     static var empty: StaticObjects => StaticObjects()
 
     static fn of(_ silModule: SilModule) -> StaticObjects {
         let found = StaticObjects()
         found.findTables(silModule)
-        if silModule.unit != none || silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
+        if silModule.isLibrary || silModule.hotPatch || silModule.hotManifest != none || silModule.pluginUnit != none {
             return found
         }
 
-        guard let initializer = silModule.find(SilGen.globalsInit) else {
+        // In units, every unit has the program's globals, zero, but for one
+        // set up on first use, which the unit that sets it up defines alone
+        // (definedApart): there, in its own initialiser, it may be laid out
+        // so. A read of it elsewhere is of the global's value, a load, unless
+        // link-time optimisation sees the constant.
+        if let info = silModule.unit {
+            for function in silModule.functions {
+                if function.name.hasPrefix(SilGen.globalInitPrefix), info.owned.contains(function.name),
+                    StaticObjects.definedApart(silModule, function.name.slice(from: SilGen.globalInitPrefix.count, to: function.name.count)) == true {
+                    found.find(function, silModule)
+                }
+            }
+
             return found
         }
 
-        found.find(initializer, silModule)
+        // The function that makes a global immortal is its initialiser: the
+        // globals', or wherever that was inlined (at -O1 and above, the
+        // program's main); or, for one set up on first use, as the standard
+        // library's are (SilModule.lazyGlobals), its own, '$global.init.<name>',
+        // which runs once, on the thread that first reaches it
+        // (sable_global_once). A read of such a global still tests its token
+        // first, then reads the object's field from a known address.
+        for function in silModule.functions {
+            found.find(function, silModule)
+        }
+
         return found
+    }
+
+    /// Whether a global is defined by one unit alone (true), the one that
+    /// sets it up, and only declared by the others (false), rather than
+    /// had by every unit, zero, the linker keeping one (none): a global set
+    /// up on first use (SilModule.lazyGlobals), in a unit of a program, but
+    /// not of a plugin or a patch, whose globals are reached through the
+    /// program that loads them. Every unit that reaches the global calls
+    /// its initialiser, so the unit that defines it is always linked; and
+    /// as it alone defines it, its value there may be a constant, objects
+    /// laid out in memory of their own (#761).
+    static fn definedApart(_ silModule: SilModule, _ global: String) -> Bool? {
+        guard let info = silModule.unit, silModule.pluginUnit == none, !silModule.hotPatch, silModule.lazyGlobals.contains(global) else {
+            return none
+        }
+
+        return info.owned.contains(SilGen.globalInitPrefix + global)
     }
 
     /// The globals whose values are tables of numbers (a 'const' inline
@@ -71,26 +112,45 @@ final class StaticObjects {
             if let value = silModule.constantTables[name], silModule.constantGlobals.contains(name), silModule.exports[name] == none,
                 let constant = StaticObjects.constantText(value, type) {
                 constants[name] = constant
-                _ = tableGlobals.insert(name)
+                tableGlobals.insert(name)
             }
         }
 
-        guard !tableGlobals.isEmpty, let initializer = silModule.find(SilGen.globalsInit) else {
+        if tableGlobals.isEmpty {
             return
         }
 
-        let shapes = Shapes(initializer)
-        for block in initializer.blocks {
-            for instruction in block.instructions {
-                guard let store = instruction as? StoreInst, let global = store.address as? GlobalAddrInst, tableGlobals.contains(global.global) else {
-                    continue
-                }
+        // The store is the globals initialiser's, or wherever that was
+        // inlined (a program's main): nothing else writes a 'const'.
+        for function in silModule.functions {
+            var shapes: Shapes? = none
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    guard let store = instruction as? StoreInst, let global = store.address as? GlobalAddrInst, tableGlobals.contains(global.global) else {
+                        continue
+                    }
 
-                _ = stores.insert(store)
-                if let made = store.value as? BuiltinInst, made.name == "array_literal",
-                    shapes.usersOf(made).allSatisfy({ $0 === store || ($0 as? BuiltinInst)?.name == "share_global" }) {
-                    _ = tables.insert(made)
+                    stores.insert(store)
+                    if shapes == none {
+                        shapes = Shapes(function)
+                    }
+
+                    if let made = store.value as? BuiltinInst, made.name == "array_literal",
+                        shapes!.usersOf(made).allSatisfy({ $0 === store || ($0 as? BuiltinInst)?.name == "share_global" }) {
+                        insertTable(made, shapes!)
+                    }
                 }
+            }
+        }
+    }
+
+    /// The array, and each of its rows made only to be in it (a table of
+    /// tables, 'F64[4][4]'), as not built.
+    fn insertTable(_ made: BuiltinInst, _ shapes: Shapes) {
+        tables.insert(made)
+        for operand in made.operands {
+            if let row = operand as? BuiltinInst, row.name == "array_literal", shapes.usersOf(row).allSatisfy({ $0 === made }) {
+                insertTable(row, shapes)
             }
         }
     }
@@ -101,9 +161,9 @@ final class StaticObjects {
     static fn constantText(_ value: ComputedValue, _ type: SilType) -> String? {
         match value {
             case .Signed(let number)   => return FunctionEmitter.numberLiteral(IntegerLiteralInst(type, number))
-            case .Unsigned(let number) => return FunctionEmitter.numberLiteral(IntegerLiteralInst(type, Int.truncating(number)))
-            case .Flag(let flag)       => return FunctionEmitter.numberLiteral(IntegerLiteralInst(SilType.bool, flag ? 1 : 0))
-            case .Scalar(let scalar)   => return FunctionEmitter.numberLiteral(IntegerLiteralInst(SilType.char, Int(scalar.codePoint)))
+            case .Unsigned(let number) => return FunctionEmitter.numberLiteral(IntegerLiteralInst(type, .truncating(number)))
+            case .Flag(let flag)       => return FunctionEmitter.numberLiteral(IntegerLiteralInst(.bool, flag ? 1 : 0))
+            case .Scalar(let scalar)   => return FunctionEmitter.numberLiteral(IntegerLiteralInst(.char, Int(scalar.codePoint)))
             case .Real(let number)     => return FunctionEmitter.numberLiteral(FloatLiteralInst(number, type))
             case .Parts(let parts) => {
                 var types: SilType[>..] = []
@@ -171,7 +231,7 @@ final class StaticObjects {
             }
 
             constants[global] = constantOf(shape)
-            _ = stores.insert(store)
+            stores.insert(store)
         }
     }
 
@@ -233,7 +293,7 @@ final class Shapes {
     let function: SilFunction
 
     /// The blocks in a loop: an object made in one is made more than once.
-    var looping: Set<SilBlock> = Set<SilBlock>()
+    var looping: Set<SilBlock> = Set()
 
     /// Each instruction's place: its block, and its index there.
     var places: Dictionary<SilValue, (block: SilBlock, index: Int)> = [:]
@@ -254,7 +314,7 @@ final class Shapes {
 
         for block in function.blocks {
             if Shapes.reaches(block.successors, block) {
-                _ = looping.insert(block)
+                looping.insert(block)
             }
         }
     }
@@ -313,7 +373,7 @@ final class Shapes {
                         continue
                     }
 
-                    if user is LoadBorrowInst || (user is LoadInst && (user as! LoadInst).kind != .Take) {
+                    if user is LoadBorrowInst || (user is LoadInst && (user as LoadInst).kind != .Take) {
                         continue
                     }
 
@@ -337,7 +397,7 @@ final class Shapes {
                 return none
             }
 
-            return Shape.Object(made: object)
+            return .Object(made: object)
         }
 
         if let made = value as? StructInst {
@@ -355,7 +415,7 @@ final class Shapes {
                 parts.append(part)
             }
 
-            return Shape.Fields(type: made.structType, parts: parts)
+            return .Fields(type: made.structType, parts: parts)
         }
 
         // A struct put together in a slot, field by field, and taken out.
@@ -439,6 +499,6 @@ final class Shapes {
             parts.append(part)
         }
 
-        return Shape.Fields(type: type, parts: parts)
+        return .Fields(type: type, parts: parts)
     }
 }

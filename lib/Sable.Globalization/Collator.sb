@@ -27,6 +27,9 @@ import Sable.Text
 /// assert(loose.compare("Rôle", "role") == .Equal)
 /// let natural = Collator(.invariant, numeric: true)
 /// assert(natural.compare("file 10", "file 9") == .Greater)
+///
+/// let japanese = Collator(Locale.of("ja")!, ignoreKanaType: true, ignoreWidth: true)
+/// assert(japanese.compare("ｶﾀｶﾅ", "かたかな") == .Equal)
 /// ```
 public struct Collator {
     /// Whose order it is.
@@ -44,6 +47,14 @@ public struct Collator {
     /// Whether white space and punctuation are passed over.
     public let ignorePunctuation: Bool
 
+    /// Whether hiragana and katakana are the same: "あ" and "ア". .NET's
+    /// `CompareOptions.IgnoreKanaType`.
+    public internal(set) var ignoreKanaType: Bool
+
+    /// Whether the full and half widths are the same as the usual: "Ａ"
+    /// and "A", "ｱ" and "ア". .NET's `CompareOptions.IgnoreWidth`.
+    public internal(set) var ignoreWidth: Bool
+
     /// Whether accents are compared from a text's end: Canadian French.
     let backwards: Bool
     let tailored: [Int: CollationString[>..]]
@@ -51,8 +62,17 @@ public struct Collator {
     let common: CollationCommon
 
     /// The locale's order. What is not said is the locale's, or tertiary,
-    /// not numeric, and punctuation counted.
-    public init(_ locale: Locale, strength: CollationStrength? = none, numeric: Bool? = none, caseFirst: CollationCaseFirst? = none, ignorePunctuation: Bool? = none) {
+    /// not numeric, and punctuation counted. Kana and widths differ at the
+    /// tertiary strength, as case does, unless they are ignored: then they
+    /// are the same at every strength, the identical too.
+    ///
+    /// ```sable
+    /// let kana = Collator(Locale.of("ja")!, ignoreKanaType: true)
+    /// assert(kana.compare("ひらがな", "ヒラガナ") == .Equal && kana.compare("ｱ", "ア") != .Equal)
+    /// let width = Collator(.invariant, ignoreWidth: true)
+    /// assert(width.compare("Ｓａｂｌｅ", "Sable") == .Equal && width.compare("Ｓａｂｌｅ", "sable") != .Equal)
+    /// ```
+    public init(_ locale: Locale, strength: CollationStrength? = none, numeric: Bool? = none, caseFirst: CollationCaseFirst? = none, ignorePunctuation: Bool? = none, ignoreKanaType: Bool = false, ignoreWidth: Bool = false) {
         let name = collationName(locale)
         let settings = collationSettings(name) ?? ""
         let asked: CollationStrength = match locale.keyword("ks") ?? "" {
@@ -79,12 +99,14 @@ public struct Collator {
         self.numeric = isNumeric
         self.caseFirst = caseFirst ?? first
         self.ignorePunctuation = ignored
+        self.ignoreKanaType = ignoreKanaType
+        self.ignoreWidth = ignoreWidth
         self.backwards = settings.contains("backwards")
         self.tailored = tailored
         self.moves = moves
         // Where punctuation is passed over, what an element counts for
         // depends on those before it: 'adjusted' places them all.
-        let placing: CollationMove[>..] = ignored ? [] as CollationMove[>..] : moves
+        let placing = ignored ? [] as CollationMove[>..] : moves
         self.common = CollationCommon(tailored, placing, numeric: isNumeric)
     }
 
@@ -96,6 +118,10 @@ public struct Collator {
     /// assert(czech.compare("chata", "hora") == .Greater && czech.compare("chata", "jih") == .Less)
     /// ```
     public fn compare(_ a: String, _ b: String) -> Ordering {
+        if ignoreKanaType || ignoreWidth {
+            return unfolding().compare(folded(a), folded(b))
+        }
+
         if !ignorePunctuation && !backwards {
             let order = compareAlone(a, b)
             if order < 2 {
@@ -248,7 +274,7 @@ public struct Collator {
     /// The order as a `Comparator`, to go with others.
     public var comparator: Comparator<String> {
         get {
-            return Comparator<String>({ (a: String, b: String) in self.compare(a, b) })
+            return Comparator({ a, b in self.compare(a, b) })
         }
     }
 
@@ -260,6 +286,10 @@ public struct Collator {
     /// assert(polish.sortKey("łąka") < polish.sortKey("mak"))
     /// ```
     public fn sortKey(_ text: String) -> SortKey {
+        if ignoreKanaType || ignoreWidth {
+            return unfolding().sortKey(folded(text))
+        }
+
         let all = elements(text)
         var bytes: U8[>..] = []
         bytes.reserveCapacity(4 * all.count + 2)
@@ -292,6 +322,58 @@ public struct Collator {
         }
 
         return SortKey(bytes)
+    }
+
+    /// The collator with neither switch, for texts already folded.
+    @inline(never)
+    fn unfolding() -> Collator {
+        var plain = self
+        plain.ignoreKanaType = false
+        plain.ignoreWidth = false
+        return plain
+    }
+
+    /// The text with katakana written as hiragana where kana types are
+    /// ignored, and the full and half widths as the usual where widths are
+    /// (their <wide> and <narrow> decompositions); the text itself where it
+    /// has none of them, all of which are from U+3000 on.
+    fn folded(_ text: String) -> String {
+        var wide = false
+        for b in text.utf8 {
+            if b >= 0xE3 && b <= 0xEF {
+                wide = true
+                break
+            }
+        }
+
+        if !wide {
+            return text
+        }
+
+        var bytes: U8[>..] = []
+        bytes.reserveCapacity(text.utf8Count + 8)
+        for c in text {
+            var code = c.codePoint
+            if ignoreWidth && code >= 0x3000 {
+                code = widthFolded(code)
+            }
+
+            if ignoreKanaType {
+                if code >= 0x30A1 && code <= 0x30F6 || code == 0x30FD || code == 0x30FE {
+                    code -= 0x60
+                } else if code >= 0x30F7 && code <= 0x30FA {
+                    // ヷ is ワ and the voiced mark: わ and the mark.
+                    Char.fromCodePoint(code - 0x68)!.encodeUtf8(into: &bytes)
+                    code = 0x3099
+                }
+            }
+
+            Char.fromCodePoint(code)!.encodeUtf8(into: &bytes)
+        }
+
+        unsafe {
+            return .fromUtf8Unchecked(bytes)
+        }
     }
 
     /// What is compared of an element's tertiary.
@@ -479,7 +561,7 @@ fn placed(_ element: Int, _ moves: CollationMove[>..]) -> Int {
 fn addLongest(_ codes: inout Int[>..<], _ start: Int, _ tailored: [Int: CollationString[>..]], into all: inout Int[>..]) -> Int {
     // The strings that begin with the code point, the collation's own before
     // the root's.
-    var strings: CollationString[>..] = tailored[codes[start]] ?? []
+    var strings = tailored[codes[start]] ?? []
     for s in rootContractions(codes[start]) {
         strings.append(s)
     }
@@ -624,3 +706,62 @@ extension String {
         return Collator(locale).compare(self, other)
     }
 }
+
+/// The character of the usual width a wide or narrow one is (its <wide> or
+/// <narrow> decomposition, always one code point); the code point itself
+/// for any other. The decompositions are here rather than normalized to
+/// NFKD, whose tables a program that ignores no width does not carry.
+fn widthFolded(_ code: Int) -> Int {
+    if code == 0x3000 {
+        return 0x20
+    }
+
+    if code < 0xFF01 || code > 0xFFEE {
+        return code
+    }
+
+    if code <= 0xFF5E {
+        return code - 0xFEE0
+    }
+
+    if code <= 0xFF60 {
+        return code - 0xFF5F + 0x2985
+    }
+
+    if code <= 0xFF9F {
+        return halfwidthKana[code - 0xFF61]
+    }
+
+    if code >= 0xFFE0 {
+        let usual = halfAndFullwidthSigns[code - 0xFFE0]
+        return usual == 0 ? code : usual
+    }
+
+    // Hangul's half-width letters are the compatibility letters, in runs.
+    if code == 0xFFA0 {
+        return 0x3164
+    }
+
+    let firsts: Int[5] = [0xFFA1, 0xFFC2, 0xFFCA, 0xFFD2, 0xFFDA]
+    let lasts: Int[5] = [0xFFBE, 0xFFC7, 0xFFCF, 0xFFD7, 0xFFDC]
+    let targets: Int[5] = [0x3131, 0x314F, 0x3155, 0x315B, 0x3161]
+    for i in 0..<5 {
+        if code >= firsts[i] && code <= lasts[i] {
+            return code - firsts[i] + targets[i]
+        }
+    }
+
+    return code
+}
+
+/// What U+FF61 to U+FF9F are: the half-width CJK punctuation and katakana.
+const halfwidthKana: Int[63] = [
+    0x3002, 0x300C, 0x300D, 0x3001, 0x30FB, 0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5, 0x30E7, 0x30C3, 0x30FC,
+    0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA, 0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9, 0x30BB, 0x30BD, 0x30BF,
+    0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA, 0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8, 0x30DB, 0x30DE, 0x30DF,
+    0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6, 0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3, 0x3099, 0x309A,
+]
+
+/// What U+FFE0 to U+FFEE are: full-width signs, then half-width forms; 0
+/// for U+FFE7, which is unassigned.
+const halfAndFullwidthSigns: Int[15] = [0xA2, 0xA3, 0xAC, 0xAF, 0xA6, 0xA5, 0x20A9, 0, 0x2502, 0x2190, 0x2191, 0x2192, 0x2193, 0x25A0, 0x25CB]

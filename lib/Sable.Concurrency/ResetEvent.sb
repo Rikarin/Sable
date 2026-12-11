@@ -1,0 +1,166 @@
+module Sable.Concurrency
+
+// Events that threads wait on until another sets them. Each is a flag
+// behind a lock and a condition; a waiter blocks its thread, as Semaphore's
+// and CountdownLatch's do.
+
+/// A gate threads wait at until it is set, and that stays open until it is
+/// reset: .NET's `ManualResetEvent(Slim)`. Setting it lets every thread
+/// waiting go, and every one that comes while it is set.
+///
+/// ```sable
+/// let ready = ManualResetEvent()
+/// assert(!ready.wait(within: 0))
+/// ready.set()
+/// ready.wait()
+/// assert(ready.isSet)
+/// ready.reset()
+/// assert(!ready.isSet)
+/// ```
+@immutable
+public final class ManualResetEvent {
+    let lock: Int
+    let changed: Condition
+    let flag: Atomic<Bool>
+
+    // How many times it has been set: a waiter goes on once it is set
+    // since it began, though it was reset again before it woke.
+    let sets: Atomic<Int>
+
+    /// An event, set or not.
+    public init(isSet: Bool = false) {
+        lock = Runtime.lockNew()
+        changed = Condition()
+        flag = Atomic(isSet)
+        sets = Atomic(0)
+    }
+
+    deinit {
+        Runtime.lockFree(lock)
+    }
+
+    /// Whether it is set: 'wait()' would not wait.
+    public var isSet: Bool => flag.load()
+
+    /// Sets it, letting every thread waiting go.
+    public fn set() {
+        Runtime.lockAcquire(lock)
+        if !flag.load(ordering: .Relaxed) {
+            flag.store(true, ordering: .Relaxed)
+            sets.add(1, ordering: .Relaxed)
+            changed.notifyAll()
+        }
+
+        Runtime.lockRelease(lock)
+    }
+
+    /// Resets it: threads that come wait again.
+    public fn reset() {
+        flag.store(false)
+    }
+
+    /// Waits until it is set.
+    public fn wait() {
+        Runtime.lockAcquire(lock)
+        let since = sets.load(ordering: .Relaxed)
+        while !flag.load(ordering: .Relaxed) && sets.load(ordering: .Relaxed) == since {
+            Runtime.conditionWait(changed.handle, lock, until: -1)
+        }
+
+        Runtime.lockRelease(lock)
+    }
+
+    /// Waits until it is set, no longer than so many nanoseconds: whether
+    /// it was.
+    public fn wait(within nanoseconds: Int) -> Bool {
+        let deadline = Runtime.monotonicNanoseconds() + nanoseconds
+        Runtime.lockAcquire(lock)
+        let since = sets.load(ordering: .Relaxed)
+        while !flag.load(ordering: .Relaxed) && sets.load(ordering: .Relaxed) == since {
+            if Runtime.monotonicNanoseconds() >= deadline {
+                Runtime.lockRelease(lock)
+                return false
+            }
+
+            Runtime.conditionWait(changed.handle, lock, until: deadline)
+        }
+
+        Runtime.lockRelease(lock)
+        return true
+    }
+}
+
+/// A gate that lets one thread through each time it is set, closing
+/// behind it: .NET's `AutoResetEvent`. Set with no thread waiting, it stays
+/// set until one comes; set again before then, it is still one.
+///
+/// ```sable
+/// let turn = AutoResetEvent()
+/// turn.set()
+/// turn.wait()
+/// assert(!turn.isSet)
+/// assert(!turn.wait(within: 0))
+/// ```
+@immutable
+public final class AutoResetEvent {
+    let lock: Int
+    let changed: Condition
+    let flag: Atomic<Bool>
+
+    /// An event, set or not.
+    public init(isSet: Bool = false) {
+        lock = Runtime.lockNew()
+        changed = Condition()
+        flag = Atomic(isSet)
+    }
+
+    deinit {
+        Runtime.lockFree(lock)
+    }
+
+    /// Whether it is set: the next 'wait()' would not wait.
+    public var isSet: Bool => flag.load()
+
+    /// Sets it, letting one thread waiting go, or the next to come.
+    public fn set() {
+        Runtime.lockAcquire(lock)
+        flag.store(true, ordering: .Relaxed)
+        changed.notifyOne()
+        Runtime.lockRelease(lock)
+    }
+
+    /// Resets it, if no thread has gone through since it was set.
+    public fn reset() {
+        flag.store(false)
+    }
+
+    /// Waits until it is set, and resets it as this thread goes through.
+    public fn wait() {
+        Runtime.lockAcquire(lock)
+        while !flag.load(ordering: .Relaxed) {
+            Runtime.conditionWait(changed.handle, lock, until: -1)
+        }
+
+        flag.store(false, ordering: .Relaxed)
+        Runtime.lockRelease(lock)
+    }
+
+    /// As 'wait()', waiting no longer than so many nanoseconds: whether it
+    /// went through.
+    public fn wait(within nanoseconds: Int) -> Bool {
+        let deadline = Runtime.monotonicNanoseconds() + nanoseconds
+        Runtime.lockAcquire(lock)
+        while !flag.load(ordering: .Relaxed) {
+            if Runtime.monotonicNanoseconds() >= deadline {
+                Runtime.lockRelease(lock)
+                return false
+            }
+
+            Runtime.conditionWait(changed.handle, lock, until: deadline)
+        }
+
+        flag.store(false, ordering: .Relaxed)
+        Runtime.lockRelease(lock)
+        return true
+    }
+}

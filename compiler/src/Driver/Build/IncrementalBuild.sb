@@ -264,11 +264,6 @@ struct BuildOutcome {
     /// that reused it says them again (as '--deny-warnings' needs, #580).
     var warnings: String[>..] = []
 
-    /// Why a program that could be compiled in units was compiled whole
-    /// after all, with what the step that failed said; none when nothing
-    /// fell back.
-    var fellBack: String? = none
-
     /// The IR of the program's own first unit, where BuildSettings.printsIr
     /// asked for it; nothing was compiled or linked.
     var ir: String? = none
@@ -288,6 +283,35 @@ struct BuildOutcome {
     }
 }
 
+/// How a caller says a build's warnings (BuildOutcome.warnings), handed to
+/// the build so that, while its progress bar is drawn (BuildProgress), it
+/// says them as soon as the front end has found them, above the bar, rather
+/// than once the bar is erased at the end (#711). Where no bar is drawn the
+/// build says nothing early, and 'rest' says the outcome's, as before.
+final class BuildWarnings {
+    let say: (String[>..]) -> Void
+    var said: Bool = false
+
+    init(_ say: @escaping (String[>..]) -> Void) {
+        self.say = say
+    }
+
+    /// The warnings said now, above the bar.
+    fn early(_ warnings: String[>..]) {
+        if !said {
+            said = true
+            say(warnings)
+        }
+    }
+
+    /// The outcome's warnings said, where they were not already.
+    fn rest(_ warnings: String[>..]) {
+        if !said {
+            say(warnings)
+        }
+    }
+}
+
 /// The program's trees, each unit's parsed from its source or, where its
 /// '.sbi' was found, from its interface — and from its source again once
 /// that is needed: to compile the unit, to work its interface out, or to
@@ -300,7 +324,7 @@ final class ProgramSources {
     var fromInterface: Bool[>..] = []
     var parsed: Int = 0
     var written: Dictionary<SourceFile, SourceFile> = [:]
-    var notWritten: Set<SourceFile> = Set<SourceFile>()
+    var notWritten: Set<SourceFile> = Set()
 
     init(_ plans: UnitPlan[>..], _ texts: String[>..][>..], _ parseOptions: @escaping (PlannedFile) -> ParseOptions) {
         self.plans = plans
@@ -338,7 +362,7 @@ final class ProgramSources {
     }
 
     fn parse(_ file: PlannedFile, _ text: String) -> SourceFile {
-        return ProgramSources.treeOf(file, ParsedFile.parse(text, parseOptions(file)))
+        return ProgramSources.treeOf(file, .parse(text, parseOptions(file)))
     }
 
     static fn treeOf(_ file: PlannedFile, _ parsed: ParsedFile, bodiesBlanked: Bool = false) -> SourceFile {
@@ -354,7 +378,7 @@ final class ProgramSources {
             wanted.append((text: each.text, options: parseOptions(each.file)))
         }
 
-        let made = wanted.parallel.withDegree(GlobalOptions.current.jobs ?? 0).map { (each: (text: String, options: ParseOptions)) -> ParsedFile in
+        let made = wanted.parallel.withDegree(GlobalOptions.current.jobs ?? 0).map { each in
             return ParsedFile.parse(each.text, each.options)
         }
 
@@ -515,7 +539,7 @@ struct LoweredUnit {
     var alone: Bool = false
 
     /// The other units' files whose bodies ordering the globals read.
-    var readForOrder: Set<SourceFile> = Set<SourceFile>()
+    var readForOrder: Set<SourceFile> = Set()
 
     /// A library unit's SIL other units may copy, as lowering made it,
     /// before the passes: what its interface keeps.
@@ -575,8 +599,9 @@ struct IncrementalBuild {
     /// Builds 'given' — the first holding the entry point — into
     /// 'executable', keeping what can be kept in 'cacheDirectory'; 'cache'
     /// is the build cache every project shares, where the runtime's and
-    /// the standard library's archives are kept.
-    static fn build(_ given: UnitPlan[>..], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none) -> BuildOutcome {
+    /// the standard library's archives are kept. Where a progress bar is
+    /// drawn, 'warned' is given the warnings as soon as they are found.
+    static fn build(_ given: UnitPlan[>..], _ settings: BuildSettings, _ executable: String, _ cacheDirectory: String, timings: BuildTimings? = none, cache given_cache: BuildCache? = none, warned: BuildWarnings? = none) -> BuildOutcome {
         var units: UnitPlan[>..] = []
         for unit in given {
             if !unit.files.isEmpty {
@@ -637,9 +662,9 @@ struct IncrementalBuild {
                 features.insert(feature)
             }
 
-            var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([symbol]), features: features, minimumOs: target.minimumOs)
-            options.generatorAttributes = Set<String>(file.generatorTypes)
-            options.generatorMemberAttributes = Set<String>(file.generatorMembers)
+            var options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([symbol]), features: features, minimumOs: target.minimumOs)
+            options.generatorAttributes = Set(file.generatorTypes)
+            options.generatorMemberAttributes = Set(file.generatorMembers)
             return options
         })
 
@@ -676,7 +701,7 @@ struct IncrementalBuild {
         BuildTimings.end(timings, "library source", started)
 
         let outcome = settings.separate
-            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings)
+            ? IncrementalBuild.separately(sources, known, fileHashes, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
             : IncrementalBuild.whole(sources.program, settings, executable, cache, timings)
 
         if outcome.succeeded {
@@ -799,7 +824,7 @@ struct IncrementalBuild {
         let (compiled, warnings, errors) = Pipeline.compileCollected(program, optLevel: settings.silLevel, debug: settings.debug, checkExclusivity: settings.exclusivity, checkOverflow: settings.overflowChecks, checkArc: settings.arcChecks, denyReflection: settings.denyReflection, library: settings.library != none, timings: timings)
         BuildTimings.end(timings, "compile", started)
         guard let silModule = compiled else {
-            return BuildOutcome.failed(errors, warnings: warnings)
+            return .failed(errors, warnings: warnings)
         }
 
         let target = settings.native.targetOrHost
@@ -819,7 +844,7 @@ struct IncrementalBuild {
 
         BuildTimings.end(timings, "clang", clang)
         if !native.succeeded {
-            return BuildOutcome.failed([native.report], warnings: warnings)
+            return .failed([native.report], warnings: warnings)
         }
 
         var outcome = BuildOutcome(true, [], "whole", 1, 0)
@@ -833,7 +858,7 @@ struct IncrementalBuild {
 
     static fn separately(
         _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ library: SourceFile[>..], _ settings: BuildSettings,
-        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?
+        _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?
     ) -> BuildOutcome {
         let objects = Path.join(cacheDirectory, "objects")
         _ = try? Directory.create(objects, recursive: true)
@@ -1189,12 +1214,18 @@ struct IncrementalBuild {
 
             BuildTimings.end(timings, "bind", started)
             if !errors.isEmpty {
-                return BuildOutcome.failed(errors, warnings: warnings)
+                return .failed(errors, warnings: warnings)
+            }
+
+            // Said now, above the bar, while the units are lowered and
+            // compiled; with no bar, by the caller once the build is done.
+            if progress != none && !warnings.isEmpty {
+                warned?.early(warnings)
             }
 
             progress?.checked()
 
-            let index = timings == none ? SilProgram.index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
+            let index = timings == none ? .index(compilation) : timings!.measure("index", { SilProgram.index(compilation) })
             // A library's files are named the same in every program, and
             // their text goes in its debug information.
             var libraryTrees: SourceFile[>..] = []
@@ -1270,14 +1301,14 @@ struct IncrementalBuild {
                 }
 
                 if !lowered.errors.isEmpty {
-                    return BuildOutcome.failed(lowered.errors)
+                    return .failed(lowered.errors)
                 }
 
                 // Its IR is what was asked for: the libraries' objects are
                 // finished, for the cache, and nothing else is built.
                 if settings.printsIr && entry && !unit.isLibrary {
                     if let failed = clangs.finish() {
-                        return BuildOutcome.failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+                        return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
                     }
 
                     var printed = BuildOutcome(true, [], "ir", 0, 0)
@@ -1332,7 +1363,7 @@ struct IncrementalBuild {
             }
 
             if let failed = clangs.finish() {
-                return BuildOutcome.failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+                return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
             }
         }
 
@@ -1342,7 +1373,7 @@ struct IncrementalBuild {
         BuildTimings.end(timings, "clang (wait)", started)
         if !runtime.result.succeeded {
             let failed = NativeBuild.explained(runtime.result, settings.native)
-            return BuildOutcome.failed([failed.setup ? failed.output : "internal error: compiling the runtime failed:\n\(failed.output)"])
+            return .failed([failed.setup ? failed.output : "internal error: compiling the runtime failed:\n\(failed.output)"])
         }
 
         // ---- Every unit must have seen the same types ---------------------------
@@ -1380,7 +1411,7 @@ struct IncrementalBuild {
 
             if !compiledGlue.succeeded {
                 BuildTimings.end(timings, "link", started)
-                return BuildOutcome.failed(["the plugin did not link:\n\(compiledGlue.output)"])
+                return .failed(["the plugin did not link:\n\(compiledGlue.output)"])
             }
 
             var parts: String[>..] = [gluePath]
@@ -1393,7 +1424,7 @@ struct IncrementalBuild {
             let made = NativeObjects.linkLibrary(parts, executable, .Dynamic, settings.native, thinLtoCache: Path.join(cacheDirectory, "thinlto"))
             BuildTimings.end(timings, "link", started)
             if !made.succeeded {
-                return BuildOutcome.failed(["the plugin did not link:\n\(made.output)"])
+                return .failed(["the plugin did not link:\n\(made.output)"])
             }
 
             var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
@@ -1410,7 +1441,7 @@ struct IncrementalBuild {
             let (made, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
             if !made.succeeded {
                 BuildTimings.end(timings, "link", started)
-                return BuildOutcome.failed(["internal error: the table of the runtime's symbols did not compile:\n\(made.output)"])
+                return .failed(["internal error: the table of the runtime's symbols did not compile:\n\(made.output)"])
             }
 
             linked.append(object)
@@ -1491,17 +1522,15 @@ struct IncrementalBuild {
         // A plugin is made of units, or not at all; and so is the IR of
         // the unit asked for.
         if settings.plugin {
-            return BuildOutcome.failed([detail])
+            return .failed([detail])
         }
 
         if settings.printsIr {
-            return BuildOutcome.failed(["the file's unit cannot be printed, as it is compiled whole: \(detail)"])
+            return .failed(["the file's unit cannot be printed, as it is compiled whole: \(detail)"])
         }
 
         Lines.writeError("note: \(reason); compiling the program whole\(Platform.newline)")
-        var whole = IncrementalBuild.whole(sources.whole(), settings, executable, cache, timings)
-        whole.fellBack = detail
-        return whole
+        return IncrementalBuild.whole(sources.whole(), settings, executable, cache, timings)
     }
 
     /// A line split at its first tab, or its last; none for one with none.
@@ -1521,7 +1550,7 @@ struct IncrementalBuild {
             return none
         }
 
-        return (String.fromUtf8Lossy(bytes[0..<found]), String.fromUtf8Lossy(bytes[(found + 1)..<bytes.count]))
+        return (.fromUtf8Lossy(bytes[0..<found]), .fromUtf8Lossy(bytes[(found + 1)..<bytes.count]))
     }
 
     /// What of its dependencies a unit's key covers (docs/05 §5.4,
@@ -1788,18 +1817,18 @@ struct IncrementalBuild {
     /// find it.
     static fn warm(_ imports: String[>..], _ settings: BuildSettings, _ cache: BuildCache) -> BuildOutcome {
         let target = settings.native.targetOrHost
-        let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set<String>([settings.debugAssertions ? "DEBUG" : "RELEASE"]), minimumOs: target.minimumOs)
+        let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([settings.debugAssertions ? "DEBUG" : "RELEASE"]), minimumOs: target.minimumOs)
         let text = TextBuilder()
         for moduleName in imports {
             text.append("import \(moduleName)\n")
         }
 
-        let program = SourceFile("warm.sb", ParsedFile.parse(text.build(), options))
+        let program = SourceFile("warm.sb", .parse(text.build(), options))
         let trees = Library.forProgram([program], options)
         let unit = LibraryUnit(cache, IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, trees, "none"), settings.profile, "std", target)
         let runtime = NativeBuild.runtime(settings.native, NativeBuild.ltoFlags(settings.native, target.platform, NativeBuild.linksBitcodeFor(target)), cache, profile: settings.profile)
         if !runtime.result.succeeded {
-            return BuildOutcome.failed([NativeBuild.explained(runtime.result, settings.native).report])
+            return .failed([NativeBuild.explained(runtime.result, settings.native).report])
         }
 
         if unit.exists {
@@ -1818,12 +1847,12 @@ struct IncrementalBuild {
         }
 
         if !errors.isEmpty {
-            return BuildOutcome.failed(errors)
+            return .failed(errors)
         }
 
-        let lowered = IncrementalBuild.lower(compilation, SilProgram.index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none)
+        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none)
         if !lowered.errors.isEmpty {
-            return BuildOutcome.failed(lowered.errors)
+            return .failed(lowered.errors)
         }
 
         let ir = lowered.ir!
@@ -1831,7 +1860,7 @@ struct IncrementalBuild {
         let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
         let written = unit.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
         if !written.succeeded {
-            return BuildOutcome.failed(["internal error: compiling the standard library failed:\n\(written.output)"])
+            return .failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
 
         LibraryCheck.markChecked(trees, program.options, cache.root)
@@ -2025,7 +2054,7 @@ struct IncrementalBuild {
             owned.insert(tree)
         }
 
-        return LibraryInterface.of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
+        return .of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
     }
 
     /// The errors of the files being compiled, and the program's

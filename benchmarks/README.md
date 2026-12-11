@@ -107,6 +107,68 @@ processes` has the same columns in milliseconds; and
 `### Failures`, when there are any, says what did not build, run or agree,
 which the script exits with 1 for.
 
+## Branch over base
+
+The tables above compare languages within one run; between runs they move
+with the runner (20–70% at once, every language alike, has been seen). So a
+Benchmarks run dispatched on a branch also holds it to its base, on the same
+runners (#789):
+
+```bash
+gh workflow run benchmarks.yml --ref <branch>               # base: the merge base with master
+gh workflow run benchmarks.yml --ref <branch> -f base=v0.12.0 -f full-ab=true
+tools/bench/compare.py --base "$BASE/sable"                 # the same here, SABLE the branch's
+tools/bench/compare.py --base "$SABLE" --base-env SABLE_LIBRARY_SOURCE=$MASTER_CHECKOUT  # a lib/ change
+```
+
+The base's compiler is a release where the base is the tag of one, else
+`ci.yml`'s artifact of that commit where it is still kept, else built beside
+the branch's. Each of four shards (`against-base`, beside `compare`) builds
+its benchmarks with both compilers, the same sources as one program on each
+side (a folder the change touched, as one of its own on both), and runs them:
+
+- **Counts, every benchmark**: one brief run of each side, an iteration
+  counted. Allocations, bytes, retains and releases are exact, so any rise
+  fails the run, unless `benchmarks/allowed-increases.tsv` lists it (the
+  benchmark, the counter or `*`, and why, tab-separated; a line is for the
+  change that needs it, and the next change removes it). Instructions, where
+  the runner gives them to `sable bench --counters`, fail above 1%
+  (`--instructions-tolerance`). Counts that differ are taken twice more on
+  each side; one a side's own runs disagree on is *unsteady* (threads),
+  shown and not held to.
+- **Instructions under cachegrind** (`-f cachegrind=base64,map-int`, or
+  `all`; off by default, as it is slow): the brief run's whole process under
+  valgrind, from the runner's apt, the same on any machine; the same
+  tolerance.
+- **Time** of the benchmarks the change can reach (`tools/affected-tests.py
+  --benchmarks`: every one for a compiler change, or one to Sable.Core,
+  Sable.Testing or the runtime's core; else those importing a changed module,
+  or one that imports it, and those whose `.sb` changed), of those whose
+  counts moved, and of all with `-f full-ab=true`: the two sides alternated,
+  three launches of each, five samples a launch, after 200 ms of warm-up —
+  fifteen samples a side, as the tables have, taken in turns.
+
+`### Branch over base` has a row a benchmark:
+
+| column | |
+|:--|:--|
+| time | the branch's median over the base's, and in brackets the lower quartiles' ratio to the upper's (the spread); `—` where not timed |
+| (flag) | `slower` or `faster` where the two middle halves do not overlap; nothing else is a change |
+| allocations, bytes, retains, releases | the branch's, an operation; `base → branch` where they differ, **bold** where that fails, `(allowed)` where listed, `(unsteady)` where not held to |
+| instructions | the branch's, and its ratio to the base's; `—` where the machine gives none |
+| instructions (cachegrind) | the same, under cachegrind, when asked for |
+
+and then *Counts that rose*, *Increases allowed* and *Not compared* (new, or
+not built by the base). The nightly run on master has no base and none of
+this. What it costs, estimated (not yet measured on CI): the base's
+compiler, built beside the branch's (12 minutes of a runner, none of the
+run's time) unless reused; and on each of four runners beside `compare`'s
+(whose shards took 14–19 minutes in the batch-5 run), the shard's two
+programs (about 5–8 minutes each on four cores), the counts (one to two
+seconds a benchmark, some 70 a shard) and the times of what the change
+reaches (two to three seconds each): 12–20 minutes, so the run ends about
+when it did.
+
 ## Adding one
 
 Make `library/<name>/<name>.sb`, a module with a `@bench` function that takes a

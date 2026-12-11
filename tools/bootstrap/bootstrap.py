@@ -47,7 +47,12 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          build. --lock runs each build through a command that takes the
          build's command line after it (e.g. a machine-wide build lock; its
          paths written with forward slashes). --jobs passes -j <n> to each
-         build.
+         build. A stage whose link kept its objects beside it
+         (compiler/target/<profile>/.sable.objects, a macOS build with
+         debug information) has them moved to <directory>/stage<n>/objects,
+         so that when stages 2 and 3 differ, so can theirs be compared; the
+         first few that differ are copied to <directory>/differing/ (which
+         ci.yml uploads with the two programs).
 
          --release builds every stage with --release, as a release is
          built (.github/workflows/release.yml, #705): stage 1, built by the
@@ -58,7 +63,14 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          the release rather than ships.
 
 compare  whether two builds of a program are the same program: the same
-         bytes (same_program says why not).
+         bytes (same_program says why not). When they are not, what
+         differs is described (explain): for a Mach-O, ELF or PE file, each
+         section whose bytes differ, the header's fields and load commands
+         that do, and for a Mach-O the symbol table's entries, the debug
+         map's (N_SO, N_OSO with its time) among them; and where each
+         program has an objects/ directory beside it (stages keeps a macOS
+         dev build's, the objects its debug map names), which of those
+         objects differ, and how.
 
 The releases are Rikarin/Sable's, or SABLE_REPOSITORY's when it is set
 (as tools/release/install.sh finds them); the pinned checksums hold either way.
@@ -66,6 +78,7 @@ Python's standard library only.
 """
 
 import argparse
+import collections
 import hashlib
 import os
 import platform
@@ -233,6 +246,16 @@ def pin(version, pinned_in=PIN):
     say(f"pinned {version} ({len(archives)} archives) in {pinned_in}")
 
 
+def first_difference(a, b):
+    """The first offset at which two byte strings differ (they do), found a
+    block at a time."""
+    block = 1 << 16
+    at = 0
+    while a[at:at + block] == b[at:at + block]:
+        at += block
+    return next(i for i in range(at, at + block) if i >= len(a) or i >= len(b) or a[i] != b[i])
+
+
 def same_program(first, second):
     """None when two builds of compiler/ are the same program, else why not.
 
@@ -248,8 +271,300 @@ def same_program(first, second):
         return None
     if len(a) != len(b):
         return f"they differ: {len(a)} bytes and {len(b)}"
-    at = next(i for i in range(len(a)) if a[i] != b[i])
-    return f"they differ, first at byte {at:#x}"
+    return f"they differ, first at byte {first_difference(a, b):#x}"
+
+
+# What differs between two builds, for a reader of CI's log (#686). The
+# first byte to differ says little: in a Mach-O it is in LC_UUID, which
+# hashes the rest.
+
+LIMIT = 20
+BLOCK = 4096
+
+MACHO_COMMANDS = {
+    0x2: "LC_SYMTAB", 0xb: "LC_DYSYMTAB", 0xc: "LC_LOAD_DYLIB", 0xe: "LC_LOAD_DYLINKER",
+    0x19: "LC_SEGMENT_64", 0x1b: "LC_UUID", 0x1d: "LC_CODE_SIGNATURE",
+    0x1e: "LC_SEGMENT_SPLIT_INFO", 0x22: "LC_DYLD_INFO", 0x80000022: "LC_DYLD_INFO_ONLY",
+    0x26: "LC_FUNCTION_STARTS", 0x29: "LC_DATA_IN_CODE", 0x2a: "LC_SOURCE_VERSION",
+    0x2b: "LC_DYLIB_CODE_SIGN_DRS", 0x2e: "LC_LINKER_OPTIMIZATION_HINT",
+    0x32: "LC_BUILD_VERSION", 0x80000028: "LC_MAIN", 0x8000001c: "LC_RPATH",
+    0x80000033: "LC_DYLD_EXPORTS_TRIE", 0x80000034: "LC_DYLD_CHAINED_FIXUPS",
+}
+# The load commands that are an offset and a size in __LINKEDIT.
+MACHO_LINKEDIT_DATA = {0x1d, 0x1e, 0x26, 0x29, 0x2b, 0x2e, 0x80000033, 0x80000034}
+STABS = {
+    0x20: "N_GSYM", 0x22: "N_FNAME", 0x24: "N_FUN", 0x26: "N_STSYM", 0x28: "N_LCSYM",
+    0x2e: "N_BNSYM", 0x3c: "N_OPT", 0x4e: "N_ENSYM", 0x64: "N_SO", 0x66: "N_OSO", 0x84: "N_SOL",
+}
+
+
+def u16(data, at):
+    return int.from_bytes(data[at:at + 2], "little")
+
+
+def u32(data, at):
+    return int.from_bytes(data[at:at + 4], "little")
+
+
+def u64(data, at):
+    return int.from_bytes(data[at:at + 8], "little")
+
+
+def c_string(data, at, end=None):
+    stop = data.find(b"\0", at, len(data) if end is None else end)
+    return data[at:stop if stop >= 0 else end].decode("utf-8", "replace")
+
+
+def macho(data):
+    """A 64-bit little-endian Mach-O's load commands, [(name, bytes,
+    summary)]; its regions, [(name, offset, size)]: its header, sections,
+    relocations and what __LINKEDIT holds; and its symbol table, debug map
+    and all, a line for each entry."""
+    commands, regions, symbols = [], [("header and load commands", 0, 32 + u32(data, 20))], []
+    at = 32
+    for index in range(u32(data, 16)):
+        cmd, size = u32(data, at), u32(data, at + 4)
+        name, summary = MACHO_COMMANDS.get(cmd, f"load command {cmd:#x}"), ""
+        if cmd == 0x19:
+            name = f"LC_SEGMENT_64 {c_string(data, at + 8, at + 24)}"
+            summary = f"vmaddr {u64(data, at + 24):#x} vmsize {u64(data, at + 32):#x} fileoff {u64(data, at + 40):#x} filesize {u64(data, at + 48):#x}"
+            for s in range(u32(data, at + 64)):
+                section = at + 72 + 80 * s
+                title = f"{c_string(data, section + 16, section + 32)},{c_string(data, section, section + 16)}"
+                if u32(data, section + 48) and u32(data, section + 64) & 0xff not in (0x1, 0xc, 0x12):  # zero-fill has no bytes
+                    regions.append((title, u32(data, section + 48), u64(data, section + 40)))
+                if u32(data, section + 60):
+                    regions.append((f"relocations of {title}", u32(data, section + 56), 8 * u32(data, section + 60)))
+        elif cmd == 0x1b:
+            summary = data[at + 8:at + 24].hex()
+        elif cmd == 0x2:
+            symoff, nsyms, stroff, strsize = (u32(data, at + 8 + 4 * i) for i in range(4))
+            summary = f"{nsyms} symbols at {symoff:#x}, {strsize} bytes of names at {stroff:#x}"
+            regions.append(("symbol table", symoff, 16 * nsyms))
+            regions.append(("string table", stroff, strsize))
+            for i in range(nsyms):
+                entry = symoff + 16 * i
+                kind, section, desc, value = data[entry + 4], data[entry + 5], u16(data, entry + 6), u64(data, entry + 8)
+                text = c_string(data, stroff + u32(data, entry), stroff + strsize)
+                if kind == 0x66:  # its value is the object's time
+                    symbols.append(f"N_OSO time {value} {text}")
+                elif kind & 0xe0:
+                    symbols.append(f"{STABS.get(kind, f'stab {kind:#x}')} sect {section} desc {desc:#x} value {value:#x} {text}")
+                else:
+                    symbols.append(f"type {kind:#x} sect {section} desc {desc:#x} value {value:#x} {text}")
+        elif cmd == 0xb:
+            if u32(data, at + 60):
+                regions.append(("indirect symbols", u32(data, at + 56), 4 * u32(data, at + 60)))
+        elif cmd in (0x22, 0x80000022):
+            for i, part in enumerate(["rebase", "bind", "weak bind", "lazy bind", "export"]):
+                if u32(data, at + 12 + 8 * i):
+                    regions.append((f"dyld {part} info", u32(data, at + 8 + 8 * i), u32(data, at + 12 + 8 * i)))
+        elif cmd in MACHO_LINKEDIT_DATA:
+            summary = f"{u32(data, at + 12)} bytes at {u32(data, at + 8):#x}"
+            regions.append((name, u32(data, at + 8), u32(data, at + 12)))
+        commands.append((f"{index} {name}", data[at:at + size], summary))
+        at += size
+    return commands, regions, symbols
+
+
+def elf(data):
+    """An ELF file's regions: its headers and the sections that have bytes."""
+    wide, endian = data[4] == 2, "little" if data[5] == 1 else "big"
+
+    def field(at, size):
+        return int.from_bytes(data[at:at + size], endian)
+
+    if wide:
+        phoff, shoff, header = field(0x20, 8), field(0x28, 8), 64
+        phsize, phnum, shsize, shnum, names = (field(at, 2) for at in (0x36, 0x38, 0x3a, 0x3c, 0x3e))
+    else:
+        phoff, shoff, header = field(0x1c, 4), field(0x20, 4), 52
+        phsize, phnum, shsize, shnum, names = (field(at, 2) for at in (0x2a, 0x2c, 0x2e, 0x30, 0x32))
+    regions = [("ELF header", 0, header), ("program headers", phoff, phsize * phnum), ("section headers", shoff, shsize * shnum)]
+    sections = []
+    for i in range(shnum):
+        at = shoff + shsize * i
+        if wide:
+            sections.append((field(at, 4), field(at + 4, 4), field(at + 0x18, 8), field(at + 0x20, 8)))
+        else:
+            sections.append((field(at, 4), field(at + 4, 4), field(at + 0x10, 4), field(at + 0x14, 4)))
+    strings = sections[names][2] if names < len(sections) else 0
+    for name, kind, offset, size in sections:
+        if kind not in (0, 8):  # SHT_NULL and SHT_NOBITS have no bytes
+            regions.append((c_string(data, strings + name), offset, size))
+    return regions
+
+
+def pe(data):
+    """A PE file's regions: its headers and its sections."""
+    coff = u32(data, 0x3c) + 4
+    count, optional = u16(data, coff + 2), u16(data, coff + 16)
+    table = coff + 20 + optional
+    regions = [("DOS header and stub", 0, coff - 4), ("COFF header", coff, 20),
+               ("optional header", coff + 20, optional), ("section table", table, 40 * count)]
+    for i in range(count):
+        at = table + 40 * i
+        regions.append((data[at:at + 8].rstrip(b"\0").decode("utf-8", "replace"), u32(data, at + 20), u32(data, at + 16)))
+    return regions
+
+
+def parts(data):
+    """(format, load commands, regions, symbols) of a Mach-O, ELF or PE
+    file; load commands and symbols are a Mach-O's only. Another format or
+    one that cannot be read: (None, [], [], [])."""
+    try:
+        if data[:4] == b"\xcf\xfa\xed\xfe":
+            return ("Mach-O", *macho(data))
+        if data[:4] == b"\x7fELF":
+            return "ELF", [], elf(data), []
+        if data[:2] == b"MZ" and data[u32(data, 0x3c):u32(data, 0x3c) + 4] == b"PE\0\0":
+            return "PE", [], pe(data), []
+    except (IndexError, ValueError):
+        pass
+    return None, [], [], []
+
+
+def differing_blocks(a, b):
+    """How many BLOCK-byte blocks of two byte strings differ (a longer one's
+    tail differs), and the first offset that does."""
+    count, first = 0, None
+    for at in range(0, max(len(a), len(b)), BLOCK):
+        if a[at:at + BLOCK] != b[at:at + BLOCK]:
+            count += 1
+            if first is None:
+                first = at + first_difference(a[at:at + BLOCK], b[at:at + BLOCK])
+    return count, first
+
+
+def by_name(regions):
+    """{name: (offset, size)}, a name that repeats numbered from its second."""
+    named, seen = {}, {}
+    for name, offset, size in regions:
+        seen[name] = seen.get(name, 0) + 1
+        named[name if seen[name] == 1 else f"{name} #{seen[name]}"] = (offset, size)
+    return named
+
+
+def explain(first, second, show=say, indent="  "):
+    """Says how two files differ, a line at a time through 'show': for a
+    Mach-O, ELF or PE file, its load commands and sections, and the bytes
+    in neither; for a Mach-O its symbol table too, debug map and all."""
+    with open(first, "rb") as file:
+        a = file.read()
+    with open(second, "rb") as file:
+        b = file.read()
+    if a == b:
+        return
+    kind, commands_a, regions_a, symbols_a = parts(a)
+    kind_b, commands_b, regions_b, symbols_b = parts(b)
+    count, at = differing_blocks(a, b)
+    show(f"{indent}{kind or 'a file'} of {len(a)} bytes and {len(b)}: {count} {BLOCK}-byte blocks differ, the first at {at:#x}")
+    if kind is None or kind != kind_b:
+        return
+
+    for (name, raw_a, summary_a), (_, raw_b, summary_b) in zip(commands_a, commands_b):
+        if raw_a != raw_b:
+            show(f"{indent}load command {name} differs: {summary_a or raw_a[8:40].hex()} | {summary_b or raw_b[8:40].hex()}")
+    if len(commands_a) != len(commands_b):
+        show(f"{indent}{len(commands_a)} load commands and {len(commands_b)}")
+
+    named_a, named_b = by_name(regions_a), by_name(regions_b)
+    same = []
+    for name, (offset, size) in named_a.items():
+        if name not in named_b:
+            show(f"{indent}{name}: only in the first ({size} bytes at {offset:#x})")
+            continue
+        offset_b, size_b = named_b[name]
+        bytes_a, bytes_b = a[offset:offset + size], b[offset_b:offset_b + size_b]
+        if bytes_a == bytes_b:
+            same.append(name if offset == offset_b else f"{name} (at {offset:#x} and {offset_b:#x})")
+            continue
+        blocks, where = differing_blocks(bytes_a, bytes_b)
+        sizes = f"{size} bytes" if size == size_b else f"{size} and {size_b} bytes"
+        show(f"{indent}{name}: {sizes} at {offset:#x}, {blocks} blocks differ, the first at +{where:#x}")
+    for name, (offset, size) in named_b.items():
+        if name not in named_a:
+            show(f"{indent}{name}: only in the second ({size} bytes at {offset:#x})")
+    if same:
+        show(f"{indent}the same: {', '.join(same)}")
+
+    # What differs in no region: padding, or what the regions do not name.
+    if len(a) == len(b):
+        covered = [(offset, offset + size) for offset, size in named_a.values()]
+        loose = []
+        for start in range(0, len(a), BLOCK):
+            end = min(start + BLOCK, len(a))
+            if a[start:end] == b[start:end] or any(low <= start and end <= high for low, high in covered):
+                continue
+            for at in range(start, end):
+                if a[at] != b[at] and not any(low <= at < high for low, high in covered):
+                    loose.append(at)
+                    break
+            if len(loose) == 5:
+                break
+        if loose:
+            show(f"{indent}bytes in no region differ, at {', '.join(f'{x:#x}' for x in loose)}")
+
+    if symbols_a != symbols_b:
+        explain_symbols(symbols_a, symbols_b, show, indent)
+
+
+def explain_symbols(a, b, show, indent):
+    """Two Mach-O symbol tables, debug maps and all: entry by entry where
+    they have as many, else the entries one has and the other has not."""
+    show(f"{indent}the symbol tables differ: {len(a)} entries and {len(b)}")
+    if len(a) == len(b):
+        differing = [i for i in range(len(a)) if a[i] != b[i]]
+        show(f"{indent}{len(differing)} entries differ, the first {min(LIMIT, len(differing))}:")
+        for i in differing[:LIMIT]:
+            show(f"{indent}  [{i}] {a[i]}")
+            show(f"{indent}  [{i}] {b[i]}")
+    else:
+        counts_a, counts_b = collections.Counter(a), collections.Counter(b)
+        for label, extra in (("only in the first", counts_a - counts_b), ("only in the second", counts_b - counts_a)):
+            lines = sorted(extra.elements())
+            show(f"{indent}{len(lines)} entries {label}:")
+            for line in lines[:LIMIT]:
+                show(f"{indent}  {line}")
+    objects_a = [line for line in a if line.startswith("N_OSO ")]
+    objects_b = [line for line in b if line.startswith("N_OSO ")]
+    if objects_a != objects_b:
+        show(f"{indent}the debug maps name other objects or times (N_OSO); the first three of each:")
+        for line in objects_a[:3] + objects_b[:3]:
+            show(f"{indent}  {line}")
+
+
+def files_under(directory):
+    return sorted(os.path.relpath(os.path.join(root, name), directory)
+                  for root, _, names in os.walk(directory) for name in names)
+
+
+def explain_objects(first, second, show=say, keep=None, kept=5):
+    """Compares the objects/ directories beside two programs, if both have
+    one (stages moves a macOS build's kept objects there, which its debug
+    map names), and says how the first 'kept' that differ do; with 'keep',
+    copies those to keep/<the program's directory's name>/."""
+    objects_a = os.path.join(os.path.dirname(first), "objects")
+    objects_b = os.path.join(os.path.dirname(second), "objects")
+    if not (os.path.isdir(objects_a) and os.path.isdir(objects_b)):
+        return
+    names_a, names_b = files_under(objects_a), files_under(objects_b)
+    differing = [name for name in sorted(set(names_a) & set(names_b))
+                 if same_program(os.path.join(objects_a, name), os.path.join(objects_b, name)) is not None]
+    show(f"of the {len(names_a)} objects and {len(names_b)} their links kept, {len(differing)} differ")
+    for label, names in (("only beside the first", set(names_a) - set(names_b)), ("only beside the second", set(names_b) - set(names_a))):
+        if names:
+            show(f"  {label}: {', '.join(sorted(names)[:LIMIT])}")
+    for name in differing[:kept]:
+        show(f"  {name}:")
+        explain(os.path.join(objects_a, name), os.path.join(objects_b, name), show, indent="    ")
+        if keep is not None:
+            for objects in (objects_a, objects_b):
+                into = os.path.join(keep, os.path.basename(os.path.dirname(objects)), name)
+                os.makedirs(os.path.dirname(into), exist_ok=True)
+                shutil.copy2(os.path.join(objects, name), into)
+    if len(differing) > kept:
+        show(f"  and {len(differing) - kept} more: {', '.join(differing[kept:kept + LIMIT])}")
 
 
 def reads_library_source(bootstrap):
@@ -262,11 +577,26 @@ def reads_library_source(bootstrap):
     return result.returncode != 0 and "SABLE_LIBRARY_SOURCE" in result.stderr
 
 
+def c_compiler():
+    """The C compiler every stage builds with ('$CC', or 'clang', as
+    NativeBuild.compilerPath picks it) and the first line of its --version:
+    its code is the program's, so two machines' stages are the same bytes
+    only with the same one."""
+    cc = os.environ.get("CC") or "clang"
+    try:
+        result = subprocess.run([cc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return f"{cc} (not found)"
+    lines = result.stdout.splitlines()
+    return f"{cc}: {lines[0] if lines else 'no version'}"
+
+
 def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
     compiler = os.path.join(ROOT, "compiler")
     target = os.path.join(compiler, "target")
     if not reads_library_source(bootstrap):
         fail(f"{bootstrap} does not read SABLE_LIBRARY_SOURCE (0.9.2 and before do not): it would build compiler/ against its own library, which lacks what compiler/ uses; pin a release that reads it (bootstrap.py pin <version>) or pass --bootstrap")
+    say(f"C compiler: {c_compiler()}")
     if os.path.exists(target) and not clean:
         fail(f"{target} exists: each stage is built from nothing, which deletes it; pass --clean to let it")
     os.makedirs(into, exist_ok=True)
@@ -299,12 +629,23 @@ def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
         os.makedirs(directory)
         previous = os.path.join(directory, "sable" + EXE)
         shutil.copy2(built, previous)
+        # A macOS build with debug information keeps the objects its debug
+        # map names beside it ('.sable.objects'): the next stage deletes
+        # them with target/, so they move beside the program, to compare.
+        objects = os.path.join(os.path.dirname(built), ".sable.objects")
+        if os.path.isdir(objects):
+            shutil.move(objects, os.path.join(directory, "objects"))
         kept.append(previous)
         say(f"stage {stage}: built in {seconds:.0f} s, kept as {previous}")
 
     if count >= 3:
         difference = same_program(kept[1], kept[2])
         if difference is not None:
+            say(f"stage 2 and stage 3 differ: {difference}")
+            explain(kept[1], kept[2])
+            differing = os.path.join(into, "differing")
+            shutil.rmtree(differing, ignore_errors=True)
+            explain_objects(kept[1], kept[2], keep=differing)
             fail(f"stage 2 and stage 3 differ: {difference}")
         say("stage 2 and stage 3 are the same program")
 
@@ -338,6 +679,9 @@ def main():
     elif arguments.command == "compare":
         difference = same_program(arguments.first, arguments.second)
         if difference is not None:
+            say(difference)
+            explain(arguments.first, arguments.second)
+            explain_objects(arguments.first, arguments.second)
             fail(difference)
         say(f"{arguments.first} and {arguments.second} are the same program")
     else:

@@ -60,7 +60,7 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.lsp.start({
       name = "sable",
       cmd = { "sable", "lsp" },
-      root_dir = vim.fs.root(args.buf, { "workspace.sb", "package.sb", "sable.toml", ".git" }),
+      root_dir = vim.fs.root(args.buf, { "workspace.sb", "package.sb", ".git" }),
       init_options = { inlayHints = { enable = true }, lints = { enable = true } },
     })
   end,

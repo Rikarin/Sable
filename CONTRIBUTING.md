@@ -126,7 +126,11 @@ release.yml's `pin` job opens a pull request `The bootstrap pin is
 <version>` that writes it (`bootstrap.py pin <version>`, from the
 release's `SHA256SUMS`). A pull request opened by the workflow's token
 starts no workflow: close and reopen it so that CI builds compiler/ with
-the new release, then merge it. ci.yml's `bootstrap` job fails a push to
+the new release, then merge it. The job can open it only while the
+repository allows it (Settings, Actions, General: "Allow GitHub Actions to
+create and approve pull requests"); without that, as for 0.11.0, it pushes
+the branch `release/pin-<version>` and fails, and the pull request is opened
+from that branch by hand. ci.yml's `bootstrap` job fails a push to
 master whose pin is not the latest release (a pull request only warns). By
 hand, should the job not have run:
 
@@ -229,6 +233,15 @@ of the directory). Its layout ([docs/06 §6.4](docs/06-runtime-and-stdlib.md)):
 - **Tests** are Sable, with `@test`: `tests/lib/<Module>/<Type>Tests.sb`, one
   file per type, one behaviour per test, named as a sentence. Each module's
   tests are built as one program; `tools/library-tests.py` runs every module's.
+- **`@discardable`** on a function called for what it does, whose result
+  is extra information: a collection's `insert` (whether it was new),
+  `remove`/`removeLast` (what went), a writer's `write`/`flush` (a count),
+  a builder returning itself. Callers then write the call alone, not
+  `_ = f()`. Not on a function whose result is the point: a query, a parse
+  or decode, or something to keep or release (a handle, a task, a process,
+  a file, a subscription), whose result dropped is likely a bug the
+  unused-result lint (S3308) should keep catching. A method name means the
+  same in every type that has it, so it gets the same answer in each.
 - **Doc comments** on every public declaration, with a ```` ```sable ````
   example where useful. `sable test --doc lib/<Module>` runs a module's
   examples as tests, as CI does for every module, and `sable test --doc
@@ -263,6 +276,7 @@ lib/Sable.Collections/Stack.sb tests/lib/Sable.Collections/`.
 ```bash
 tools/bench/compare.py                  # against .NET, Rust and C
 tools/bench/compare.py map-int words    # some
+tools/bench/compare.py --base <sable>   # this branch over another compiler's build, counts gated
 ```
 
 It prints a table of each benchmark's time in each language, measured the same

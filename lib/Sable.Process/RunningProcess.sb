@@ -1,0 +1,294 @@
+module Sable.Process
+
+import Sable.IO
+import Sable.Time
+
+/// A process of this machine's, this program's child or any other, as the
+/// system told of it when it was asked (`Process.list`, `Process.find`):
+/// .NET's `Process` of `GetProcesses`, `GetProcessById` and
+/// `GetProcessesByName`. What changes as it runs, its processor time and its
+/// memory, is as it was then: `refreshed()` asks again.
+///
+/// Each value but its id and name is none where the system, or what this
+/// user may see, withholds it: another user's process tells little more,
+/// short of root (an administrator on Windows). Linux reads `/proc`, macOS
+/// libproc and `sysctl`, Windows a Toolhelp snapshot and the process
+/// itself; WASI and iOS see no other process, and throw `.Unsupported`.
+///
+/// ```sable !os(wasi)
+/// let me = try! Process.find(id: Process.id())!
+/// assert(me.id == Process.id() && !me.name.isEmpty)
+/// assert(!me.hasExited())
+/// assert(try! Process.list().contains { $0 == me })
+/// ```
+public struct RunningProcess: Equatable {
+    /// Its identifier, the system's.
+    public let id: Int
+
+    /// The identifier of the process that started it. On POSIX one whose
+    /// parent has ended is given another (init, launchd or a subreaper); on
+    /// Windows it keeps the ended one's, which may since be another's.
+    public let parentId: Int?
+
+    /// Its program's name: the file's, without '.exe' on Windows, as .NET's
+    /// `ProcessName`. Linux keeps the first 15 bytes of it, or what the
+    /// program named itself; a longer name is its first argument's, when
+    /// that begins with them.
+    public let name: String
+
+    /// The path of the program it runs.
+    public let executablePath: String?
+
+    /// The arguments it was started with, its program's name first: as it
+    /// was started on POSIX (a program may have changed them since), and on
+    /// Windows its command line as the C runtime reads it back. Empty for
+    /// one the kernel runs, which has none; none where the system does not
+    /// say them, as for a process Linux is still starting its program in.
+    public let arguments: String[>..]?
+
+    /// When it started: to the system's tick on Linux (10 ms, usually).
+    public let startTime: UtcDateTime?
+
+    /// The name of the user it runs as.
+    public let user: String?
+
+    /// The processor time it has used, its own and the system's for it, on
+    /// all its threads.
+    public let processorTime: Duration?
+
+    /// The bytes of memory it holds in RAM: its resident set, its working
+    /// set on Windows.
+    public let residentBytes: Int?
+
+    /// The bytes of memory that are its own, shared with no other process:
+    /// its anonymous resident pages on Linux, its footprint on macOS, its
+    /// private bytes on Windows (committed, resident or not).
+    public let privateBytes: Int?
+
+    /// How many threads it runs.
+    public let threadCount: Int?
+
+    /// Its priority as the system says it: its nice on POSIX, from -20
+    /// (first) to 19; on Windows its priority class's base, from 1 to 31
+    /// (8 normal).
+    public let priority: Int?
+
+    /// The same process: the same identifier, started at the same time.
+    /// One the system has told no start of is the one of its identifier.
+    public operator == (left: RunningProcess, right: RunningProcess) -> Bool {
+        return left.id == right.id && left.startTime == right.startTime
+    }
+
+    /// As it is now: none once it has ended, or its identifier is another
+    /// process's.
+    ///
+    /// ```sable !os(wasi)
+    /// let me = try! Process.find(id: Process.id())!
+    /// assert(try! me.refreshed()! == me)
+    /// ```
+    public fn refreshed() throws(ProcessError) -> RunningProcess? {
+        if let now = try Process.find(id: id) {
+            if now == self {
+                return now
+            }
+        }
+
+        return none
+    }
+
+    /// Whether it has ended: it is no more, or its identifier is another's.
+    /// One that has ended, and that its parent has not yet waited for (a
+    /// zombie), has ended.
+    public fn hasExited() -> Bool {
+        do {
+            return try refreshed() == none
+        } catch {
+            return true
+        }
+    }
+
+    /// Ended at once, whatever it is doing (SIGKILL; TerminateProcess on
+    /// Windows): whether it was. False for one that has ended already.
+    /// Throws `.PermissionDenied` for one this user may not end.
+    @discardable
+    public fn kill() throws(ProcessError) -> Bool {
+        return try signal(.Kill)
+    }
+
+    /// The signal sent to it: false when it has ended already. Throws
+    /// `.PermissionDenied` for one this user may not signal; and
+    /// `.Unsupported` on Windows for any signal but `.Kill` and
+    /// `.Terminate`, which both end it at once, as `Child.signal`.
+    @discardable
+    public fn signal(_ signal: Signal) throws(ProcessError) -> Bool {
+        // Not another that has its identifier since.
+        if try refreshed() == none {
+            return false
+        }
+
+        return match signalProcess(id, signal.number) {
+            case 0 => true
+            case 1 => false
+            case 2 => throw .PermissionDenied(program: name)
+            case _ => throw .Unsupported
+        }
+    }
+
+    /// Waits until it has ended, however it ended: how is its parent's to
+    /// know, and not said. The system is asked again every so often (no
+    /// more than every 50 ms), as no system tells another than its parent
+    /// of its end. A task cancelled while it waits throws `.Cancelled`; the
+    /// limit of a wait is Sable.Concurrency's `withTimeout`.
+    ///
+    /// ```sable !os(wasi)
+    /// fn waitForSort() async throws {
+    ///     let child = try Command("sort").stdin(.Piped).stdout(.Null).spawn()
+    ///     let running = try Process.find(id: child.id)!
+    ///     child.stdin!.close()
+    ///     try await running.wait()
+    ///     assert(running.hasExited())
+    /// }
+    /// ```
+    public fn wait() async throws(ProcessError) {
+        var pause = 1_000_000
+        while !hasExited() {
+            do {
+                try await Task.sleep(nanoseconds: pause)
+            } catch {
+                throw .Cancelled
+            }
+
+            pause = pause * 2 > 50_000_000 ? 50_000_000 : pause * 2
+        }
+    }
+
+    // ---- What the runtime says -------------------------------------------------
+
+    // Each process, or (id >= 0) that one alone, read from what
+    // sable_process_list writes (runtime/process.c).
+    static fn listed(id: Int) throws(ProcessError) -> RunningProcess[>..] {
+        var capacity = 65536
+        while true {
+            var bytes = U8[>..](repeating: 0, count: capacity)
+            let room = capacity
+            let length = bytes.withMutablePointer { start in listProcesses(id, start.address, room) }
+            if length < 0 {
+                throw .Unsupported
+            }
+
+            if length <= capacity {
+                var records = ProcessRecords(bytes: bytes, end: length)
+                return records.all()
+            }
+
+            // More since it was asked, perhaps: room for some more.
+            capacity = length + length / 2
+        }
+    }
+
+    // As the system names it, to compare a name with: without '.exe', of
+    // either case, on Windows.
+    static fn comparable(_ name: String) -> String {
+        #if os(windows)
+        let lower = name.lowercased()
+        return lower.trimmingSuffix(".exe")
+        #else
+        return name
+        #endif
+    }
+}
+
+// The records sable_process_list writes: of each, nine numbers, eight bytes
+// each, little-endian, then the name, path, user and arguments, each its
+// length (-1 for none) and its bytes.
+struct ProcessRecords {
+    let bytes: U8[>..]
+    let end: Int
+    var at: Int = 0
+
+    mutating fn all() -> RunningProcess[>..] {
+        var found: RunningProcess[>..] = []
+        while at < end {
+            found.append(next())
+        }
+
+        return found
+    }
+
+    mutating fn next() -> RunningProcess {
+        let id = number()
+        let parent = number()
+        let seconds = number()
+        let nanosecond = number()
+        let processor = number()
+        let resident = number()
+        let own = number()
+        let threads = number()
+        let priority = number()
+        let name = text()
+        let path = text()
+        let user = text()
+        let arguments = text()
+        return RunningProcess {
+            id: id,
+            parentId: ProcessRecords.known(parent),
+            name: name.map { $0.toString() } ?? "",
+            executablePath: path.map { $0.toString() },
+            arguments: arguments.map { ProcessRecords.split($0) },
+            startTime: ProcessRecords.known(nanosecond).map { UtcDateTime { secondsSinceEpoch: seconds, nanosecond: $0 } },
+            user: user.map { $0.toString() },
+            processorTime: ProcessRecords.known(processor).map { Duration.nanoseconds($0) },
+            residentBytes: ProcessRecords.known(resident),
+            privateBytes: ProcessRecords.known(own),
+            threadCount: ProcessRecords.known(threads),
+            priority: priority == .min ? none : priority
+        }
+    }
+
+    // A number the runtime says, none where it is -1: one the system did
+    // not tell.
+    static fn known(_ value: Int) -> Int? {
+        return value < 0 ? none : value
+    }
+
+    mutating fn number() -> Int {
+        let value = Int.fromLittleEndianBytes(bytes[at..<(at + 8)])!
+        at += 8
+        return value
+    }
+
+    mutating fn text() -> U8[>..]? {
+        let length = number()
+        if length < 0 {
+            return none
+        }
+
+        let text = bytes[at..<(at + length)].toArray()
+        at += length
+        return text
+    }
+
+    // Each argument has a NUL after it.
+    static fn split(_ bytes: U8[>..]) -> String[>..] {
+        var arguments: String[>..] = []
+        var start = 0
+        while let end = bytes[start...].firstIndex(of: 0) {
+            arguments.append(bytes[start..<(start + end)].toString())
+            start += end + 1
+        }
+
+        return arguments
+    }
+}
+
+// The runtime's sable_process_list and sable_process_signal_id, as
+// '@builtin("process_list")' and '@builtin("process_signal_id")' will call
+// them once the release tools/bootstrap/release.txt pins calls a runtime
+// function it has no table entry for by its name: until then '@extern',
+// which the interpreter cannot call (#751). Integers alone, the buffer's
+// address among them, so that no table entry is needed then.
+@extern("c", "sable_process_list")
+fn listProcesses(_ id: Int, _ buffer: Int, _ capacity: Int) -> Int
+
+@extern("c", "sable_process_signal_id")
+fn signalProcess(_ id: Int, _ signal: Int) -> Int

@@ -10,6 +10,7 @@ module Main
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.IO
 import Sable.Serialize
 import Sable.Syntax
 import Sable.Text
@@ -29,7 +30,12 @@ struct EditContext {
 /// 'completionItem/resolve' documents.
 struct CompletionMemory {
     let id: Int
+
+    // The analysis the symbols are of, held so that its compilation, which
+    // they hold weakly, lives as long as they do; not read.
+    @allow(unused_internal)
     let analysis: Analysis
+
     let symbols: Symbol[>..]
 }
 
@@ -194,6 +200,11 @@ extension LanguageServer {
         let start = LanguageServer.nameStart(bytes, offset)
         let typedName = String.fromUtf8Lossy(bytes[start..<offset])
 
+        // 'lints: ["unused_l|"': in a manifest, the lints and their levels.
+        if let lints = LanguageServer.lintCompletion(document, bytes, start, offset) {
+            return lints
+        }
+
         // 'import Sable.Co|': module names, the whole dotted name replaced.
         var lineStart = offset - 1
         if lineStart < 0 {
@@ -205,7 +216,7 @@ extension LanguageServer {
         }
 
         lineStart += 1
-        if lineStart <= offset, let typed = LanguageServer.importTyped(String.fromUtf8Lossy(bytes[lineStart..<offset])) {
+        if lineStart <= offset, let typed = LanguageServer.importTyped(.fromUtf8Lossy(bytes[lineStart..<offset])) {
             return try moduleCompletion(snapshot, document, offset, typed)
         }
 
@@ -249,6 +260,102 @@ extension LanguageServer {
         let useSnippets = snippets && !(offset < bytes.count && bytes[offset] == 0x28)
         return LanguageServer.completionList(document, start, offset, typedName, items, labels, keywords, useSnippets, id)
     }
+
+    /// In a 'package.sb' or 'workspace.sb', a string being written in a
+    /// `lints:` dictionary: as a key, the lints the compiler has, each
+    /// with its default level and what it reports; as a value, the levels.
+    /// Read from the text, so a manifest half written completes too; none
+    /// anywhere else.
+    static fn lintCompletion(_ document: LspDocument, _ bytes: U8[>..], _ start: Int, _ offset: Int) -> JsonValue? {
+        let name = Path.fileName(LspWorkspace.pathOf(document.uri) ?? document.uri)
+        let quote = start - 1
+        if name != ManifestFiles.packageFile && name != ManifestFiles.workspaceFile || quote < 0 || bytes[quote] != 0x22 {
+            return none
+        }
+
+        // A value follows ':', a key '[' or ','.
+        var before = quote - 1
+        while before >= 0 && LanguageServer.isSpaceByte(bytes[before]) {
+            before -= 1
+        }
+
+        if before < 0 || (bytes[before] != 0x3A && bytes[before] != 0x5B && bytes[before] != 0x2C) {
+            return none
+        }
+
+        let isLevel = bytes[before] == 0x3A
+
+        // The '[' the string is in, and before it 'lints:'.
+        var depth = 0
+        var bracket = quote - 1
+        while bracket >= 0 {
+            if bytes[bracket] == 0x5D {
+                depth += 1
+            } else if bytes[bracket] == 0x5B {
+                if depth == 0 {
+                    break
+                }
+
+                depth -= 1
+            }
+
+            bracket -= 1
+        }
+
+        var at = bracket - 1
+        while at >= 0 && LanguageServer.isSpaceByte(bytes[at]) {
+            at -= 1
+        }
+
+        if at < 0 || bytes[at] != 0x3A {
+            return none
+        }
+
+        at -= 1
+        while at >= 0 && LanguageServer.isSpaceByte(bytes[at]) {
+            at -= 1
+        }
+
+        let first = at - 4
+        if first < 0 || .fromUtf8Lossy(bytes[first..<(at + 1)]) != "lints" || (first > 0 && LanguageServer.isNameByte(bytes[first - 1])) {
+            return none
+        }
+
+        let typed = String.fromUtf8Lossy(bytes[start..<offset])
+        let range = Lsp.range(document.lines.rangeOf(TextSpan(start: start, length: offset - start)))
+        var items: JsonValue[>..] = []
+        if isLevel {
+            for (index, level) in ["allow", "warn", "error", "deny"].enumerated() {
+                if LanguageServer.matches(typed, level) {
+                    items.append(object([
+                        member("label", text(level)),
+                        member("kind", integer(12)),
+                        member("sortText", text(LanguageServer.sortText(index))),
+                        member("textEdit", object([member("range", range), member("newText", text(level))])),
+                    ]))
+                }
+            }
+        } else {
+            for (index, lint) in LintConfiguration.`default`.all.enumerated() {
+                if LanguageServer.matches(typed, lint.name) {
+                    items.append(object([
+                        member("label", text(lint.name)),
+                        member("kind", integer(12)),
+                        member("detail", text("\(lint.defaultLevel.name.lowercased()) by default (\(lint.code.id))")),
+                        member("documentation", text(lint.description)),
+                        member("sortText", text(LanguageServer.sortText(index))),
+                        member("textEdit", object([member("range", range), member("newText", text(lint.name))])),
+                    ]))
+                }
+            }
+        }
+
+        return object([member("isIncomplete", boolean(false)), member("items", array(items))])
+    }
+
+    static fn isSpaceByte(_ byte: U8) -> Bool => byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+
+    static fn isNameByte(_ byte: U8) -> Bool => (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || byte == 0x5F
 
     /// Where the name ending at an offset starts: past each letter, digit
     /// and '_' before it, as the C#'s char.IsLetterOrDigit reads UTF-16
@@ -575,7 +682,7 @@ extension LanguageServer {
             own = declared.name.node.text.trimmed()
         }
 
-        let isOwn = { (name: String) -> Bool in
+        let isOwn = { (name: String) in
             if let named = own {
                 return name == named
             }
@@ -601,7 +708,7 @@ extension LanguageServer {
                     listed = true
                 }
 
-                if listed && member.declaredAccessibility == Accessibility.Public && !visible.contains(member.name) && LanguageServer.matches(typedName, member.name) {
+                if listed && member.declaredAccessibility == .Public && !visible.contains(member.name) && LanguageServer.matches(typedName, member.name) {
                     items.append(Offer(member, rank, declaring.name))
                     rank += 1
                 }
@@ -812,7 +919,7 @@ extension LanguageServer {
     fn moduleCompletion(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int, _ typed: String) throws(LspError) -> JsonValue {
         var known = Set<String>()
         var names: String[>..] = []
-        let add = { (name: String) -> Void in
+        let add = { (name: String) in
             if !known.contains(name) {
                 known.insert(name)
                 names.append(name)
@@ -931,7 +1038,7 @@ extension LanguageServer {
         // Offsets into the label in UTF-16 units, as the C#'s StringBuilder counts.
         let label = TextBuilder()
         var length = 0
-        let add = { (piece: String) -> Void in
+        let add = { (piece: String) in
             label.append(piece)
             length += EmbeddedFiles.utf16Count(piece)
         }

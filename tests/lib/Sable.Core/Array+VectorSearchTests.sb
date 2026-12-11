@@ -317,7 +317,7 @@ fn aCountPastWhatALaneHolds(_ n: Int) {
 @test
 fn randomArraysAreSearchedAsTheLoopsDo() {
     let element = Gen.number(in: U16(0)...39)
-    forAll(element.array(count: 0...longest), element, Gen.number(in: 0...longest), cases: 2000) { (xs: U16[>..], value: U16, start: Int) in
+    forAll(element.array(count: 0...longest), element, Gen.number(in: 0...longest), cases: 2000) { xs, value, start in
         let slice = xs[start.min(other: xs.count)...]
         expect((slice.firstIndex(of: value) ?? -1) == scalarFirst(slice, value))
         expect((slice.lastIndex(of: value) ?? -1) == scalarLast(slice, value))
@@ -363,6 +363,19 @@ fn scalarFirstRun<T: Equatable>(_ xs: T[:], _ needle: T[:]) -> Int {
     return -1
 }
 
+fn scalarLastRun<T: Equatable>(_ xs: T[:], _ needle: T[:]) -> Int {
+    var i = xs.count - needle.count
+    while i >= 0 {
+        if scalarPrefix(xs[i...], needle) == needle.count {
+            return i
+        }
+
+        i -= 1
+    }
+
+    return -1
+}
+
 fn scalarFirstNot<T: Equatable>(_ xs: T[:], _ value: T) -> Int {
     for i in 0..<xs.count {
         if xs[i] != value {
@@ -398,6 +411,7 @@ fn runsAgree<T: SIMDScalar>(_ other: T, _ wanted: T) {
                 all[start + n] = wanted
                 all[start + n + size - 1] = wanted
                 expect(all[start..<(start + n)].firstRange(of: needle) == none)
+                expect(all[start..<(start + n)].lastRange(of: needle) == none)
                 var at = 0
                 while at + size <= n {
                     all[start + at] = wanted
@@ -406,6 +420,7 @@ fn runsAgree<T: SIMDScalar>(_ other: T, _ wanted: T) {
                     let first = scalarFirstRun(xs, needle)
                     assertEqual(xs.firstRange(of: needle)?.lowerBound ?? -1, first)
                     assertEqual(xs.contains(needle), first >= 0)
+                    assertEqual(xs.lastRange(of: needle)?.lowerBound ?? -1, first)
                     all[start + at] = other
                     all[start + at + size - 1] = other
                     at += n <= 70 ? 1 : 5
@@ -465,6 +480,10 @@ fn anEmptyRunIsAtTheStartAndAnyRunIsInNoEmptyArray() {
     expect(empty.firstRange(of: empty) == 0..<0)
     expect(bytes.contains(empty))
     expect(empty.firstRange(of: bytes) == none)
+    expect(bytes.lastRange(of: empty) == 3..<3)
+    expect(empty.lastRange(of: empty) == 0..<0)
+    expect(empty.lastRange(of: bytes) == none)
+    expect(bytes.lastRange(of: [1, 2, 3, 4]) == none)
     expect(bytes.firstRange(of: [1, 2, 3, 4]) == none)
     expect(empty.firstIndex(notOf: 0) == none)
     expect(empty.lastIndex(notOf: 0) == none)
@@ -473,11 +492,13 @@ fn anEmptyRunIsAtTheStartAndAnyRunIsInNoEmptyArray() {
 @test
 fn aNaNIsInNoRun() {
     var xs = F64[>..](repeating: 0.0, count: 60)
-    xs[40] = F64.nan
+    xs[40] = .nan
     xs[41] = 1.0
     expect(xs.firstRange(of: [F64.nan, 1.0]) == none)
     expect(xs.firstRange(of: [0.0, 0.0, 0.0]) == 0..<3)
     expect(xs.firstRange(of: [-0.0, 1.0]) == none)
+    expect(xs.lastRange(of: [F64.nan, 1.0]) == none)
+    expect(xs.lastRange(of: [0.0, 0.0, 0.0]) == 57..<60)
     assertEqual(xs.firstIndex(notOf: 0.0) ?? -1, 40)
 }
 
@@ -486,12 +507,34 @@ fn aNaNIsInNoRun() {
 @test
 fn runsOfFewValuesAreFoundInBlocksAndInTheTail() {
     let byte = Gen.number(in: U8(0)...U8(2))
-    forAll(byte.array(count: 0...300), byte.array(count: 1...6), cases: 2000) { (xs: U8[>..], needle: U8[>..]) in
+    forAll(byte.array(count: 0...300), byte.array(count: 1...6), cases: 2000) { xs, needle in
         expect((xs.firstRange(of: needle)?.lowerBound ?? -1) == scalarFirstRun(xs, needle))
+        expect((xs.lastRange(of: needle)?.lowerBound ?? -1) == scalarLastRun(xs, needle))
     }
 
     let word = Gen.number(in: I32(0)...I32(2))
-    forAll(word.array(count: 0...100), word.array(count: 1...4), cases: 1000) { (xs: I32[>..], needle: I32[>..]) in
+    forAll(word.array(count: 0...100), word.array(count: 1...4), cases: 1000) { xs, needle in
         expect(xs.contains(needle) == (scalarFirstRun(xs, needle) >= 0))
+        expect((xs.lastRange(of: needle)?.lowerBound ?? -1) == scalarLastRun(xs, needle))
     }
+}
+
+// The last of several runs: each in a vector of its own, two in one, and
+// one in the starts too few for a vector, below the rest.
+@test(arguments: [0, 1, 31, 32, 33, 64, 200])
+fn theLastOfSeveralRunsIsFound(_ at: Int) {
+    var xs = U8[>..](repeating: 7, count: 300)
+    let needle: U8[>..] = [1, 2, 3]
+    for start in [at, at + 4, at + 40] as Int[>..] {
+        xs[start] = 1
+        xs[start + 1] = 2
+        xs[start + 2] = 3
+    }
+
+    expect(xs.lastRange(of: needle) == (at + 40)..<(at + 43))
+    expect(xs[0..<(at + 42)].lastRange(of: needle) == (at + 4)..<(at + 7))
+    expect(xs[0..<(at + 6)].lastRange(of: needle) == at..<(at + 3))
+    expect(xs[1..<(at + 6)].lastRange(of: needle) == (at == 0 ? none : (at - 1)..<(at + 2)))
+    let words = xs.map((b) => I64(b))
+    expect(words.lastRange(of: [1, 2, 3]) == (at + 40)..<(at + 43))
 }

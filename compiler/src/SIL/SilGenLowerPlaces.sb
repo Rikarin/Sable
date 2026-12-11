@@ -137,7 +137,7 @@ extension FunctionLowering {
         // The indices are evaluated as any arguments are: a place in them is not this one's.
         defer {
             if isPlaced {
-                _ = placed.remove(receiver)
+                placed.remove(receiver)
             }
         }
 
@@ -154,7 +154,7 @@ extension FunctionLowering {
         var root = FunctionLowering.rootOf(place)
         if let local = root as? LocalSymbol {
             var captured = false
-            if let info = closure, info.captures[CaptureKey.Of(local)] != none {
+            if let info = closure, info.captures[.Of(local)] != none {
                 captured = true
             }
 
@@ -388,19 +388,19 @@ extension FunctionLowering {
     }
 
     fn literalValue(_ value: LiteralValue?, _ negative: Bool, _ type: SilType, _ at: SyntaxNode) -> SilValue? {
-        if type == SilType.string, let text = FunctionLowering.literalText(value) {
+        if type == .string, let text = FunctionLowering.literalText(value) {
             return emit(StringLiteralInst(text))
         }
 
-        if type == SilType.bool, let given = value, case .Token(let token) = given, case .Boolean(let flag) = token {
-            return emit(IntegerLiteralInst(SilType.bool, flag ? 1 : 0))
+        if type == .bool, let given = value, case .Token(let token) = given, case .Boolean(let flag) = token {
+            return emit(IntegerLiteralInst(.bool, flag ? 1 : 0))
         }
 
-        if type == SilType.char, let given = value, case .Token(let token) = given, case .Character(let scalar) = token {
-            return emit(IntegerLiteralInst(SilType.char, Int(scalar.codePoint)))
+        if type == .char, let given = value, case .Token(let token) = given, case .Character(let scalar) = token {
+            return emit(IntegerLiteralInst(.char, Int(scalar.codePoint)))
         }
 
-        if type == SilType.int, let whole = FunctionLowering.integerOf(value) {
+        if type == .int, let whole = FunctionLowering.integerOf(value) {
             let number = LiteralInteger(whole.negative != negative, whole.magnitude)
             let fits = number.negative ? number.magnitude <= U128(1) << 63 : number.magnitude <= U128(Int.max)
             if !fits {
@@ -409,7 +409,7 @@ extension FunctionLowering {
             }
 
             let bits = number.negative ? 0 &- I128(number.magnitude) : I128(number.magnitude)
-            return emit(IntegerLiteralInst(SilType.int, Int(bits)))
+            return emit(IntegerLiteralInst(.int, Int(bits)))
         }
 
         if let info = SilType.integerInfo(type), let integer = FunctionLowering.integerOf(value) {
@@ -430,7 +430,7 @@ extension FunctionLowering {
 
             // The bits, read as signed: an unsigned value past the signed
             // range is kept as the negative number with the same bits.
-            let bitsValue = number.negative ? 0 &- I128.truncating(number.magnitude) : I128.truncating(number.magnitude)
+            let bitsValue = number.negative ? 0 &- I128.truncating(number.magnitude) : .truncating(number.magnitude)
             return emit(IntegerLiteralInst(type, wide: bitsValue))
         }
 
@@ -460,7 +460,7 @@ extension FunctionLowering {
 
         match given {
             case .Int64(let n)  => return LiteralInteger(n < 0, n < 0 ? U128(0 &- I128(n)) : U128(n))
-            case .Int128(let n) => return LiteralInteger(n < 0, n < 0 ? U128.truncating(0 &- n) : U128(n))
+            case .Int128(let n) => return LiteralInteger(n < 0, n < 0 ? .truncating(0 &- n) : U128(n))
             case .Token(let token) => {
                 if case .Integer(let n) = token {
                     return LiteralInteger(false, n)
@@ -508,14 +508,25 @@ extension FunctionLowering {
                     continue
                 }
 
-                piece = BoundLiteral(content.node, core.string, LiteralValue.Token(SyntaxValue.Text(value)))
+                piece = BoundLiteral(content.node, core.string, .Token(.Text(value)))
             } else {
                 if hole >= interpolated.parts.count {
                     return
                 }
 
-                piece = BoundInterpolationHole(content.node, core.string, interpolated.parts[hole], interpolated.formats[hole])
+                let part = interpolated.parts[hole]
+                let format = interpolated.formats[hole]
                 hole += 1
+                if let written = writeFormatted(call, part, format) {
+                    statement(BoundExpressionStatement(call.syntax, written))
+                    if current == none {
+                        return
+                    }
+
+                    continue
+                }
+
+                piece = BoundInterpolationHole(content.node, core.string, part, format)
             }
 
             let pieceCall = BoundCall(call.syntax, call.receiver, call.function, [piece], type: call.type)
@@ -525,6 +536,56 @@ extension FunctionLowering {
                 return
             }
         }
+    }
+
+    /// A hole of 'writer.write("…\(x:spec)…")' as the writer writes a value:
+    /// 'writer.write(x, spec: spec)', TextWriter's, which a writer that
+    /// keeps a buffer (TextBuilder) has the value write itself straight
+    /// into, with no string of it made. For a Formattable value, as the hole
+    /// would format it; none for a string with no spec, which is written as
+    /// it is, for a value of a generic type not known here, and where
+    /// Sable.Core has no such 'write'.
+    fn writeFormatted(_ call: BoundCall, _ given: BoundExpression, _ format: BoundFormatSpec?) -> BoundCall? {
+        let part = asTypeValue(given)
+        let type = sub(part.type)
+        guard let formattable = core.formattable, Conversions.satisfies(type, formattable), !isOpaqueHere(type), let receiver = call.receiver, !isOpaqueHere(sub(receiver.type)) else {
+            return none
+        }
+
+        if format == none && type.equals(core.string) {
+            return none
+        }
+
+        guard let writer = core.unit.type(named: "TextWriter"), writer.typeKind == .Protocol else {
+            return none
+        }
+
+        var write: FunctionSymbol? = none
+        for member in writer.members(named: "write") {
+            if let function = member as? FunctionSymbol, function.typeParameters.count == 1, function.parameters.count == 2, (function.parameters[1].label ?? function.parameters[1].name) == "spec" {
+                write = function
+                break
+            }
+        }
+
+        guard let writeValue = write else {
+            return none
+        }
+
+        var spec: BoundExpression
+        if let given = format {
+            spec = given.value
+        } else {
+            guard let plain = FormatSpecifier().bind(core, part.syntax) else {
+                return none
+            }
+
+            spec = plain
+        }
+
+        let written = BoundCall(call.syntax, call.receiver, writeValue, [part, spec], type: call.type)
+        written.substitution = TypeSubstitution([writeValue.typeParameters[0]: type])
+        return written
     }
 
     /// The text of an interpolation's run of characters ('text.TextToken.Value as string ?? ""').
@@ -584,7 +645,7 @@ extension FunctionLowering {
             return unhold(pieces[0])
         }
 
-        let joinedValue = emit(BuiltinInst("string_concat_many", SilType.string, pieces))
+        let joinedValue = emit(BuiltinInst("string_concat_many", .string, pieces))
         var i = pieces.count - 1
         while i >= 0 {
             end(pieces[i])
@@ -624,7 +685,7 @@ extension FunctionLowering {
                 return none
             }
 
-            let text = emit(BuiltinInst(format == none ? "generic_describe" : "generic_debug_describe", SilType.string, [value, described]))
+            let text = emit(BuiltinInst(format == none ? "generic_describe" : "generic_debug_describe", .string, [value, described]))
             end(value)
             return text
         }
@@ -639,7 +700,7 @@ extension FunctionLowering {
 
         // A string and a scalar: the runtime writes them, as their own
         // 'format' would with a spec that says nothing, without the call.
-        if lowered == SilType.string || (lowered is ScalarType && SilBuiltins.find("string_from_\(lowered.description)") != none) {
+        if lowered == .string || (lowered is ScalarType && SilBuiltins.find("string_from_\(lowered.description)") != none) {
             guard let value = expression(part) else {
                 return none
             }
@@ -676,13 +737,20 @@ extension FunctionLowering {
         return isMetatype ? BoundConversion(part.syntax, core.type, part, .Identity) : part
     }
 
-    /// 'Formattable' and its 'format', when Sable.Core has them.
+    /// 'Formattable' and its 'format(_:)', which makes a string — not
+    /// 'format(_:into:)' — when Sable.Core has them.
     fn formatRequirement() -> (formattable: NamedTypeSymbol, write: FunctionSymbol)? {
-        guard let formattable = core.formattable, let format = FunctionLowering.firstFunction(formattable, "format") else {
+        guard let formattable = core.formattable else {
             return none
         }
 
-        return (formattable: formattable, write: format)
+        for member in formattable.members(named: "format") {
+            if let format = member as? FunctionSymbol, format.parameters.count == 1 {
+                return (formattable: formattable, write: format)
+            }
+        }
+
+        return none
     }
 
     /// The bound value of '?''s spec, for a debug describer to write a
@@ -736,7 +804,7 @@ extension FunctionLowering {
         }
 
         // '()' is no value to pass, and is always written the same.
-        if lowered == SilType.unit {
+        if lowered == .unit {
             discard(part)
             return emit(StringLiteralInst("()"))
         }
@@ -751,7 +819,7 @@ extension FunctionLowering {
         }
 
         let signature = SilGen.reflectorType("describe", borrowed.type, none)
-        let described = emit(ApplyInst(emit(FunctionRefInst(describer, signature)), SilType.string, [borrowed, emit(IntegerLiteralInst(SilType.int, 0))]))
+        let described = emit(ApplyInst(emit(FunctionRefInst(describer, signature)), .string, [borrowed, emit(IntegerLiteralInst(.int, 0))]))
         end(borrowed)
         return described
     }
@@ -759,7 +827,7 @@ extension FunctionLowering {
     /// A value as a string, for interpolation: a string itself, or the
     /// scalars written out.
     fn stringify(_ value: SilValue, _ at: BoundNode) -> SilValue? {
-        if value.type == SilType.string {
+        if value.type == .string {
             return value
         }
 
@@ -775,7 +843,7 @@ extension FunctionLowering {
 
         let name = "string_from_\(value.type.description)"
         if SilBuiltins.find(name) != none {
-            return emit(BuiltinInst(name, SilType.string, [value]))
+            return emit(BuiltinInst(name, .string, [value]))
         }
 
         return missing(at, "interpolating a value of type \(value.type.description)")
@@ -813,7 +881,7 @@ extension FunctionLowering {
         jump(SwitchEnumInst(value, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "unwrapped a none"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "unwrapped a none"))
         jump(UnreachableInst())
 
         current = present
@@ -867,9 +935,9 @@ extension FunctionLowering {
 
         let call = BoundCall(unary.syntax, none, callee, [unary.operand], type: unary.type)
         if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
-            call.substitution = TypeSubstitution.forType(owner)
+            call.substitution = .forType(owner)
         } else {
-            call.substitution = TypeSubstitution.empty
+            call.substitution = .empty
         }
 
         return expression(call)
@@ -981,25 +1049,25 @@ extension FunctionLowering {
                 return none
             }
 
-            return negate ? emit(BuiltinInst("not_Bool", SilType.bool, [compared])) : compared
+            return negate ? emit(BuiltinInst("not_Bool", .bool, [compared])) : compared
         }
 
         // A protocol extension's, Comparable's '>=' of a type with only '<': Self is the operands' type.
         let call = BoundCall(binary.syntax, none, callee, [first, second], type: resultType)
         if let declaring = SilGen.ownerOf(callee), declaring.isGenericDefinition {
-            call.substitution = TypeSubstitution.forType(owner)
+            call.substitution = .forType(owner)
         } else if let declaring = SilGen.ownerOf(callee), declaring.originalDefinition.typeKind == .Protocol, let selfParameter = declaring.originalDefinition.selfTypeParameter,
             !(owner is TypeParameterSymbol) {
             call.substitution = TypeSubstitution([selfParameter: owner])
         } else {
-            call.substitution = TypeSubstitution.empty
+            call.substitution = .empty
         }
 
         guard let result = expression(call) else {
             return none
         }
 
-        return negate ? emit(BuiltinInst("not_Bool", SilType.bool, [result])) : result
+        return negate ? emit(BuiltinInst("not_Bool", .bool, [result])) : result
     }
 
     /// An object passed where one of its superclasses is wanted: upcast to it.
@@ -1088,7 +1156,7 @@ extension FunctionLowering {
         jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
         jump(UnreachableInst())
 
         current = present
@@ -1168,7 +1236,7 @@ extension FunctionLowering {
         jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "a result that is not '\(target.toDisplayString())'"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "a result that is not '\(target.toDisplayString())'"))
         jump(UnreachableInst())
 
         current = present
@@ -1189,16 +1257,16 @@ extension FunctionLowering {
         _ = FunctionLowering.payload(present, result.cases[someIndex].payload)
         let absent = function.addBlock()
         let after = function.addBlock()
-        let answer = after.addArgument(SilType.bool)
+        let answer = after.addArgument(.bool)
         jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
 
         current = present
         destroy(cast)
-        branch(after, emit(IntegerLiteralInst(SilType.bool, 1)))
+        branch(after, emit(IntegerLiteralInst(.bool, 1)))
 
         current = absent
         destroy(cast)
-        branch(after, emit(IntegerLiteralInst(SilType.bool, 0)))
+        branch(after, emit(IntegerLiteralInst(.bool, 0)))
 
         current = after
         return answer
@@ -1235,13 +1303,13 @@ extension FunctionLowering {
         }
 
         let box = generator.errorBox(wanted)
-        let isOne = emit(BuiltinInst("class_is:\(box.name)", SilType.bool, [error]))
+        let isOne = emit(BuiltinInst("class_is:\(box.name)", .bool, [error]))
         let boxed = { () -> SilValue in
             self.emit(LoadInst(self.emit(RefElementAddrInst(self.emit(UncheckedRefCastInst(error, box)), 0))))
         }
 
         if !SilGen.givesOptional(conversion, sub(conversion.type)) {
-            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
             let forced = boxed()
             end(error)
             return forced
@@ -1271,9 +1339,9 @@ extension FunctionLowering {
             return missing(conversion, "the cast to '\(conversion.type.toDisplayString())'")
         }
 
-        let conforms = emit(BuiltinInst("metadata_is_subtype", SilType.bool, [type, emit(MetadataInst(existential))]))
+        let conforms = emit(BuiltinInst("metadata_is_subtype", .bool, [type, emit(MetadataInst(existential))]))
         if !SilGen.givesOptional(conversion, sub(conversion.type)) {
-            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [conforms])), "cast to 'any \(protocolType.toDisplayString()).Type' failed"))
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [conforms])), "cast to 'any \(protocolType.toDisplayString()).Type' failed"))
             return type
         }
 
@@ -1341,9 +1409,9 @@ extension FunctionLowering {
             return settledCast(conversion, value, known.isSubclassOf(target) ? target : none, targetSymbol)
         }
 
-        let isA = emit(BuiltinInst("class_is:\(target.name)", SilType.bool, [value]))
+        let isA = emit(BuiltinInst("class_is:\(target.name)", .bool, [value]))
         if !optional {
-            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", SilType.bool, [isA])), "cast to '\(targetSymbol.toDisplayString())' failed"))
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isA])), "cast to '\(targetSymbol.toDisplayString())' failed"))
             let forced = emit(CopyValueInst(emit(UncheckedRefCastInst(value, target))))
             destroy(value)
             return forced
@@ -1397,7 +1465,7 @@ extension FunctionLowering {
             return emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))
         }
 
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(SilType.bool, 1)), "cast to '\(targetSymbol.toDisplayString())' failed"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to '\(targetSymbol.toDisplayString())' failed"))
         jump(UnreachableInst())
 
         // Never reached: a block nothing branches to, dropped with what uses it.

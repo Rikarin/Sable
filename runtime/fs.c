@@ -18,7 +18,7 @@ static SableArray *bytes_array(const char *bytes, size_t length, const SableMeta
     return array;
 }
 
-// What is at the path, as FileMetadata's ten integers; none on failure.
+// What is at the path, as FileMetadata's integers; none on failure.
 SableArray *sable_fs_metadata(const SableString *path, bool follow, const SableMetadata *type) {
     char *name = c_string(path);
     FileMetadata metadata;
@@ -99,6 +99,92 @@ SableArray *sable_fs_read_link(const SableString *path, const SableMetadata *typ
     SableArray *bytes = bytes_array(target, strlen(target), type);
     free(target);
     return bytes;
+}
+
+// The path of 'length' bytes at the address 'path', as the platform's calls
+// take it, which the caller frees; NULL, invalid, for an empty one or one
+// with a NUL, which would be cut short to another's. The library passes
+// addresses as integers, as a '@builtin' of the runtime takes them.
+static char *fs_name_at(int64_t path, int64_t length, FileError *error) {
+    const char *bytes = (const char *)(intptr_t)path;
+    if (length <= 0 || memchr(bytes, '\0', (size_t)length) != NULL) {
+        error->kind = FILE_ERROR_INVALID;
+        return NULL;
+    }
+
+    char *name = malloc((size_t)length + 1);
+    if (name == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(name, bytes, (size_t)length);
+    name[length] = '\0';
+    return name;
+}
+
+// The attributes of what is at the path set (platform.h's fs_set_attributes).
+bool sable_fs_set_attributes(int64_t path, int64_t length, int64_t attributes) {
+    FileError *error = file_error_cleared();
+    char *name = fs_name_at(path, length, error);
+    bool set = name != NULL && fs_set_attributes(name, attributes, error);
+    free(name);
+    return set;
+}
+
+// The file system the path ('length' bytes at 'path') is on: its four
+// integers (platform.h's DriveSpace: in all, free, available, the drive's
+// kind) put at 'numbers', and its root and format, each ended by a NUL, in
+// as many of the 'capacity' bytes at 'text' as they fit. How many bytes
+// those two take, which may be more than fit; -1 on failure.
+int64_t sable_fs_space(int64_t path, int64_t length, int64_t numbers, int64_t text, int64_t capacity) {
+    FileError *error = file_error_cleared();
+    char *name = fs_name_at(path, length, error);
+    if (name == NULL) {
+        return -1;
+    }
+
+    DriveSpace space = { 0, 0, 0, DRIVE_KIND_UNKNOWN, NULL, NULL };
+    bool found = fs_space(name, &space, error);
+    free(name);
+    if (!found) {
+        return -1;
+    }
+
+    int64_t *into = (int64_t *)(intptr_t)numbers;
+    into[0] = space.total;
+    into[1] = space.free;
+    into[2] = space.available;
+    into[3] = space.kind;
+    size_t root = strlen(space.root);
+    size_t format = strlen(space.format);
+    int64_t needed = (int64_t)(root + format + 2);
+    if (needed <= capacity) {
+        char *to = (char *)(intptr_t)text;
+        memcpy(to, space.root, root + 1);
+        memcpy(to + root + 1, space.format, format + 1);
+    }
+
+    free(space.root);
+    free(space.format);
+    return needed;
+}
+
+// Every drive's root (platform.h's fs_drives), each ended by a NUL, in as
+// many of the 'capacity' bytes at 'text' as they fit: how many bytes they
+// take, which may be more; -1 on failure.
+int64_t sable_fs_drives(int64_t text, int64_t capacity) {
+    size_t length = 0;
+    char *roots = fs_drives(&length, file_error_cleared());
+    if (roots == NULL) {
+        return -1;
+    }
+
+    if ((int64_t)length <= capacity) {
+        memcpy((char *)(intptr_t)text, roots, length);
+    }
+
+    free(roots);
+    return (int64_t)length;
 }
 
 // A directory open to read its entries: a handle, or 0.

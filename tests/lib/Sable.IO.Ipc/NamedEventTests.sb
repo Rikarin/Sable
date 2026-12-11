@@ -1,0 +1,278 @@
+module NamedEventTests
+
+// NamedEvent (Sable.IO.Ipc), in one process and across two: run with
+//     tools/stdlib-coverage.sh Sable.IO.Ipc
+
+import Sable.IO
+import Sable.IO.Ipc
+import Sable.Process
+import Sable.Testing
+import Sable.Time
+
+/// A name no other test, run or program has.
+fn unique(_ what: String) -> String {
+    return "sbe\(what)\(Process.id())x\(Int.random(in: 0..<1 << 30))"
+}
+
+// How many wait on the auto-reset event of the name: its state word, read
+// as the shared memory it is (NamedEvent.sb), bits 1-31.
+fn waitersOn(_ name: String) throws -> Int {
+    let memory = try SharedMemory.open(name: name)
+    var state = 0
+    for i in 0..<8 {
+        state |= Int(memory.bytes[16 + i]) << (8 * i)
+    }
+
+    memory.close()
+    return (state >> 1) & 0x7FFF_FFFF
+}
+
+// Until so many tasks wait on the event: a bounded number of turns.
+fn untilWaiting(_ name: String, _ count: Int) async throws {
+    var turns = 0
+    while try waitersOn(name) < count {
+        require(turns < 1_000_000, "\(count) waiters came")
+        await Task.yield()
+        turns += 1
+    }
+}
+
+@test
+fn aManualEventStaysSetUntilReset() throws {
+    let name = unique("m")
+    let made = try NamedEvent.create(name: name, manualReset: true)
+    assertEqual(made.name, name)
+    expect(made.manualReset)
+    let other = try NamedEvent.open(name: name)
+    expect(other.manualReset)
+    expect(!other.isSet)
+    expect(!(try other.tryWait()))
+    try made.set()
+    try made.set()
+    expect(other.isSet)
+    expect(try other.tryWait())
+    expect(try made.tryWait())
+    try other.reset()
+    try other.reset()
+    expect(!made.isSet)
+    expect(!(try made.tryWait()))
+    other.close()
+    made.close()
+}
+
+@test
+fn anAutoEventLetsOneGoAndResetsItself() throws {
+    let name = unique("a")
+    let made = try NamedEvent.create(name: name, manualReset: false, initiallySet: true)
+    let other = try NamedEvent.open(name: name)
+    expect(!other.manualReset)
+    expect(other.isSet)
+    expect(try other.tryWait())
+    expect(!(try made.tryWait()))
+    // Two sets with no one waiting are one.
+    try made.set()
+    try made.set()
+    expect(try made.tryWait())
+    expect(!(try other.tryWait()))
+    try made.set()
+    try made.reset()
+    expect(!(try other.tryWait()))
+    other.close()
+    made.close()
+}
+
+@test
+fn everyWaiterOnAManualEventGoes() async throws {
+    let event = try NamedEvent.create(name: unique("w"), manualReset: true)
+    let waiting = (0..<3).map { _ in
+        Task.spawn {
+            try! await event.wait()
+            return true
+        }
+    }
+
+    try event.set()
+    for task in waiting {
+        expect(await task.value)
+    }
+
+    expect(event.isSet)
+    event.close()
+}
+
+@test
+fn aSetLetsOneWaiterOnAnAutoEventGoThoughItIsResetAtOnce() async throws {
+    let name = unique("r")
+    let event = try NamedEvent.create(name: name, manualReset: false)
+    let gone = Atomic(0)
+    let waiting = (0..<2).map { _ in
+        Task.spawn {
+            let went = try! await event.wait(timeout: .seconds(60))
+            gone.add(1)
+            return went
+        }
+    }
+
+    try await untilWaiting(name, 2)
+    try event.set()
+    try event.reset()
+    // One went; the other waits still, until a second set.
+    var turns = 0
+    while gone.load() < 1 {
+        require(turns < 1_000_000, "a waiter went")
+        await Task.yield()
+        turns += 1
+    }
+
+    assertEqual(try waitersOn(name), 1)
+    expect(!event.isSet)
+    try event.set()
+    for task in waiting {
+        expect(await task.value)
+    }
+
+    assertEqual(try waitersOn(name), 0)
+    expect(!event.isSet)
+    event.close()
+}
+
+@test
+fn aWaitWithALimitSaysWhetherItWasSet() async throws {
+    let name = unique("t")
+    let auto = try NamedEvent.create(name: name, manualReset: false, initiallySet: true)
+    expect(try await auto.wait(timeout: Duration.milliseconds(1)))
+    expect(!(try await auto.wait(timeout: Duration.milliseconds(1))))
+    // The waiter that gave up is no longer counted: a set stays.
+    assertEqual(try waitersOn(name), 0)
+    try auto.set()
+    expect(auto.isSet)
+    auto.close()
+    let manual = try NamedEvent.create(name: unique("u"), manualReset: true, initiallySet: true)
+    expect(try await manual.wait(timeout: Duration.milliseconds(1)))
+    try manual.reset()
+    expect(!(try await manual.wait(timeout: Duration.milliseconds(1))))
+    manual.close()
+}
+
+@test(arguments: [false, true])
+fn aCancelledWaitThrowsCancelled(manualReset: Bool) async throws {
+    let name = unique("c")
+    let event = try NamedEvent.create(name: name, manualReset: manualReset)
+    let waiting = Task.spawn {
+        do {
+            try await event.wait()
+            return "set"
+        } catch {
+            return error.description()
+        }
+    }
+
+    if !manualReset {
+        try await untilWaiting(name, 1)
+    }
+
+    waiting.cancel()
+    assertEqual(await waiting.value, IoError.Cancelled.description())
+    if !manualReset {
+        assertEqual(try waitersOn(name), 0)
+    }
+
+    try event.set()
+    expect(event.isSet)
+    event.close()
+}
+
+@test
+fn aNameIsMadeOnceAndAClosedOneIsNotUsed() throws {
+    let name = unique("n")
+    expectThrows(saying: IoError.NotFound(path: name).description()) {
+        _ = try NamedEvent.open(name: name)
+    }
+    let made = try NamedEvent.create(name: name, manualReset: true)
+    expectThrows(saying: IoError.AlreadyExists(path: name).description()) {
+        _ = try NamedEvent.create(name: name, manualReset: false)
+    }
+    made.close()
+    made.close()
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        try made.set()
+    }
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        try made.reset()
+    }
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        _ = try made.tryWait()
+    }
+}
+
+@test
+fn sharedMemoryIsNotAnEvent() throws {
+    let name = unique("s")
+    let memory = try SharedMemory.create(name: name, size: 4096)
+    // Zero, it may be an event its maker is writing: it is waited for a
+    // little first.
+    expectThrows(saying: IoError.InvalidData(what: "'\(name)' is not an event").description()) {
+        _ = try NamedEvent.open(name: name)
+    }
+    try memory.write([7], at: 0)
+    expectThrows(saying: IoError.InvalidData(what: "'\(name)' is not an event").description()) {
+        _ = try NamedEvent.open(name: name)
+    }
+    memory.close()
+}
+
+@test(arguments: ["", "has/slash", "has space", "abcdefghijklmnopqrstuvwxyz12345"])
+fn aBadNameIsRefused(name: String) {
+    expectThrows(saying: IoError.InvalidInput(path: name).description()) {
+        _ = try NamedEvent.create(name: name, manualReset: true)
+    }
+}
+
+// ---- With a child --------------------------------------------------------------
+
+// The child's half of the test below: in a process the test starts, given
+// the names. Run as a test of its own, it has none, and does nothing.
+@test
+fn childSideOfNamedEvents() async throws {
+    guard let names = Environment.variable("SABLE_IPC_EVENT_CHILD") else {
+        return
+    }
+
+    let parts = names.split(separator: ',').map { $0.toString() }
+    let request = try NamedEvent.open(name: parts[0])
+    let answer = try NamedEvent.open(name: parts[1])
+    let go = try NamedEvent.open(name: parts[2])
+    for _ in 0..<3 {
+        try await request.wait()
+        try answer.set()
+    }
+
+    // Held until the parent sets the manual event, which it then resets.
+    try await go.wait()
+    try answer.set()
+}
+
+@test
+fn aChildAndItsParentTakeTurnsByNamedEvents() async throws {
+    let program = Environment.executablePath
+    try skip(if: program == none, "this program's path is not known")
+    let names = [unique("q"), unique("a"), unique("g")]
+    let request = try NamedEvent.create(name: names[0], manualReset: false)
+    let answer = try NamedEvent.create(name: names[1], manualReset: false)
+    let go = try NamedEvent.create(name: names[2], manualReset: true)
+    let child = try Command("\(program!)").arguments(["--run-test", "NamedEventTests.childSideOfNamedEvents"])
+        .environment("SABLE_IPC_EVENT_CHILD", names.joined(separator: ",")).stdout(.Null).spawn()
+    for _ in 0..<3 {
+        try request.set()
+        expect(try await answer.wait(timeout: Duration.seconds(60)), "the child answers")
+    }
+
+    try go.set()
+    expect(try await answer.wait(timeout: Duration.seconds(60)), "the child goes once the event is set")
+    try go.reset()
+    expect(!go.isSet)
+    expect((try await child.wait()).success)
+    request.close()
+    answer.close()
+    go.close()
+}

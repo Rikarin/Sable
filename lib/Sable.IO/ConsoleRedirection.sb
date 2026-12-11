@@ -1,0 +1,82 @@
+module Sable.IO
+
+extension Console {
+    /// Standard output made the file, until the redirection given back is
+    /// restored or let go: everything written to it meanwhile, by any task —
+    /// `print`, `Console.write`, `standardOutput`, C's `printf`, a program
+    /// started then, which inherits it — goes to the file. What `print` held
+    /// back is written where it was first. .NET's `Console.SetOut`, done to
+    /// the system's standard output itself (dup2; on Windows the C library's
+    /// descriptor and SetStdHandle), so for the whole program. WASI cannot
+    /// (`.Unsupported`).
+    ///
+    /// ```sable
+    /// fn captured(_ path: FilePath) throws(IoError) -> String {
+    ///     let redirection = try Console.redirectOutput(to: try File.open(path, options: .writing))
+    ///     print("captured")
+    ///     redirection.restore()
+    ///     return try File.read(path)
+    /// }
+    /// ```
+    public static fn redirectOutput(to file: FileHandle) throws(IoError) -> ConsoleRedirection {
+        return try .made(1, file)
+    }
+
+    /// Standard error made the file, as `redirectOutput` makes standard
+    /// output: .NET's `Console.SetError`.
+    public static fn redirectError(to file: FileHandle) throws(IoError) -> ConsoleRedirection {
+        return try .made(2, file)
+    }
+
+    // What the stream shows is found again: it may be a terminal no more,
+    // or once more.
+    static fn forgetSupport(_ stream: Int) {
+        Console.supports.bitwiseAnd(~(15 << (stream == 1 ? 0 : 4)), ordering: .Relaxed)
+    }
+}
+
+/// Standard output or error redirected to a file (`Console.redirectOutput`),
+/// put back as it was by `restore()`, or as it is let go.
+public final class ConsoleRedirection {
+    let stream: Int
+    let saved: Atomic<Int>
+
+    init(stream: Int, saved: Int) {
+        self.stream = stream
+        self.saved = Atomic(saved)
+    }
+
+    deinit {
+        restore()
+    }
+
+    static fn made(_ stream: Int, _ file: FileHandle) throws(IoError) -> ConsoleRedirection {
+        let saved = redirectStream(stream, try file.live())
+        if saved == 0 {
+            throw .lastFileError(file.path)
+        }
+
+        Console.forgetSupport(stream)
+        return ConsoleRedirection(stream: stream, saved: saved)
+    }
+
+    /// Whether the stream is still redirected.
+    public var isActive: Bool => saved.load() != 0
+
+    /// The stream put back as it was, what was held back for the file
+    /// written to it first; nothing more once it has been.
+    public fn restore() {
+        let was = saved.exchange(0)
+        if was != 0 {
+            _ = restoreStream(stream, was)
+            Console.forgetSupport(stream)
+        }
+    }
+}
+
+// The runtime's sable_io_redirect and sable_io_restore (runtime/io.c).
+@builtin("io_redirect")
+fn redirectStream(_ which: Int, _ file: Int) -> Int
+
+@builtin("io_restore")
+fn restoreStream(_ which: Int, _ saved: Int) -> Bool

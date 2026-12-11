@@ -1,0 +1,222 @@
+module BinaryStreamTests
+
+// NullStream, TakeReader, ChainReader, BinaryReader and BinaryWriter
+// (Sable.IO): over memory, against ByteReader and ByteBuffer as models,
+// with reads that give a byte at a time so that every value is read in
+// pieces.
+
+import IoSupport
+import Sable.IO
+import Sable.Testing
+
+/// A reader that gives one byte a read.
+struct OneByOne: Reader {
+    var bytes: U8[>..]
+    var position: Int
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+        self.position = 0
+    }
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if position >= bytes.count || buffer.isEmpty {
+            return 0
+        }
+
+        buffer[0] = bytes[position]
+        position += 1
+        return 1
+    }
+}
+
+@test
+fn theNullStreamReadsNothingAndTakesEverything() throws {
+    var null = NullStream()
+    try null.write([1, 2, 3])
+    try null.flush()
+    var buffer = U8[>..](repeating: 9, count: 4)
+    expect(try null.read(into: &buffer[0...]) == 0)
+    expect(buffer == [9, 9, 9, 9])
+    expect((try null.readToEnd()).isEmpty)
+    expect(try null.seek(5, from: .Start) == 0)
+    var reader = NullStream()
+    var writer = NullStream()
+    expect(try copy(from: &reader, to: &writer) == 0)
+}
+
+@test(arguments: [0, 1, 3, 5, 9, -2])
+fn takeReadsNoMoreThanItsLimit(limit: Int) throws {
+    var first = OneByOne([1, 2, 3, 4, 5]).take(limit)
+    let all: U8[>..] = [1, 2, 3, 4, 5]
+    let expected = all[0..<limit.max(other: 0).min(other: 5)].toArray()
+    expect(try first.readToEnd() == expected)
+    expect(first.limit == (limit.max(other: 0) - expected.count).max(other: 0))
+    var empty = U8[>..](repeating: 0, count: 0)
+    expect(try first.read(into: &empty[0...]) == 0)
+
+    // What is left of the reader is where the take left it.
+    var rest = first.intoInner()
+    expect(try rest.readToEnd() == all[expected.count...].toArray())
+}
+
+@test
+fn takeReadsIntoAShorterBuffer() throws {
+    var first = MemoryStream([1, 2, 3, 4, 5, 6]).take(4)
+    var buffer = U8[>..](repeating: 0, count: 3)
+    expect(try first.read(into: &buffer[0...]) == 3)
+    expect(buffer == [1, 2, 3])
+    expect(try first.read(into: &buffer[0...]) == 1)
+    expect(buffer[0] == 4)
+    expect(try first.read(into: &buffer[0...]) == 0)
+}
+
+@test
+fn chainReadsTheFirstThenTheSecond() throws {
+    var both = OneByOne([1, 2]).chain(MemoryStream([3, 4, 5]))
+    var buffer = U8[>..](repeating: 0, count: 8)
+    expect(try both.read(into: &buffer[0...]) == 1)
+    expect(try both.read(into: &buffer[1...]) == 1)
+
+    // The first's end found, the second is read in the same call.
+    expect(try both.read(into: &buffer[2...]) == 3)
+    expect(buffer[0..<5].toArray() == [1, 2, 3, 4, 5])
+    expect(try both.read(into: &buffer[0...]) == 0)
+    expect(try both.read(into: &buffer[0..<0]) == 0)
+    let (first, second) = both.intoInner()
+    expect(first.position == 2 && second.position == 3)
+
+    var empty = MemoryStream().chain(MemoryStream()).chain(MemoryStream([7]))
+    expect(try empty.readToEnd() == [7])
+}
+
+@test(arguments: [Endian.Little, Endian.Big])
+fn whatTheBinaryWriterWritesTheByteBufferWritesToo(endian: Endian) throws {
+    var writer = BinaryWriter(MemoryStream(), endian: endian)
+    var model = ByteBuffer(endian: endian)
+    try writer.writeU8(0xAB)
+    model.writeU8(0xAB)
+    try writer.writeI8(-2)
+    model.writeI8(-2)
+    try writer.writeU16(0xCAFE)
+    model.writeU16(0xCAFE)
+    try writer.writeI16(-300)
+    model.writeI16(-300)
+    try writer.writeU32(0xDEADBEEF)
+    model.writeU32(0xDEADBEEF)
+    try writer.writeI32(-70000)
+    model.writeI32(-70000)
+    try writer.writeU64(0x0123_4567_89AB_CDEF)
+    model.writeU64(0x0123_4567_89AB_CDEF)
+    try writer.writeI64(.min)
+    model.writeI64(.min)
+    try writer.writeU128(U128.max - 5)
+    model.writeU128(U128.max - 5)
+    try writer.writeI128(I128.min + 7)
+    model.writeI128(I128.min + 7)
+    try writer.writeF16(F16(1.5))
+    model.writeF16(F16(1.5))
+    try writer.writeF32(F32(-2.25))
+    model.writeF32(F32(-2.25))
+    try writer.writeF64(3.0e100)
+    model.writeF64(3.0e100)
+    try writer.writeUtf8("hé🙂")
+    model.writeUtf8("hé🙂")
+    try writer.writeVarUInt(.max)
+    model.writeVarUInt(.max)
+    try writer.writeVarUInt(0)
+    model.writeVarUInt(0)
+    try writer.writeVarInt(-129)
+    model.writeVarInt(-129)
+    try writer.write([1, 2, 3])
+    model.write(bytes: [1, 2, 3])
+    try writer.flush()
+    expect(writer.endian == endian)
+    expect(writer.intoInner().bytes == model.bytes)
+}
+
+@test(arguments: [Endian.Little, Endian.Big])
+fn theBinaryReaderReadsWhatTheByteReaderReads(endian: Endian) throws {
+    var buffer = ByteBuffer(endian: endian)
+    buffer.writeU8(0xAB)
+    buffer.writeI8(-2)
+    buffer.writeU16(0xCAFE)
+    buffer.writeI16(-300)
+    buffer.writeU32(0xDEADBEEF)
+    buffer.writeI32(-70000)
+    buffer.writeU64(0x0123_4567_89AB_CDEF)
+    buffer.writeI64(.min)
+    buffer.writeU128(U128.max - 5)
+    buffer.writeI128(I128.min + 7)
+    buffer.writeF16(F16(1.5))
+    buffer.writeF32(F32(-2.25))
+    buffer.writeF64(3.0e100)
+    buffer.writeUtf8("hé🙂")
+    buffer.writeVarUInt(.max)
+    buffer.writeVarInt(-129)
+    buffer.write(bytes: [1, 2, 3, 4])
+
+    var reader = BinaryReader(OneByOne(buffer.bytes), endian: endian)
+    expect(reader.endian == endian)
+    expect(try reader.readU8() == 0xAB)
+    expect(try reader.readI8() == -2)
+    expect(try reader.readU16() == 0xCAFE)
+    expect(try reader.readI16() == -300)
+    expect(try reader.readU32() == 0xDEADBEEF)
+    expect(try reader.readI32() == -70000)
+    expect(try reader.readU64() == 0x0123_4567_89AB_CDEF)
+    expect(try reader.readI64() == I64.min)
+    expect(try reader.readU128() == U128.max - 5)
+    expect(try reader.readI128() == I128.min + 7)
+    expect(try reader.readF16() == F16(1.5))
+    expect(try reader.readF32() == F32(-2.25))
+    expect(try reader.readF64() == 3.0e100)
+    expect(try reader.readUtf8(byteCount: 7) == "hé🙂")
+    expect(try reader.readVarUInt() == U64.max)
+    expect(try reader.readVarInt() == -129)
+    expect(try reader.readBytes(2) == [1, 2])
+    var rest = U8[>..](repeating: 0, count: 4)
+    expect(try reader.read(into: &rest[0...]) == 1)
+    expect(rest[0] == 3)
+    var inner = reader.intoInner()
+    expect(try inner.readToEnd() == [4])
+}
+
+@test
+fn aValueTheStreamEndsInsideOfIsUnexpectedEof() {
+    var reader = BinaryReader(MemoryStream([1, 2, 3]))
+    expectIoError("UnexpectedEof") { _ = try reader.readU32() }
+    var empty = BinaryReader(MemoryStream())
+    expectIoError("UnexpectedEof") { _ = try empty.readU8() }
+    var short = BinaryReader(MemoryStream([1]))
+    expectIoError("UnexpectedEof") { _ = try short.readBytes(2) }
+
+    // A variable-length integer cut short.
+    var cut = BinaryReader(MemoryStream([0x80, 0x80]))
+    expectIoError("UnexpectedEof") { _ = try cut.readVarUInt() }
+}
+
+@test
+fn aVariableLengthIntegerPast64BitsIsInvalid() {
+    var long = BinaryReader(MemoryStream([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]))
+    expectIoError("InvalidData") { _ = try long.readVarUInt() }
+}
+
+@test
+fn valuesRoundTripThroughABufferedFile(temp: TemporaryFiles) throws {
+    let path = temp.path.appending("values.bin")
+    var writer = BinaryWriter(BufferedWriter(try File.open(path, options: .writing)), endian: .Big)
+    for i in 0..<1000 {
+        try writer.writeI32(I32(i * 7919 - 3_000_000))
+        try writer.writeVarInt(I64(i - 500))
+    }
+
+    try writer.flush()
+    var reader = BinaryReader(BufferedReader(try File.open(path)), endian: .Big)
+    for i in 0..<1000 {
+        expect(try reader.readI32() == I32(i * 7919 - 3_000_000))
+        expect(try reader.readVarInt() == I64(i - 500))
+    }
+
+    expect((try reader.readToEnd()).isEmpty)
+}

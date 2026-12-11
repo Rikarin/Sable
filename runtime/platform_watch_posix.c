@@ -502,6 +502,10 @@ typedef struct WatchState {
     int inotify;
     WatchedDirectory *directories;
     size_t count, capacity;
+    // What was moved from, until what it was moved to is read: its path
+    // inside the root, and the cookie the two halves share.
+    char *moved;
+    uint32_t moved_cookie;
 } WatchState;
 
 static WatchedDirectory *watch_find(WatchState *state, int descriptor) {
@@ -592,7 +596,17 @@ static void watch_close(void *handle) {
     free(state->directories);
     free(state->root);
     free(state->only);
+    free(state->moved);
     free(state);
+}
+
+// What was moved from, with nothing read of where to: moved out, removed.
+static void watch_moved_out(WatchState *state) {
+    if (state->moved != NULL) {
+        watch_report(state->watch, WATCH_REMOVED, state->moved, strlen(state->moved));
+        free(state->moved);
+        state->moved = NULL;
+    }
 }
 
 static void *watch_open(void *watch, const char *name, bool recursive, FileError *error) {
@@ -684,14 +698,32 @@ static void watch_event(WatchState *state, const struct inotify_event *event) {
 
     char *inside = state->only != NULL ? watch_copy("") : watch_join(found->relative, event->name);
     size_t length = strlen(inside);
-    if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+    bool renamed = (event->mask & IN_MOVED_TO) && state->moved != NULL && state->moved_cookie == event->cookie;
+    if (!renamed) {
+        watch_moved_out(state);
+    }
+
+    if (renamed) {
+        watch_report_renamed(state->watch, state->moved, inside);
+        free(state->moved);
+        state->moved = NULL;
+        if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, false)) {
+            watch_report(state->watch, WATCH_RESCAN, inside, length);
+        }
+    } else if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
         watch_report(state->watch, WATCH_CREATED, inside, length);
         if ((event->mask & IN_ISDIR) && state->recursive && !watch_add(state, inside, true)) {
             // No more can be watched: what is in it must be looked for.
             watch_report(state->watch, WATCH_RESCAN, inside, length);
         }
     } else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) {
-        watch_report(state->watch, WATCH_REMOVED, inside, length);
+        if ((event->mask & IN_MOVED_FROM) && state->only == NULL) {
+            // Said once where it went is read: a rename, or out.
+            state->moved = watch_copy(inside);
+            state->moved_cookie = event->cookie;
+        } else {
+            watch_report(state->watch, WATCH_REMOVED, inside, length);
+        }
         if ((event->mask & (IN_ISDIR | IN_MOVED_FROM)) == (IN_ISDIR | IN_MOVED_FROM)) {
             // Moved out, or to where it is found again, by its new name.
             for (size_t i = state->count; i-- > 0;) {
@@ -726,6 +758,8 @@ static bool watch_read(void *handle) {
         at += sizeof *event + event->len;
     }
 
+    // The kernel puts a move's two halves together: one alone moved out.
+    watch_moved_out(state);
     return true;
 }
 

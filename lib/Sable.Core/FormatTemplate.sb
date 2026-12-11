@@ -1,0 +1,236 @@
+module Sable.Core
+
+/// A format template given at run time — read from configuration or a
+/// resource — parsed once and then applied to many sets of arguments: .NET's
+/// `CompositeFormat` and `String.Format`. It is text with holes, each the
+/// index of an argument from 0 and, after a colon, the spec to write it
+/// with, as an interpolation's is (see `FormatSpec`):
+///
+///     Total: {0:>10.2f} for {1}, {{in braces}}
+///
+/// `{{` and `}}` are a brace each. A hole may name its argument more than
+/// once, or not at all. What the compiler checks of an interpolation is
+/// checked by `parse`, which throws where the template is wrong: a brace
+/// left open or closed alone, a hole with no index, a spec that is not one.
+///
+/// ```sable
+/// let template = try! FormatTemplate.parse("{0} costs {1:>8.2f} ({1:.0%})")
+/// assert(template.argumentCount == 2)
+/// assert(template.format("tea", 0.5) == "tea costs     0.50 (50%)")
+/// assert(template.format("milk", 1.25) == "milk costs     1.25 (125%)")
+/// ```
+public struct FormatTemplate {
+    // The text before each hole, and after the last: one more than holes.
+    let texts: String[>..]
+    let indexes: Int[>..]
+    let specs: FormatSpec[>..]
+
+    /// How many arguments the template takes: one more than the greatest
+    /// index a hole names, 0 when it has none. Applying it to fewer traps,
+    /// so a template from outside the program is checked against it once,
+    /// after it is parsed.
+    public let argumentCount: Int
+
+    // The bytes of the text between the holes.
+    let literalBytes: Int
+
+    init(_ texts: String[>..], _ indexes: Int[>..], _ specs: FormatSpec[>..]) {
+        var count = 0
+        for index in indexes {
+            count = count.max(other: index + 1)
+        }
+
+        var bytes = 0
+        for text in texts {
+            bytes += text.utf8Count
+        }
+
+        self.texts = texts
+        self.indexes = indexes
+        self.specs = specs
+        self.argumentCount = count
+        self.literalBytes = bytes
+    }
+
+    /// The template with the arguments in its holes, each written as its
+    /// hole's spec says.
+    ///
+    /// ```sable
+    /// let row = try! FormatTemplate.parse("|{0:<6}|{1:>5}|")
+    /// assert(row.format("id", 42) == "|id    |   42|")
+    /// ```
+    public fn format(_ arguments: any Formattable...) -> String {
+        return format(with: arguments)
+    }
+
+    /// The template with the arguments in its holes, given as a list.
+    ///
+    /// ```sable
+    /// let pair = try! FormatTemplate.parse("({0}, {1})")
+    /// let values: (any Formattable)[>..] = [1, 2]
+    /// assert(pair.format(with: values) == "(1, 2)")
+    /// ```
+    public fn format(with arguments: (any Formattable)[:]) -> String {
+        precondition(arguments.count >= argumentCount, "the template takes \(argumentCount) arguments, not \(arguments.count)")
+        if indexes.isEmpty {
+            return texts[0]
+        }
+
+        // Written once, where it will be: room for the text and a little
+        // for each hole, more made as it must be.
+        unsafe {
+            var writer = StringWriter.allocate(capacity: literalBytes + 16 * indexes.count)
+            var i = 0
+            while i < indexes.count {
+                let text = texts[i]
+                writer.append(utf8: text, from: 0, to: text.utf8Count)
+                arguments[indexes[i]].format(specs[i], into: &writer)
+                i += 1
+            }
+
+            let last = texts[i]
+            writer.append(utf8: last, from: 0, to: last.utf8Count)
+            return writer.finish()
+        }
+    }
+
+    /// Writes the template with the arguments in its holes into the writer,
+    /// a piece at a time, with no string of the whole made on the way: each
+    /// argument as `writer.write(_:spec:)` writes it, so into a TextBuilder
+    /// a number makes no string either.
+    ///
+    /// ```sable
+    /// var log = ""
+    /// let line = try! FormatTemplate.parse("{0}={1:x};")
+    /// line.write(to: &log, with: ["a", 10])
+    /// line.write(to: &log, with: ["b", 255])
+    /// assert(log == "a=a;b=ff;")
+    /// ```
+    public fn write<W: TextWriter>(to writer: inout W, with arguments: (any Formattable)[:]) {
+        precondition(arguments.count >= argumentCount, "the template takes \(argumentCount) arguments, not \(arguments.count)")
+        var i = 0
+        while i < indexes.count {
+            if !texts[i].isEmpty {
+                writer.write(texts[i])
+            }
+
+            writer.write(arguments[indexes[i]], spec: specs[i])
+            i += 1
+        }
+
+        if !texts[i].isEmpty {
+            writer.write(texts[i])
+        }
+    }
+}
+
+extension FormatTemplate: Parsable {
+    /// The template the text writes, or where it is wrong: `Invalid(at:)`
+    /// for a `{` that is not closed or a `}` alone, `InvalidDigit(at:)` for a
+    /// hole without an index, `Overflow` for an index too large, and the
+    /// error of a spec that is not one, at its place in the template.
+    ///
+    /// ```sable
+    /// assert(try! FormatTemplate.parse("{{{0}}}").format(7) == "{7}")
+    /// do {
+    ///     _ = try FormatTemplate.parse("{0:>8")
+    /// } catch {
+    ///     assert(error == .Invalid(at: 0))
+    /// }
+    /// ```
+    public static fn parse<S: StringProtocol>(_ source: S) throws(ParseError) -> FormatTemplate {
+        let text = source.toString()
+        let scalars = text.toArray()
+        let n = scalars.count
+        var texts: String[>..] = []
+        var indexes: Int[>..] = []
+        var specs: FormatSpec[>..] = []
+        var literal: Char[>..] = []
+        var i = 0
+        while i < n {
+            let c = scalars[i]
+            if c == '}' {
+                if i + 1 < n && scalars[i + 1] == '}' {
+                    literal.append('}')
+                    i += 2
+                    continue
+                }
+
+                throw .Invalid(at: i)
+            }
+
+            if c != '{' {
+                literal.append(c)
+                i += 1
+                continue
+            }
+
+            if i + 1 < n && scalars[i + 1] == '{' {
+                literal.append('{')
+                i += 2
+                continue
+            }
+
+            // A hole: its index, then a spec after a colon, up to '}'.
+            let opening = i
+            i += 1
+            var index = 0
+            let digitsStart = i
+            while i < n && scalars[i] >= '0' && scalars[i] <= '9' {
+                let digit = scalars[i].codePoint - 48
+                if index > (Int.max - digit) / 10 {
+                    throw .Overflow
+                }
+
+                index = index * 10 + digit
+                i += 1
+            }
+
+            if i == digitsStart {
+                if i >= n {
+                    throw .Invalid(at: opening)
+                }
+
+                throw .InvalidDigit(at: i)
+            }
+
+            var spec = FormatSpec()
+            if i < n && scalars[i] == ':' {
+                let specStart = i + 1
+                var end = specStart
+                while end < n && scalars[end] != '}' {
+                    end += 1
+                }
+
+                if end >= n {
+                    throw .Invalid(at: opening)
+                }
+
+                do {
+                    spec = try FormatSpec.parse(text.slice(from: specStart, to: end))
+                } catch {
+                    throw match error {
+                        case .InvalidDigit(let at) => .InvalidDigit(at: specStart + at)
+                        case .Invalid(let at)      => .Invalid(at: specStart + at)
+                        case _                     => error
+                    }
+                }
+
+                i = end
+            }
+
+            if i >= n || scalars[i] != '}' {
+                throw i >= n ? .Invalid(at: opening) : .Invalid(at: i)
+            }
+
+            i += 1
+            texts.append(String(literal))
+            literal = []
+            indexes.append(index)
+            specs.append(spec)
+        }
+
+        texts.append(String(literal))
+        return FormatTemplate(texts, indexes, specs)
+    }
+}

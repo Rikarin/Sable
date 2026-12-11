@@ -97,7 +97,7 @@ fn everyIntegerTypeFormatsItsExtremes() {
     let c: I32 = -2147483648
     let d: I64 = -9223372036854775808
     let e: I128 = -170141183460469231731687303715884105728
-    let f: Int = -9223372036854775808
+    let f = -9223372036854775808
     assertEqual("\(a:x) \(b:x) \(c:x) \(d:x)", "-80 -8000 -80000000 -8000000000000000")
     assertEqual("\(e:X)", "-80000000000000000000000000000000")
     assertEqual("\(f:,)", "-9,223,372,036,854,775,808")
@@ -311,6 +311,109 @@ fn aDecimalIsRoundedToAPrecisionWithTiesToEven(_ digits: String, _ scale: Int, _
 ])
 fn aDecimalTakesEachNotation(_ digits: String, _ scale: Int, _ spec: String, _ text: String) {
     expect(decimal(digits, scale, spec) == text)
+}
+
+// ---- Into a buffer ---------------------------------------------------------------
+
+/// What format(_:into:) writes after a few bytes already there.
+fn writtenInto(_ value: any Formattable, _ spec: FormatSpec) -> String {
+    unsafe {
+        var buffer = StringWriter.allocate(capacity: 0)
+        buffer.append(utf8: "<", from: 0, to: 1)
+        value.format(spec, into: &buffer)
+        return buffer.finish()
+    }
+}
+
+let bufferSpecs: String[>..] = [
+    "", "5", ">8", "<8", "^9", "*^9", "é>8", "+", " ", "08", "+08", "^010", ",", "_", "012,", "x", "#x", "X", "#010x",
+    "o", "#o", "b", "#b", "_b", "d", "?", ".0", ".2", "8.3", "+010.2", "12,.2f", ".2f", "f", "010f", "e", ".3e", "g",
+    ".4g", "%", ".1%", ">12.2f", "_^14.5f", ".18f", ".19f", ",.3"
+]
+
+@test
+fn anIntegerWritesIntoABufferWhatItFormats() {
+    let values: Int[>..] = [0, 1, -1, 7, -42, 255, 1000, -1234567, 123456789012345, .max, .min]
+    for text in bufferSpecs {
+        let spec = try! FormatSpec.parse(text)
+        for n in values {
+            expect(writtenInto(n, spec) == "<" + n.format(spec))
+            expect(writtenInto(U64.truncating(n), spec) == "<" + U64.truncating(n).format(spec))
+            expect(writtenInto(I8.truncating(n), spec) == "<" + I8.truncating(n).format(spec))
+            expect(writtenInto(U16.truncating(n), spec) == "<" + U16.truncating(n).format(spec))
+            expect(writtenInto(I32.truncating(n), spec) == "<" + I32.truncating(n).format(spec))
+            expect(writtenInto(I16.truncating(n), spec) == "<" + I16.truncating(n).format(spec))
+            expect(writtenInto(U32.truncating(n), spec) == "<" + U32.truncating(n).format(spec))
+            expect(writtenInto(I64(n), spec) == "<" + I64(n).format(spec))
+            expect(writtenInto(UInt.truncating(n), spec) == "<" + UInt.truncating(n).format(spec))
+            let wide = I128(n) * 1_000_000_000_000
+            expect(writtenInto(wide, spec) == "<" + wide.format(spec))
+            expect(writtenInto(U128.max, spec) == "<" + U128.max.format(spec))
+        }
+    }
+}
+
+@test
+fn aFloatWritesIntoABufferWhatItFormats() {
+    let values: F64[>..] = [
+        0.0, -0.0, 1.0, -1.5, 0.1, 2.675, 123.456, -98.25, 1e-7, 1.5e-7, 1e15, 1e16, 1e20, 12345678.9, 0.001,
+        -0.001, .infinity, -F64.infinity, .nan, 4503599627370495.5, 1e300
+    ]
+    for text in bufferSpecs {
+        let spec = try! FormatSpec.parse(text)
+        for x in values {
+            expect(writtenInto(x, spec) == "<" + x.format(spec))
+            expect(writtenInto(F32(x), spec) == "<" + F32(x).format(spec))
+            expect(writtenInto(F16(x), spec) == "<" + F16(x).format(spec))
+            expect(writtenInto(BF16(x), spec) == "<" + BF16(x).format(spec))
+        }
+    }
+}
+
+@test
+fn textWritesIntoABufferWhatItFormats() {
+    for text in bufferSpecs {
+        let spec = try! FormatSpec.parse(text)
+        if spec.separator != none || spec.sign != .Negative || spec.zeroPadded || spec.alternate {
+            continue
+        }
+
+        if spec.kind == .Automatic || spec.kind == .Debug {
+            expect(writtenInto(true, spec) == "<" + true.format(spec))
+            expect(writtenInto('é', spec) == "<" + 'é'.format(spec))
+            expect(writtenInto("héllo", spec) == "<" + "héllo".format(spec))
+            expect(writtenInto("", spec) == "<" + "".format(spec))
+        }
+    }
+}
+
+@test
+fn aValueOfItsOwnWritesIntoABufferByItsFormat() {
+    // The default: the string 'format' makes, copied.
+    expect(writtenInto(Version(1, 2, 3), FormatSpec()) == "<1.2.3")
+}
+
+@test
+fn aNumberWrittenIntoABufferWithRoomAllocatesNothing() {
+    unsafe {
+        var buffer = StringWriter.allocate(capacity: 4096)
+        let plain = FormatSpec()
+        let fixed = try! FormatSpec.parse(">12,.2f")
+        let hex = try! FormatSpec.parse("#010x")
+        let made = allocations(during: () => {
+            (-1234567).format(plain, into: &buffer)
+            (98.25).format(plain, into: &buffer)
+            (98.25).format(fixed, into: &buffer)
+            (F32(0.1)).format(plain, into: &buffer)
+            (255).format(hex, into: &buffer)
+            U8(7).format(plain, into: &buffer)
+            true.format(plain, into: &buffer)
+            'x'.format(plain, into: &buffer)
+        })
+
+        expect(made == 0)
+        expect(buffer.finish() == "-123456798.25       98.250.10x000000ff7truex")
+    }
 }
 
 // ---- Benchmarks ----------------------------------------------------------------

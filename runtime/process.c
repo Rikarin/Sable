@@ -189,7 +189,14 @@ static void child_main(void *argument) {
 // next, whether the environment is the one given rather than this
 // program's; and one for each stream (128 for the first) that is a handle
 // of this program's (STDIO_HANDLE), its number in 'files'. An empty
-// directory is this program's.
+// directory is this program's. 1024: in a session of its own (detached);
+// 2048: with no window; 4096: 'files' has five more after the streams' —
+// its process group, user, user's group, priority and processors (as
+// ProcessSpec has them, the group's 0 one of its own), each empty for this
+// program's. 8192: three more after those — the account's name it runs as
+// (Windows), its password's address, at which are its UTF-8 bytes and a
+// NUL, and their count; the bytes are zeroed here once it is started, or
+// is not.
 int64_t sable_process_spawn(const SableString *program, const SableArray *arguments, const SableArray *environment, int64_t flags,
     const SableString *directory, const SableArray *files) {
     ProcessSpec spec = { .argv = c_strings(program, arguments) };
@@ -204,6 +211,32 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
         spec.handles[i] = spec.stdio[i] == STDIO_HANDLE ? (intptr_t)strtoll(names[i], NULL, 10) : -1;
     }
 
+    spec.session = (flags & 1024) != 0;
+    spec.no_window = (flags & 2048) != 0;
+    if ((flags & 4096) != 0 && files->count >= 8) {
+        if (names[3][0] != '\0') {
+            int64_t group = strtoll(names[3], NULL, 10);
+            spec.group = group == 0 ? PROCESS_GROUP_OWN : group;
+        }
+
+        spec.has_user = names[4][0] != '\0';
+        spec.user = strtoll(names[4], NULL, 10);
+        spec.has_user_group = names[5][0] != '\0';
+        spec.user_group = strtoll(names[5], NULL, 10);
+        spec.has_priority = names[6][0] != '\0';
+        spec.priority = (int)strtol(names[6], NULL, 10);
+        spec.processors = names[7][0] != '\0' ? names[7] : NULL;
+    }
+
+    char *password = NULL;
+    int64_t password_length = 0;
+    if ((flags & 8192) != 0 && (flags & 4096) != 0 && files->count >= 11) {
+        password = (char *)(intptr_t)strtoll(names[9], NULL, 10);
+        password_length = strtoll(names[10], NULL, 10);
+        spec.logon_user = names[8];
+        spec.logon_password = password;
+    }
+
     ChildProcess *child = calloc(1, sizeof *child);
     if (child == NULL) {
         sable_trap("out of memory");
@@ -211,6 +244,10 @@ int64_t sable_process_spawn(const SableString *program, const SableArray *argume
 
     PlatformPipe pipes[3];
     bool started = process_start(&spec, &child->process, pipes, &process_last_failure);
+    if (password != NULL && password_length > 0) {
+        sable_secure_zero(password, password_length);
+    }
+
     free_strings(spec.argv);
     free_strings(names);
     free(start);
@@ -328,6 +365,99 @@ int64_t sable_process_signal(int64_t handle, int64_t signal) {
 // The Child let go of: the process runs on, and is reaped all the same.
 void sable_process_release(int64_t handle) {
     child_release(child_of(handle));
+}
+
+// The process group the child was started in (Command.processGroup, or
+// detached) sent the signal: process_signal_group, and what it gives; 3 too
+// for a child started in this program's group, which is not signalled. The
+// group outlives its first process while any other is in it, so it is sent
+// whether or not the child has ended.
+int64_t sable_process_signal_group(int64_t handle, int64_t signal) {
+    ChildProcess *child = child_of(handle);
+    mutex_lock(&child->lock);
+    int64_t result = child->process.group == 0 ? 3 : process_signal_group(&child->process, (int)signal);
+    mutex_unlock(&child->lock);
+    return result;
+}
+
+// The file or URL, and the verb, each NUL-ended UTF-8 at the address (the
+// verb's 0 for the default), opened by the application the system has for
+// them: process_open. PROCESS_ERROR_NONE, or why not, sable_process_error_code
+// saying the system's own.
+int64_t sable_process_open(int64_t target, int64_t verb) {
+    bool opened = process_open((const char *)(intptr_t)target, verb == 0 ? NULL : (const char *)(intptr_t)verb, &process_last_failure);
+    return opened ? PROCESS_ERROR_NONE : process_last_failure.kind;
+}
+
+// ---- Other processes -----------------------------------------------------------
+
+// Where sable_process_list writes: as many bytes as fit, all of them counted.
+typedef struct ProcessWriter {
+    uint8_t *bytes;
+    int64_t capacity, length;
+} ProcessWriter;
+
+static void process_write(ProcessWriter *writer, const void *bytes, int64_t length) {
+    if (writer->length <= writer->capacity && length <= writer->capacity - writer->length) {
+        memcpy(writer->bytes + writer->length, bytes, (size_t)length);
+    }
+
+    writer->length += length;
+}
+
+// Eight bytes, little-endian whatever the machine.
+static void process_write_number(ProcessWriter *writer, int64_t number) {
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = (uint8_t)((uint64_t)number >> (8 * i));
+    }
+
+    process_write(writer, bytes, 8);
+}
+
+// Its length (-1 for none), and its bytes.
+static void process_write_text(ProcessWriter *writer, const char *text, size_t length) {
+    process_write_number(writer, text == NULL ? -1 : (int64_t)length);
+    if (text != NULL) {
+        process_write(writer, text, (int64_t)length);
+    }
+}
+
+static void process_record_write(void *context, const ProcessRecord *record) {
+    ProcessWriter *writer = context;
+    int64_t numbers[] = { record->id, record->parent, record->started, record->started_nanosecond, record->processor,
+        record->resident, record->private_bytes, record->threads, record->priority };
+    for (size_t i = 0; i < sizeof numbers / sizeof numbers[0]; i++) {
+        process_write_number(writer, numbers[i]);
+    }
+
+    process_write_text(writer, record->name, record->name == NULL ? 0 : strlen(record->name));
+    process_write_text(writer, record->path, record->path == NULL ? 0 : strlen(record->path));
+    process_write_text(writer, record->user, record->user == NULL ? 0 : strlen(record->user));
+    process_write_text(writer, record->arguments, record->arguments_length);
+}
+
+// Each process, or (id >= 0) that one alone, written to the 'capacity'
+// bytes at 'buffer' as Sable.Process's RunningProcess reads them: of each,
+// the numbers of a ProcessRecord, eight bytes each, and its name, path, user
+// and arguments, each its length (-1 for none) and its bytes. How many bytes
+// all of them take, which were written only if they fit; or -1 where the
+// system lists none. (Integers alone, so that it may be '@builtin' once the
+// pinned release calls the runtime's functions by name, #751.)
+int64_t sable_process_list(int64_t id, int64_t buffer, int64_t capacity) {
+    ProcessWriter writer = { (uint8_t *)(intptr_t)buffer, capacity < 0 ? 0 : capacity, 0 };
+    if (processes_list(id, process_record_write, &writer) < 0) {
+        return -1;
+    }
+
+    return writer.length;
+}
+
+// The process of the identifier sent the signal: process_signal_id, and
+// what it gives. An identifier of no one process (0 or less: a group, or
+// every process) is none.
+int64_t sable_process_signal_id(int64_t id, int64_t signal) {
+    return id <= 0 || id > INT32_MAX ? 1 : process_signal_id(id, (int)signal);
 }
 
 // ---- Signals -----------------------------------------------------------------

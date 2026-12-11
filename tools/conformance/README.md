@@ -35,6 +35,12 @@ python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
+python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
+python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
+python3 -I tools/conformance/text/html.py fetch data/whatwg-html
+python3 -I tools/conformance/text/html.py run data/whatwg-html
+python3 -I tools/conformance/semver/run.py fetch data/node-semver
+python3 -I tools/conformance/semver/run.py run data/node-semver
 python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus data/opus_newvectors --mp3 data/mp3-reference --vorbis data/vorbis-ogg data/vorbis-ref
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
@@ -428,9 +434,12 @@ compare. What the shaper does not do is skipped with its reason: scripts of
 no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
-outlines left out (shaping reads none).
+outlines left out (shaping reads none). Where hb-shape is given
+`--remove-default-ignorables`, the default ignorables the shaper draws as the
+space without an advance are deleted from its answer as HarfBuzz deletes
+them (CMAP-1's unmapped variation selector, #649).
 
-Of 5,923 cases, 1,289 pass, none fails and 4,634 are skipped. A case
+Of 5,923 cases, 1,290 pass, none fails and 4,633 are skipped. A case
 of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
 each of the font's values scaled by itself as HarfBuzz scales it, and
 `--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
@@ -690,6 +699,29 @@ zone, for its Windows id: all 1,472 agree. `run.py --table` writes
 `lib/Sable.Time/WindowsZoneTable.sb`, the table the library compiles in,
 from the same two files.
 
+## semver: node-semver's test fixtures
+
+`data/node-semver/`, which `semver/run.py fetch` downloads: nine files of
+`test/fixtures/` of https://github.com/npm/node-semver at the tag `v7.8.6`
+(`b37b033b585ad5e575afeccadb426ea41bc6cea4`), ISC. They are JavaScript: the
+script reads their arrays of literal tuples with a parser of that subset
+(strings, `'a'.repeat(n)` and `+` of them, numbers, booleans, null, arrays,
+objects, regular expressions as objects) and never runs them; a tuple
+written otherwise (`${MAX_SAFE_INTEGER}`, `new Array(…)`) is skipped. It
+asks `answer.sb` about `Version.parse` (valid-versions, invalid-versions),
+`Version`'s order (comparisons, equality), `VersionRequirement.parse(npm:)`'s
+`matches` (range-include, range-exclude), its reading of each range of
+range-parse.js against node-semver's canonical form of it (both must match
+alike each of the versions about those they name, 22 on average, each, its
+neighbours and their first pre-releases; a canonical `null` must be refused), and `intersection(_:).isEmpty` (range-intersection,
+comparator-intersection). Sable has no `loose` nor `includePrerelease`: a
+case with either is skipped, but a loose one whose versions are all strict,
+where loose changes nothing, is asked. The 6 ranges `run.py` lists under
+`DIFFERS` are read otherwise on purpose: build metadata standing apart from
+its version (`~ +build 1`) and `vvv1`, which node-semver's regular
+expressions let through and its README's grammar has not. All 657 asked pass,
+103 skipped.
+
 ## text: the Unicode Bidirectional Algorithm's tests
 
 `data/bidi/`, `BidiTest.txt` and `BidiCharacterTest.txt` of Unicode 16.0.0,
@@ -715,6 +747,16 @@ it reads in the files itself (not as `tools/unicode-tables.py` reads them):
 all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
 TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
 tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
+
+## text: HTML's named character references
+
+`data/whatwg-html/entities.json`, https://html.spec.whatwg.org/entities.json
+(fetched 2026-12-10, SHA-256 `d741d877…bb9f362e6`), the table
+`tools/web-encoding-tables.py` generates `lib/Sable.Text/HtmlEntities.sb`
+from. `html.py run` asks `html.sb` to read each of its 2,231 names with
+`Html.unescape`, alone and followed by 'x' (and the 106 legacy names, those
+without their ';', by '=' too), in text and in an attribute's value, where a
+legacy name before '=' or a letter is no reference: all 9,136 cases pass.
 
 ## random: PractRand
 

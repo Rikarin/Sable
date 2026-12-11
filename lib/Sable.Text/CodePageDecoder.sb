@@ -1,0 +1,752 @@
+module Sable.Text
+
+/// Bytes in a legacy code page decoded a chunk at a time, as they come from
+/// a file or a socket: a sequence split across two chunks is kept until the
+/// next completes it, and ISO-2022-JP's state from one to the next, so the
+/// text is what decoding all the bytes at once would give. Each error is
+/// U+FFFD, as the WHATWG Encoding Standard's decoders make it: a byte that
+/// ends a sequence too soon is read again, so an ASCII byte is never lost
+/// to a broken sequence before it.
+///
+/// ```sable
+/// var decoder = CodePageDecoder(.ShiftJis)
+/// let first: U8[>..] = [0x93, 0xFA, 0x96]
+/// let second: U8[>..] = [0x7B, 0x8C, 0xEA]
+/// var text = decoder.decode(first)
+/// text = text + decoder.decode(second) + decoder.finish()
+/// assert(text == "日本語")
+/// assert(!decoder.sawInvalid)
+/// ```
+public struct CodePageDecoder {
+    /// The code page it reads.
+    public let page: CodePage
+
+    /// Whether any byte or sequence has been made U+FFFD so far.
+    public var sawInvalid: Bool
+
+    // The loop of the page's kind of decoder (decodeShiftJis and the rest),
+    // which names that kind's index and no other's.
+    package let runner: (inout CodePageDecoder, U8[:], Bool) -> String
+
+    // The index it reads, once the first sequence of more than a byte
+    // wants it; and the text of each pair of bytes (codePagePairs), once
+    // the first pair is read whole.
+    var codes: U32[>..]
+    var pairs: U32[>..]
+
+    // The bytes of the sequence begun, 0 for none: the first, second and
+    // third of gb18030's; for ISO-2022-JP, the leading byte or the escape's.
+    var first: Int
+    var second: Int
+    var third: Int
+
+    // EUC-JP: whether the sequence begun is of JIS X 0212.
+    var jis0212: Bool
+
+    // ISO-2022-JP: the state, the one an escape returns to, and whether the
+    // last thing read was an escape that switched.
+    var state: Int
+    var outputState: Int
+    var escaped: Bool
+
+    // Bytes to read again before the rest, the next of them last.
+    var restored: U8[>..]
+
+    /// A decoder of the code page, at the start of its text.
+    @inline(always)
+    public init(_ page: CodePage) {
+        self.init(page, runner: codePageDecoderRun(page))
+    }
+
+    /// A decoder of the code page by its kind's loop, which a
+    /// CodePageEncoding of Sable.IO keeps rather than a decoder.
+    package init(_ page: CodePage, runner: @escaping (inout CodePageDecoder, U8[:], Bool) -> String) {
+        self.page = page
+        self.sawInvalid = false
+        self.runner = runner
+        self.codes = []
+        self.pairs = []
+        self.first = 0
+        self.second = 0
+        self.third = 0
+        self.jis0212 = false
+        self.state = isoAscii
+        self.outputState = isoAscii
+        self.escaped = false
+        self.restored = []
+    }
+
+    /// The text the chunk completes: the characters of its whole
+    /// sequences, each error as U+FFFD, and none of a sequence it ends
+    /// partway through, which waits for the next chunk.
+    public mutating fn decode(_ chunk: U8[:]) -> String {
+        return run(chunk, end: false)
+    }
+
+    /// The end of the input: a sequence left partway through is U+FFFD.
+    /// The decoder is at the start of a text again after.
+    public mutating fn finish() -> String {
+        let empty: U8[>..] = []
+        return run(empty, end: true)
+    }
+
+    /// The text of the bytes, and of the end of the input if `end`.
+    mutating fn run(_ bytes: U8[:], end: Bool) -> String {
+        let runner = self.runner
+        return runner(&self, bytes, end)
+    }
+
+    /// The text of the bytes, and of the end of the input if `end`, by
+    /// the kind's decoder: whole sequences read straight from the bytes
+    /// while none is begun, and the rest a byte at a time through the
+    /// Standard's handler.
+    @inline(always)
+    mutating fn runKind(_ bytes: U8[:], _ end: Bool, _ kind: Int) -> String {
+        let count = bytes.count
+        var text: StringWriter
+        unsafe {
+            text = .allocate(capacity: decodedCapacity(bytes, kind))
+        }
+
+        var i = 0
+        while true {
+            if kind == singleByteKind || (kind != iso2022JpKind && first == 0 && restored.isEmpty) {
+                i = whole(bytes, i, &text, kind)
+            }
+
+            var byte = 0
+            if kind != singleByteKind && !restored.isEmpty {
+                byte = Int(restored.removeLast())
+            } else if i < count {
+                byte = Int(bytes[i])
+                i += 1
+            } else if end {
+                byte = -1
+            } else {
+                break
+            }
+
+            let result = step(byte, &text, kind)
+            if result >= 0 {
+                text.append(codePoint: result)
+            } else if result == decodeError {
+                text.append(codePoint: 0xFFFD)
+                sawInvalid = true
+            } else if result == decodeFinished {
+                state = isoAscii
+                outputState = isoAscii
+                escaped = false
+                jis0212 = false
+                break
+            }
+        }
+
+        unsafe {
+            return text.finish()
+        }
+    }
+
+    /// The text of the bytes from an offset that are ASCII or whole
+    /// sequences with a code point, added: where the first that is neither
+    /// is, which the handler reads.
+    @inline(always)
+    mutating fn whole(_ bytes: U8[:], _ from: Int, _ text: inout StringWriter, _ kind: Int) -> Int {
+        let count = bytes.count
+        var i = from
+        while i < count {
+            if i + 8 <= count {
+                let word = bytes.readU64(at: i, endian: .Little)
+                if (word & 0x8080_8080_8080_8080) == 0 {
+                    text.append(word: word, length: 8)
+                    i += 8
+                    continue
+                }
+            }
+
+            let byte = Int(bytes[i])
+            if byte < 0x80 {
+                text.append(byte: U8(byte))
+                i += 1
+                continue
+            }
+
+            if kind == singleByteKind {
+                // A byte with no code point is the handler's error.
+                let code = codePageCode(Int(page as U8), byte - 0x80)
+                if code == 0 {
+                    return i
+                }
+
+                text.append(codePoint: code)
+                i += 1
+                continue
+            }
+
+            if kind == shiftJisKind && byte >= 0xA1 && byte <= 0xDF {
+                text.append(codePoint: 0xFF61 - 0xA1 + byte)
+                i += 1
+                continue
+            }
+
+            if i + 1 >= count {
+                return i
+            }
+
+            let utf8 = pairText(byte, Int(bytes[i + 1]), kind)
+            if utf8 == 0 {
+                return i
+            }
+
+            text.append(word: U64(utf8 & 0xFF_FFFF), length: utf8 >> 24)
+            i += 2
+        }
+
+        return i
+    }
+
+    /// The text of the two bytes, the first past ASCII, as a whole
+    /// sequence of the kind's (codePagePairs), or 0 where they are not one
+    /// with a code point below U+10000, which the handler then reads.
+    @inline(always)
+    mutating fn pairText(_ leading: Int, _ trailing: Int, _ kind: Int) -> Int {
+        if pairs.isEmpty {
+            pairs = codePageKindPairs(kind)
+        }
+
+        return Int(pairs[(leading - 0x80) << 8 | trailing])
+    }
+
+    /// The bytes to be read again, before the rest, in their order.
+    mutating fn restore(_ bytes: Int...) {
+        var k = bytes.count - 1
+        while k >= 0 {
+            restored.append(U8(bytes[k]))
+            k -= 1
+        }
+    }
+
+    /// The code point of the kind's index at the pointer, 0 for none.
+    @inline(always)
+    mutating fn lookUp(_ pointer: Int, _ kind: Int) -> Int {
+        if codes.isEmpty {
+            codes = codePageKindCodes(kind)
+        }
+
+        return pointer >= 0 && pointer < codes.count ? Int(codes[pointer]) : 0
+    }
+
+    /// The decoder's handler of the Standard, given a byte or -1 for the
+    /// end of the input: a code point (or two, the first put in the text),
+    /// or decodeContinue, decodeError or decodeFinished.
+    @inline(always)
+    mutating fn step(_ byte: Int, _ text: inout StringWriter, _ kind: Int) -> Int {
+        if kind == singleByteKind {
+            return singleByte(byte)
+        } else if kind == gb18030Kind {
+            return gb18030(byte)
+        } else if kind == big5Kind {
+            return big5(byte, &text)
+        } else if kind == eucJpKind {
+            return eucJp(byte)
+        } else if kind == iso2022JpKind {
+            return iso2022Jp(byte)
+        } else if kind == shiftJisKind {
+            return shiftJis(byte)
+        }
+
+        return eucKr(byte)
+    }
+
+    mutating fn singleByte(_ byte: Int) -> Int {
+        if byte < 0 {
+            return decodeFinished
+        }
+
+        if byte < 0x80 {
+            return byte
+        }
+
+        let code = codePageCode(Int(page as U8), byte - 0x80)
+        return code == 0 ? decodeError : code
+    }
+
+    /// The end of a two-byte sequence that has no code point: an ASCII byte
+    /// is read again.
+    mutating fn unmapped(_ byte: Int) -> Int {
+        if byte < 0x80 {
+            restore(byte)
+        }
+
+        return decodeError
+    }
+
+    /// The end of the input: an error if a sequence is begun.
+    mutating fn ended() -> Int {
+        if first != 0 {
+            first = 0
+            return decodeError
+        }
+
+        return decodeFinished
+    }
+
+    mutating fn gb18030(_ byte: Int) -> Int {
+        if byte < 0 {
+            if first == 0 && second == 0 && third == 0 {
+                return decodeFinished
+            }
+
+            first = 0
+            second = 0
+            third = 0
+            return decodeError
+        }
+
+        if third != 0 {
+            if byte < 0x30 || byte > 0x39 {
+                restore(second, third, byte)
+                first = 0
+                second = 0
+                third = 0
+                return decodeError
+            }
+
+            let code = gb18030RangesCode((first - 0x81) * 12600 + (second - 0x30) * 1260 + (third - 0x81) * 10 + byte - 0x30)
+            first = 0
+            second = 0
+            third = 0
+            return code < 0 ? decodeError : code
+        }
+
+        if second != 0 {
+            if byte >= 0x81 && byte <= 0xFE {
+                third = byte
+                return decodeContinue
+            }
+
+            restore(second, byte)
+            first = 0
+            second = 0
+            return decodeError
+        }
+
+        if first != 0 {
+            if byte >= 0x30 && byte <= 0x39 {
+                second = byte
+                return decodeContinue
+            }
+
+            let leading = first
+            first = 0
+            if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFE) {
+                let code = lookUp((leading - 0x81) * 190 + byte - (byte < 0x7F ? 0x40 : 0x41), gb18030Kind)
+                if code != 0 {
+                    return code
+                }
+            }
+
+            return unmapped(byte)
+        }
+
+        if byte == 0x80 {
+            return 0x20AC
+        }
+
+        if byte >= 0x81 && byte <= 0xFE {
+            first = byte
+            return decodeContinue
+        }
+
+        return byte < 0x80 ? byte : decodeError
+    }
+
+    mutating fn big5(_ byte: Int, _ text: inout StringWriter) -> Int {
+        if byte < 0 {
+            return ended()
+        }
+
+        if first != 0 {
+            let leading = first
+            first = 0
+            if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0xA1 && byte <= 0xFE) {
+                let pointer = (leading - 0x81) * 157 + byte - (byte < 0x7F ? 0x40 : 0x62)
+                if pointer == 1133 || pointer == 1135 || pointer == 1164 || pointer == 1166 {
+                    // Ê and ê with a macron or a caron, which no one code point is.
+                    text.append(codePoint: pointer < 1150 ? 0xCA : 0xEA)
+                    return pointer == 1133 || pointer == 1164 ? 0x304 : 0x30C
+                }
+
+                let code = lookUp(pointer, big5Kind)
+                if code != 0 {
+                    return code
+                }
+            }
+
+            return unmapped(byte)
+        }
+
+        if byte >= 0x81 && byte <= 0xFE {
+            first = byte
+            return decodeContinue
+        }
+
+        return byte < 0x80 ? byte : decodeError
+    }
+
+    mutating fn eucJp(_ byte: Int) -> Int {
+        if byte < 0 {
+            return ended()
+        }
+
+        if first == 0x8E && byte >= 0xA1 && byte <= 0xDF {
+            first = 0
+            return 0xFF61 - 0xA1 + byte
+        }
+
+        if first == 0x8F && byte >= 0xA1 && byte <= 0xFE {
+            jis0212 = true
+            first = byte
+            return decodeContinue
+        }
+
+        if first != 0 {
+            let leading = first
+            first = 0
+            var code = 0
+            if leading >= 0xA1 && leading <= 0xFE && byte >= 0xA1 && byte <= 0xFE {
+                let pointer = (leading - 0xA1) * 94 + byte - 0xA1
+                if jis0212 {
+                    let other = jis0212Codes()
+                    code = pointer < other.count ? Int(other[pointer]) : 0
+                } else {
+                    code = lookUp(pointer, eucJpKind)
+                }
+            }
+
+            jis0212 = false
+            return code != 0 ? code : unmapped(byte)
+        }
+
+        if byte == 0x8E || byte == 0x8F || (byte >= 0xA1 && byte <= 0xFE) {
+            first = byte
+            return decodeContinue
+        }
+
+        return byte < 0x80 ? byte : decodeError
+    }
+
+    mutating fn iso2022Jp(_ byte: Int) -> Int {
+        if state == isoTrailingByte {
+            if byte == 0x1B {
+                state = isoEscapeStart
+                return decodeError
+            }
+
+            state = isoLeadingByte
+            if byte >= 0x21 && byte <= 0x7E {
+                let code = lookUp((first - 0x21) * 94 + byte - 0x21, iso2022JpKind)
+                return code == 0 ? decodeError : code
+            }
+
+            return decodeError
+        }
+
+        if state == isoEscapeStart {
+            if byte == 0x24 || byte == 0x28 {
+                first = byte
+                state = isoEscape
+                return decodeContinue
+            }
+
+            if byte >= 0 {
+                restore(byte)
+            }
+
+            escaped = false
+            state = outputState
+            return decodeError
+        }
+
+        if state == isoEscape {
+            let leading = first
+            first = 0
+            var next = -1
+            if leading == 0x28 && byte == 0x42 {
+                next = isoAscii
+            } else if leading == 0x28 && byte == 0x4A {
+                next = isoRoman
+            } else if leading == 0x28 && byte == 0x49 {
+                next = isoKatakana
+            } else if leading == 0x24 && (byte == 0x40 || byte == 0x42) {
+                next = isoLeadingByte
+            }
+
+            if next >= 0 {
+                state = next
+                outputState = next
+                let twice = escaped
+                escaped = true
+                return twice ? decodeError : decodeContinue
+            }
+
+            if byte < 0 {
+                restore(leading)
+            } else {
+                restore(leading, byte)
+            }
+
+            escaped = false
+            state = outputState
+            return decodeError
+        }
+
+        // ASCII, Roman, katakana or a leading byte.
+        if byte == 0x1B {
+            state = isoEscapeStart
+            return decodeContinue
+        }
+
+        if byte < 0 {
+            return decodeFinished
+        }
+
+        escaped = false
+        if state == isoAscii {
+            return byte <= 0x7F && byte != 0x0E && byte != 0x0F ? byte : decodeError
+        }
+
+        if state == isoRoman {
+            if byte == 0x5C {
+                return 0xA5
+            }
+
+            if byte == 0x7E {
+                return 0x203E
+            }
+
+            return byte <= 0x7F && byte != 0x0E && byte != 0x0F ? byte : decodeError
+        }
+
+        if state == isoKatakana {
+            return byte >= 0x21 && byte <= 0x5F ? 0xFF61 - 0x21 + byte : decodeError
+        }
+
+        if byte >= 0x21 && byte <= 0x7E {
+            first = byte
+            state = isoTrailingByte
+            return decodeContinue
+        }
+
+        return decodeError
+    }
+
+    mutating fn shiftJis(_ byte: Int) -> Int {
+        if byte < 0 {
+            return ended()
+        }
+
+        if first != 0 {
+            let leading = first
+            first = 0
+            if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFC) {
+                let pointer = (leading - (leading < 0xA0 ? 0x81 : 0xC1)) * 188 + byte - (byte < 0x7F ? 0x40 : 0x41)
+                if pointer >= 8836 && pointer <= 10715 {
+                    // Windows' end-user-defined characters, in the Private Use Area.
+                    return 0xE000 - 8836 + pointer
+                }
+
+                let code = lookUp(pointer, shiftJisKind)
+                if code != 0 {
+                    return code
+                }
+            }
+
+            return unmapped(byte)
+        }
+
+        if byte <= 0x80 {
+            return byte
+        }
+
+        if byte >= 0xA1 && byte <= 0xDF {
+            return 0xFF61 - 0xA1 + byte
+        }
+
+        if (byte >= 0x81 && byte <= 0x9F) || (byte >= 0xE0 && byte <= 0xFC) {
+            first = byte
+            return decodeContinue
+        }
+
+        return decodeError
+    }
+
+    mutating fn eucKr(_ byte: Int) -> Int {
+        if byte < 0 {
+            return ended()
+        }
+
+        if first != 0 {
+            let leading = first
+            first = 0
+            if byte >= 0x41 && byte <= 0xFE {
+                let code = lookUp((leading - 0x81) * 190 + byte - 0x41, eucKrKind)
+                if code != 0 {
+                    return code
+                }
+            }
+
+            return unmapped(byte)
+        }
+
+        if byte >= 0x81 && byte <= 0xFE {
+            first = byte
+            return decodeContinue
+        }
+
+        return byte < 0x80 ? byte : decodeError
+    }
+}
+
+// What a decoder's step gives that is not a code point.
+const decodeContinue = -1
+const decodeError = -2
+const decodeFinished = -3
+
+// The kinds of decoder and encoder of the Standard; GBK's decoder is
+// gb18030's.
+const singleByteKind = 0
+const gb18030Kind = 1
+const big5Kind = 2
+const eucJpKind = 3
+const iso2022JpKind = 4
+const shiftJisKind = 5
+const eucKrKind = 6
+
+// ISO-2022-JP's decoder states.
+const isoAscii = 0
+const isoRoman = 1
+const isoKatakana = 2
+const isoLeadingByte = 3
+const isoTrailingByte = 4
+const isoEscapeStart = 5
+const isoEscape = 6
+
+/// The loop of the code page's kind of decoder. Always inlined, so that a
+/// page named where a decoder is made picks one here, and a program has
+/// that kind's index alone.
+@inline(always)
+fn codePageDecoderRun(_ page: CodePage) -> (inout CodePageDecoder, U8[:], Bool) -> String {
+    return match page {
+        case .ShiftJis      => decodeShiftJis
+        case .EucJp         => decodeEucJp
+        case .Iso2022Jp     => decodeIso2022Jp
+        case .Gbk, .Gb18030 => decodeGb18030
+        case .Big5          => decodeBig5
+        case .EucKr         => decodeEucKr
+        case _              => decodeSingleByte
+    }
+}
+
+fn decodeSingleByte(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, singleByteKind)
+}
+
+fn decodeShiftJis(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, shiftJisKind)
+}
+
+fn decodeEucJp(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, eucJpKind)
+}
+
+fn decodeIso2022Jp(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, iso2022JpKind)
+}
+
+fn decodeGb18030(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, gb18030Kind)
+}
+
+fn decodeBig5(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, big5Kind)
+}
+
+fn decodeEucKr(_ decoder: inout CodePageDecoder, _ bytes: U8[:], _ end: Bool) -> String {
+    return decoder.runKind(bytes, end, eucKrKind)
+}
+
+/// The code point of each pointer of the index the kind's decoder reads
+/// (EUC-JP's JIS X 0208; its JIS X 0212 is jis0212Codes).
+@inline(always)
+fn codePageKindCodes(_ kind: Int) -> U32[>..] {
+    if kind == gb18030Kind {
+        return gb18030Codes()
+    } else if kind == big5Kind {
+        return big5Codes()
+    } else if kind == eucKrKind {
+        return eucKrCodes()
+    }
+
+    return jis0208Codes()
+}
+
+/// The text of each pair of bytes the kind's decoder reads whole.
+@inline(always)
+fn codePageKindPairs(_ kind: Int) -> U32[>..] {
+    if kind == shiftJisKind {
+        return shiftJisPairs()
+    } else if kind == eucJpKind {
+        return eucJpPairs()
+    } else if kind == gb18030Kind {
+        return gb18030Pairs()
+    } else if kind == big5Kind {
+        return big5Pairs()
+    }
+
+    return eucKrPairs()
+}
+
+/// Room for the text of the bytes: what it takes when each byte past ASCII
+/// is a single-byte code page's character of two bytes of UTF-8, or begins
+/// or ends a pair of bytes that is one of three, the usual case; a text of
+/// more (a half-width katakana, three from one byte; a character past
+/// U+FFFF; an error) grows as it must. A pair of two bytes past ASCII is
+/// counted as each one and a half; a pair whose second is ASCII, as one and
+/// a half for the first, which comes before a byte below 0x80, and one. The
+/// last of eight bytes read at once is taken to come before ASCII, which
+/// may count half a byte more for each eight.
+@inline(always)
+fn decodedCapacity(_ bytes: U8[:], _ kind: Int) -> Int {
+    let count = bytes.count
+    var high = 0
+    var beforeAscii = 0
+    var i = 0
+    while i + 8 <= count {
+        let word = bytes.readU64(at: i, endian: .Little)
+        let marks = word & 0x8080_8080_8080_8080
+        if marks != 0 {
+            high = high &+ marks.popCount
+            beforeAscii = beforeAscii &+ (marks & ~(word >> 8)).popCount
+        }
+
+        i = i &+ 8
+    }
+
+    while i < count {
+        let byte = Int(bytes[i])
+        if byte >= 0x80 {
+            high += 1
+            if i + 1 < count && bytes[i + 1] < 0x80 {
+                beforeAscii += 1
+            }
+        }
+
+        i += 1
+    }
+
+    if kind == singleByteKind {
+        return count + high + 4
+    }
+
+    return count + (high + beforeAscii + 1) / 2 + 4
+}

@@ -2,8 +2,8 @@ module Main
 
 // src/Sable.Driver/Packages/ManifestEvaluator.cs: a manifest written in
 // Sable — 'package.sb' or 'workspace.sb' (docs/05 §5.2) — evaluated to
-// canonical TOML, which 'Manifest' then reads as it reads 'sable.toml'; and
-// ManifestFiles, where a package's manifest is.
+// canonical TOML, which 'Manifest' then reads; and ManifestFiles, where a
+// package's manifest is.
 //
 // The file is checked against the rules that keep a manifest data
 // (§5.2.4): it imports nothing but 'Sable.Build', has no conditional
@@ -89,8 +89,8 @@ struct ManifestEvaluator {
 
     static fn evaluateUncached(_ path: String, _ text: String) throws(PackageError) -> String {
         let (value, type) = ManifestEvaluator.declared(path)
-        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set<String>(["DEBUG"]))
-        let tree = SourceFile(path.replacing("\\", with: "/"), ParsedFile.parse(text, options))
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set(["DEBUG"]))
+        let tree = SourceFile(path.replacing("\\", with: "/"), .parse(text, options))
         var errors: ManifestError[>..] = []
         for diagnostic in tree.diagnostics {
             if diagnostic.severity == .Error {
@@ -99,17 +99,18 @@ struct ManifestEvaluator {
         }
 
         if !errors.isEmpty {
-            throw PackageError.manifest(errors)
+            throw .manifest(errors)
         }
 
         ManifestEvaluator.checkShape(tree, value, type, &errors, path)
+        ManifestEvaluator.checkLints(tree, &errors, path)
         if !errors.isEmpty {
-            throw PackageError.manifest(errors)
+            throw .manifest(errors)
         }
 
         // Beside the manifest, so in its module (Compilation.isManifestFile).
         let driverPath = Path.join(Path.directory(NativeBuild.fullPath(path)), "<manifest>.sb").replacing("\\", with: "/")
-        let driver = SourceFile(driverPath, ParsedFile.parse("import Sable.Build\n\nfn main() {\n    print(renderManifest(\(value)))\n}\n", options))
+        let driver = SourceFile(driverPath, .parse("import Sable.Build\n\nfn main() {\n    print(renderManifest(\(value)))\n}\n", options))
         let program: SourceFile[>..] = [driver, tree]
         var files = program
         files.append(contentsOf: Library.forProgram(program, options))
@@ -142,12 +143,12 @@ struct ManifestEvaluator {
                 }
             }
 
-            throw PackageError.manifest(distinct)
+            throw .manifest(distinct)
         }
 
         ManifestEvaluator.checkEffects(compilation, tree, &errors, path)
         if !errors.isEmpty {
-            throw PackageError.manifest(errors)
+            throw .manifest(errors)
         }
 
         let (silModule, lowering) = SilGen.lowerByFile(compilation, onDemand: { file in
@@ -162,12 +163,12 @@ struct ManifestEvaluator {
         }
 
         if !errors.isEmpty {
-            throw PackageError.manifest(errors)
+            throw .manifest(errors)
         }
 
         let problems = SilVerifier.verify(silModule)
         if !problems.isEmpty {
-            throw PackageError.manifest([ManifestError(file: path, line: 1, key: "internal", message: "SIL verification failed: \(problems[0])")])
+            throw .manifest([ManifestError(file: path, line: 1, key: "internal", message: "SIL verification failed: \(problems[0])")])
         }
 
         let interpreter = SilInterpreter(silModule, ManifestEvaluator.stepLimit)
@@ -177,7 +178,7 @@ struct ManifestEvaluator {
             let reason = error.message.contains("step limit")
                 ? "evaluating it took more than \(SourceGenerators.grouped(ManifestEvaluator.stepLimit)) steps: a manifest is data, and should be quick to compute"
                 : "evaluating it trapped: \(error.message)"
-            throw PackageError.manifest([ManifestError(file: path, line: declaration, key: value, message: reason)])
+            throw .manifest([ManifestError(file: path, line: declaration, key: value, message: reason)])
         }
 
         var output = interpreter.output.build()
@@ -301,6 +302,40 @@ struct ManifestEvaluator {
         return none
     }
 
+    /// That each lint a `lints:` dictionary names is one the compiler
+    /// knows, at a level there is, at the line it is written on: the names
+    /// and levels written as literals (a computed one is checked once
+    /// evaluated, at the manifest's first line).
+    static fn checkLints(_ tree: SourceFile, _ errors: inout ManifestError[>..], _ path: String) {
+        let text = tree.text
+        for node in tree.root.descendantNodes() {
+            guard let field = FieldInitializerSyntax.cast(node), field.nameToken.text == "lints", let expression = field.expression, let dictionary = DictionaryExpressionSyntax.cast(expression.node) else {
+                continue
+            }
+
+            for entry in dictionary.entries {
+                let line = ManifestEvaluator.lineOf(text, entry.node.span.start)
+                if let name = ManifestEvaluator.textOf(entry.key), !ManifestLints.names.contains(name) {
+                    errors.append(ManifestError(file: path, line: line, key: "lints", message: ManifestLints.unknown(name)))
+                } else if let name = ManifestEvaluator.textOf(entry.key), let level = ManifestEvaluator.textOf(entry.value), ManifestLints.level(level) == none {
+                    errors.append(ManifestError(file: path, line: line, key: "lints", message: ManifestLints.notALevel(name, level)))
+                }
+            }
+        }
+    }
+
+    /// The text of a string literal; none for any other expression.
+    static fn textOf(_ expression: ExpressionSyntax) -> String? {
+        guard let literal = LiteralExpressionSyntax.cast(expression.node), let value = literal.token.green.value else {
+            return none
+        }
+
+        match value {
+            case .Text(let text) => return text
+            default              => return none
+        }
+    }
+
     static fn checkShape(_ tree: SourceFile, _ value: String, _ type: String, _ errors: inout ManifestError[>..], _ path: String) {
         guard let unit = CompilationUnitSyntax.cast(tree.root) else {
             return
@@ -339,12 +374,10 @@ struct ManifestEvaluator {
 }
 
 /// Where a package's manifest is (docs/05 §5.2): 'package.sb' and, at a
-/// workspace root, 'workspace.sb' — Sable, evaluated — or 'sable.toml', the
-/// canonical form they evaluate to, read as it is.
+/// workspace root, 'workspace.sb', both Sable, evaluated.
 struct ManifestFiles {
     static var packageFile: String => "package.sb"
     static var workspaceFile: String => "workspace.sb"
-    static var tomlFile: String => "sable.toml"
 
     /// Whether the directory has the file under exactly that name: where
     /// names ignore case, a source file 'Package.sb' is no manifest.
@@ -362,26 +395,19 @@ struct ManifestFiles {
 
     /// Whether the directory has a manifest of either kind.
     static fn exists(_ directory: String) -> Bool {
-        return ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile) || ManifestFiles.has(directory, ManifestFiles.tomlFile)
+        return ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile)
     }
 
-    /// The file a person edits: 'package.sb', else 'workspace.sb', else
-    /// 'sable.toml'.
+    /// The file a person edits: 'package.sb', else 'workspace.sb'.
     static fn pathIn(_ directory: String) -> String {
-        for name in [ManifestFiles.packageFile, ManifestFiles.workspaceFile] {
-            if ManifestFiles.has(directory, name) {
-                return Path.join(directory, name)
-            }
-        }
-
-        return Path.join(directory, ManifestFiles.tomlFile)
+        return Path.join(directory, ManifestFiles.has(directory, ManifestFiles.workspaceFile) && !ManifestFiles.has(directory, ManifestFiles.packageFile) ? ManifestFiles.workspaceFile : ManifestFiles.packageFile)
     }
 
     /// Every manifest file in the directory, in a fixed order: what a cache
     /// of anything built from them hashes.
     static fn text(_ directory: String) -> String {
         let text = TextBuilder()
-        for name in [ManifestFiles.packageFile, ManifestFiles.workspaceFile, ManifestFiles.tomlFile] {
+        for name in [ManifestFiles.packageFile, ManifestFiles.workspaceFile] {
             let path = Path.join(directory, name)
             if File.exists(path) {
                 text.append(name)
@@ -394,43 +420,16 @@ struct ManifestFiles {
         return text.build()
     }
 
-    /// The workspace a member's settings come from: the nearest manifest
-    /// above whose [workspace] lists the directory as a member, or none.
-    static fn workspaceAbove(_ directory: String) throws(PackageError) -> WorkspaceInheritance? {
-        var parent = Path.directory(directory)
-        var previous = directory
-        while parent != previous {
-            if ManifestFiles.exists(parent) {
-                if let workspace = (try ManifestFiles.load(parent)).workspace, Workspace.memberDirectories(parent, workspace).contains(directory) {
-                    return WorkspaceInheritance(directory: parent, file: ManifestFiles.pathIn(parent), workspace: workspace)
-                }
-            }
-
-            previous = parent
-            parent = Path.directory(parent)
-        }
-
-        return none
-    }
-
-    /// The manifest of the package or workspace in 'directory'; or why it is
-    /// not valid, or the directory has both kinds.
+    /// The manifest of the package or workspace in 'directory', a package
+    /// and its workspace in one directory one manifest of both; or why it
+    /// is not valid.
     static fn load(_ given: String) throws(PackageError) -> Manifest {
         let directory = NativeBuild.fullPath(given)
-        let hasSable = ManifestFiles.has(directory, ManifestFiles.packageFile) || ManifestFiles.has(directory, ManifestFiles.workspaceFile)
-        let toml = Path.join(directory, ManifestFiles.tomlFile)
-        if hasSable && ManifestFiles.has(directory, ManifestFiles.tomlFile) {
-            let one = ManifestFiles.has(directory, ManifestFiles.packageFile) ? ManifestFiles.packageFile : ManifestFiles.workspaceFile
-            throw PackageError.manifest([ManifestError(file: toml, line: 1, key: "manifest", message: "'\(directory)' has both \(one) and \(ManifestFiles.tomlFile); a package has one manifest, so delete one")])
+        let source = ManifestFiles.pathIn(directory)
+        if !ManifestFiles.exists(directory) {
+            throw .manifest([ManifestError(file: source, line: 1, key: "manifest", message: "there is no \(ManifestFiles.packageFile) or \(ManifestFiles.workspaceFile) in '\(directory)'")])
         }
 
-        if !hasSable {
-            let written = Library.source(toml)
-            let inheritance = Manifest.usesInheritance(written) ? try ManifestFiles.workspaceAbove(directory) : none
-            return try Manifest.parse(written, toml, inheritance)
-        }
-
-        // A package and its workspace in one directory: one manifest of both.
         let text = TextBuilder()
         if ManifestFiles.has(directory, ManifestFiles.packageFile) {
             text.append(try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.packageFile)))
@@ -441,13 +440,12 @@ struct ManifestFiles {
             text.append(try ManifestEvaluator.evaluate(Path.join(directory, ManifestFiles.workspaceFile)))
         }
 
-        let source = ManifestFiles.pathIn(directory)
         do {
             return (try Manifest.parse(text.build(), source)).relocated(source)
         } catch {
             // A value the reader refuses (a version that is not semver, a
             // feature naming nothing) is the manifest's error, not the TOML's.
-            throw PackageError.manifest(error.errors.map { ManifestError(file: source, line: 1, key: $0.key, message: $0.message) })
+            throw .manifest(error.errors.map { ManifestError(file: source, line: 1, key: $0.key, message: $0.message) })
         }
     }
 }

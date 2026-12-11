@@ -25,3 +25,192 @@ with open("inner.out", "w", encoding="utf-8", newline="\n") as f:
     f.write(case + "passes\n" + "//--- $ {python} -I -c print(1)\n" + "before\n")
     f.write(case + "fails-with-nothing\n" + "kept, as it was\n")
     f.write(case + "fails-with-what-it-printed\n" + "kept too\n")
+//=== a-view-of-a-file-shows-the-file-and-not-the-output
+//@ run: --version
+//@ no-file
+//@ view: file notes/a.txt missing.txt
+// 'view: file <path>...': files of the case's directory as the command left
+// them, each headed when there are several, one not there said to be so;
+// the command's own output (the version) is not shown (#687).
+//--- notes/a.txt
+first line
+second line
+//=== a-view-of-files-lists-them-sorted-with-slashes
+//@ run: --version
+//@ no-file
+//@ view: files . *.txt
+// 'view: files <dir> [<glob>...]': the files under a directory, by their
+// paths from it with '/', sorted; with globs, those they match.
+//--- b.txt
+//--- a/c.txt
+//--- a/d.log
+//=== steps-show-the-files-a-command-wrote-or-left
+//@ steps
+// The steps 'file' and 'files', through a view after '|' or the case's;
+// a file or a directory not there is said to be absent.
+$ {python} -I write.py | -
+file out/a.txt
+file out/a.txt out/sub/b.txt gone.txt
+file out/a.txt | grep -c line
+files out
+files out sub/*
+delete out/sub
+files out
+delete out
+files out
+//--- write.py
+import os
+os.makedirs("out/sub")
+with open("out/a.txt", "w", encoding="utf-8", newline="\n") as f:
+    f.write("a line\nanother line\nthe end\n")
+with open("out/sub/b.txt", "w", encoding="utf-8", newline="\n") as f:
+    f.write("b\n")
+with open("out/c.log", "w", encoding="utf-8", newline="\n") as f:
+    f.write("c\n")
+//=== a-program-in-the-background-is-sent-input-and-waited-for
+//@ steps
+//@ timeout: 120
+// 'start', 'send', 'wait' and 'end': a server on loopback says the port the
+// system chose; 'wait' takes the line, its named group is '{port}' in the
+// steps after it and in the output wherever the port is said; '{<name>.pid}'
+// is the program's process id; 'end' closes its input, waits for it, and
+// shows what no 'wait' took and its exit status.
+start server $ {python} -I -u server.py
+wait server ^listening on (?P<port>\d+)$
+send server "hello\n"
+wait server ^told hello$
+$ {python} -I -c "import socket; s = socket.create_connection(('127.0.0.1', {port})); s.sendall(b'over {port}'); s.close(); print('sent to', {port})"
+wait server ^received
+$ {python} -I -c "print({server.pid} > 0)"
+end server
+//--- server.py
+import socket
+import sys
+
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(1)
+print("listening on", server.getsockname()[1])
+print("told", sys.stdin.readline().strip())
+connection, _ = server.accept()
+with connection, connection.makefile("rb") as stream:
+    print("received", stream.read().decode())
+print("a line no wait takes")
+sys.stdin.read()
+print("its input closed")
+sys.exit(3)
+//=== a-program-in-the-background-is-sent-an-interrupt
+//@ steps
+//@ timeout: 120
+// 'signal <name> INT': on Windows, Ctrl+C on the program's own console.
+start p $ {python} -I -u stopped.py
+wait p ^ready$
+signal p INT
+end p
+//--- stopped.py
+import signal
+import sys
+import time
+
+
+def stop(number, frame):
+    print("stopped by", signal.Signals(number).name)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, stop)
+print("ready")
+while True:
+    time.sleep(0.05)
+//=== a-program-in-the-background-is-sent-a-term-signal
+//@ steps
+//@ timeout: 120
+// 'signal <name> TERM', which means nothing on Windows: skipped there.
+start p $ {python} -I -u stopped.py
+wait p ^ready$
+signal p TERM
+end p
+//--- stopped.py
+import signal
+import sys
+import time
+
+
+def stop(number, frame):
+    print("stopped by", signal.Signals(number).name)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, stop)
+print("ready")
+while True:
+    time.sleep(0.05)
+//=== a-program-that-prints-nothing-is-waited-for-by-a-file
+//@ steps
+//@ timeout: 120
+// 'wait <name> file <path>': for a program that says nothing when it is ready.
+start p $ {python} -I -u flag.py
+send p "go\n"
+wait p file out/ready.flag
+end p
+//--- flag.py
+import os
+import sys
+
+sys.stdin.readline()
+os.makedirs("out")
+open("out/ready.flag", "w").close()
+sys.stdin.read()
+print("ended")
+//=== a-killed-program-is-gone
+//@ steps
+//@ timeout: 120
+// 'kill <name>' ends it at once and shows nothing; its id is still '{<name>.pid}'.
+start forever $ {python} -I -u -c "import time; print('up'); time.sleep(600)"
+wait forever ^up$
+kill forever
+$ {python} -I gone.py {forever.pid}
+//--- gone.py
+import os
+import sys
+
+pid = int(sys.argv[1])
+if os.name == "nt":
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32")
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    code = ctypes.c_ulong()
+    alive = bool(handle) and kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259  # STILL_ACTIVE
+else:
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+print("still running" if alive else "gone")
+//=== a-command-is-run-again-until-its-output-matches
+//@ steps
+// 'until <regex> -- <command>': run again until its output matches, then
+// shown once; here a count that reaches 3 on the third run.
+until ^3$ -- $ {python} -I count.py
+file count
+//--- count.py
+import os
+
+n = int(open("count").read()) + 1 if os.path.exists("count") else 1
+with open("count", "w") as f:
+    f.write(str(n))
+print(n)
+//=== a-program-left-running-fails-the-case-and-is-killed
+//@ steps
+//@ timeout: 600
+// A program the steps neither end nor kill fails the case, and is killed:
+// the inner run ends at once, not when the program would.
+$ {python} -I make.py
+$ {python} -I {root}/tools/compiler-tests.py --sable {sable} --jobs 1 {case}/inner.sb | grep still running|^\d+ passed|Traceback|Error
+//--- make.py
+case = "//" + "=== "
+directive = "//" + "@ "
+with open("inner.sb", "w", encoding="utf-8", newline="\n") as f:
+    f.write(case + "left-running\n" + directive + "steps\n"
+            + "start p $ {python} -I -u -c \"import time; print('up'); time.sleep(600)\"\n" + "wait p ^up$\n")

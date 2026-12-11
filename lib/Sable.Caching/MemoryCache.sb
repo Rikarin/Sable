@@ -97,7 +97,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         unsafe {
-            locks = RawPtr<Int>.allocate(count: parts)
+            locks = RawPtr.allocate(count: parts)
             heads = NativeMemory.allocate(byteCount: parts * headBytes, alignment: 128).address
             RawPtr<Int>(address: heads).initialize(repeating: 0, count: parts * headBytes / 8)
             counts = NativeMemory.allocate(byteCount: stripes * 128, alignment: 128).address
@@ -162,7 +162,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         // Pinned, the table and the node found stay while they are read,
         // whatever a writer takes out meanwhile.
         Runtime.epochPin()
-        let node = CacheStore<Key, Value>.lookup(Int.atomicLoad(head + headTable * 8, acquiring), key, hash)
+        let node = CacheStore<Key, Value>.lookup(.atomicLoad(head + headTable * 8, acquiring), key, hash)
         if node != 0 {
             if CacheStore<Key, Value>.isExpired(node, time) {
                 stale = true
@@ -176,7 +176,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         var gone: Evicted<Key, Value>[>..] = []
         if stale {
             // What has expired goes, under the lock, unless it was set again.
-            let (again, taken) = withShard(i) { (held: inout CacheStore<Key, Value>) -> (Value?, Evicted<Key, Value>[>..]) in
+            let (again, taken) = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 let value = held.read(key, time)
                 return (value, held.taken())
             }
@@ -215,7 +215,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         Runtime.share(key)
         Runtime.share(value)
-        let gone = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> Evicted<Key, Value>[>..] in
+        let gone = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
             held.set(key, value, entry, time)
             return held.taken()
         }
@@ -226,7 +226,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Takes the key's entry out: its value, if it had one.
     @discardable
     public fn remove(_ key: Key) -> Value? {
-        let (value, gone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Evicted<Key, Value>[>..]) in
+        let (value, gone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
             let value = held.remove(key)
             return (value, held.taken())
         }
@@ -242,14 +242,14 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let hash = key.hashValue
         let i = part(hash)
         Runtime.epochPin()
-        let node = CacheStore<Key, Value>.lookup(Int.atomicLoad(heads + i * headBytes + headTable * 8, acquiring), key, hash)
+        let node = CacheStore<Key, Value>.lookup(.atomicLoad(heads + i * headBytes + headTable * 8, acquiring), key, hash)
         let stale = node != 0 && CacheStore<Key, Value>.isExpired(node, time)
         Runtime.epochUnpin()
         if !stale {
             return node != 0
         }
 
-        let (found, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) -> (Bool, Evicted<Key, Value>[>..]) in
+        let (found, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
             let found = held.find(key, time) != 0
             return (found, held.taken())
         }
@@ -267,7 +267,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// let cache = MemoryCache<Int, String>()
     /// let made = Atomic(0)
     /// let first = try! await cache.getOrCreate(1) {
-    ///     _ = made.add(1)
+    ///     made.add(1)
     ///     return "one"
     /// }
     /// let again = try! await cache.getOrCreate(1) { "uno" }
@@ -282,7 +282,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let (found, flight, isOwn) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> (Value?, Promise<Value, any Error>, Bool) in
             let node = held.find(key, time)
             if node != 0 {
-                return (CacheStore<Key, Value>.valueOf(node), Promise<Value, any Error>(), false)
+                return (CacheStore<Key, Value>.valueOf(node), Promise(), false)
             }
 
             if let flight = held.flights[key] {
@@ -308,18 +308,18 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             let made = try await make()
             set(key, made, options: options)
             landed(key)
-            _ = flight.succeed(made)
+            flight.succeed(made)
             return made
         } catch {
             landed(key)
-            _ = flight.fail(error)
+            flight.fail(error)
             throw error
         }
     }
 
     fn landed(_ key: Key) {
-        withShard(shard(key)) { (held: inout CacheStore<Key, Value>) -> Void in
-            _ = held.flights.remove(key)
+        withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            held.flights.remove(key)
             held.changed = true
         }
     }
@@ -335,7 +335,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         get {
             var all = CacheStatistics()
             for i in 0...mask {
-                let part = withShard(i) { (held: inout CacheStore<Key, Value>) -> CacheStatistics in held.statistics }
+                let part = withShard(i) { (held: inout CacheStore<Key, Value>) in held.statistics }
                 all.evictions += part.evictions
                 all.count += part.count
                 all.size += part.size
@@ -356,7 +356,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         var removed = 0
         for i in 0...mask {
-            let (part, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) -> (Int, Evicted<Key, Value>[>..]) in
+            let (part, gone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 let part = held.removeExpired(time)
                 return (part, held.taken())
             }
@@ -371,7 +371,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Lets go of every entry.
     public fn clear() {
         for i in 0...mask {
-            let gone = withShard(i) { (held: inout CacheStore<Key, Value>) -> Evicted<Key, Value>[>..] in
+            let gone = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 held.clear()
                 return held.taken()
             }
@@ -392,7 +392,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
     // The part a lock guards, in the room before it, on its cache line.
     static fn shard(_ lock: Int) -> RawPtr<CacheShard<Key, Value>> {
-        return RawPtr<CacheShard<Key, Value>>(address: lock - Runtime.lockRoom)
+        return RawPtr(address: lock - Runtime.lockRoom)
     }
 
     // The closure's result for a part's store, its lock held. The part is
@@ -418,7 +418,7 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
 
     // How long after it was made it is now; zero while nothing has expired.
     fn time() -> Duration {
-        return timed.load(ordering: .Relaxed) ? now() : Duration.zero
+        return timed.load(ordering: .Relaxed) ? now() : .zero
     }
 
     fn tell(_ gone: Evicted<Key, Value>[>..]) {

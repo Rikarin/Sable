@@ -69,10 +69,10 @@ public struct AsyncLowering {
     static var stateField: Int => 2
 
     /// What a resume function is: given its frame, it says whether its function has finished.
-    public static var resumeType: FunctionType => FunctionType([SilType.object], SilType.bool)
+    public static var resumeType: FunctionType => FunctionType([.object], .bool)
 
     /// What a drop function is: given a frame suspended part-way, it destroys what the frame holds.
-    public static var dropType: FunctionType => FunctionType([SilType.object], SilType.unit)
+    public static var dropType: FunctionType => FunctionType([.object], .unit)
 
     static fn isAsyncCallee(_ callee: SilValue) -> Bool {
         if let function = callee.type as? FunctionType {
@@ -147,7 +147,7 @@ final class AsyncLowerer {
     var heads: Dictionary<String, ClassType> = [:]
 
     /// The resume functions made: their calls are already polls.
-    var resumes: Set<SilFunction> = Set<SilFunction>()
+    var resumes: Set<SilFunction> = Set()
 
     /// For the function being split, the owned values live at each place it may suspend.
     var ownedAt: Dictionary<SilInstruction, SilValue[>..]> = [:]
@@ -175,8 +175,8 @@ final class AsyncLowerer {
         made.isCoroutineFrame = true
         made.fields.append((name: "$resume", type: AsyncLowering.resumeType as SilType))
         made.fields.append((name: "$drop", type: AsyncLowering.dropType as SilType))
-        made.fields.append((name: "$state", type: SilType.int))
-        if result != SilType.unit {
+        made.fields.append((name: "$state", type: .int))
+        if result != .unit {
             made.fields.append((name: "$result", type: result))
         }
 
@@ -203,7 +203,8 @@ final class AsyncLowerer {
 
     /// Whether an object promoted to the stack is gone before the function
     /// can suspend: it, and whatever is made of it (a field's address, a
-    /// closure of it as its context, a copy, a cast), stored nowhere — not
+    /// closure of it as its context, a copy, a cast, an optional, a struct or
+    /// a tuple holding it, and what is taken out of those), stored nowhere — not
     /// in a slot, which is the frame's — passed on by no branch, and with no
     /// suspension on any way from it to a use. Its uses may be in other
     /// blocks: a closure called by a try_apply is let go where the call goes
@@ -214,14 +215,16 @@ final class AsyncLowerer {
         let function = block.function
         let start = block.instructions.firstIndex(where: { $0 === alloc }) ?? -1
         var held = Set<SilValue>()
-        _ = held.insert(alloc)
+        held.insert(alloc)
         var grew = true
         while grew {
             grew = false
             for each in function.blocks {
                 for instruction in each.instructions {
                     if instruction is RefElementAddrInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst || instruction is PartialApplyInst
-                        || instruction is CopyValueInst || instruction is UncheckedRefCastInst || instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is LoadBorrowInst {
+                        || instruction is CopyValueInst || instruction is UncheckedRefCastInst || instruction is UpcastInst || instruction is OwnedUpcastInst || instruction is LoadBorrowInst
+                        || instruction is EnumInst || instruction is StructInst || instruction is TupleInst || instruction is StructExtractInst || instruction is StructTakeInst
+                        || instruction is TupleExtractInst {
                         if instruction.operands.contains(where: { held.contains($0) }) && held.insert(instruction) {
                             grew = true
                         }
@@ -296,7 +299,7 @@ final class AsyncLowerer {
     static fn reach(_ from: SilBlock[>..], _ next: (SilBlock) -> SilBlock[>..]) -> Set<SilBlock> {
         var reached = Set<SilBlock>()
         for b in from {
-            _ = reached.insert(b)
+            reached.insert(b)
         }
 
         var pending = from
@@ -323,14 +326,14 @@ final class AsyncLowerer {
 
         var convention = Set<String>()
         for function in asyncFunctions {
-            _ = convention.insert(function.name)
+            convention.insert(function.name)
         }
 
         if let unit = silModule.unit {
             let external = unit.external
             for (name, type) in external {
                 if type.isAsync {
-                    _ = convention.insert(name)
+                    convention.insert(name)
                     unit.external[name] = startType(type)
                 }
             }
@@ -376,7 +379,7 @@ final class AsyncLowerer {
                         dropRef.location = spawn.location
                         block.instructions.insert(dropRef, at: i)
                         i += 1
-                        let started = BuiltinInst("task_spawn", SilType.int, [run, resume, dropRef, context, priority, detached])
+                        let started = BuiltinInst("task_spawn", .int, [run, resume, dropRef, context, priority, detached])
                         started.block = block
                         started.location = spawn.location
                         block.instructions[i] = started
@@ -431,13 +434,13 @@ final class AsyncLowerer {
         // Reached otherwise than by name: through a value, a vtable, C.
         var escapes = Set<String>()
         for (name, _) in silModule.exports {
-            _ = escapes.insert(name)
+            escapes.insert(name)
         }
 
         for type in silModule.types {
             if let classType = type as? ClassType {
                 for m in classType.vTable {
-                    _ = escapes.insert(m.function)
+                    escapes.insert(m.function)
                 }
             }
         }
@@ -446,12 +449,12 @@ final class AsyncLowerer {
         for table in silModule.witnessTables {
             for e in table.entries {
                 if let function = e.function {
-                    _ = escapes.insert(function)
+                    escapes.insert(function)
                 }
             }
 
             for accessor in table.accessors {
-                _ = escapes.insert(accessor)
+                escapes.insert(accessor)
             }
         }
 
@@ -460,7 +463,7 @@ final class AsyncLowerer {
                 for instruction in block.instructions {
                     for i in 0..<instruction.operands.count {
                         if let reference = instruction.operands[i] as? FunctionRefInst, !(i == 0 && (instruction is ApplyInst || instruction is TryApplyInst)) {
-                            _ = escapes.insert(reference.function)
+                            escapes.insert(reference.function)
                         }
                     }
                 }
@@ -579,35 +582,35 @@ final class AsyncLowerer {
         let frame = start.append(ApplyInst(start.append(FunctionRefInst(main.name, startType(main.type))), frameHead))
         _ = start.append(BranchInst(poll))
         let resume = poll.append(LoadInst(poll.append(RefElementAddrInst(frame, AsyncLowering.resumeField)), .Trivial))
-        let finished = poll.append(ApplyInst(resume, SilType.bool, [frame]))
+        let finished = poll.append(ApplyInst(resume, .bool, [frame]))
         _ = poll.append(CondBranchInst(finished, done, [], wait, []))
-        _ = wait.append(BuiltinInst("task_run_until_main", SilType.unit))
+        _ = wait.append(BuiltinInst("task_run_until_main", .unit))
         _ = wait.append(BranchInst(poll))
         var result: SilValue? = none
-        if main.type.result != SilType.unit {
+        if main.type.result != .unit {
             result = done.append(LoadInst(done.append(RefElementAddrInst(frame, frameHead.fieldIndex("$result"))), .Trivial))
         }
 
-        _ = done.append(BuiltinInst("async_frame_free", SilType.unit, [frame]))
+        _ = done.append(BuiltinInst("async_frame_free", .unit, [frame]))
         if drained {
-            _ = done.append(BuiltinInst("task_drain", SilType.unit))
+            _ = done.append(BuiltinInst("task_drain", .unit))
         }
 
         if let deinitName = globalsDeinit {
-            _ = done.append(ApplyInst(done.append(FunctionRefInst(deinitName, FunctionType([], SilType.unit))), SilType.unit))
+            _ = done.append(ApplyInst(done.append(FunctionRefInst(deinitName, FunctionType([], .unit))), .unit))
         }
 
         _ = done.append(ReturnInst(result))
         _ = silModule.add(entry)
         silModule.entryPoint = entry.name
         if let unit = silModule.unit {
-            _ = unit.owned.insert(entry.name)
+            unit.owned.insert(entry.name)
         }
     }
 
     static fn removeInstruction(_ block: SilBlock, _ instruction: SilInstruction) {
         if let index = block.instructions.firstIndex(where: { $0 === instruction }) {
-            _ = block.instructions.remove(at: index)
+            block.instructions.remove(at: index)
         }
     }
 
@@ -629,19 +632,19 @@ final class AsyncLowerer {
 
         // The body is the resume function's; the start takes the name.
         silModule.rename(function, AsyncLowering.resumeName(name))
-        _ = resumes.insert(function)
+        resumes.insert(function)
         function.type = AsyncLowering.resumeType
         let parameterNames = function.parameterNames
         function.parameterNames = ["$frame"]
         if let unit = silModule.unit, unit.owned.contains(name) {
-            _ = unit.owned.insert(function.name)
+            unit.owned.insert(function.name)
         }
 
         let body = function.entry
         let at = body.instructions.first?.location
         let entry = SilBlock(function)
         function.blocks.insert(entry, at: 0)
-        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(SilType.object), frame))
+        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(.object), frame))
 
         fn frameField(_ fieldName: String, _ type: SilType) -> SilInstruction {
             let index = frame.fields.count
@@ -655,7 +658,7 @@ final class AsyncLowerer {
         // buffer sized at run time after the frame's fixed part, whose
         // address the field holds, read in every state.
         fn frameTail(_ fieldName: String, _ type: SilType) -> SilInstruction {
-            let address = entry.append(frameField(fieldName, SilType.address(type)))
+            let address = entry.append(frameField(fieldName, .address(type)))
             frame.tailSlots.append(frame.fields.count - 1)
             let load = LoadInst(address, .Trivial)
             load.location = at
@@ -670,7 +673,7 @@ final class AsyncLowerer {
         for i in 0..<parameters.count {
             let indirect = SilType.isIndirect(parameters[i].type)
             let fieldName = i < parameterNames.count && !AsyncLowerer.isShorthand(parameterNames[i]) ? parameterNames[i] : "$parameter\(i)"
-            let address = entry.append(frameField(fieldName, indirect ? SilType.address(parameters[i].type) : parameters[i].type))
+            let address = entry.append(frameField(fieldName, indirect ? .address(parameters[i].type) : parameters[i].type))
             parameterFields.append(frame.fields.count - 1)
             let load = LoadInst(address, .Trivial)
             load.location = at
@@ -696,7 +699,7 @@ final class AsyncLowerer {
                 if let slot = instruction as? AllocStackInst {
                     slots.append(slot)
                     if slot.unmanaged {
-                        _ = unmanaged.insert(slot)
+                        unmanaged.insert(slot)
                     }
                 }
             }
@@ -800,7 +803,7 @@ final class AsyncLowerer {
         }
 
         let otherwise = CoroutineSplit.dispatch(function, entry, state, targets, 0, at)
-        _ = otherwise.append(CondFailInst(otherwise.append(IntegerLiteralInst(SilType.bool, 1)), "a finished async function resumed"))
+        _ = otherwise.append(CondFailInst(otherwise.append(IntegerLiteralInst(.bool, 1)), "a finished async function resumed"))
         _ = otherwise.append(UnreachableInst())
 
         // What is live where it goes on, kept in the frame meanwhile.
@@ -830,11 +833,11 @@ final class AsyncLowerer {
         let made = startBlock.append(alloc)
         _ = startBlock.append(StoreInst(startBlock.append(FunctionRefInst(function.name, AsyncLowering.resumeType)), startBlock.append(RefElementAddrInst(made, AsyncLowering.resumeField)), .Init))
         _ = startBlock.append(StoreInst(startBlock.append(FunctionRefInst(AsyncLowering.dropName(name), AsyncLowering.dropType)), startBlock.append(RefElementAddrInst(made, AsyncLowering.dropField)), .Init))
-        _ = startBlock.append(StoreInst(startBlock.append(IntegerLiteralInst(SilType.int, 0)), startBlock.append(RefElementAddrInst(made, AsyncLowering.stateField)), .Init))
+        _ = startBlock.append(StoreInst(startBlock.append(IntegerLiteralInst(.int, 0)), startBlock.append(RefElementAddrInst(made, AsyncLowering.stateField)), .Init))
         for i in 0..<parameters.count {
             var argument: SilValue = startBlock.addArgument(original.parameters[i])
             if SilType.isIndirect(argument.type) {
-                argument = startBlock.append(BuiltinInst("opaque_address", SilType.address(argument.type), [argument]))
+                argument = startBlock.append(BuiltinInst("opaque_address", .address(argument.type), [argument]))
             }
 
             _ = startBlock.append(StoreInst(argument, startBlock.append(RefElementAddrInst(made, parameterFields[i])), .Init))
@@ -846,8 +849,8 @@ final class AsyncLowerer {
         _ = startBlock.append(ReturnInst(startBlock.append(UpcastInst(made, frameHead))))
         _ = silModule.add(start)
         if let owner = silModule.unit, owner.owned.contains(function.name) {
-            _ = owner.owned.insert(name)
-            _ = owner.owned.insert(AsyncLowering.dropName(name))
+            owner.owned.insert(name)
+            owner.owned.insert(AsyncLowering.dropName(name))
         }
     }
 
@@ -873,7 +876,7 @@ final class AsyncLowerer {
         }
 
         let entry = dropFunction.addBlock()
-        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(SilType.object), frame))
+        let frameSelf = entry.append(UncheckedRefCastInst(entry.addArgument(.object), frame))
 
         // A field that holds the address of a buffer, or of a caller's
         // storage: what it holds is destroyed there.
@@ -895,8 +898,8 @@ final class AsyncLowerer {
             if let callee = suspension.callee, let calleeField = spilled[callee] {
                 let calleeFrame = block.append(LoadInst(block.append(RefElementAddrInst(frameSelf, calleeField)), .Trivial))
                 let calleeDrop = block.append(LoadInst(block.append(RefElementAddrInst(calleeFrame, AsyncLowering.dropField)), .Trivial))
-                _ = block.append(ApplyInst(calleeDrop, SilType.unit, [calleeFrame]))
-                _ = block.append(BuiltinInst("async_frame_free", SilType.unit, [calleeFrame]))
+                _ = block.append(ApplyInst(calleeDrop, .unit, [calleeFrame]))
+                _ = block.append(BuiltinInst("async_frame_free", .unit, [calleeFrame]))
             }
 
             for value in suspension.owned {
@@ -1030,7 +1033,7 @@ final class AsyncLowerer {
         }
 
         AsyncLowerer.setState(block, frameSelf, state, location)
-        let one = IntegerLiteralInst(SilType.bool, 1)
+        let one = IntegerLiteralInst(.bool, 1)
         one.location = location
         let returned = ReturnInst(block.append(one))
         returned.location = location
@@ -1038,7 +1041,7 @@ final class AsyncLowerer {
     }
 
     static fn setState(_ block: SilBlock, _ frameSelf: SilValue, _ state: Int, _ location: SilLocation?) {
-        let value = IntegerLiteralInst(SilType.int, state)
+        let value = IntegerLiteralInst(.int, state)
         value.location = location
         let address = RefElementAddrInst(frameSelf, AsyncLowering.stateField)
         address.location = location
@@ -1064,7 +1067,7 @@ final class AsyncLowerer {
         }
 
         while block.instructions.count > index {
-            _ = block.instructions.removeLast()
+            block.instructions.removeLast()
         }
 
         // The suspension: the state to resume at, and 'false' returned.
@@ -1185,7 +1188,7 @@ final class AsyncLowerer {
                 _ = place(normal, BuiltinInst("async_frame_free", SilType.unit, [frame]))
                 _ = place(normal, BranchInst(tryApply.normal, normalArguments))
                 if let afterIndex = function.blocks.firstIndex(where: { $0 === after }) {
-                    _ = function.blocks.remove(at: afterIndex)
+                    function.blocks.remove(at: afterIndex)
                 }
 
                 return
@@ -1328,7 +1331,7 @@ final class AsyncLowerer {
 
         for value in order {
             let uses = users[value] ?? []
-            if value.type == SilType.unit {
+            if value.type == .unit {
                 for user in uses {
                     let unit = TupleInst(TupleType([]), [])
                     unit.location = user.location

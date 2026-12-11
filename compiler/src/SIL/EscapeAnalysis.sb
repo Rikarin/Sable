@@ -386,7 +386,7 @@ public final class PromoteToStack: SilPass {
             return false
         }
 
-        return builtin.name == "slice_of" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice" || builtin.name == "slice_reinterpret"
+        return builtin.name == "slice_of" || builtin.name == "slice_of_borrowed" || builtin.name == "array_slice" || builtin.name == "array_slice_borrowed" || builtin.name == "slice_reinterpret"
     }
 
     /// The empty array stored over a slot's (a loop's array let go as the
@@ -648,7 +648,11 @@ public final class PromoteToStack: SilPass {
         return builtin.name == "string_from_" + builtin.operands[0].type.description
     }
 
-    /// Whether an empty array stored in a slot is then filled there: appended to or given room.
+    /// Whether an empty array stored in a slot is then filled there:
+    /// appended to or given room where a path from the store comes. Not one
+    /// stored over an array once its appends are done ('xs = []' after the
+    /// loop that filled xs): the heap's empty array is no buffer, and a
+    /// header made in the frame for it would only be released as it ends.
     static fn filled(_ empty: BuiltinInst, _ uses: Uses) -> Bool {
         for user in uses.of(empty) {
             guard let store = user as? StoreInst, let slot = store.address as? AllocStackInst, store.value === empty else {
@@ -657,8 +661,47 @@ public final class PromoteToStack: SilPass {
 
             for use in uses.of(slot) {
                 if let change = use as? BuiltinInst, !change.operands.isEmpty, change.operands[0] === slot,
-                    change.name == "array_append" || change.name == "array_reserve" || change.name == "array_append_all" || change.name == "array_append_repeating" {
+                    change.name == "array_append" || change.name == "array_reserve" || change.name == "array_append_all" || change.name == "array_append_repeating",
+                    PromoteToStack.follows(change, store) {
                     return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// True when a path from 'from' reaches 'to': later in its block, or in
+    /// a block its successors reach.
+    static fn follows(_ to: SilInstruction, _ from: SilInstruction) -> Bool {
+        guard let home = from.block, let target = to.block else {
+            return true
+        }
+
+        if target === home {
+            var past = false
+            for instruction in home.instructions {
+                if instruction === to && past {
+                    return true
+                }
+
+                if instruction === from {
+                    past = true
+                }
+            }
+        }
+
+        var seen = Set<SilBlock>()
+        var pending = home.successors
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === target {
+                return true
+            }
+
+            if seen.insert(next) {
+                for successor in next.successors {
+                    pending.append(successor)
                 }
             }
         }

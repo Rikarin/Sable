@@ -1936,6 +1936,46 @@ release build, which the verifier after the passes would also catch,
 naming no pass; and the generators take 17–22 s of a cold build and 1–2 s
 of a warm one that keeps their files.
 
+#### The passes' own hot spots (11 Dec 2026)
+
+A sampling profile of a release build of `compiler/` at ffbb5d5e (a
+sampler suspending the main thread every 20 ms and walking its stack with
+dbghelp, on a `release(debug: true)` build, symbolised with
+`llvm-symbolizer`) put 18% of the compiler's own samples under
+`Uses.init`, the table of each value's users that forward-copies,
+specialise-closures, borrow-fields, take-payloads and others make again
+and again, half of it in making a set for every instruction; 7% in
+`SilBlock.successors`, an array made each time a pass asked whether one
+block branches to another; and 6% in borrow-fields' summary, which went
+over every function of a unit until a turn changed nothing. Four fixes:
+`Uses` finds an operand used twice among the few before it; specialise-
+closures makes a function's tracers (each one a `Uses`) once for all its
+calls, not twice for each call; `SilBlock.branchesTo(_:)` reads the
+terminator; and the summary is a worklist.
+
+`sable -j 4 build --release --timings` of a copy of `compiler/` at
+ffbb5d5e, cold, by the release build of ffbb5d5e and by that of these
+changes, run at the same time on a machine at full load, two rounds;
+processor time, round 1 / round 2:
+
+| | before | after |
+|---|---:|---:|
+| pass: specialise-closures | 32.7 / 27.6 s | 4.1 / 3.6 s |
+| pass: forward-copies | 34.3 / 26.2 s | 21.5 / 19.9 s |
+| pass: reuse-memory | 16.8 / 15.8 s | 8.1 / 6.8 s |
+| pass: take-payloads | 13.2 / 10.0 s | 7.8 / 6.6 s |
+| pass: borrow-fields | 6.2 / 5.3 s | 4.0 / 3.3 s |
+| passes | 336 / 281 s | 247 / 209 s |
+| the build (wall) | 895 / 617 s | 760 / 500 s |
+
+The four builds gave the same `sable.exe` and PDB, byte for byte. Peak
+memory moved between runs of the same builder by more than between the
+builders (2.6–3.4 GB before, 2.8–3.8 GB after) and is not compared. What
+is left at the top: simplify, version-loops, promote-slots (25–30 s each),
+forward-copies (it makes `Uses` again after every change), emit (60–70 s),
+and the dominators the passes work out afresh (`SilVerifier.dominators`,
+3% of the samples, from twenty places).
+
 Not measured: Linux and macOS; peak memory phase by phase (only the
 build's peak); clang's and lld's processor time phase by phase (Windows
 does not report a child's time to its parent; the tree's total is from the
@@ -2040,6 +2080,19 @@ walk of the nodes alone also no longer makes each token it passes over
 (SyntaxWalk). Six interleaved pairs of warm checks, at the same time, on a
 loaded machine: `sil checks` 55.7–66.9 s before, 52.4–59.3 s after, 2.2 to
 7.6 s less in each pair, about 5%; the diagnostics the same.
+
+The lints `unused_internal` and `redundant_types` (S3315, S3340), added
+since, took the lints back up: a warm check of `compiler/` at ffbb5d5e
+spent 59.5 s of processor time in the lints, 41.4 s of it in
+`unused_internal` (medians of three runs, 11 Dec 2026, a machine at full
+load). Two quadratic walks were most of it: each place a name is written
+was appended as `places[name]!.append(…)`, which copies the list each
+time (a dictionary's optional subscript reads the value out and sets it
+back), and `localDeclaredBy` went through every bound node of a file for
+each token it was asked about. The places are now appended with
+`[name, default: []]`, in the table, and the locals indexed by their name
+token once per file. After: `unused_internal` 26.3 s, the lints 44.8 s,
+the diagnostics the same bytes. `redundant_types` is 10–11 s of it.
 
 So a check of `compiler/` takes about two thirds of the processor time it
 did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the

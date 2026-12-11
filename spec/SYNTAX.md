@@ -1761,7 +1761,10 @@ exactly one parameter names it, as exactly `T`, taken by value or `inout`
 (the value is changed in the existential's box, first made its own), and the
 result, if it names it at all, is `T`, which is erased to the existential
 again. A `some P` parameter is a type parameter of its own (docs/03 §3.2),
-opened as one: `twice(shape)` for `fn twice(_ x: some Shape)` too. Not
+opened as one: `twice(shape)` for `fn twice(_ x: some Shape)` too. So is a
+requirement's, called through another existential or on a type parameter:
+`v.visit(shape)` for `v: any Visitor` and `fn visit(_ x: some Shape)` (or
+`<T: Shape>`) gives the witness the value's own type. Not
 opened (the callee's copy for the existential runs, so a
 requirement that takes `Self` is unreachable in it): a type parameter two
 parameters name, since the two existentials may hold different types; one

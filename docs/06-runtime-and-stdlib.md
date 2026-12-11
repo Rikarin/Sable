@@ -2544,7 +2544,14 @@ Sable code is compiled for the processor's baseline (SSE2, NEON), and a
 function marked `@vectorised` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
 well (`compiler/src/CodeGen/LlvmEmitterVectorised.sb`): its name is then a
 function that calls the widest one this processor can run, which the runtime
-has asked it once (`sable_processor_known`). Array searches, sums and
+has asked it once (`sable_processor_known`). The build for AVX2 has BMI1,
+BMI2, POPCNT, FMA and F16C with it, which the runtime asks for too: a fused
+multiply-add asked for (`SIMD.fusedMultiplyAdd`, matmul's) is one instruction
+there, where x86's baseline calls libm's `fmaf` a lane at a time, and a
+conversion to or from F16 is `vcvtps2ph`; nothing is fused that was not asked
+to be, so every build gives the same bits. What a closure made in a
+`@vectorised` function does (a loop in `withPointer`'s body) is compiled for
+each build too. Array searches, sums and
 extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
 inputs of over 240 bytes. The builds differ in one thing, the builtin
 `vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
@@ -2983,7 +2990,10 @@ A `Tensor` owns its elements and is a value, copied on write.
   3.4 ms against 12.9 ms for .NET 11 with System.Numerics.Tensors 11.0, whose
   Tensor has no matrix product (its Multiply is elementwise), so the port is
   TensorPrimitives' MultiplyAdd, a row at a time
-  (`benchmarks/library/tensor-matmul`, Apple M1 Max). OpenBLAS is on neither
+  (`benchmarks/library/tensor-matmul`, Apple M1 Max); on an Intel Raptor
+  Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorised`: x86-64's
+  baseline has no fused multiply-add, and calls libm's `fmaf` a lane at a
+  time (170 to 300 ms, `SABLE_PORTABLE=1`). OpenBLAS is on neither
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
   matrices, which is the OpenBLAS its wheel brings. Other number types
   multiply element by element.

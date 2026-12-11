@@ -24,8 +24,10 @@ extension LlvmEmitter {
 
     static var widestSuffix: String => "$avx512"
 
-    /// What the runtime's 'PROCESSOR_AVX2' (processor.c) promises.
-    static var wideFeatures: String => "+avx2,+bmi,+bmi2,+popcnt"
+    /// What the runtime's 'PROCESSOR_AVX2' (processor.c) promises: FMA and
+    /// F16C with it, so that a fused multiply-add and a conversion to or from
+    /// F16 are an instruction there. Nothing is fused that was not asked to be.
+    static var wideFeatures: String => "+avx2,+bmi,+bmi2,+popcnt,+fma,+f16c"
 
     /// What its 'PROCESSOR_AVX512' promises: those, and AVX-512's F, VL, BW
     /// and DQ.
@@ -162,6 +164,12 @@ extension LlvmEmitter {
     /// vectors passed in memory: the build would then be slower than the
     /// baseline. Only what each build reaches is copied, once for the
     /// program.
+    ///
+    /// And the code of a closure the build makes ('partial_apply' of a
+    /// function), which passes no vector: what the build does in a closure
+    /// (a loop in 'withPointer''s, say) is the build's too, and the closure
+    /// it makes calls the copy (FunctionEmitter's 'function_ref'). Its
+    /// signature is the same whoever calls it, so that it may escape.
     fn buildCopies(_ function: SilFunction) -> SilFunction[>..]? {
         var found: SilFunction[>..] = []
         var seen = Set([function.name])
@@ -170,6 +178,16 @@ extension LlvmEmitter {
             let caller = work.removeLast()
             for block in caller.blocks {
                 for instruction in block.instructions {
+                    if let partial = instruction as? PartialApplyInst, let reference = partial.function as? FunctionRefInst, let code = silModule!.find(reference.function) {
+                        let signature = LlvmEmitter.holdsVector(code.type.result) || code.type.parameters.contains(where: { LlvmEmitter.holdsVector($0) })
+                        if !code.blocks.isEmpty && !code.type.isAsync && !dispatched(code) && !signature && seen.insert(code.name) {
+                            found.append(code)
+                            work.append(code)
+                        }
+
+                        continue
+                    }
+
                     if !(instruction is ApplyInst) && !(instruction is TryApplyInst) {
                         continue
                     }

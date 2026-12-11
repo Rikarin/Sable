@@ -1,0 +1,246 @@
+module VerticalTextTests
+
+// Text down the page (#655): Font's vertical metrics (vhea, vmtx, VORG,
+// and HarfBuzz's fallbacks without them) and OpenTypeShaper's vertical
+// runs, on fonts of HarfBuzz's in-house tests (shaping/, Old MIT), whose
+// vertical cases ShapingTests runs from shaping/cases.txt. Values are as
+// Python's struct reads them from the fonts; the fonts are then patched (a
+// table cut short or told of more than it has).
+
+import DrawingSupport
+import Sable.Drawing
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+// vhea and vmtx (one long metric, then bearings), glyf outlines, no vert:
+// U+3008 and U+3009 are glyphs 1 and 2, U+FE3F and U+FE40 3 and 4.
+let rotationPath: String = drawingData("shaping/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf")
+
+// CFF outlines, VORG (880, glyph 2's 867), vmtx, and GPOS's palt and
+// vpal for U+FF38 (glyph 2).
+let cffPath: String = drawingData("shaping/4cbbc461be066fccc611dcc634af6e8cb2705537.ttf")
+
+// No vhea: 'A' and 'B' are glyphs 1 and 2.
+let plainPath: String = drawingData("shaping/f9b1dd4dcb515e757789a22cb4241107746fd3d0.ttf")
+
+// GSUB's vert under kana alone, for U+300C.
+let vertPath: String = drawingData("shaping/191826b9643e3f124d865d617ae609db6a2ce203.ttf")
+
+fn fontAt(_ path: String) -> Font => try! .load(path)
+
+/// Where the table of the tag is, and where its directory record is.
+fn tableOf(_ bytes: U8[>..], _ tag: String) -> (Int, Int) {
+    let name = tag.utf8
+    for k in 0..<Int(bytes.readU16(at: 4, endian: .Big)) {
+        let at = 12 + 16 * k
+        if bytes[at] == name[0] && bytes[at + 1] == name[1] && bytes[at + 2] == name[2] && bytes[at + 3] == name[3] {
+            return (Int(bytes.readU32(at: at + 8, endian: .Big)), at)
+        }
+    }
+
+    return require(none as (Int, Int)?, "no \(tag) table")
+}
+
+@test
+fn theVerticalHeaderIsVheasFields() {
+    let vhea = require(fontAt(rotationPath).verticalHeader)
+    expect(vhea.ascender == 1720 && vhea.descender == -328 && vhea.lineGap == 0)
+    expect(vhea.advanceHeightMax == 2564 && vhea.minTopSideBearing == -96 && vhea.minBottomSideBearing == -124)
+    expect(vhea.yMaxExtent == 2172 && vhea.caretSlopeRise == 0 && vhea.caretSlopeRun == 1 && vhea.caretOffset == 0)
+    expect(vhea.metricCount == 1)
+    expect(fontAt(plainPath).verticalHeader == none)
+    expect(fontAt(cffPath).verticalHeader?.advanceHeightMax == 3000)
+}
+
+@test
+fn vmtxGivesAdvancesAndTopBearings() {
+    let font = fontAt(rotationPath)
+    // One long metric: every glyph advances by its 2048.
+    for g in 0..<5 {
+        expect(font.verticalAdvance(of: GlyphID(U16(g))) == 2048)
+    }
+
+    expect([0, 1, 2, 3, 4].map { font.topSideBearing(of: GlyphID(U16($0))) } == [612, 19, 19, 764, 760])
+    // Past the glyphs: nothing.
+    expect(font.verticalAdvance(of: GlyphID(99)) == 0 && font.topSideBearing(of: GlyphID(99)) == 0)
+    let cff = fontAt(cffPath)
+    expect(cff.verticalAdvance(of: GlyphID(2)) == 1000 && cff.topSideBearing(of: GlyphID(1)) == 147 && cff.topSideBearing(of: GlyphID(3)) == 145)
+}
+
+@test
+fn withoutVmtxAGlyphAdvancesALinesHeight() {
+    let font = fontAt(plainPath)
+    expect(font.verticalAdvance(of: GlyphID(1)) == 2189 + 600)
+    expect(font.topSideBearing(of: GlyphID(1)) == 0)
+}
+
+@test
+fn theOriginIsTheOutlinesTopPlusItsBearing() {
+    let font = fontAt(rotationPath)
+    let one = font.verticalOrigin(of: GlyphID(1))
+    expect(one.x == 660 && one.y == 1704 + 19)
+    // An empty glyph's top is 0.
+    expect(font.verticalOrigin(of: GlyphID(0)).y == 612)
+    // Past the glyphs: the ascender.
+    let past = font.verticalOrigin(of: GlyphID(99))
+    expect(past.x == 0 && past.y == 1720)
+}
+
+@test
+fn withoutVmtxTheOutlineIsCentredInALine() {
+    // HarfBuzz's 2128 for 'A' (yMax 1468, 1468 high, a line 2789 high).
+    let font = fontAt(plainPath)
+    expect(font.verticalOrigin(of: GlyphID(1)).y == 2128)
+    expect(font.verticalOrigin(of: GlyphID(1)).x == 1309 / 2)
+}
+
+@test
+fn vorgGivesACffFontsOrigins() {
+    let font = fontAt(cffPath)
+    expect(font.verticalOrigin(of: GlyphID(2)).y == 867)
+    expect(font.verticalOrigin(of: GlyphID(1)).y == 880 && font.verticalOrigin(of: GlyphID(3)).y == 880)
+    expect(font.verticalOrigin(of: GlyphID(2)).x == 500)
+}
+
+@test
+fn aVorgOfAnotherVersionIsPassedOver() {
+    // A CFF font without it hangs its glyphs from the ascender.
+    var bytes = try! File.readBytes(cffPath)
+    let (vorg, _) = tableOf(bytes, "VORG")
+    bytes.writeU16(2, at: vorg, endian: .Big)
+    let font = try! Font(bytes)
+    expect(font.verticalOrigin(of: GlyphID(2)).y == font.metrics.ascender)
+}
+
+@test
+fn vheaTellingOfMoreMetricsThanVmtxHasIsCutShort() {
+    // Ten long metrics of a table of twelve bytes: three are read, and no
+    // bearings past them.
+    var bytes = try! File.readBytes(rotationPath)
+    let (vhea, _) = tableOf(bytes, "vhea")
+    bytes.writeU16(10, at: vhea + 34, endian: .Big)
+    let font = try! Font(bytes)
+    expect(font.verticalAdvance(of: GlyphID(1)) == 19 && font.verticalAdvance(of: GlyphID(2)) == 764)
+    // Glyph 3 has no metric of its own: the last long one's advance.
+    expect(font.verticalAdvance(of: GlyphID(3)) == 764 && font.topSideBearing(of: GlyphID(3)) == 0)
+}
+
+@test
+fn noLongMetricsIsNoVmtx() {
+    var bytes = try! File.readBytes(rotationPath)
+    let (vhea, _) = tableOf(bytes, "vhea")
+    bytes.writeU16(0, at: vhea + 34, endian: .Big)
+    let font = try! Font(bytes)
+    expect(font.verticalHeader?.metricCount == 0)
+    expect(font.topSideBearing(of: GlyphID(1)) == 0)
+    // Centred in a line 2048 high: 1704 + (2048 - 1972) / 2.
+    expect(font.verticalOrigin(of: GlyphID(1)).y == 1742)
+}
+
+@test
+fn aVheaTooShortIsNone() {
+    var bytes = try! File.readBytes(rotationPath)
+    let (_, record) = tableOf(bytes, "vhea")
+    bytes.writeU32(20, at: record + 12, endian: .Big)
+    let font = try! Font(bytes)
+    expect(font.verticalHeader == none && font.topSideBearing(of: GlyphID(1)) == 0)
+}
+
+@test
+fn verticalTextAdvancesDownAndHangsFromTheOrigin() {
+    let font = fontAt(rotationPath)
+    let glyphs = OpenTypeShaper(vertical: true).shape("\u{3009}\u{3009}", font: font)
+    // The font has no vert: U+3009 is drawn by U+FE40's glyph.
+    expect(glyphs.map { $0.glyph } == [GlyphID(4), GlyphID(4)])
+    expect(glyphs.map { $0.cluster } == [0, 3])
+    expect(glyphs.allSatisfy { $0.xAdvance == 0 && $0.yAdvance == -2048 && $0.xOffset == -1024 && $0.yOffset == -(960 + 760) })
+}
+
+@test
+fn bottomToTopTakesTheTextFromItsEndMirrored() {
+    let font = fontAt(plainPath)
+    let up = OpenTypeShaper(vertical: true).shape("AB", font: font, direction: .RightToLeft)
+    expect(up.map { $0.cluster } == [1, 0] && up.map { $0.glyph } == [GlyphID(2), GlyphID(1)])
+    expect(up[0].yAdvance == -2789 && up[0].xAdvance == 0)
+    // U+3008 mirrored to U+3009, then its vertical form, U+FE40.
+    let rotation = fontAt(rotationPath)
+    expect(OpenTypeShaper(vertical: true).shape("\u{3008}", font: rotation, direction: .RightToLeft)[0].glyph == GlyphID(4))
+}
+
+@test
+fn verticalFormsAreLeftWhereVertIsTurnedOffAndTheFontLacksThem() {
+    let font = fontAt(vertPath)
+    let c = font.glyph(for: '\u{300C}')!
+    // vert under kana is found for text of no script.
+    let found = OpenTypeShaper(vertical: true).shape("\u{300C}", font: font)
+    expect(found[0].glyph != c)
+    let off = OpenTypeShaper(features: [Feature("vert"): false], vertical: true).shape("\u{300C}", font: font)
+    expect(off[0].glyph == c)
+    // Across the page, vert is not applied.
+    expect(OpenTypeShaper().shape("\u{300C}", font: font)[0].glyph == c)
+}
+
+@test
+fn vpalMovesDownThePageAndPaltAcrossIt() {
+    let font = fontAt(cffPath)
+    let plain = OpenTypeShaper(vertical: true).shape("\u{FF38}", font: font)
+    expect(plain[0].glyph == GlyphID(2) && plain[0].yAdvance == -1000 && plain[0].xOffset == -500 && plain[0].yOffset == -867)
+    // vpal: 27 up, an advance 80 shorter.
+    let vpal = OpenTypeShaper(features: [Feature("vpal"): true], vertical: true).shape("\u{FF38}", font: font)
+    expect(vpal[0].yAdvance == -920 && vpal[0].yOffset == -840 && vpal[0].xAdvance == 0)
+    // palt down the page: its placement across, not its advance.
+    let palt = OpenTypeShaper(features: [Feature("palt"): true], vertical: true).shape("\u{FF38}", font: font)
+    expect(palt[0].xOffset == -587 && palt[0].xAdvance == 0 && palt[0].yAdvance == -1000)
+    // Across the page: palt's advance, and vpal's nothing.
+    let across = OpenTypeShaper(features: [Feature("palt"): true, Feature("vpal"): true]).shape("\u{FF38}", font: font)
+    expect(across[0].xAdvance == 827 && across[0].xOffset == -87 && across[0].yAdvance == 0 && across[0].yOffset == 27)
+}
+
+@test
+fn aSizeScalesTheVerticalPositions() {
+    let font = fontAt(cffPath)
+    let glyphs = OpenTypeShaper(size: 100, vertical: true).shape("\u{FF38}", font: font)
+    expect(glyphs[0].yAdvance == -100 && glyphs[0].xOffset == -50 && glyphs[0].yOffset == -87)
+    let rotation = fontAt(rotationPath)
+    let scaled = OpenTypeShaper(size: 1024, vertical: true).shape("\u{FE40}", font: rotation)
+    expect(scaled[0].yAdvance == -1024 && scaled[0].xOffset == -512 && scaled[0].yOffset == -(480 + 380))
+}
+
+@test
+fn theKernTableIsNotReadDownThePage() {
+    let font = sans()
+    let a = OpenTypeShaper(vertical: true).shape("AV", font: font)
+    let line = font.metrics.ascender - font.metrics.descender
+    expect(a.allSatisfy { $0.xAdvance == 0 && $0.yAdvance == -line })
+    expect(a[1].xOffset == -font.advance(of: a[1].glyph) / 2)
+}
+
+@test(arguments: [
+    "\u{0628}\u{064E}\u{0633}\u{0645}", "1\u{2044}2", "\u{0915}\u{094D}\u{0937}", "\u{1780}\u{17D2}\u{1780}", "\u{05D0}\u{05B7}",
+])
+fn aRunOfAnyShaperIsSetDownThePage(_ text: String) {
+    // Shaped by each shaper's stages, top to bottom and bottom to top:
+    // every glyph advances down, none across.
+    let font = shapingFont("df768b9c257e0c9c35786c47cae15c46571d56be.ttf")
+    for direction in [TextDirection.LeftToRight, TextDirection.RightToLeft] {
+        let glyphs = OpenTypeShaper(vertical: true).shape(text, font: font, direction: direction)
+        expect(!glyphs.isEmpty && glyphs.allSatisfy { $0.xAdvance == 0 && $0.yAdvance <= 0 })
+    }
+}
+
+@test
+fn cursiveAttachmentDownThePageMovesGlyphsAcrossIt() {
+    let font = shapingFont("c4e48b0886ef460f532fb49f00047ec92c432ec0.ttf")
+    let text = "\u{0643}\u{0645}\u{0645}\u{062B}\u{0644}"
+    let plain = OpenTypeShaper(vertical: true).shape(text, font: font)
+    let cursive = OpenTypeShaper(features: [Feature("curs"): true], vertical: true).shape(text, font: font)
+    expect(plain.count == cursive.count && cursive.allSatisfy { $0.xAdvance == 0 })
+    // The joined glyphs' advances down are their anchors', not vmtx's.
+    expect(plain.map { $0.yAdvance } != cursive.map { $0.yAdvance })
+    expect(plain.map { $0.xOffset } != cursive.map { $0.xOffset })
+}
+
+fn sans() -> Font => try! .load(drawingData("fonts/SableTestSans.ttf"))
+
+fn shapingFont(_ name: String) -> Font => try! .load(drawingData("shaping/") + name)

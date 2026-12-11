@@ -54,6 +54,20 @@ import Sable.Text
 /// Clusters are HarfBuzz's default (monotone graphemes): a mark is in its
 /// base's cluster, and a ligature in the smallest of its components'.
 ///
+/// A `vertical` shaper sets the text down the page, as HarfBuzz does: from
+/// the top (from the bottom for `.RightToLeft`, its graphemes taken from
+/// the last and mirrored), each glyph upright. Its GSUB features are those
+/// across the page less `calt`, `clig`, `liga` and `rclt` (which the Arabic
+/// shaper keeps), with `vert`, the font's vertical forms, looked for under
+/// every script where the run's language system has none; a font without
+/// `vert` draws brackets and CJK punctuation by their vertical presentation
+/// forms (U+FE10 to U+FE48) where it has them. Its GPOS features are
+/// `abvm`, `blwm`, `mark` and `mkmk`; `vkrn`, `vpal` and `vrt2` are turned
+/// on in `features`, and the `kern` table is not read. Each glyph advances
+/// down by `Font.verticalAdvance(of:)` (`yAdvance` is negative) and is
+/// drawn from the pen less its `Font.verticalOrigin(of:)` (`xOffset` half
+/// its advance across to the left, `yOffset` the origin's height down).
+///
 /// ```sable
 /// let font = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
 /// let glyphs = OpenTypeShaper().shape("AV", font: font)
@@ -67,6 +81,12 @@ import Sable.Text
 /// let rtl = OpenTypeShaper().shape("(a)", font: font, direction: .RightToLeft)
 /// assert(rtl.map { $0.cluster } == [2, 1, 0])
 /// assert(rtl[0].glyph == font.glyph(for: '(') && rtl[2].glyph == font.glyph(for: ')'))
+/// // Down the page, in a font without vmtx: each glyph a line's height
+/// // down, hung from the middle of its advance across.
+/// let down = OpenTypeShaper(vertical: true).shape("AV", font: font)
+/// let line = font.metrics.ascender - font.metrics.descender
+/// assert(down.map { $0.yAdvance } == [-line, -line] && down[0].xAdvance == 0)
+/// assert(down[0].xOffset == -font.advance(of: down[0].glyph) / 2)
 /// ```
 public struct OpenTypeShaper: Shaper, Sendable {
     /// Features turned on (true) or off (false), over the defaults.
@@ -85,25 +105,32 @@ public struct OpenTypeShaper: Shaper, Sendable {
     /// be a unit from the sum scaled.
     public var size: Int?
 
-    /// The shaper, with the features turned on or off.
-    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none, size: Int? = none) {
+    /// Whether the text is set down the page, its glyphs upright
+    /// (HarfBuzz's directions top to bottom and bottom to top).
+    public var vertical: Bool
+
+    /// The shaper, with the features turned on or off, across the page or
+    /// down it.
+    public init(features: [Feature: Bool] = [:], script: String? = none, language: String? = none, size: Int? = none, vertical: Bool = false) {
         self.features = features
         self.script = script
         self.language = language
         self.size = size
+        self.vertical = vertical
     }
 
     public fn shape(_ text: String, font: Font, direction: TextDirection?) -> ShapedGlyph[>..] {
-        if size == none && !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
+        if size == none && !vertical && !font.hasLayoutTables && (direction ?? textDirection(text)) == .LeftToRight {
             if let plain = shapePlain(text, font) {
                 return plain
             }
         }
 
         // The direction given, or the first strong character's, found as
-        // the text is read.
+        // the text is read; down the page, top to bottom unless it is
+        // given as right to left (bottom to top).
         var rightToLeft = direction == .RightToLeft
-        var strong = direction == none ? 0 : 1
+        var strong = direction == none && !vertical ? 0 : 1
 
         let layout = try? OpenTypeLayout(font)
         let gdef = layout?.gdef ?? GlyphDefinitions(LayoutBytes(font.bytes, none))
@@ -450,7 +477,12 @@ public struct OpenTypeShaper: Shaper, Sendable {
         for (n, tag) in tags.enumerated() {
             let mask = featureMask(tag, shaper)
             let joiners = flags[n]
-            for index in table.lookups(system, [tag], includingRequired: false) {
+            var found = table.lookups(system, [tag], includingRequired: false)
+            if vertical && tag == verticalFeature {
+                searchVertical(table, system, &found)
+            }
+
+            for index in found {
                 var found = false
                 for k in 0..<lookups.count {
                     if lookups[k] == index {
@@ -565,6 +597,72 @@ public struct OpenTypeShaper: Shaper, Sendable {
         return stages
     }
 
+    /// A run's GSUB stages made those of text down the page: no `ltra`,
+    /// `ltrm`, `rtla` or `rtlm`, nor the features only across it (`calt`,
+    /// `clig`, `liga` and `rclt`, which the Arabic shaper asks for of its
+    /// own), and `vert` with the last.
+    fn verticalStages(_ stages: String[>..][>..], _ shaper: Int, _ scriptTag: U32) -> String[>..][>..] {
+        let arabic = shaper == arabicShaper && !joinsAsUniversal(scriptTag)
+        var result: String[>..][>..] = []
+        for stage in stages {
+            var kept: String[>..] = []
+            for name in stage {
+                let tag = stageTag(name)
+                if tag == 0x6C747261 || tag == 0x6C74726D || tag == 0x72746C61 || tag == 0x72746C6D {
+                    continue
+                }
+
+                if !arabic && (tag == 0x63616C74 || tag == 0x636C6967 || tag == 0x6C696761 || tag == 0x72636C74) {
+                    continue
+                }
+
+                kept.append(name)
+            }
+
+            result.append(kept)
+        }
+
+        result[result.count - 1].append("vert")
+        return result
+    }
+
+    /// Whether `vert` is turned on and the font has it, in GSUB or GPOS
+    /// under any script, as HarfBuzz finds it.
+    fn hasVertical(_ layout: OpenTypeLayout?) -> Bool {
+        guard let l = layout else { return false }
+        return (features[Feature(tag: verticalFeature)] ?? true) && (l.gsub.hasFeature(verticalFeature) || l.gpos.hasFeature(verticalFeature))
+    }
+
+    /// `vert`'s lookups added to `lookups` (sorted, each once) where it is
+    /// turned on and the language system has none: those of the table's
+    /// first feature of the tag, under any script, as HarfBuzz searches
+    /// for it.
+    fn searchVertical(_ table: LayoutTable, _ system: Int, _ lookups: inout Int[>..]) {
+        if !(features[Feature(tag: verticalFeature)] ?? true) || table.hasFeature(verticalFeature, in: system) {
+            return
+        }
+
+        for index in table.featureLookups(verticalFeature) {
+            if !lookups.contains(element: index) {
+                lookups.append(index)
+            }
+        }
+
+        lookups.sort()
+    }
+
+    /// The scalars of the run drawn by their vertical presentation forms
+    /// where the font has them, for a font without `vert`, as HarfBuzz
+    /// draws them (`verticalForm`).
+    fn verticalForms(_ glyphs: inout LayoutGlyph[>..], _ gdef: GlyphDefinitions, _ font: Font) {
+        for i in 0..<glyphs.count {
+            let form = verticalForm(Int(glyphs[i].code))
+            if form != 0 && font.glyph(for: Char.fromCodePoint(value: form)!) != none {
+                glyphs[i] = remapped(glyphs[i], form, gdef, font)
+            }
+        }
+    }
+
     /// The glyphs of a run of the script shaped and appended to `result`,
     /// in the order they are drawn from the left: right to left
     /// (`rightToLeft`) or left to right. `needs` is what the text has, as
@@ -603,7 +701,15 @@ public struct OpenTypeShaper: Shaper, Sendable {
         // The run is shaped as its script is written, from its end where
         // that is right to left.
         var backward = rightToLeft
-        if native == 2 && !rightToLeft && numbersAlone(glyphs) {
+        if vertical {
+            // Down the page from the top: text bottom to top is shaped from
+            // its last grapheme, as HarfBuzz shapes it.
+            if rightToLeft {
+                reverseClusters(&glyphs)
+            }
+
+            backward = false
+        } else if native == 2 && !rightToLeft && numbersAlone(glyphs) {
             // Digits of a script written right to left, and no letter, are
             // shaped left to right as they are drawn, as HarfBuzz does.
             backward = false
@@ -616,11 +722,16 @@ public struct OpenTypeShaper: Shaper, Sendable {
             mirror(&glyphs, gdef, font)
         }
 
+        if vertical && !hasVertical(layout) {
+            verticalForms(&glyphs, gdef, font)
+        }
+
         var engine = LayoutEngine(glyphs, gdef: gdef, table: layout?.gsub ?? LayoutTable(LayoutBytes(font.bytes, none), extensionType: 7))
         // The engine's are then the only reference to them, and are changed
         // where they are.
         glyphs = []
         engine.rightToLeft = backward
+        engine.vertical = vertical
         engine.scale = LayoutScale(size: size ?? 0, units: font.metrics.unitsPerEm)
         let kernOn = features[Feature("kern")] ?? true
         var gposKern = false
@@ -649,7 +760,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 }
 
                 if staged {
-                    let stages = substitutionStages(shaper, rightToLeft, scriptTag, l.gsub, system)
+                    var stages = substitutionStages(shaper, rightToLeft, scriptTag, l.gsub, system)
+                    if vertical {
+                        stages = verticalStages(stages, shaper, scriptTag)
+                    }
+
                     var defaults: U32[>..] = []
                     for stage in stages {
                         for name in stage {
@@ -695,7 +810,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
                         }
                     }
                 } else {
-                    let lookups = l.gsub.lookups(system, wanted(["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false)
+                    var lookups = l.gsub.lookups(system, wanted(vertical ? ["ccmp", "locl", "rlig", "rand", "vert"] : ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "ltra", "ltrm", "rand"]), includingRequired: false)
+                    if vertical {
+                        searchVertical(l.gsub, system, &lookups)
+                    }
+
                     var masks: U16[>..] = []
                     if features[Feature("rand")] == none {
                         // `rand` as the shaper turns it on picks at random.
@@ -717,7 +836,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 syllabicPauses(&engine.glyphs, shaper, indic, font)
             }
 
-            engine.positions = advances(engine.glyphs, font, engine.scale)
+            engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
             if shaper == myanmarShaper || shaper == universalShaper {
                 // Myanmar's and the engine's marks are zeroed before GPOS,
                 // which may give them advances.
@@ -729,8 +848,8 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 engine.use(l.gpos)
                 let system = l.gpos.languageSystem(l.gpos.script(layoutScript(l.gpos, scriptTag)), languageTags)
                 if staged {
-                    var stage: String[>..] = rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"]
-                    stage.append(contentsOf: ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
+                    var stage: String[>..] = vertical ? [] : (rightToLeft ? ["rtla", "rtlm"] : ["ltra", "ltrm"])
+                    stage.append(contentsOf: vertical ? ["abvm", "blwm", "mark", "mkmk", "vert"] : ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"])
                     let defaults = stage.map { layoutTag($0) }
                     stage.append("*")
                     var lookups: Int[>..] = []
@@ -739,6 +858,10 @@ public struct OpenTypeShaper: Shaper, Sendable {
                     // The required feature's first, as HarfBuzz's stage 0.
                     engine.applyLookups(l.gpos.lookups(system, []))
                     engine.applyLookups(lookups, masks: masks)
+                } else if vertical {
+                    var lookups = l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "vert"]))
+                    searchVertical(l.gpos, system, &lookups)
+                    engine.applyLookups(lookups)
                 } else {
                     engine.applyLookups(l.gpos.lookups(system, wanted(["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern", "ltra", "ltrm"])))
                 }
@@ -753,10 +876,11 @@ public struct OpenTypeShaper: Shaper, Sendable {
                 syllabicPauses(&engine.glyphs, shaper, indic, font)
             }
 
-            engine.positions = advances(engine.glyphs, font, engine.scale)
+            engine.positions = vertical ? verticalAdvances(engine.glyphs, font, engine.scale) : advances(engine.glyphs, font, engine.scale)
         }
 
-        if kernOn && !gposKern && font.hasKerning {
+        // The `kern` table's pairs are across the page.
+        if kernOn && !gposKern && !vertical && font.hasKerning {
             engine.kernPairs(font)
         }
 
@@ -774,7 +898,9 @@ public struct OpenTypeShaper: Shaper, Sendable {
 
         engine.finishOffsets()
         if !positioning && placesMarks(shaper) {
-            engine.placeMarks(font, backward: backward, rightToLeft: rightToLeft)
+            // Down the page, a ligature's components are across it as its
+            // script writes them.
+            engine.placeMarks(font, backward: backward, rightToLeft: vertical ? native == 2 : rightToLeft)
         }
 
         let space = font.glyph(for: ' ')
@@ -788,7 +914,7 @@ public struct OpenTypeShaper: Shaper, Sendable {
             engine.positions.reverse()
         }
 
-        if shaper == arabicShaper {
+        if shaper == arabicShaper && !vertical {
             engine.stretch(font, rightToLeft: backward)
         }
 
@@ -1528,6 +1654,99 @@ fn advances(_ glyphs: LayoutGlyph[:], _ font: Font, _ scale: LayoutScale) -> Lay
     }
 
     return result
+}
+
+/// The tag of `vert`, the font's forms for text down the page.
+let verticalFeature: U32 = 0x76657274
+
+/// The glyphs' positions down the page: each advances down by its
+/// vertical advance and hangs from its vertical origin
+/// (`Font.verticalOrigin(of:)`), a space the font lacks drawn by the space
+/// glyph as long as its kind is.
+fn verticalAdvances(_ glyphs: LayoutGlyph[:], _ font: Font, _ scale: LayoutScale) -> LayoutPosition[>..] {
+    var result: LayoutPosition[>..] = []
+    result.reserveCapacity(glyphs.count)
+    for g in glyphs {
+        var advance = scale.scaled(-font.verticalAdvance(of: GlyphID(U16(g.glyph))))
+        if g.space != 0 {
+            advance = verticalSpace(g.space, advance, font, scale)
+        }
+
+        let (x, y) = font.verticalOrigin(g.glyph, scale)
+        result.append(LayoutPosition(xAdvance: 0, yAdvance: advance, xOffset: -x, yOffset: -y, chain: 0, attachment: 0))
+    }
+
+    return result
+}
+
+/// The advance down (negative) of a space of the kind (`spaceKind`) the
+/// font lacks, `advance` being the space glyph's, as HarfBuzz gives it.
+fn verticalSpace(_ kind: Int, _ advance: Int, _ font: Font, _ scale: LayoutScale) -> Int {
+    let em = scale.size == 0 ? font.metrics.unitsPerEm : scale.size
+    if kind <= 16 {
+        return -((em + kind / 2) / kind)
+    }
+
+    if kind == 17 {
+        return -(em * 4 / 18)
+    }
+
+    if kind == 19 || kind == 20 {
+        let characters: Char[>..] = kind == 19 ? ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] : ['.', ',']
+        for c in characters {
+            if let g = font.glyph(for: c) {
+                return scale.scaled(-font.verticalAdvance(of: g))
+            }
+        }
+    }
+
+    if kind == 21 {
+        return advance / 2
+    }
+
+    return advance
+}
+
+/// The vertical presentation form HarfBuzz draws the scalar by in text
+/// down the page, for a font without `vert` (U+FE10 to U+FE48, as its
+/// `hb_vert_char_for` has them): 0 for none.
+fn verticalForm(_ c: Int) -> Int {
+    return match c {
+        case 0x2013 => 0xFE32
+        case 0x2014 => 0xFE31
+        case 0x2025 => 0xFE30
+        case 0x2026 => 0xFE19
+        case 0x3001 => 0xFE11
+        case 0x3002 => 0xFE12
+        case 0x3008 => 0xFE3F
+        case 0x3009 => 0xFE40
+        case 0x300A => 0xFE3D
+        case 0x300B => 0xFE3E
+        case 0x300C => 0xFE41
+        case 0x300D => 0xFE42
+        case 0x300E => 0xFE43
+        case 0x300F => 0xFE44
+        case 0x3010 => 0xFE3B
+        case 0x3011 => 0xFE3C
+        case 0x3014 => 0xFE39
+        case 0x3015 => 0xFE3A
+        case 0x3016 => 0xFE17
+        case 0x3017 => 0xFE18
+        case 0xFE4F => 0xFE34
+        case 0xFF01 => 0xFE15
+        case 0xFF08 => 0xFE35
+        case 0xFF09 => 0xFE36
+        case 0xFF0C => 0xFE10
+        case 0xFF1A => 0xFE13
+        case 0xFF1B => 0xFE14
+        case 0xFF1F => 0xFE16
+        case 0xFF3B => 0xFE47
+        case 0xFF3D => 0xFE48
+        case 0xFF3F => 0xFE33
+        case 0xFF5B => 0xFE37
+        case 0xFF5D => 0xFE38
+        case _      => 0
+    }
 }
 
 /// How a space the font lacks is drawn by its space glyph, as HarfBuzz

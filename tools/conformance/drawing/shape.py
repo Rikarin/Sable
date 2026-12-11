@@ -21,14 +21,17 @@ font's values as HarfBuzz does). Given --remove-default-ignorables, the
 default ignorables the shaper draws as the space without an advance are
 deleted as hb-shape deletes them. A case is skipped, with the reason, when
 it needs what the tiers have not: a script of tier 3 not shaped yet
-(Indic, Hangul jamo...), a vertical direction, variations, AAT tables, a
+(Indic, Hangul jamo...), variations, AAT tables, a
 cluster level other than 0, context before or after the text, a font
 collection, or a glyph name of CFF's standard strings; or when its file is
 in its suite's DISABLED list, which HarfBuzz does not run either. A CFF font's case
 that needs no glyph names is shaped from a copy of the font made TrueType
 in flavour (its outlines left out and an empty glyf and loca added, in
 `--fonts` if given), since Font
-reads only TrueType outlines; shaping reads none.
+reads only TrueType outlines; shaping reads none. A case down the page
+(--direction ttb or btt) is shaped from the font itself, CFF or not: its
+glyphs hang from glyf's outlines, which the copy would empty, or a CFF
+font's from VORG or its ascender.
 
 `--pick` writes the named cases (file:line) that pass, as
 tests/lib/Sable.Drawing/shaping/cases.txt has them for ShapingTests to read
@@ -282,7 +285,7 @@ def tier_one(code):
     """Whether the character is of a script tiers 1 to 3 shape, or of none."""
     if any(low <= code <= high for low, high in TIER_TWO + TIER_THREE):
         return True
-    if code < 0x370:
+    if code < 0x370 or 0x1680 <= code <= 0x169F:
         return True
     if 0x370 <= code <= 0x52F or 0x1C80 <= code <= 0x1C8F or 0x1D00 <= code <= 0x1DFF or 0x1E00 <= code <= 0x1FFF:
         return True
@@ -356,8 +359,12 @@ def read_case(font_path, options, codes):
                 direction = "ltr"
             elif value.lower() in ("rtl", "r"):
                 direction = "rtl"
+            elif value.lower() in ("ttb", "t"):
+                direction = "ttb"
+            elif value.lower() in ("btt", "b"):
+                direction = "btt"
             else:
-                raise Skip("a vertical direction")
+                raise Skip(f"the direction {value}")
         elif key == "--script":
             if value.lower() not in SCRIPTS:
                 raise Skip("a script of a later tier")
@@ -418,11 +425,12 @@ def case_line(path, number, font, codes, features, direction, expected, want):
     """A case as ShapingTests reads it, from HarfBuzz's expected glyphs:
     where it is from, the font's file name, the code points, the features,
     then each glyph as its id and, where positions are written, where it is
-    drawn (the pen's x plus its offset, and its y offset) between spaces, a
-    bar between glyphs; and last, for a case right to left, "rtl"."""
+    drawn (the pen plus its offset, across and up) between spaces, a bar
+    between glyphs; and last, for a case right to left, "rtl", and for one
+    down the page, "ttb" or "btt"."""
     ids = {font.name(g): g for g in range(font.glyph_count)}
     glyphs = []
-    pen = 0
+    pen = pen_y = 0
     for item in expected.strip("[]").split("|"):
         item, _, advance = item.partition("+")
         name, _, at = item.partition("@")
@@ -433,12 +441,15 @@ def case_line(path, number, font, codes, features, direction, expected, want):
             if want["advances"]:
                 # Offsets from the pen, which the advances move.
                 x += pen
-                pen += int(advance.split(",")[0]) if advance else 0
+                y += pen_y
+                moves = [int(v) for v in advance.split(",")] if advance else [0]
+                pen += moves[0]
+                pen_y += moves[1] if len(moves) > 1 else 0
             glyphs.append(f"{glyph} {x} {y}")
         else:
             glyphs.append(f"{glyph}")
     hexes = ",".join(f"{c:X}" for c in codes)
-    tail = ";rtl" if direction == "rtl" else ""
+    tail = f";{direction}" if direction in ("rtl", "ttb", "btt") else ""
     return f"{path.parent.parent.name}/{path.name}:{number};{font.file};{hexes};{features};{'|'.join(glyphs)}{tail}\n"
 
 
@@ -537,7 +548,8 @@ def main(args):
             if font.cff and want["names"] and font.names is None:
                 raise Skip("CFF glyph names")
             load = font_path
-            if font.cff or "glyf" not in font.tables or "loca" not in font.tables:
+            vertical = direction in ("ttb", "btt")
+            if (font.cff and not vertical) or (not font.cff and ("glyf" not in font.tables or "loca" not in font.tables)):
                 load = made / (font_path.stem + ".ttf")
                 if not load.exists():
                     load.write_bytes(font.truetype())

@@ -40,6 +40,7 @@ python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
+python3 -I tools/conformance/text/vertical.py data/ucd
 python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
 python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
 python3 -I tools/conformance/text/html.py fetch data/whatwg-html
@@ -495,15 +496,21 @@ without a shell, asks `shapeanswer.sb` to shape the case with
 from the script, and writes its glyphs as hb-shape does (names from `post`,
 clusters as code point indices, offsets and advances at the font size) to
 compare. What the shaper does not do is skipped with its reason: scripts of
-no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
+no tier (Hangul's jamo, Ethiopic...), variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
-outlines left out (shaping reads none). Where hb-shape is given
+outlines left out (shaping reads none), but down the page (`--direction`
+`ttb` or `btt`, `OpenTypeShaper.vertical`), where a glyph hangs from glyf's
+outline or a CFF font's `VORG`, from the font itself. Where hb-shape is given
 `--remove-default-ignorables`, the default ignorables the shaper draws as the
 space without an advance are deleted from its answer as HarfBuzz deletes
 them (CMAP-1's unmapped variation selector, #649).
 
-Of 5,923 cases, 1,290 pass, none fails and 4,633 are skipped. A case
+Of 5,923 cases, 1,314 pass, none fails and 4,609 are skipped; the 23 cases
+down the page are among those that pass (all but macos.tests', whose font is
+the Mac's own): `vert` found under any script, the vertical forms of a font
+without it, advances and origins from `vmtx` and `VORG` or HarfBuzz's
+fallbacks, spaces the font lacks. A case
 of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
 each of the font's values scaled by itself as HarfBuzz scales it, and
 `--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
@@ -513,8 +520,9 @@ names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 538 of the in-house cases that
-pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; Thai and
+text-rendering-tests cases that pass and 561 of the in-house cases that
+pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; vertical
+text, its rotations and spaces; Thai and
 Lao, Indic, Khmer, Myanmar and the Universal Shaping Engine's, but for those
 of fonts over 90 KB), with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
@@ -811,6 +819,14 @@ it reads in the files itself (not as `tools/unicode-tables.py` reads them):
 all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
 TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
 tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
+
+## text: the Vertical_Orientation property
+
+`data/ucd/VerticalOrientation.txt` of Unicode 16.0.0, from the same place
+(SHA-256 `24ac1474…214339bbe`, which `vertical.py` checks). `vertical.py`
+asks `vertical.sb` for every code point's `Char.verticalOrientation` and
+compares it with what it reads in the file itself (R where it lists none):
+all 1,112,064 scalars agree.
 
 ## text: HTML's named character references
 

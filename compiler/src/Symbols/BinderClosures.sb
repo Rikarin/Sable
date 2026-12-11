@@ -283,7 +283,8 @@ extension Binder {
         symbol.returnTypeResolver = { provisional }
 
         let outerNarrowing = enterNestedBody()
-        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures)
+        let wrapsInferred = inferring && expected?.returnType is OptionalTypeSymbol
+        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures, wrapsInferred: wrapsInferred)
         exitNestedBody(outerNarrowing)
 
         var types: TypeSymbol[>..] = []
@@ -324,10 +325,11 @@ extension Binder {
     }
 
     /// Binds a closure's body with its parameters in scope.
-    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[>..], tryAndAwait: Bool = false) -> BoundBlock {
+    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[>..], tryAndAwait: Bool = false, wrapsInferred: Bool = false) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
         let savedInferring = inferringReturn
+        let savedOptional = inferringOptional
         let savedLoopDepth = loopDepth
         let savedSwitchCases = switchCases
         let savedOpen = openTypeParameters
@@ -339,6 +341,7 @@ extension Binder {
         containingSymbol = symbol
         returnType = given
         inferringReturn = inferring
+        inferringOptional = wrapsInferred
         let savedGenerator = (generator, notGenerator, deferDepth)
         generator = none
         notGenerator = none
@@ -399,8 +402,7 @@ extension Binder {
         if BraceClosureExpressionSyntax.cast(body) == none, let expression = ExpressionSyntax.cast(body) {
             var value = bindExpression(expression, expectedType: inferring ? none : returnType)
             if inferring {
-                returnType = value.type.equals(core.never) ? core.void : value.type
-                inferringReturn = false
+                value = inferredResult(value, body)
             } else if !returnType.equals(core.void) {
                 value = convert(value, returnType, body)
             }
@@ -442,9 +444,31 @@ extension Binder {
         notGenerator = savedGenerator.1
         deferDepth = savedGenerator.2
         inferringReturn = savedInferring
+        inferringOptional = savedOptional
         returnType = savedReturn
         containingSymbol = savedSymbol
         return bound
+    }
+
+    /// The first value a closure whose result is not written gives: its type
+    /// is the result's, or, where the context wants an optional of a type it
+    /// leaves open ('inferringOptional'), that type's optional, the value
+    /// wrapped. A 'Never' that is the closure's whole body says it returns
+    /// nothing.
+    fn inferredResult(_ value: BoundExpression, _ syntax: SyntaxNode, neverIsVoid: Bool = true) -> BoundExpression {
+        inferringReturn = false
+        if neverIsVoid && value.type.equals(core.never) {
+            returnType = core.void
+            return value
+        }
+
+        returnType = value.type
+        if inferringOptional && !(value.type is OptionalTypeSymbol) && !value.type.equals(core.void) && !TypeSubstitution.containsError(value.type) {
+            returnType = OptionalTypeSymbol(value.type)
+            return convert(value, returnType, syntax)
+        }
+
+        return value
     }
 
     /// A brace closure's statements, in the closure's own scope.
@@ -458,8 +482,7 @@ extension Binder {
             MatchExpressionSyntax.cast(only.expression.node) == none && AssignmentExpressionSyntax.cast(only.expression.node) == none {
             var value = bindExpression(only.expression, expectedType: inferring ? none : returnType)
             if inferring {
-                returnType = value.type.equals(core.never) ? core.void : value.type
-                inferringReturn = false
+                value = inferredResult(value, only.expression.node)
             } else if !returnType.equals(core.void) {
                 value = convert(value, returnType, only.expression.node)
             }

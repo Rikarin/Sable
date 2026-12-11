@@ -90,8 +90,9 @@ public final class SpecialiseClosures: SilPass {
             }
         }
 
+        let tracers = ClosureTracers()
         for call in SpecialiseClosures.callsOf(function) {
-            if SpecialiseClosures.specialiseCall(function, silModule, call, none) {
+            if SpecialiseClosures.specialiseCall(function, silModule, call, none, tracers) {
                 changed = true
             }
         }
@@ -284,13 +285,15 @@ public final class SpecialiseClosures: SilPass {
     /// arguments, or as fields of the structs it is given, as a lazy
     /// sequence holds its filter's and its map's — a call of its copy for
     /// them.
-    static fn specialiseCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?) -> Bool {
+    ///
+    /// 'tracers': what the calls of one function share, while it is unchanged.
+    static fn specialiseCall(_ function: SilFunction, _ silModule: SilModule, _ call: SilInstruction, _ passed: Dictionary<SilValue, PartialApplyInst>?, _ tracers: ClosureTracers) -> Bool {
         guard let reference = call.operands[0] as? FunctionRefInst, let callee = silModule.find(reference.function), callee !== function, SpecialiseClosures.copyable(callee) else {
             return false
         }
 
         let parameters = callee.entry.arguments
-        let given = ClosureTracer(function)
+        let given = tracers.of(function)
         var known: KnownClosure[>..] = []
         var i = 0
         while i < parameters.count && i + 1 < call.operands.count {
@@ -312,7 +315,7 @@ public final class SpecialiseClosures: SilPass {
 
         // What the callee does with each: calls it, or passes it on to
         // another function, which a copy then calls a copy of, given it.
-        let called = ClosureTracer(callee)
+        let called = tracers.of(callee)
         var kept: KnownClosure[>..] = []
         for k in known {
             if !SpecialiseClosures.called(callee, called, k.index, k.path).isEmpty || SpecialiseClosures.passesOn(callee, called, k) {
@@ -405,8 +408,9 @@ public final class SpecialiseClosures: SilPass {
 
             if !passedOn.isEmpty {
                 var changed = false
+                let inners = ClosureTracers()
                 for inner in SpecialiseClosures.callsOf(copy) {
-                    if SpecialiseClosures.specialiseCall(copy, silModule, inner, passedOn) {
+                    if SpecialiseClosures.specialiseCall(copy, silModule, inner, passedOn, inners) {
                         changed = true
                     }
                 }
@@ -422,6 +426,7 @@ public final class SpecialiseClosures: SilPass {
         let target = SilEdit.placed(FunctionRefInst(specialised.name, specialised.type), callBlock, call.location)
         callBlock.instructions.insert(target, at: SilEdit.indexOf(callBlock.instructions, call))
         call.setOperand(0, target)
+        tracers.changed(function)
         return true
     }
 
@@ -738,6 +743,31 @@ public final class SpecialiseClosures: SilPass {
 /// through copies, fields of structs, and local slots whose part read is
 /// stored once, before the read, and otherwise only read. The C#'s
 /// SpecialiseClosures.Tracer.
+/// The tracers of the functions one function's calls look into — the
+/// function's own and its callees' — made once for all its calls, rather
+/// than once for each, each of which went through the whole function for
+/// its uses (#703). Only the function a call is in changes, once that call
+/// is specialised: its tracer is then made again.
+final class ClosureTracers {
+    var tracers: Dictionary<SilFunction, ClosureTracer> = [:]
+
+    init() { }
+
+    fn of(_ function: SilFunction) -> ClosureTracer {
+        if let known = tracers[function] {
+            return known
+        }
+
+        let made = ClosureTracer(function)
+        tracers[function] = made
+        return made
+    }
+
+    fn changed(_ function: SilFunction) {
+        tracers.remove(function)
+    }
+}
+
 final class ClosureTracer {
     let function: SilFunction
     let uses: Uses

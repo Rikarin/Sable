@@ -19,9 +19,14 @@ public final class AsyncTarReader<Inner: AsyncReader>: AsyncReader {
     /// The reader the archive comes from.
     public let inner: Inner
     var records: TarRecords
+
+    /// How much of the entry is left, and of what pads it.
     var left: Int
     var padding: Int
     var ended: Bool
+
+    // Where each header is read, and what is passed over.
+    var header: U8[>..]
 
     /// Reading the reader.
     public init(_ inner: Inner) {
@@ -30,6 +35,7 @@ public final class AsyncTarReader<Inner: AsyncReader>: AsyncReader {
         left = 0
         padding = 0
         ended = false
+        header = U8[>..](repeating: 0, count: TarHeader.size)
     }
 
     /// The next entry, whatever of the last one was not read passed over; none
@@ -37,27 +43,29 @@ public final class AsyncTarReader<Inner: AsyncReader>: AsyncReader {
     public fn next() async throws(IoError) -> TarEntry? {
         while !ended {
             try await self.skip()
-            guard let block = try await self.block() else {
+            if !(try await self.block()) {
                 ended = true
                 return none
             }
 
-            if TarHeader.isZero(block) {
+            if TarHeader.isZero(header) {
+                // Two are the end; what is after them is none of it.
                 _ = try await self.block()
                 ended = true
                 return none
             }
 
-            var entry = try TarHeader.read(block)
+            var entry = try TarHeader.read(header)
             if case .Other(let flag) = entry.kind, flag == 0x78 || flag == 0x67 || flag == 0x4C || flag == 0x4B {
                 if entry.size > TarRecords.most {
                     throw TarHeader.corrupt("a header of more than a megabyte")
                 }
 
+                // The records read into room made for them at once.
+                var bytes = U8[>..](repeating: 0, count: entry.size)
                 left = entry.size
-                var bytes: U8[>..] = []
                 while left > 0 {
-                    bytes.append(contentsOf: try await self.read(upTo: left))
+                    _ = try await self.read(into: &bytes[entry.size - left...])
                 }
 
                 padding = TarRecords.padding(entry.size)
@@ -100,36 +108,72 @@ public final class AsyncTarReader<Inner: AsyncReader>: AsyncReader {
         return bytes
     }
 
-    fn skip() async throws(IoError) {
-        while left > 0 {
-            _ = try await self.read(upTo: 1 << 18)
+    /// Up to as many of the last entry's bytes as the slice has, read into
+    /// it by the reader under it: how many, none at its end.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// let writer = AsyncTarWriter(pipe.writer)
+    /// try! await writer.add(TarEntry("a.txt"), "hello".utf8Bytes())
+    /// try! await writer.finish()
+    /// await pipe.writer.complete()
+    /// let reader = AsyncTarReader(pipe.reader)
+    /// _ = try! await reader.next()
+    /// var room = U8[>..](repeating: 0, count: 8)
+    /// assert(try! await reader.read(into: &room[0...]) == 5)
+    /// assert(room[0..<5].toArray() == "hello".utf8Bytes())
+    /// assert(try! await reader.read(into: &room[0...]) == 0)
+    /// ```
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if left == 0 || bytes.isEmpty {
+            return 0
         }
 
-        while padding > 0 {
-            let bytes = try await inner.read(upTo: padding)
-            if bytes.isEmpty {
+        let most = bytes.count < left ? bytes.count : left
+        let got = try await inner.read(into: &bytes[0..<most])
+        if got == 0 {
+            throw .UnexpectedEof
+        }
+
+        left -= got
+        return got
+    }
+
+    /// What is left of the entry and its padding read past, into the
+    /// buffer of the headers.
+    fn skip() async throws(IoError) {
+        while left > 0 || padding > 0 {
+            let most = left > 0 ? left : padding
+            let got = try await inner.read(into: &header[0..<(most < TarHeader.size ? most : TarHeader.size)])
+            if got == 0 {
                 throw .UnexpectedEof
             }
 
-            padding -= bytes.count
+            if left > 0 {
+                left -= got
+            } else {
+                padding -= got
+            }
         }
     }
 
-    fn block() async throws(IoError) -> U8[>..]? {
-        var all: U8[>..] = []
-        while all.count < TarHeader.size {
-            let bytes = try await inner.read(upTo: TarHeader.size - all.count)
-            if bytes.isEmpty {
-                if all.isEmpty {
-                    return none
+    /// The next 512 bytes, read into the buffer of the headers: false where
+    /// there is nothing more.
+    fn block() async throws(IoError) -> Bool {
+        var got = 0
+        while got < TarHeader.size {
+            let more = try await inner.read(into: &header[got...])
+            if more == 0 {
+                if got == 0 {
+                    return false
                 }
 
                 throw .UnexpectedEof
             }
 
-            all.append(contentsOf: bytes)
+            got += more
         }
 
-        return all
+        return true
     }
 }

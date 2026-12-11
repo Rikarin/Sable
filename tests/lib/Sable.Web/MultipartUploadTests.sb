@@ -82,6 +82,47 @@ fn textAndFilePartsAreReadBackExactly() async throws {
     expect(lines == expected.joined(separator: "\n"), lines)
 }
 
+@test(arguments: [1, 3, 64])
+fn aPartIsReadIntoTheCallersBytes(_ size: Int) async throws {
+    var binary: U8[>..] = []
+    for i in 0..<256 {
+        binary.append(U8(i))
+    }
+
+    binary.append(contentsOf: "\r\n--b-\r\n--".utf8Bytes())
+    var form = MultipartBody(boundary: "b")
+    form.add(name: "skipped", body: HttpBody(bytes: binary), fileName: "s")
+    form.add(name: "read", body: HttpBody(bytes: binary), fileName: "r")
+    form.add(name: "half", text: "left behind")
+    form.add(name: "last", text: "end")
+    let bytes = try await HttpBody.multipart(form).bytes()
+    let reader = MultipartReader(HttpBody(bytes: bytes), boundary: "b")
+    expect((try await reader.nextPart())?.name == "skipped")
+    let part = (try await reader.nextPart())!
+    expect(part.name == "read")
+    var room = U8[>..](repeating: 0, count: size)
+    var all: U8[>..] = []
+    while true {
+        let got = try await part.read(into: &room[0...])
+        if got == 0 {
+            break
+        }
+
+        expect(got <= size)
+        all.append(contentsOf: room[0..<got])
+    }
+
+    expect(all == binary, "into \(size)")
+    expect(try await part.read(into: &room[0...]) == 0)
+    let half = (try await reader.nextPart())!
+    expect(try await half.read(into: &room[0..<0]) == 0, "an empty slice reads none")
+    expect(try await half.read(into: &room[0..<1]) == 1 && room[0] == 0x6C)
+    let last = (try await reader.nextPart())!
+    expect(last.name == "last" && try await last.bytes() == "end".utf8Bytes())
+    expect(try await half.read(into: &room[0...]) == 0, "a part passed reads none")
+    expect((try await reader.nextPart())?.name == none)
+}
+
 @test
 fn aStreamOfNoLengthIsSentInChunksAndReadBack() async throws {
     let pipe = Pipe()

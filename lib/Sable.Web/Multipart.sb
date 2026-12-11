@@ -154,10 +154,24 @@ public final class MultipartPart: AsyncReader {
         return try await reader.readPart(count)
     }
 
+    /// Up to as many of its bytes as the slice has, copied into it from
+    /// what the reader read: how many, none at its end.
+    ///
+    /// ```sable
+    /// let text = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nthree\r\n--b--\r\n"
+    /// let reader = MultipartReader(HttpBody(text: text), boundary: "b")
+    /// let part = try! await reader.nextPart()!
+    /// var room = U8[>..](repeating: 0, count: 4)
+    /// assert(try! await part.read(into: &room[0...]) == 4 && room == "thre".utf8Bytes())
+    /// assert(try! await part.read(into: &room[0...]) == 1 && room[0] == 0x65)
+    /// assert(try! await part.read(into: &room[0...]) == 0)
+    /// ```
     public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        let got = try await read(upTo: bytes.count)
-        bytes[0..<got.count] = got
-        return got.count
+        if bytes.isEmpty || !reader.inPart || reader.parts != number {
+            return 0
+        }
+
+        return try await reader.readPart(into: &bytes)
     }
 
     /// Every byte of it: InvalidData past the limit.
@@ -285,8 +299,12 @@ public final class MultipartReader {
 
     /// The next part, the one before read past: none after the last.
     public fn nextPart() async throws(IoError) -> MultipartPart? {
+        // What is left of the part before passed over where it lies; the
+        // count is taken before 'start' is moved by it, as finding the
+        // delimiter or reading more moves it too.
         while inPart {
-            _ = try await readPart(65536)
+            let passed = try await partBytes(Int.max)
+            start += passed
         }
 
         if finished {
@@ -404,6 +422,28 @@ public final class MultipartReader {
     /// Up to so many bytes of the current part; none at its end, past which
     /// the delimiter is read.
     fn readPart(_ count: Int) async throws(IoError) -> U8[>..] {
+        let n = try await partBytes(count)
+        if n == 0 {
+            return []
+        }
+
+        let taken = buffer[start..<start + n].toArray()
+        start += n
+        return taken
+    }
+
+    /// Up to as many of the part's bytes as the slice has, copied into it.
+    fn readPart(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let n = try await partBytes(bytes.count)
+        bytes[0..<n] = buffer[start..<start + n]
+        start += n
+        return n
+    }
+
+    /// How many of the part's bytes are in the buffer from 'start', up to
+    /// 'count', reading more as that takes: none at the part's end, whose
+    /// delimiter is then read past.
+    fn partBytes(_ count: Int) async throws(IoError) -> Int {
         while true {
             if let candidate = find(start) {
                 if candidate < 0 {
@@ -411,26 +451,19 @@ public final class MultipartReader {
                     continue
                 }
 
-                let at = candidate
-                if at == start {
-                    start = at + delimiter.count
+                if candidate == start {
+                    start = candidate + delimiter.count
                     inPart = false
-                    return []
+                    return 0
                 }
 
-                let end = at - start < count ? at : start + count
-                let taken = buffer[start..<end].toArray()
-                start = end
-                return taken
+                return candidate - start < count ? candidate - start : count
             }
 
             // What cannot be the start of a delimiter may be given.
             let safe = buffer.count - start - (delimiter.count - 1)
             if safe > 0 {
-                let end = start + (safe < count ? safe : count)
-                let taken = buffer[start..<end].toArray()
-                start = end
-                return taken
+                return safe < count ? safe : count
             }
 
             if !(try await fill()) {

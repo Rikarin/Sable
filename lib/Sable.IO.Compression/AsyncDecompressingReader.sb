@@ -19,8 +19,14 @@ public final class AsyncDecompressingReader<Decoder: Decompressor, Inner: AsyncR
 
     /// The reader the compressed bytes come from.
     public let inner: Inner
+
+    // The compressed bytes read are input[position..<filled], read into
+    // again from its start once they are used up: 8 KiB, rented from the
+    // thread's pool and given back at the end, as `DecompressingReader`
+    // has them. The decoder writes into the caller's slice where it lies.
     var input: U8[>..]
     var position: Int
+    var filled: Int
     var ended: Bool
 
     /// Reading the reader, and decompressing by the decoder.
@@ -29,12 +35,13 @@ public final class AsyncDecompressingReader<Decoder: Decompressor, Inner: AsyncR
         self.decoder = decoder
         input = []
         position = 0
+        filled = 0
         ended = false
     }
 
     /// The bytes read after the end of the stream, which are no part of it.
     /// There are none until the end was read.
-    public var unread: U8[:] => input[position...]
+    public var unread: U8[:] => input[position..<filled]
 
     public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
         if count <= 0 || ended {
@@ -45,7 +52,7 @@ public final class AsyncDecompressingReader<Decoder: Decompressor, Inner: AsyncR
         while true {
             var step: CompressionProgress
             do {
-                step = try decoder.decompress(input[position...], into: &buffer, limit: count)
+                step = try decoder.decompress(input[position..<filled], into: &buffer, limit: count)
             } catch {
                 throw error.asIoError
             }
@@ -55,23 +62,89 @@ public final class AsyncDecompressingReader<Decoder: Decompressor, Inner: AsyncR
                 return buffer.takeBytes()
             }
 
-            if step.status == .Finished && (!Decoder.isConcatenable || position < input.count) {
-                ended = true
+            if !(try await self.more(after: step)) {
                 return []
             }
+        }
+    }
 
-            if step.consumed == 0 || position >= input.count {
-                input = try await inner.read(upTo: 65536)
-                position = 0
-                if input.isEmpty {
-                    if !decoder.isFinished {
-                        throw .UnexpectedEof
-                    }
+    /// As much decompressed as fits in the slice, written where it lies:
+    /// how many, none at the stream's end.
+    ///
+    /// ```sable
+    /// let pipe = Pipe()
+    /// try! await pipe.writer.write(Gzip.compress([1, 2, 3]))
+    /// await pipe.writer.complete()
+    /// let unpacked = AsyncGzipReader(pipe.reader)
+    /// var room = U8[>..](repeating: 0, count: 2)
+    /// assert(try! await unpacked.read(into: &room[0...]) == 2 && room == [1, 2])
+    /// assert(try! await unpacked.read(into: &room[0...]) == 1 && room[0] == 3)
+    /// assert(try! await unpacked.read(into: &room[0...]) == 0)
+    /// ```
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || ended {
+            return 0
+        }
 
-                    ended = true
-                    return []
-                }
+        while true {
+            var step: CompressionProgress
+            do {
+                step = try decoder.decompress(input[position..<filled], into: &bytes)
+            } catch {
+                throw error.asIoError
             }
+
+            position += step.consumed
+            if step.produced > 0 {
+                return step.produced
+            }
+
+            if !(try await self.more(after: step)) {
+                return 0
+            }
+        }
+    }
+
+    // After a step that wrote nothing: the input read again from its start
+    // where it is used up (a decoder that takes none of it has kept what it
+    // needs); false at the stream's end.
+    fn more(after step: CompressionProgress) async throws(IoError) -> Bool {
+        if step.status == .Finished && (!Decoder.isConcatenable || position < filled) {
+            self.end()
+            return false
+        }
+
+        if step.consumed == 0 || position >= filled {
+            if input.isEmpty {
+                input = BufferPool.shared.rent(minimumCapacity: 8192)
+                input.append(repeating: 0, count: 8192)
+            }
+
+            position = 0
+            filled = 0
+            filled = try await inner.read(into: &input[0...])
+            if filled == 0 {
+                if !decoder.isFinished {
+                    throw .UnexpectedEof
+                }
+
+                self.end()
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The end read: the input given back to the pool, unless there are
+    // bytes after the stream in it, which 'unread' has.
+    fn end() {
+        ended = true
+        if position >= filled && !input.isEmpty {
+            BufferPool.shared.giveBack(move input)
+            input = []
+            position = 0
+            filled = 0
         }
     }
 }

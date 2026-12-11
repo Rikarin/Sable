@@ -55,50 +55,91 @@ public struct Base64Decoder {
     /// ```
     public mutating fn decode(bytes chunk: U8[:]) throws(DecodeError) -> U8[>..] {
         var decoded: U8[>..] = []
+        try self.decode(bytes: chunk, appendingTo: &decoded)
+        return decoded
+    }
+
+    /// The bytes of the whole groups the chunk of ASCII digits completes
+    /// but the last, appended to the array, in its own room where it has
+    /// enough: a reader that decodes as it reads makes no array a chunk.
+    /// On a failure the array is as it was.
+    ///
+    /// ```sable
+    /// var decoder = Base64Decoder()
+    /// var bytes: U8[>..] = [9]
+    /// try! decoder.decode(bytes: "SGVsbG8".utf8Bytes(), appendingTo: &bytes)
+    /// try! decoder.finish(appendingTo: &bytes)
+    /// assert(bytes == [9, 0x48, 0x65, 0x6C, 0x6C, 0x6F])
+    /// ```
+    public mutating fn decode(bytes chunk: U8[:], appendingTo output: inout U8[>..]) throws(DecodeError) {
         let total = pending.count + chunk.count
         if total <= 4 {
             pending.append(contentsOf: chunk)
-            return decoded
+            return
         }
 
         // Everything but the last one to four digits is decoded now.
         let keep = total % 4 == 0 ? 4 : total % 4
-        decoded.reserveCapacity(Base64.decodedLength(total - keep))
+        let had = output.count
+        output.reserveCapacity(had + Base64.decodedLength(total - keep))
         var start = 0
         if !pending.isEmpty {
             start = 4 - pending.count
             pending.append(contentsOf: chunk[..<start])
-            try self.decodeMiddle(pending, to: &decoded)
+            do {
+                try self.decodeMiddle(pending, to: &output)
+            } catch {
+                pending.removeLast(start)
+                throw error
+            }
+
             pending.removeAll(keepingCapacity: true)
         }
 
         let end = chunk.count - keep
-        try self.decodeMiddle(chunk[start..<end], to: &decoded)
+        do {
+            try self.decodeMiddle(chunk[start..<end], to: &output)
+        } catch {
+            output.removeLast(output.count - had)
+            throw error
+        }
+
         pending.append(contentsOf: chunk[end...])
-        return decoded
     }
 
     /// The end of the text: the bytes of the group held back, its padding
     /// checked. The decoder is then empty, to begin again.
     public mutating fn finish() throws(DecodeError) -> U8[>..] {
         var decoded: U8[>..] = []
-        let last = pending
-        let at = consumed
-        pending = []
-        consumed = 0
-        do {
-            try Base64.appendDecoded(last, to: &decoded, values: values, padding: padding)
-        } catch {
-            throw error.shifted(by: at)
-        }
-
+        try self.finish(appendingTo: &decoded)
         return decoded
     }
 
+    /// The end of the text: the bytes of the group held back appended to
+    /// the array, its padding checked. The decoder is then empty, to begin
+    /// again, its room kept; on a failure the array is as it was.
+    public mutating fn finish(appendingTo output: inout U8[>..]) throws(DecodeError) {
+        let at = consumed
+        consumed = 0
+        let had = output.count
+        do {
+            try Base64.appendDecoded(pending, to: &output, values: values, padding: padding)
+        } catch {
+            pending.removeAll(keepingCapacity: true)
+            output.removeLast(output.count - had)
+            throw error.shifted(by: at)
+        }
+
+        pending.removeAll(keepingCapacity: true)
+    }
+
+    // The digits' bytes appended; on a failure the array is as it was.
     mutating fn decodeMiddle(_ digits: U8[:], to decoded: inout U8[>..]) throws(DecodeError) {
+        let had = decoded.count
         do {
             try Base64.appendDecoded(digits, to: &decoded, values: values, padding: .Forbidden, last: false)
         } catch {
+            decoded.removeLast(decoded.count - had)
             throw error.shifted(by: consumed)
         }
 

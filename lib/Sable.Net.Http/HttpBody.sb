@@ -240,10 +240,12 @@ public final class HttpBody: AsyncReader {
                 got = try await reader.read(into: &bytes)
                 position += got
             }
-            case .File(_, _) => {
-                let taken = try await read(upTo: bytes.count)
-                bytes[0..<taken.count] = taken
-                return taken.count
+            case .File(let file, let start) => {
+                let left = (length ?? 0) - position
+                if left > 0 {
+                    got = try file.read(at: start + position, into: &bytes[0..<(bytes.count < left ? bytes.count : left)])
+                    position += got
+                }
             }
         }
 
@@ -299,31 +301,80 @@ public final class HttpBody: AsyncReader {
 
         var all: U8[>..] = []
         if let known = length {
-            if known - position > limit {
+            let expected = known - position
+            if expected > limit {
                 throw .ContentTooLarge(limit)
             }
 
-            all.reserveCapacity(known - position)
+            // Read where they are kept, into room made for them at once.
+            if expected > 0 {
+                all = U8[>..](repeating: 0, count: expected)
+                var filled = 0
+                while filled < expected {
+                    var got = 0
+                    do {
+                        got = try await read(into: &all[filled...])
+                    } catch {
+                        throw .of(error)
+                    }
+
+                    if got == 0 {
+                        all.removeLast(expected - filled)
+                        return all
+                    }
+
+                    filled += got
+                }
+            }
+
+            // The end, which a read that gives nothing finds: past the
+            // length, any more are taken too.
+            while true {
+                var step: U8[>..] = []
+                do {
+                    step = try await read(upTo: 65536)
+                } catch {
+                    throw .of(error)
+                }
+
+                if step.isEmpty {
+                    return all
+                }
+
+                if all.count + step.count > limit {
+                    close()
+                    throw .ContentTooLarge(limit)
+                }
+
+                all.append(contentsOf: step)
+            }
         }
 
+        // Of a length not known: read into a buffer of the thread's pool,
+        // and each read's bytes appended.
+        var room = BufferPool.shared.rent(minimumCapacity: 65536)
+        room.append(repeating: 0, count: 65536)
         while true {
-            var step: U8[>..] = []
+            var got = 0
             do {
-                step = try await read(upTo: 65536)
+                got = try await read(into: &room[0...])
             } catch {
+                BufferPool.shared.giveBack(move room)
                 throw .of(error)
             }
 
-            if step.isEmpty {
+            if got == 0 {
+                BufferPool.shared.giveBack(move room)
                 return all
             }
 
-            if all.count + step.count > limit {
+            if all.count + got > limit {
+                BufferPool.shared.giveBack(move room)
                 close()
                 throw .ContentTooLarge(limit)
             }
 
-            all.append(contentsOf: step)
+            all.append(contentsOf: room[0..<got])
         }
     }
 
@@ -355,15 +406,20 @@ public final class HttpBody: AsyncReader {
     /// Every byte read and dropped, so that a response's connection can be
     /// kept for another request.
     public fn discard() async throws(HttpError) {
+        // Read into a buffer of the thread's pool, again and again.
+        var room = BufferPool.shared.rent(minimumCapacity: 16384)
+        room.append(repeating: 0, count: 16384)
         while true {
-            var step: U8[>..] = []
+            var got = 0
             do {
-                step = try await read(upTo: 65536)
+                got = try await read(into: &room[0...])
             } catch {
+                BufferPool.shared.giveBack(move room)
                 throw .of(error)
             }
 
-            if step.isEmpty {
+            if got == 0 {
+                BufferPool.shared.giveBack(move room)
                 return
             }
         }

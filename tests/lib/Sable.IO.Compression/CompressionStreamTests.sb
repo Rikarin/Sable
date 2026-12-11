@@ -314,6 +314,76 @@ fn readersDecompressIntoABufferOfAnySize(_ size: Int) throws {
     expect((try zstd.readToEnd()) == bytes)
 }
 
+/// An async reader that gives at most a few bytes a read, into the slice:
+/// read(upTo:) fails, so that none is made where read(into:) is.
+final class AsyncTrickle: AsyncReader {
+    let bytes: U8[>..]
+    var position: Int = 0
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        throw .InvalidData(what: "read(upTo:)")
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        let take = buffer.count < 7 ? buffer.count : 7
+        let end = position + take < bytes.count ? position + take : bytes.count
+        buffer[0..<end - position] = bytes[position..<end]
+        let got = end - position
+        position = end
+        return got
+    }
+}
+
+@test(arguments: [1, 7, 1000, 100_000])
+fn asyncReadersDecompressIntoABufferOfAnySize(_ size: Int) async throws {
+    let bytes = sample(7, 200_000)
+    var buffer = U8[>..](repeating: 0, count: size)
+    let gzip = AsyncGzipReader(AsyncTrickle(join(Gzip.compress(bytes), Gzip.compress([1, 2]))))
+    var all: U8[>..] = []
+    while true {
+        let got = try await gzip.read(into: &buffer[0...])
+        expect(got <= size)
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: buffer[0..<got])
+    }
+
+    expect(all == join(bytes, [1, 2]))
+    expect((try await gzip.read(into: &buffer[0...])) == 0 && gzip.unread.isEmpty)
+    var empty = U8[>..](repeating: 0, count: 0)
+    let zstd = AsyncZstdReader(AsyncTrickle(Zstd.compress(bytes)))
+    expect((try await zstd.read(into: &empty[0...])) == 0)
+    // Bytes after the stream are kept for 'unread'.
+    let trailed = AsyncDeflateReader(AsyncTrickle(join(Deflate.compress([1, 2]), [7])))
+    expect(try await trailed.read(into: &buffer[0...]) >= 1 && buffer[0] == 1)
+    while try await trailed.read(into: &buffer[0...]) > 0 { }
+    expect(trailed.unread.toArray() == [7])
+    let cut = AsyncGzipReader(AsyncTrickle([0x1F, 0x8B]))
+    await expectThrows(saying: IoError.UnexpectedEof.description()) {
+        var room = U8[>..](repeating: 0, count: 10)
+        _ = try await cut.read(into: &room[0...])
+    }
+
+    let bad = AsyncZlibReader(AsyncTrickle([9, 9, 9, 9, 9, 9, 9, 9, 9, 9]))
+    await expectThrows(saying: "the data is corrupt: no zlib header") {
+        var room = U8[>..](repeating: 0, count: 10)
+        _ = try await bad.read(into: &room[0...])
+    }
+
+    // A decoder's limits hold for what is read into the slice.
+    let limited = AsyncZlibReader(AsyncTrickle(Zlib.compress(bytes)), decoder: ZlibDecoder(limits: DecompressionLimits(maximumLength: 999)))
+    await expectThrows(saying: "more would be decompressed than the limits allow") {
+        var room = U8[>..](repeating: 0, count: 4096)
+        while try await limited.read(into: &room[0...]) > 0 { }
+    }
+}
+
 /// Up to 'count' bytes of the decoder's output, from the start of the bytes.
 fn partly<D: Decompressor>(_ decoder: inout D, _ packed: U8[>..], _ count: Int) throws -> U8[>..] {
     var room = U8[>..](repeating: 0, count: count)

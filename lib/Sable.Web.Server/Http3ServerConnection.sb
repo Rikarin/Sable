@@ -743,38 +743,65 @@ final class Http3RequestStream: AsyncReader {
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
-        if count <= 0 {
+        if count <= 0 || !(try await self.more()) {
             return []
         }
 
         do {
+            let part = try await reader.readPayload(upTo: count)
+            if !part.isEmpty {
+                return part
+            }
+        } catch {
+            ended = true
+            throw broken
+        }
+
+        ended = true
+        throw broken
+    }
+
+    /// Up to as many bytes as the slice has of the DATA frame being read,
+    /// read into it.
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await self.more()) {
+            return 0
+        }
+
+        do {
+            let got = try await reader.readPayload(into: &bytes)
+            if got > 0 {
+                return got
+            }
+        } catch {
+            ended = true
+            throw broken
+        }
+
+        ended = true
+        throw broken
+    }
+
+    /// What a body that is broken off or not HTTP/3 is.
+    var broken: IoError => .InvalidData(what: "the request's body is broken off or not HTTP/3")
+
+    /// Whether a DATA frame has bytes left to read, the frames before the
+    /// next one read if not: false at the body's end.
+    fn more() async throws(IoError) -> Bool {
+        do {
             while !ended {
                 if inData && reader.remaining > 0 {
-                    let part = try await reader.readPayload(upTo: count)
-                    if !part.isEmpty {
-                        return part
-                    }
-
-                    throw .UnexpectedEof
+                    return true
                 }
 
                 guard let (type, length) = try await reader.nextHead() else {
                     ended = true
-                    return []
+                    return false
                 }
 
                 inData = type == Http3Frame.data
                 if type == Http3Frame.data {
-                    if length == 0 {
-                        continue
-                    }
-
-                    let part = try await reader.readPayload(upTo: count < length ? count : length)
-                    if part.isEmpty {
-                        throw .UnexpectedEof
-                    }
-
-                    return part
+                    continue
                 }
 
                 if type == Http3Frame.headers {
@@ -794,20 +821,14 @@ final class Http3RequestStream: AsyncReader {
                     }
 
                     ended = true
-                    return []
+                    return false
                 }
             }
         } catch {
             ended = true
-            throw .InvalidData(what: "the request's body is broken off or not HTTP/3")
+            throw broken
         }
 
-        return []
-    }
-
-    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        let got = try await read(upTo: bytes.count)
-        bytes[0..<got.count] = got
-        return got.count
+        return false
     }
 }

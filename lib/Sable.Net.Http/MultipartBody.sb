@@ -283,45 +283,88 @@ final class MultipartStream: AsyncReader {
                     return taken
                 }
 
-                if part == bodies.count {
-                    part += 1
+                if !self.toBody() {
                     return []
                 }
-
-                inHead = false
-                offset = 0
             }
 
-            let body = bodies[part]
-            let got = try await body.read(upTo: count)
-            if !got.isEmpty {
-                offset += got.count
-                if let known = body.length {
-                    if offset > known {
-                        throw .InvalidData(what: "part \(part + 1) of a multipart body gave more than its \(known) bytes")
-                    }
-                }
-
+            let got = try await bodies[part].read(upTo: count)
+            if try self.took(got.count) {
                 return got
             }
-
-            if let known = body.length {
-                if offset != known {
-                    throw .InvalidData(what: "part \(part + 1) of a multipart body gave \(offset) of its \(known) bytes")
-                }
-            }
-
-            part += 1
-            inHead = true
-            offset = 0
         }
 
         return []
     }
 
+    /// Up to as many bytes as the slice has: a head's copied in, a body's
+    /// read into it by the body.
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        let got = try await read(upTo: bytes.count)
-        bytes[0..<got.count] = got
-        return got.count
+        if bytes.isEmpty {
+            return 0
+        }
+
+        while part <= bodies.count {
+            if inHead {
+                let head = heads[part]
+                if offset < head.count {
+                    let count = head.count - offset < bytes.count ? head.count - offset : bytes.count
+                    bytes[0..<count] = head[offset..<offset + count]
+                    offset += count
+                    return count
+                }
+
+                if !self.toBody() {
+                    return 0
+                }
+            }
+
+            let got = try await bodies[part].read(into: &bytes)
+            if try self.took(got) {
+                return got
+            }
+        }
+
+        return 0
+    }
+
+    // From a head read whole to its part's body: false after the closing
+    // delimiter, which has none.
+    fn toBody() -> Bool {
+        if part == bodies.count {
+            part += 1
+            return false
+        }
+
+        inHead = false
+        offset = 0
+        return true
+    }
+
+    // So many bytes read of the part's body: whether there were any, its
+    // length checked; at its end the next part's head is next.
+    fn took(_ count: Int) throws(IoError) -> Bool {
+        let body = bodies[part]
+        if count > 0 {
+            offset += count
+            if let known = body.length {
+                if offset > known {
+                    throw .InvalidData(what: "part \(part + 1) of a multipart body gave more than its \(known) bytes")
+                }
+            }
+
+            return true
+        }
+
+        if let known = body.length {
+            if offset != known {
+                throw .InvalidData(what: "part \(part + 1) of a multipart body gave \(offset) of its \(known) bytes")
+            }
+        }
+
+        part += 1
+        inHead = true
+        offset = 0
+        return false
     }
 }

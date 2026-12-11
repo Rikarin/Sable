@@ -246,6 +246,46 @@ fn largeBodiesGoBothWaysOverHttp2() async throws {
     _ = await server.value
 }
 
+@test
+fn aBodyIsReadIntoTheCallersBytesOverHttp2() async throws {
+    let listener = listen()
+    var bytes: U8[>..] = []
+    for i in 0..<100_000 {
+        bytes.append(U8(i * 7 % 251))
+    }
+
+    let sent = bytes
+    let server = Task.spawn {
+        await serve(listener, http2: true) { _ in Reply(.ok, bytes: sent) }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(connections)
+    for size in [1000, 70_000] {
+        let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+        expect(try await readInto(response.body, first: 5, size: size) == bytes, "into \(size)")
+    }
+
+    // As arrays: a frame's whole where that is asked for, or part of one.
+    let response = try await client.send(priorKnowledge(.get, base(listener) + "/"))
+    var all: U8[>..] = []
+    var asks = 0
+    while true {
+        let chunk = try await response.body.read(upTo: asks % 2 == 0 ? 1 << 20 : 100)
+        if chunk.isEmpty {
+            break
+        }
+
+        all.append(contentsOf: chunk)
+        asks += 1
+    }
+
+    expect(all == bytes)
+    connections.closeConnections()
+    listener.close()
+    _ = await server.value
+}
+
 /// A server that answers the first request with more DATA than the
 /// stream's window lets it send, and tells the code the client resets the
 /// stream with.

@@ -45,7 +45,42 @@ fn aRangeOfAFileIsItsBody() async throws {
     var into = U8[>..](repeating: 0, count: 2)
     expect(try await body.read(into: &into[0..<2]) == 2 && String.fromUtf8Lossy(into) == "34")
     expect(try await body.text() == "56")
+    expect(try await body.read(into: &into[0...]) == 0, "nothing past its count")
     body.close()
+}
+
+// A body of a pipe that has the bytes, its writer completed.
+fn piped(_ bytes: U8[>..], length: Int? = none) async throws -> HttpBody {
+    let pipe = Pipe(pauseWriterThreshold: 1 << 20)
+    try await pipe.writer.write(bytes)
+    await pipe.writer.complete()
+    return HttpBody(stream: pipe.reader, length: length)
+}
+
+@test
+fn aStreamsBodyIsReadWholeIntoItsOwnRoomOrPassedOver() async throws {
+    var bytes: U8[>..] = []
+    for i in 0..<200_000 {
+        bytes.append(U8(i * 11 % 251))
+    }
+
+    // Of a length not known, and of one known.
+    expect(try await (try await piped(bytes)).bytes() == bytes)
+    expect(try await (try await piped(bytes, length: bytes.count)).bytes() == bytes)
+    // Shorter than it said, it is what there is; longer, all of it.
+    expect(try await (try await piped([1, 2, 3], length: 5)).bytes() == [1, 2, 3])
+    expect(try await (try await piped([1, 2, 3, 4, 5, 6], length: 3)).bytes() == [1, 2, 3, 4, 5, 6])
+    // Past the limit, it is too large, however it was found.
+    let long = try await piped(bytes)
+    await expectThrows { _ = try await long.bytes(limit: 100_000) }
+    let past = try await piped([1, 2, 3, 4, 5, 6], length: 3)
+    await expectThrows { _ = try await past.bytes(limit: 4) }
+    let said = try await piped(bytes, length: bytes.count)
+    await expectThrows { _ = try await said.bytes(limit: 10) }
+    // Passed over, it is read to its end.
+    let passed = try await piped(bytes)
+    try await passed.discard()
+    expect((try await passed.read(upTo: 10)).isEmpty)
 }
 
 @test

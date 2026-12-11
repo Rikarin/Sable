@@ -301,6 +301,84 @@ fn framesAreReadAPartAtATime() async throws {
     expect(try await reader.next() == none)
 }
 
+/// The bytes, the first 'head' of them as an array, then at most 'step' at
+/// a time copied into the reader's slice: another read(upTo:) is a
+/// failure, so that none is made where read(into:) is.
+final class IntoOnly: AsyncReader {
+    let bytes: U8[>..]
+    let step: Int
+    var at: Int = 0
+    var head: Int
+
+    init(_ bytes: U8[>..], head: Int, step: Int) {
+        self.bytes = bytes
+        self.head = head
+        self.step = step
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if at > 0 || head == 0 {
+            throw .InvalidData(what: "read(upTo:)")
+        }
+
+        at = head
+        return bytes[0..<head].toArray()
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        var count = self.bytes.count - at < bytes.count ? self.bytes.count - at : bytes.count
+        count = count < step ? count : step
+        bytes[0..<count] = self.bytes[at..<at + count]
+        at += count
+        return count
+    }
+}
+
+@test
+fn aPayloadIsReadIntoTheCallersBytes() async throws {
+    var bytes: U8[>..] = []
+    bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: [1, 2, 3, 4, 5]).encoded())
+    bytes.append(contentsOf: Http3Frame(Http3Frame.data, payload: [6, 7, 8]).encoded())
+    let reader = Http3FrameReader(HttpBody(bytes: bytes))
+    _ = try await reader.nextHead()
+    var room = U8[>..](repeating: 0, count: 3)
+    expect(try await reader.readPayload(into: &room[0..<0]) == 0, "an empty slice reads none")
+    expect(try await reader.readPayload(into: &room[0...]) == 3 && room == [1, 2, 3])
+    expect(try await reader.readPayload(into: &room[0...]) == 2 && room[0] == 4 && room[1] == 5)
+    expect(try await reader.readPayload(into: &room[0...]) == 0, "no further than the payload")
+    // A payload that is all that was read is given as it is, as an array.
+    let (type, length) = (try await reader.nextHead())!
+    expect(type == Http3Frame.data && length == 3)
+    expect(try await reader.readPayload(upTo: 10) == [6, 7, 8])
+    expect(try await reader.next() == none)
+
+    // Where none was read ahead, the stream reads into the slice itself.
+    var long: U8[>..] = []
+    Http3Frame.appendHead(&long, Http3Frame.data, 1000)
+    for i in 0..<1000 {
+        long.append(U8(i % 251))
+    }
+
+    let headLength = long.count - 1000
+    let direct = Http3FrameReader(IntoOnly(long, head: headLength, step: 7))
+    let (directType, directLength) = (try await direct.nextHead())!
+    expect(directType == Http3Frame.data && directLength == 1000)
+    var big = U8[>..](repeating: 0, count: 400)
+    var all: U8[>..] = []
+    while true {
+        let got = try await direct.readPayload(into: &big[0...])
+        if got == 0 {
+            break
+        }
+
+        expect(got <= 7)
+        all.append(contentsOf: big[0..<got])
+    }
+
+    expect(all == long[headLength...].toArray() && direct.remaining == 0)
+    expect(try await direct.readPayload(into: &big[0...]) == 0)
+}
+
 @test(arguments: ["01", "0105 00", "40", "0003 01"])
 fn brokenFramesThrow(_ text: String) async {
     let reader = Http3FrameReader(HttpBody(bytes: hex(text)))
@@ -1074,6 +1152,52 @@ fn requestsGoSideBySideOnOneHttp3Connection() async throws {
     expect(answers == 8)
     connections.closeConnections()
     expect(await server.value == 8)
+    listener.close()
+}
+
+@test
+fn aBodyIsReadIntoTheCallersBytesOverHttp3() async throws {
+    let pki = TestPki()
+    let listener = listenHttp3(pki)
+    var sent: U8[>..] = []
+    for i in 0..<50_000 {
+        sent.append(.truncating(i * 17))
+    }
+
+    let body = sent
+    let server = Task.spawn {
+        await serveHttp3(listener) { _ in
+            var reply = Reply(.ok, bytes: body)
+            reply.trailers.add("x-end", "1")
+            return reply
+        }
+    }
+
+    let connections = http3Handler(pki)
+    let client = HttpClient(connections)
+    let url = "https://localhost:\(listener.localAddress.port)/"
+    let first = try await client.send(http3Request(.get, url))
+    expect(try await readInto(first.body, first: 5, size: 1000) == sent)
+    expect(first.body.trailers["x-end"] == "1")
+    let second = try await client.send(http3Request(.get, url))
+    expect(try await readInto(second.body, first: 0, size: 70_000) == sent)
+    // As arrays: a frame's whole, or part of one.
+    let third = try await client.send(http3Request(.get, url))
+    var all: U8[>..] = []
+    var asks = 0
+    while true {
+        let chunk = try await third.body.read(upTo: asks % 2 == 0 ? 1 << 20 : 100)
+        if chunk.isEmpty {
+            break
+        }
+
+        all.append(contentsOf: chunk)
+        asks += 1
+    }
+
+    expect(all == sent)
+    connections.closeConnections()
+    expect(await server.value == 3)
     listener.close()
 }
 

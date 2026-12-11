@@ -775,6 +775,14 @@ instead:
   they say which there are. `sable bench -p <member>` names one; `sable fuzz`
   is run in the member's directory.
 
+`-p` may be given more than once to the commands that go over members:
+`sable build`, `check`, `fix`, `lint`, `test` (`--affected` too) and `tree`
+take each member named, in the order named, as they take every member at
+the root (`sable test -p core -p cli` tests both, in turn). The commands of
+one member (`run`, `debug`, `repl`, `bench`, `doc`, `add`, `remove`,
+`publish`, `tool`) take `-p` once: a second is an error that says so, never
+the last one alone.
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add

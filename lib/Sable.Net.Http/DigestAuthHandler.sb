@@ -1,0 +1,295 @@
+module Sable.Net.Http
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Text
+
+/// A handler that answers a server's Digest challenge (RFC 7616): a
+/// request refused (401) with a `WWW-Authenticate: Digest …` is sent once
+/// more with credentials of the user and password, and later requests are
+/// sent with them at once, the nonce's count one more each time, until
+/// the server refuses one again (a stale nonce, or a new one). SHA-256 is
+/// taken before MD5, each with or without `-sess`; quality of protection
+/// `auth`, or none from a server of RFC 2069. .NET's `CredentialCache`
+/// with "Digest".
+///
+/// A request that has its own `Authorization` is sent as it is, and one
+/// whose body cannot be sent again is not sent again.
+///
+/// ```sable
+/// let fake = FakeHttpHandler()
+/// var challenge = HttpHeaders()
+/// challenge.add("WWW-Authenticate", "Digest realm=\"api\", qop=\"auth\", algorithm=SHA-256, nonce=\"n0nce\"")
+/// fake.respond(.unauthorized, headers: challenge)
+/// fake.respond(.ok)
+/// let response = try! await HttpClient(DigestAuthHandler(fake, user: "Mufasa", password: "Circle of Life")).get("https://example.com/dir")
+/// let sent = fake.requests[1].headers.authorization!
+/// assert(response.status == .ok && sent.isScheme("Digest") && sent.parameter("uri") == "/dir" && sent.parameter("nc") == "00000001")
+/// ```
+@immutable
+public final class DigestAuthHandler: HttpHandler {
+    public let inner: any HttpHandler
+    let user: String
+    let password: String
+
+    /// The challenge answered last, and how many requests its nonce has
+    /// been sent with.
+    let last: Mutex<DigestChallenge?> = Mutex(none)
+
+    public init(_ inner: any HttpHandler, user: String, password: String) {
+        self.inner = inner
+        self.user = user
+        self.password = password
+    }
+
+    public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
+        if request.headers.contains("Authorization") {
+            return try await inner.send(request)
+        }
+
+        var replay: HttpBody? = none
+        var canResend = true
+        if let body = request.body {
+            replay = body.replayed()
+            canResend = replay != none
+        }
+
+        var first = request
+        let kept = last.withLock { state in
+            if var counted = state {
+                counted.count += 1
+                state = counted
+            }
+
+            return state
+        }
+
+        if let challenge = kept {
+            first.headers["Authorization"] = authorization(challenge, request)
+        }
+
+        let response = try await inner.send(first)
+        if response.status != .unauthorized || !canResend {
+            return response
+        }
+
+        guard var challenge = DigestChallenge.best(response.headers.wwwAuthenticate) else {
+            return response
+        }
+
+        // The same nonce refused again, not for being stale: the
+        // credentials are wrong, and sending them again will not help.
+        if let before = kept, before.nonce == challenge.nonce && !challenge.isStale {
+            return response
+        }
+
+        challenge.count = 1
+        let answered = challenge
+        last.withLock { $0 = answered }
+        response.body.close()
+        var second = request
+        second.body = replay
+        second.headers["Authorization"] = authorization(answered, request)
+        return try await inner.send(second)
+    }
+
+    /// The `Authorization` of the request answering the challenge, of a
+    /// new client nonce.
+    fn authorization(_ challenge: DigestChallenge, _ request: HttpRequest) -> String {
+        let cnonce = Base64.encode(SecureRandom.bytes(18))
+        return DigestAuthHandler.credentials(challenge, user: user, password: password, method: request.method.name, uri: request.target, cnonce: cnonce)
+    }
+
+    /// The `Authorization` value answering the challenge (RFC 7616 §3.4):
+    /// the user's (or its hash, where the challenge asks for `userhash`),
+    /// the response's digest, and what it was made of.
+    ///
+    /// ```sable
+    /// var challenge = DigestChallenge.best(try! AuthenticationHeader.challenges("Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=MD5, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""))!
+    /// challenge.count = 1
+    /// let value = DigestAuthHandler.credentials(challenge, user: "Mufasa", password: "Circle of Life", method: "GET", uri: "/dir/index.html", cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ")
+    /// assert(value.contains("response=\"8ca523f5e9506fed4657c9700eebdbec\""))
+    /// ```
+    public static fn credentials(_ challenge: DigestChallenge, user: String, password: String, method: String, uri: String, cnonce: String) -> String {
+        let algorithm = challenge.algorithm
+        var a1 = DigestAuthHandler.hash(algorithm, user + ":" + challenge.realm + ":" + password)
+        if challenge.isSession {
+            a1 = DigestAuthHandler.hash(algorithm, a1 + ":" + challenge.nonce + ":" + cnonce)
+        }
+
+        let a2 = DigestAuthHandler.hash(algorithm, method + ":" + uri)
+        let count = Hex.encode([U8(challenge.count >> 24 & 0xFF), U8(challenge.count >> 16 & 0xFF), U8(challenge.count >> 8 & 0xFF), U8(challenge.count & 0xFF)])
+        let response = challenge.hasQop
+            ? DigestAuthHandler.hash(algorithm, a1 + ":" + challenge.nonce + ":" + count + ":" + cnonce + ":auth:" + a2)
+            : DigestAuthHandler.hash(algorithm, a1 + ":" + challenge.nonce + ":" + a2)
+        var parameters: HeaderParameter[>..] = []
+        if challenge.userHash {
+            parameters.append(HeaderParameter("username", DigestAuthHandler.hash(algorithm, user + ":" + challenge.realm)))
+        } else if DigestAuthHandler.isAscii(user) {
+            parameters.append(HeaderParameter("username", user))
+        } else {
+            parameters.append(HeaderParameter("username*", "UTF-8''" + MultipartBody.extended(user)))
+        }
+
+        parameters.append(HeaderParameter("realm", challenge.realm))
+        parameters.append(HeaderParameter("uri", uri))
+        if challenge.algorithmName != none {
+            parameters.append(HeaderParameter("algorithm", challenge.algorithmName!))
+        }
+
+        parameters.append(HeaderParameter("nonce", challenge.nonce))
+        if challenge.hasQop {
+            parameters.append(HeaderParameter("nc", count))
+            parameters.append(HeaderParameter("cnonce", cnonce))
+            parameters.append(HeaderParameter("qop", "auth"))
+        }
+
+        parameters.append(HeaderParameter("response", response))
+        if let opaque = challenge.opaque {
+            parameters.append(HeaderParameter("opaque", opaque))
+        }
+
+        if challenge.userHash {
+            parameters.append(HeaderParameter("userhash", "true"))
+        }
+
+        // RFC 7616 §3.4: these are always quoted, and these never.
+        var parts: String[>..] = []
+        for parameter in parameters {
+            let bare = parameter.name == "algorithm" || parameter.name == "nc" || parameter.name == "qop" || parameter.name == "userhash" || parameter.name == "username*"
+            parts.append(bare ? "\(parameter.name)=\(parameter.value)" : "\(parameter.name)=" + MultipartBody.quoted(parameter.value))
+        }
+
+        return "Digest " + parts.joined(separator: ", ")
+    }
+
+    static fn hash(_ algorithm: DigestAlgorithm, _ text: String) -> String {
+        return match algorithm {
+            case .Md5    => "\(Insecure.Md5.hash(utf8: text))"
+            case .Sha256 => "\(Sha256.hash(utf8: text))"
+        }
+    }
+
+    static fn isAscii(_ text: String) -> Bool {
+        for byte in text.utf8Bytes() {
+            if byte >= 0x80 {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// The hash functions a Digest challenge may name that are answered.
+@derive(Equatable, Debug)
+public union DigestAlgorithm: Sendable {
+    Md5
+    Sha256
+}
+
+/// A server's Digest challenge (RFC 7616 §3.3), as `DigestAuthHandler`
+/// answers it.
+@derive(Equatable, Debug)
+public struct DigestChallenge: Sendable {
+    public var realm: String
+    public var nonce: String
+    public var opaque: String?
+
+    /// The hash function, and whether it is of the session (`-sess`).
+    public var algorithm: DigestAlgorithm
+    public var isSession: Bool
+
+    /// The `algorithm` as the challenge named it; none if it named none.
+    public var algorithmName: String?
+
+    /// Whether the server offers quality of protection `auth`; a
+    /// challenge of RFC 2069 offers none.
+    public var hasQop: Bool
+
+    /// Whether the user is sent hashed.
+    public var userHash: Bool
+
+    /// Whether the server says the nonce refused is stale, not the
+    /// credentials wrong.
+    public var isStale: Bool
+
+    /// The nonce count of the next request: from 1.
+    public var count: Int = 1
+
+    init(realm: String, nonce: String, opaque: String?, algorithm: DigestAlgorithm, isSession: Bool, algorithmName: String?, hasQop: Bool, userHash: Bool, isStale: Bool) {
+        self.realm = realm
+        self.nonce = nonce
+        self.opaque = opaque
+        self.algorithm = algorithm
+        self.isSession = isSession
+        self.algorithmName = algorithmName
+        self.hasQop = hasQop
+        self.userHash = userHash
+        self.isStale = isStale
+    }
+
+    /// The challenge of the header that is a Digest challenge, if it is one
+    /// that is answered: of an algorithm of these, and `auth` if it names
+    /// qualities of protection.
+    public static fn of(_ header: AuthenticationHeader) -> DigestChallenge? {
+        if !header.isScheme("Digest") {
+            return none
+        }
+
+        guard let realm = header.parameter("realm"), let nonce = header.parameter("nonce") else {
+            return none
+        }
+
+        let named = header.parameter("algorithm")
+        var name = (named ?? "MD5").asciiUppercased()
+        let session = name.hasSuffix("-SESS")
+        if session {
+            name = String.fromUtf8Lossy(name.utf8Bytes()[0..<name.utf8Count - 5])
+        }
+
+        var algorithm = DigestAlgorithm.Md5
+        if name == "SHA-256" {
+            algorithm = .Sha256
+        } else if name != "MD5" {
+            return none
+        }
+
+        var qop = false
+        if let offered = header.parameter("qop") {
+            for part in offered.split(',') {
+                if HttpHeaders.sameName(part.trimmed().toString(), "auth") {
+                    qop = true
+                }
+            }
+
+            if !qop {
+                return none
+            }
+        }
+
+        return DigestChallenge(
+            realm: realm, nonce: nonce, opaque: header.parameter("opaque"), algorithm: algorithm, isSession: session, algorithmName: named,
+            hasQop: qop, userHash: HttpHeaders.sameName(header.parameter("userhash") ?? "", "true"), isStale: HttpHeaders.sameName(header.parameter("stale") ?? "", "true"))
+    }
+
+    /// The challenge answered among them: the first of SHA-256, else the
+    /// first of MD5.
+    public static fn best(_ challenges: AuthenticationHeader[:]) -> DigestChallenge? {
+        var chosen: DigestChallenge? = none
+        for header in challenges {
+            if let challenge = DigestChallenge.of(header) {
+                if challenge.algorithm == .Sha256 {
+                    return challenge
+                }
+
+                if chosen == none {
+                    chosen = challenge
+                }
+            }
+        }
+
+        return chosen
+    }
+}

@@ -1,0 +1,194 @@
+module Sable.Net.Http
+
+import Sable.Text
+
+/// Credentials of an `Authorization` or `Proxy-Authorization`, or a
+/// challenge of a `WWW-Authenticate` or `Proxy-Authenticate` (RFC 9110
+/// §11): a scheme and either a token68 or parameters. .NET's
+/// `AuthenticationHeaderValue`.
+///
+/// ```sable
+/// let basic = AuthenticationHeader.basic(user: "Aladdin", password: "open sesame")
+/// assert("\(basic)" == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+/// assert(try! AuthenticationHeader.parse("basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==").basicCredentials! == ("Aladdin", "open sesame"))
+/// let challenges = try! AuthenticationHeader.challenges("Digest realm=\"api\", qop=\"auth\", Bearer")
+/// assert(challenges.count == 2 && challenges[0].parameter("qop") == "auth" && challenges[1].scheme == "Bearer")
+/// ```
+@derive(Equatable, Debug)
+public struct AuthenticationHeader: Formattable, Parsable, Sendable {
+    /// The scheme, as it was written: "Basic", "Bearer", "Digest".
+    public var scheme: String
+
+    /// Its token68, if it has one rather than parameters.
+    public var token68: String? = none
+
+    /// Its parameters, in order.
+    public var parameters: HeaderParameter[>..] = []
+
+    /// The scheme and the token68.
+    public init(_ scheme: String, token68: String? = none) {
+        self.scheme = scheme
+        self.token68 = token68
+    }
+
+    /// The scheme and the parameters.
+    public init(_ scheme: String, parameters: HeaderParameter[:]) {
+        self.scheme = scheme
+        self.parameters = parameters.toArray()
+    }
+
+    /// Basic credentials (RFC 7617): the user and the password, in UTF-8
+    /// and base64.
+    public static fn basic(user: String, password: String) -> AuthenticationHeader {
+        return AuthenticationHeader("Basic", token68: Base64.encode((user + ":" + password).utf8Bytes()))
+    }
+
+    /// A bearer token (RFC 6750).
+    public static fn bearer(_ token: String) -> AuthenticationHeader {
+        return AuthenticationHeader("Bearer", token68: token)
+    }
+
+    /// Whether its scheme is the one named, whatever its case.
+    public fn isScheme(_ name: String) -> Bool => HttpHeaders.sameName(scheme, name)
+
+    /// The user and the password of Basic credentials; none for another
+    /// scheme, or a token68 that is not base64 of UTF-8 with a ':'.
+    public var basicCredentials: (String, String)? {
+        get {
+            if !isScheme("Basic") {
+                return none
+            }
+
+            guard let token = token68, let bytes = try? Base64.decode(token), let text = try? String.fromUtf8(bytes) else {
+                return none
+            }
+
+            guard let colon = text.firstIndex(of: ':') else {
+                return none
+            }
+
+            return (text[..<colon].toString(), text[text.index(after: colon)...].toString())
+        }
+    }
+
+    /// The value of the parameter of the name, whatever its case.
+    public fn parameter(_ name: String) -> String? => HeaderParameter.find(name, in: parameters)
+
+    /// The credentials of an `Authorization`'s value: ParseError where it
+    /// is not one, or is more than one.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> AuthenticationHeader {
+        let all = try AuthenticationHeader.challenges(text.toString())
+        if all.count != 1 {
+            throw all.isEmpty ? .Empty : .Malformed(at: 0, reason: "credentials of more than one scheme")
+        }
+
+        return all[0]
+    }
+
+    /// The challenges of a `WWW-Authenticate`'s value, in order: a comma
+    /// is between two parameters, or before another scheme.
+    public static fn challenges(_ text: String) throws(ParseError) -> AuthenticationHeader[>..] {
+        var lexer = HeaderLexer(text)
+        var all: AuthenticationHeader[>..] = []
+        while true {
+            lexer.space()
+            while lexer.take(0x2C) {
+                lexer.space()
+            }
+
+            if lexer.isAtEnd {
+                return all
+            }
+
+            guard let scheme = lexer.token() else {
+                throw lexer.failure("a challenge of no scheme")
+            }
+
+            var header = AuthenticationHeader(scheme)
+            lexer.space()
+            let start = lexer.at
+            if let token = AuthenticationHeader.token68(&lexer) {
+                lexer.space()
+                if lexer.isAtEnd || lexer.next == 0x2C {
+                    header.token68 = token
+                    all.append(header)
+                    continue
+                }
+            }
+
+            lexer.at = start
+            while true {
+                lexer.space()
+                let at = lexer.at
+                guard let name = lexer.token() else {
+                    break
+                }
+
+                lexer.space()
+                if !lexer.take(0x3D) {
+                    // The next challenge's scheme.
+                    lexer.at = at
+                    break
+                }
+
+                lexer.space()
+                guard let value = lexer.tokenOrQuoted() else {
+                    throw lexer.failure("a parameter's value that is neither a token nor a quoted string")
+                }
+
+                header.parameters.append(HeaderParameter(name, value))
+                lexer.space()
+                if !lexer.take(0x2C) {
+                    break
+                }
+
+                lexer.space()
+                while lexer.take(0x2C) {
+                    lexer.space()
+                }
+            }
+
+            lexer.space()
+            if !lexer.isAtEnd && lexer.next != 0x2C && !HeaderLexer.isTokenByte(U8(lexer.next)) {
+                throw lexer.failure("a challenge has more after it")
+            }
+
+            all.append(header)
+        }
+    }
+
+    /// A token68 (§11.2) there; none if there is none.
+    static fn token68(_ lexer: inout HeaderLexer) -> String? {
+        let start = lexer.at
+        while lexer.next >= 0 {
+            let byte = U8(lexer.next)
+            let letter = byte >= 0x30 && byte <= 0x39 || byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A
+            if !letter && byte != 0x2D && byte != 0x2E && byte != 0x5F && byte != 0x7E && byte != 0x2B && byte != 0x2F {
+                break
+            }
+
+            lexer.at += 1
+        }
+
+        if lexer.at == start {
+            return none
+        }
+
+        while lexer.take(0x3D) { }
+        return String.fromUtf8Lossy(lexer.bytes[start..<lexer.at])
+    }
+
+    /// "scheme token68", or "scheme name=value, name=value".
+    public fn format(_ spec: FormatSpec) -> String {
+        if let token = token68 {
+            return spec.padded(scheme + " " + token)
+        }
+
+        var parts: String[>..] = []
+        for parameter in parameters {
+            parts.append("\(parameter)")
+        }
+
+        return spec.padded(parts.isEmpty ? scheme : scheme + " " + parts.joined(separator: ", "))
+    }
+}

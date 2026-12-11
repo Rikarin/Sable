@@ -1,0 +1,229 @@
+module HeaderValuesTests
+
+// The typed header values of Sable.Net.Http — MediaType, CacheControl,
+// EntityTag and EntityTagCondition, HttpRange, ByteRange and ContentRange,
+// ContentDisposition, AuthenticationHeader, RetryAfter, HttpDate — and
+// HttpHeaders' typed fields. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+@test(arguments: [
+    ("text/html", "text/html"),
+    ("Text/HTML ; Charset=\"utf-8\"", "text/html; Charset=utf-8"),
+    ("multipart/form-data; boundary=\"a b\"", "multipart/form-data; boundary=\"a b\""),
+    ("application/json;q=0.5", "application/json; q=0.5"),
+    ("*/*", "*/*"),
+    ("text/plain;;  a=1", "text/plain; a=1"),
+])
+fn mediaTypesAreReadAndWritten(_ text: String, _ written: String) throws {
+    let type = try MediaType.parse(text)
+    expect("\(type)" == written)
+    expect(try MediaType.parse("\(type)") == type)
+}
+
+@test(arguments: ["", "text", "text/", "/html", "*/html", "text/html; a", "text/html; a=", "text/html; a=\"open", "text/html x", "text/html; =1"])
+fn whatIsNoMediaTypeIsRefused(_ text: String) {
+    expect((try? MediaType.parse(text)) == none, text)
+}
+
+@test
+fn mediaRangesMatchTypesAndWeighThem() throws {
+    let html = try MediaType.parse("text/html; level=1")
+    expect(try MediaType.parse("*/*").matches(html))
+    expect(try MediaType.parse("text/*").matches(html))
+    expect(try MediaType.parse("text/html").matches(html))
+    expect(try MediaType.parse("text/html;level=1;q=0.3").matches(html))
+    expect(!(try MediaType.parse("text/html;level=2").matches(html)))
+    expect(!(try MediaType.parse("text/html;charset=utf-8").matches(html)))
+    expect(!(try MediaType.parse("image/*").matches(html)))
+    expect(try MediaType.parse("*/*").specificity(for: html) == 0)
+    expect(try MediaType.parse("text/*").specificity(for: html) == 1)
+    expect(try MediaType.parse("text/html;level=1;q=1;x=y").specificity(for: html) == 3)
+    expect(try MediaType.parse("text/*").isWildcard && !html.isWildcard)
+    expect(html.essence == "text/html" && html.parameter("LEVEL") == "1")
+    expect(try MediaType.parse("a/b;q=0.25").quality == 0.25)
+    expect(try MediaType.parse("a/b;q=2").quality == 0 && (try MediaType.parse("a/b;q=x").quality == 0) && html.quality == 1)
+    var json = MediaType("Application", "JSON")
+    json.charset = "utf-8"
+    json.charset = "UTF-8"
+    expect("\(json)" == "application/json; charset=UTF-8")
+    json.charset = none
+    expect("\(json)" == "application/json" && json.charset == none)
+    expect(MediaType.list("text/html, bad, , application/json;q=0") == [MediaType("text", "html"), MediaType("application", "json", parameters: [HeaderParameter("q", "0")])])
+}
+
+@test
+fn cacheControlReadsEveryDirective() throws {
+    let control = try CacheControl.parse("no-cache=\"Set-Cookie, Vary\", no-store, no-transform, max-age=60, s-maxage=30, max-stale=5, min-fresh=7, only-if-cached, must-revalidate, proxy-revalidate, must-understand, public, private=\"X\", immutable, stale-while-revalidate=9, stale-if-error=11, community=\"UCI\", flag")
+    expect(control.noCache && control.noCacheFields == ["Set-Cookie", "Vary"])
+    expect(control.noStore && control.noTransform && control.onlyIfCached && control.mustRevalidate && control.proxyRevalidate)
+    expect(control.mustUnderstand && control.isPublic && control.isPrivate && control.privateFields == ["X"] && control.immutable)
+    expect(control.maxAge == Duration.seconds(60) && control.sharedMaxAge == Duration.seconds(30))
+    expect(control.maxStale && control.maxStaleLimit == Duration.seconds(5) && control.minFresh == Duration.seconds(7))
+    expect(control.staleWhileRevalidate == Duration.seconds(9) && control.staleIfError == Duration.seconds(11))
+    expect(control.extensions == [HeaderParameter("community", "UCI"), HeaderParameter("flag", "")])
+    let written = "\(control)"
+    expect(written == "no-cache=\"Set-Cookie, Vary\", no-store, no-transform, max-age=60, s-maxage=30, max-stale=5, min-fresh=7, only-if-cached, must-revalidate, proxy-revalidate, must-understand, public, private=\"X\", immutable, stale-while-revalidate=9, stale-if-error=11, community=UCI, flag", written)
+    expect(try CacheControl.parse(written) == control)
+    let plain = try CacheControl.parse("No-Cache, MAX-STALE, private, max-age=99999999999999999999")
+    expect(plain.noCache && plain.noCacheFields.isEmpty && plain.maxStale && plain.maxStaleLimit == none && plain.isPrivate)
+    expect(plain.maxAge == Duration.seconds(2147483648))
+    expect("\(plain)" == "no-cache, max-age=2147483648, max-stale, private")
+    expect("\(CacheControl())" == "")
+}
+
+@test(arguments: ["max-age", "max-age=-1", "max-age=1x", "=1", "public x", "a=\"open", "a= ,"])
+fn whatIsNoCacheControlIsRefused(_ text: String) {
+    expect((try? CacheControl.parse(text)) == none, text)
+}
+
+@test
+fn entityTagsCompareStronglyAndWeakly() throws {
+    let strongTag = try EntityTag.parse(" \"v1\" ")
+    let weakTag = try EntityTag.parse("W/\"v1\"")
+    expect(!strongTag.isWeak && weakTag.isWeak && strongTag.opaque == "v1" && weakTag.opaque == "v1")
+    expect(strongTag.matches(EntityTag("v1"), strongly: true) && !weakTag.matches(strongTag, strongly: true) && !strongTag.matches(weakTag, strongly: true))
+    expect(weakTag.matches(strongTag, strongly: false) && !strongTag.matches(EntityTag("v2"), strongly: false))
+    expect("\(EntityTag("", isWeak: true))" == "W/\"\"")
+    for text in ["v1", "\"v1", "W\"v1\"", "\"a b\"", "\"v1\" x", "w/\"v1\""] {
+        expect((try? EntityTag.parse(text)) == none, text)
+    }
+}
+
+@test
+fn conditionsOfTagsMatchAsIfMatchAndIfNoneMatchSay() throws {
+    let wildcard = try EntityTagCondition.parse(" * ")
+    expect(wildcard == .Wildcard && wildcard.matches(none, strongly: true) && "\(wildcard)" == "*")
+    let tags = try EntityTagCondition.parse("\"a\", W/\"b\",")
+    expect(tags == .Tags([EntityTag("a"), EntityTag("b", isWeak: true)]))
+    expect(tags.matches(EntityTag("a"), strongly: true) && !tags.matches(EntityTag("b"), strongly: true) && tags.matches(EntityTag("b"), strongly: false))
+    expect(!tags.matches(none, strongly: false) && !tags.matches(EntityTag("c"), strongly: false))
+    expect((try? EntityTagCondition.parse("")) == none && (try? EntityTagCondition.parse("\"a\", b")) == none)
+}
+
+@test
+fn rangesAreReadAndSpanTheirRepresentation() throws {
+    let range = try HttpRange.parse("Bytes=0-0, 5-, -3")
+    expect(range.unit == "bytes" && range.ranges == [ByteRange(first: 0, last: 0), ByteRange(first: 5), ByteRange(suffix: 3)])
+    expect("\(range)" == "bytes=0-0, 5-, -3")
+    expect(range.ranges[0].span(of: 10)! == (0, 0) && range.ranges[1].span(of: 10)! == (5, 9) && range.ranges[2].span(of: 10)! == (7, 9))
+    expect(ByteRange(suffix: 0).span(of: 10) == none && ByteRange(suffix: 3).span(of: 0) == none)
+    expect(ByteRange(first: 2, last: 50).span(of: 10)! == (2, 9))
+    for text in ["bytes", "=0-1", "bytes=", "bytes=1", "bytes=a-1", "bytes=1-a", "bytes=5-4", "bytes=-"] {
+        expect((try? HttpRange.parse(text)) == none, text)
+    }
+}
+
+@test
+fn contentRangesAreReadAndWritten() throws {
+    let partial = try ContentRange.parse("bytes 10-19/100")
+    expect(partial == ContentRange(first: 10, last: 19, length: 100) && "\(partial)" == "bytes 10-19/100")
+    let unknown = try ContentRange.parse("bytes 0-9/*")
+    expect(unknown.length == none && "\(unknown)" == "bytes 0-9/*")
+    let unsatisfied = try ContentRange.parse("bytes */100")
+    expect(unsatisfied.first == none && unsatisfied.length == 100 && unsatisfied == ContentRange(unsatisfiable: 100))
+    for text in ["", "bytes", "bytes 0-9", "bytes */*", "bytes 5-/10", "bytes -5/10", "bytes 0-10/10", "bytes 0-1/x"] {
+        expect((try? ContentRange.parse(text)) == none, text)
+    }
+}
+
+@test
+fn dispositionsAreReadAndWritten() throws {
+    let form = try ContentDisposition.parse("form-data; name=\"field\"; filename=plain.txt; filename*=UTF-8''%C3%A9.txt")
+    expect(form.type == "form-data" && form.name == "field" && form.fileName == "é.txt")
+    let latin = try ContentDisposition.parse("attachment; filename*=iso-8859-1'en'%E9.txt")
+    expect(latin.fileName == "é.txt")
+    let unknown = try ContentDisposition.parse("attachment; filename=\"a.txt\"; filename*=koi8-r''%E9")
+    expect(unknown.fileName == "a.txt")
+    expect((try? ContentDisposition.parse("; name=a")) == none && (try? ContentDisposition.parse("inline; name")) == none)
+    var written = ContentDisposition("Inline")
+    written.fileName = "a\"b\\c.txt"
+    expect("\(written)" == "inline; filename=\"a\\\"b\\\\c.txt\"")
+    written.fileName = "€\n"
+    expect("\(written)" == "inline; filename=\"__\"; filename*=UTF-8''%E2%82%AC%0A")
+    written.fileName = none
+    expect("\(written)" == "inline" && written.fileName == none)
+    let part = ContentDisposition.formData(name: "f\r\n", fileName: "été.png")
+    expect("\(part)" == "form-data; name=\"f%0D%0A\"; filename=\"été.png\"; filename*=UTF-8''%C3%A9t%C3%A9.png")
+    var extra = ContentDisposition("attachment", parameters: [HeaderParameter("size", "10")])
+    extra.fileName = "x"
+    expect("\(extra)" == "attachment; size=10; filename=\"x\"" && extra.parameter("SIZE") == "10")
+}
+
+@test
+fn credentialsAndChallengesAreReadAndWritten() throws {
+    let basic = try AuthenticationHeader.parse("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+    expect(basic.isScheme("BASIC") && basic.token68 == "QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+    let (user, password) = basic.basicCredentials!
+    expect(user == "Aladdin" && password == "open sesame")
+    expect(AuthenticationHeader.bearer("x").basicCredentials == none)
+    expect(AuthenticationHeader("Basic", token68: "!!").basicCredentials == none)
+    expect(AuthenticationHeader("Basic", token68: "YWJj").basicCredentials == none)
+    expect("\(AuthenticationHeader("Negotiate"))" == "Negotiate")
+    let digest = AuthenticationHeader("Digest", parameters: [HeaderParameter("realm", "a b"), HeaderParameter("algorithm", "SHA-256")])
+    expect("\(digest)" == "Digest realm=\"a b\", algorithm=SHA-256")
+    let challenges = try AuthenticationHeader.challenges("Newauth realm=\"apps\", type=1, title=\"Login to \\\"apps\\\"\", Basic realm=\"simple\", Bearer abc=, Negotiate,, Other x=y")
+    require(challenges.count == 5)
+    expect(challenges[0].scheme == "Newauth" && challenges[0].parameters.count == 3 && challenges[0].parameter("title") == "Login to \"apps\"")
+    expect(challenges[1].parameter("realm") == "simple" && challenges[2].token68 == "abc=")
+    expect(challenges[3].scheme == "Negotiate" && challenges[3].parameters.isEmpty && challenges[3].token68 == none)
+    expect(challenges[4].parameter("x") == "y")
+    expect(try AuthenticationHeader.challenges("  ").isEmpty)
+    for text in ["", "Basic a, Bearer b", "=x", "Digest realm=\"open", "Digest a=b c=d", "Basic a b"] {
+        expect((try? AuthenticationHeader.parse(text)) == none, text)
+    }
+}
+
+@test
+fn retryAfterIsSecondsOrADate() throws {
+    expect(try RetryAfter.parse(" 0 ") == .Delay(Duration.zero))
+    let date = try RetryAfter.parse("Fri, 31 Dec 1999 23:59:59 GMT")
+    expect(date == .Date(UtcDateTime.of(year: 1999, month: 12, day: 31, hour: 23, minute: 59, second: 59)!))
+    expect("\(date)" == "Fri, 31 Dec 1999 23:59:59 GMT")
+    expect(RetryAfter.Delay(Duration.seconds(3)).delay(from: UtcDateTime.unixEpoch) == Duration.seconds(3))
+    for text in ["", "-1", "1.5", "soon"] {
+        expect((try? RetryAfter.parse(text)) == none, text)
+    }
+}
+
+@test
+fn httpDatesOfEveryFormAreRead() {
+    let now = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 0, minute: 0, second: 0)!
+    expect(HttpDate.parse("Thursday, 31-Dec-76 00:00:00 GMT", now: now) == UtcDateTime.of(year: 2076, month: 12, day: 31, hour: 0, minute: 0, second: 0)!)
+    expect(HttpDate.parse("Friday, 31-Dec-77 00:00:00 GMT", now: now) == UtcDateTime.of(year: 1977, month: 12, day: 31, hour: 0, minute: 0, second: 0)!)
+    expect(HttpDate.parse("Thu Dec 31 00:00:00 2026") == UtcDateTime.of(year: 2026, month: 12, day: 31, hour: 0, minute: 0, second: 0)!)
+    for text in ["Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 06 Nov 94 08:49:37 GMT", "Sun, 06 Nov 1994 08:49 GMT",
+        "Sunday, 06-Nov-1994 08:49:37 GMT", "Sunday, 06Nov94 08:49:37 GMT", "Sun, 32 Nov 1994 08:49:37 GMT", "Sun, xx Nov 1994 08:49:37 GMT", "Sun Nov 6 08:49:37"] {
+        expect(HttpDate.parse(text) == none, text)
+    }
+}
+
+@test
+fn headersReadAndWriteTheirTypedFields() throws {
+    var headers = HttpHeaders()
+    expect(headers.mediaType == none && headers.accept.isEmpty && headers.cacheControl == none && headers.eTag == none)
+    expect(headers.ifMatch == none && headers.ifNoneMatch == none && headers.range == none && headers.contentRange == none)
+    expect(headers.contentDisposition == none && headers.authorization == none && headers.wwwAuthenticate.isEmpty && headers.retryAfter == none)
+    headers.eTag = EntityTag("x", isWeak: true)
+    headers.ifMatch = .Wildcard
+    headers.contentRange = ContentRange(first: 0, last: 0, length: 1)
+    headers.contentDisposition = .attachment(fileName: "a")
+    expect(headers["ETag"] == "W/\"x\"" && headers.eTag!.isWeak && headers.ifMatch == .Wildcard)
+    expect(headers["Content-Range"] == "bytes 0-0/1" && headers.contentRange!.length == 1)
+    expect(headers.contentDisposition!.fileName == "a")
+    headers.add("Cache-Control", "no-cache")
+    headers.add("Cache-Control", "max-age=5")
+    expect(headers.cacheControl!.noCache && headers.cacheControl!.maxAge == Duration.seconds(5))
+    headers.eTag = none
+    headers.cacheControl = none
+    expect(!headers.contains("ETag") && !headers.contains("Cache-Control"))
+    headers["Content-Type"] = "not a type"
+    headers.add("WWW-Authenticate", "Basic realm=\"x\"")
+    headers.add("WWW-Authenticate", "=bad")
+    expect(headers.mediaType == none && headers.wwwAuthenticate.count == 1)
+    headers["Retry-After"] = "Sun, 06 Nov 1994 08:49:37 GMT"
+    expect(headers.retryAfter == .Date(UtcDateTime.fromUnix(784111777)))
+}

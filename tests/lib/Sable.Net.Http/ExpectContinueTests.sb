@@ -1,0 +1,160 @@
+module ExpectContinueTests
+
+// A client's `Expect: 100-continue` over HTTP/1.1 (RFC 9110 §10.1.1),
+// against a server on loopback that answers the head as each case says:
+// `100 Continue` first, a final status first, or nothing until the body
+// has come. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+/// How the server answers a request's head.
+union Answer: Sendable {
+    /// `100 Continue`, then the body read and echoed.
+    Continue
+
+    /// 417 at once, and every byte read after the head until the client
+    /// closes, as the body's.
+    Refuse
+
+    /// Nothing until the body has come, then, if asked, a late `100
+    /// Continue` before the 200.
+    AfterBody(lateContinue: Bool)
+}
+
+/// One connection answered as asked: the request's head and the bytes of
+/// its body read.
+fn answerOnce(_ listener: TcpListener, _ answer: Answer) async throws -> (Http1RequestHead, U8[>..]) {
+    let tcp = try await listener.accept()
+    let reader = Http1Reader(tcp)
+    let head = (try await reader.readRequestHead())!
+    var body: U8[>..] = []
+    match answer {
+        case .Continue => {
+            try await tcp.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
+            body = try await reader.body(try Http1.requestFraming(head)).bytes()
+            var reply = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8Bytes()
+            reply.append(contentsOf: body)
+            try await tcp.write(reply)
+        }
+        case .Refuse => {
+            try await tcp.write("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n".utf8Bytes())
+            body = (try? await reader.body(.UntilClose).bytes()) ?? []
+        }
+        case .AfterBody(let late) => {
+            body = try await reader.body(try Http1.requestFraming(head)).bytes()
+            if late {
+                try await tcp.write("HTTP/1.1 100 Continue\r\n\r\n".utf8Bytes())
+            }
+
+            try await tcp.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8Bytes())
+            _ = try? await tcp.read(upTo: 16)
+        }
+    }
+
+    tcp.close()
+    return (head, body)
+}
+
+/// Bytes read a few thousand at a time, of no length known.
+final class Pieces: AsyncReader {
+    let bytes: U8[>..]
+    var at = 0
+
+    init(_ bytes: U8[>..]) {
+        self.bytes = bytes
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        let end = at + 4096 < bytes.count ? at + 4096 : bytes.count
+        let piece = bytes[at..<end].toArray()
+        at = end
+        return piece
+    }
+
+    fn read(into buffer: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: buffer.count)
+        buffer[0..<got.count] = got
+        return got.count
+    }
+}
+
+fn post(_ listener: TcpListener, _ body: HttpBody, wait: Duration = Duration.seconds(30)) -> (HttpClientHandler, HttpRequest) {
+    let connections = directHandler { options in options.expect100ContinueTimeout = wait }
+    var request = HttpRequest(.post, try! Url.parse("http://127.0.0.1:\(listener.port)/upload"), body: body)
+    request.headers.add("Expect", "100-continue")
+    return (connections, request)
+}
+
+@test(arguments: [false, true])
+fn theBodyIsSentOnceTheServerSaysToGoOn(_ chunked: Bool) async throws {
+    let listener = listen()
+    let server = Task.spawn { try? await answerOnce(listener, .Continue) }
+    let bytes = U8[>..](repeating: 7, count: 100_000)
+    let body = chunked ? HttpBody(stream: Pieces(bytes)) : HttpBody(bytes: bytes)
+    let (connections, request) = post(listener, body)
+    let response = try await HttpClient(connections).send(request)
+    expect(response.status == .ok && (try await response.body.bytes()) == bytes)
+    let seen = await server.value
+    require(seen != none)
+    expect(seen!.0.headers["Expect"] == "100-continue" && seen!.1 == bytes)
+    connections.closeConnections()
+    listener.close()
+}
+
+@test
+fn aFinalStatusFirstIsTheAnswerAndTheBodyIsNotSent() async throws {
+    let listener = listen()
+    let server = Task.spawn { try? await answerOnce(listener, .Refuse) }
+    let (connections, request) = post(listener, HttpBody(bytes: U8[>..](repeating: 1, count: 1000)))
+    let response = try await HttpClient(connections).send(request)
+    expect(response.status == .expectationFailed)
+    _ = try await response.body.bytes()
+    // The connection, whose body was promised and not sent, is not kept.
+    expect(connections.idleConnectionCount == 0)
+    let seen = await server.value
+    require(seen != none)
+    expect(seen!.1.isEmpty)
+    connections.closeConnections()
+    listener.close()
+}
+
+@test(arguments: [false, true])
+fn withNoAnswerTheBodyIsSentOnceTheTimeIsUp(_ late: Bool) async throws {
+    let listener = listen()
+    let server = Task.spawn { try? await answerOnce(listener, .AfterBody(lateContinue: late)) }
+    let (connections, request) = post(listener, HttpBody(text: "hello"), wait: Duration.milliseconds(1))
+    let response = try await HttpClient(connections).send(request)
+    expect(response.status == .ok && (try await response.body.text()) == "ok")
+    connections.closeConnections()
+    let seen = await server.value
+    expect(seen?.1 == "hello".utf8Bytes())
+    listener.close()
+}
+
+@test
+fn aTimeoutOfZeroOrNoBodySendsAtOnce() async throws {
+    let listener = listen()
+    let server = Task.spawn { try? await answerOnce(listener, .AfterBody(lateContinue: false)) }
+    let (connections, request) = post(listener, HttpBody(text: "now"), wait: Duration.zero)
+    let response = try await HttpClient(connections).send(request)
+    expect(response.status == .ok)
+    _ = try await response.body.bytes()
+    connections.closeConnections()
+    expect((await server.value)?.1 == "now".utf8Bytes())
+    let other = listen()
+    let empty = Task.spawn { try? await answerOnce(other, .AfterBody(lateContinue: false)) }
+    var (plain, bare) = post(other, HttpBody(bytes: []))
+    bare.body = none
+    expect(try await HttpClient(plain).send(bare).status == .ok)
+    plain.closeConnections()
+    expect((await empty.value)?.1.isEmpty == true)
+    listener.close()
+    other.close()
+}

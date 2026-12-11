@@ -1,0 +1,134 @@
+module Sable.Net.Http
+
+/// A `Content-Disposition` (RFC 6266, and RFC 7578 for a form's parts):
+/// "attachment", "inline" or "form-data", and its parameters, a file's
+/// name of `filename*` (RFC 8187) where it has one. .NET's
+/// `ContentDispositionHeaderValue`.
+///
+/// ```sable
+/// let given = try! ContentDisposition.parse("attachment; filename=\"plain.txt\"; filename*=UTF-8''%E2%82%AC.txt")
+/// assert(given.type == "attachment" && given.fileName == "€.txt")
+/// assert("\(ContentDisposition.attachment(fileName: "€.txt"))" == "attachment; filename=\"_.txt\"; filename*=UTF-8''%E2%82%AC.txt")
+/// assert("\(ContentDisposition.formData(name: "upload", fileName: "a.png"))" == "form-data; name=\"upload\"; filename=\"a.png\"")
+/// ```
+@derive(Equatable, Debug)
+public struct ContentDisposition: Formattable, Parsable, Sendable {
+    /// Its type, lowercased.
+    public var type: String
+
+    /// Its parameters, in order, `filename*` as it was written.
+    public var parameters: HeaderParameter[>..] = []
+
+    public init(_ type: String, parameters: HeaderParameter[:] = []) {
+        self.type = type.asciiLowercased()
+        self.parameters = parameters.toArray()
+    }
+
+    /// A download saved under the name: quoted where it is ASCII, else an
+    /// ASCII stand-in and the name itself as `filename*`, in UTF-8.
+    public static fn attachment(fileName: String) -> ContentDisposition {
+        var disposition = ContentDisposition("attachment")
+        disposition.fileName = fileName
+        return disposition
+    }
+
+    /// A form's part, of the field and, for a file, its name.
+    public static fn formData(name: String, fileName: String? = none) -> ContentDisposition {
+        var disposition = ContentDisposition("form-data", parameters: [HeaderParameter("name", name)])
+        if let file = fileName {
+            disposition.fileName = file
+        }
+
+        return disposition
+    }
+
+    /// The disposition of the field's value: ParseError where it is not
+    /// one.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> ContentDisposition {
+        var lexer = HeaderLexer(text.toString())
+        lexer.space()
+        guard let type = lexer.token() else {
+            throw lexer.failure("a disposition of no type")
+        }
+
+        let parameters = try lexer.parameters()
+        try lexer.end("a disposition")
+        return ContentDisposition(type, parameters: parameters)
+    }
+
+    /// The parameter of the name, whatever its case: its extended form
+    /// (`name*`, RFC 8187) decoded where it has one, of UTF-8 or
+    /// ISO-8859-1, before the plain one.
+    public fn parameter(_ name: String) -> String? {
+        if let extended = HeaderParameter.find(name + "*", in: parameters) {
+            if let decoded = HttpHeaders.extendedValue(extended.utf8Bytes()) {
+                return decoded
+            }
+        }
+
+        return HeaderParameter.find(name, in: parameters)
+    }
+
+    /// The form's field (`name`).
+    public var name: String? => parameter("name")
+
+    /// The file's name (`filename`, or `filename*`). Set to one that is
+    /// not printable ASCII, it is written as `filename*` too, in UTF-8
+    /// (RFC 8187), and `filename` is, of a form's part, the name itself,
+    /// as a browser sends it (RFC 7578 §4.2), else an ASCII stand-in, each
+    /// character that is not ASCII a '_' (RFC 6266 §4.3).
+    public var fileName: String? {
+        get {
+            return parameter("filename")
+        }
+        set {
+            HeaderParameter.setting("filename*", none, in: &parameters)
+            guard let name = newValue else {
+                HeaderParameter.setting("filename", none, in: &parameters)
+                return
+            }
+
+            var plain: U8[>..] = []
+            var ascii = true
+            let form = type == "form-data"
+            for byte in name.utf8Bytes() {
+                if byte >= 0x80 {
+                    ascii = false
+                    if form {
+                        plain.append(byte)
+                    } else if (byte & 0xC0) != 0x80 {
+                        plain.append(0x5F)
+                    }
+                } else if (byte < 0x20 || byte == 0x7F) && !form {
+                    ascii = false
+                    plain.append(0x5F)
+                } else {
+                    plain.append(byte)
+                }
+            }
+
+            HeaderParameter.setting("filename", String.fromUtf8Lossy(plain), in: &parameters)
+            if !ascii {
+                parameters.append(HeaderParameter("filename*", "UTF-8''" + MultipartBody.extended(name)))
+            }
+        }
+    }
+
+    /// "type; name=value", `name` and `filename` always quoted, as
+    /// browsers write and best read them, CR and LF in them as %0D and
+    /// %0A; `filename*` never quoted.
+    public fn format(_ spec: FormatSpec) -> String {
+        var text = type
+        for parameter in parameters {
+            if parameter.name.hasSuffix("*") {
+                text += "; \(parameter.name)=\(parameter.value)"
+            } else if HttpHeaders.sameName(parameter.name, "filename") || HttpHeaders.sameName(parameter.name, "name") {
+                text += "; \(parameter.name)=" + MultipartBody.quoted(parameter.value)
+            } else {
+                text += "; \(parameter)"
+            }
+        }
+
+        return spec.padded(text)
+    }
+}

@@ -1,0 +1,313 @@
+module Sable.Net.Http
+
+import Sable.Time
+
+/// A parameter of a field's value: a media type's `charset`, a
+/// `Content-Disposition`'s `filename`, an authentication scheme's `realm`.
+/// Its name is matched whatever its case; its value is as it was given,
+/// unquoted.
+///
+/// ```sable
+/// let parameter = HeaderParameter("charset", "utf-8")
+/// assert("\(parameter)" == "charset=utf-8")
+/// assert("\(HeaderParameter("title", "a b"))" == "title=\"a b\"")
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct HeaderParameter: Formattable, Sendable {
+    public var name: String
+    public var value: String
+
+    public init(_ name: String, _ value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    /// `name=value`, the value quoted unless it is a token.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded(name + "=" + HeaderParameter.quotedIfNeeded(value))
+    }
+
+    /// The value as a token where it is one, else as a quoted string (RFC
+    /// 9110 §5.6.4), '"' and '\' escaped.
+    ///
+    /// ```sable
+    /// assert(HeaderParameter.quotedIfNeeded("abc") == "abc")
+    /// assert(HeaderParameter.quotedIfNeeded("say \"hi\"") == "\"say \\\"hi\\\"\"")
+    /// assert(HeaderParameter.quotedIfNeeded("") == "\"\"")
+    /// ```
+    public static fn quotedIfNeeded(_ value: String) -> String {
+        let bytes = value.utf8Bytes()
+        var token = !bytes.isEmpty
+        for byte in bytes {
+            if !HeaderLexer.isTokenByte(byte) {
+                token = false
+                break
+            }
+        }
+
+        if token {
+            return value
+        }
+
+        var quoted: U8[>..] = [0x22]
+        for byte in bytes {
+            if byte == 0x22 || byte == 0x5C {
+                quoted.append(0x5C)
+            }
+
+            quoted.append(byte)
+        }
+
+        quoted.append(0x22)
+        return String.fromUtf8Lossy(quoted)
+    }
+
+    /// The value of the parameter of the name among them, whatever its case.
+    static fn find(_ name: String, in parameters: HeaderParameter[:]) -> String? {
+        for parameter in parameters {
+            if HttpHeaders.sameName(parameter.name, name) {
+                return parameter.value
+            }
+        }
+
+        return none
+    }
+
+    /// The parameters with the one of the name set to the value, or added.
+    static fn setting(_ name: String, _ value: String?, in parameters: inout HeaderParameter[>..]) {
+        var kept: HeaderParameter[>..] = []
+        var done = false
+        for parameter in parameters {
+            if HttpHeaders.sameName(parameter.name, name) {
+                if let given = value, !done {
+                    kept.append(HeaderParameter(parameter.name, given))
+                    done = true
+                }
+            } else {
+                kept.append(parameter)
+            }
+        }
+
+        if let given = value, !done {
+            kept.append(HeaderParameter(name, given))
+        }
+
+        parameters = kept
+    }
+}
+
+/// HTTP's dates (RFC 9110 §5.6.7): written as IMF-fixdate, and read in
+/// that form and the two obsolete ones a recipient must take, RFC 850's
+/// and asctime's.
+///
+/// ```sable
+/// let date = UtcDateTime.fromUnix(784111777)
+/// assert(HttpDate.format(date) == "Sun, 06 Nov 1994 08:49:37 GMT")
+/// assert(HttpDate.parse("Sun, 06 Nov 1994 08:49:37 GMT") == date)
+/// assert(HttpDate.parse("Sunday, 06-Nov-94 08:49:37 GMT") == date)
+/// assert(HttpDate.parse("Sun Nov  6 08:49:37 1994") == date)
+/// assert(HttpDate.parse("yesterday") == none)
+/// ```
+public struct HttpDate {
+    /// The date as IMF-fixdate, in whole seconds.
+    public static fn format(_ date: UtcDateTime) -> String {
+        return UtcDateTime.fromUnix(date.secondsSinceEpoch).format(pattern: "ddd, dd MMM yyyy HH:mm:ss 'GMT'")
+    }
+
+    /// The date of the text, in any of the three forms; none for other
+    /// text. A two-digit year of RFC 850's is the latest that is not more
+    /// than 50 years after `now`'s.
+    public static fn parse(_ text: String, now: UtcDateTime? = none) -> UtcDateTime? {
+        let words = HttpDate.words(text.trimmed().toString())
+        // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+        if words.count == 6 && words[0].count == 4 && words[0].hasSuffix(",") && words[5] == "GMT" {
+            return HttpDate.date(day: words[1], month: words[2], year: words[3], time: words[4], twoDigits: false, now: now)
+        }
+
+        // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+        if words.count == 4 && words[0].hasSuffix(",") && words[3] == "GMT" {
+            let parts = words[1].split('-')
+            if parts.count != 3 {
+                return none
+            }
+
+            return HttpDate.date(day: parts[0].toString(), month: parts[1].toString(), year: parts[2].toString(), time: words[2], twoDigits: true, now: now)
+        }
+
+        // asctime: Sun Nov  6 08:49:37 1994
+        if words.count == 5 && words[0].count == 3 {
+            return HttpDate.date(day: words[2], month: words[1], year: words[4], time: words[3], twoDigits: false, now: now)
+        }
+
+        return none
+    }
+
+    static fn words(_ text: String) -> String[>..] {
+        var words: String[>..] = []
+        for part in text.split(' ') {
+            if !part.isEmpty {
+                words.append(part.toString())
+            }
+        }
+
+        return words
+    }
+
+    static fn date(day: String, month: String, year: String, time: String, twoDigits: Bool, now: UtcDateTime?) -> UtcDateTime? {
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        guard let index = months.firstIndex(of: month) else {
+            return none
+        }
+
+        let clock = time.split(':')
+        if clock.count != 3 || (twoDigits ? year.count != 2 : year.count != 4) || day.isEmpty || day.count > 2 {
+            return none
+        }
+
+        guard let d = try? Int.parse(day), var y = try? Int.parse(year),
+            let h = try? Int.parse(clock[0]), let m = try? Int.parse(clock[1]), let s = try? Int.parse(clock[2]) else {
+            return none
+        }
+
+        if twoDigits {
+            // RFC 9110 §5.6.7: not more than 50 years in the future.
+            let current = (now ?? UtcDateTime.now()).local.year
+            y += current - current % 100
+            if y > current + 50 {
+                y -= 100
+            }
+        }
+
+        return UtcDateTime.of(year: y, month: index + 1, day: d, hour: h, minute: m, second: s)
+    }
+}
+
+/// A field's value read a part at a time: tokens, quoted strings and
+/// parameters, as RFC 9110 §5.6 writes them.
+struct HeaderLexer {
+    let bytes: U8[>..]
+    var at: Int = 0
+
+    init(_ text: String) {
+        self.bytes = text.utf8Bytes()
+    }
+
+    var isAtEnd: Bool => at >= bytes.count
+
+    /// The byte there, or -1 at the end.
+    var next: Int => at < bytes.count ? Int(bytes[at]) : -1
+
+    /// Whether the byte is a token's (`tchar`).
+    static fn isTokenByte(_ byte: U8) -> Bool {
+        if byte >= 0x30 && byte <= 0x39 || byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A {
+            return true
+        }
+
+        return match byte {
+            case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E => true
+            default                                                                                       => false
+        }
+    }
+
+    mutating fn space() {
+        while at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09) {
+            at += 1
+        }
+    }
+
+    /// Past the byte, if it is there.
+    mutating fn take(_ byte: U8) -> Bool {
+        if at < bytes.count && bytes[at] == byte {
+            at += 1
+            return true
+        }
+
+        return false
+    }
+
+    /// The token there; none if there is none.
+    mutating fn token() -> String? {
+        let start = at
+        while at < bytes.count && HeaderLexer.isTokenByte(bytes[at]) {
+            at += 1
+        }
+
+        return at == start ? none : String.fromUtf8Lossy(bytes[start..<at])
+    }
+
+    /// The quoted string there, unquoted; none if there is none, or it
+    /// does not end.
+    mutating fn quoted() -> String? {
+        if !take(0x22) {
+            return none
+        }
+
+        var value: U8[>..] = []
+        while at < bytes.count {
+            let byte = bytes[at]
+            at += 1
+            if byte == 0x22 {
+                return String.fromUtf8Lossy(value)
+            }
+
+            if byte == 0x5C && at < bytes.count {
+                value.append(bytes[at])
+                at += 1
+            } else {
+                value.append(byte)
+            }
+        }
+
+        return none
+    }
+
+    mutating fn tokenOrQuoted() -> String? {
+        return next == 0x22 ? quoted() : token()
+    }
+
+    /// Why the value is not one, where it stopped being.
+    fn failure(_ reason: String) -> ParseError {
+        return .Malformed(at: at, reason: reason)
+    }
+
+    /// Nothing but white space left, or a failure.
+    mutating fn end(_ what: String) throws(ParseError) {
+        space()
+        if !isAtEnd {
+            throw failure("\(what) has more after it")
+        }
+    }
+
+    /// The parameters there, each after a ';' (RFC 9110 §5.6.6), up to
+    /// something that is not one.
+    mutating fn parameters() throws(ParseError) -> HeaderParameter[>..] {
+        var parameters: HeaderParameter[>..] = []
+        while true {
+            space()
+            if !take(0x3B) {
+                return parameters
+            }
+
+            space()
+            if isAtEnd || next == 0x3B || next == 0x2C {
+                continue
+            }
+
+            guard let name = token() else {
+                throw failure("a parameter of no name")
+            }
+
+            space()
+            if !take(0x3D) {
+                throw failure("a parameter of no value")
+            }
+
+            space()
+            guard let value = tokenOrQuoted() else {
+                throw failure("a parameter's value that is neither a token nor a quoted string")
+            }
+
+            parameters.append(HeaderParameter(name, value))
+        }
+    }
+}

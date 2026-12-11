@@ -1,0 +1,239 @@
+module Sable.Net.Http
+
+import Sable.Time
+
+/// A `Cache-Control` field's directives (RFC 9111 §5.2, with RFC 8246's
+/// `immutable` and RFC 5861's `stale-while-revalidate` and
+/// `stale-if-error`): those of a request and those of a response, each a
+/// property, and any other kept as it came. .NET's `CacheControlHeaderValue`.
+///
+/// ```sable
+/// let control = try! CacheControl.parse("public, max-age=3600, no-cache=\"Set-Cookie\"")
+/// assert(control.isPublic && control.maxAge == Duration.seconds(3600) && control.noCacheFields == ["Set-Cookie"])
+/// var written = CacheControl()
+/// written.noStore = true
+/// written.maxAge = Duration.zero
+/// assert("\(written)" == "no-store, max-age=0")
+/// ```
+@derive(Equatable, Debug)
+public struct CacheControl: Formattable, Parsable, Sendable {
+    /// `no-cache`: a stored response is not used without being validated.
+    public var noCache: Bool = false
+
+    /// The fields `no-cache="…"` names, which only those are about.
+    public var noCacheFields: String[>..] = []
+
+    /// `no-store`: nothing of it is stored.
+    public var noStore: Bool = false
+
+    /// `no-transform`: no one between changes its content.
+    public var noTransform: Bool = false
+
+    /// `max-age`: how long it is fresh, or how old a response is taken.
+    public var maxAge: Duration? = none
+
+    /// `s-maxage`: `max-age` for shared caches.
+    public var sharedMaxAge: Duration? = none
+
+    /// `max-stale`: a stale response is taken; by so much at most if a
+    /// value is given (`maxStaleLimit`).
+    public var maxStale: Bool = false
+    public var maxStaleLimit: Duration? = none
+
+    /// `min-fresh`: a response fresh for at least so much longer.
+    public var minFresh: Duration? = none
+
+    /// `only-if-cached`: a stored response, or 504.
+    public var onlyIfCached: Bool = false
+
+    /// `must-revalidate`, and `proxy-revalidate` for shared caches.
+    public var mustRevalidate: Bool = false
+    public var proxyRevalidate: Bool = false
+
+    /// `must-understand`.
+    public var mustUnderstand: Bool = false
+
+    /// `public`: any cache may store it.
+    public var isPublic: Bool = false
+
+    /// `private`: only the user's own cache stores it, or, with fields
+    /// (`privateFields`), stores all but those.
+    public var isPrivate: Bool = false
+    public var privateFields: String[>..] = []
+
+    /// `immutable`: it will not change while it is fresh.
+    public var immutable: Bool = false
+
+    /// `stale-while-revalidate` and `stale-if-error`.
+    public var staleWhileRevalidate: Duration? = none
+    public var staleIfError: Duration? = none
+
+    /// The directives that are none of these, as they came: a name, and
+    /// its value or "" for none.
+    public var extensions: HeaderParameter[>..] = []
+
+    public init() { }
+
+    /// The directives of the field's value: ParseError where it is not a
+    /// list of them, or a directive of seconds has none.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> CacheControl {
+        var control = CacheControl()
+        for element in HttpHeaders.listElements(text.toString()) {
+            var lexer = HeaderLexer(element)
+            guard let name = lexer.token() else {
+                throw lexer.failure("a directive of no name")
+            }
+
+            lexer.space()
+            var value: String? = none
+            if lexer.take(0x3D) {
+                lexer.space()
+                value = lexer.tokenOrQuoted()
+                if value == none {
+                    throw lexer.failure("a directive's value that is neither a token nor a quoted string")
+                }
+            }
+
+            try lexer.end("a directive")
+            try control.set(name.asciiLowercased(), value, lexer)
+        }
+
+        return control
+    }
+
+    mutating fn set(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) {
+        match name {
+            case "no-cache" => {
+                noCache = true
+                noCacheFields = CacheControl.fields(value)
+            }
+            case "no-store"     => noStore = true
+            case "no-transform" => noTransform = true
+            case "max-age"      => maxAge = try CacheControl.seconds(name, value, lexer)
+            case "s-maxage"     => sharedMaxAge = try CacheControl.seconds(name, value, lexer)
+            case "max-stale" => {
+                maxStale = true
+                maxStaleLimit = value == none ? none : try CacheControl.seconds(name, value, lexer)
+            }
+            case "min-fresh"        => minFresh = try CacheControl.seconds(name, value, lexer)
+            case "only-if-cached"   => onlyIfCached = true
+            case "must-revalidate"  => mustRevalidate = true
+            case "proxy-revalidate" => proxyRevalidate = true
+            case "must-understand"  => mustUnderstand = true
+            case "public"           => isPublic = true
+            case "private" => {
+                isPrivate = true
+                privateFields = CacheControl.fields(value)
+            }
+            case "immutable"              => immutable = true
+            case "stale-while-revalidate" => staleWhileRevalidate = try CacheControl.seconds(name, value, lexer)
+            case "stale-if-error"         => staleIfError = try CacheControl.seconds(name, value, lexer)
+            default                       => extensions.append(HeaderParameter(name, value ?? ""))
+        }
+    }
+
+    /// A delta-seconds (§1.2.2): one too great for an Int is the greatest.
+    static fn seconds(_ name: String, _ value: String?, _ lexer: HeaderLexer) throws(ParseError) -> Duration {
+        guard let text = value else {
+            throw lexer.failure("\(name) of no seconds")
+        }
+
+        for byte in text.utf8Bytes() {
+            if byte < 0x30 || byte > 0x39 {
+                throw lexer.failure("\(name) of seconds that are not digits")
+            }
+        }
+
+        let count = (try? Int.parse(text)) ?? 2147483648
+        return Duration.seconds(count < 2147483648 ? count : 2147483648)
+    }
+
+    static fn fields(_ value: String?) -> String[>..] {
+        var names: String[>..] = []
+        if let text = value {
+            for part in text.split(',') {
+                let name = part.trimmed().toString()
+                if !name.isEmpty {
+                    names.append(name)
+                }
+            }
+        }
+
+        return names
+    }
+
+    /// The directives that are set, in the order of the properties, then
+    /// the others.
+    public fn format(_ spec: FormatSpec) -> String {
+        var parts: String[>..] = []
+        if noCache {
+            parts.append(noCacheFields.isEmpty ? "no-cache" : "no-cache=\"\(noCacheFields.joined(separator: ", "))\"")
+        }
+
+        if noStore {
+            parts.append("no-store")
+        }
+
+        if noTransform {
+            parts.append("no-transform")
+        }
+
+        if let age = maxAge {
+            parts.append("max-age=\(age.totalSeconds)")
+        }
+
+        if let age = sharedMaxAge {
+            parts.append("s-maxage=\(age.totalSeconds)")
+        }
+
+        if maxStale {
+            parts.append(maxStaleLimit == none ? "max-stale" : "max-stale=\(maxStaleLimit!.totalSeconds)")
+        }
+
+        if let fresh = minFresh {
+            parts.append("min-fresh=\(fresh.totalSeconds)")
+        }
+
+        if onlyIfCached {
+            parts.append("only-if-cached")
+        }
+
+        if mustRevalidate {
+            parts.append("must-revalidate")
+        }
+
+        if proxyRevalidate {
+            parts.append("proxy-revalidate")
+        }
+
+        if mustUnderstand {
+            parts.append("must-understand")
+        }
+
+        if isPublic {
+            parts.append("public")
+        }
+
+        if isPrivate {
+            parts.append(privateFields.isEmpty ? "private" : "private=\"\(privateFields.joined(separator: ", "))\"")
+        }
+
+        if immutable {
+            parts.append("immutable")
+        }
+
+        if let stale = staleWhileRevalidate {
+            parts.append("stale-while-revalidate=\(stale.totalSeconds)")
+        }
+
+        if let stale = staleIfError {
+            parts.append("stale-if-error=\(stale.totalSeconds)")
+        }
+
+        for directive in extensions {
+            parts.append(directive.value.isEmpty ? directive.name : "\(directive)")
+        }
+
+        return spec.padded(parts.joined(separator: ", "))
+    }
+}

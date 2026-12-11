@@ -162,7 +162,7 @@ struct FileResponder {
         }
 
         if let modified = file.lastModified {
-            headers.add("Last-Modified", HttpServer.httpDate(modified))
+            headers.add("Last-Modified", HttpDate.format(modified))
         }
 
         if let cache = file.cacheControl {
@@ -242,39 +242,40 @@ struct FileResponder {
 
     /// Whether an If-Match or If-None-Match list has the tag: "*" has
     /// every one, even none; a weak comparison takes "W/" tags, a strong
-    /// one none.
+    /// one none. A "*" among tags is taken as "*", and what is not a tag
+    /// left out.
     static fn matches(_ list: String, _ given: String?, strongly: Bool) -> Bool {
-        let etag = given ?? ""
-        let own = FileResponder.opaque(etag)
-        for part in list.split(',') {
-            let tag = part.trimmed().toString()
-            if tag == "*" {
+        let own = FileResponder.tag(given)
+        for element in HttpHeaders.listElements(list) {
+            if element == "*" {
                 return true
             }
 
-            if given == none || strongly && (tag.hasPrefix("W/") || etag.hasPrefix("W/")) {
-                continue
-            }
-
-            if FileResponder.opaque(tag) == own {
-                return true
+            if let tag = try? EntityTag.parse(element) {
+                if own != none && tag.matches(own!, strongly: strongly) {
+                    return true
+                }
             }
         }
 
         return false
     }
 
-    static fn opaque(_ tag: String) -> String {
-        return tag.hasPrefix("W/") ? .fromUtf8Lossy(tag.utf8Bytes()[2...]) : tag
+    static fn tag(_ text: String?) -> EntityTag? {
+        guard let given = text else {
+            return none
+        }
+
+        return try? EntityTag.parse(given)
     }
 
-    /// An HTTP date (IMF-fixdate); none for another form.
+    /// An HTTP date; none for other text.
     static fn date(_ text: String?) -> UtcDateTime? {
         guard let given = text else {
             return none
         }
 
-        return try? UtcDateTime.parse(given.trimmed().toString(), pattern: "ddd, dd MMM yyyy HH:mm:ss 'GMT'")
+        return HttpDate.parse(given)
     }
 
     /// Whether If-Range lets the range be served: none, or its validator
@@ -284,16 +285,15 @@ struct FileResponder {
             return true
         }
 
-        let text = condition.trimmed().toString()
-        if text.hasPrefix("\"") {
-            guard let tag = file.etag else {
+        if let wanted = try? EntityTag.parse(condition) {
+            guard let own = FileResponder.tag(file.etag) else {
                 return false
             }
 
-            return !tag.hasPrefix("W/") && text == tag
+            return wanted.matches(own, strongly: true)
         }
 
-        guard let at = FileResponder.date(text), let modified = file.lastModified else {
+        guard let at = FileResponder.date(condition), let modified = file.lastModified else {
             return false
         }
 
@@ -305,56 +305,15 @@ struct FileResponder {
     /// which is answered whole; none for a range of no byte of the file
     /// (416).
     static fn span(_ field: String, _ total: Int) -> (Int, Int)? {
-        let text = field.trimmed().toString()
-        if !text.hasPrefix("bytes=") || text.contains(",") {
+        guard let range = try? HttpRange.parse(field) else {
             return (-1, -1)
         }
 
-        let spec = String.fromUtf8Lossy(text.utf8Bytes()[6...]).trimmed().toString()
-        guard let dash = spec.firstIndex(of: '-') else {
+        if range.unit != "bytes" || range.ranges.count != 1 {
             return (-1, -1)
         }
 
-        let first = spec[..<dash].toString()
-        let last = spec[spec.index(after: dash)...].toString()
-        if first.isEmpty {
-            // The last n bytes.
-            guard let count = try? Int.parse(last) else {
-                return (-1, -1)
-            }
-
-            if count <= 0 || total == 0 {
-                return none
-            }
-
-            return (total - count > 0 ? total - count : 0, total - 1)
-        }
-
-        guard let start = try? Int.parse(first) else {
-            return (-1, -1)
-        }
-
-        if start < 0 {
-            return (-1, -1)
-        }
-
-        if start >= total {
-            return none
-        }
-
-        if last.isEmpty {
-            return (start, total - 1)
-        }
-
-        guard let end = try? Int.parse(last) else {
-            return (-1, -1)
-        }
-
-        if end < start {
-            return (-1, -1)
-        }
-
-        return (start, end < total - 1 ? end : total - 1)
+        return range.ranges[0].span(of: total)
     }
 }
 

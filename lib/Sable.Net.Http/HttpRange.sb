@@ -1,0 +1,242 @@
+module Sable.Net.Http
+
+/// A range of a `Range` field (RFC 9110 §14.1.1): from its first byte to
+/// its last, either left out — "500-" is from 500 to the end, "-500" the
+/// last 500. .NET's `RangeItemHeaderValue`.
+///
+/// ```sable
+/// assert(ByteRange(first: 0, last: 99).span(of: 1000)! == (0, 99))
+/// assert(ByteRange(first: 900).span(of: 1000)! == (900, 999))
+/// assert(ByteRange(suffix: 300).span(of: 100)! == (0, 99))
+/// assert(ByteRange(first: 1000).span(of: 1000) == none)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct ByteRange: Formattable, Sendable {
+    /// The first byte; none for the last `last` bytes.
+    public var first: Int?
+
+    /// The last byte, or how many at the end for a suffix; none for to the
+    /// end.
+    public var last: Int?
+
+    /// The bytes from the first, to the last or the end.
+    public init(first: Int, last: Int? = none) {
+        self.first = first
+        self.last = last
+    }
+
+    /// The last so many bytes.
+    public init(suffix count: Int) {
+        self.first = none
+        self.last = count
+    }
+
+    /// Its first and last byte in a representation of so many: none if it
+    /// has no byte of it (§14.1.1's unsatisfiable range).
+    public fn span(of total: Int) -> (Int, Int)? {
+        guard let start = first else {
+            let count = last ?? 0
+            if count <= 0 || total == 0 {
+                return none
+            }
+
+            return (total > count ? total - count : 0, total - 1)
+        }
+
+        if start >= total {
+            return none
+        }
+
+        guard let end = last else {
+            return (start, total - 1)
+        }
+
+        return (start, end < total - 1 ? end : total - 1)
+    }
+
+    /// "first-last", "first-" or "-count".
+    public fn format(_ spec: FormatSpec) -> String {
+        guard let start = first else {
+            return spec.padded("-\(last ?? 0)")
+        }
+
+        return spec.padded(last == none ? "\(start)-" : "\(start)-\(last!)")
+    }
+}
+
+/// A request's `Range` (RFC 9110 §14.2): its unit and the ranges of it
+/// asked for. .NET's `RangeHeaderValue`.
+///
+/// ```sable
+/// let range = try! HttpRange.parse("bytes=0-99, -50")
+/// assert(range.unit == "bytes" && range.ranges == [ByteRange(first: 0, last: 99), ByteRange(suffix: 50)])
+/// assert("\(range)" == "bytes=0-99, -50")
+/// assert((try? HttpRange.parse("bytes=9-1")) == none)
+/// ```
+@derive(Equatable, Debug)
+public struct HttpRange: Formattable, Parsable, Sendable {
+    /// The unit, lowercased: "bytes".
+    public var unit: String
+
+    public var ranges: ByteRange[>..]
+
+    public init(unit: String = "bytes", _ ranges: ByteRange[:]) {
+        self.unit = unit.asciiLowercased()
+        self.ranges = ranges.toArray()
+    }
+
+    /// The range of the field's value: ParseError where it is not one, or
+    /// a range's last byte is before its first.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> HttpRange {
+        var lexer = HeaderLexer(text.toString())
+        lexer.space()
+        guard let unit = lexer.token() else {
+            throw lexer.failure("a range of no unit")
+        }
+
+        if !lexer.take(0x3D) {
+            throw lexer.failure("a range of no '='")
+        }
+
+        let rest = String.fromUtf8Lossy(lexer.bytes[lexer.at...])
+        var ranges: ByteRange[>..] = []
+        for element in HttpHeaders.listElements(rest) {
+            ranges.append(try HttpRange.range(element))
+        }
+
+        if ranges.isEmpty {
+            throw .Empty
+        }
+
+        return HttpRange(unit: unit, ranges)
+    }
+
+    static fn range(_ text: String) throws(ParseError) -> ByteRange {
+        guard let dash = text.firstIndex(of: '-') else {
+            throw .Malformed(at: 0, reason: "a range of no '-'")
+        }
+
+        let before = text[..<dash].toString()
+        let after = text[text.index(after: dash)...].toString()
+        if before.isEmpty {
+            return ByteRange(suffix: try HttpRange.number(after))
+        }
+
+        let first = try HttpRange.number(before)
+        if after.isEmpty {
+            return ByteRange(first: first)
+        }
+
+        let last = try HttpRange.number(after)
+        if last < first {
+            throw .Malformed(at: 0, reason: "a range whose last byte is before its first")
+        }
+
+        return ByteRange(first: first, last: last)
+    }
+
+    /// Digits alone, as a number.
+    static fn number(_ text: String) throws(ParseError) -> Int {
+        if text.isEmpty {
+            throw .Empty
+        }
+
+        for (i, byte) in text.utf8Bytes().enumerated() {
+            if byte < 0x30 || byte > 0x39 {
+                throw .InvalidDigit(at: i)
+            }
+        }
+
+        return try Int.parse(text)
+    }
+
+    /// "unit=range, range".
+    public fn format(_ spec: FormatSpec) -> String {
+        var parts: String[>..] = []
+        for range in ranges {
+            parts.append("\(range)")
+        }
+
+        return spec.padded(unit + "=" + parts.joined(separator: ", "))
+    }
+}
+
+/// A response's `Content-Range` (RFC 9110 §14.4): the bytes of the
+/// representation it carries, and how many it has, either unknown ("*").
+/// .NET's `ContentRangeHeaderValue`.
+///
+/// ```sable
+/// let range = try! ContentRange.parse("bytes 0-99/1000")
+/// assert(range.first == 0 && range.last == 99 && range.length == 1000)
+/// assert("\(ContentRange(unsatisfiable: 1000))" == "bytes */1000")
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct ContentRange: Formattable, Parsable, Sendable {
+    /// The unit, lowercased: "bytes".
+    public var unit: String = "bytes"
+
+    /// The first and the last byte carried; none for an unsatisfied range.
+    public var first: Int? = none
+    public var last: Int? = none
+
+    /// How many bytes the representation has; none if unknown.
+    public var length: Int? = none
+
+    /// The bytes from first to last of a representation of so many.
+    public init(first: Int, last: Int, length: Int?) {
+        self.first = first
+        self.last = last
+        self.length = length
+    }
+
+    /// What a 416 says: no range, and how many there are.
+    public init(unsatisfiable length: Int) {
+        self.length = length
+    }
+
+    /// The range of the field's value: ParseError where it is not one.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> ContentRange {
+        var lexer = HeaderLexer(text.toString())
+        lexer.space()
+        guard let unit = lexer.token() else {
+            throw lexer.failure("a content range of no unit")
+        }
+
+        lexer.space()
+        let rest = String.fromUtf8Lossy(lexer.bytes[lexer.at...]).trimmed().toString()
+        let parts = rest.split('/')
+        if parts.count != 2 {
+            throw lexer.failure("a content range of no '/'")
+        }
+
+        let span = parts[0].toString()
+        let total = parts[1].toString()
+        let length = total == "*" ? none : try HttpRange.number(total)
+        var range = ContentRange(unsatisfiable: 0)
+        range.unit = unit.asciiLowercased()
+        range.length = length
+        if span == "*" {
+            if length == none {
+                throw lexer.failure("a content range of neither bytes nor a length")
+            }
+
+            return range
+        }
+
+        let given = try HttpRange.range(span)
+        guard let last = given.last, given.first != none, last < (length ?? Int.max) else {
+            throw lexer.failure("a content range of no first and last byte in its length")
+        }
+
+        range.first = given.first
+        range.last = given.last
+        return range
+    }
+
+    /// "unit first-last/length", "*" for what is not there.
+    public fn format(_ spec: FormatSpec) -> String {
+        let span = first == none ? "*" : "\(first!)-\(last!)"
+        let total = length == none ? "*" : "\(length!)"
+        return spec.padded("\(unit) \(span)/\(total)")
+    }
+}

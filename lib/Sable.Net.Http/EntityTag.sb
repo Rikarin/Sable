@@ -1,0 +1,154 @@
+module Sable.Net.Http
+
+/// An entity tag (RFC 9110 §8.8.3): a representation's validator, opaque
+/// text in quotes, weak if it is written `W/`. .NET's `EntityTagHeaderValue`.
+///
+/// ```sable
+/// let tag = try! EntityTag.parse("W/\"v1\"")
+/// assert(tag.isWeak && tag.opaque == "v1" && "\(tag)" == "W/\"v1\"")
+/// assert(tag.matches(EntityTag("v1"), strongly: false) && !tag.matches(EntityTag("v1"), strongly: true))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct EntityTag: Formattable, Parsable, Sendable {
+    /// What is between the quotes.
+    public var opaque: String
+
+    /// Whether it is weak: two representations of it are alike in meaning,
+    /// not byte for byte.
+    public var isWeak: Bool
+
+    /// The tag of the text, which has no '"', strong unless asked.
+    public init(_ opaque: String, isWeak: Bool = false) {
+        self.opaque = opaque
+        self.isWeak = isWeak
+    }
+
+    /// The tag of the text: ParseError where it is not one.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> EntityTag {
+        var lexer = HeaderLexer(text.toString())
+        lexer.space()
+        let tag = try EntityTag.read(&lexer)
+        try lexer.end("an entity tag")
+        return tag
+    }
+
+    static fn read(_ lexer: inout HeaderLexer) throws(ParseError) -> EntityTag {
+        var isWeak = false
+        if lexer.take(0x57) {
+            if !lexer.take(0x2F) {
+                throw lexer.failure("an entity tag's W of no '/'")
+            }
+
+            isWeak = true
+        }
+
+        if !lexer.take(0x22) {
+            throw lexer.failure("an entity tag that is not quoted")
+        }
+
+        let start = lexer.at
+        while lexer.next >= 0 && lexer.next != 0x22 {
+            let byte = lexer.next
+            if byte < 0x21 || byte == 0x7F {
+                throw lexer.failure("an entity tag of a byte it may not have")
+            }
+
+            lexer.at += 1
+        }
+
+        let end = lexer.at
+        if !lexer.take(0x22) {
+            throw lexer.failure("an entity tag that does not end")
+        }
+
+        return EntityTag(String.fromUtf8Lossy(lexer.bytes[start..<end]), isWeak: isWeak)
+    }
+
+    /// Whether the tags match (§8.8.3.2): of the same opaque text, and, by
+    /// the strong comparison, neither weak.
+    public fn matches(_ other: EntityTag, strongly: Bool) -> Bool {
+        if strongly && (isWeak || other.isWeak) {
+            return false
+        }
+
+        return opaque == other.opaque
+    }
+
+    /// `"opaque"`, after `W/` if it is weak.
+    public fn format(_ spec: FormatSpec) -> String {
+        return spec.padded((isWeak ? "W/\"" : "\"") + opaque + "\"")
+    }
+}
+
+/// What an `If-Match` or `If-None-Match` asks for (RFC 9110 §13.1.1,
+/// §13.1.2): any representation ("*"), or one of the tags.
+///
+/// ```sable
+/// let wanted = try! EntityTagCondition.parse("\"a\", W/\"b\"")
+/// assert(wanted.matches(EntityTag("b"), strongly: false) && !wanted.matches(EntityTag("b"), strongly: true))
+/// assert(EntityTagCondition.Wildcard.matches(none, strongly: true))
+/// assert("\(wanted)" == "\"a\", W/\"b\"")
+/// ```
+@derive(Equatable, Debug)
+public union EntityTagCondition: Formattable, Parsable, Sendable {
+    /// "*": any representation there is, even one of no tag.
+    Wildcard
+
+    /// One of the tags.
+    Tags(EntityTag[>..])
+
+    /// The condition of the field's value: ParseError where it is neither
+    /// "*" nor a list of tags.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> EntityTagCondition {
+        let value = text.toString().trimmed().toString()
+        if value == "*" {
+            return .Wildcard
+        }
+
+        var tags: EntityTag[>..] = []
+        for element in HttpHeaders.listElements(value) {
+            tags.append(try EntityTag.parse(element))
+        }
+
+        if tags.isEmpty {
+            throw .Empty
+        }
+
+        return .Tags(tags)
+    }
+
+    /// Whether the representation's tag is one asked for: with "*", any
+    /// is, even none; by the strong comparison, or the weak one.
+    public fn matches(_ tag: EntityTag?, strongly: Bool) -> Bool {
+        return match self {
+            case .Wildcard => true
+            case .Tags(let tags) => {
+                guard let given = tag else {
+                    return false
+                }
+
+                for wanted in tags {
+                    if wanted.matches(given, strongly: strongly) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+        }
+    }
+
+    public fn format(_ spec: FormatSpec) -> String {
+        return match self {
+            case .Wildcard => spec.padded("*")
+            case .Tags(let tags) => {
+                var parts: String[>..] = []
+                for tag in tags {
+                    parts.append("\(tag)")
+                }
+
+                return spec.padded(parts.joined(separator: ", "))
+            }
+        }
+    }
+}

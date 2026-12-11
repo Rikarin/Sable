@@ -100,19 +100,22 @@ public struct MoveChecker {
             }
         }
 
-        var variables: AllocStackInst[>..] = []
+        // A variable is followed whole, or by the part of it a 'move' takes
+        // out ('move s.field', #832): the rest of it is still there.
+        var variables: (slot: AllocStackInst, path: Int[>..])[>..] = []
         for block in function.blocks {
             for instruction in block.instructions {
-                if let slot = instruction as? AllocStackInst, slot.variableName != none, !slot.elementType.isTrivial,
-                    MoveChecker.isMoveOnly(slot.elementType) || MoveChecker.isTakenFrom(function, slot) {
-                    variables.append(slot)
+                if let slot = instruction as? AllocStackInst, slot.variableName != none, !slot.elementType.isTrivial {
+                    for path in MoveChecker.takenParts(function, slot) {
+                        variables.append((slot: slot, path: path))
+                    }
                 }
             }
         }
 
-        for variable in variables {
-            if let found = MoveChecker.useAfterMove(function, variable) {
-                let name = variable.variableName ?? ""
+        for (variable, path) in variables {
+            if let found = MoveChecker.useAfterMove(function, variable, path) {
+                let name = MoveChecker.partName(variable, path)
                 var message = "'\(name)' is used after its value was moved out of it, at \(whereOf(found.moved))"
                 if MoveChecker.isMoveOnly(variable.elementType) {
                     message += "; '\(variable.elementType)' is @noncopy, so using it moves it"
@@ -199,17 +202,40 @@ public struct MoveChecker {
         return false
     }
 
-    /// Whether an explicit 'move' takes from the variable: a 'load [take]' of it.
-    static fn isTakenFrom(_ function: SilFunction, _ slot: AllocStackInst) -> Bool {
+    /// The parts of the variable to follow: the whole of a move-only one,
+    /// and each that an explicit 'move' takes out — a 'load [take]' of it,
+    /// or of a field of it ('move s.field'), as a path from the slot.
+    static fn takenParts(_ function: SilFunction, _ slot: AllocStackInst) -> Int[>..][>..] {
+        var parts: Int[>..][>..] = []
+        if MoveChecker.isMoveOnly(slot.elementType) {
+            parts.append([])
+        }
+
         for block in function.blocks {
             for instruction in block.instructions {
-                if let take = instruction as? LoadInst, take.kind == .Take, take.address === slot {
-                    return true
+                if let take = instruction as? LoadInst, take.kind == .Take, let path = MoveChecker.pathOf(take.address, slot), !parts.contains(path) {
+                    parts.append(path)
                 }
             }
         }
 
-        return false
+        return parts
+    }
+
+    /// The variable's name, and the fields that lead to the part: 'p.a'.
+    static fn partName(_ slot: AllocStackInst, _ path: Int[>..]) -> String {
+        var name = slot.variableName ?? ""
+        var type = slot.elementType
+        for step in path {
+            guard step % 3 == 0, let structType = type as? StructType, step / 3 < structType.fields.count else {
+                return slot.variableName ?? ""
+            }
+
+            name += "." + structType.fields[step / 3].name
+            type = structType.fields[step / 3].type
+        }
+
+        return name
     }
 
     /// An operand that copies move-only elements into an array: a slice of
@@ -255,7 +281,7 @@ public struct MoveChecker {
     }
 
     /// The first read or move of the variable where it may already have been moved, with that move.
-    static fn useAfterMove(_ function: SilFunction, _ variable: AllocStackInst) -> (use: SilInstruction, moved: SilInstruction)? {
+    static fn useAfterMove(_ function: SilFunction, _ variable: AllocStackInst, _ path: Int[>..]) -> (use: SilInstruction, moved: SilInstruction)? {
         let blocks = SilVerifier.reversePostorder(function)
         var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
         for block in blocks {
@@ -290,7 +316,7 @@ public struct MoveChecker {
                 var state = merged.state
                 var moved = merged.moved
                 for instruction in block.instructions {
-                    let access = MoveChecker.effectOf(instruction, variable)
+                    let access = MoveChecker.effectOf(instruction, variable, path)
                     if access == .Write {
                         state = .Initialized
                         moved = none
@@ -355,51 +381,72 @@ public struct MoveChecker {
         return (state: state, moved: moved)
     }
 
-    /// Whether an address is a part of the slot: through fields, tuple elements and payloads.
-    static fn reaches(_ address: SilValue, _ slot: AllocStackInst) -> Bool {
+    /// The path from the slot to the part of it an address is, through
+    /// fields, tuple elements and payloads — a field i as 3i, an element
+    /// as 3i + 1, a case's payload as 3i + 2 — or none for an address
+    /// elsewhere.
+    static fn pathOf(_ address: SilValue, _ slot: AllocStackInst) -> Int[>..]? {
         if let s = address as? AllocStackInst {
-            return s === slot
+            return s === slot ? [] : none
         }
 
-        if let element = address as? StructElementAddrInst {
-            return MoveChecker.reaches(element.address, slot)
+        if let element = address as? StructElementAddrInst, var path = MoveChecker.pathOf(element.address, slot) {
+            path.append(3 * element.fieldIndex)
+            return path
         }
 
-        if let element = address as? TupleElementAddrInst {
-            return MoveChecker.reaches(element.address, slot)
+        if let element = address as? TupleElementAddrInst, var path = MoveChecker.pathOf(element.address, slot) {
+            path.append(3 * element.element + 1)
+            return path
         }
 
-        if let element = address as? EnumPayloadAddrInst {
-            return MoveChecker.reaches(element.address, slot)
+        if let element = address as? EnumPayloadAddrInst, var path = MoveChecker.pathOf(element.address, slot) {
+            path.append(3 * element.caseIndex + 2)
+            return path
         }
 
-        return false
+        return none
     }
 
-    /// What an instruction does to the variable: reads it, moves out of it, writes it, or ends it.
-    static fn effectOf(_ instruction: SilInstruction, _ variable: AllocStackInst) -> MoveAccess {
-        if let store = instruction as? StoreInst, store.address === variable {
+    /// Whether the part one path leads to holds the part another leads to.
+    static fn holds(_ outer: Int[>..], _ inner: Int[>..]) -> Bool {
+        if outer.count > inner.count {
+            return false
+        }
+
+        for i in 0..<outer.count {
+            if outer[i] != inner[i] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// What an instruction does to the part of the variable a path leads
+    /// to: reads it, moves it out, writes it, or ends it. One on another
+    /// part, which shares nothing with it, does nothing to it.
+    static fn effectOf(_ instruction: SilInstruction, _ variable: AllocStackInst, _ path: Int[>..]) -> MoveAccess {
+        if instruction is DeallocStackInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst {
+            return .Nothing
+        }
+
+        if let store = instruction as? StoreInst, let at = MoveChecker.pathOf(store.address, variable), MoveChecker.holds(at, path) {
             return .Write
         }
 
-        if let take = instruction as? LoadInst, take.kind == .Take, take.address === variable {
+        if let take = instruction as? LoadInst, take.kind == .Take, let at = MoveChecker.pathOf(take.address, variable), at == path {
             return .Take
         }
 
-        if let destroy = instruction as? DestroyAddrInst, destroy.address === variable {
+        if let destroy = instruction as? DestroyAddrInst, let at = MoveChecker.pathOf(destroy.address, variable), MoveChecker.holds(at, path) {
             return .Destroy
         }
 
-        if instruction is DeallocStackInst {
-            return .Nothing
-        }
-
-        if instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst {
-            return .Nothing
-        }
-
-        if instruction.operands.contains(where: { o in o.type is AddressType && MoveChecker.reaches(o, variable) }) {
-            return .Read
+        for operand in instruction.operands {
+            if operand.type is AddressType, let at = MoveChecker.pathOf(operand, variable), MoveChecker.holds(at, path) || MoveChecker.holds(path, at) {
+                return .Read
+            }
         }
 
         return .Nothing

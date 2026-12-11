@@ -825,8 +825,11 @@ extension FunctionLowering {
             }
 
             _ = hold(subject)
+            let taken = takenPayload(arm, matched.subject, subject)
             if arm.isDefault {
                 branch(body)
+            } else if let binding = taken {
+                takePayload(binding, subject, body, nextArm)
             } else {
                 for i in 0..<arm.patterns.count {
                     let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
@@ -843,7 +846,9 @@ extension FunctionLowering {
             }
 
             _ = unhold(subject)
-            destroy(subject)
+            if taken == none {
+                destroy(subject)
+            }
 
             if let statement = arm.body as? BoundStatement {
                 self.statement(statement)
@@ -883,6 +888,47 @@ extension FunctionLowering {
         }
 
         return UnitValue.instance
+    }
+
+    /// The binding an arm takes the payload of a moved subject into,
+    /// rather than copy it out of the subject and destroy that ('match move
+    /// value { case .Some(let v) => … }', #832): the arm's one pattern, with
+    /// no guard, binds the whole payload of a case held by value. Another
+    /// arm then has nothing to destroy. Not a temporary's: one copied out of
+    /// what holds it, the passes borrow instead, and a take would keep the
+    /// copy.
+    fn takenPayload(_ arm: BoundMatchArm, _ written: BoundExpression, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
+        guard let moved = written as? BoundUnaryOperator, moved.operatorKind == .Move, !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none, isOwned(subject),
+            let enumType = subject.type as? EnumType else {
+            return none
+        }
+
+        var found: (binding: BoundBindingPattern, caseIndex: Int)? = none
+        if let unionCase = arm.patterns[0] as? BoundUnionCasePattern, unionCase.payload.count == 1, unionCase.unionCase.payload.count == 1,
+            let binding = unionCase.payload[0] as? BoundBindingPattern {
+            found = (binding: binding, caseIndex: enumType.caseIndex(unionCase.unionCase.name))
+        } else if let somePattern = arm.patterns[0] as? BoundSomePattern, let binding = somePattern.payload as? BoundBindingPattern {
+            found = (binding: binding, caseIndex: enumType.caseIndex("Some"))
+        }
+
+        guard let taken = found, taken.caseIndex >= 0, let payloadType = enumType.cases[taken.caseIndex].payload, !payloadType.isTrivial,
+            !generator.isIndirect(enumType, taken.caseIndex), lowerType(taken.binding.local.type) == payloadType, slotFor(taken.binding.local, taken.binding.syntax) != none else {
+            return none
+        }
+
+        return taken
+    }
+
+    /// Tests the subject for the case, and takes its payload into the
+    /// binding, the subject ending with nothing released.
+    fn takePayload(_ taken: (binding: BoundBindingPattern, caseIndex: Int), _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        let payloadType = (subject.type as! EnumType).cases[taken.caseIndex].payload!
+        let target = function.addBlock()
+        let payload = FunctionLowering.payload(target, payloadType)
+        jump(SwitchEnumInst(subject, [(caseIndex: taken.caseIndex, target: target)], failed))
+        current = target
+        bindLocal(taken.binding.local, emit(BuiltinInst("enum_take_payload", payloadType, [payload, subject])), taken.binding.syntax)
+        branch(matched)
     }
 
     /// 'if c { a } else { b }' as a value: the condition branches, as for

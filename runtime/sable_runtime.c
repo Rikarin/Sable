@@ -20,7 +20,8 @@
 // traps, numbers, strings, hashing, arrays, the leak check, metadata, inline
 // layout and the standard streams (io.c). Standard adds the executor and
 // threads (frames, tasks, watchdog, locks, foreign threads, parallel loops),
-// the system (sockets, files, watching, processes, the terminal, IPC, trust)
+// the system (sockets, files, watching, processes, the terminal, IPC, trust,
+// key stores)
 // and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs,
 // checksums, validation) and the diagnostics endpoint, and a browser's
 // runtime (SABLE_BROWSER) the page's calls (page.c). Full adds the tools: backtraces named by the
@@ -100,6 +101,7 @@ static void coverage_write(void) {}
 #include "crypto.c"
 #include "ciphers.c"
 #include "trust.c"
+#include "keystore.c"
 #include "codecs.c"
 #include "checksums.c"
 #endif

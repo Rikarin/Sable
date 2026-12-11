@@ -645,17 +645,28 @@ extension FunctionLowering {
     /// 'T[]', '(T) -> Int', which would need a value of that type made of
     /// the opened one), one a result or an error names inside another type,
     /// which cannot be erased — those calls run the callee's instance for
-    /// the existential, as before. The callee is compiled once. None when
-    /// none opens.
+    /// the existential, as before. The callee is compiled once. A 'some P'
+    /// parameter is a type parameter of its own (ownTypeParameters), opened
+    /// as one: 'f(x)' for 'fn f(_ x: some P)' as for 'fn f<T: P>(_ x: T)'.
+    /// None when none opens.
     fn opensExistential(_ call: BoundCall) -> (parameter: TypeParameterSymbol, argument: Int)[>..]? {
         let callee = call.function
-        if callee.typeParameters.isEmpty || call.arguments.count != callee.parameters.count || current == none {
+        let own = callee.ownTypeParameters
+        if own.isEmpty || call.arguments.count != callee.parameters.count || current == none {
             return none
         }
 
         var opens: (parameter: TypeParameterSymbol, argument: Int)[>..] = []
-        for parameter in callee.typeParameters {
-            if parameter.constraints.isEmpty {
+        for parameter in own {
+            // A 'some P' parameter's type is the opaque type it stands for.
+            var named: TypeSymbol = parameter
+            var constraints = parameter.constraints
+            if let opaque = parameter.opaqueParameter {
+                named = opaque
+                constraints = [opaque.constraint]
+            }
+
+            if constraints.isEmpty {
                 continue
             }
 
@@ -694,9 +705,14 @@ extension FunctionLowering {
             for i in 0..<callee.parameters.count {
                 let type = callee.parameters[i].type
                 let modifier = callee.parameters[i].modifier
-                if type.equals(parameter) && (modifier == .None || modifier == .In || modifier == .InOut) && sub(call.arguments[i].type).equals(existential) {
+
+                // A 'some P' parameter's type is its own type parameter,
+                // which names no other (SilGen.mentions says any opaque type
+                // may).
+                let ofItsOwn = (type as? OpaqueTypeSymbol).map({ $0.origin == none }) ?? false
+                if type.equals(named) && (modifier == .None || modifier == .In || modifier == .InOut) && sub(SilGen.passedAsItIs(call.arguments[i]).type).equals(existential) {
                     taking.append(i)
-                } else if SilGen.mentions(type, [parameter]) {
+                } else if !ofItsOwn && SilGen.mentions(type, [parameter]) {
                     other = true
                 }
             }
@@ -719,7 +735,7 @@ extension FunctionLowering {
             openedParameters.append(each.parameter)
         }
 
-        if callee.typeParameters.contains(where: { p in
+        if own.contains(where: { p in
             p.constraints.contains(where: { SilGen.mentions($0, openedParameters) })
         }) || generator.openedShape(callee) == none {
             return none
@@ -838,7 +854,7 @@ extension FunctionLowering {
             let opened = TypeParameterSymbol.openedExistential(layout.parameter, protocolTypes)
             let taken = call.function.parameters[index].modifier == .InOut
             if taken {
-                guard let storage = address(call.arguments[index], &borrows) else {
+                guard let storage = address(SilGen.passedAsItIs(call.arguments[index]), &borrows) else {
                     endAll(borrows)
                     endLent()
                     return none
@@ -853,7 +869,7 @@ extension FunctionLowering {
                     requirements.append((parameter: opened, protocolType: definition))
                 }
             } else {
-                guard let existential = expression(call.arguments[index]) else {
+                guard let existential = expression(SilGen.passedAsItIs(call.arguments[index])) else {
                     endLent()
                     return none
                 }

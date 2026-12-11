@@ -1754,7 +1754,9 @@ B)` opens both — when it is constrained to protocols that are not generic,
 exactly one parameter names it, as exactly `T`, taken by value or `inout`
 (the value is changed in the existential's box, first made its own), and the
 result, if it names it at all, is `T`, which is erased to the existential
-again. Not opened (the callee's copy for the existential runs, so a
+again. A `some P` parameter is a type parameter of its own (docs/03 §3.2),
+opened as one: `twice(shape)` for `fn twice(_ x: some Shape)` too. Not
+opened (the callee's copy for the existential runs, so a
 requirement that takes `Self` is unreachable in it): a type parameter two
 parameters name, since the two existentials may hold different types; one
 a parameter names inside another type (`T?`, `T[]`, `(T) -> Int`); one a result or an error names inside another type (`T?`, `T[]`,

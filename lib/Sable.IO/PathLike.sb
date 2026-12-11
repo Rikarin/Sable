@@ -22,6 +22,41 @@ extension String: PathLike {
     }
 }
 
+extension PathLike {
+    // The path as the runtime's calls take it, as FilePath's 'given': a
+    // String is that already, and no path is made of it, nor another string
+    // (#807).
+    fn given() throws(IoError) -> String {
+        if let text = self as? String {
+            if text.contains(character: '\u{0}') {
+                throw .InvalidInput(path: Path.text(filePath))
+            }
+
+            return text
+        }
+
+        return try filePath.given()
+    }
+
+    // Whether its last name starts with a dot, which hides it on a system
+    // other than Windows; false on Windows, where the system says what is
+    // hidden and nothing is looked at.
+    var dotNamed: Bool {
+        get {
+            #if os(windows)
+            return false
+            #else
+            if let text = self as? String {
+                return isDotNamed(text.utf8)
+            }
+
+            let path = filePath
+            return path.style == .Windows ? path.fileName?.hasPrefix(".") ?? false : isDotNamed(path.bytes)
+            #endif
+        }
+    }
+}
+
 extension FilePath: PathLike {
     /// The path itself.
     public var filePath: FilePath {
@@ -45,31 +80,33 @@ extension FilePath: PathLike {
     // the end are dropped, as a link with one after it is followed.
     fn named() throws(IoError) -> String {
         let text = try given()
-        let parsed = parse()
-        let spans = parsed.spans
-        if spans.isEmpty || spans[spans.count - 1].kind != .Normal {
-            throw .InvalidInput(path: Path.text(self))
+        // The last part, found from the end with no parts made (#807).
+        let (leading, prefixEnd) = windowsPrefix()
+        let verbatim = leading == .Verbatim || leading == .VerbatimUnc || leading == .VerbatimDisk
+        let rootEnd = prefixEnd < bytes.count && isSeparator(bytes[prefixEnd], verbatim: verbatim) ? prefixEnd + 1 : prefixEnd
+        var end = bytes.count
+        while end > rootEnd && isSeparator(bytes[end - 1], verbatim: verbatim) {
+            end -= 1
         }
 
-        let last = spans[spans.count - 1]
-        // Parsed, a '.' at the end is no part: it is not a name either.
-        var end = last.end
-        while end < bytes.count {
-            if !isSeparator(bytes[end], verbatim: parsed.verbatim) {
-                throw .InvalidInput(path: Path.text(self))
-            }
+        var start = end
+        while start > rootEnd && !isSeparator(bytes[start - 1], verbatim: verbatim) {
+            start -= 1
+        }
 
-            end += 1
+        let length = end - start
+        if length == 0 || bytes[start] == pathDot && (length == 1 || length == 2 && bytes[start + 1] == pathDot) {
+            throw .InvalidInput(path: Path.text(self))
         }
 
         // Windows drops the dots and spaces a name ends with, so that '...'
         // is the directory it is in.
-        let lastByte = bytes[last.end - 1]
-        if style == .Windows && !parsed.verbatim && (lastByte == pathDot || lastByte == 0x20) {
+        let lastByte = bytes[end - 1]
+        if style == .Windows && !verbatim && (lastByte == pathDot || lastByte == 0x20) {
             throw .InvalidInput(path: Path.text(self))
         }
 
-        return last.end == bytes.count ? text : piece(0, last.end).systemString
+        return end == bytes.count ? text : piece(0, end).systemString
     }
 
     // A name in this directory, by its bytes as the system gave them.

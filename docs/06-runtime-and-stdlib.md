@@ -1825,7 +1825,13 @@ Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
                     JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
                     AES and AES-GCM key wrap, ECDH-ES, PBES2; AES-GCM and
                     AES-CBC-HMAC), JsonWebToken, JwtClaims and
-                    JwtValidator (RFC 7519, RFC 8725's checks); CoseKey,
+                    JwtValidator (RFC 7519, RFC 8725's checks);
+                    OpenIdConfiguration (OpenID Connect Discovery 1.0,
+                    the issuer checked) and JsonWebKeySetCache (an
+                    issuer's JWKS kept for its max-age, fetched again for
+                    a 'kid' it has not, at most once an interval, the last
+                    good set served while a fetch fails; over
+                    Sable.Net.Http, core as this is); CoseKey,
                     CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
                     and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
                     EdDSA, RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,

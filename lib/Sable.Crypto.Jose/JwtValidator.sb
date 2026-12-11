@@ -2,6 +2,7 @@ module Sable.Crypto.Jose
 
 import Sable.Concurrency
 import Sable.Crypto
+import Sable.Net.Http
 import Sable.Serialize
 import Sable.Time
 
@@ -56,8 +57,9 @@ public struct JwtValidator {
     /// Whether a token without 'exp' is refused.
     public var requiresExpiration: Bool = true
 
-    /// Validation by those algorithms, with those keys.
-    public init(algorithms: JwsAlgorithm[:], keys: JsonWebKeySet) {
+    /// Validation by those algorithms, with those keys: none, for tokens
+    /// whose keys a `JsonWebKeySetCache` gives.
+    public init(algorithms: JwsAlgorithm[:], keys: JsonWebKeySet = JsonWebKeySet()) {
         self.algorithms = algorithms.toArray()
         self.keys = keys
     }
@@ -65,12 +67,37 @@ public struct JwtValidator {
     /// The token, if it is all it must be at the clock's time; throws why
     /// it is not.
     public fn validate<C: Clock>(_ token: String, clock: C) throws(JoseError) -> JsonWebToken where C.Instant == UtcDateTime {
-        return try validate(token, at: clock.now())
+        return try validate(try JsonWebToken.parse(token), keys, at: clock.now())
     }
 
-    fn validate(_ token: String, at now: UtcDateTime) throws(JoseError) -> JsonWebToken {
+    /// The token, if it is all it must be at the clock's time, verified
+    /// with a key of the issuer's set that the cache has: fetched again
+    /// first if the token's 'kid' is not in it, as the cache allows, so
+    /// that a key the issuer rotated in is taken. The validator's own
+    /// `keys` are not used. Throws why it is not.
+    ///
+    /// ```sable
+    /// let key = JsonWebKey(SymmetricKey.random(byteCount: 32), keyId: "2026-12")
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: JsonWebKeySet([key]).json)
+    /// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+    /// let cache = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake), clock: clock)
+    /// var claims = JwtClaims()
+    /// claims.expiration = UtcDateTime.fromUnix(1600)
+    /// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Hs256)
+    /// let validator = JwtValidator(algorithms: [.Hs256])
+    /// assert(try! await validator.validate(token, keys: cache, clock: clock).header.keyId == "2026-12")
+    /// ```
+    public fn validate<C: Clock>(_ token: String, keys cache: JsonWebKeySetCache, clock: C) async throws(JoseError) -> JsonWebToken where C.Instant == UtcDateTime {
         let read = try JsonWebToken.parse(token)
-        let header = read.header
+        // Nothing is fetched for a token that would be refused anyway.
+        _ = try allowedAlgorithm(read.header)
+        let set = try await cache.keys(forKeyId: read.header.keyId)
+        return try validate(read, set, at: clock.now())
+    }
+
+    /// The algorithm of the header, if it is one allowed.
+    fn allowedAlgorithm(_ header: JoseHeader) throws(JoseError) -> JwsAlgorithm {
         // A JWS has 'alg', or is not read.
         let name = header.algorithm ?? ""
         guard let algorithm = JwsAlgorithm.named(name) else {
@@ -81,6 +108,12 @@ public struct JwtValidator {
             throw .AlgorithmNotAllowed(algorithm: name)
         }
 
+        return algorithm
+    }
+
+    fn validate(_ read: JsonWebToken, _ keys: JsonWebKeySet, at now: UtcDateTime) throws(JoseError) -> JsonWebToken {
+        let header = read.header
+        let algorithm = try allowedAlgorithm(header)
         _ = try read.signature.verify(with: keys, algorithms: [algorithm])
         if let wanted = type {
             guard let own = header.type, JwtValidator.sameType(own, wanted) else {

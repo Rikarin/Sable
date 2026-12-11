@@ -1,0 +1,222 @@
+module Sable.Crypto.Jose
+
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+
+/// What an OpenID Provider says of itself (OpenID Connect Discovery 1.0
+/// §3), as it serves it at `<issuer>/.well-known/openid-configuration`:
+/// who it is, where its keys and endpoints are, and what it supports.
+/// `fetch` asks for it, and takes it only if the issuer it names is the
+/// one asked for (§4.3); its `jwksUri` is what a `JsonWebKeySetCache` is
+/// made of. A member it has no name for here is read by its name.
+///
+/// Of the members §3 requires, only 'issuer' and 'jwks_uri' are: they are
+/// what validating its tokens needs, and an OAuth 2.0 server's metadata
+/// (RFC 8414) has the same members, the rest of them optional.
+///
+/// .NET's `OpenIdConnectConfiguration`.
+///
+/// ```sable
+/// let json = "{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"https://id.example.com/keys\","
+///     + "\"id_token_signing_alg_values_supported\":[\"RS256\",\"none\",\"XX1\"]}"
+/// let configuration = try! OpenIdConfiguration.parse(json, issuer: "https://id.example.com")
+/// assert(configuration.jwksUri == "https://id.example.com/keys")
+/// assert(configuration.signingAlgorithms == [.Rs256])
+/// assert((try? OpenIdConfiguration.parse(json, issuer: "https://evil.example.com")) == none)
+/// ```
+public struct OpenIdConfiguration: Sendable {
+    /// 'issuer': who it is, the 'iss' of its tokens.
+    public let issuer: String
+
+    /// 'jwks_uri': where its JWK Set is.
+    public let jwksUri: String
+
+    /// 'authorization_endpoint'.
+    public let authorizationEndpoint: String?
+
+    /// 'token_endpoint'.
+    public let tokenEndpoint: String?
+
+    /// 'userinfo_endpoint'.
+    public let userInfoEndpoint: String?
+
+    /// 'registration_endpoint'.
+    public let registrationEndpoint: String?
+
+    /// 'end_session_endpoint' (OpenID Connect RP-Initiated Logout).
+    public let endSessionEndpoint: String?
+
+    /// 'scopes_supported'.
+    public let scopesSupported: String[>..]
+
+    /// 'response_types_supported'.
+    public let responseTypesSupported: String[>..]
+
+    /// 'grant_types_supported'.
+    public let grantTypesSupported: String[>..]
+
+    /// 'subject_types_supported'.
+    public let subjectTypesSupported: String[>..]
+
+    /// 'id_token_signing_alg_values_supported', as it names them.
+    public let idTokenSigningAlgValuesSupported: String[>..]
+
+    /// 'token_endpoint_auth_methods_supported'.
+    public let tokenEndpointAuthMethodsSupported: String[>..]
+
+    /// 'claims_supported'.
+    public let claimsSupported: String[>..]
+
+    /// 'code_challenge_methods_supported' (RFC 7636).
+    public let codeChallengeMethodsSupported: String[>..]
+
+    let json: JsonValue
+
+    init(_ json: JsonValue) throws(JoseError) {
+        let what = "an OpenID Provider's configuration"
+        guard let issuer = try Base64Url.textMember(json, "issuer", what) else {
+            throw .Malformed(reason: "\(what) without 'issuer'")
+        }
+
+        guard let jwksUri = try Base64Url.textMember(json, "jwks_uri", what) else {
+            throw .Malformed(reason: "\(what) without 'jwks_uri'")
+        }
+
+        self.issuer = issuer
+        self.jwksUri = jwksUri
+        authorizationEndpoint = try Base64Url.textMember(json, "authorization_endpoint", what)
+        tokenEndpoint = try Base64Url.textMember(json, "token_endpoint", what)
+        userInfoEndpoint = try Base64Url.textMember(json, "userinfo_endpoint", what)
+        registrationEndpoint = try Base64Url.textMember(json, "registration_endpoint", what)
+        endSessionEndpoint = try Base64Url.textMember(json, "end_session_endpoint", what)
+        scopesSupported = try OpenIdConfiguration.texts(json, "scopes_supported")
+        responseTypesSupported = try OpenIdConfiguration.texts(json, "response_types_supported")
+        grantTypesSupported = try OpenIdConfiguration.texts(json, "grant_types_supported")
+        subjectTypesSupported = try OpenIdConfiguration.texts(json, "subject_types_supported")
+        idTokenSigningAlgValuesSupported = try OpenIdConfiguration.texts(json, "id_token_signing_alg_values_supported")
+        tokenEndpointAuthMethodsSupported = try OpenIdConfiguration.texts(json, "token_endpoint_auth_methods_supported")
+        claimsSupported = try OpenIdConfiguration.texts(json, "claims_supported")
+        codeChallengeMethodsSupported = try OpenIdConfiguration.texts(json, "code_challenge_methods_supported")
+        self.json = json
+    }
+
+    /// The configuration the JSON object is; if an issuer is given, the
+    /// one it names must be it, character for character (§4.3).
+    public static fn parse(_ json: String, issuer: String? = none) throws(JoseError) -> OpenIdConfiguration {
+        let configuration = try OpenIdConfiguration(try Base64Url.parseObject(text: json, "an OpenID Provider's configuration"))
+        if let wanted = issuer {
+            if configuration.issuer != wanted {
+                throw .InvalidClaim(name: "issuer", reason: "is '\(configuration.issuer)', not '\(wanted)'")
+            }
+        }
+
+        return configuration
+    }
+
+    /// The configuration the issuer serves at
+    /// `<issuer>/.well-known/openid-configuration` (§4), fetched by the
+    /// client: `Unavailable` if it cannot be, and `InvalidClaim` if it
+    /// names another issuer. The issuer, and the configuration's
+    /// 'jwks_uri', must be https URLs unless `requiresHttps` is false — for
+    /// a test's issuer on loopback.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: "{\"issuer\":\"https://id.example.com/tenant\",\"jwks_uri\":\"https://id.example.com/keys\"}")
+    /// let configuration = try! await OpenIdConfiguration.fetch(issuer: "https://id.example.com/tenant", client: HttpClient(fake))
+    /// assert(configuration.issuer == "https://id.example.com/tenant")
+    /// assert(fake.requests[0].url.href == "https://id.example.com/tenant/.well-known/openid-configuration")
+    /// ```
+    public static fn fetch(issuer: String, client: HttpClient = HttpClient(), requiresHttps: Bool = true) async throws(JoseError) -> OpenIdConfiguration {
+        try OpenIdConfiguration.checkScheme(issuer, "the issuer", requiresHttps)
+        let base = issuer.hasSuffix("/") ? String(issuer.dropLast(1)) : issuer
+        let (text, _) = try await OpenIdConfiguration.fetchText(base + "/.well-known/openid-configuration", client, "the configuration of '\(issuer)'")
+        let configuration = try OpenIdConfiguration.parse(text, issuer: issuer)
+        try OpenIdConfiguration.checkScheme(configuration.jwksUri, "'jwks_uri'", requiresHttps)
+        return configuration
+    }
+
+    /// The value of a member, by its name: none when there is none.
+    public subscript(name: String) -> JsonValue? {
+        get {
+            return field(json, name)
+        }
+    }
+
+    /// The algorithms of `idTokenSigningAlgValuesSupported` the library
+    /// has, "none" left out: what a `JwtValidator` of its ID tokens may
+    /// allow.
+    public var signingAlgorithms: JwsAlgorithm[>..] {
+        get {
+            var found: JwsAlgorithm[>..] = []
+            for name in idTokenSigningAlgValuesSupported {
+                if let algorithm = JwsAlgorithm.named(name) {
+                    if algorithm != .Unsecured {
+                        found.append(algorithm)
+                    }
+                }
+            }
+
+            return found
+        }
+    }
+
+    /// A list of text, or none: an error if it is something else.
+    static fn texts(_ json: JsonValue, _ name: String) throws(JoseError) -> String[>..] {
+        guard let list = field(json, name) else {
+            return []
+        }
+
+        guard case .Array(_) = list else {
+            throw .Malformed(reason: "'\(name)' of an OpenID Provider's configuration is not a list")
+        }
+
+        var found: String[>..] = []
+        for item in itemsOf(list) {
+            guard let text = asText(item) else {
+                throw .Malformed(reason: "'\(name)' of an OpenID Provider's configuration is not a list of text")
+            }
+
+            found.append(text)
+        }
+
+        return found
+    }
+
+    /// Throws if the URL is not one, or is not https where it must be.
+    static fn checkScheme(_ url: String, _ what: String, _ requiresHttps: Bool) throws(JoseError) {
+        guard let parsed = try? Url.parse(url) else {
+            throw .Malformed(reason: "\(what) is not a URL: '\(url)'")
+        }
+
+        if requiresHttps && parsed.scheme != "https" {
+            throw .Unsupported(reason: "\(what) is not an https URL: '\(url)'")
+        }
+    }
+
+    /// The body of a GET of the URL, as text of at most a mebibyte, and
+    /// the response's header fields: `Unavailable` if there is none, or
+    /// the status is not 2xx.
+    static fn fetchText(_ url: String, _ client: HttpClient, _ what: String) async throws(JoseError) -> (String, HttpHeaders) {
+        var headers = HttpHeaders()
+        headers.set("Accept", "application/json")
+        let response: HttpResponse
+        do {
+            response = try await client.get(url, headers: headers)
+        } catch {
+            throw .Unavailable(reason: "\(what) could not be fetched: \(error.description())")
+        }
+
+        if !response.isSuccess {
+            response.body.close()
+            throw .Unavailable(reason: "\(what) could not be fetched: the answer was \(response.status.code)")
+        }
+
+        do {
+            return (try await response.body.text(limit: 1 << 20), response.headers)
+        } catch {
+            throw .Unavailable(reason: "\(what) could not be read: \(error.description())")
+        }
+    }
+}

@@ -1,0 +1,233 @@
+module Sable.Crypto.Jose
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net.Http
+import Sable.Time
+
+/// An issuer's JWK Set, fetched from its 'jwks_uri' and kept, for the keys
+/// of `JwtValidator.validate(_:keys:clock:)`: what lets an issuer rotate
+/// its keys without the program being told.
+///
+/// The set is kept for as long as the response's `Cache-Control: max-age`
+/// says (none for `no-store` or `no-cache`), `defaultMaxAge` if it says
+/// nothing, `maximumMaxAge` at most; after that it is fetched again when
+/// next asked for. A key id the set has not — a key the issuer has just
+/// rotated in — has it fetched again at once. Whatever asks, it is fetched
+/// at most once each `refetchInterval`, so that a flood of tokens naming
+/// keys that are not there cannot make it hammer the issuer: until the
+/// interval is over, the set it has is the answer. A fetch that fails
+/// leaves the last set that came in use; only when none ever came is the
+/// failure thrown. Fetches are one at a time: those asking meanwhile wait
+/// for the one under way and take what it gave.
+///
+/// Its time is its clock's: a `TestClock(at: UtcDateTime…)` in a test.
+/// .NET's `ConfigurationManager` with its `JsonWebKeySet`.
+///
+/// ```sable
+/// let key = JsonWebKey(SymmetricKey.random(byteCount: 32), keyId: "k1")
+/// let fake = FakeHttpHandler()
+/// var headers = HttpHeaders()
+/// headers.set("Cache-Control", "public, max-age=3600")
+/// fake.respond(.ok, headers: headers, text: JsonWebKeySet([key]).json)
+/// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+/// let cache = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake), clock: clock)
+/// assert(try! await cache.keys(forKeyId: "k1").key(id: "k1") != none)
+/// // Fresh for an hour, and "k2" asked for again only after the interval.
+/// assert(try! await cache.keys(forKeyId: "k2").key(id: "k2") == none)
+/// assert(fake.requests.count == 1 && cache.expiration == UtcDateTime.fromUnix(4600))
+/// ```
+@immutable
+public final class JsonWebKeySetCache {
+    /// Where the set is fetched from: the issuer's 'jwks_uri'.
+    public let uri: String
+
+    /// What fetches it.
+    public let client: HttpClient
+
+    /// How long a set is kept whose response says nothing of it.
+    public let defaultMaxAge: Duration
+
+    /// How long a set is kept at most, whatever its response says.
+    public let maximumMaxAge: Duration
+
+    /// How long after one fetch the next may be.
+    public let refetchInterval: Duration
+
+    let clock: JwksClock
+    let state: Mutex<JwksState>
+    let fetching: AsyncMutex
+
+    /// The set at the URI, fetched by the client, by the system's time.
+    public convenience init(
+        uri: String, client: HttpClient = HttpClient(), defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
+        refetchInterval: Duration = .minutes(5)
+    ) {
+        self.init(uri: uri, client: client, clock: SystemClock(), defaultMaxAge: defaultMaxAge, maximumMaxAge: maximumMaxAge, refetchInterval: refetchInterval)
+    }
+
+    /// The set at the URI, fetched by the client, by the clock's time.
+    public init<C: Clock>(
+        uri: String, client: HttpClient = HttpClient(), clock: C, defaultMaxAge: Duration = .hours(1), maximumMaxAge: Duration = .days(1),
+        refetchInterval: Duration = .minutes(5)
+    ) where C.Instant == UtcDateTime {
+        self.uri = uri
+        self.client = client
+        self.defaultMaxAge = defaultMaxAge
+        self.maximumMaxAge = maximumMaxAge
+        self.refetchInterval = refetchInterval
+        self.clock = JwksClock { clock.now() }
+        state = Mutex(JwksState())
+        fetching = AsyncMutex()
+    }
+
+    /// The set of the issuer's 'jwks_uri', its time the clock's.
+    ///
+    /// ```sable
+    /// let configuration = try! OpenIdConfiguration.parse("{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"https://id.example.com/keys\"}")
+    /// let cache = JsonWebKeySetCache(configuration, clock: TestClock(at: UtcDateTime.unixEpoch))
+    /// assert(cache.uri == "https://id.example.com/keys" && cache.current == none)
+    /// ```
+    public convenience init<C: Clock>(_ configuration: OpenIdConfiguration, client: HttpClient = HttpClient(), clock: C) where C.Instant == UtcDateTime {
+        self.init(uri: configuration.jwksUri, client: client, clock: clock)
+    }
+
+    /// The last set that came, if one has.
+    public var current: JsonWebKeySet? => state.withLock { $0.keys }
+
+    /// When the current set is to be fetched again.
+    public var expiration: UtcDateTime? => state.withLock { $0.keys != none ? $0.expiration : none }
+
+    /// The keys to verify with: the set kept, fetched first if it is
+    /// stale, if none has come, or if the key id is given and the set has
+    /// no key of it — each as the refetch interval allows. Throws
+    /// `Unavailable` only when no set has ever come.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.fail(with: .Timeout(Duration.seconds(10)))
+    /// let cache = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake), clock: TestClock(at: UtcDateTime.unixEpoch))
+    /// do {
+    ///     _ = try await cache.keys()
+    /// } catch {
+    ///     assert(error.description().hasPrefix("the JWK Set at 'https://id.example.com/keys' could not be fetched"))
+    /// }
+    /// ```
+    public fn keys(forKeyId id: String? = none) async throws(JoseError) -> JsonWebKeySet {
+        if let kept = state.withLock({ $0.answer(id, at: self.clock.now()) }) {
+            return kept
+        }
+
+        await fetching.lock()
+        do {
+            let keys = try await fetch(id)
+            fetching.unlock()
+            return keys
+        } catch {
+            fetching.unlock()
+            throw error
+        }
+    }
+
+    /// What `keys` gives once no other fetch is under way: the set as it
+    /// may be now, or a new one.
+    fn fetch(_ id: String?) async throws(JoseError) -> JsonWebKeySet {
+        let now = clock.now()
+        let kept = state.withLock { $0 }
+        if let keys = kept.answer(id, at: now) {
+            return keys
+        }
+
+        if let last = kept.attempted {
+            if now < last.adding(refetchInterval) {
+                if let keys = kept.keys {
+                    return keys
+                }
+
+                throw kept.failure ?? .Unavailable(reason: "the JWK Set at '\(uri)' could not be fetched")
+            }
+        }
+
+        state.withLock { $0.attempted = now }
+        do {
+            let (text, headers) = try await OpenIdConfiguration.fetchText(uri, client, "the JWK Set at '\(uri)'")
+            let keys = try JsonWebKeySet.parse(text)
+            let expiration = clock.now().adding(maxAge(headers))
+            state.withLock { (state: inout JwksState) in
+                state.keys = keys
+                state.expiration = expiration
+                state.failure = none
+            }
+
+            return keys
+        } catch {
+            let failure: JoseError = match error {
+                case .Unavailable(_) => error
+                default              => .Unavailable(reason: "the JWK Set at '\(uri)' is not one: \(error.description())")
+            }
+
+            let last = state.withLock { (state: inout JwksState) in
+                state.failure = failure
+                return state.keys
+            }
+
+            if let keys = last {
+                return keys
+            }
+
+            throw failure
+        }
+    }
+
+    /// How long the response says the set is fresh, within the bounds.
+    fn maxAge(_ headers: HttpHeaders) -> Duration {
+        var age = defaultMaxAge
+        if let control = headers.cacheControl {
+            if control.noStore || control.noCache {
+                age = .zero
+            } else if let given = control.maxAge {
+                age = given
+            }
+        }
+
+        return age > maximumMaxAge ? maximumMaxAge : age
+    }
+}
+
+/// The time it is, by the cache's clock.
+@immutable
+final class JwksClock {
+    let now: () -> UtcDateTime
+
+    init(_ now: @escaping @Sendable () -> UtcDateTime) {
+        self.now = now
+    }
+}
+
+/// What a cache has: the set, until when, when it was last fetched, and
+/// why that failed if it did.
+struct JwksState {
+    var keys: JsonWebKeySet? = none
+    var expiration: UtcDateTime = .unixEpoch
+    var attempted: UtcDateTime? = none
+    var failure: JoseError? = none
+
+    /// The set, if it is fresh and has the key id that is asked for.
+    fn answer(_ id: String?, at now: UtcDateTime) -> JsonWebKeySet? {
+        guard let set = keys else {
+            return none
+        }
+
+        if now >= expiration {
+            return none
+        }
+
+        if let wanted = id {
+            if set.key(id: wanted) == none {
+                return none
+            }
+        }
+
+        return set
+    }
+}

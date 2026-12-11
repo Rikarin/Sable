@@ -88,10 +88,11 @@ def main():
     sign = ["cms", "-sign", "-binary", "-in", "cms/content.txt", "-outform", "DER"]
     for name, arguments in (
         ("signed-ec", ["-signer", "ec.crt", "-inkey", "ec.key", "-nodetach", "-certfile", "root.crt"]),
-        ("signed-ec-sha384-keyid", ["-signer", "ec.crt", "-inkey", "ec.key", "-nodetach", "-md", "sha384", "-keyid"]),
+        ("signed-ec-sha384-keyid", ["-signer", "ec.crt", "-inkey", "ec.key", "-nodetach", "-md", "sha384", "-keyid", "-nocerts"]),
         ("signed-rsa-detached", ["-signer", "rsa.crt", "-inkey", "rsa.key"]),
         ("signed-rsa-pss", ["-signer", "rsa.crt", "-inkey", "rsa.key", "-nodetach", "-keyopt", "rsa_padding_mode:pss"]),
         ("signed-rsa-noattr", ["-signer", "rsa.crt", "-inkey", "rsa.key", "-nodetach", "-noattr"]),
+        ("signed-rsa-nocerts", ["-signer", "rsa.crt", "-inkey", "rsa.key", "-nodetach", "-nocerts"]),
         ("signed-two", ["-signer", "rsa.crt", "-inkey", "rsa.key", "-signer", "ec.crt", "-inkey", "ec.key", "-nodetach"]),
     ):
         make(*sign, "-out", f"cms/{name}.der", *arguments)

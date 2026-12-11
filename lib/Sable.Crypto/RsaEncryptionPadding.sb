@@ -1,0 +1,217 @@
+module Sable.Crypto
+
+/// How a message is made the number an RSA key encrypts (RFC 8017): OAEP,
+/// which is the one to choose, or the older PKCS #1 v1.5, which whoever
+/// learns whether a ciphertext deciphers can break (Bleichenbacher): for
+/// what is written so already, as CMS's and S/MIME's messages mostly are.
+///
+/// ```sable
+/// assert(RsaEncryptionPadding.Oaep(.Sha256) != .Pkcs1)
+/// ```
+@derive(Equatable, Debug)
+public union RsaEncryptionPadding: Sendable {
+    /// RSAES-PKCS1-v1_5.
+    Pkcs1
+
+    /// RSAES-OAEP of a hash, which makes the mask too, and no label.
+    Oaep(HashAlgorithm)
+}
+
+extension RsaPublicKey {
+    /// The message encrypted to the key, as long as the modulus.
+    /// InvalidParameter if it is longer than the padding leaves room for:
+    /// the modulus's bytes less 11 for PKCS #1, or less two digests and 2
+    /// for OAEP.
+    ///
+    /// ```sable
+    /// let key = RsaPrivateKey.generate(bits: 2048)
+    /// let ciphertext = try! key.publicKey.encrypt([1, 2, 3], padding: .Oaep(.Sha256))
+    /// assert(ciphertext.count == 256)
+    /// assert((try! key.decrypt(ciphertext, padding: .Oaep(.Sha256))) == [1, 2, 3])
+    /// ```
+    public fn encrypt(_ message: U8[:], padding: RsaEncryptionPadding) throws(CryptoError) -> U8[>..] {
+        let k = modulus.count
+        var encoded: U8[>..]
+        match padding {
+            case .Pkcs1 => {
+                if message.count > k - 11 {
+                    throw .InvalidParameter(reason: "a message of \(message.count) bytes, more than PKCS #1 leaves room for in \(k)")
+                }
+
+                encoded = [0, 2]
+                var filler = SecureRandom.bytes(k - 3 - message.count)
+                var i = 0
+                while i < filler.count {
+                    while filler[i] == 0 {
+                        filler[i] = SecureRandom.bytes(1)[0]
+                    }
+
+                    i += 1
+                }
+
+                encoded.append(contentsOf: filler)
+                encoded.append(0)
+                encoded.append(contentsOf: message)
+            }
+            case .Oaep(let hash) => {
+                let h = hash.digestByteCount
+                if message.count > k - 2 * h - 2 {
+                    throw .InvalidParameter(reason: "a message of \(message.count) bytes, more than OAEP of \(hash) leaves room for in \(k)")
+                }
+
+                var db = hash.digest(of: []).bytes
+                db.append(repeating: 0, count: k - message.count - 2 * h - 2)
+                db.append(1)
+                db.append(contentsOf: message)
+                let seed = SecureRandom.bytes(h)
+                let dbMask = RsaEncoding.mask(seed, count: k - h - 1, hash)
+                var i = 0
+                while i < db.count {
+                    db[i] ^= dbMask[i]
+                    i += 1
+                }
+
+                var maskedSeed = RsaEncoding.mask(db, count: h, hash)
+                i = 0
+                while i < h {
+                    maskedSeed[i] ^= seed[i]
+                    i += 1
+                }
+
+                encoded = [0]
+                encoded.append(contentsOf: maskedSeed)
+                encoded.append(contentsOf: db)
+            }
+        }
+
+        // Under the modulus: it begins with a zero.
+        return self.power(encoded)!
+    }
+}
+
+extension RsaPrivateKey {
+    /// The message the ciphertext was encrypted from, or InvalidPadding if
+    /// it is not one encrypted to this key by the padding. Which of the
+    /// checks failed takes no other time than another's would, but PKCS #1's
+    /// failing at all is what Bleichenbacher's attack learns from: where a
+    /// sender may be anyone, use OAEP, or go on with a random key when it
+    /// fails, as CMS does.
+    ///
+    /// ```sable
+    /// let key = RsaPrivateKey.generate(bits: 2048)
+    /// let ciphertext = try! key.publicKey.encrypt("key".utf8Bytes(), padding: .Pkcs1)
+    /// assert((try! key.decrypt(ciphertext, padding: .Pkcs1)) == "key".utf8Bytes())
+    /// do {
+    ///     _ = try key.decrypt(ciphertext, padding: .Oaep(.Sha1))
+    ///     assertionFailure("another padding")
+    /// } catch {
+    ///     assert(error == .InvalidPadding)
+    /// }
+    /// ```
+    public fn decrypt(_ ciphertext: U8[:], padding: RsaEncryptionPadding) throws(CryptoError) -> U8[>..] {
+        let k = publicKey.modulus.count
+        if ciphertext.count != k || !RsaPrivateKey.isUnder(ciphertext, publicKey.modulus) {
+            throw .InvalidPadding
+        }
+
+        var encoded = self.power(ciphertext)
+        defer {
+            encoded.zeroSecurely()
+        }
+
+        // Every byte looked at, whatever is wrong, and the verdicts kept as
+        // masks until the end.
+        var bad = U64(encoded[0])
+        var start = 0
+        match padding {
+            case .Pkcs1 => {
+                bad |= U64(encoded[1] ^ 2)
+                var found: U64 = 0
+                var i = 2
+                while i < k {
+                    let isZero = RsaPrivateKey.zeroMask(encoded[i])
+                    let first = isZero & ~found
+                    start = Int(blackBox(U64(start) | (first & U64(i + 1))))
+                    found |= isZero
+                    i += 1
+                }
+
+                bad |= ~found & 1
+                // At least eight bytes of padding.
+                bad |= RsaPrivateKey.lessMask(start, 11) & 1
+            }
+            case .Oaep(let hash) => {
+                let h = hash.digestByteCount
+                if k < 2 * h + 2 {
+                    throw .InvalidPadding
+                }
+
+                var seed = RsaEncoding.mask(encoded[h + 1...], count: h, hash)
+                var i = 0
+                while i < h {
+                    seed[i] ^= encoded[1 + i]
+                    i += 1
+                }
+
+                let dbMask = RsaEncoding.mask(seed, count: k - h - 1, hash)
+                i = 0
+                while i < dbMask.count {
+                    encoded[h + 1 + i] ^= dbMask[i]
+                    i += 1
+                }
+
+                let label = hash.digest(of: []).bytes
+                i = 0
+                while i < h {
+                    bad |= U64(encoded[h + 1 + i] ^ label[i])
+                    i += 1
+                }
+
+                var found: U64 = 0
+                i = 2 * h + 1
+                while i < k {
+                    let byte = encoded[i]
+                    let isOne = RsaPrivateKey.zeroMask(byte ^ 1)
+                    let first = isOne & ~found
+                    start = Int(blackBox(U64(start) | (first & U64(i + 1))))
+                    // Before the one, only zeros.
+                    bad |= ~found & ~isOne & U64(byte)
+                    found |= isOne
+                    i += 1
+                }
+
+                bad |= ~found & 1
+            }
+        }
+
+        if blackBox(bad) != 0 {
+            throw .InvalidPadding
+        }
+
+        return encoded[start...].toArray()
+    }
+
+    /// All ones if the byte is zero, else zero.
+    static fn zeroMask(_ byte: U8) -> U64 {
+        return blackBox(0 &- ((U64(byte) &- 1) >> 63))
+    }
+
+    /// One if a is less than b, else zero, of numbers far under 2^63.
+    static fn lessMask(_ a: Int, _ b: Int) -> U64 {
+        return blackBox(((a &- b) unchecked as U64) >> 63)
+    }
+
+    /// Whether the bytes, as many as the modulus's, are a number under it.
+    static fn isUnder(_ bytes: U8[:], _ modulus: U8[:]) -> Bool {
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] != modulus[i] {
+                return bytes[i] < modulus[i]
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+}

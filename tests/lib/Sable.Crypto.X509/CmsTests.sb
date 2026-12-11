@@ -1,0 +1,191 @@
+module CmsTests
+
+// CMS SignedData and EnvelopedData (Sable.Crypto.X509): OpenSSL's messages
+// (tools/conformance/pkcs12/make.py made the files of cms/, of the keys of
+// pkcs12/) verified and decrypted, the library's own made and read, and
+// read by OpenSSL where it is there. Run with tools/stdlib-coverage.sh
+// Sable.Crypto.X509.
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Time
+
+fn bytes(_ name: String) -> U8[>..] {
+    return try! File.readBytes("tests/lib/Sable.Crypto.X509/\(name)")
+}
+
+fn text(_ name: String) -> String {
+    return try! File.read("tests/lib/Sable.Crypto.X509/\(name)")
+}
+
+let content: U8[>..] = bytes("cms/content.txt")
+let rsaKey: PrivateKey = try! .parse(pem: text("pkcs12/rsa.key"))
+let ecKey: PrivateKey = try! .parse(pem: text("pkcs12/ec.key"))
+let rsaCertificate: Certificate = try! .parse(pem: text("pkcs12/rsa.crt"))
+let ecCertificate: Certificate = try! .parse(pem: text("pkcs12/ec.crt"))
+let root: Certificate = try! .parse(pem: text("pkcs12/root.crt"))
+
+// Each file, whether its content is apart, and its signers' certificates.
+@test(arguments: [
+    ("signed-ec", false, ["Sable Test EC"]),
+    ("signed-ec-sha384-keyid", false, ["Sable Test EC"]),
+    ("signed-rsa-detached", true, ["Sable Test RSA"]),
+    ("signed-rsa-pss", false, ["Sable Test RSA"]),
+    ("signed-rsa-noattr", false, ["Sable Test RSA"]),
+    ("signed-two", false, ["Sable Test RSA", "Sable Test EC"]),
+])
+fn openSslsSignedMessagesAreVerified(_ name: String, _ detached: Bool, _ subjects: String[>..]) throws {
+    let message = try CmsSignedData.parse(der: bytes("cms/\(name).der"))
+    expect(message.contentType == ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1]))
+    expect((message.content == none) == detached)
+    let given = detached ? content : none
+    // The key identifier's message carries no chain: the certificate is given.
+    let signers = try message.verify(content: given, certificates: [ecCertificate])
+    expect(signers.map { "\($0.subject)" }.sorted() == subjects.map { "CN=\($0)" }.sorted())
+    for each in signers {
+        _ = try CertificateVerifier(roots: TrustStore([root])).verify(each, intermediates: message.certificates, purpose: none)
+    }
+
+    var changed = content
+    changed[0] ^= 1
+    expectThrows { _ = try message.verify(content: changed, certificates: [ecCertificate]) }
+    expect(try CmsSignedData.parse(pem: message.pem).der == message.der)
+}
+
+@test(arguments: [
+    (SignatureAlgorithm.RsaPkcs1(.Sha384), HashAlgorithm.Sha384),
+    (SignatureAlgorithm.RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32), HashAlgorithm.Sha256),
+])
+fn rsaSignsByEachPadding(_ algorithm: SignatureAlgorithm, _ hash: HashAlgorithm) throws {
+    let time = UtcDateTime.fromUnix(1_900_000_000)
+    let message = try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate, chain: [root], algorithm: algorithm, signingTime: time)
+    let signer = message.signers[0]
+    expect(signer.signatureAlgorithm == algorithm && signer.digestAlgorithm == hash && signer.signingTime == time)
+    expect(signer.certificate == rsaCertificate && message.certificates.count == 2 && message.certificates.contains(root))
+    expect(try message.verify() == [rsaCertificate])
+}
+
+@test
+fn theLibrarysSignaturesAreChecked() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Ed")).selfSigned(with: key)
+    let message = try CmsSignedData.sign(content, key: key, certificate: certificate, detached: true)
+    expect(message.signers[0].digestAlgorithm == .Sha512 && message.signers[0].signatureAlgorithm == .Ed25519)
+    expectThrows(CertificateError.Invalid(reason: "a detached signature, and no content to check it with")) { _ = try message.verify() }
+    expect(try message.verify(content: content) == [certificate])
+    expectThrows(CertificateError.InvalidSignature(subject: "CN=Ed")) { _ = try message.verify(content: []) }
+
+    // A key that is not the certificate's, or that does not sign.
+    expectThrows(CertificateError.Invalid(reason: "a key that is not the certificate's")) {
+        _ = try CmsSignedData.sign(content, key: ecKey, certificate: certificate)
+    }
+
+    let x = X25519PrivateKey.generate().anyKey
+    let issued = try CertificateBuilder(subject: DistinguishedName(commonName: "X")).issued(to: x.publicKey, by: certificate, signingKey: key)
+    expectThrows(CertificateError.Unsupported(reason: "a key that does not sign")) { _ = try CmsSignedData.sign(content, key: x, certificate: issued) }
+    expectThrows { _ = try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate, algorithm: .RsaPkcs1(.Sha1)) }
+    expectThrows { _ = try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate, algorithm: .Ecdsa(.Sha256)) }
+}
+
+@test
+fn aSignerWithoutItsCertificateIsRefused() throws {
+    // Signed by key identifier, and by issuer and serial number, with no
+    // certificate carried.
+    let byKey = try CmsSignedData.parse(der: bytes("cms/signed-ec-sha384-keyid.der"))
+    expect(byKey.signers[0].certificate == none && byKey.certificates.isEmpty)
+    expectThrows(CertificateError.UnknownIssuer(issuer: "a key identifier")) { _ = try byKey.verify() }
+    let byIssuer = try CmsSignedData.parse(der: bytes("cms/signed-rsa-nocerts.der"))
+    expectThrows(CertificateError.UnknownIssuer(issuer: "CN=Sable Test Root")) { _ = try byIssuer.verify() }
+    expect(try byIssuer.verify(certificates: [ecCertificate, rsaCertificate]) == [rsaCertificate])
+}
+
+@test
+fn whatIsNoMessageIsRefused() throws {
+    expectThrows { _ = try CmsSignedData.parse(der: [0x30, 0x00]) }
+    expectThrows { _ = try CmsSignedData.parse(der: bytes("cms/enveloped-rsa.der")) }
+    expectThrows(CertificateError.Malformed(reason: "no CMS in the PEM")) { _ = try CmsSignedData.parse(pem: root.pem) }
+    expectThrows { _ = try CmsEnvelopedData.parse(der: [0x30, 0x00]) }
+    expectThrows { _ = try CmsEnvelopedData.parse(der: bytes("cms/signed-ec.der")) }
+    expectThrows(CertificateError.Malformed(reason: "no CMS in the PEM")) { _ = try CmsEnvelopedData.parse(pem: root.pem) }
+}
+
+// Each file, and the certificates it is for.
+@test(arguments: [
+    ("enveloped-rsa", [true, false]),
+    ("enveloped-rsa-oaep", [true, false]),
+    ("enveloped-ec", [false, true]),
+    ("enveloped-ec-sha256kdf", [false, true]),
+    ("enveloped-both-keyid", [true, true]),
+])
+fn openSslsEnvelopedMessagesAreDecrypted(_ name: String, _ isFor: Bool[>..]) throws {
+    let message = try CmsEnvelopedData.parse(der: bytes("cms/\(name).der"))
+    expect(try CmsEnvelopedData.parse(pem: message.pem).der == message.der)
+    for (i, (key, certificate)) in [(rsaKey, rsaCertificate), (ecKey, ecCertificate)].enumerated() {
+        if isFor[i] {
+            expect(try message.decrypt(with: key, certificate: certificate) == content)
+            expect(try message.decrypt(with: key) == content)
+        } else {
+            expectThrows { _ = try message.decrypt(with: key, certificate: certificate) }
+        }
+    }
+}
+
+@test(arguments: [16, 24, 32])
+fn theLibrarysMessagesAreDecrypted(_ keyByteCount: Int) throws {
+    let p384 = EcdsaPrivateKey<P384>.generate().anyKey
+    let p521 = EcdsaPrivateKey<P521>.generate().anyKey
+    let first = try CertificateBuilder(subject: DistinguishedName(commonName: "P-384")).selfSigned(with: p384)
+    let second = try CertificateBuilder(subject: DistinguishedName(commonName: "P-521")).selfSigned(with: p521)
+    for padding in [RsaEncryptionPadding.Pkcs1, .Oaep(.Sha1), .Oaep(.Sha512)] {
+        let message = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate, ecCertificate, first, second], keyByteCount: keyByteCount, rsaPadding: padding)
+        expect(try message.decrypt(with: rsaKey) == content)
+        expect(try message.decrypt(with: ecKey, certificate: ecCertificate) == content)
+        expect(try message.decrypt(with: p384) == content)
+        expect(try message.decrypt(with: p521, certificate: second) == content)
+        expectThrows(CertificateError.Invalid(reason: "no recipient of the message is this key's, or the message is not whole")) {
+            _ = try message.decrypt(with: EcdsaPrivateKey<P384>.generate().anyKey)
+        }
+    }
+
+    let onlyRsa = try CmsEnvelopedData.encrypt([], to: [rsaCertificate], keyByteCount: keyByteCount)
+    expect(try onlyRsa.decrypt(with: rsaKey) == [])
+    expectThrows { _ = try onlyRsa.decrypt(with: ecKey) }
+    expectThrows { _ = try onlyRsa.decrypt(with: rsaKey, certificate: ecCertificate) }
+}
+
+@test
+fn whatCannotBeEncryptedIsRefused() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Ed")).selfSigned(with: key)
+    expectThrows(CertificateError.Unsupported(reason: "a CMS recipient of a key that neither encrypts nor agrees: CN=Ed")) {
+        _ = try CmsEnvelopedData.encrypt(content, to: [certificate])
+    }
+
+    expectThrows(CertificateError.Unsupported(reason: "AES of a key of 20 bytes")) { _ = try CmsEnvelopedData.encrypt(content, to: [rsaCertificate], keyByteCount: 20) }
+    expectThrows(CertificateError.Invalid(reason: "a CMS EnvelopedData of no recipient")) { _ = try CmsEnvelopedData.encrypt(content, to: []) }
+}
+
+@test
+fn openSslReadsTheLibrarysMessages() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let directory = try Temp.directory()
+    let signed = "\(directory.path)/signed.der"
+    let enveloped = "\(directory.path)/enveloped.der"
+    let roots = "\(directory.path)/root.crt"
+    let keyFile = "\(directory.path)/ec.key"
+    let certificateFile = "\(directory.path)/ec.crt"
+    try File.write(roots, root.pem)
+    try File.write(keyFile, ecKey.pem())
+    try File.write(certificateFile, ecCertificate.pem)
+    try File.writeBytes(signed, try CmsSignedData.sign(content, key: rsaKey, certificate: rsaCertificate).der)
+    try File.writeBytes(enveloped, try CmsEnvelopedData.encrypt(content, to: [ecCertificate]).der)
+    let verified = try Process.run("openssl", ["cms", "-verify", "-binary", "-inform", "DER", "-in", signed, "-CAfile", roots])
+    expect(verified.succeeded && verified.output.utf8Bytes() == content)
+    let decrypted = try Process.run("openssl", ["cms", "-decrypt", "-binary", "-inform", "DER", "-in", enveloped, "-recip", certificateFile, "-inkey", keyFile])
+    expect(decrypted.succeeded && decrypted.output.utf8Bytes() == content)
+}

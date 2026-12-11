@@ -1,0 +1,551 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+
+/// A CMS EnvelopedData (RFC 5652), PKCS #7's encrypted message: S/MIME's.
+/// The content is encrypted by AES-CBC under a key of its own, which is
+/// encrypted to each recipient's certificate: by RSA (OAEP, or PKCS #1 v1.5
+/// as OpenSSL writes unless told), or agreed by ECDH with a key made for the
+/// message and wrapped by AES (RFC 5753), as OpenSSL does for an EC key.
+///
+/// Nothing says who sent it, nor that it was not changed on the way: sign
+/// it too, or check what it holds.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Recipient")).selfSigned(with: key)
+/// let message = try! CmsEnvelopedData.encrypt("secret".utf8Bytes(), to: [certificate])
+/// let read = try! CmsEnvelopedData.parse(der: message.der)
+/// assert((try! read.decrypt(with: key, certificate: certificate)) == "secret".utf8Bytes())
+/// ```
+public struct CmsEnvelopedData: Sendable {
+    /// The message in DER, or BER as it was read.
+    public let der: U8[>..]
+
+    let recipients: CmsRecipient[>..]
+    let contentAlgorithm: ObjectIdentifier
+    let iv: U8[>..]
+    let ciphertext: U8[>..]
+
+    /// The message encoded in DER or BER. A recipient of a kind the library
+    /// has not (a password's, a key's known to both) is passed over.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> CmsEnvelopedData {
+        do {
+            return try .read(der)
+        } catch {
+            throw .Malformed(reason: "not a CMS EnvelopedData: \(error.description())")
+        }
+    }
+
+    /// The text's first message in PEM ("CMS", or "PKCS7").
+    public static fn parse(pem: String) throws(CertificateError) -> CmsEnvelopedData {
+        for block in try PemText.blocks(pem) {
+            if block.label == "CMS" || block.label == "PKCS7" {
+                return try .parse(der: block.bytes)
+            }
+        }
+
+        throw .Malformed(reason: "no CMS in the PEM")
+    }
+
+    /// The message in PEM.
+    public var pem: String => PemBlock(label: "CMS", bytes: der).text
+
+    static fn read(_ der: U8[:]) throws(AsnError) -> CmsEnvelopedData {
+        var reader = AsnReader(der, rules: .Ber)
+        var info = try reader.readSequence()
+        try reader.finish()
+        if try info.readObjectIdentifier() != CmsIdentifiers.envelopedData {
+            throw .Malformed(at: 0, reason: "a ContentInfo of another kind than EnvelopedData")
+        }
+
+        var explicit = try info.readExplicit(.context(0))
+        var enveloped = try explicit.readSequence()
+        _ = try enveloped.readInt()
+        if enveloped.isNext(.context(0)) {
+            _ = try enveloped.readEncoded()
+        }
+
+        var recipients: CmsRecipient[>..] = []
+        var set = try enveloped.readSetOf()
+        while !set.isAtEnd {
+            if let recipient = try CmsRecipient.read(&set) {
+                recipients.append(recipient)
+            }
+        }
+
+        var encrypted = try enveloped.readSequence()
+        _ = try encrypted.readObjectIdentifier()
+        var algorithm = try encrypted.readSequence()
+        let contentAlgorithm = try algorithm.readObjectIdentifier()
+        var iv: U8[>..] = []
+        if algorithm.isNext(.octetString) {
+            iv = (try algorithm.readOctetString()).toArray()
+        }
+
+        var ciphertext: U8[>..] = []
+        if encrypted.isNext(.context(0)) {
+            ciphertext = (try encrypted.readOctetString(tag: .context(0))).toArray()
+        }
+
+        return CmsEnvelopedData(der: der.toArray(), recipients: recipients, contentAlgorithm: contentAlgorithm, iv: iv, ciphertext: ciphertext)
+    }
+
+    /// The content encrypted to each certificate's key: RSA's by the
+    /// padding, a NIST curve's by ECDH with X9.63's derivation of SHA-256.
+    /// The content's key is AES's of so many bytes: 16, 24 or 32.
+    ///
+    /// ```sable
+    /// let rsa = RsaPrivateKey.generate(bits: 2048).anyKey
+    /// let ec = EcdsaPrivateKey<P384>.generate().anyKey
+    /// let first = try! CertificateBuilder(subject: DistinguishedName(commonName: "RSA")).selfSigned(with: rsa)
+    /// let second = try! CertificateBuilder(subject: DistinguishedName(commonName: "EC")).selfSigned(with: ec)
+    /// let message = try! CmsEnvelopedData.encrypt([1, 2, 3], to: [first, second], keyByteCount: 16, rsaPadding: .Pkcs1)
+    /// assert((try! message.decrypt(with: rsa)) == [1, 2, 3])
+    /// assert((try! message.decrypt(with: ec, certificate: second)) == [1, 2, 3])
+    /// ```
+    public static fn encrypt(
+        _ content: U8[:],
+        to certificates: Certificate[:],
+        keyByteCount: Int = 32,
+        rsaPadding: RsaEncryptionPadding = .Oaep(.Sha256)
+    ) throws(CertificateError) -> CmsEnvelopedData {
+        if keyByteCount != 16 && keyByteCount != 24 && keyByteCount != 32 {
+            throw .Unsupported(reason: "AES of a key of \(keyByteCount) bytes")
+        }
+
+        if certificates.isEmpty {
+            throw .Invalid(reason: "a CMS EnvelopedData of no recipient")
+        }
+
+        var key = SecureRandom.bytes(keyByteCount)
+        defer {
+            secureZero(&key)
+        }
+
+        var infos: U8[>..][>..] = []
+        var hasAgreement = false
+        for certificate in certificates {
+            let made = try CmsRecipient.write(certificate, key, rsaPadding)
+            infos.append(made.0)
+            hasAgreement = hasAgreement || made.1
+        }
+
+        let iv = SecureRandom.bytes(16)
+        let ciphertext = try! Hazmat.AesCbc(key: SymmetricKey(key)).encrypt(content, iv: iv)
+        let der = try! CmsEnvelopedData.write(infos, hasAgreement, keyByteCount, iv, ciphertext)
+        return try! .read(der)
+    }
+
+    static let aesCbc: ObjectIdentifier[>..] = [
+        ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 2]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 22]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 42]),
+    ]
+
+    static fn write(_ infos: U8[>..][:], _ hasAgreement: Bool, _ keyByteCount: Int, _ iv: U8[:], _ ciphertext: U8[:]) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.envelopedData)
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence()
+        // 2 where a recipient is not of version 0, as an agreement's is not.
+        try writer.writeInt(hasAgreement ? 2 : 0)
+        try writer.beginSetOf()
+        for info in infos {
+            try writer.writeEncoded(info)
+        }
+
+        try writer.endSetOf()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.data)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(aesCbc[keyByteCount / 8 - 2])
+        try writer.writeOctetString(iv)
+        try writer.endSequence()
+        try writer.writeOctetString(ciphertext, tag: .context(0))
+        try writer.endSequence()
+        try writer.endSequence()
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// The content, deciphered with the key of a recipient: the one the
+    /// certificate names, if it is given, or each the key may be. Where
+    /// none is, or the message is not whole, the error says no more than
+    /// that it could not be, so as not to tell an attacker which.
+    public fn decrypt(with key: PrivateKey, certificate: Certificate? = none) throws(CertificateError) -> U8[>..] {
+        var keyCount = 0
+        var i = 0
+        while i < 3 {
+            if contentAlgorithm == CmsEnvelopedData.aesCbc[i] {
+                keyCount = 16 + 8 * i
+            }
+
+            i += 1
+        }
+
+        if keyCount == 0 {
+            throw .Unsupported(reason: "a CMS EnvelopedData of content encrypted by \(contentAlgorithm)")
+        }
+
+        for recipient in recipients {
+            if let certificate {
+                if !recipient.identifier.names(certificate) {
+                    continue
+                }
+            }
+
+            guard var contentKey = recipient.contentKey(key, keyCount) else {
+                continue
+            }
+
+            defer {
+                secureZero(&contentKey)
+            }
+
+            if let plain = try? Hazmat.AesCbc(key: SymmetricKey(contentKey)).decrypt(ciphertext, iv: iv) {
+                return plain
+            }
+        }
+
+        throw .Invalid(reason: "no recipient of the message is this key's, or the message is not whole")
+    }
+}
+
+/// A recipient of an EnvelopedData that the library has: one the content's
+/// key is encrypted to by RSA, or one it is agreed with by ECDH.
+struct CmsRecipient: Sendable {
+    let identifier: CmsIdentifier
+
+    // RSA's: the padding, or none for an agreement.
+    let padding: RsaEncryptionPadding?
+
+    // An agreement's: the other side's point, the derivation's hash, the
+    // wrapping algorithm, its AlgorithmIdentifier and the user's keying
+    // material.
+    let point: U8[>..]
+    let kdfHash: HashAlgorithm
+    let wrapAlgorithm: U8[>..]
+    let wrapCount: Int
+    let ukm: U8[>..]?
+
+    let encryptedKey: U8[>..]
+
+    static let rsaOaep: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 1, 7])
+    static let mgf1: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 1, 8])
+
+    // dhSinglePass-stdDH-sha1kdf-scheme, and those of SHA-256, SHA-384 and
+    // SHA-512 (RFC 5753 §7.1.4).
+    static let stdDh: ObjectIdentifier[>..] = [
+        ObjectIdentifier([1, 3, 133, 16, 840, 63, 0, 2]), ObjectIdentifier([1, 3, 132, 1, 11, 1]),
+        ObjectIdentifier([1, 3, 132, 1, 11, 2]), ObjectIdentifier([1, 3, 132, 1, 11, 3]),
+    ]
+
+    // id-aes128-wrap, id-aes192-wrap and id-aes256-wrap.
+    static let aesWrap: ObjectIdentifier[>..] = [
+        ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 5]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 25]), ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 1, 45]),
+    ]
+
+    /// The next RecipientInfo, or none for one of a kind the library has
+    /// not: none, too, of each key an agreement has but the first.
+    static fn read(_ reader: inout AsnReader) throws(AsnError) -> CmsRecipient? {
+        if reader.isNext(.sequence) {
+            var info = try reader.readSequence()
+            _ = try info.readInt()
+            let identifier = try CmsIdentifier(reading: &info)
+            var algorithm = try info.readSequence()
+            let kind = try algorithm.readObjectIdentifier()
+            var found: RsaEncryptionPadding? = none
+            if kind == CmsIdentifiers.rsaEncryption {
+                found = .Pkcs1
+            } else if kind == rsaOaep {
+                found = try CmsRecipient.oaep(&algorithm)
+            }
+
+            let encryptedKey = (try info.readOctetString()).toArray()
+            if found == none {
+                return none
+            }
+
+            return CmsRecipient(identifier: identifier, padding: found, point: [], kdfHash: .Sha1, wrapAlgorithm: [], wrapCount: 0, ukm: none, encryptedKey: encryptedKey)
+        }
+
+        if !reader.isNext(.context(1)) {
+            _ = try reader.readEncoded()
+            return none
+        }
+
+        var info = try reader.readSequence(tag: .context(1))
+        _ = try info.readInt()
+        var originator = try info.readExplicit(.context(0))
+        if !originator.isNext(.context(1)) {
+            // A certificate's key, not one made for the message.
+            return none
+        }
+
+        var key = try originator.readSequence(tag: .context(1))
+        _ = try key.readEncoded()
+        let point = try key.readBitString().bytes.toArray()
+        var ukm: U8[>..]? = none
+        if info.isNext(.context(1)) {
+            var explicit = try info.readExplicit(.context(1))
+            ukm = (try explicit.readOctetString()).toArray()
+        }
+
+        var algorithm = try info.readSequence()
+        let scheme = try algorithm.readObjectIdentifier()
+        let wrapAlgorithm = (try algorithm.peekEncoded()).toArray()
+        var wrap = try algorithm.readSequence()
+        let wrapIdentifier = try wrap.readObjectIdentifier()
+        guard let hashIndex = stdDh.firstIndex(of: scheme), let wrapIndex = aesWrap.firstIndex(of: wrapIdentifier) else {
+            _ = try info.readEncoded()
+            return none
+        }
+
+        var keys = try info.readSequence()
+        var first = try keys.readSequence()
+        let identifier = try CmsIdentifier(reading: &first)
+        let encryptedKey = (try first.readOctetString()).toArray()
+        let hashes: HashAlgorithm[>..] = [.Sha1, .Sha256, .Sha384, .Sha512]
+        return CmsRecipient(
+            identifier: identifier,
+            padding: none,
+            point: point,
+            kdfHash: hashes[hashIndex],
+            wrapAlgorithm: wrapAlgorithm,
+            wrapCount: 16 + 8 * wrapIndex,
+            ukm: ukm,
+            encryptedKey: encryptedKey
+        )
+    }
+
+    /// RSAES-OAEP-params (RFC 4055 §4.1) of one hash for both, or none.
+    static fn oaep(_ reader: inout AsnReader) throws(AsnError) -> RsaEncryptionPadding? {
+        if reader.isAtEnd {
+            return .Oaep(.Sha1)
+        }
+
+        var parameters = try reader.readSequence()
+        var hash: HashAlgorithm = .Sha1
+        var maskHash: HashAlgorithm = .Sha1
+        if parameters.isNext(.context(0)) {
+            var explicit = try parameters.readExplicit(.context(0))
+            hash = try CmsIdentifiers.readHash(&explicit)
+        }
+
+        if parameters.isNext(.context(1)) {
+            var explicit = try parameters.readExplicit(.context(1))
+            var mask = try explicit.readSequence()
+            if try mask.readObjectIdentifier() != mgf1 {
+                return none
+            }
+
+            maskHash = try CmsIdentifiers.readHash(&mask)
+        }
+
+        if !parameters.isAtEnd || hash != maskHash {
+            // A label, or a mask of another hash.
+            return none
+        }
+
+        return .Oaep(hash)
+    }
+
+    /// The content's key, as the private key deciphers it, or none where
+    /// the key is not of the recipient's kind. Where RSA's PKCS #1 padding
+    /// is wrong, a random key, so that the error is the content's and says
+    /// nothing of the padding (RFC 3218 §2.3.2).
+    fn contentKey(_ key: PrivateKey, _ count: Int) -> U8[>..]? {
+        if let padding {
+            let found: RsaPrivateKey? = match key {
+                case .Rsa(let own) => own
+                default            => none
+            }
+
+            guard let rsa = found else {
+                return none
+            }
+
+            if let opened = try? rsa.decrypt(encryptedKey, padding: padding) {
+                if opened.count == count {
+                    return opened
+                }
+            }
+
+            return SecureRandom.bytes(count)
+        }
+
+        guard let shared = CmsRecipient.agree(key, point) else {
+            return none
+        }
+
+        let wrapping = CmsRecipient.derive(shared, kdfHash, wrapAlgorithm, wrapCount, ukm)
+        guard let wrap = try? AesKeyWrap(key: SymmetricKey(wrapping)), let unwrapped = try? wrap.unwrap(encryptedKey) else {
+            return none
+        }
+
+        return unwrapped.bytes()
+    }
+
+    /// ECDH's shared secret of the private key and a point of its curve.
+    static fn agree(_ key: PrivateKey, _ point: U8[:]) -> U8[>..]? {
+        return match key {
+            case .P256(let own) => try? CmsRecipient.shared(Sable.Crypto.P256.self, own.bytes(), point)
+            case .P384(let own) => try? CmsRecipient.shared(Sable.Crypto.P384.self, own.bytes(), point)
+            case .P521(let own) => try? CmsRecipient.shared(Sable.Crypto.P521.self, own.bytes(), point)
+            default             => none
+        }
+    }
+
+    static fn shared<C: EllipticCurve>(_ curve: C.Type, _ scalar: U8[:], _ point: U8[:]) throws(CryptoError) -> U8[>..] {
+        let own = try EcdhPrivateKey<C>(scalar)
+        return own.sharedSecret(with: try EcdhPublicKey<C>(point)).bytes()
+    }
+
+    /// X9.63's derivation of the wrapping key (RFC 5753 §7.2), of
+    /// ECC-CMS-SharedInfo.
+    static fn derive(_ shared: U8[:], _ hash: HashAlgorithm, _ wrapAlgorithm: U8[:], _ count: Int, _ ukm: U8[>..]?) -> U8[>..] {
+        let info = try! CmsRecipient.sharedInfo(wrapAlgorithm, count, ukm)
+        var made: U8[>..] = []
+        var counter: U32 = 1
+        while made.count < count {
+            var input = shared.toArray()
+            input.append(repeating: 0, count: 4)
+            input.writeU32(counter, at: shared.count, endian: .Big)
+            input.append(contentsOf: info)
+            made.append(contentsOf: hash.digest(of: input).bytes)
+            secureZero(&input)
+            counter += 1
+        }
+
+        return made[..<count].toArray()
+    }
+
+    static fn sharedInfo(_ wrapAlgorithm: U8[:], _ count: Int, _ ukm: U8[>..]?) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeEncoded(wrapAlgorithm)
+        if let ukm {
+            try writer.beginExplicit(.context(0))
+            try writer.writeOctetString(ukm)
+            try writer.endExplicit()
+        }
+
+        var bits = U8[>..](repeating: 0, count: 4)
+        bits.writeU32(U32(8 * count), at: 0, endian: .Big)
+        try writer.beginExplicit(.context(2))
+        try writer.writeOctetString(bits)
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// The RecipientInfo of a certificate, and whether it is an agreement.
+    static fn write(_ certificate: Certificate, _ contentKey: U8[:], _ padding: RsaEncryptionPadding) throws(CertificateError) -> (U8[>..], Bool) {
+        let key = try certificate.publicKey()
+        match key {
+            case .Rsa(let rsa) => {
+                let encrypted = try CmsRecipient.rsa(rsa, contentKey, padding)
+                return (try! CmsRecipient.writeTransport(certificate, padding, encrypted), false)
+            }
+            case .P256(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P256.self, own.bytes), contentKey), true)
+            case .P384(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P384.self, own.bytes), contentKey), true)
+            case .P521(let own) => return (try! CmsRecipient.writeAgreement(certificate, try CmsRecipient.ephemeral(Sable.Crypto.P521.self, own.bytes), contentKey), true)
+            default             => throw .Unsupported(reason: "a CMS recipient of a key that neither encrypts nor agrees: \(certificate.subject)")
+        }
+    }
+
+    static fn rsa(_ key: RsaPublicKey, _ contentKey: U8[:], _ padding: RsaEncryptionPadding) throws(CertificateError) -> U8[>..] {
+        do {
+            return try key.encrypt(contentKey, padding: padding)
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    /// A key made for the message, its point, and the secret it agrees
+    /// with the recipient's point.
+    static fn ephemeral<C: EllipticCurve>(_ curve: C.Type, _ point: U8[:]) throws(CertificateError) -> (U8[>..], U8[>..]) {
+        let own = EcdhPrivateKey<C>.generate()
+        do {
+            return (own.publicKey.bytes, own.sharedSecret(with: try EcdhPublicKey<C>(point)).bytes())
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    static fn writeTransport(_ certificate: Certificate, _ padding: RsaEncryptionPadding, _ encrypted: U8[:]) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(0)
+        try CmsIdentifiers.writeIssuerAndSerial(writer, certificate)
+        try writer.beginSequence()
+        let oaepHash: HashAlgorithm? = match padding {
+            case .Oaep(let hash) => hash
+            default              => none
+        }
+
+        if let hash = oaepHash {
+            try writer.writeObjectIdentifier(rsaOaep)
+            try writer.beginSequence()
+            if hash != .Sha1 {
+                try writer.beginExplicit(.context(0))
+                try SignatureAlgorithm.writeHash(writer, hash)
+                try writer.endExplicit()
+                try writer.beginExplicit(.context(1))
+                try writer.beginSequence()
+                try writer.writeObjectIdentifier(mgf1)
+                try SignatureAlgorithm.writeHash(writer, hash)
+                try writer.endSequence()
+                try writer.endExplicit()
+            }
+
+            try writer.endSequence()
+        } else {
+            try writer.writeObjectIdentifier(CmsIdentifiers.rsaEncryption)
+            try writer.writeNull()
+        }
+
+        try writer.endSequence()
+        try writer.writeOctetString(encrypted)
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A KeyAgreeRecipientInfo of dhSinglePass-stdDH-sha256kdf-scheme and
+    /// AES's key wrap of the content key's length.
+    static fn writeAgreement(_ certificate: Certificate, _ ephemeral: (U8[>..], U8[>..]), _ contentKey: U8[:]) throws(AsnError) -> U8[>..] {
+        let count = contentKey.count
+        let wrapWriter = AsnWriter(rules: .Der)
+        try wrapWriter.beginSequence()
+        try wrapWriter.writeObjectIdentifier(aesWrap[count / 8 - 2])
+        try wrapWriter.endSequence()
+        let wrapAlgorithm = try wrapWriter.bytes()
+        let wrapping = CmsRecipient.derive(ephemeral.1, .Sha256, wrapAlgorithm, count, none)
+        let wrapped = try! AesKeyWrap(key: SymmetricKey(wrapping)).wrap(SymmetricKey(contentKey))
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence(tag: .context(1))
+        try writer.writeInt(3)
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence(tag: .context(1))
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.ecPublicKey)
+        try writer.endSequence()
+        try writer.writeBitString(AsnBitString(bytes: ephemeral.0))
+        try writer.endSequence()
+        try writer.endExplicit()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(stdDh[1])
+        try writer.writeEncoded(wrapAlgorithm)
+        try writer.endSequence()
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try CmsIdentifiers.writeIssuerAndSerial(writer, certificate)
+        try writer.writeOctetString(wrapped)
+        try writer.endSequence()
+        try writer.endSequence()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+}

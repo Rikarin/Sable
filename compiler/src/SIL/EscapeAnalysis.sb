@@ -46,6 +46,13 @@ import Sable.IO
 /// returns allocates nothing. Only where the object itself is handed over
 /// there, and nothing that holds it is used again from there on.
 ///
+/// One that escapes only on a path seldom taken — a branch on 'unlikely',
+/// which goes on and returns — is promoted too, where it is held in a
+/// slot of its own: moved to the heap where that path starts
+/// (moveOutAtEntry), the slot given the heap's object, which the path and
+/// what comes after it then hold. It stays counted, as the slot may hold
+/// either.
+///
 /// A closure's context is promoted as any object is. Making the closure
 /// does not let the context escape when the closure's code keeps the
 /// context it is given no longer than the call, and calling a closure hands
@@ -53,6 +60,7 @@ import Sable.IO
 /// is.
 public final class PromoteToStack: SilPass {
     var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[>..]>)[>..] = []
+    var addressedCache: (silModule: SilModule, addressed: SilType[>..])[>..] = []
 
     public init() { }
 
@@ -64,13 +72,16 @@ public final class PromoteToStack: SilPass {
         }
 
         let summaries = summariesOf(silModule)
+        let addressed = addressedOf(silModule)
         PromoteToStack.inlineAllocators(function, silModule)
 
         let uses = Uses(function)
         var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
         var cold: Set<SilBlock>? = none
+        var rare: Dictionary<SilBlock, SilBlock>? = none
         var promoted: (made: SilInstruction, holders: Set<SilValue>)[>..] = []
         var moved: (made: AllocRefInst, moves: EscapeAt[>..])[>..] = []
+        var movedAtEntry: (made: AllocRefInst, entry: SilBlock, slot: AllocStackInst)[>..] = []
         for block in function.blocks {
             let inLoop = PromoteToStack.inLoop(block)
             for instruction in block.instructions {
@@ -86,21 +97,28 @@ public final class PromoteToStack: SilPass {
                     }
 
                     var coldBlocks: Set<SilBlock>? = none
+                    var rareBlocks: Dictionary<SilBlock, SilBlock>? = none
                     // Not in an async function, whose lowering may put the object back on the
                     // heap (AsyncLowerer.goneBeforeItSuspends), where moving it out would leak it.
-                    if PromoteToStack.movable(alloc.classType) && !alloc.unassigned && !function.type.isAsync {
+                    if PromoteToStack.movable(alloc.classType) && !PromoteToStack.identified(alloc.classType, addressed) && !alloc.unassigned && !function.type.isAsync {
                         if cold == none {
                             cold = PromoteToStack.coldBlocks(function)
+                            rare = PromoteToStack.rareRegions(function, &dominators)
                         }
 
-                        // Not one made where no path returns: it would be moved every time.
-                        if !cold!.contains(block) {
+                        // Not one made where no path returns, or on a path seldom taken: it would be moved every time.
+                        if !cold!.contains(block) && rare![block] == none {
                             coldBlocks = cold
+                            rareBlocks = rare!.isEmpty ? none : rare
                         }
                     }
 
-                    let found = PromoteToStack.promotable(alloc, inLoop, uses, summaries, function, &dominators, cold: coldBlocks)
-                    if found.promotable {
+                    let found = PromoteToStack.promotable(alloc, inLoop, uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
+                    if let entry = found.entry {
+                        // Not uncounted: its slot holds the heap's object once it is moved out.
+                        alloc.onStack = true
+                        movedAtEntry.append((made: alloc, entry: entry.block, slot: entry.slot))
+                    } else if found.promotable {
                         alloc.onStack = true
                         promoted.append((made: alloc as SilInstruction, holders: found.holders))
                         if !found.moves.isEmpty {
@@ -162,6 +180,58 @@ public final class PromoteToStack: SilPass {
                 PromoteToStack.moveOut(entry.made, found.user, found.value)
             }
         }
+
+        for entry in movedAtEntry {
+            PromoteToStack.moveOutAtEntry(entry.made, entry.entry, entry.slot)
+        }
+    }
+
+    /// What the module takes the address of as a number ('object_address',
+    /// ObjectIdentity), made once for this pass: the types it is taken of.
+    fn addressedOf(_ silModule: SilModule) -> SilType[>..] {
+        for known in addressedCache {
+            if known.silModule === silModule {
+                return known.addressed
+            }
+        }
+
+        var addressed: SilType[>..] = []
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let builtin = instruction as? BuiltinInst, builtin.name == "object_address", !builtin.operands.isEmpty {
+                        addressed.append(builtin.operands[0].type)
+                    }
+                }
+            }
+        }
+
+        addressedCache.append((silModule: silModule, addressed: addressed))
+        return addressed
+    }
+
+    /// Whether the address of an object of the class may be taken as a
+    /// number somewhere in the module: of the class, of one it inherits
+    /// from, or of what is not known to be a class. Its identity could then
+    /// be kept, and compared with the heap's object's once it is moved out
+    /// (moveOut, moveOutAtEntry), which it is not.
+    static fn identified(_ classType: ClassType, _ addressed: SilType[>..]) -> Bool {
+        for type in addressed {
+            guard let other = type as? ClassType else {
+                return true
+            }
+
+            var at: ClassType? = classType
+            while let each = at {
+                if each.name == other.name {
+                    return true
+                }
+
+                at = each.superclass
+            }
+        }
+
+        return false
     }
 
     /// The summaries of the module, made once for this pass.
@@ -408,17 +478,73 @@ public final class PromoteToStack: SilPass {
     /// (coldBlocks), an escape in one of them is no reason to keep the
     /// object on the heap where the object can be moved there (moveOut):
     /// the escapes to move it out at are given with the answer.
+    ///
+    /// With 'rare' too, the blocks a branch on 'unlikely' alone leads to
+    /// (rareRegions), each with the block its region is entered at: an
+    /// object that escapes only in one such region, held there in a slot
+    /// alone, is moved to the heap where the region is entered
+    /// (moveOutAtEntry), and the path goes on with the slot holding the
+    /// heap's object. The region's entry is given with the answer.
     static fn promotable(_ made: SilInstruction, _ inLoop: Bool, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ function: SilFunction,
-        _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?, followViews: Bool = false, cold: Set<SilBlock>? = none)
-        -> (promotable: Bool, holders: Set<SilValue>, moves: EscapeAt[>..]) {
+        _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none)
+        -> (promotable: Bool, holders: Set<SilValue>, moves: EscapeAt[>..], entry: (block: SilBlock, slot: AllocStackInst)?) {
         var holders = Set<SilValue>()
         var moves: EscapeAt[>..] = []
-        if let escape = PromoteToStack.walk(made, uses, summaries, &holders, true, followViews, cold, &moves) {
+        var tolerated = cold
+        if let regions = rare, var all = tolerated {
+            for (block, _) in regions {
+                all.insert(block)
+            }
+
+            tolerated = all
+        }
+
+        if let escape = PromoteToStack.walk(made, uses, summaries, &holders, true, followViews, tolerated, &moves) {
             if PromoteToStack.tracing {
                 PromoteToStack.trace(made, PromoteToStack.reason(escape.user, escape.value))
             }
 
-            return (promotable: false, holders: holders, moves: [])
+            return (promotable: false, holders: holders, moves: [], entry: none)
+        }
+
+        // Escapes in a region 'unlikely' leads to: the object is moved out
+        // where the region is entered, so every escape must be in that one.
+        if let regions = rare, let alloc = made as? AllocRefInst, moves.contains(where: { regions[$0.user.block!] != none }) {
+            var entry: SilBlock? = none
+            for found in moves {
+                guard let at = regions[found.user.block!], entry == none || entry === at else {
+                    if PromoteToStack.tracing {
+                        PromoteToStack.trace(made, PromoteToStack.reason(found.user, found.value) + " on a path seldom taken, as it escapes elsewhere too")
+                    }
+
+                    return (promotable: false, holders: holders, moves: [], entry: none)
+                }
+
+                entry = at
+            }
+
+            if dominators == none {
+                dominators = SilVerifier.dominators(function)
+            }
+
+            let checked = PromoteToStack.unmovableAtEntry(alloc, entry!, holders, uses, dominators!)
+            guard let slot = checked.slot else {
+                if PromoteToStack.tracing {
+                    PromoteToStack.trace(made, PromoteToStack.reason(moves[0].user, moves[0].value) + " on a path seldom taken, " + (checked.why ?? ""))
+                }
+
+                return (promotable: false, holders: holders, moves: [], entry: none)
+            }
+
+            if inLoop && !PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!) {
+                if PromoteToStack.tracing {
+                    PromoteToStack.trace(made, "made in a loop, and may still be held when the loop comes round")
+                }
+
+                return (promotable: false, holders: holders, moves: [], entry: none)
+            }
+
+            return (promotable: true, holders: holders, moves: [], entry: (block: entry!, slot: slot))
         }
 
         var points: EscapeAt[>..] = []
@@ -433,7 +559,7 @@ public final class PromoteToStack: SilPass {
                     PromoteToStack.trace(made, PromoteToStack.reason(found.user, found.value) + " on a path that does not return, " + why)
                 }
 
-                return (promotable: false, holders: holders, moves: [])
+                return (promotable: false, holders: holders, moves: [], entry: none)
             }
 
             points.append(point)
@@ -448,7 +574,7 @@ public final class PromoteToStack: SilPass {
         }
 
         if !inLoop {
-            return (promotable: true, holders: holders, moves: moves)
+            return (promotable: true, holders: holders, moves: moves, entry: none)
         }
 
         if dominators == none {
@@ -461,10 +587,10 @@ public final class PromoteToStack: SilPass {
         }
 
         if !gone {
-            return (promotable: false, holders: holders, moves: [])
+            return (promotable: false, holders: holders, moves: [], entry: none)
         }
 
-        return (promotable: true, holders: holders, moves: moves)
+        return (promotable: true, holders: holders, moves: moves, entry: none)
     }
 
     /// SABLE_PROMOTE_TRACE: a line on standard error for each allocation
@@ -1858,9 +1984,11 @@ public final class PromoteToStack: SilPass {
 
     /// Whether an object of the class can be moved to the heap field by
     /// field (moveOut): each field a value in registers, none held
-    /// without being owned, and laid out when compiled.
+    /// without being owned, and laid out when compiled. A box is one: a
+    /// 'var' a check's message reads is captured by reference, and the box
+    /// handed to the path that builds the message alone (OutlineCold).
     static fn movable(_ classType: ClassType) -> Bool {
-        if classType.isCoroutineFrame || classType.isLaidOutAtRunTime || classType.boxed != none || !classType.unmanagedFields.isEmpty || !classType.tailSlots.isEmpty {
+        if classType.isCoroutineFrame || classType.isLaidOutAtRunTime || !classType.unmanagedFields.isEmpty || !classType.tailSlots.isEmpty {
             return false
         }
 
@@ -2064,6 +2192,245 @@ public final class PromoteToStack: SilPass {
                 user.setOperand(k, heap)
             }
         }
+    }
+
+    /// The blocks a branch on 'unlikely' alone leads to, each with the
+    /// block its region is entered at: the branch's 'true' block, entered
+    /// from that branch alone, and every block it dominates. A region inside
+    /// another is the outer one's. An object that escapes only in one of
+    /// them is moved to the heap where it is entered (moveOutAtEntry): the
+    /// path that is taken, the one the condition is said to be false on,
+    /// allocates nothing.
+    static fn rareRegions(_ function: SilFunction, _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?) -> Dictionary<SilBlock, SilBlock> {
+        var entries: SilBlock[>..] = []
+        var predecessors = Dictionary<SilBlock, Int>()
+        for block in function.blocks {
+            for next in block.successors {
+                predecessors[next, default: 0] += 1
+            }
+        }
+
+        for block in function.blocks {
+            guard let branch = block.instructions.last as? CondBranchInst, let condition = branch.condition as? BuiltinInst, condition.name == "unlikely" else {
+                continue
+            }
+
+            let entry = branch.whenTrue
+            if !(entry === block) && !(entry === branch.whenFalse) && predecessors[entry] == 1 {
+                entries.append(entry)
+            }
+        }
+
+        var regions = Dictionary<SilBlock, SilBlock>()
+        if entries.isEmpty {
+            return regions
+        }
+
+        if dominators == none {
+            dominators = SilVerifier.dominators(function)
+        }
+
+        for block in function.blocks {
+            guard let above = dominators![block] else {
+                continue
+            }
+
+            // The outermost: the entry dominated by no other that dominates the block.
+            var outer: SilBlock? = none
+            for entry in entries {
+                if above.contains(entry) && (outer == none || (dominators![outer]?.contains(entry) ?? false)) {
+                    outer = entry
+                }
+            }
+
+            if let entry = outer {
+                regions[block] = entry
+            }
+        }
+
+        return regions
+    }
+
+    /// Why the object cannot be moved to the heap where a region seldom
+    /// taken is entered, or the slot it is held in there: it is held in
+    /// that slot alone — one of its class, stored into once, with the
+    /// object itself, before the region and on every way to it, and
+    /// neither emptied on a way from there to the region nor the region
+    /// entered again but through that store — and nothing else that holds
+    /// it, nor anything reached through what does, made before the region,
+    /// is used in it or after it.
+    static fn unmovableAtEntry(_ made: AllocRefInst, _ entry: SilBlock, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: Dictionary<SilBlock, Set<SilBlock>>)
+        -> (why: String?, slot: AllocStackInst?) {
+        var slots: AllocStackInst[>..] = []
+        for holder in holders {
+            if let slot = holder as? AllocStackInst {
+                slots.append(slot)
+            }
+        }
+
+        guard slots.count == 1, let slot = slots.first, !slot.unmanaged, let slotClass = slot.elementType as? ClassType, slotClass.name == made.classType.name else {
+            return (why: "as it is not held there in a slot of its own", slot: none)
+        }
+
+        var stores: StoreInst[>..] = []
+        var empties: SilInstruction[>..] = []
+        for user in uses.of(slot) {
+            if let store = user as? StoreInst, store.address === slot {
+                stores.append(store)
+            } else if let load = user as? LoadInst {
+                if load.kind == .Take {
+                    empties.append(load)
+                }
+            } else if user is DestroyAddrInst {
+                empties.append(user)
+            } else if !(user is LoadBorrowInst || user is DeallocStackInst) {
+                if let check = user as? BuiltinInst, check.name.hasPrefix("access_check_") {
+                    continue
+                }
+
+                return (why: "as its slot is used otherwise", slot: none)
+            }
+        }
+
+        guard stores.count == 1, let store = stores.first, store.value === made, let home = store.block, !(home === entry),
+            dominators[entry]?.contains(home) ?? false else {
+            return (why: "as its slot is not given it once, before the path", slot: none)
+        }
+
+        let storeAt = SilEdit.indexOf(home.instructions, store)
+
+        // Whether the region is entered from a block's end on a way that does
+        // not come back through the store (which holds a new object).
+        fn reachesEntry(_ from: SilBlock) -> Bool {
+            var seen = Set<SilBlock>()
+            var pending = from.successors
+            while !pending.isEmpty {
+                let next = pending.removeLast()
+                if next === entry {
+                    return true
+                }
+
+                if next === home || !seen.insert(next) {
+                    continue
+                }
+
+                for successor in next.successors {
+                    pending.append(successor)
+                }
+            }
+
+            return false
+        }
+
+        if reachesEntry(entry) {
+            return (why: "as the path may be entered again", slot: none)
+        }
+
+        for empty in empties {
+            let block = empty.block!
+            if block === home && SilEdit.indexOf(home.instructions, empty) < storeAt {
+                continue
+            }
+
+            // One in the region itself is after the move.
+            if !(block === entry) && reachesEntry(block) {
+                return (why: "as its slot may be empty where the path starts", slot: none)
+            }
+        }
+
+        // The region and every block after it, up to the store.
+        var after = Set<SilBlock>()
+        var pending: SilBlock[>..] = [entry]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            if next === home || !after.insert(next) {
+                continue
+            }
+
+            for successor in next.successors {
+                pending.append(successor)
+            }
+        }
+
+        // What holds it, and what is reached through what holds it: not
+        // what is loaded out of it, which is a value of its own.
+        var reached = holders
+        var walk: SilValue[>..] = []
+        for holder in holders {
+            walk.append(holder)
+        }
+
+        while !walk.isEmpty {
+            let current = walk.removeLast()
+            for next in uses.of(current) {
+                if next is LoadInst || next.type.isTrivial && !(next.type is AddressType) {
+                    continue
+                }
+
+                if reached.insert(next) {
+                    walk.append(next)
+                }
+            }
+        }
+
+        for value in reached {
+            if value === slot {
+                continue
+            }
+
+            var defined: SilBlock? = none
+            if let instruction = value as? SilInstruction {
+                defined = instruction.block
+            } else if let argument = value as? SilArgument {
+                defined = argument.block
+            }
+
+            guard let at = defined else {
+                return (why: "as it is held where the path starts", slot: none)
+            }
+
+            if !reachesEntry(at) {
+                continue
+            }
+
+            if uses.of(value).contains(where: { u in after.contains(u.block!) }) {
+                return (why: "as it is held where the path starts", slot: none)
+            }
+        }
+
+        return (why: none, slot: slot)
+    }
+
+    /// The object made in the frame, moved to the heap where a region
+    /// seldom taken is entered: taken out of its slot, a heap object of its
+    /// class made, each field taken into it, the frame's let go of
+    /// (object_moved_out), and the heap's put in the slot in its place.
+    /// From there on, every way through the slot reaches the heap's object.
+    static fn moveOutAtEntry(_ made: AllocRefInst, _ entry: SilBlock, _ slot: AllocStackInst) {
+        let location = entry.instructions.first?.location
+        var at = 0
+        fn place(_ instruction: SilInstruction) {
+            entry.instructions.insert(SilEdit.placed(instruction, entry, location), at: at)
+            at += 1
+        }
+
+        let classType = made.classType
+        let frame = LoadInst(slot, .Take)
+        place(frame)
+        let heap = AllocRefInst(classType)
+        place(heap)
+        for f in 0..<classType.fields.count {
+            let from = RefElementAddrInst(frame, f)
+            place(from)
+            let taken = LoadInst(from, classType.fields[f].type.isTrivial ? .Trivial : .Take)
+            place(taken)
+            let to = RefElementAddrInst(heap, f)
+            place(to)
+            place(StoreInst(taken, to, .Init))
+        }
+
+        place(BuiltinInst("object_moved_out", .unit, [frame]))
+        place(StoreInst(heap, slot, .Init))
     }
 
     static fn inLoop(_ block: SilBlock) -> Bool {

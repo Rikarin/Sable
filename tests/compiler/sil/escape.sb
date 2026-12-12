@@ -411,6 +411,185 @@ fn main() {
 //@ run: dump sil -O
 //@ env: SABLE_PROMOTE_TRACE=1
 //@ view: grep not.promoted
+//=== rare-escape
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//@ check: clean
+// #638: an object that escapes only on a path seldom taken — a branch on
+// 'unlikely' that goes on and returns — is made in the frame, and moved to
+// the heap where that path starts; the slot that holds it holds the heap's
+// from there on.
+// - M.handedOver's Note, kept in a global only when someone listens, is
+//   '[stack]', moved out where the path starts: the kept notes are whole.
+// - M.readAfter's too, though it is read after the path joins the other:
+//   through its slot, which holds the heap's object by then.
+// - M.twoPaths's escapes on two such paths: on the heap.
+// - M.enteredAgain's is made before a loop whose turns may each take the
+//   path: on the heap.
+// - M.identified's Tag's address is taken as a number (ObjectIdentity),
+//   which would tell the frame's from the heap's: on the heap.
+// - M.checked's 'var' is read by a check's message, so a box holds it,
+//   handed to the path that builds the message (OutlineCold), which does
+//   not return: the box is '[stack]', moved out where it is handed over.
+// The paths are taken on the last turn; no note is lost or leaked, and
+// native and interpreter agree. The program's allocations go from 47 to 37.
+module M
+
+@immutable
+final class Note {
+    let code: Int
+    let text: String
+    init(_ code: Int, _ text: String) {
+        self.code = code
+        self.text = text
+    }
+    deinit {
+        print("free \(code)")
+    }
+}
+
+var listening = false
+var kept: Note[>..] = []
+
+@inline(never) fn handedOver(_ n: Int) -> Int {
+    let note = Note(n, "handed over")
+    let code = note.code * 2 + note.text.utf8.count
+    if unlikely(listening) {
+        kept.append(note)
+    }
+    return code
+}
+
+@inline(never) fn readAfter(_ n: Int) -> Int {
+    let note = Note(n, "read after")
+    if unlikely(listening) {
+        kept.append(note)
+    }
+    return note.code + note.text.utf8.count
+}
+
+@inline(never) fn twoPaths(_ n: Int) -> Int {
+    let note = Note(n, "two paths")
+    if unlikely(listening) {
+        kept.append(note)
+    }
+    if unlikely(n > 1000) {
+        kept.append(note)
+    }
+    return note.code
+}
+
+@inline(never) fn enteredAgain(_ n: Int) -> Int {
+    let note = Note(n, "entered again")
+    var total = 0
+    for i in 0..<3 {
+        if unlikely(listening && i == 2) {
+            kept.append(note)
+        }
+        total += note.code + i
+    }
+    return total
+}
+
+final class Tag {
+    let code: Int
+    init(_ code: Int) {
+        self.code = code
+    }
+}
+
+var tags: Tag[>..] = []
+
+@inline(never) fn identified(_ n: Int) -> Int {
+    let tag = Tag(n)
+    let id = ObjectIdentity(tag)
+    if unlikely(listening) {
+        tags.append(tag)
+    }
+    return id == ObjectIdentity(tag) ? tag.code : -1
+}
+
+@inline(never) fn checked(_ index: Int[:], _ shape: Int[:]) -> Int {
+    var offset = 0
+    var axis = 0
+    while axis < index.count {
+        let at = index[axis]
+        if at < 0 || at >= shape[axis] {
+            preconditionFailure("index \(at) is out of range for dimension \(axis) of length \(shape[axis])")
+        }
+
+        offset = offset * shape[axis] + at
+        axis += 1
+    }
+
+    return offset
+}
+
+fn main() {
+    var total = 0
+    for i in 0..<4 {
+        listening = i == 3
+        total += handedOver(i) + readAfter(i) + twoPaths(i) + enteredAgain(i) + identified(i)
+        total += checked([i, i + 1], [4, 5])
+    }
+    listening = false
+    for note in kept {
+        print("kept \(note.code) \(note.text)")
+    }
+    kept = []
+    print("tags \(tags.count)")
+    tags = []
+    print(total)
+}
+//=== rare-escape-sil
+//@ source: rare-escape
+//@ run: dump sil -O
+//@ view: grep ^sil @M\.|alloc_ref|"object_moved_out"
+//@ check: clean
+//=== rare-escape-counted
+//@ source: rare-escape
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== rare-escape-trace
+//@ source: rare-escape
+//@ run: dump sil -O
+//@ env: SABLE_PROMOTE_TRACE=1
+//@ view: grep not.promoted
+//=== cold-box-caught
+//@ run: run
+//@ agree: interpret
+// #638: a box moved out on the path that builds a check's message, which
+// a caught panic runs: the message reads the 'var' the box held.
+module M
+
+import Sable.Diagnostics
+
+@inline(never) fn checked(_ index: Int[:], _ shape: Int[:]) -> Int {
+    var offset = 0
+    var axis = 0
+    while axis < index.count {
+        let at = index[axis]
+        if at < 0 || at >= shape[axis] {
+            preconditionFailure("index \(at) is out of range for dimension \(axis) of length \(shape[axis])")
+        }
+
+        offset = offset * shape[axis] + at
+        axis += 1
+    }
+
+    return offset
+}
+
+fn main() {
+    print(checked([1, 2], [4, 5]))
+    do {
+        _ = try Task.catchingPanic { checked([1, 9], [4, 5]) }
+    } catch {
+        print("caught: \(error.message)")
+    }
+}
 //=== number-text
 //@ run: run
 //@ agree: interpret

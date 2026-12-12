@@ -3387,9 +3387,7 @@ place.
   system withholds is none. A `RunningProcess` is the process of its
   identifier and start, so one whose identifier is another's since is not
   signalled (`sable_process_signal_id`) and has ended; no system tells any
-  but a parent of an end, so `wait` asks again, at most every 50 ms. Both
-  are called by `@extern` until the pinned release calls a runtime function
-  by its name (#751).
+  but a parent of an end, so `wait` asks again, at most every 50 ms.
 - **How a program is started.** `detached` starts it in a session of its
   own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
   of a job this program is in where the job lets it, its unsaid streams
@@ -3789,8 +3787,7 @@ a reference-counted runtime (#244):
 
 The operating system's own channels between processes (#239), over
 `runtime/ipc.c` and `platform_ipc_posix.c` / `platform_ipc_win32.c`, which
-the library calls by `@extern` rather than as builtins; under WASI each
-throws `Unsupported`.
+the library calls as builtins; under WASI each throws `Unsupported`.
 
 - **OsPipe.** Each end this program has is an I/O source as a child's stream
   is (§6.7): nonblocking on POSIX, an overlapped named pipe of its own name on

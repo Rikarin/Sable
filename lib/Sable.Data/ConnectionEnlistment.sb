@@ -1,0 +1,51 @@
+module Sable.Data
+
+import Sable.Concurrency
+import Sable.Transactions
+
+// A connection's transaction enlisted in an ambient one (Sable.Transactions):
+// what `Connection` begins and enlists, durable, as a statement runs in a
+// scope. Alone in the transaction it commits in a single phase — the
+// connection's COMMIT, a lost connection in doubt — and with others it
+// prepares under an id of its own, unique to it
+// (the driver's `prepareTransaction`), then commits or rolls back what it
+// prepared. Rolled back, it is the connection's ROLLBACK.
+@immutable
+final class ConnectionEnlistment: TransactionResource {
+    // The transaction, which only the one task that ends the ambient
+    // transaction touches, held so as to be handed across tasks.
+    let held: Mutex<DataTransaction>
+    let id: String
+
+    init(_ transaction: DataTransaction, _ id: String) {
+        held = Mutex(transaction)
+        self.id = id
+    }
+
+    var transaction: DataTransaction => held.withLock { $0 }
+
+    fn prepare() async throws -> PrepareVote {
+        try await transaction.prepareTwoPhase(id)
+        return .Prepared
+    }
+
+    fn commit() async {
+        await transaction.commitEnlisted()
+    }
+
+    fn rollback() async {
+        await transaction.rollBackEnlisted()
+    }
+
+    fn commitSinglePhase() async throws {
+        do {
+            try await transaction.commit()
+        } catch let error as DataError {
+            if error.kind == .Connection {
+                throw TransactionError.InDoubt(error)
+            }
+
+            throw error
+        }
+    }
+}

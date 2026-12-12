@@ -1,0 +1,91 @@
+module DataSupport
+
+// What the tests of Sable.Data share: a connection of a TestDriver, and a
+// driver of its own that keeps every default DriverConnection has, so that
+// those are run too.
+
+import Sable.Concurrency
+import Sable.Data
+
+/// A connection the driver opens.
+public fn connect(_ driver: TestDriver) async throws -> Connection {
+    return try await Connection.open(driver, ConnectionString())
+}
+
+/// A driver whose connections write each statement's SQL down and answer
+/// with nothing, and leave savepoints and batches to DriverConnection's
+/// defaults.
+@immutable
+public final class PlainDriver: DataDriver {
+    public let sql: Mutex<String[>..]>
+
+    public init() {
+        sql = Mutex([])
+    }
+
+    public var name: String => "plain"
+
+    public var written: String[>..] => sql.withLock { $0 }
+
+    public async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        return PlainConnection(self)
+    }
+}
+
+@immutable
+final class PlainConnection: DriverConnection {
+    let driver: PlainDriver
+
+    init(_ driver: PlainDriver) {
+        self.driver = driver
+    }
+
+    var serverVersion: String => "plain 1"
+
+    async fn execute(_ statement: Statement) throws -> any DriverResult {
+        if statement.sql == "FAIL" {
+            throw DataError(sqlState: .syntaxError, message: "syntax error at or near \"FAIL\"")
+        }
+
+        driver.sql.withLock { $0.append(statement.sql) }
+        return PlainResult()
+    }
+
+    async fn prepare(_ sql: String) throws -> any DriverStatement {
+        throw DataError(.Other, "plain statements are not prepared")
+    }
+
+    async fn begin(_ options: TransactionOptions) throws {
+        driver.sql.withLock { $0.append("BEGIN") }
+    }
+
+    async fn commit() throws {
+        driver.sql.withLock { $0.append("COMMIT") }
+    }
+
+    async fn rollback() throws {
+        driver.sql.withLock { $0.append("ROLLBACK") }
+    }
+
+    fn cancel() { }
+
+    async fn ping() -> Bool {
+        return true
+    }
+
+    async fn close() { }
+}
+
+final class PlainResult: DriverResult {
+    init() { }
+
+    var columns: Column[>..] => []
+
+    var rowsAffected: Int => 1
+
+    async fn next() throws -> DataValue[>..]? {
+        return none
+    }
+
+    async fn close() throws { }
+}

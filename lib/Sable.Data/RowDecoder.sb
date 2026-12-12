@@ -1,0 +1,422 @@
+module Sable.Data
+
+import Sable.Math
+import Sable.Serialize
+
+/// The Decoder that reads a `Row`: the row a struct (or a map) of its
+/// columns by name and a sequence of them in order, each column a scalar of
+/// its value. A Bool reads `.Bool`, or an integer 0 or 1 (SQLite's); an
+/// integer `.Int`, or a whole `.Decimal`; a float any number; a string
+/// `.Text`, and a UUID's, a date's or a time's ISO 8601 text; bytes, and an
+/// array of U8, `.Bytes`; a `Duration` an `.Interval`'s nanoseconds; an
+/// optional none for NULL. A row of one column is that column too, as a
+/// scalar is asked of it. What `Row.get` and `Row.decode` use.
+///
+/// ```sable
+/// let row = Row([Column("id"), Column("name")], [.Int(7), .Null])
+/// let decoder = RowDecoder(row)
+/// assert(try! decoder.field("id").decodeInt() == 7)
+/// assert(decoder.field("name").isNull && decoder.field("size").isMissing)
+/// assert(try! decoder.element(0).decodeInt() == 7)
+/// ```
+public final class RowDecoder: Decoder {
+    let row: Row
+
+    // The column, or -1 for the whole row, or -2 for one that is not there.
+    let column: Int
+    let key: String?
+    let excluded: String[>..]
+
+    // The byte of a column of bytes read as a sequence, or -1.
+    let byte: Int
+
+    /// A decoder of the whole row.
+    public convenience init(_ row: Row) {
+        self.init(row, column: -1, key: none)
+    }
+
+    init(_ row: Row, column: Int, key: String?, excluded: String[>..] = [], byte: Int = -1) {
+        self.row = row
+        self.column = column
+        self.key = key
+        self.excluded = excluded
+        self.byte = byte
+    }
+
+    /// `$` for the row, `$.name` for a column read by its name, `$[2]` by
+    /// its place.
+    public var path: String {
+        get {
+            var path = column < 0 ? "$" : "$[\(column)]"
+            if let key = key {
+                path = "$." + key
+            }
+
+            return byte < 0 ? path : path + "[\(byte)]"
+        }
+    }
+
+    public var isMissing: Bool => column == -2
+
+    // The value a scalar is read from: the column's, or the only column's
+    // of a row of one.
+    var value: DataValue? {
+        get {
+            if column >= 0 {
+                if byte >= 0 {
+                    return .Int(Int(bytes(row.values[column])[byte]))
+                }
+
+                return row.values[column]
+            }
+
+            if column == -1 && row.count == 1 {
+                return row.values[0]
+            }
+
+            return none
+        }
+    }
+
+    /// Whether the column's value is NULL.
+    public var isNull: Bool {
+        get {
+            if let value = value {
+                return value.isNull
+            }
+
+            return false
+        }
+    }
+
+    /// A column's kind: a number of `.Int`, `.Float`, `.Decimal` and
+    /// `.Interval`, a string of text, a UUID, a date or a time. The row's,
+    /// a map.
+    public var kind: DecodedKind {
+        get {
+            if column == -2 {
+                return .Missing
+            }
+
+            if column == -1 {
+                return .Map
+            }
+
+            return match value! {
+                case .Null        => .Null
+                case .Bool(_)     => .Bool
+                case .Int(_)      => .Number
+                case .Float(_)    => .Number
+                case .Decimal(_)  => .Number
+                case .Interval(_) => .Number
+                case .Bytes(_)    => .Bytes
+                case _            => .String
+            }
+        }
+    }
+
+    public fn mismatch(_ expected: String) -> SerializeError {
+        if column == -2 {
+            return .MissingField(path: path)
+        }
+
+        if let value = value {
+            return .TypeMismatch(path: path, expected: expected, found: found(value))
+        }
+
+        return .TypeMismatch(path: path, expected: expected, found: "a row of \(row.count) columns")
+    }
+
+    public fn invalid(_ reason: String) -> SerializeError {
+        return .InvalidValue(path: path, reason: reason)
+    }
+
+    public fn unknownCase(_ name: String) -> SerializeError {
+        return .UnknownCase(path: path, name: name)
+    }
+
+    // ---- Values --------------------------------------------------------------
+
+    /// `.Bool`, or an integer 0 or 1.
+    public fn decodeBool() throws(SerializeError) -> Bool {
+        if let value = value {
+            match value {
+                case .Bool(let b) => {
+                    return b
+                }
+                case .Int(let i) => {
+                    if i == 0 || i == 1 {
+                        return i == 1
+                    }
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("a Bool")
+    }
+
+    /// `.Int`, a whole `.Decimal`, or an `.Interval`'s nanoseconds.
+    public fn decodeInt() throws(SerializeError) -> Int {
+        if let value = value {
+            match value {
+                case .Int(let i) => {
+                    return i
+                }
+                case .Decimal(let d) => {
+                    if let i = Int.exactly(d) {
+                        return i
+                    }
+                }
+                case .Interval(let d) => {
+                    return d.totalNanoseconds
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("an integer")
+    }
+
+    /// An integer not below zero.
+    public fn decodeUInt() throws(SerializeError) -> U64 {
+        let whole = try decodeInt()
+        if whole < 0 {
+            throw mismatch("an unsigned integer")
+        }
+
+        return U64(whole)
+    }
+
+    /// `.Float`, `.Int` or `.Decimal`, as the nearest F64.
+    public fn decodeFloat() throws(SerializeError) -> F64 {
+        if let value = value {
+            match value {
+                case .Float(let f) => {
+                    return f
+                }
+                case .Int(let i) => {
+                    return F64(i)
+                }
+                case .Decimal(let d) => {
+                    return F64.converting(d)
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("a number")
+    }
+
+    /// A number's digits: a `.Decimal`'s, exactly.
+    public fn decodeNumberText() throws(SerializeError) -> String {
+        if let value = value {
+            match value {
+                case .Int(let i) => {
+                    return "\(i)"
+                }
+                case .Float(let f) => {
+                    return "\(f)"
+                }
+                case .Decimal(let d) => {
+                    return "\(d)"
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("a number")
+    }
+
+    /// `.Text`, or the ISO 8601 text of a UUID, a date or a time.
+    public fn decodeString() throws(SerializeError) -> String {
+        if let value = value {
+            match value {
+                case .Text(let text) => {
+                    return text
+                }
+                case .Uuid(_) => {
+                    return value.description()
+                }
+                case .Date(_) => {
+                    return value.description()
+                }
+                case .Time(_) => {
+                    return value.description()
+                }
+                case .DateTime(_) => {
+                    return value.description()
+                }
+                case .Timestamp(_) => {
+                    return value.description()
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("a string")
+    }
+
+    public fn decodeBytes() throws(SerializeError) -> U8[>..] {
+        if let value = value {
+            match value {
+                case .Bytes(let bytes) => {
+                    return bytes
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("bytes")
+    }
+
+    // ---- The row's columns ---------------------------------------------------
+
+    /// The row's columns, in order; or a column of bytes', each an
+    /// integer, as an array of U8 reads them.
+    public fn decodeSequence() throws(SerializeError) -> RowDecoder[>..] {
+        var all: RowDecoder[>..] = []
+        if isByteSequence {
+            for i in 0..<bytes(row.values[column]).count {
+                all.append(RowDecoder(row, column: column, key: key, byte: i))
+            }
+
+            return all
+        }
+
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        for i in 0..<row.count {
+            all.append(RowDecoder(row, column: i, key: none))
+        }
+
+        return all
+    }
+
+    public fn element(_ index: Int) -> RowDecoder {
+        if column == -1 && index >= 0 && index < row.count {
+            return RowDecoder(row, column: index, key: none)
+        }
+
+        if isByteSequence && index >= 0 && index < bytes(row.values[column]).count {
+            return RowDecoder(row, column: column, key: key, byte: index)
+        }
+
+        return RowDecoder(row, column: -2, key: none)
+    }
+
+    // Whether this is a column of bytes, as a whole.
+    var isByteSequence: Bool {
+        get {
+            if column < 0 || byte >= 0 {
+                return false
+            }
+
+            return match row.values[column] {
+                case .Bytes(_) => true
+                case _         => false
+            }
+        }
+    }
+
+    /// The row's columns by their names, in order.
+    public fn decodeMap() throws(SerializeError) -> DecodedMember<RowDecoder>[>..] {
+        if column != -1 {
+            throw mismatch("a row")
+        }
+
+        var all: DecodedMember<RowDecoder>[>..] = []
+        let columns = row.columns
+        for i in 0..<columns.count {
+            let name = columns[i].name
+            if !excluded.contains(name) {
+                all.append(DecodedMember { key: name, value: RowDecoder(row, column: i, key: name) })
+            }
+        }
+
+        return all
+    }
+
+    /// Throws unless this is the row.
+    public fn beginStruct(_ name: String) throws(SerializeError) {
+        if column != -1 {
+            throw mismatch("a row (\(name))")
+        }
+    }
+
+    /// The column the key names, as `Row`'s names are matched; missing
+    /// where there is none.
+    public fn field(_ key: String) -> RowDecoder {
+        if column == -1 && !excluded.contains(key) {
+            if let i = row.shape.index(of: key) {
+                return RowDecoder(row, column: i, key: key)
+            }
+        }
+
+        return RowDecoder(row, column: -2, key: key)
+    }
+
+    public fn hasField(_ key: String) -> Bool {
+        return !field(key).isMissing
+    }
+
+    public fn excluding(_ keys: String[>..]) -> RowDecoder {
+        var all = excluded
+        for key in keys {
+            all.append(key)
+        }
+
+        return RowDecoder(row, column: column, key: key, excluded: all)
+    }
+
+    // ---- Unions --------------------------------------------------------------
+
+    /// A text column's value, the name of a case that carries nothing: an
+    /// enum stored by its name.
+    public fn caseName() throws(SerializeError) -> String {
+        if let value = value {
+            match value {
+                case .Text(let text) => {
+                    return text
+                }
+                case _ => { }
+            }
+        }
+
+        throw mismatch("a case's name")
+    }
+
+    /// Always missing: a column holds no payload.
+    public fn casePayload() -> RowDecoder {
+        return RowDecoder(row, column: -2, key: none)
+    }
+}
+
+// What a value is, as an error says it.
+fn found(_ value: DataValue) -> String {
+    return match value {
+        case .Null         => "NULL"
+        case .Bool(_)      => "a Bool"
+        case .Int(_)       => "an integer"
+        case .Float(_)     => "a float"
+        case .Decimal(_)   => "a decimal"
+        case .Text(_)      => "text"
+        case .Bytes(_)     => "bytes"
+        case .Uuid(_)      => "a UUID"
+        case .Date(_)      => "a date"
+        case .Time(_)      => "a time"
+        case .DateTime(_)  => "a date and time"
+        case .Timestamp(_) => "a timestamp"
+        case .Interval(_)  => "an interval"
+    }
+}
+
+// The bytes of a value of bytes; none of any other.
+fn bytes(_ value: DataValue) -> U8[>..] {
+    return match value {
+        case .Bytes(let bytes) => bytes
+        case _                 => []
+    }
+}

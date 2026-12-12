@@ -1,0 +1,107 @@
+module ConnectionStringTests
+
+// ConnectionString and PoolOptions (Sable.Data), as
+// DbConnectionStringBuilder reads and writes them: run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import Sable.Data
+import Sable.Testing
+import Sable.Time
+
+@test(arguments: [
+    ("Host=db", "Host", "db"),
+    ("  Host  =  db  ;", "host", "db"),
+    ("Password='a;b'", "password", "a;b"),
+    ("Password=\"say \"\"hi\"\"\"", "Password", "say \"hi\""),
+    ("Password='it''s'", "Password", "it's"),
+    ("Password=\" padded \"", "Password", " padded "),
+    ("a==b=c", "a=b", "c"),
+    ("Empty=", "Empty", ""),
+    ("x=1;x=2", "X", "2"),
+    (";;Host=db;;", "HOST", "db"),
+    ("Url=a=b", "Url", "a=b"),
+])
+fn aValueIsReadAsDbConnectionStringBuilderReadsIt(_ text: String, _ key: String, _ value: String) throws {
+    let settings = try ConnectionString.parse(text)
+    expect(settings[key] == value)
+    expect(settings.contains(key))
+}
+
+@test(arguments: [
+    ("Host", "'Host' has no '=' and value"),
+    ("Host;Port=1", "'Host' has no '=' and value"),
+    ("=db", "a value with no key"),
+    ("Password='open", "the quote of 'Password' is not closed"),
+    ("Password='a'b", "'Password' has more after its quoted value"),
+])
+fn whatIsNotAConnectionStringIsMalformed(_ text: String, _ reason: String) {
+    do {
+        _ = try ConnectionString.parse(text)
+        expect(false, "parsed \(text)")
+    } catch {
+        expect(error.description().contains(reason), "\(error.description())")
+    }
+}
+
+@test(arguments: [
+    "Host=db;Port=5432",
+    "Password=\"a;b\"",
+    "Password='\"hi\"'",
+    "Password=say \"hi\"",
+    "Password=\"\"\"both\"\" it's\"",
+    "Note=\" padded \"",
+    "Note=\"'quoted'\"",
+    "a==b=c",
+    "Empty=",
+])
+fn whatIsWrittenIsReadBack(_ text: String) throws {
+    let settings = try ConnectionString.parse(text)
+    expect(settings.description() == text)
+    expect(try ConnectionString.parse(settings.description()) == settings)
+}
+
+@test
+fn settingsAreSetReplacedAndTakenOutWhateverTheirCase() {
+    var settings = ConnectionString()
+    expect(settings.count == 0 && settings["Host"] == none)
+    settings["Host"] = "db"
+    settings["port"] = "1"
+    settings["PORT"] = "2"
+    expect(settings.keys == ["Host", "port"] && settings["Port"] == "2")
+    settings["HOST"] = none
+    expect(settings.keys == ["port"] && !settings.contains("host"))
+    settings["Nothing"] = none
+    expect(settings.count == 1)
+}
+
+@test
+fn secretsAreRedacted() throws {
+    let settings = try ConnectionString.parse("User=me;Pwd=1;Password=2;Client Secret=3;Access Token=4;Host=db")
+    expect(settings.redacted().description() == "User=me;Pwd=***;Password=***;Client Secret=***;Access Token=***;Host=db")
+    expect(settings.first(of: ["Server", "Host"]) == "db" && settings.first(of: ["Server"]) == none)
+}
+
+@test
+fn poolOptionsAreReadFromTheirKeys() throws {
+    let defaults = try PoolOptions(ConnectionString())
+    expect(defaults == PoolOptions())
+    expect(defaults.maximumCount == 100 && defaults.idleTimeout == Duration.minutes(5))
+    expect(defaults.maximumLifetime == none && !defaults.validatesOnRent)
+
+    let options = try PoolOptions(ConnectionString.parse("Maximum Pool Size=4;Connection Idle Lifetime=0;Load Balance Timeout=30;Validate Connection=Yes"))
+    expect(options.maximumCount == 4 && options.idleTimeout == none)
+    expect(options.maximumLifetime == Duration.seconds(30) && options.validatesOnRent)
+    expect(!(try PoolOptions(ConnectionString.parse("Validate Connection=false"))).validatesOnRent)
+}
+
+@test(arguments: [
+    "Max Pool Size=many",
+    "Max Pool Size=0",
+    "Connection Lifetime=-1",
+    "Validate Connection=maybe",
+])
+fn badPoolOptionsAreRefused(_ text: String) throws {
+    let settings = try ConnectionString.parse(text)
+    let error = expectThrows(DataError.self) { _ = try PoolOptions(settings) }
+    expect(error?.kind == .Usage)
+}

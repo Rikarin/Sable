@@ -1,0 +1,82 @@
+module Sable.Data
+
+/// A statement prepared on a connection, run again with other values:
+/// ADO.NET's prepared `DbCommand`, JDBC's `PreparedStatement`. The database
+/// parses and plans it once. It is the connection's, and is gone as the
+/// connection closes; `close()` frees it sooner.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// driver.on("INSERT INTO parts (name) VALUES ($1)", affected: 1)
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// let insert = try! await connection.prepare("INSERT INTO parts (name) VALUES ($1)")
+/// for name in ["bolt", "nut"] {
+///     assert(try! await insert.execute([.Text(name)]) == 1)
+/// }
+/// await insert.close()
+/// assert(driver.log == ["connect", "prepare INSERT INTO parts (name) VALUES ($1)", "run INSERT INTO parts (name) VALUES ($1)", "run INSERT INTO parts (name) VALUES ($1)", "unprepare INSERT INTO parts (name) VALUES ($1)"])
+/// ```
+public final class PreparedStatement {
+    /// The connection it was prepared on.
+    public let connection: Connection
+
+    /// Its SQL.
+    public let sql: String
+
+    let handle: any DriverStatement
+    var closed: Bool = false
+
+    init(_ connection: Connection, _ sql: String, _ handle: any DriverStatement) {
+        self.connection = connection
+        self.sql = sql
+        self.handle = handle
+    }
+
+    /// Whether it can be run: neither it nor its connection is closed.
+    public var isOpen: Bool => !closed && connection.isOpen
+
+    /// Runs it with the values bound to its placeholders in order, and the
+    /// parameters named: how many rows it changed.
+    public fn execute(_ values: DataValue[>..] = [], named: Parameter[>..] = []) async throws -> Int {
+        try await ready()
+        let handle = self.handle
+        let parameters = bound(values, named)
+        return try await connection.call(cancellable: true) {
+            let result = try await handle.execute(parameters)
+            try await result.close()
+            return result.rowsAffected
+        }
+    }
+
+    /// Runs it with the values bound in order, and the parameters named:
+    /// its rows as they come.
+    public fn query(_ values: DataValue[>..] = [], named: Parameter[>..] = []) async throws -> RowStream {
+        try await ready()
+        let handle = self.handle
+        let parameters = bound(values, named)
+        let result = try await connection.call(cancellable: true) { try await handle.execute(parameters) }
+        connection.serials += 1
+        connection.streamSerial = connection.serials
+        return RowStream(connection, result, connection.serials)
+    }
+
+    /// Frees it on the database. Closing it again does nothing.
+    public fn close() async {
+        if closed {
+            return
+        }
+
+        closed = true
+        if connection.isOpen && connection.streamSerial == 0 {
+            await handle.close()
+        }
+    }
+
+    fn ready() async throws {
+        if closed {
+            throw DataError(.Closed, "the prepared statement is closed")
+        }
+
+        try await connection.ready()
+    }
+}

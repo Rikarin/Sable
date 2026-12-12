@@ -1,0 +1,272 @@
+module Sable.Data
+
+/// A transaction open on a connection: ADO.NET's `DbTransaction`, from
+/// `Connection.begin` or `Connection.transaction`. Statements run on the
+/// connection meanwhile are in it. It ends as it is committed or rolled
+/// back; let go of while open, it is rolled back before the connection's
+/// next statement, and a pool drops the connection.
+///
+/// Savepoints nest within it: `savepoint(_:)` marks one, which
+/// `rollback(toSavepoint:)` returns to and `release(savepoint:)` forgets,
+/// and `withSavepoint { }` undoes what its closure did if it throws, and
+/// keeps it if it returns. A savepoint's name is an identifier: letters,
+/// digits and `_`, not first a digit.
+///
+/// A connection that runs a statement in an ambient transaction's scope
+/// (Sable.Transactions' `Transaction.scope`) begins one of these itself,
+/// at the ambient one's isolation level, and enlists it there, durable:
+/// it commits or rolls back as the ambient transaction does, in a single
+/// phase where it is the only one, and in two where there are more.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// let transaction = try! await connection.begin()
+/// try! await transaction.savepoint("before")
+/// _ = try! await connection.execute("DELETE FROM parts")
+/// try! await transaction.rollback(toSavepoint: "before")
+/// try! await transaction.commit()
+/// assert(!transaction.isActive && !connection.inTransaction)
+/// assert(driver.log == ["connect", "begin", "savepoint before", "DELETE FROM parts", "rollback to before", "commit"])
+/// ```
+public final class DataTransaction {
+    /// The connection it is open on.
+    public let connection: Connection
+
+    /// How it was begun.
+    public let options: TransactionOptions
+
+    let serial: Int
+    var ended: Bool = false
+    var marks: String[>..] = []
+    var counter: Int = 0
+    var preparedId: String? = none
+
+    init(_ connection: Connection, _ options: TransactionOptions, _ serial: Int) {
+        self.connection = connection
+        self.options = options
+        self.serial = serial
+    }
+
+    deinit {
+        if !ended {
+            connection.abandonTransaction(serial)
+        }
+    }
+
+    /// Whether it is open: neither committed nor rolled back.
+    public var isActive: Bool => !ended
+
+    /// Its savepoints, the first marked first.
+    public var savepoints: String[>..] => marks
+
+    /// Commits what was done in it. It ends whether the commit succeeds or
+    /// throws: a commit that throws has rolled it back.
+    public fn commit() async throws {
+        try open()
+        try await connection.ready(enlisting: false)
+        finish()
+        let link = connection.link
+        try await connection.call(cancellable: true) { try await link.commit() }
+    }
+
+    /// Rolls back what was done in it. It runs, and ends it, even in a
+    /// task that is cancelled; if it throws, the connection is broken.
+    public fn rollback() async throws {
+        try open()
+        try connection.usable()
+        if connection.streamSerial != 0 {
+            throw DataError(.Usage, "rows of a statement are being read: read them to the end, or close them, first")
+        }
+
+        await connection.settle()
+        finish()
+        let link = connection.link
+        do {
+            try await link.rollback()
+        } catch {
+            connection.broken = true
+            throw error
+        }
+    }
+
+    /// Marks a savepoint of the name, to return to.
+    public fn savepoint(_ name: String) async throws {
+        try open()
+        try checkName(name)
+        try await connection.ready(enlisting: false)
+        let link = connection.link
+        try await connection.call(cancellable: true) { try await link.savepoint(name) }
+        marks.append(name)
+    }
+
+    /// Undoes what was done since the savepoint, which stays; those marked
+    /// after it are gone.
+    public fn rollback(toSavepoint name: String) async throws {
+        try open()
+        let i = try place(of: name)
+        try await connection.ready(enlisting: false)
+        let link = connection.link
+        try await connection.call(cancellable: true) { try await link.rollback(toSavepoint: name) }
+        marks.removeLast(marks.count - i - 1)
+    }
+
+    /// Forgets the savepoint, and those marked after it, keeping what was
+    /// done since.
+    public fn release(savepoint name: String) async throws {
+        try open()
+        let i = try place(of: name)
+        try await connection.ready(enlisting: false)
+        let link = connection.link
+        try await connection.call(cancellable: true) { try await link.release(savepoint: name) }
+        marks.removeLast(marks.count - i)
+    }
+
+    /// What the closure makes, within a savepoint of its own: released as
+    /// it returns, and returned to and released as it throws, so that what
+    /// it did is undone and the transaction goes on. A nested transaction.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.fail("INSERT INTO parts VALUES (7)", DataError(sqlState: .uniqueViolation, message: "duplicate key"))
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// try! await connection.transaction { transaction in
+    ///     let inserted = try? await transaction.withSavepoint {
+    ///         try await connection.execute("INSERT INTO parts VALUES (7)")
+    ///     }
+    ///     assert(inserted == none && transaction.isActive)
+    /// }
+    /// assert(driver.log.suffix(3) == ["rollback to sp1", "release sp1", "commit"])
+    /// ```
+    public fn withSavepoint<R>(_ body: async () throws -> R) async throws -> R {
+        counter += 1
+        let name = "sp\(counter)"
+        try await savepoint(name)
+        do {
+            let result = try await body()
+            if ended || !marks.contains(name) {
+                return result
+            }
+
+            try await release(savepoint: name)
+            return result
+        } catch {
+            if !ended && marks.contains(name) {
+                await undo(to: name)
+            }
+
+            throw error
+        }
+    }
+
+    // Back to the savepoint and past it, even in a task that is cancelled;
+    // if that throws, the transaction is left to be rolled back.
+    fn undo(to name: String) async {
+        let link = connection.link
+        if !connection.isOpen || connection.streamSerial != 0 {
+            return
+        }
+
+        do {
+            await connection.settle()
+            try await link.rollback(toSavepoint: name)
+            try await link.release(savepoint: name)
+            if let i = marks.firstIndex(of: name) {
+                marks.removeLast(marks.count - i)
+            }
+        } catch {
+            return
+        }
+    }
+
+    // Phase one of a two-phase commit, under the id: the transaction ends
+    // on the connection, prepared on the database. Where the driver throws
+    // it is still open, to be rolled back.
+    fn prepareTwoPhase(_ id: String) async throws {
+        try open()
+        try await connection.ready(enlisting: false)
+        let link = connection.link
+        try await connection.call(cancellable: false) { try await link.prepareTransaction(id) }
+        finish()
+        preparedId = id
+    }
+
+    // Phase two, or a single phase's commit, for an ambient transaction:
+    // it cannot throw, so a failure leaves the connection broken.
+    fn commitEnlisted() async {
+        let link = connection.link
+        do {
+            if let id = preparedId {
+                preparedId = none
+                try await link.commitPrepared(id)
+            } else if !ended {
+                try await commit()
+            }
+        } catch {
+            connection.broken = true
+        }
+    }
+
+    // What was done undone, prepared or not, for an ambient transaction.
+    fn rollBackEnlisted() async {
+        let link = connection.link
+        if let id = preparedId {
+            preparedId = none
+            do {
+                try await link.rollbackPrepared(id)
+            } catch {
+                connection.broken = true
+            }
+        } else if !ended {
+            await rollBackQuietly()
+        }
+    }
+
+    // Rolled back for a closure that threw: what that threw is what the
+    // caller sees.
+    fn rollBackQuietly() async {
+        do {
+            try await rollback()
+        } catch {
+            connection.broken = true
+        }
+    }
+
+    fn open() throws {
+        if ended {
+            throw DataError(.Closed, "the transaction has ended")
+        }
+    }
+
+    fn finish() {
+        ended = true
+        marks = []
+        connection.ended(serial)
+    }
+
+    fn place(of name: String) throws -> Int {
+        if let i = marks.firstIndex(of: name) {
+            return i
+        }
+
+        throw DataError(.Usage, "there is no savepoint '\(name)' in the transaction")
+    }
+}
+
+// Throws unless the name is an identifier, which SQL takes as it is.
+fn checkName(_ name: String) throws {
+    var first = true
+    for c in name {
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if !letter && (first || !digit) {
+            throw DataError(.Usage, "a savepoint's name is an identifier, not '\(name)'")
+        }
+
+        first = false
+    }
+
+    if first {
+        throw DataError(.Usage, "a savepoint's name is an identifier, not empty")
+    }
+}

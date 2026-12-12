@@ -1,0 +1,310 @@
+module Sable.Data
+
+/// A connection string's settings, `Host=db;Port=5432;Password="a;b"`:
+/// ADO.NET's `DbConnectionStringBuilder`. Keys are matched whatever their
+/// case, and keep the case they were first given in; a key given twice
+/// keeps the last value. A value is quoted, with `"` or `'`, where it has
+/// a `;`, a quote first, or white space at an end, and a quote of its kind
+/// in it is doubled; `==` in a key is an `=`. What each key means is the
+/// driver's: `PoolOptions(_:)` reads the pool's.
+///
+/// ```sable
+/// var settings = try! ConnectionString.parse("Host=localhost; Database=parts; Password='se;cret'")
+/// assert(settings["host"] == "localhost" && settings["Password"] == "se;cret")
+/// settings["Port"] = "5432"
+/// assert(settings.description() == "Host=localhost;Database=parts;Password=\"se;cret\";Port=5432")
+/// assert(settings.redacted().description() == "Host=localhost;Database=parts;Password=***;Port=5432")
+/// ```
+@derive(Equatable, Debug)
+public struct ConnectionString: Sendable {
+    var names: String[>..]
+    var values: String[>..]
+
+    /// None at all.
+    public init() {
+        names = []
+        values = []
+    }
+
+    /// The keys, in the order they were first given.
+    public var keys: String[>..] => names
+
+    /// How many settings there are.
+    public var count: Int => names.count
+
+    /// The key's value, matched whatever its case; none where it has none.
+    /// Set to none, the key is taken out.
+    public subscript(key: String) -> String? {
+        get {
+            if let i = position(key) {
+                return values[i]
+            }
+
+            return none
+        }
+        set {
+            if let i = position(key) {
+                if let value = newValue {
+                    values[i] = value
+                } else {
+                    names.remove(at: i)
+                    values.remove(at: i)
+                }
+            } else if let value = newValue {
+                names.append(key)
+                values.append(value)
+            }
+        }
+    }
+
+    /// Whether it has the key, matched whatever its case.
+    public fn contains(_ key: String) -> Bool {
+        return position(key) != none
+    }
+
+    fn position(_ key: String) -> Int? {
+        let wanted = key.lowercased()
+        for i in 0..<names.count {
+            if names[i].lowercased() == wanted {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    /// The first of the keys it has, whatever their case: the value of a
+    /// setting that has more than one name (`Max Pool Size`,
+    /// `Maximum Pool Size`).
+    ///
+    /// ```sable
+    /// let settings = try! ConnectionString.parse("Server=db;Max Pool Size=5")
+    /// assert(settings.first(of: ["Maximum Pool Size", "Max Pool Size"]) == "5")
+    /// ```
+    public fn first(of keys: String[>..]) -> String? {
+        for key in keys {
+            if let value = self[key] {
+                return value
+            }
+        }
+
+        return none
+    }
+
+    /// The same with every secret's value written `***`: the keys
+    /// `Password`, `Pwd` and any with `password`, `secret` or `token` in
+    /// its name, whatever their case. What a log or an error shows.
+    public fn redacted() -> ConnectionString {
+        var copy = self
+        for i in 0..<names.count {
+            let name = names[i].lowercased()
+            if name == "pwd" || name.contains("password") || name.contains("secret") || name.contains("token") {
+                copy.values[i] = "***"
+            }
+        }
+
+        return copy
+    }
+
+    /// The settings as a connection string `parse` reads back:
+    /// `key=value` pairs joined by `;`, values quoted where they need it.
+    public fn description() -> String {
+        var text = ""
+        for i in 0..<names.count {
+            if i > 0 {
+                text = text + ";"
+            }
+
+            text = text + escapedKey(names[i]) + "=" + quotedValue(values[i])
+        }
+
+        return text
+    }
+}
+
+extension ConnectionString: Parsable {
+    /// The settings the text gives: `key=value` pairs separated by `;`,
+    /// white space about each key and value left out, an empty pair
+    /// skipped. A pair with no `=`, an empty key or a quote not closed is
+    /// `ParseError.Malformed`, at the character it is found at.
+    ///
+    /// ```sable
+    /// let settings = try! ConnectionString.parse("a==b=\"say \"\"hi\"\"\";;c = 1 ")
+    /// assert(settings["a=b"] == "say \"hi\"" && settings["C"] == "1")
+    /// assert((try? ConnectionString.parse("Host")) == none)
+    /// ```
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> ConnectionString {
+        var chars: Char[>..] = []
+        for c in text.toString() {
+            chars.append(c)
+        }
+
+        var settings = ConnectionString()
+        var i = 0
+        let end = chars.count
+        while i < end {
+            // The key, to its '=': '==' is one of its own.
+            while i < end && isSpace(chars[i]) {
+                i += 1
+            }
+
+            if i < end && chars[i] == ';' {
+                i += 1
+                continue
+            }
+
+            if i == end {
+                break
+            }
+
+            let start = i
+            var key: Char[>..] = []
+            var found = false
+            while i < end {
+                let c = chars[i]
+                if c == '=' {
+                    if i + 1 < end && chars[i + 1] == '=' {
+                        key.append('=')
+                        i += 2
+                        continue
+                    }
+
+                    found = true
+                    i += 1
+                    break
+                }
+
+                if c == ';' {
+                    break
+                }
+
+                key.append(c)
+                i += 1
+            }
+
+            let name = String(key).trimmed()
+            if !found {
+                throw .Malformed(at: start, reason: "'\(name)' has no '=' and value")
+            }
+
+            if name.isEmpty {
+                throw .Malformed(at: start, reason: "a value with no key")
+            }
+
+            // The value: quoted, or to the next ';'.
+            while i < end && isSpace(chars[i]) {
+                i += 1
+            }
+
+            var value: Char[>..] = []
+            if i < end && (chars[i] == '"' || chars[i] == '\'') {
+                let quote = chars[i]
+                let opened = i
+                i += 1
+                var closed = false
+                while i < end {
+                    if chars[i] == quote {
+                        if i + 1 < end && chars[i + 1] == quote {
+                            value.append(quote)
+                            i += 2
+                            continue
+                        }
+
+                        closed = true
+                        i += 1
+                        break
+                    }
+
+                    value.append(chars[i])
+                    i += 1
+                }
+
+                if !closed {
+                    throw .Malformed(at: opened, reason: "the quote of '\(name)' is not closed")
+                }
+
+                while i < end && isSpace(chars[i]) {
+                    i += 1
+                }
+
+                if i < end && chars[i] != ';' {
+                    throw .Malformed(at: i, reason: "'\(name)' has more after its quoted value")
+                }
+
+                settings[name] = String(value)
+            } else {
+                while i < end && chars[i] != ';' {
+                    value.append(chars[i])
+                    i += 1
+                }
+
+                settings[name] = String(value).trimmed()
+            }
+
+            i += 1
+        }
+
+        return settings
+    }
+}
+
+fn isSpace(_ c: Char) -> Bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// The key with each '=' doubled.
+fn escapedKey(_ key: String) -> String {
+    var text: Char[>..] = []
+    for c in key {
+        text.append(c)
+        if c == '=' {
+            text.append('=')
+        }
+    }
+
+    return String(text)
+}
+
+// The value as it is, or quoted where it would not be read back so: in '
+// where it has a " and no ', and otherwise in " with each " doubled.
+fn quotedValue(_ value: String) -> String {
+    var chars: Char[>..] = []
+    var needs = false
+    var hasDouble = false
+    var hasSingle = false
+    for c in value {
+        chars.append(c)
+        if c == ';' {
+            needs = true
+        } else if c == '"' {
+            hasDouble = true
+        } else if c == '\'' {
+            hasSingle = true
+        }
+    }
+
+    if !chars.isEmpty {
+        if chars[0] == '"' || chars[0] == '\'' || isSpace(chars[0]) || isSpace(chars[chars.count - 1]) {
+            needs = true
+        }
+    }
+
+    if !needs {
+        return value
+    }
+
+    if hasDouble && !hasSingle {
+        return "'" + value + "'"
+    }
+
+    var text: Char[>..] = ['"']
+    for c in chars {
+        text.append(c)
+        if c == '"' {
+            text.append('"')
+        }
+    }
+
+    text.append('"')
+    return String(text)
+}

@@ -1,0 +1,180 @@
+module Sable.Data
+
+import Sable.Math
+import Sable.Serialize
+
+// The columns the rows of one statement share, and how a name finds one:
+// as it is written, then whatever its case, then with its underscores left
+// out too, so that a field `createdAt` reads a column `created_at` (Dapper's
+// MatchNamesWithUnderscores).
+final class RowShape {
+    let columns: Column[>..]
+    let lowered: String[>..]
+    let folded: String[>..]
+
+    init(_ columns: Column[>..]) {
+        self.columns = columns
+        var lowered: String[>..] = []
+        var folded: String[>..] = []
+        for column in columns {
+            lowered.append(column.name.lowercased())
+            folded.append(fold(column.name))
+        }
+
+        self.lowered = lowered
+        self.folded = folded
+    }
+
+    fn index(of name: String) -> Int? {
+        for i in 0..<columns.count {
+            if columns[i].name == name {
+                return i
+            }
+        }
+
+        let lower = name.lowercased()
+        for i in 0..<lowered.count {
+            if lowered[i] == lower {
+                return i
+            }
+        }
+
+        let bare = fold(name)
+        for i in 0..<folded.count {
+            if folded[i] == bare {
+                return i
+            }
+        }
+
+        return none
+    }
+}
+
+// The name in lower case, its underscores left out.
+fn fold(_ name: String) -> String {
+    var chars: Char[>..] = []
+    for c in name.lowercased() {
+        if c != '_' {
+            chars.append(c)
+        }
+    }
+
+    return String(chars)
+}
+
+/// A row a statement gave: a value for each of its columns, read by place,
+/// by name, or as any `Serializable` type (ADO.NET's `GetFieldValue<T>`)
+/// and a whole row as a struct of its columns (Dapper's mapping). A name is
+/// matched as it is written, then whatever its case, then with its
+/// underscores left out: the field `createdAt` reads the column
+/// `created_at`.
+///
+/// ```sable
+/// let row = Row([Column("id"), Column("part_name")], [.Int(7), .Text("bolt")])
+/// assert(row[0] == .Int(7) && row["PART_NAME"] == .Text("bolt"))
+/// assert(try! row.get(Int.self, "id") == 7)
+/// assert(try! row.get(String.self, "partName") == "bolt")
+/// assert(row["size"] == none)
+/// ```
+public struct Row {
+    let shape: RowShape
+
+    /// The values, one for each column, in their order.
+    public let values: DataValue[>..]
+
+    /// A row of the values, one for each of the columns: what a driver's
+    /// test, or a program's, makes by hand.
+    public init(_ columns: Column[>..], _ values: DataValue[>..]) {
+        precondition(columns.count == values.count, "\(values.count) values for \(columns.count) columns")
+        shape = RowShape(columns)
+        self.values = values
+    }
+
+    init(_ shape: RowShape, _ values: DataValue[>..]) {
+        self.shape = shape
+        self.values = values
+    }
+
+    /// Its columns.
+    public var columns: Column[>..] => shape.columns
+
+    /// How many columns it has.
+    public var count: Int => values.count
+
+    /// The value of the column at the place; past the last, a trap.
+    public subscript(index: Int) -> DataValue {
+        get {
+            return values[index]
+        }
+    }
+
+    /// The value of the column of the name; none where it has none.
+    public subscript(name: String) -> DataValue? {
+        get {
+            if let i = shape.index(of: name) {
+                return values[i]
+            }
+
+            return none
+        }
+    }
+
+    /// The place of the column of the name: ADO.NET's `GetOrdinal`.
+    public fn index(of name: String) -> Int? {
+        return shape.index(of: name)
+    }
+
+    /// The column of the name, read as the type: an optional reads NULL as
+    /// none. Throws a `DataError` of kind `.Usage` where the row has no
+    /// such column, and of kind `.Data` where its value is not one of the
+    /// type.
+    ///
+    /// ```sable
+    /// let row = Row([Column("price"), Column("note")], [.Decimal(Decimal(1999, scale: 2)), .Null])
+    /// assert(try! row.get(Decimal.self, "price") == Decimal(1999, scale: 2))
+    /// assert(try! row.get(String?.self, "note") == none)
+    /// assert((try? row.get(String.self, "note")) == none)
+    /// ```
+    public fn get<T: Serializable>(_ type: T.Type, _ name: String) throws(DataError) -> T {
+        guard let i = shape.index(of: name) else {
+            throw DataError(.Usage, "there is no column '\(name)'")
+        }
+
+        return try get(type, at: i)
+    }
+
+    /// The column at the place, read as the type.
+    public fn get<T: Serializable>(_ type: T.Type, at index: Int) throws(DataError) -> T {
+        if index < 0 || index >= values.count {
+            throw DataError(.Usage, "there is no column \(index) of \(values.count)")
+        }
+
+        do {
+            return try T.decode(from: RowDecoder(self, column: index, key: shape.columns[index].name))
+        } catch {
+            throw DataError(.Data, error.description())
+        }
+    }
+
+    /// The row read as the type: a struct's fields from the columns of
+    /// their names, or, for a row of one column, that column as the type —
+    /// so that `query(Int.self, "SELECT count(*) …")` reads the count.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Part {
+    ///     var id: Int
+    ///     var partName: String
+    /// }
+    /// let row = Row([Column("id"), Column("part_name")], [.Int(7), .Text("bolt")])
+    /// assert(try! row.decode(Part.self).partName == "bolt")
+    /// assert(try! Row([Column("count")], [.Int(3)]).decode(Int.self) == 3)
+    /// ```
+    public fn decode<T: Serializable>(_ type: T.Type) throws(DataError) -> T {
+        do {
+            return try T.decode(from: RowDecoder(self, column: -1, key: none))
+        } catch {
+            throw DataError(.Data, error.description())
+        }
+    }
+}

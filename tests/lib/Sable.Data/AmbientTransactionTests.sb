@@ -1,0 +1,265 @@
+module AmbientTransactionTests
+
+// Connections enlisted in ambient transactions (Sable.Data with
+// Sable.Transactions): a connection that runs a statement in a scope begins
+// its own transaction at the scope's isolation level, enlisted durable, and
+// commits or rolls back with the scope; one alone commits in a single phase,
+// two in two. Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Data
+import Sable.Testing
+import Sable.Transactions
+
+struct Failure: Error {
+    init() { }
+}
+
+// The log's entries past "connect", with each prepared id written "id".
+fn steps(_ driver: TestDriver) -> String[>..] {
+    var all: String[>..] = []
+    for entry in driver.log {
+        if entry == "connect" {
+            continue
+        }
+
+        var written = entry
+        for start in ["prepare transaction ", "commit prepared ", "rollback prepared "] {
+            if entry.hasPrefix(start + "sable-") {
+                written = start + "id"
+            }
+        }
+
+        all.append(written)
+    }
+
+    return all
+}
+
+@test
+fn aScopeCommitsTheConnectionsTransaction() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    try await Transaction.scope {
+        _ = try await pool.execute("INSERT INTO parts VALUES (1)")
+        _ = try await pool.execute("INSERT INTO parts VALUES (2)")
+    }
+
+    expect(steps(driver) == ["begin read committed", "INSERT INTO parts VALUES (1)", "INSERT INTO parts VALUES (2)", "commit"])
+    expect(driver.connectCount == 1 && driver.openCount == 0 && pool.count == 0)
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.connectCount == 2 && pool.idleCount == 1)
+}
+
+@test
+fn aLeaseHeldThroughAnotherIsASecondConnection() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    try await Transaction.scope {
+        let lease = try await pool.open()
+        _ = try await lease.value.execute("A")
+        _ = try await pool.execute("B")
+        _ = try await pool.execute("C")
+    }
+
+    expect(driver.connectCount == 2)
+    expect(steps(driver).filter { $0.hasPrefix("commit prepared") }.count == 2)
+    let thrown = await expectThrows(Failure.self) {
+        try await Transaction.scope {
+            _ = try await pool.execute("D")
+            throw Failure()
+        }
+    }
+
+    expect(thrown != none && driver.log.last == "rollback")
+    pool.close()
+}
+
+@test
+fn oneConnectionEnlistsOnceAndCommitsInOnePhase() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    try await Transaction.scope(isolation: .Serializable) {
+        _ = try await connection.execute("INSERT INTO parts VALUES (1)")
+        expect(connection.isEnlisted && connection.inTransaction)
+        _ = try await connection.execute("INSERT INTO parts VALUES (2)")
+    }
+
+    expect(!connection.isEnlisted && !connection.inTransaction)
+    expect(steps(driver) == ["begin serializable", "INSERT INTO parts VALUES (1)", "INSERT INTO parts VALUES (2)", "commit"])
+    _ = try await connection.execute("SELECT 1")
+    expect(driver.log.last == "SELECT 1" && !connection.isEnlisted)
+}
+
+@test
+fn aScopeThatThrowsRollsBack() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let thrown = await expectThrows(Failure.self) {
+        try await Transaction.scope {
+            _ = try await connection.execute("DELETE FROM parts")
+            throw Failure()
+        }
+    }
+
+    expect(thrown != none && !connection.inTransaction)
+    expect(steps(driver) == ["begin read committed", "DELETE FROM parts", "rollback"])
+}
+
+@test
+fn twoConnectionsCommitInTwoPhases() async throws {
+    let orders = TestDriver(name: "orders")
+    let stock = TestDriver(name: "stock")
+    let first = try await connect(orders)
+    let second = try await connect(stock)
+    try await Transaction.scope {
+        _ = try await first.execute("INSERT INTO orders VALUES (1)")
+        _ = try await second.execute("UPDATE stock SET count = count - 1")
+    }
+
+    expect(steps(orders) == ["begin read committed", "INSERT INTO orders VALUES (1)", "prepare transaction id", "commit prepared id"])
+    expect(steps(stock) == ["begin read committed", "UPDATE stock SET count = count - 1", "prepare transaction id", "commit prepared id"])
+    expect(!first.inTransaction && !second.isEnlisted)
+}
+
+@test
+fn aConnectionThatWillNotPrepareRollsBothBack() async throws {
+    let orders = TestDriver(name: "orders")
+    let stock = TestDriver(name: "stock")
+    stock.fail("PREPARE TRANSACTION", DataError(sqlState: .serializationFailure, message: "could not serialize access"))
+    let first = try await connect(orders)
+    let second = try await connect(stock)
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            _ = try await first.execute("INSERT INTO orders VALUES (1)")
+            _ = try await second.execute("UPDATE stock SET count = count - 1")
+        }
+    }
+
+    expect(error?.description() == "the transaction was rolled back: 40001: could not serialize access")
+    expect(steps(orders) == ["begin read committed", "INSERT INTO orders VALUES (1)", "prepare transaction id", "rollback prepared id"])
+    expect(steps(stock) == ["begin read committed", "UPDATE stock SET count = count - 1", "rollback"])
+    expect(!first.inTransaction && !second.inTransaction)
+}
+
+@test
+fn aDriverWithNoTwoPhaseCommitTakesOneConnectionAtATime() async throws {
+    let driver = PlainDriver()
+    let first = try await Connection.open(driver, ConnectionString())
+    let second = try await Connection.open(driver, ConnectionString())
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            _ = try await first.execute("ONE")
+            _ = try await second.execute("TWO")
+        }
+    }
+
+    expect(error?.description().contains("no two-phase commit") == true)
+    expect(driver.written == ["BEGIN", "ONE", "BEGIN", "TWO", "ROLLBACK", "ROLLBACK"])
+}
+
+@test
+fn aNewScopeHasItsOwnConnectionsAndSuppressingHasNone() async throws {
+    let outer = TestDriver(name: "outer")
+    let inner = TestDriver(name: "inner")
+    let free = TestDriver(name: "free")
+    let a = try await connect(outer)
+    let b = try await connect(inner)
+    let c = try await connect(free)
+    _ = await expectThrows(Failure.self) {
+        try await Transaction.scope {
+            _ = try await a.execute("A")
+            try await Transaction.scope(.RequiresNew) {
+                _ = try await b.execute("B")
+                let refused = await expectThrows(DataError.self) { _ = try await a.execute("A again") }
+                expect(refused?.kind == .Usage)
+            }
+
+            try await Transaction.scope(.Suppress) {
+                _ = try await c.execute("C")
+                expect(!c.inTransaction)
+                let refused = await expectThrows(DataError.self) { _ = try await a.execute("A again") }
+                expect(refused?.kind == .Usage)
+            }
+
+            throw Failure()
+        }
+    }
+
+    expect(steps(outer) == ["begin read committed", "A", "rollback"])
+    expect(steps(inner) == ["begin read committed", "B", "commit"])
+    expect(steps(free) == ["C"])
+}
+
+@test
+fn aConnectionsOwnTransactionGoesOnInAScope() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let own = try await connection.begin()
+    try await Transaction.scope {
+        _ = try await connection.execute("INSERT INTO parts VALUES (1)")
+        expect(!connection.isEnlisted)
+    }
+
+    try await own.commit()
+    expect(steps(driver) == ["begin", "INSERT INTO parts VALUES (1)", "commit"])
+}
+
+@test
+fn aTransactionIsNotBegunOnAnEnlistedConnection() async throws {
+    let connection = try await connect(TestDriver())
+    try await Transaction.scope {
+        let error = await expectThrows(DataError.self) { _ = try await connection.begin() }
+        expect(error?.kind == .Usage && connection.isEnlisted)
+    }
+
+    expect(!connection.inTransaction)
+}
+
+@test
+fn aCommitLostWithTheConnectionIsInDoubt() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            _ = try await connection.execute("INSERT INTO parts VALUES (1)")
+            driver.breakConnections()
+        }
+    }
+
+    expect(error?.description().hasPrefix("whether the transaction committed is not known") == true)
+    expect(connection.isBroken)
+}
+
+@test
+fn aCommitRefusedRollsTheScopeBack() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let error = await expectThrows(TransactionError.self) {
+        try await Transaction.scope {
+            _ = try await connection.execute("INSERT INTO parts VALUES (1)")
+            await connection.close()
+        }
+    }
+
+    expect(error?.description() == "the transaction was rolled back: the connection is closed")
+}
+
+@test
+fn aSecondPhaseThatFailsBreaksTheConnection() async throws {
+    let orders = TestDriver(name: "orders")
+    let stock = TestDriver(name: "stock")
+    let first = try await connect(orders)
+    let second = try await connect(stock)
+    let transaction = Transaction()
+    try await transaction.run {
+        _ = try await first.execute("A")
+        _ = try await second.execute("B")
+    }
+
+    stock.fail("PREPARE TRANSACTION", DataError(sqlState: .serializationFailure, message: "no"))
+    orders.breakConnections()
+    _ = await expectThrows(TransactionError.self) { try await transaction.commit() }
+    expect(first.isBroken && !second.isBroken)
+}

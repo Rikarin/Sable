@@ -1,0 +1,182 @@
+module Sable.Data
+
+// What a driver implements: four protocols, as Go's database/sql/driver
+// splits them. A program does not call them; it calls Connection,
+// DataTransaction, PreparedStatement, RowStream and DataSource, which keep the
+// state a driver would otherwise each keep again — whether a transaction
+// or rows are open, savepoints, cancellation, pooling — so that a driver
+// is only the wire.
+
+/// A database's driver: ADO.NET's `DbProviderFactory`, JDBC's `Driver`,
+/// Go's `driver.Driver`. It opens connections from a connection string;
+/// `DataDrivers` finds one by its name. A driver is a package of its own
+/// (`sable-db`); `TestDriver` is the library's own, in memory.
+///
+/// ```sable
+/// let driver: any DataDriver = TestDriver()
+/// assert(driver.name == "test")
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// assert(connection.isOpen)
+/// ```
+public protocol DataDriver: Sendable {
+    /// What it is registered as with `DataDrivers`: `"postgresql"`.
+    var name: String { get }
+
+    /// A new connection, made as the settings say. Throws a `DataError`,
+    /// of kind `.Connection` where the database could not be reached or
+    /// refused the credentials.
+    fn connect(_ settings: ConnectionString) async throws -> any DriverConnection
+}
+
+/// A driver's connection to its database, which `Connection` drives: one
+/// statement at a time, from one task at a time, except `cancel()`, which
+/// another task calls while a statement runs. A driver throws `DataError`
+/// for whatever the database reports, with its SQLSTATE; one of kind
+/// `.Connection` says the connection is broken, and a pool drops it. Its
+/// deinit closes what it holds, as a pool lets a connection go without
+/// waiting for `close()`.
+///
+/// Savepoints and batches have defaults in standard SQL, which a driver
+/// whose database speaks otherwise (SQL Server's `SAVE TRANSACTION`) or
+/// sends a batch in one round trip (PostgreSQL's pipeline) replaces; a
+/// two-phase commit has none, which a driver whose database has one gives.
+public protocol DriverConnection {
+    /// The database's version, as it gives it: ADO.NET's
+    /// `DbConnection.ServerVersion`.
+    var serverVersion: String { get }
+
+    /// Runs the statement, with its parameters bound: its rows, read as
+    /// they come, or none and the rows it changed.
+    fn execute(_ statement: Statement) async throws -> any DriverResult
+
+    /// The SQL prepared, to be run many times with other parameters.
+    fn prepare(_ sql: String) async throws -> any DriverStatement
+
+    /// Runs the statements in order, rows they give left unread: how many
+    /// rows each changed. ADO.NET's `DbBatch`, JDBC's `executeBatch`.
+    fn executeBatch(_ statements: Statement[>..]) async throws -> Int[>..]
+
+    /// Begins a transaction, as the options say.
+    fn begin(_ options: TransactionOptions) async throws
+
+    /// Commits the transaction begun.
+    fn commit() async throws
+
+    /// Rolls the transaction begun back.
+    fn rollback() async throws
+
+    /// Marks a savepoint of the name in the transaction: `SAVEPOINT name`.
+    fn savepoint(_ name: String) async throws
+
+    /// Undoes what was done since the savepoint, which stays:
+    /// `ROLLBACK TO SAVEPOINT name`.
+    fn rollback(toSavepoint name: String) async throws
+
+    /// Forgets the savepoint, keeping what was done since:
+    /// `RELEASE SAVEPOINT name`.
+    fn release(savepoint name: String) async throws
+
+    /// Phase one of a two-phase commit: the transaction begun made sure to
+    /// commit, under the id, and the connection let go of it (PostgreSQL's
+    /// `PREPARE TRANSACTION 'id'`, MySQL's `XA PREPARE`). What an ambient
+    /// transaction (Sable.Transactions) asks of each connection enlisted in
+    /// it where there are several. By default a `DataError` of kind
+    /// `.Usage`: a driver whose database has none.
+    fn prepareTransaction(_ id: String) async throws
+
+    /// Phase two: the transaction prepared under the id committed
+    /// (`COMMIT PREPARED 'id'`).
+    fn commitPrepared(_ id: String) async throws
+
+    /// Phase two: the transaction prepared under the id rolled back
+    /// (`ROLLBACK PREPARED 'id'`).
+    fn rollbackPrepared(_ id: String) async throws
+
+    /// Asks the database to stop the statement running, from another task:
+    /// what cancelling the task that runs it does. The statement then
+    /// throws, a `DataError` of kind `.Cancelled` or what the driver
+    /// throws; nothing, if none runs.
+    fn cancel()
+
+    /// Whether the connection still works: a round trip to the database,
+    /// what a pool asks of one before it lends it, where it is asked to.
+    fn ping() async -> Bool
+
+    /// Closes the connection: a transaction still open is rolled back by
+    /// the database.
+    fn close() async
+}
+
+extension DriverConnection {
+    /// Each statement run in turn, its rows read to the end.
+    public async fn executeBatch(_ statements: Statement[>..]) throws -> Int[>..] {
+        var counts: Int[>..] = []
+        for statement in statements {
+            let result = try await execute(statement)
+            try await result.close()
+            counts.append(result.rowsAffected)
+        }
+
+        return counts
+    }
+
+    /// `SAVEPOINT name`.
+    public async fn savepoint(_ name: String) throws {
+        try await execute(Statement("SAVEPOINT " + name)).close()
+    }
+
+    /// `ROLLBACK TO SAVEPOINT name`.
+    public async fn rollback(toSavepoint name: String) throws {
+        try await execute(Statement("ROLLBACK TO SAVEPOINT " + name)).close()
+    }
+
+    /// `RELEASE SAVEPOINT name`.
+    public async fn release(savepoint name: String) throws {
+        try await execute(Statement("RELEASE SAVEPOINT " + name)).close()
+    }
+
+    /// No two-phase commit: a `DataError` of kind `.Usage`.
+    public async fn prepareTransaction(_ id: String) throws {
+        throw DataError(.Usage, "the driver has no two-phase commit: one connection may be enlisted in a transaction at a time")
+    }
+
+    /// No two-phase commit: a `DataError` of kind `.Usage`.
+    public async fn commitPrepared(_ id: String) throws {
+        throw DataError(.Usage, "the driver has no two-phase commit")
+    }
+
+    /// No two-phase commit: a `DataError` of kind `.Usage`.
+    public async fn rollbackPrepared(_ id: String) throws {
+        throw DataError(.Usage, "the driver has no two-phase commit")
+    }
+}
+
+/// What a statement gave, as a driver reads it: its columns and its rows,
+/// one at a time as they come off the wire, then how many rows it changed.
+/// `RowStream` reads it.
+public protocol DriverResult {
+    /// The rows' columns; none for a statement that gives no rows.
+    var columns: Column[>..] { get }
+
+    /// The next row's values, one for each column, in their order; none
+    /// once there are no more.
+    fn next() async throws -> DataValue[>..]?
+
+    /// How many rows the statement inserted, updated or deleted, once its
+    /// rows are read or it is closed; -1 where the database does not say.
+    var rowsAffected: Int { get }
+
+    /// The rows not yet read skipped, and the statement finished, so that
+    /// the connection can run another.
+    fn close() async throws
+}
+
+/// A statement a driver has prepared: ADO.NET's `DbCommand.Prepare`, run
+/// again with other parameters. `PreparedStatement` drives it.
+public protocol DriverStatement {
+    /// Runs it with the parameters bound.
+    fn execute(_ parameters: Parameter[>..]) async throws -> any DriverResult
+
+    /// Frees it on the database.
+    fn close() async
+}

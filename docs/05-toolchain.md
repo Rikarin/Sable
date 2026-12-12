@@ -2978,6 +2978,10 @@ the declarations but cannot read, write or run anything.
   §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
+- `sable check` and `sable lint` take `--target <triple>`: the code is
+  checked as it is compiled for that target, its `#if os(...)` and
+  `#if arch(...)` branches and the library's for it, so code only another
+  platform compiles (a `wasm32-browser` program) is linted too.
 - The lints are built into the compiler. Third-party lints, as packages
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).

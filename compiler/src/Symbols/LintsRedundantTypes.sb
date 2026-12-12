@@ -105,7 +105,7 @@ final class RedundantTypesLint: Lint {
                 found = RedundantTypesLint.arrayOfMembers(context, array)
             }
 
-            guard let spot = found, !spot.edits.isEmpty, let member = RedundantTypesLint.memberOf(node) else {
+            guard let spot = found, !spot.edits.isEmpty, !RedundantTypesLint.underAwait(node), let member = RedundantTypesLint.memberOf(node) else {
                 continue
             }
 
@@ -431,11 +431,16 @@ final class RedundantTypesLint: Lint {
             return none
         }
 
+        // Only a call's arguments, or the context, can give them: not to
+        // 'Set<String>()', which has none, nor to 'Box<Int>.self'. Most
+        // generic names a program calls are of the first kind, and each one
+        // tried is its member bound again.
         var called = false
         if let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == generic.node {
-            called = true
+            let given = (invocation.argumentList?.arguments.count ?? 0) + invocation.labeledClosures.count + (invocation.trailingClosure == none ? 0 : 1)
+            called = given > 0
         } else if let access = MemberAccessExpressionSyntax.cast(parent), access.expression.node == generic.node {
-            called = true
+            called = access.name.node.text != "self"
         }
 
         if !called {
@@ -499,7 +504,7 @@ final class RedundantTypesLint: Lint {
     /// 'Color.red' or 'Shape.circle(r)' where a Color or a Shape is wanted:
     /// '.red', '.circle(r)'.
     static fn typeBeforeMember(_ context: LintContext, _ access: MemberAccessExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
-        guard let found = RedundantTypesLint.memberValue(context, access), RedundantTypesLint.wantsAType(found.value) else {
+        guard let found = RedundantTypesLint.memberValue(context, access), RedundantTypesLint.wantsAType(found.value), !RedundantTypesLint.bindsATypeParameter(context, found.value) else {
             return none
         }
 
@@ -513,6 +518,10 @@ final class RedundantTypesLint: Lint {
     /// together, '[.Red, .Green]', or none of them, as one left with its
     /// type would be the only one to say what the array holds.
     static fn arrayOfMembers(_ context: LintContext, _ array: ArrayExpressionSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        if RedundantTypesLint.bindsATypeParameter(context, array.node) {
+            return none
+        }
+
         var deletions: TextSpan[>..] = []
         for element in array.elements {
             var callee = element.node
@@ -553,7 +562,10 @@ final class RedundantTypesLint: Lint {
             value = parent
         }
 
-        guard let bound = context.model.getBoundNode(value), let expression = SemanticModel.unconverted(bound) as? BoundExpression, expression.type.equals(type) else {
+        // 'RawPtr.null', its generic arguments inferred, is a member of the
+        // value's type as much as 'RawPtr<CChar>.null' is.
+        guard let bound = context.model.getBoundNode(value), let expression = SemanticModel.unconverted(bound) as? BoundExpression,
+            expression.type.equals(type) || (expression.type as? NamedTypeSymbol)?.originalDefinition === type.originalDefinition else {
             return none
         }
 
@@ -569,10 +581,7 @@ final class RedundantTypesLint: Lint {
     /// longer chain, a statement of its own, or a local's value with no
     /// type written.
     static fn wantsAType(_ value: SyntaxNode) -> Bool {
-        var at = value
-        while let parent = at.parent, ParenthesizedExpressionSyntax.cast(parent) != none {
-            at = parent
-        }
+        let at = RedundantTypesLint.outermost(value)
 
         // Lists are nodes: an element's parent is its list.
         var parent = at.parent
@@ -609,6 +618,80 @@ final class RedundantTypesLint: Lint {
         }
 
         return true
+    }
+
+    /// Whether a node is within what an 'await' awaits. What is awaited is
+    /// given the type wanted of the 'await' since #795, but compiler/ and the
+    /// library it is built against are compiled by the pinned release,
+    /// which does not do that: a type the lint would take out there is one
+    /// the pinned release needs. Nothing under an 'await' is reported until
+    /// a release that has it is pinned (#877).
+    static fn underAwait(_ node: SyntaxNode) -> Bool {
+        var at = node.parent
+        while let parent = at {
+            if let unary = PrefixUnaryExpressionSyntax.cast(parent), unary.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                return true
+            }
+
+            at = parent.parent
+        }
+
+        return false
+    }
+
+    /// The value with the parentheses, 'try' and 'await' written around it,
+    /// which give it the place it stands in: '(try! String.fromUtf8(a)) + b'
+    /// is an operand of '+'.
+    static fn outermost(_ value: SyntaxNode) -> SyntaxNode {
+        var at = value
+        while let parent = at.parent {
+            if ParenthesizedExpressionSyntax.cast(parent) != none {
+                at = parent
+            } else if let tried = TryExpressionSyntax.cast(parent), tried.catchKeyword == none {
+                at = parent
+            } else if let unary = PrefixUnaryExpressionSyntax.cast(parent), unary.operatorToken.kind == SableKind.AwaitKeyword.raw {
+                at = parent
+            } else {
+                break
+            }
+        }
+
+        return at
+    }
+
+    /// Whether a value is an argument whose parameter's type is one of the
+    /// callee's own type parameters, or made of them: its type, written,
+    /// binds them as much as the other arguments do, so neither is taken
+    /// out ('assertEqual(Token.never, Token.never)').
+    static fn bindsATypeParameter(_ context: LintContext, _ value: SyntaxNode) -> Bool {
+        let at = RedundantTypesLint.outermost(value)
+        guard let argument = at.parent.flatMap({ ArgumentSyntax.cast($0) }) else {
+            return false
+        }
+
+        // Its list, the argument list, the call.
+        var above = argument.node.parent
+        while let node = above, node.isList || ArgumentListSyntax.cast(node) != none {
+            above = node.parent
+        }
+
+        guard let invocation = above, InvocationExpressionSyntax.cast(invocation) != none, let bound = context.model.getBoundNode(invocation), let call = SemanticModel.unconverted(bound) as? BoundCall,
+            !call.function.typeParameters.isEmpty else {
+            return false
+        }
+
+        for (i, given) in call.arguments.enumerated() {
+            var operand = given
+            while let conversion = operand as? BoundConversion, conversion.syntax != at {
+                operand = conversion.operand
+            }
+
+            if operand.syntax == at || operand.syntax == argument.expression.node {
+                return i < call.function.parameters.count && Binder.mentionsOwn(call.function.parameters[i].type, call.function.typeParameters)
+            }
+        }
+
+        return false
     }
 
     /// A name, or names joined by dots, without generic arguments: what can
@@ -654,8 +737,10 @@ final class RedundantTypesLint: Lint {
             trials.append(RedundantTypeTrial(member: member, spots: own, chosen: Int[>..](repeating: 0, count: own.count)))
         }
 
-        // All of them, each by its first edit.
-        let together = RedundantTypesLint.attempt(context, trials)
+        // All of them, each by its first edit. Each member's bodies as they
+        // are bound now are written out once, for every attempt.
+        let before = RedundantTypeDumps()
+        let together = RedundantTypesLint.attempt(context, trials, before)
         var kept: RedundantTypeTrial[>..] = []
         var pending: RedundantTypeTrial[>..] = []
         for (i, trial) in trials.enumerated() {
@@ -688,7 +773,7 @@ final class RedundantTypesLint: Lint {
                 break
             }
 
-            let passed = RedundantTypesLint.attempt(context, stepTrials)
+            let passed = RedundantTypesLint.attempt(context, stepTrials, before)
             for (j, i) in stepIndices.enumerated() {
                 if passed[j] {
                     pending[i] = stepTrials[j]
@@ -720,7 +805,7 @@ final class RedundantTypesLint: Lint {
     /// Applies each trial's edits to the file, parses it once, binds each
     /// trial's member again from the new text, and says of each whether it
     /// is bound as it was.
-    static fn attempt(_ context: LintContext, _ trials: RedundantTypeTrial[>..]) -> Bool[>..] {
+    static fn attempt(_ context: LintContext, _ trials: RedundantTypeTrial[>..], _ before: RedundantTypeDumps) -> Bool[>..] {
         var deletions: TextSpan[>..] = []
         for trial in trials {
             for (i, spot) in trial.spots.enumerated() {
@@ -759,13 +844,13 @@ final class RedundantTypesLint: Lint {
         let file = SourceFile(context.tree.path, .parse(builder.build(), context.tree.options))
         let map = RedundantTypeMap(deletions)
         for trial in trials {
-            results.append(RedundantTypesLint.bindsTheSame(context, trial.member, file.root, map))
+            results.append(RedundantTypesLint.bindsTheSame(context, trial.member, file.root, map, before))
         }
 
         return results
     }
 
-    static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap) -> Bool {
+    static fn bindsTheSame(_ context: LintContext, _ member: SyntaxNode, _ root: SyntaxNode, _ map: RedundantTypeMap, _ dumps: RedundantTypeDumps) -> Bool {
         let start = map.start(member.span.start)
         let end = map.end(member.span.end)
         guard let replacement = RedundantTypesLint.nodeAt(root, member.kind, start, end), !replacement.containsDiagnostics else {
@@ -779,9 +864,15 @@ final class RedundantTypesLint: Lint {
             }
         }
 
-        let before = RedundantTypesLint.dump(context.model, member, member.span, map)
-        let after = RedundantTypesLint.dump(speculative, replacement, member.span, RedundantTypeMap([]))
-        return before == after
+        let identity = RedundantTypeMap([])
+        var written = dumps.byMember[member]
+        if written == none {
+            written = RedundantTypesLint.dump(context.model, member, member.span, identity)
+            dumps.byMember[member] = written
+        }
+
+        let after = RedundantTypesLint.dump(speculative, replacement, member.span, identity)
+        return map.moved(written!) == after
     }
 
     /// The node of a kind that spans exactly 'start' to 'end'.
@@ -804,7 +895,8 @@ final class RedundantTypesLint: Lint {
 
     /// The bodies and initial values a model bound for a member, as text: a
     /// line a node, its kind, its type and what it settled, but not where it
-    /// is written; a local's place mapped through 'map'. A conversion that
+    /// is written; a local's place mapped through 'map' and marked
+    /// (RedundantTypeMap.places). A conversion that
     /// changes nothing ('x as Int' of an Int) is left out.
     static fn dump(_ model: SemanticModel, _ member: SyntaxNode, _ declared: TextSpan, _ map: RedundantTypeMap) -> String {
         model.ensureBound()
@@ -973,18 +1065,36 @@ struct RedundantTypeMap {
     /// Where a node ending at 'offset' ends: the same, for an end.
     fn end(_ offset: Int) -> Int => start(offset)
 
-    /// Text with each '@<offset>' a local's place is written as moved.
+    /// Text with each '@<offset>' a local's place is written as moved, and
+    /// marked as a place, '\u{1}<offset>', so that 'moved' can move it
+    /// again and nothing else.
     fn places(_ text: String) -> String {
-        if deletions.isEmpty || !text.contains("@") {
+        if !text.contains("@") {
             return text
         }
 
+        return rewrite(text, 0x40)
+    }
+
+    /// Text written with 'places' of no deletions with each place moved as
+    /// these deletions move it.
+    fn moved(_ text: String) -> String {
+        if deletions.isEmpty {
+            return text
+        }
+
+        return rewrite(text, 0x01)
+    }
+
+    /// Each 'marker' followed by digits written '\u{1}' and the place
+    /// moved.
+    fn rewrite(_ text: String, _ marker: U8) -> String {
         let bytes = text.utf8
         let builder = TextBuilder()
         var at = 0
         var copied = 0
         while at < bytes.count {
-            if bytes[at] != 0x40 {
+            if bytes[at] != marker {
                 at += 1
                 continue
             }
@@ -1001,8 +1111,8 @@ struct RedundantTypeMap {
                 continue
             }
 
-            builder.append(TextSpan(from: copied, to: at + 1).of(text))
-            builder.append("\(start(number))")
+            builder.append(TextSpan(from: copied, to: at).of(text))
+            builder.append("\u{1}\(start(number))")
             copied = digits
             at = digits
         }
@@ -1010,4 +1120,12 @@ struct RedundantTypeMap {
         builder.append(TextSpan(from: copied, to: bytes.count).of(text))
         return builder.build()
     }
+}
+
+/// Each member's bodies as the file's model bound them, written out once
+/// for every attempt (RedundantTypesLint.dump, no deletions).
+final class RedundantTypeDumps {
+    var byMember: Dictionary<SyntaxNode, String> = [:]
+
+    init() { }
 }

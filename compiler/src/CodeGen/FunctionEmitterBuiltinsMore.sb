@@ -541,20 +541,29 @@ extension FunctionEmitter {
             // Of elements whose size is known only at run time: as many
             // as its operands, by their stride, in a block of the frame
             // made where the function starts (a loop's turns reuse it),
-            // each element moved there.
+            // each element moved there. Lent, sliced, appended to or
+            // grown (#765): the header such a one has written in the
+            // frame first, its room past it (frameBlock).
             if SilType.isIndirect(element) {
-                let stride = opaqueStride(element)
-                let bytes = fresh()
-                memory = fresh()
-                entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
-                entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
+                if frameArrays.lent.contains(builtin) {
+                    let block = frameBlock(builtin)
+                    memory = writeFrameHeader(builtin, block)
+                    names[builtin] = block
+                } else {
+                    let stride = opaqueStride(element)
+                    let bytes = fresh()
+                    memory = fresh()
+                    entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
+                    entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
+                    names[builtin] = memory
+                }
+
                 for i in 0..<operands.count {
                     let at = fresh()
                     line("\(at) = \(elementAt(element, memory, "\(i)"))")
                     storeElement(element, operands[i], at)
                 }
 
-                names[builtin] = memory
                 return true
             }
 
@@ -563,22 +572,7 @@ extension FunctionEmitter {
             // capacity, as the runtime's would be; nothing counted.
             if frameArrays.lent.contains(builtin) {
                 let lent = frameArrays.grown.contains(builtin) || frameArrays.held.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
-                // Held by its slices: itself the one counted to start with.
-                if frameArrays.held.contains(builtin) {
-                    line("store i32 1, ptr \(frameHolds(builtin))")
-                }
-
-                let countField = fresh()
-                let capacityField = fresh()
-                let elementsField = fresh()
-                memory = fresh()
-                line("\(memory) = getelementptr inbounds \(lentArrayType(builtin)), ptr \(lent), i32 0, i32 1")
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 1")
-                line("store i64 \(operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 2")
-                line("store i64 \(frameRoom(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 3")
-                line("store ptr \(memory), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                memory = writeFrameHeader(builtin, lent)
                 names[builtin] = lent
             } else if frameArrays.appended[builtin] != none {
                 // Appended to: its count before its elements and their room.
@@ -637,8 +631,7 @@ extension FunctionEmitter {
                 line("\(room) = icmp ult i64 \(count), \(capacity)")
                 line("br i1 \(room), label %\(place), label %\(grow), !prof !{!\"branch_weights\", i32 10, i32 1}")
                 continueAt(grow)
-                let inFrame = fresh()
-                line("\(inFrame) = getelementptr inbounds \(lentArrayType(growing)), ptr \(frameBlock(growing)), i32 0, i32 1")
+                let inFrame = frameRoomOf(growing, frameBlock(growing))
                 line("call void @sable_frame_array_grow(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(element))), ptr \(frameBlock(growing)), ptr \(inFrame))")
                 line("br label %\(place)")
                 continueAt(place)
@@ -1261,12 +1254,19 @@ extension FunctionEmitter {
                 let elements = frameElements(growing, array)
                 let at = fresh()
                 line("\(at) = \(elementAt(element, elements, lowered))")
+                // Held in memory: moved out into a buffer of its own.
+                if LlvmEmitter.held(element) {
+                    let buffer = opaqueBuffer(element)
+                    names[builtin] = buffer
+                    opaqueMove(element, buffer, at)
+                    return true
+                }
+
                 line("\(result()) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
                 return true
             }
 
-            let room = fresh()
-            line("\(room) = getelementptr inbounds \(lentArrayType(growing)), ptr \(frameBlock(growing)), i32 0, i32 1")
+            let room = frameRoomOf(growing, frameBlock(growing))
             if name == "array_reserve" {
                 line("call void @sable_frame_array_reserve(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlock(growing)), ptr \(room), i64 \(operands[1]))")
                 return true

@@ -1010,6 +1010,237 @@ fn main() {
     print(at(Circle(1), 1, 2))
     print(at(Circle(1), 2, 2))
 }
+//=== arrays-of-a-size-known-at-run-time-lent-sliced-and-grown-have-a-header-in-the-frame
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #765: arrays of elements whose size is known only at run time, in generic
+// functions compiled once (polymorphic recursion, docs/06 §6.2), lent to a
+// callee that only reads them ('lent'), sliced and written while a slice
+// holds them ('sliced'), appended to a counted number of times
+// ('appended'), grown in a loop within their room and past it ('grown'),
+// sliced then grown ('slicedThenGrown'), or popped and emptied ('popped'):
+// a block of the frame sized at run time, its header written first and its
+// elements past it by their stride, as arrays of elements of a size known
+// here have (#626). Compared ('compared'), they are handed to '==' through
+// Equatable's witness table, a callee not known, and stay the runtime's
+// arrays, run here for what they compute. Of I8, a struct of three
+// words holding an object, a class and an existential: each object
+// released once, with leaks checked (every object tracked, so that one
+// grown holding counted elements moves to the heap at its first append).
+module M
+protocol Shape {
+    fn area() -> Int
+}
+
+final class Box: Shape {
+    var v: Int
+    init(_ v: Int) { self.v = v }
+    fn area() -> Int => v * 2
+}
+
+extension Box: Equatable {
+    operator == (left: Box, right: Box) -> Bool => left.v == right.v
+}
+
+struct Triple {
+    var a: Int
+    var b: Int
+    var box: Box
+}
+
+extension Triple: Equatable {
+    operator == (left: Triple, right: Triple) -> Bool => left.a == right.a && left.b == right.b && left.box == right.box
+}
+
+struct Wrap<T> {
+    var inner: T
+}
+
+extension Wrap: Equatable where T: Equatable {
+    operator == (left: Wrap<T>, right: Wrap<T>) -> Bool => left.inner == right.inner
+}
+
+fn total<T>(_ xs: T[>..], _ f: (T) -> Int) -> Int {
+    var t = 0
+    for x in xs {
+        t = (t * 3 + f(x)) % 1000003
+    }
+
+    return t * 10 + xs.count
+}
+
+fn lent<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ depth: Int) -> Int {
+    let xs: T[>..] = [v, w, v]
+    let t = total(xs, f)
+    if depth == 0 {
+        return t
+    }
+
+    return t + lent(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, depth - 1)
+}
+
+fn sliced<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ depth: Int) -> Int {
+    var xs: T[>..] = [v, w, v, w]
+    let s = xs[1..<3]
+    var t = s.count
+    for x in s {
+        t = t * 3 + f(x)
+    }
+
+    xs[1] = v
+    for x in s {
+        t = t * 3 + f(x)
+    }
+
+    t = t * 3 + f(xs[1])
+    if depth == 0 {
+        return t
+    }
+
+    return t + sliced(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, depth - 1)
+}
+
+fn appended<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ depth: Int) -> Int {
+    var xs: T[>..] = [v]
+    xs.append(w)
+    xs.append(v)
+    var t = xs.count
+    for x in xs {
+        t = t * 3 + f(x)
+    }
+
+    if depth == 0 {
+        return t
+    }
+
+    return t + appended(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, depth - 1)
+}
+
+fn grown<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ n: Int, _ depth: Int) -> Int {
+    var xs: T[>..] = [v, w]
+    for k in 0..<n {
+        xs.append(k % 3 == 0 ? w : v)
+    }
+
+    var t = xs.count
+    for x in xs {
+        t = (t * 3 + f(x)) % 1000003
+    }
+
+    if depth == 0 {
+        return t
+    }
+
+    return t + grown(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, n, depth - 1)
+}
+
+fn slicedThenGrown<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ n: Int, _ depth: Int) -> Int {
+    var xs: T[>..] = [v, w]
+    let s = xs[0..<2]
+    for _ in 0..<n {
+        xs.append(w)
+    }
+
+    var t = xs.count * 10 + s.count
+    for x in s {
+        t = t * 3 + f(x)
+    }
+
+    if depth == 0 {
+        return t
+    }
+
+    return t + slicedThenGrown(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, n, depth - 1)
+}
+
+fn popped<T>(_ v: T, _ w: T, _ f: (T) -> Int, _ n: Int, _ depth: Int) -> Int {
+    var xs: T[>..] = [v, w]
+    for _ in 0..<n {
+        xs.append(w)
+    }
+
+    let last = xs.removeLast()
+    var t = f(last) * 1000 + xs.count
+    xs.clear()
+    xs.append(v)
+    t = t * 10 + xs.count + f(xs[0])
+    if depth == 0 {
+        return t
+    }
+
+    return t + popped(Wrap(inner: v), Wrap(inner: w), { f($0.inner) }, n, depth - 1)
+}
+
+fn compared<T: Equatable>(_ v: T, _ w: T, _ depth: Int) -> Int {
+    let a: T[>..] = [v, w, v]
+    let b: T[>..] = [v, w, v]
+    let c: T[>..] = [v, w, w]
+    let t = (a == b ? 10 : 0) + (a == c ? 1 : 0) + (a[0..<2] == c[0..<2] ? 100 : 0)
+    if depth == 0 {
+        return t
+    }
+
+    return t * 1000 + compared(Wrap(inner: v), Wrap(inner: w), depth - 1)
+}
+
+fn ofSmall(_ x: I8) -> Int => Int(x)
+
+fn ofTriple(_ x: Triple) -> Int => x.a + x.b * 10 + x.box.v * 100
+
+fn ofBox(_ x: Box) -> Int => x.v
+
+fn ofShape(_ x: any Shape) -> Int => x.area()
+
+fn each(_ n: Int) {
+    let small: I8 = 3
+    let other: I8 = 5
+    let one = Triple(a: 1, b: 2, box: Box(3))
+    let two = Triple(a: 4, b: 5, box: Box(6))
+    let first = Box(7)
+    let second = Box(8)
+    let shape: any Shape = Box(9)
+    let shape2: any Shape = Box(10)
+    print("\(lent(small, other, ofSmall, 2)) \(lent(one, two, ofTriple, 2)) \(lent(first, second, ofBox, 2)) \(lent(shape, shape2, ofShape, 2))")
+    print("\(sliced(small, other, ofSmall, 2)) \(sliced(one, two, ofTriple, 2)) \(sliced(first, second, ofBox, 2)) \(sliced(shape, shape2, ofShape, 2))")
+    print("\(appended(small, other, ofSmall, 2)) \(appended(one, two, ofTriple, 2)) \(appended(first, second, ofBox, 2)) \(appended(shape, shape2, ofShape, 2))")
+    print("\(grown(small, other, ofSmall, n, 2)) \(grown(one, two, ofTriple, n, 2)) \(grown(first, second, ofBox, n, 2)) \(grown(shape, shape2, ofShape, n, 2))")
+    print("\(slicedThenGrown(small, other, ofSmall, n, 2)) \(slicedThenGrown(one, two, ofTriple, n, 2)) \(slicedThenGrown(first, second, ofBox, n, 2)) \(slicedThenGrown(shape, shape2, ofShape, n, 2))")
+    print("\(popped(small, other, ofSmall, n, 2)) \(popped(one, two, ofTriple, n, 2)) \(popped(first, second, ofBox, n, 2)) \(popped(shape, shape2, ofShape, n, 2))")
+    print("\(compared(small, other, 2)) \(compared(one, two, 2)) \(compared(first, second, 2))")
+}
+
+@main
+fn main() {
+    each(1)
+    each(3)
+    each(200)
+}
+//=== arrays-of-a-size-known-at-run-time-grown-in-the-frame-run-untracked
+//@ source: arrays-of-a-size-known-at-run-time-lent-sliced-and-grown-have-a-header-in-the-frame
+//@ run: run
+//@ agree: interpret
+// The same, the heap untracked, as a program runs: their elements grown in
+// the frame's room, then moved to a buffer of their own.
+//=== an-array-of-a-size-known-at-run-time-lent-has-a-header-in-the-frame
+//@ source: arrays-of-a-size-known-at-run-time-lent-sliced-and-grown-have-a-header-in-the-frame
+//@ run: dump ir --function M.lent$~B
+//@ view: grep -o @sable_(?:array|stack_array|frame_array)\w*\(|alloca i8, i64 (?=%)|i64 48(?=\n)
+// In the IR: its block of the frame, the header's bytes and its elements'
+// by their stride, made where the function starts, its elements 48 bytes
+// in, and no call to make it or let go of it.
+//=== an-array-of-a-size-known-at-run-time-grown-has-a-header-in-the-frame
+//@ source: arrays-of-a-size-known-at-run-time-lent-sliced-and-grown-have-a-header-in-the-frame
+//@ run: dump ir --function M.grown$~B
+//@ view: grep -o @sable_(?:array|stack_array|frame_array)\w*\(|alloca i8, i64 (?=%)|udiv i64 128
+// Grown in a loop: room for as many as 128 bytes hold by their stride,
+// past it the runtime's frame growth, and the buffer it moved to freed.
+//=== an-array-of-a-size-known-at-run-time-sliced-is-held-in-the-frame
+//@ source: arrays-of-a-size-known-at-run-time-lent-sliced-and-grown-have-a-header-in-the-frame
+//@ run: dump ir --function M.sliced$~B
+//@ view: grep -o @sable_(?:array|stack_array|frame_array)\w*\(|alloca i8, i64 (?=%)
+// Sliced and written: held by its slice, moved to the heap by the write
+// while the slice holds it.
 //=== an-inline-block-in-the-frame-read-and-written-in-place-has-no-header
 //@ run: run
 //@ agree: interpret

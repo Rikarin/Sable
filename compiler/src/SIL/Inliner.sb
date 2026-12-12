@@ -222,6 +222,10 @@ public final class Inliner: SilPass {
             return true
         }
 
+        if !Inliner.instructionsAllow(callee, caller) {
+            return false
+        }
+
         // A callee that calls itself saves one frame of many, inlined; and
         // what it borrows from its parameters, the copy in the caller copies.
         if Inliner.callsItself(callee) {
@@ -262,7 +266,7 @@ public final class Inliner: SilPass {
             return false
         }
 
-        return !Inliner.callsItself(callee) && callee.blocks.contains(where: { $0.terminator is ReturnInst }) && !Inliner.loops(callee)
+        return !Inliner.callsItself(callee) && callee.blocks.contains(where: { $0.terminator is ReturnInst }) && !Inliner.loops(callee) && Inliner.instructionsAllow(callee, caller)
     }
 
     /// The calls of an '@immortal' global's initialiser that make its value
@@ -529,6 +533,48 @@ public final class Inliner: SilPass {
         return true
     }
 
+    /// The families of the processor's instructions the function uses
+    /// (SimdBuiltins.instructionFamily). It is compiled for them, and run
+    /// only where the processor has them: inlined into a caller without
+    /// them, the caller would be compiled for them too, and its code before
+    /// it asks whether the processor has them might use them. So it is
+    /// inlined only into a caller with them all, or where it says
+    /// '@inline(always)', as a function's own helpers do.
+    static fn instructionFamilies(_ function: SilFunction) -> Set<String> {
+        var families = Set<String>()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, let family = SimdBuiltins.instructionFamily(builtin.name) {
+                    families.insert(family)
+                }
+            }
+        }
+
+        return families
+    }
+
+    /// Whether a callee using the processor's instructions may be inlined
+    /// into the caller, short of '@inline(always)' (instructionFamilies).
+    static fn instructionsAllow(_ callee: SilFunction, _ caller: SilFunction?) -> Bool {
+        let needed = Inliner.instructionFamilies(callee)
+        if needed.isEmpty {
+            return true
+        }
+
+        guard let into = caller else {
+            return false
+        }
+
+        let had = Inliner.instructionFamilies(into)
+        for family in needed {
+            if !had.contains(family) {
+                return false
+            }
+        }
+
+        return true
+    }
+
     static fn callsItself(_ function: SilFunction) -> Bool {
         for block in function.blocks {
             for instruction in block.instructions {
@@ -607,7 +653,7 @@ public final class Inliner: SilPass {
     public static fn wouldInline(_ callee: SilFunction) -> Bool =>
         callee.inline != .Never && !callee.vectorised
         && !callee.blocks.isEmpty && !callee.isUnspecialised
-        && (callee.inline == .Always || Inliner.hotCost(callee, Inliner.threshold, false) <= Inliner.threshold && !Inliner.loops(callee))
+        && (callee.inline == .Always || Inliner.hotCost(callee, Inliner.threshold, false) <= Inliner.threshold && !Inliner.loops(callee) && Inliner.instructionsAllow(callee, none))
 
     /// Whether to inline the code of a closure that is only called and
     /// destroyed where it is made, at each of its calls. What that saves is
@@ -620,7 +666,7 @@ public final class Inliner: SilPass {
     /// callee is; in more, not. One never called is only its context,
     /// destroyed.
     static fn inlinesClosure(_ code: SilFunction, _ calls: Int) -> Bool {
-        if code.vectorised || code.isUnspecialised || !code.blocks.contains(where: { $0.terminator is ReturnInst }) {
+        if code.vectorised || code.isUnspecialised || !code.blocks.contains(where: { $0.terminator is ReturnInst }) || !Inliner.instructionsAllow(code, none) {
             return false
         }
 

@@ -81,3 +81,124 @@ static int64_t processor_vector_bytes(void) {
     int features = processor_known();
     return (features & PROCESSOR_AVX512) != 0 ? 64 : (features & PROCESSOR_AVX2) != 0 ? 32 : 16;
 }
+
+// ---- The instructions the library reaches by builtins ----------------------
+//
+// Platform.processorHas: whether the processor has a family of instructions
+// that builtins of Sable.Core lower to (docs/06 §6.4, "Processor
+// instructions"), by its ProcessorInstructions case's number. A function
+// using one is compiled for the family's features (FunctionEmitter's
+// 'instructionFeatures'): on x86-64 with the SSSE3 and SSE4.1 that every
+// processor with the family has too, which each answer here asks for as
+// well. Found once and kept; SABLE_PORTABLE=1 says there are none, so that
+// the tests can run the portable code where the instructions would be.
+
+enum {
+    INSTRUCTIONS_CARRYLESS_MULTIPLY = 1 << 0,   // PCLMULQDQ; PMULL
+    INSTRUCTIONS_AES = 1 << 1,                  // AES-NI; ARMv8's AES
+    INSTRUCTIONS_SHA1 = 1 << 2,                 // the SHA extensions; ARMv8's SHA1
+    INSTRUCTIONS_SHA256 = 1 << 3,               // the SHA extensions; ARMv8's SHA256
+    INSTRUCTIONS_SHA512 = 1 << 4,               // ARMv8.2's SHA512, and SHA3, which LLVM gives with it
+    INSTRUCTIONS_CRC32 = 1 << 5,                // ARMv8's CRC32 of IEEE 802.3's polynomial
+    INSTRUCTIONS_CRC32C = 1 << 6,               // SSE4.2's CRC32; ARMv8's CRC32C
+    INSTRUCTIONS_ASKED = 1 << 30,
+};
+
+#if defined(SABLE_X64)
+
+static int32_t instructions_found(void) {
+    unsigned int a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) {
+        return 0;
+    }
+
+    // SSSE3 and SSE4.1, which every function using one is compiled for too;
+    // SSE4.2 for its CRC32.
+    bool vectors = (c >> 9 & 1) && (c >> 19 & 1);
+    int32_t found = 0;
+    found |= vectors && (c >> 1 & 1) ? INSTRUCTIONS_CARRYLESS_MULTIPLY : 0;
+    found |= vectors && (c >> 25 & 1) ? INSTRUCTIONS_AES : 0;
+    found |= vectors && (c >> 20 & 1) ? INSTRUCTIONS_CRC32C : 0;
+    if (vectors && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1)) {
+        found |= INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256;
+    }
+
+    return found;
+}
+
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__APPLE__)
+
+#include <sys/sysctl.h>
+
+static bool instructions_sysctl(const char *name) {
+    int value = 0;
+    size_t size = sizeof value;
+    return sysctlbyname(name, &value, &size, NULL, 0) == 0 && value != 0;
+}
+
+static int32_t instructions_found(void) {
+    // Every 64-bit Apple processor has AES, PMULL, SHA-1, SHA-256 and CRC32.
+    int32_t found = INSTRUCTIONS_CARRYLESS_MULTIPLY | INSTRUCTIONS_AES | INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256 | INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C;
+    if (instructions_sysctl("hw.optional.arm.FEAT_SHA512") && instructions_sysctl("hw.optional.arm.FEAT_SHA3")) {
+        found |= INSTRUCTIONS_SHA512;
+    }
+
+    return found;
+}
+
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__linux__)
+
+#include <sys/auxv.h>
+
+static int32_t instructions_found(void) {
+    // HWCAP_AES, HWCAP_PMULL, HWCAP_SHA1, HWCAP_SHA2, HWCAP_CRC32, HWCAP_SHA3
+    // and HWCAP_SHA512, by number, which older headers lack.
+    unsigned long has = getauxval(AT_HWCAP);
+    int32_t found = 0;
+    found |= (has >> 4 & 1) ? INSTRUCTIONS_CARRYLESS_MULTIPLY : 0;
+    found |= (has >> 3 & 1) ? INSTRUCTIONS_AES : 0;
+    found |= (has >> 5 & 1) ? INSTRUCTIONS_SHA1 : 0;
+    found |= (has >> 6 & 1) ? INSTRUCTIONS_SHA256 : 0;
+    found |= (has >> 7 & 1) ? INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C : 0;
+    found |= (has >> 17 & 1) && (has >> 21 & 1) ? INSTRUCTIONS_SHA512 : 0;
+    return found;
+}
+
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(_WIN32)
+
+static int32_t instructions_found(void) {
+    // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE (AES, PMULL, SHA-1, SHA-256),
+    // PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE, PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE
+    // and PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE, by number, which older headers
+    // lack.
+    int32_t found = 0;
+    found |= IsProcessorFeaturePresent(30) ? INSTRUCTIONS_CARRYLESS_MULTIPLY | INSTRUCTIONS_AES | INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256 : 0;
+    found |= IsProcessorFeaturePresent(31) ? INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C : 0;
+    found |= IsProcessorFeaturePresent(64) && IsProcessorFeaturePresent(65) ? INSTRUCTIONS_SHA512 : 0;
+    return found;
+}
+
+#else
+
+// WebAssembly, and any system above whose way of asking is not known here:
+// none of them.
+static int32_t instructions_found(void) {
+    return 0;
+}
+
+#endif
+
+static int32_t instructions_known;
+
+// Whether the processor has the family a ProcessorInstructions case numbers
+// (0, carry-less multiplication, and on, as the enum above has them).
+bool sable_processor_has(int64_t which) {
+    int32_t found = __atomic_load_n(&instructions_known, __ATOMIC_RELAXED);
+    if (found == 0) {
+        const char *portable = getenv("SABLE_PORTABLE");
+        found = (portable != NULL && strcmp(portable, "1") == 0 ? 0 : instructions_found()) | INSTRUCTIONS_ASKED;
+        __atomic_store_n(&instructions_known, found, __ATOMIC_RELAXED);
+    }
+
+    return which >= 0 && which < 30 && (found >> which & 1) != 0;
+}

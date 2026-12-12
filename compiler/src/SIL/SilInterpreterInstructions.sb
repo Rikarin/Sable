@@ -1,0 +1,484 @@
+module Compiler.SIL
+
+// The processor's instructions (SimdBuiltins.instructionFamily), as each
+// architecture's manual says each computes: carry-less multiplication, AES's
+// rounds, x86-64's SHA extensions, AArch64's SHA1, SHA256 and SHA512, and the
+// CRC-32 instructions. The interpreter has every one, whatever the processor
+// it runs on, so a program using them runs here as built (tests/compiler's
+// 'agree: interpret'); each is held to the instruction by the tests of
+// tests/compiler/codegen/processor-instruction-tests.sb, which compute whole
+// digests, ciphers and CRCs by them against their standards' vectors.
+
+import Sable.Collections
+
+extension SilInterpreter {
+    fn instruction(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
+        let op = SimdBuiltins.op(builtin.name)
+        match op {
+            case "carryless_multiply_low", "carryless_multiply_high" => {
+                let lane = op == "carryless_multiply_low" ? 0 : 1
+                let (low, high) = SilInterpreter.carrylessProduct(SilInterpreter.words64(operands[0])[lane], SilInterpreter.words64(operands[1])[lane])
+                return try SilInterpreter.vector64([low, high])
+            }
+
+            case "aes_encrypt"             => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.mixColumns(AesSteps.subBytes(AesSteps.shiftRows(SilInterpreter.bytes(operands[0])))), SilInterpreter.bytes(operands[1])))
+            case "aes_encrypt_last"        => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.subBytes(AesSteps.shiftRows(SilInterpreter.bytes(operands[0]))), SilInterpreter.bytes(operands[1])))
+            case "aes_decrypt"             => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.inverseMixColumns(AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(SilInterpreter.bytes(operands[0])))), SilInterpreter.bytes(operands[1])))
+            case "aes_decrypt_last"        => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(SilInterpreter.bytes(operands[0]))), SilInterpreter.bytes(operands[1])))
+            case "aes_inverse_mix_columns" => return try SilInterpreter.vector8(AesSteps.inverseMixColumns(SilInterpreter.bytes(operands[0])))
+            case "aes_key_assist" => {
+                // SubWord of words 1 and 3, and RotWord of each with the
+                // round constant added.
+                let w = SilInterpreter.words32(SilInterpreter.vectorOfBytes(AesSteps.subBytes(SilInterpreter.bytes(operands[0]))))
+                let constant = U32.truncating(SilInterpreter.integer(operands[1]))
+                let words: U32[>..] = [w[1], w[1].rotatedRight(by: 8) ^ constant, w[3], w[3].rotatedRight(by: 8) ^ constant]
+                var assisted: U8[>..] = []
+                for word in words {
+                    assisted.append(.truncating(word))
+                    assisted.append(.truncating(word >> 8))
+                    assisted.append(.truncating(word >> 16))
+                    assisted.append(.truncating(word >> 24))
+                }
+
+                return try SilInterpreter.vector8(assisted)
+            }
+
+            case "crc32", "crc32c" => {
+                let polynomial: U32 = op == "crc32" ? 0xEDB8_8320 : 0x82F6_3B78
+                let bytes = builtin.operands[1].type == .u8 ? 1 : 8
+                var crc = U32.truncating(SilInterpreter.integer(operands[0]))
+                var data = SilInterpreter.bitsOfLane(builtin.operands[1].type, operands[1])
+                for _ in 0..<bytes {
+                    crc = crc ^ U32.truncating(data & 0xFF)
+                    for _ in 0..<8 {
+                        crc = (crc & 1) != 0 ? crc >> 1 ^ polynomial : crc >> 1
+                    }
+
+                    data = data >> 8
+                }
+
+                return try SilInterpreter.laneOfBits(.u32, U64(crc))
+            }
+
+            default => { }
+        }
+
+        if SimdBuiltins.instructionFamily(builtin.name) == "Sha512" {
+            return try SilInterpreter.vector64(SilInterpreter.sha512(op, operands))
+        }
+
+        return try SilInterpreter.vector32(SilInterpreter.sha(op, operands))
+    }
+
+    /// x86-64's SHA extensions and AArch64's SHA1 and SHA256, on lanes of
+    /// U32, lane 0 the least significant: each as its manual's pseudo-code.
+    static fn sha(_ op: String, _ operands: AnyValue[>..]) -> U32[>..] {
+        let a = SilInterpreter.words32(operands[0])
+        match op {
+            case "sha1_rounds4" => {
+                // A, B, C and D in lanes 3 to 0; the words likewise, E
+                // added to the first.
+                let w = SilInterpreter.words32(operands[1])
+                let function = SilInterpreter.integer(operands[2]) & 3
+                let constants: U32[>..] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6]
+                var s: U32[>..] = [a[3], a[2], a[1], a[0], 0]
+                for i in 0..<4 {
+                    var f = ShaFunctions.parity(s[1], s[2], s[3])
+                    if function == 0 {
+                        f = ShaFunctions.choose(s[1], s[2], s[3])
+                    } else if function == 2 {
+                        f = ShaFunctions.majority(s[1], s[2], s[3])
+                    }
+
+                    let next = f &+ s[0].rotatedLeft(by: 5) &+ w[3 - i] &+ s[4] &+ constants[function]
+                    s = [next, s[0], s[1].rotatedLeft(by: 30), s[2], s[3]]
+                }
+
+                return [s[3], s[2], s[1], s[0]]
+            }
+
+            case "sha1_next_e" => {
+                let w = SilInterpreter.words32(operands[1])
+                return [w[0], w[1], w[2], w[3] &+ a[3].rotatedLeft(by: 30)]
+            }
+
+            case "sha1_message1" => {
+                let b = SilInterpreter.words32(operands[1])
+                return [a[0] ^ b[2], a[1] ^ b[3], a[2] ^ a[0], a[3] ^ a[1]]
+            }
+
+            case "sha1_message2" => {
+                let b = SilInterpreter.words32(operands[1])
+                let w16 = (a[3] ^ b[2]).rotatedLeft(by: 1)
+                let w17 = (a[2] ^ b[1]).rotatedLeft(by: 1)
+                let w18 = (a[1] ^ b[0]).rotatedLeft(by: 1)
+                let w19 = (a[0] ^ w16).rotatedLeft(by: 1)
+                return [w19, w18, w17, w16]
+            }
+
+            case "sha256_rounds2" => {
+                // C, D, G and H in this; A, B, E and F in the second; the
+                // rounds' words in the third's lanes 0 and 1.
+                let s = SilInterpreter.words32(operands[1])
+                let wk = SilInterpreter.words32(operands[2])
+                // A to H.
+                var v: U32[>..] = [s[3], s[2], a[3], a[2], s[1], s[0], a[1], a[0]]
+                for i in 0..<2 {
+                    let t = ShaFunctions.choose(v[4], v[5], v[6]) &+ ShaFunctions.bigSigma1(v[4]) &+ wk[i] &+ v[7]
+                    v = [t &+ ShaFunctions.majority(v[0], v[1], v[2]) &+ ShaFunctions.bigSigma0(v[0]), v[0], v[1], v[2], t &+ v[3], v[4], v[5], v[6]]
+                }
+
+                return [v[5], v[4], v[1], v[0]]
+            }
+
+            case "sha256_message1" => {
+                let b = SilInterpreter.words32(operands[1])
+                return [a[0] &+ ShaFunctions.sigma0(a[1]), a[1] &+ ShaFunctions.sigma0(a[2]), a[2] &+ ShaFunctions.sigma0(a[3]), a[3] &+ ShaFunctions.sigma0(b[0])]
+            }
+
+            case "sha256_message2" => {
+                let b = SilInterpreter.words32(operands[1])
+                let w16 = a[0] &+ ShaFunctions.sigma1(b[2])
+                let w17 = a[1] &+ ShaFunctions.sigma1(b[3])
+                return [w16, w17, a[2] &+ ShaFunctions.sigma1(w16), a[3] &+ ShaFunctions.sigma1(w17)]
+            }
+
+            case "sha1_choose", "sha1_parity", "sha1_majority" => {
+                // A, B, C and D in lanes 0 to 3, rotated through E a round
+                // at a time.
+                var x = a
+                var y = U32.truncating(SilInterpreter.integer(operands[1]))
+                let w = SilInterpreter.words32(operands[2])
+                for i in 0..<4 {
+                    var t = ShaFunctions.parity(x[1], x[2], x[3])
+                    if op == "sha1_choose" {
+                        t = ShaFunctions.choose(x[1], x[2], x[3])
+                    } else if op == "sha1_majority" {
+                        t = ShaFunctions.majority(x[1], x[2], x[3])
+                    }
+
+                    y = y &+ x[0].rotatedLeft(by: 5) &+ t &+ w[i]
+                    x[1] = x[1].rotatedLeft(by: 30)
+                    let moved = x[3]
+                    x = [y, x[0], x[1], x[2]]
+                    y = moved
+                }
+
+                return x
+            }
+
+            case "sha1_schedule0" => {
+                let b = SilInterpreter.words32(operands[1])
+                let c = SilInterpreter.words32(operands[2])
+                return [a[2] ^ a[0] ^ c[0], a[3] ^ a[1] ^ c[1], b[0] ^ a[2] ^ c[2], b[1] ^ a[3] ^ c[3]]
+            }
+
+            case "sha1_schedule1" => {
+                let b = SilInterpreter.words32(operands[1])
+                let t = [a[0] ^ b[1], a[1] ^ b[2], a[2] ^ b[3], a[3]]
+                return [t[0].rotatedLeft(by: 1), t[1].rotatedLeft(by: 1), t[2].rotatedLeft(by: 1), t[3].rotatedLeft(by: 1) ^ t[0].rotatedLeft(by: 2)]
+            }
+
+            case "sha256_hash1", "sha256_hash2" => {
+                // SHA256hash of A to D and E to H: sha256h gives the first,
+                // sha256h2 (of E to H, then A to D) the second.
+                let first = op == "sha256_hash1"
+                let b = SilInterpreter.words32(operands[1])
+                var x = first ? a : b
+                var y = first ? b : a
+                let w = SilInterpreter.words32(operands[2])
+                for i in 0..<4 {
+                    let t = y[3] &+ ShaFunctions.bigSigma1(y[0]) &+ ShaFunctions.choose(y[0], y[1], y[2]) &+ w[i]
+                    x[3] = t &+ x[3]
+                    y[3] = t &+ ShaFunctions.bigSigma0(x[0]) &+ ShaFunctions.majority(x[0], x[1], x[2])
+                    let nextX: U32[>..] = [y[3], x[0], x[1], x[2]]
+                    let nextY: U32[>..] = [x[3], y[0], y[1], y[2]]
+                    x = nextX
+                    y = nextY
+                }
+
+                return first ? x : y
+            }
+
+            case "sha256_schedule0" => {
+                let b = SilInterpreter.words32(operands[1])
+                let t = [a[1], a[2], a[3], b[0]]
+                return [a[0] &+ ShaFunctions.sigma0(t[0]), a[1] &+ ShaFunctions.sigma0(t[1]), a[2] &+ ShaFunctions.sigma0(t[2]), a[3] &+ ShaFunctions.sigma0(t[3])]
+            }
+
+            default => {
+                // sha256_schedule1
+                let b = SilInterpreter.words32(operands[1])
+                let c = SilInterpreter.words32(operands[2])
+                let t = [b[1], b[2], b[3], c[0]]
+                let r0 = ShaFunctions.sigma1(c[2]) &+ a[0] &+ t[0]
+                let r1 = ShaFunctions.sigma1(c[3]) &+ a[1] &+ t[1]
+                return [r0, r1, ShaFunctions.sigma1(r0) &+ a[2] &+ t[2], ShaFunctions.sigma1(r1) &+ a[3] &+ t[3]]
+            }
+        }
+    }
+
+    /// AArch64's SHA512 instructions, on two lanes of U64.
+    static fn sha512(_ op: String, _ operands: AnyValue[>..]) -> U64[>..] {
+        let w = SilInterpreter.words64(operands[0])
+        let x = SilInterpreter.words64(operands[1])
+        fn bigSigma1(_ v: U64) -> U64 => v.rotatedRight(by: 14) ^ v.rotatedRight(by: 18) ^ v.rotatedRight(by: 41)
+        fn bigSigma0(_ v: U64) -> U64 => v.rotatedRight(by: 28) ^ v.rotatedRight(by: 34) ^ v.rotatedRight(by: 39)
+        match op {
+            case "sha512_hash1" => {
+                let y = SilInterpreter.words64(operands[2])
+                let high = ((y[1] & x[0]) ^ (~y[1] & x[1])) &+ bigSigma1(y[1]) &+ w[1]
+                let t = high &+ y[0]
+                let low = ((t & y[1]) ^ (~t & x[0])) &+ bigSigma1(t) &+ w[0]
+                return [low, high]
+            }
+
+            case "sha512_hash2" => {
+                let y = SilInterpreter.words64(operands[2])
+                let high = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0])) &+ bigSigma0(y[0]) &+ w[1]
+                let low = ((high & y[0]) ^ (high & y[1]) ^ (y[1] & y[0])) &+ bigSigma0(high) &+ w[0]
+                return [low, high]
+            }
+
+            case "sha512_schedule0" => {
+                fn sigma0(_ v: U64) -> U64 => v.rotatedRight(by: 1) ^ v.rotatedRight(by: 8) ^ v >> 7
+                return [w[0] &+ sigma0(w[1]), w[1] &+ sigma0(x[0])]
+            }
+
+            default => {
+                // sha512_schedule1
+                let y = SilInterpreter.words64(operands[2])
+                fn sigma1(_ v: U64) -> U64 => v.rotatedRight(by: 19) ^ v.rotatedRight(by: 61) ^ v >> 6
+                return [w[0] &+ sigma1(x[0]) &+ y[0], w[1] &+ sigma1(x[1]) &+ y[1]]
+            }
+        }
+    }
+
+    /// The carry-less product of two 64-bit polynomials: its low and high halves.
+    static fn carrylessProduct(_ a: U64, _ b: U64) -> (U64, U64) {
+        var low: U64 = 0
+        var high: U64 = 0
+        for i in 0..<64 {
+            if ((b >> U64(i)) & 1) != 0 {
+                low = low ^ (a << U64(i))
+                if i > 0 {
+                    high = high ^ (a >> U64(64 - i))
+                }
+            }
+        }
+
+        return (low, high)
+    }
+
+    static fn added(_ a: U8[>..], _ b: U8[>..]) -> U8[>..] {
+        var sum = a
+        for i in 0..<sum.count {
+            sum[i] = sum[i] ^ b[i]
+        }
+
+        return sum
+    }
+
+    /// A vector's lanes of U64, U32 or U8, lane 0 first.
+    static fn words64(_ value: AnyValue) -> U64[>..] {
+        var words: U64[>..] = []
+        for lane in SilInterpreter.lanesOf(value) {
+            words.append(SilInterpreter.bitsOfLane(.u64, lane))
+        }
+
+        return words
+    }
+
+    static fn words32(_ value: AnyValue) -> U32[>..] {
+        var words: U32[>..] = []
+        for lane in SilInterpreter.lanesOf(value) {
+            words.append(.truncating(SilInterpreter.bitsOfLane(.u32, lane)))
+        }
+
+        return words
+    }
+
+    static fn bytes(_ value: AnyValue) -> U8[>..] {
+        var bytes: U8[>..] = []
+        for lane in SilInterpreter.lanesOf(value) {
+            bytes.append(.truncating(SilInterpreter.bitsOfLane(.u8, lane)))
+        }
+
+        return bytes
+    }
+
+    static fn vector64(_ words: U64[>..]) throws(SilTrap) -> AnyValue {
+        var lanes: AnyValue[>..] = []
+        for word in words {
+            lanes.append(try SilInterpreter.laneOfBits(.u64, word))
+        }
+
+        return SimdValue(lanes)
+    }
+
+    static fn vector32(_ words: U32[>..]) throws(SilTrap) -> AnyValue {
+        var lanes: AnyValue[>..] = []
+        for word in words {
+            lanes.append(try SilInterpreter.laneOfBits(.u32, U64(word)))
+        }
+
+        return SimdValue(lanes)
+    }
+
+    static fn vector8(_ bytes: U8[>..]) throws(SilTrap) -> AnyValue {
+        var lanes: AnyValue[>..] = []
+        for byte in bytes {
+            lanes.append(try SilInterpreter.laneOfBits(.u8, U64(byte)))
+        }
+
+        return SimdValue(lanes)
+    }
+
+    /// Sixteen bytes as the four little-endian U32s they make.
+    static fn vectorOfBytes(_ bytes: U8[>..]) -> AnyValue {
+        var lanes: AnyValue[>..] = []
+        for i in 0..<4 {
+            var word: U32 = 0
+            for j in 0..<4 {
+                word = word | U32(bytes[4 * i + j]) << U32(8 * j)
+            }
+
+            lanes.append(Int(word))
+        }
+
+        return SimdValue(lanes)
+    }
+}
+
+/// SHA's functions of words, FIPS 180-4's.
+struct ShaFunctions {
+    static fn choose(_ x: U32, _ y: U32, _ z: U32) -> U32 => (x & y) ^ (~x & z)
+
+    static fn parity(_ x: U32, _ y: U32, _ z: U32) -> U32 => x ^ y ^ z
+
+    static fn majority(_ x: U32, _ y: U32, _ z: U32) -> U32 => (x & y) ^ (x & z) ^ (y & z)
+
+    static fn bigSigma0(_ x: U32) -> U32 => x.rotatedRight(by: 2) ^ x.rotatedRight(by: 13) ^ x.rotatedRight(by: 22)
+
+    static fn bigSigma1(_ x: U32) -> U32 => x.rotatedRight(by: 6) ^ x.rotatedRight(by: 11) ^ x.rotatedRight(by: 25)
+
+    static fn sigma0(_ x: U32) -> U32 => x.rotatedRight(by: 7) ^ x.rotatedRight(by: 18) ^ x >> 3
+
+    static fn sigma1(_ x: U32) -> U32 => x.rotatedRight(by: 17) ^ x.rotatedRight(by: 19) ^ x >> 10
+}
+
+/// AES's steps on a state of sixteen bytes, FIPS 197's: byte r + 4c is row
+/// r of column c.
+struct AesSteps {
+    static fn shiftRows(_ s: U8[>..]) -> U8[>..] {
+        var moved = s
+        for i in 0..<16 {
+            moved[i] = s[i % 4 + 4 * ((i / 4 + i % 4) % 4)]
+        }
+
+        return moved
+    }
+
+    static fn inverseShiftRows(_ s: U8[>..]) -> U8[>..] {
+        var moved = s
+        for i in 0..<16 {
+            moved[i] = s[i % 4 + 4 * ((i / 4 - i % 4 + 4) % 4)]
+        }
+
+        return moved
+    }
+
+    /// The S-box, and its inverse, made the first time either is asked for.
+    static let box: U8[>..] = AesSteps.makeBox()
+
+    static let inverseBox: U8[>..] = AesSteps.invert(AesSteps.box)
+
+    static fn subBytes(_ s: U8[>..]) -> U8[>..] {
+        var moved = s
+        for i in 0..<16 {
+            moved[i] = AesSteps.box[Int(s[i])]
+        }
+
+        return moved
+    }
+
+    static fn inverseSubBytes(_ s: U8[>..]) -> U8[>..] {
+        var moved = s
+        for i in 0..<16 {
+            moved[i] = AesSteps.inverseBox[Int(s[i])]
+        }
+
+        return moved
+    }
+
+    static fn makeBox() -> U8[>..] {
+        var box: U8[>..] = []
+        for i in 0..<256 {
+            box.append(AesSteps.substituted(U8(i)))
+        }
+
+        return box
+    }
+
+    static fn invert(_ box: U8[>..]) -> U8[>..] {
+        var inverse = U8[>..](repeating: 0, count: 256)
+        for i in 0..<256 {
+            inverse[Int(box[i])] = U8(i)
+        }
+
+        return inverse
+    }
+
+    static fn mixColumns(_ s: U8[>..]) -> U8[>..] => AesSteps.mixed(s, [2, 3, 1, 1])
+
+    static fn inverseMixColumns(_ s: U8[>..]) -> U8[>..] => AesSteps.mixed(s, [14, 11, 13, 9])
+
+    /// Each column times the circulant matrix whose first row is given.
+    static fn mixed(_ s: U8[>..], _ row: U8[>..]) -> U8[>..] {
+        var moved = s
+        for c in 0..<4 {
+            for r in 0..<4 {
+                var sum: U8 = 0
+                for k in 0..<4 {
+                    sum = sum ^ AesSteps.times(s[4 * c + k], row[(k - r + 4) % 4])
+                }
+
+                moved[4 * c + r] = sum
+            }
+        }
+
+        return moved
+    }
+
+    /// The product in GF(2^8), modulo x^8 + x^4 + x^3 + x + 1.
+    static fn times(_ a: U8, _ b: U8) -> U8 {
+        var x = a
+        var y = b
+        var product: U8 = 0
+        while y != 0 {
+            if (y & 1) != 0 {
+                product = product ^ x
+            }
+
+            x = (x & 0x80) != 0 ? x << 1 ^ 0x1B : x << 1
+            y = y >> 1
+        }
+
+        return product
+    }
+
+    /// The S-box's entry: the inverse in GF(2^8) (0 of 0), affinely transformed.
+    static fn substituted(_ byte: U8) -> U8 {
+        var inverse: U8 = 0
+        if byte != 0 {
+            var candidate: U8 = 1
+            while AesSteps.times(byte, candidate) != 1 {
+                candidate = candidate &+ 1
+            }
+
+            inverse = candidate
+        }
+
+        return inverse ^ inverse.rotatedLeft(by: 1) ^ inverse.rotatedLeft(by: 2) ^ inverse.rotatedLeft(by: 3) ^ inverse.rotatedLeft(by: 4) ^ 0x63
+    }
+}

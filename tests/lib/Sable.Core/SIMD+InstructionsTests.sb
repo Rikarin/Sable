@@ -1,0 +1,140 @@
+module SIMDInstructionsTests
+
+// The processor's instructions as SIMD's and U32's members (Sable.Core's
+// SIMD+Instructions.sb) and Platform.processorHas: each family where the
+// processor has it, against a portable reference or its standard's vectors.
+// tests/compiler/codegen/processor-instruction-tests.sb holds whole SHA
+// digests and the interpreter to them.
+
+import Sable.Testing
+
+fn lacks(_ family: ProcessorInstructions) -> String => "the processor has no \(family) instructions"
+
+/// The carry-less product of two words a bit at a time, low half first.
+fn product(_ a: U64, _ b: U64) -> SIMD<U64, 2> {
+    var low: U64 = 0
+    var high: U64 = 0
+    for i in 0..<64 {
+        if ((b >> U64(i)) & 1) != 0 {
+            low = low ^ a << U64(i)
+            high = i == 0 ? high : high ^ a >> U64(64 - i)
+        }
+    }
+
+    return SIMD([low, high])
+}
+
+fn crcByBits(_ crc: U32, _ word: U64, bytes: Int, _ polynomial: U32) -> U32 {
+    var register = crc
+    var data = word
+    for _ in 0..<bytes {
+        register = register ^ U32.truncating(data & 0xFF)
+        for _ in 0..<8 {
+            register = (register & 1) != 0 ? register >> 1 ^ polynomial : register >> 1
+        }
+
+        data = data >> 8
+    }
+
+    return register
+}
+
+fn bytes16(_ words: U64[>..]) -> SIMD<U8, 16> {
+    var lanes: U8[>..] = []
+    for word in words {
+        var shift = 56
+        while shift >= 0 {
+            lanes.append(.truncating(word >> U64(shift)))
+            shift -= 8
+        }
+    }
+
+    return SIMD(lanes)
+}
+
+@test
+fn theAnswersAreTheSameEachTimeAndNoneWhereThereAreNone() {
+    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c]
+    for family in families {
+        assertEqual(Platform.processorHas(family), Platform.processorHas(family))
+        if Platform.arch == "wasm32" {
+            expect(!Platform.processorHas(family), "\(family)")
+        }
+    }
+
+    if Platform.arch == "x86_64" {
+        // x86-64 has neither SHA-512's instructions of AArch64 nor its CRC-32.
+        expect(!Platform.processorHas(.Sha512))
+        expect(!Platform.processorHas(.Crc32))
+    }
+}
+
+@test
+fn carryLessProductsAreThoseABitAtATime() throws {
+    try skip(if: !Platform.processorHas(.CarrylessMultiply), lacks(.CarrylessMultiply))
+    var x: U64 = 0x9E37_79B9_7F4A_7C15
+    var y: U64 = 0xC2B2_AE3D_27D4_EB4F
+    for _ in 0..<500 {
+        x = x &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        y = y ^ y << 13
+        y = y ^ y >> 7
+        y = y ^ y << 17
+        let a = SIMD<U64, 2>([x, y])
+        let b = SIMD<U64, 2>([y, x ^ y])
+        assertEqual(a.carrylessMultiplyLow(b), product(x, y))
+        assertEqual(a.carrylessMultiplyHigh(b), product(y, x ^ y))
+    }
+
+    let ones = SIMD<U64, 2>(repeating: .max)
+    assertEqual(ones.carrylessMultiplyLow(ones), SIMD(repeating: 0x5555_5555_5555_5555))
+}
+
+@test
+fn crcInstructionsAreTheCrcABitAtATime() throws {
+    var word: U64 = 0x0123_4567_89AB_CDEF
+    var checked = 0
+    for _ in 0..<200 {
+        word = word &* 6_364_136_223_846_793_005 &+ 1
+        let crc = U32.truncating(word >> 17)
+        if Platform.processorHas(.Crc32c) {
+            assertEqual(crc.crc32cUpdated(with: word), crcByBits(crc, word, bytes: 8, 0x82F6_3B78))
+            assertEqual(crc.crc32cUpdated(with: U8.truncating(word)), crcByBits(crc, word, bytes: 1, 0x82F6_3B78))
+            checked += 1
+        }
+
+        if Platform.processorHas(.Crc32) {
+            assertEqual(crc.crc32Updated(with: word), crcByBits(crc, word, bytes: 8, 0xEDB8_8320))
+            assertEqual(crc.crc32Updated(with: U8.truncating(word)), crcByBits(crc, word, bytes: 1, 0xEDB8_8320))
+            checked += 1
+        }
+    }
+
+    try skip(if: checked == 0, lacks(.Crc32c))
+}
+
+@test
+fn aesRoundsGiveFips197sAppendixB() throws {
+    try skip(if: !Platform.processorHas(.Aes), lacks(.Aes))
+    // FIPS 197 appendix B: the state at the start of round 1, its key, and
+    // the state that round leaves; then the last round's.
+    let start = bytes16([0x193D_E3BE_A0F4_E22B, 0x9AC6_8D2A_E9F8_4808])
+    let key1 = bytes16([0xA0FA_FE17_8854_2CB1, 0x23A3_3939_2A6C_7605])
+    assertEqual(start.aesEncryptRound(key: key1), bytes16([0xA49C_7FF2_689F_352B, 0x6B5B_EA43_026A_5049]))
+    let last = bytes16([0xEB40_F21E_592E_3884, 0x8BA1_13E7_1BC3_42D2])
+    let key10 = bytes16([0xD014_F9A8_C9EE_2589, 0xE13F_0CC8_B663_0CA6])
+    let cipher = bytes16([0x3925_841D_02DC_09FB, 0xDC11_8597_196A_0B32])
+    assertEqual(last.aesEncryptLastRound(key: key10), cipher)
+    assertEqual((cipher ^ key10).aesDecryptLastRound(key: SIMD()), last)
+    // Decrypting a round is encrypting it undone, by the equivalent inverse
+    // cipher's key.
+    let encrypted = start.aesEncryptRound(key: key1)
+    let zero = SIMD<U8, 16>()
+    assertEqual((encrypted ^ key1).aesInverseMixColumns().aesDecryptLastRound(key: zero), start)
+}
+
+@test
+fn theKeyAssistIsSubWordAndRotWordOfTheHighWords() throws {
+    try skip(if: !Platform.processorHas(.Aes), lacks(.Aes))
+    let key = bytes16([0x2B7E_1516_28AE_D2A6, 0xABF7_1588_09CF_4F3C])
+    assertEqual(key.aesKeyGenerationAssist(roundConstant: 1), bytes16([0x34E4_B524_E5B5_2434, 0x018A_84EB_8B84_EB01]))
+}

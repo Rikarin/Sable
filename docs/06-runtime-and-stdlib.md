@@ -2674,6 +2674,44 @@ at the widest the runner has on Linux x64, and on Linux arm64; #229). UTF-8 and 
 other there too. What those leave, and the interpreter, WebAssembly and an
 older processor, is the Sable code's, which comes to the same.
 
+**The processor's instructions** for checksums and cryptography (#873) are
+builtins on `SIMD` too, as LLVM's intrinsics are Swift's and
+`System.Runtime.Intrinsics` .NET's (`lib/Sable.Core/SIMD+Instructions.sb`):
+a carry-less product (`carrylessMultiplyLow` and `High` of `SIMD<U64, 2>`:
+x86-64's PCLMULQDQ, AArch64's PMULL); AES rounds of `SIMD<U8, 16>`
+(`aesEncryptRound(key:)`, `aesEncryptLastRound`, `aesDecryptRound`,
+`aesDecryptLastRound`, `aesInverseMixColumns`, `aesKeyGenerationAssist`:
+x86's AES-NI, and on AArch64 `aese`/`aesmc` and the like with the key added
+after, so that a round means the same on both); SHA-1's and SHA-256's
+instructions of `SIMD<U32, 4>`, each architecture's own as it has them
+(x86's `sha1Rounds4`, `sha1NextE`, `sha1Message1`/`2`, `sha256Rounds2`,
+`sha256Message1`/`2`; AArch64's `sha1HashUpdateChoose`, `Parity`,
+`Majority`, `sha1ScheduleUpdate0`/`1`, `sha256HashUpdate1`/`2`,
+`sha256ScheduleUpdate0`/`1`) and AArch64's SHA-512 (`sha512HashUpdate1`/`2`,
+`sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`); and the CRC instructions of
+a `U32` register (`crc32Updated(with:)`, `crc32cUpdated(with:)`, a byte or
+eight). Their builtins are `simd_` ones (`SimdBuiltins.instructionFamily`),
+checked where they are used. `Platform.processorHas(_:)` says whether the
+processor has a family (`ProcessorInstructions`): asked once, by
+`sable_processor_has` (`runtime/processor.c`: CPUID, which on x86-64 asks
+SSSE3 and SSE4.1 with each and SSE4.2 with CRC-32C; `getauxval`, `sysctl`
+or `IsProcessorFeaturePresent` on AArch64), false under `SABLE_PORTABLE=1`
+and on any other processor. The code that uses them says so first: a
+function using one is compiled for its family (LLVM's `target-features`,
+`LlvmEmitterInstructions.sb`, an attribute group for each set of them,
+`NativeBuild.withHostAttributes`), and is inlined only into a caller that
+uses the same, or where it says `@inline(always)` (`Inliner.instructionsAllow`),
+so that nothing before the question is compiled for them. On a target
+without an instruction (WebAssembly; SHA-1's x86 form on AArch64) it traps,
+saying which. The interpreter computes every one, both architectures' SHA
+alike (`SilInterpreterInstructions.sb`), and answers `processorHas` as the
+processor it runs on does, so `tests/compiler/codegen/processor-instruction-tests.sb`
+holds each, natively and interpreted, to FIPS 197's and FIPS 180-4's vectors.
+A key's bytes are wiped by the stores the optimiser keeps that were there
+before them (`raw_secure_zero`, `bytes_secure_zero`: `zeroSecurely()` of
+`Sable.Crypto`'s `SecretMemory.sb`), and kept from becoming branches by
+`value_barrier`.
+
 A string made a byte at a time is made where it will be, by `StringBuffer`
 (.NET's `string.Create`) and `StringWriter`, which appends to one: case
 mapping, normalization, replacing, percent-encoding and URLs, `TextBuilder`.

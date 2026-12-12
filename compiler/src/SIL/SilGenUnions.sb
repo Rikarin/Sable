@@ -135,7 +135,7 @@ extension FunctionLowering {
                 return binding.whole
             }
 
-            return none
+            return narrowedNever(narrowed, held) ? binding.whole : none
         }
 
         // A subclass, or a base class of what an optional holds, which the
@@ -148,7 +148,40 @@ extension FunctionLowering {
             return binding.whole
         }
 
-        return none
+        return narrowedNever(narrowed, held) ? binding.whole : none
+    }
+
+    /// Whether a test that narrowed a binding can never hold where it is
+    /// lowered: 'held', what the binding holds, made by this specialisation
+    /// a type that is not, and cannot be, 'narrowed' — 'g is Derived' of a
+    /// 'T?' with T an Int (#879) or a sibling class of Derived, or 'g is
+    /// Named' with T a type that does not conform. The branch the test
+    /// guards never runs.
+    fn narrowedNever(_ narrowed: TypeSymbol, _ held: TypeSymbol) -> Bool {
+        if held is TypeParameterSymbol || held is OptionalTypeSymbol || narrowed is OptionalTypeSymbol || isExistential(held) || isOpaqueHere(held) || isOpaqueHere(narrowed)
+            || StructuralUnionTypeSymbol.of(held) != none || StructuralUnionTypeSymbol.of(narrowed) != none {
+            return false
+        }
+
+        let target = castTarget(narrowed)
+        if isExistential(target) {
+            let kind = held.typeKind
+            guard held is NamedTypeSymbol, kind != .Class, kind != .Actor, let existential = target as? ExistentialTypeSymbol else {
+                return false
+            }
+
+            return !Conversions.satisfies(held, existential.constraint)
+        }
+
+        guard let stored = lowerType(held), let asked = lowerType(target), stored != asked else {
+            return false
+        }
+
+        if let storedClass = stored as? ClassType, let askedClass = asked as? ClassType {
+            return !storedClass.isSubclassOf(askedClass) && !askedClass.isSubclassOf(storedClass)
+        }
+
+        return true
     }
 
     /// The narrowed binding's value, 'value' of the type it is declared
@@ -171,6 +204,10 @@ extension FunctionLowering {
         }
 
         let narrowed = sub(expression.type)
+        if narrowedNever(narrowed, heldType) {
+            return neverNarrowed(expression, held, narrowed)
+        }
+
         let target = castTarget(narrowed)
         if isExistential(target) && !(held.type is ClassType) && !isExistential(heldType) {
             // Of a type known to conform: boxed, as 'square as any Named' is.
@@ -216,6 +253,24 @@ extension FunctionLowering {
         }
 
         return held
+    }
+
+    /// The read of a binding narrowed by a test that never holds here
+    /// (narrowedNever), 'held' its value, owned, which it ends: a trap, and
+    /// a value of the narrowed type from a block nothing branches to,
+    /// dropped with what uses it.
+    fn neverNarrowed(_ expression: BoundExpression, _ held: SilValue, _ narrowed: TypeSymbol) -> SilValue? {
+        destroy(held)
+        guard let type = lowerType(narrowed) else {
+            return missing(expression, "a read of '\(expression.type.toDisplayString())'")
+        }
+
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "a narrowed value that is not '\(narrowed.toDisplayString())'"))
+        jump(UnreachableInst())
+
+        let unreached = function.addBlock()
+        current = unreached
+        return unreached.addArgument(type)
     }
 
     /// The narrowed existential's value, as the type the test said it holds.

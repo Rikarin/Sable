@@ -34,8 +34,12 @@ fn interfaceOptions() -> ParseOptions {
 }
 
 /// The core's files compiled, its unit lowered, and its interface, as a
-/// library unit's is made: once for every test.
-let coreBuilt: (compilation: Compilation, face: LibraryInterface) = {
+/// library unit's is made: once for every test, the first time one asks.
+/// Not made as the program starts, as a global's value is: then every
+/// program built of compiler/tests would compile the core first, whatever
+/// it runs, and each process of 'sable fuzz' of compiler/fuzz would be
+/// past libFuzzer's memory limit before its first input (#853).
+let coreBuilt: Lazy<(compilation: Compilation, face: LibraryInterface)> = Lazy {
     let options = interfaceOptions()
     let compilation = Compilation(Library.module(CoreLibrary.moduleName, options), options)
     let owns: (SourceFile) -> Bool = { tree in CoreLibrary.moduleOf(tree) == CoreLibrary.moduleName }
@@ -49,7 +53,7 @@ let coreBuilt: (compilation: Compilation, face: LibraryInterface) = {
     let info = silModule.unit ?? SilUnitInfo()
     let face = LibraryInterface.of(compilation, CoreLibrary.moduleName, owns, interfaceCompiler, LibraryInterface.settingsOf(options, false), LibraryInterface.inlinableSil(silModule, info), info)
     return (compilation: compilation, face: face)
-}()
+}
 
 /// Each table of symbols read, kept for the rest of the run: a symbol
 /// holds its container 'unowned', and an extension, which no module's
@@ -65,7 +69,7 @@ fn readSymbols(_ bytes: U8[>..], _ dependencies: ModuleSymbol[>..]) throws(Symbo
 }
 
 /// The core's symbols, read fresh from its interface.
-fn coreRead() throws(SymbolsUnreadable) -> ModuleSymbol[>..] => try readSymbols(coreBuilt.face.symbolBytes, [])
+fn coreRead() throws(SymbolsUnreadable) -> ModuleSymbol[>..] => try readSymbols(coreBuilt.value.face.symbolBytes, [])
 
 /// Every declaration of the modules, one line each, with what binding
 /// reads of it: how two symbol graphs are compared.
@@ -111,12 +115,12 @@ fn theCoresSymbolsReadBackAsTheyWereWritten() throws {
     let modules = try coreRead()
     require(modules.count == 1)
     expect(modules[0].name == CoreLibrary.moduleName, modules[0].name)
-    expect(SymbolWriter.writeBytes(modules) == coreBuilt.face.symbolBytes)
+    expect(SymbolWriter.writeBytes(modules) == coreBuilt.value.face.symbolBytes)
 }
 
 @test
 fn theCoresSymbolsReadBackSayWhatTheBoundOnesSay() throws {
-    let expected = described([require(coreBuilt.compilation.getModule(CoreLibrary.moduleName))])
+    let expected = described([require(coreBuilt.value.compilation.getModule(CoreLibrary.moduleName))])
     let actual = described(try coreRead())
     expect(expected.count == actual.count, "\(expected.count) bound, \(actual.count) read")
     var shown = 0
@@ -205,7 +209,7 @@ fn readingWithoutTheModulesItNamesSaysSo() throws {
 
 @test
 fn theFileReadsBackWhole() {
-    let core = coreBuilt.face
+    let core = coreBuilt.value.face
     let read = require(LibraryInterface.read(core.write(), interfaceCompiler))
     expect(read.unit == core.unit)
     expect(read.settings == core.settings)
@@ -223,7 +227,7 @@ fn theFileReadsBackWhole() {
 
 @test
 fn theSilReadsBackAsItWasLowered() throws {
-    let core = coreBuilt.face
+    let core = coreBuilt.value.face
     let silModule = try SilParser.parse(core.silText)
     expect(SilPrinter.print(silModule, keepBlockOrder: true) == core.silText)
     let problems = SilVerifier.verify(silModule)
@@ -232,12 +236,12 @@ fn theSilReadsBackAsItWasLowered() throws {
 
 @test
 fn anotherCompilersInterfaceIsNotRead() {
-    expect(LibraryInterface.read(coreBuilt.face.write(), "another-compiler") == none)
+    expect(LibraryInterface.read(coreBuilt.value.face.write(), "another-compiler") == none)
 }
 
 @test
 fn anotherVersionIsNotRead() {
-    var bytes = coreBuilt.face.write()
+    var bytes = coreBuilt.value.face.write()
     let version = LibraryInterface.version + 1
     for i in 0..<4 {
         bytes[4 + i] = U8((version >> (8 * i)) & 0xFF)
@@ -248,7 +252,7 @@ fn anotherVersionIsNotRead() {
 
 @test
 fn aFileCutShortOrChangedIsNotRead() {
-    let bytes = coreBuilt.face.write()
+    let bytes = coreBuilt.value.face.write()
     expect(LibraryInterface.read(U8[>..](bytes[0..<(bytes.count / 2)]), interfaceCompiler) == none)
     expect(LibraryInterface.read([], interfaceCompiler) == none)
     var changed = bytes
@@ -261,7 +265,7 @@ fn aFileCutShortOrChangedIsNotRead() {
 /// Random(182).
 @test
 fn damagedSymbolsAreRefusedNotThrownOn() {
-    let bytes = coreBuilt.face.symbolBytes
+    let bytes = coreBuilt.value.face.symbolBytes
     var random = SplitMix64(seed: 182)
     for i in 0..<200 {
         var damaged = bytes

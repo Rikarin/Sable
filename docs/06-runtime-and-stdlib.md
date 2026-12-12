@@ -755,8 +755,17 @@ parameter and result go as an async function's do.
 A function **stored** in a field of a generic struct or class, or a
 payload of a union's, is kept in the convention of the instance's types and
 called directly; such a type's code is copied for each instance (the list
-below). Until #651 an unspecialised build kept one in the generic
-convention of the type's own parameters, converting it at each read and
+below). Where a struct with closures of its type parameters is laid out
+at run time (`Next<T> { let run: () -> T }`, given through a witness table
+or made in code compiled once), each is held in the generic convention,
+the same two words: code that knows the types gives such a value as a copy
+with each closure converted by a reabstraction thunk, and converts those
+of one it is given back the other way (#867). Such a struct is held only
+whole: not in an array, an optional, a tuple, an object or another generic
+type, nor given to another function's type parameter, erased, cast to or
+written out where it is laid out at run time, so that no existential holds
+one in the other convention. Until #651 an unspecialised build kept one in
+the generic convention of the type's own parameters, converting it at each read and
 write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 
 A **requirement generic over its own parameters** (`relative<C:

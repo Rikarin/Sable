@@ -518,6 +518,12 @@ extension FunctionLowering {
             return (passed: slot, slot: slot)
         }
 
+        // Its closures written in the callee's convention, converted when
+        // it is taken out (#867).
+        if FunctionLowering.reconvenes(type, address.pointee) {
+            reconvenedOuts.append((slot: slot, held: address.pointee))
+        }
+
         return (passed: emit(BuiltinInst("opaque_cast", expected, [slot])), slot: slot)
     }
 
@@ -525,6 +531,12 @@ extension FunctionLowering {
     fn takeOut(_ invoked: SilValue?, _ slot: AllocStackInst) -> SilValue? {
         if invoked == none || current == none {
             return invoked
+        }
+
+        if let at = reconvenedOuts.firstIndex(where: { $0.slot === slot }) {
+            let held = reconvenedOuts[at].held
+            reconvenedOuts.remove(at: at)
+            _ = reconvene(slot, slot.elementType, held, toGeneric: false)
         }
 
         return emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take))
@@ -615,6 +627,11 @@ extension FunctionLowering {
                     let expected = type.parameters[arguments.count]
                     if borrowed.type != expected && SilType.sameErasingOpaque(borrowed.type, expected, opaqueOnly: true) {
                         argument = emit(BuiltinInst("opaque_borrow_as", expected, [borrowed]))
+                    } else if FunctionLowering.reconvenes(borrowed.type, expected) {
+                        // A generic struct with closures of them, which
+                        // the witness holds in the generic convention
+                        // (#867).
+                        argument = reconvenedLent(borrowed, borrowed.type, expected, &borrows)
                     }
                 }
             }
@@ -781,6 +798,12 @@ extension FunctionLowering {
 
         if !SilType.isIndirect(here) && SilType.sameErasingOpaque(value.type, here, opaqueOnly: true) {
             return emit(BuiltinInst("opaque_take_as", here, [value]))
+        }
+
+        // A generic struct with closures of them, which this code holds in
+        // its own convention (#867).
+        if FunctionLowering.reconvenes(here, value.type) {
+            return reconvenedTaken(value, here)
         }
 
         return result
@@ -1052,6 +1075,11 @@ extension FunctionLowering {
         // knows.
         let slot = newSlot(handed.type)
         _ = emit(StoreInst(handed, slot, .Init))
+        if FunctionLowering.reconvenes(handed.type, expected) {
+            // Its closures in the callee's convention (#867).
+            _ = reconvene(slot, handed.type, expected, toGeneric: true)
+        }
+
         return emit(LoadInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot])), .Take))
     }
 }

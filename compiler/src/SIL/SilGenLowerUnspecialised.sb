@@ -599,10 +599,23 @@ extension FunctionLowering {
                 // known here, in a slot of its own.
                 let passed = SilGen.passedAsItIs(call.arguments[i])
                 argument = genericArgument(passed, sub(passed.type), type.parameters[arguments.count], &borrows)
+            } else if let expected = type.parameters[arguments.count] as? ThickFunctionType {
+                // A function of the requirement's own type parameters'
+                // values, which its witness calls in the generic
+                // convention (#863).
+                argument = genericFunctionArgument(call.arguments[i], expected, &borrows)
             } else {
                 argument = borrow(call.arguments[i])
                 if let borrowed = argument {
                     borrows.append(borrowed)
+
+                    // A generic class's reference, or an array of the
+                    // requirement's own type parameters' values: the same
+                    // bits, seen as the witness's.
+                    let expected = type.parameters[arguments.count]
+                    if borrowed.type != expected && SilType.sameErasingOpaque(borrowed.type, expected, opaqueOnly: true) {
+                        argument = emit(BuiltinInst("opaque_borrow_as", expected, [borrowed]))
+                    }
                 }
             }
 
@@ -749,10 +762,24 @@ extension FunctionLowering {
         return asSeen(invoked, call.type)
     }
 
-    /// An array of a type parameter's values a table's entry gives back,
-    /// seen as this code's array of them.
+    /// An array of a type parameter's values a table's entry gives back, or
+    /// a generic class's reference, seen as this code's; a function of
+    /// them, through a thunk that converts to this code's convention (#863).
     fn asSeen(_ result: SilValue?, _ wanted: TypeSymbol) -> SilValue? {
-        if let value = result, let given = value.type as? ArrayType, SilType.mentionsOpaque(given), let here = lowerType(wanted), here != given, current != none {
+        guard let value = result, current != none, SilType.mentionsOpaque(value.type), let here = lowerType(wanted), here != value.type else {
+            return result
+        }
+
+        var function = value.type is ThickFunctionType
+        if let optional = value.type as? EnumType {
+            function = FunctionLowering.wrappedFunction(optional) != none
+        }
+
+        if function {
+            return asFunction(value, here)
+        }
+
+        if !SilType.isIndirect(here) && SilType.sameErasingOpaque(value.type, here, opaqueOnly: true) {
             return emit(BuiltinInst("opaque_take_as", here, [value]))
         }
 

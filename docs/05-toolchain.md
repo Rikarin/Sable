@@ -1205,6 +1205,16 @@ on). The packages are the release pocket's, which is never changed, from
 `pool/main/…`). Linking needs lld (`-fuse-ld=lld`), which LLVM's releases
 carry; on Windows the runtime's archive is made by LLVM's `llvm-ar`.
 
+A library's archive is made by `$AR` when it is set, else by the C
+compiler's own `llvm-ar` (`clang -print-prog-name=llvm-ar`). Without one,
+the system's `ar` makes it only for the host's own object format: for
+WebAssembly, and for any other system's objects from macOS (Apple's `ar`
+reads Mach-O alone), an `llvm-ar` is looked for beside the C compiler, on
+`PATH`, in Homebrew's LLVM (`/opt/homebrew/opt/llvm/bin`,
+`/usr/local/opt/llvm/bin`) and in wasi-sdk's `bin` (`$WASI_SDK_PATH`,
+`/opt/wasi-sdk`), and a build that finds none stops before compiling,
+saying so (`NativeBuild.archiverProgram`, #844).
+
 How a sysroot is made (`compiler/src/Driver/Sysroots.sb`), which every
 provided target follows:
 

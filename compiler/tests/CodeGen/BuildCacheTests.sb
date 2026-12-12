@@ -294,6 +294,64 @@ fn anArchiveThatLeftAnObjectOutIsRefused() throws {
     })
 }
 
+/// A search for an archiver on 'host', with the C compiler 'compiler',
+/// whose own 'llvm-ar' is 'own', the path 'path', and the files 'present'.
+fn archiverSearch(_ host: NativePlatform, compiler: String = "clang", own: String? = none, path: String = "", wasiSdk: String? = none, present: String[>..] = []) -> ArchiverSearch {
+    return ArchiverSearch(compiler: compiler, compilersOwn: { own }, path: path, wasiSdk: wasiSdk, host: host, exists: { present.contains($0) })
+}
+
+/// A target whose objects are not the host's (WebAssembly anywhere, and
+/// from macOS ELF) is archived by an 'llvm-ar', looked for beside the C
+/// compiler, on the path, in Homebrew's LLVM and in wasi-sdk, and never by
+/// the system's 'ar', which leaves its objects out (#844). The host's own
+/// objects keep the system's 'ar' when the C compiler has no 'llvm-ar'.
+@test
+fn aForeignTargetIsArchivedByAnLlvmArchiverOrNone() {
+    let browser = NativeTarget.of("wasm32-browser")
+    let wasi = NativeTarget.of("wasm32-wasi")
+    let linux = NativeTarget.of("x86_64-unknown-linux-gnu")
+    let mac = NativeTarget.of("arm64-apple-macosx")
+    let ios = NativeTarget.of("arm64-apple-ios")
+
+    // Apple's clang names no llvm-ar of its own: the host's objects go to ar, WebAssembly's and ELF to none.
+    expect(NativeBuild.archiverProgram(mac, archiverSearch(.MacOS, compiler: "/usr/bin/clang")) == "ar")
+    expect(NativeBuild.archiverProgram(ios, archiverSearch(.MacOS, compiler: "/usr/bin/clang")) == "ar")
+    expect(NativeBuild.archiverProgram(browser, archiverSearch(.MacOS, compiler: "/usr/bin/clang", path: "/usr/bin:/bin")) == none)
+    expect(NativeBuild.archiverProgram(linux, archiverSearch(.MacOS, compiler: "/usr/bin/clang")) == none)
+    expect(NativeBuild.archiverProgram(linux, archiverSearch(.Linux)) == "ar")
+    expect(NativeBuild.archiverProgram(wasi, archiverSearch(.Linux)) == none)
+
+    // The C compiler's own comes first, for every target.
+    let own = Path.join("/sdk", "llvm-ar")
+    expect(NativeBuild.archiverProgram(browser, archiverSearch(.MacOS, own: own, present: [own])) == own)
+    expect(NativeBuild.archiverProgram(mac, archiverSearch(.MacOS, own: own)) == own)
+
+    // Then beside the C compiler, the path, Homebrew's LLVM (on macOS) and wasi-sdk, in that order.
+    let search = archiverSearch(.MacOS, compiler: "/cc/bin/clang", path: "/a:/b", wasiSdk: "/w")
+    let candidates = ["/cc/bin", "/a", "/b", "/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin", Path.join("/w", "bin"), "/opt/wasi-sdk/bin"].map { Path.join($0, "llvm-ar") }
+    expect(NativeBuild.llvmArchiverCandidates(search) == candidates, "\(NativeBuild.llvmArchiverCandidates(search))")
+    var present: String[>..] = []
+    for candidate in candidates.reversed() {
+        present.append(candidate)
+        let found = archiverSearch(.MacOS, compiler: "/cc/bin/clang", path: "/a:/b", wasiSdk: "/w", present: present)
+        expect(NativeBuild.archiverProgram(browser, found) == candidate)
+    }
+
+    // A bare 'clang' is found on the path, as each of its directories is looked in.
+    expect(NativeBuild.llvmArchiverCandidates(archiverSearch(.Linux, path: "/usr/bin")) == [Path.join("/usr/bin", "llvm-ar"), Path.join("/opt/wasi-sdk/bin", "llvm-ar")])
+
+    // Windows: its programs end in '.exe', its path is split at ';', and there is no /opt.
+    let windowsSearch = archiverSearch(.Windows, compiler: "clang", path: "C:\\LLVM\\bin;C:\\Tools")
+    let windowsCandidates = [Path.join("C:\\LLVM\\bin", "llvm-ar.exe"), Path.join("C:\\Tools", "llvm-ar.exe")]
+    expect(NativeBuild.llvmArchiverCandidates(windowsSearch) == windowsCandidates, "\(NativeBuild.llvmArchiverCandidates(windowsSearch))")
+    expect(NativeBuild.archiverProgram(wasi, archiverSearch(.Windows, path: "C:\\LLVM\\bin", present: [windowsCandidates[0]])) == windowsCandidates[0])
+    expect(NativeBuild.archiverProgram(wasi, archiverSearch(.Windows, path: "C:\\LLVM\\bin")) == none)
+
+    // What a build without one is told names the target and the fix.
+    let said = NativeBuild.noArchiver(browser)
+    expect(said.contains("wasm32-browser") && said.contains("llvm-ar") && said.contains("set AR"), said)
+}
+
 /// The runtime of an optimised build, its bitcode where the link takes it,
 /// is whole in its archive.
 @test

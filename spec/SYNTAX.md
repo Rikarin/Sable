@@ -1599,6 +1599,16 @@ expression position when `.self` follows it, so `xs[0]` stays an index and
 array's, when it is called: `[String: Int]()`, `Int[>..]()` and
 `Int[>..<]()` call the type's `init()`, an empty one.
 
+A static member is reached on a compound type as on a name, as Swift has
+it: `Int?.zero()`, `Int[>..].make()`, `Int[:].describe()`, `Int[].make()`,
+`[String: Int].empty`, `(Int, String).arity`, and so through the type
+written out, `Optional<Int>.zero()`. Where the type could be read as a
+value, what its parts name decides: `Int?.zero()` is the optional's static
+member because `Int` is a type, and `p?.x` an optional chain because `p`
+is a value; `[K: V]`, `(A, B)` and `T[]` are a type only where every part
+names one. `Int[>..]`, `Int[:]`, `Int[..]` and an `Int?` closing a bracket
+or before a comma are only ever types.
+
 The type of `T.self` is the metatype `T.Type` (written after a type's name,
 unless the type has a nested type called `Type`). Its one value is the type,
 known where the code is compiled — in generic code, in each instance —

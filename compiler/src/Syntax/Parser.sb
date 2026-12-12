@@ -1000,7 +1000,11 @@ public final class Parser {
     static let metatypeScanLimit: Int = 64
 
     /// Whether a compound type written where an expression goes starts here:
-    /// one followed by '.self', or a collection type called.
+    /// one followed by '.self', a collection type called, or one written
+    /// as no value could be, 'Int[>..]', 'Int[:]' or 'Int?' closing a
+    /// bracket, with a member after it: 'Int[>..].make()'. The rest,
+    /// 'Int?.make()', '[String: Int].make()' and '(Int, String).make()',
+    /// are read as values are, and the binder finds the type they name.
     fn atCompoundTypeExpression() -> Bool {
         if !Parser.canAppearInType(currentKind) {
             return false
@@ -1013,14 +1017,16 @@ public final class Parser {
 
         var found = false
         var growArray = false
+        var onlyType = false
         for offset in 0..<Parser.metatypeScanLimit {
             let kind = peekKind(offset)
-            if (kind == .DotToken || kind == .QuestionDotToken) && peekKind(offset + 1) == .SelfKeyword {
+            if (kind == .DotToken || kind == .QuestionDotToken) && (peekKind(offset + 1) == .SelfKeyword || onlyType) {
                 found = true
                 break
             }
 
             growArray = growArray || (kind == .OpenBracketToken && peekKind(offset + 1) == .GreaterToken)
+            onlyType = onlyType || growArray || (offset > 0 && writesOnlyType(offset))
             if kind == .CloseBracketToken && peekKind(offset + 1) == .OpenParenToken && (growArray || at(.OpenBracketToken)) {
                 found = true
                 break
@@ -1038,14 +1044,33 @@ public final class Parser {
         // A type must be one as written: '[missing] (x: Int) => x' is a
         // capture list, and '[Dog.self, Cat.self]' an array literal.
         return lookahead(.CompoundType, { parser in
-            let type = parser.parseType()
+            let type = parser.parseType(beforeMember: true)
             return (parser.at(.DotToken) && parser.peekKind(1) == .SelfKeyword) || (parser.at(.OpenParenToken) && (type.isKind(.DictionaryType) || type.isKind(.GrowArrayType)))
+                || (onlyType && (parser.at(.DotToken) || parser.at(.QuestionDotToken)))
         })
+    }
+
+    /// Whether the tokens at an offset past the first are a type's that no
+    /// value has: a slice's or an inline array's brackets, 'T[:]' and
+    /// 'T[..]', or an optional's '?' closing a bracket or before a comma,
+    /// '[String: Int?]', '(Int?, U8)'.
+    fn writesOnlyType(_ offset: Int) -> Bool {
+        let kind = peekKind(offset)
+        let next = peekKind(offset + 1)
+        if kind == .OpenBracketToken {
+            return (next == .ColonToken || next == .DotDotToken) && peekKind(offset + 2) == .CloseBracketToken
+        }
+
+        if kind == .QuestionToken || kind == .QuestionQuestionToken {
+            return next == .CloseBracketToken || next == .CloseParenToken || next == .CommaToken
+        }
+
+        return false
     }
 
     fn parsePrimary() -> GreenNode {
         if atCompoundTypeExpression() {
-            return TypeExpressionSyntax.make(type: parseType())
+            return TypeExpressionSyntax.make(type: parseType(beforeMember: true))
         }
 
         let kind = currentKind

@@ -97,7 +97,6 @@ static void coverage_write(void) {}
 #if SABLE_RUNTIME_STANDARD
 #include "topology.c"
 #include "dlpack.c"
-#include "vectors.c"
 #include "crypto.c"
 #include "ciphers.c"
 #include "trust.c"

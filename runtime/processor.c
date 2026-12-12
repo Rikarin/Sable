@@ -73,6 +73,12 @@ static inline bool processor_has_avx2(void) {
     return (processor_known() & PROCESSOR_AVX2) != 0;
 }
 
+// What a '@vectorised' function's dispatch asks where the word is still 0:
+// whether the processor has AVX2, the word set by the asking.
+bool sable_vector_available(void) {
+    return processor_has_avx2();
+}
+
 // The size of the vector registers of the build of a '@vectorised' function
 // this processor runs (LlvmEmitter.Vectorised.cs chooses by the same word):
 // 64 with AVX-512, 32 with AVX2, and the baseline's 16 otherwise and on every

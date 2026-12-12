@@ -34,7 +34,7 @@ runtime that is not C, written beside every module built for it (docs/05
 | Profile | Contents |
 |---|---|
 | `minimal` | the core: the platform layer, objects, memory, references and regions, exclusivity, traps, numbers, strings, hashing, random numbers, arrays, metadata, inline layout, the leak check, the standard streams, arguments and the environment (`io.c`) |
-| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs, validation) |
+| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, codecs, validation) |
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
@@ -2692,7 +2692,8 @@ conversion to or from F16 is `vcvtps2ph`; nothing is fused that was not asked
 to be, so every build gives the same bits. What a closure made in a
 `@vectorised` function does (a loop in `withPointer`'s body) is compiled for
 each build too. Array searches, sums and
-extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
+extremes are, a bit set's count, `TensorPrimitives`' sums, products and
+elementwise arithmetic and `softmax`, Adler-32, and XXH3's and XXH128's
 inputs of over 240 bytes. The builds differ in one thing, the builtin
 `vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
 step in the builds for AVX2 (two registers) and AVX-512 (one), and 32 in the
@@ -2703,8 +2704,7 @@ and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
 Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
 dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
 or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
-(SSSE3), each asked for as the program runs. So are the kernels of
-`TensorPrimitives` (`runtime/vectors.c`), SHA-512 and a byte's count, which
+(SSSE3), each asked for as the program runs. So are SHA-512 and a byte's count, which
 have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs

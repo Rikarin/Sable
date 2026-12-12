@@ -61,7 +61,7 @@ public final class BorrowViews: SilPass {
     }
 
     /// The borrow's end, just after the view, and the view's destroys; none when the borrow cannot last to them.
-    static fn ends(_ _function: SilFunction, _ block: SilBlock, _ at: Int, _ view: BuiltinInst, _ borrow: LoadBorrowInst, _ slot: AllocStackInst, _ uses: Uses)
+    static fn ends(_ function: SilFunction, _ block: SilBlock, _ at: Int, _ view: BuiltinInst, _ borrow: LoadBorrowInst, _ slot: AllocStackInst, _ uses: Uses)
         -> (end: EndBorrowInst, destroys: DestroyValueInst[>..])? {
         // The borrow is used by the view alone after it, and ends in the view's block.
         var end: EndBorrowInst? = none
@@ -96,7 +96,9 @@ public final class BorrowViews: SilPass {
         // A view gone in its own block is left as it is: around a call LLVM
         // then inlines, its retain and release cost less than what borrowing
         // changes in the inlined code (frustum-cull's culling loop, 2% slower).
-        if destroys.isEmpty || destroys.allSatisfy({ d in d.block! === block }) {
+        // Not around one it cannot inline, a '@vectorised' function's or an
+        // '@inline(never)' one's, where they would stay (TensorPrimitives.sum).
+        if destroys.isEmpty || destroys.allSatisfy({ d in d.block! === block }) && !BorrowViews.passedOn(function, view, uses) {
             return none
         }
 
@@ -148,6 +150,24 @@ public final class BorrowViews: SilPass {
 
         // A destroy in the view's own block comes after the borrow's end, which it then takes the place of.
         return (end: ending, destroys: destroys)
+    }
+
+    /// Whether the view is an argument of a call no inliner takes in: to a
+    /// '@vectorised' function, whose builds LLVM may not inline either, or
+    /// to an '@inline(never)' one.
+    static fn passedOn(_ function: SilFunction, _ view: BuiltinInst, _ uses: Uses) -> Bool {
+        guard let silModule = function.owningModule else {
+            return false
+        }
+
+        for user in uses.of(view) {
+            if let call = user as? ApplyInst, let reference = call.callee as? FunctionRefInst, let callee = silModule.find(reference.function),
+                callee.vectorised || callee.inline == .Never, call.arguments.contains(where: { a in a === view }) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// Whether the instruction may write the slot: given its address, or one inside it, other than to read.

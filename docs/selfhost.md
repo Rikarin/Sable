@@ -1826,6 +1826,62 @@ memory of `check-Sable.Net.Http` (1.3 times on both, as on Windows) and
 times) and `lsp-all` at p95 (38 ms against 12 ms). The LSP rows of a few
 milliseconds are within a runner's noise. The others are #703's.
 
+### `check-Sable.Net.Http` and references after an edit (#703)
+
+The two measures above the C#'s, and what each was (Windows, 24 cores,
+shared with other agents; master's release build and this one's, run one
+after the other with the same tool):
+
+| Measure | master | after | C# (CI) |
+|---|---:|---:|---:|
+| `check-Sable.Net.Http` (baseline.py, best of 3) | 977 MB | 769 MB | 826 MB |
+| the same, the library not yet known to check | 979 MB | 888 MB | |
+| `check-Sable.Serialize` | 567 MB | 513 MB | |
+| references just after an edit, p50 (lsp-bench, 60 files) | 668 ms | 74 ms | 333 ms |
+| the same, p95 | 779 ms | 78 ms | 432 ms |
+
+- **References waited for a compilation.** An analysis answers references
+  and rename after an edit inside a body (BodyEdits) unless generators ran
+  for its package, and `Analysis.generated` said they had wherever a
+  generator could have run: the loose files always have the library's to
+  run, so every such request waited for a new compilation and bound every
+  file again. It now says whether they ran (`GeneratedTrees.ran`): the
+  loose files' only when one imports a module with generators
+  (`LibraryGenerators.runsFor`). The search then walked every token of
+  every file of the workspace (about 4.6 ms a file); a whole file's is now
+  walked only around the places its text has the name
+  (`SemanticModel.findReferences`), about 1 ms a file.
+- **Memory**, phase by phase for Net.Http (the process's resident set,
+  `MemoryStatistics`): parsing the 19 modules' 9.2 MB of source made 350 MB
+  of green tree, 1.5 million GreenNodes; declaring them 240 MB more, most
+  of it the red tree of every body, which `checkAttributes` made by walking
+  every node of each file for its attributes (1.3 million RedNodes, 0.75
+  million `OnceSlots`), kept by the tree; binding the bodies 100 MB; and
+  lowering the whole library for the SIL checks 210 MB more at the peak
+  (2 million SIL objects, which the roots' fixed points need all at once).
+  Three changes: the lexer makes one green token of each that recurs in a
+  file, of a kind, text, flag and shared trivia, without a value
+  (`Lexer.shareTokens`, as Roslyn does; 90 MB); the attributes are found on
+  the green tree, only the way to each made red
+  (`Compilation.attributeNodes`; 160 MB, until the bodies are bound); and
+  a `sable check` that bound and lowered the library whole with nothing to
+  say records it as a build does (`LibraryCheck.passed`), so the next binds
+  none of its bodies and lowers only what the program reaches (888 MB down
+  to 769 MB, and faster). baseline.py's best of three is such a next run.
+- What is left: the first check of a module with the library (888 MB), the
+  green tree's children arrays (1 million), and SIL's operand arrays (half
+  a million) at the peak.
+
+The *Benchmarks* `compiler` job now holds the port to the C#
+(`baseline.py --hold`, after both are measured): the newest `port-release`
+row of each measure against the newest `csharp-r2r` row of the same
+platform, slower by more than 20% and 10 ms, or bigger by more than 10% and
+16 MB, fails the job (`--tolerance`, `--memory-tolerance`); a platform with
+no C# rows passes, saying so. The table is in the job's summary.
+
+Not measured: Linux and macOS; the CI runners (the numbers above are this
+machine's, about 5% below the runner's for this measure before).
+
 ### Where a release build of `compiler/` spends its time (#703)
 
 `sable build --timings` breaks a build into phases, each in wall and

@@ -2308,8 +2308,8 @@ room (`benchmarks/library/small-vec`).
   one of the caller's. A word is mixed in with one 64×64→128-bit multiply
   whose halves are folded together, under the seed (foldhash's
   construction, which Rust's hashbrown uses by default); a string's bytes
-  are hashed the same way in the runtime, sixteen to a multiply
-  (`sable_string_hash`), which the interpreter computes identically. That
+  are hashed the same way, sixteen to a multiply, in Sable
+  (`String.hash(utf8From:to:key:)`), which the interpreter runs as it is. That
   resists flooding as long as the seed stays secret — the level of .NET's
   randomised hashing rather than SipHash's keyed-PRF guarantee, which costs
   about 40% on string-keyed maps (`map-string`, measured) and was not

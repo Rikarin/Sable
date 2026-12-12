@@ -1063,6 +1063,13 @@ void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, 
 // the shorter side kept aside, the longer moved over in one go, and the
 // shorter put back after it. A permutation of the bytes, so no element is
 // retained or released.
+//
+// C rather than Sable (#872): a side longer than the stack's 64 bytes is
+// kept in the runtime's buffers, which Sable could only take as raw memory,
+// an allocation of its own that every such rotation would add (Deque's and
+// List's moves of a range); without it, a rotation in place by swaps moves
+// each byte about twice where this moves it once. And the builtin traps at
+// its caller's line, as an index does.
 static void rotate_elements(char *base, int64_t length, int64_t by, int64_t size) {
     int64_t left = by * size, right = (length - by) * size;
     int64_t aside = left < right ? left : right;
@@ -1607,6 +1614,13 @@ SABLE_TARGET_AVX2 static int64_t equal_blocks_avx2(const uint8_t *a, const uint8
 // Where the two runs of bytes first differ, or their length: sixty-four and
 // then sixteen at a time, the last sixteen over again in place of a scalar
 // tail, so that only a run of fewer is walked by eight and by one.
+//
+// C rather than Sable (#872): '==' of two arrays is lowered to this by the
+// compiler itself (SilGenLowerOperators), not through a declaration in
+// lib/, so the release that builds compiler/ (tools/bootstrap/release.txt)
+// calls it whatever lib/ says; and an element known only by its metadata
+// is told by it (sable_opaque_mismatch). It can move once a pinned release
+// lowers '==' to a Sable function.
 static int64_t first_difference(const uint8_t *a, const uint8_t *b, int64_t length) {
     int64_t i = 0;
 #if defined(SABLE_X64)

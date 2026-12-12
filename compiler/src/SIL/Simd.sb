@@ -95,14 +95,16 @@ public struct SimdBuiltins {
     /// The scalar builtin a lane-wise one is in each lane of vectors of this element.
     public static fn scalarOf(_ name: String, _ element: SilType) -> String => "\(SimdBuiltins.op(name))_\(element.description)"
 
-    /// Whether a builtin neither traps nor has an effect: what may be
-    /// removed when unused, or computed once for two uses.
-    public static fn isPure(_ name: String, _ operands: SilType[>..]) -> Bool {
-        if SimdBuiltins.instructionFamily(name) != none {
+    /// Whether a 'simd_' builtin neither traps nor has an effect, on any
+    /// target: what may be removed when unused, or computed once for two
+    /// uses. Simplify.pure asks it for every 'simd_' one, and nothing else
+    /// decides it.
+    public static fn isPure(_ builtin: BuiltinInst) -> Bool {
+        let op = SimdBuiltins.op(builtin.name)
+        if SimdBuiltins.reductions.contains(op) {
             return true
         }
 
-        let op = SimdBuiltins.op(name)
         switch op {
             case "splat", "select", "concat", "low_half", "high_half", "zip_low", "zip_high", "unzip_even", "unzip_odd", "convert", "reinterpret", "lookup", "mask_bits",
                 "multiply_add_adjacent", "sum_absolute_differences":
@@ -111,28 +113,41 @@ public struct SimdBuiltins {
                 break
         }
 
-        if SimdBuiltins.reductions.contains(op) {
+        return SimdBuiltins.laneWise.contains(op) && !SimdBuiltins.laneTraps(builtin)
+    }
+
+    /// Whether a 'simd_' builtin computes its result from its operands
+    /// alone, but may trap: computed once for two uses, the one dominated
+    /// by the other, but kept when unused (Simplify.onlyTraps). A lane
+    /// outside the vector traps, and an integer's checked arithmetic. So
+    /// does an instruction of the processor's on a target without it
+    /// (LlvmEmitterInstructions): the other architecture's, or any on
+    /// WebAssembly. SIL does not know the target, so cannot prove one there;
+    /// where it is, the instruction's intrinsic computes only, and LLVM
+    /// removes it unused.
+    public static fn onlyTraps(_ builtin: BuiltinInst) -> Bool {
+        if SimdBuiltins.instructionFamily(builtin.name) != none {
             return true
         }
 
-        if !SimdBuiltins.laneWise.contains(op) || operands.isEmpty {
+        let op = SimdBuiltins.op(builtin.name)
+        return match op {
+            case "extract", "insert", "swizzle" => true
+            default                             => SimdBuiltins.laneWise.contains(op) && SimdBuiltins.laneTraps(builtin)
+        }
+    }
+
+    /// Whether a lane-wise builtin traps where a lane does: an integer's
+    /// checked arithmetic, its shift by too much, and its absolute value of
+    /// the least; a float's arithmetic and the rest never do.
+    static fn laneTraps(_ builtin: BuiltinInst) -> Bool {
+        guard !builtin.operands.isEmpty, let vector = builtin.operands[0].type as? VectorType, SilType.isInteger(vector.element) else {
             return false
         }
 
-        guard let vector = operands[0] as? VectorType else {
-            return false
-        }
-
-        // An integer's arithmetic that can trap does; the rest of it, and a float's, never.
-        if !SilType.isInteger(vector.element) {
-            return true
-        }
-
-        switch op {
-            case "add", "sub", "mul", "div", "rem", "neg", "abs", "shl", "shr":
-                return false
-            default:
-                return true
+        return match SimdBuiltins.op(builtin.name) {
+            case "add", "sub", "mul", "div", "rem", "neg", "abs", "shl", "shr" => true
+            default                                                            => false
         }
     }
 

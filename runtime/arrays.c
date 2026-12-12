@@ -1865,20 +1865,21 @@ SableArray *sable_string_split(const SableString *s, int32_t separator) {
         return parts;
     }
 
+    // Another is its encoding, found byte for byte as a whole scalar only.
+    char needle[4];
+    int size = separator <= 0x10FFFF ? encode(separator, needle) : 0;
     SableArray *parts = NULL;
-    int64_t start = 0;
-    for (int64_t i = 0; i <= s->length;) {
-        int64_t width = 1;
-        if (i == s->length || decode(s->bytes + i, &width) == separator) {
-            SableString *part = make_string(s->bytes + start, i - start);
-            *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
-            start = i + width;
+    const char *start = s->bytes, *end = s->bytes + s->length;
+    for (;;) {
+        const char *stop = size == 0 ? NULL : find_bytes(start, end - start, needle, size);
+        SableString *part = make_string(start, (stop == NULL ? end : stop) - start);
+        *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
+        if (stop == NULL) {
+            return parts;
         }
 
-        i += width;
+        start = stop + size;
     }
-
-    return parts;
 }
 
 // ---- Joining (Sable.Text's floor) ------------------------------------

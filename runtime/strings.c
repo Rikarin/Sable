@@ -1061,22 +1061,32 @@ bool sable_string_buffer_valid(const char *bytes, int64_t length) {
     return first_invalid_utf8((const uint8_t *)bytes, length) < 0;
 }
 
-int64_t sable_string_index_of(const SableString *s, int32_t scalar) {
-    int64_t index = 0;
-    for (int64_t i = 0; i < s->length; index++) {
-        int64_t width;
-        if (decode(s->bytes + i, &width) == scalar) {
-            return index;
-        }
-
-        i += width;
+// Where the scalar first occurs in the bytes, or null: its UTF-8 encoding
+// searched for byte for byte (Searching, above), which, as UTF-8 is
+// self-synchronising, is found only where the whole scalar is. A value that
+// is no scalar's is found nowhere.
+static const char *find_scalar(const char *bytes, int64_t length, int32_t scalar) {
+    if (scalar < 0 || scalar > 0x10FFFF) {
+        return NULL;
     }
 
-    return -1;
+    char needle[4];
+    return find_bytes(bytes, length, needle, encode(scalar, needle));
+}
+
+int64_t sable_string_index_of(const SableString *s, int32_t scalar) {
+    const char *found = find_scalar(s->bytes, s->length, scalar);
+    if (found == NULL) {
+        return -1;
+    }
+
+    // Of an ASCII string, scalars are bytes: nothing to count.
+    int64_t offset = found - s->bytes;
+    return s->count == s->length ? offset : count_scalars(s->bytes, offset);
 }
 
 bool sable_string_contains(const SableString *s, int32_t scalar) {
-    return sable_string_index_of(s, scalar) >= 0;
+    return find_scalar(s->bytes, s->length, scalar) != NULL;
 }
 
 // Unicode's White_Space property (PropList.txt, 16.0): the scalars

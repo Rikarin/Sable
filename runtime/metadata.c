@@ -181,10 +181,51 @@ bool sable_metadata_equal(const SableTypeMetadata *a, const SableTypeMetadata *b
 
 // A hash of the type that agrees with sable_metadata_equal: FNV-1a over its
 // name, as the interpreter computes it.
-uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
+static uint64_t metadata_name_hash(const SableTypeMetadata *type) {
     uint64_t hash = 14695981039346656037ULL;
     for (const unsigned char *at = (const unsigned char *)(type_name_of(type) == NULL ? "" : type_name_of(type)); *at != 0; at++) {
         hash = (hash ^ *at) * 1099511628211ULL;
+    }
+
+    return hash;
+}
+
+// The hashes of the types asked for, each kept in a slot its record's
+// address picks, so that a dictionary keyed by types (a service
+// container's) hashes a name once, not at each lookup: a long generic
+// type's is a hundred cycles. The first type to reach a free slot claims it
+// and writes its hash, then itself; a type whose slot is another's is
+// hashed each time. A slot is never given to another type, so the hash a
+// reader finds beside its type is that type's: one of an image let go is
+// left claimed (forget_image_hashes).
+enum { METADATA_HASH_SLOTS = 1024 };
+
+typedef struct {
+    const SableTypeMetadata *type; // NULL while free, metadata_hash_claimed once claimed until the hash is in
+    uint64_t hash;
+} SableMetadataHash;
+
+static SableMetadataHash metadata_hashes[METADATA_HASH_SLOTS];
+static const char metadata_hash_claim;
+#define metadata_hash_claimed ((const SableTypeMetadata *)(const void *)&metadata_hash_claim)
+
+static inline SableMetadataHash *metadata_hash_slot(const SableTypeMetadata *type) {
+    uint64_t mixed = (uint64_t)(uintptr_t)type * 0x9E3779B97F4A7C15ULL;
+    return &metadata_hashes[mixed >> 54];
+}
+
+uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
+    SableMetadataHash *slot = metadata_hash_slot(type);
+    const SableTypeMetadata *held = __atomic_load_n(&slot->type, __ATOMIC_ACQUIRE);
+    if (held == type) {
+        return slot->hash;
+    }
+
+    uint64_t hash = metadata_name_hash(type);
+    const SableTypeMetadata *expected = NULL;
+    if (held == NULL && __atomic_compare_exchange_n(&slot->type, &expected, metadata_hash_claimed, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        slot->hash = hash;
+        __atomic_store_n(&slot->type, type, __ATOMIC_RELEASE);
     }
 
     return hash;
@@ -2211,6 +2252,14 @@ static void forget_image_metadata(int64_t image) {
     for (SableWitnessCacheEntry *at = __atomic_load_n(&witness_cache_entries, __ATOMIC_ACQUIRE); at != NULL; at = at->made_before) {
         if (image_owns(image, at->type) || image_owns(image, at->table)) {
             at->type = NULL;
+        }
+    }
+
+    // Its types' hashes: another image's type may be loaded where one was.
+    for (int i = 0; i < METADATA_HASH_SLOTS; i++) {
+        const SableTypeMetadata *held = __atomic_load_n(&metadata_hashes[i].type, __ATOMIC_ACQUIRE);
+        if (held != NULL && held != metadata_hash_claimed && image_owns(image, held)) {
+            __atomic_store_n(&metadata_hashes[i].type, metadata_hash_claimed, __ATOMIC_RELEASE);
         }
     }
 }

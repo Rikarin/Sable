@@ -958,9 +958,18 @@ run time (a generic function compiled once, docs/06 §6.2) that is only
 counted, read, written in place and destroyed is its elements alone too
 (#765): a block made where the function starts, as large as its count of
 them by the stride their metadata gives, each element reached by that
-stride and copied, assigned and destroyed by its witnesses; lent, sliced
-or appended to, it is the runtime's array, as before, since the header
-those need is laid out by types known here. An
+stride and copied, assigned and destroyed by its witnesses. Lent, sliced,
+appended to or grown, it is laid out as one lent of elements
+known here is, in a block of the frame sized at run time: the header's
+48 bytes (its 40, or wasm32's 36, rounded up to the 16 an element is
+aligned to at most), then its room, of its own elements and, for one
+that grows, as many more as 128 bytes hold by their stride, computed
+where the function starts; one appended to a counted number of times
+keeps its count in that header. It is held, moved to the heap and grown
+there by the runtime's frame forms as one of elements known here is,
+the runtime reading the elements' size from the array's metadata.
+Compared there, it is handed to `==` through `Equatable`'s witness table,
+a callee not known, and stays the runtime's array. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test

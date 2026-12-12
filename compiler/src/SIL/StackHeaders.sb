@@ -26,15 +26,16 @@ import Sable.Collections
 /// a callee not known here reads them.
 public struct StackHeaders {
     /// For every function, which of its parameters' headers it may read: of
-    /// an object, any of it; of an array of elements held in registers, more
-    /// than its count and the address of its elements, which is all a
-    /// function that only counts and reads it reads ('followArray').
+    /// an object, any of it; of an array of elements held in registers, or
+    /// of a size known only at run time, more than its count and the
+    /// address of its elements, which is all a function that only counts
+    /// and reads it reads ('followArray').
     public static fn summarise(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
         var summaries: Dictionary<String, Bool[>..]> = [:]
         for function in silModule.functions {
             var summary: Bool[>..] = []
             for p in function.type.parameters {
-                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p) && !StackHeaders.sliceInRegisters(p))
+                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p) && !StackHeaders.sliceInRegisters(p) && !StackHeaders.runtimeSized(p) && !StackHeaders.sliceRuntimeSized(p))
             }
 
             summaries[function.name] = summary
@@ -319,9 +320,11 @@ public struct StackHeaders {
     /// elements more: the count the one piece of the header that changes,
     /// written by the append in place, which can never need more room than
     /// that. An array of elements whose size is known only at run time is
-    /// so made when it is only counted, read, written and destroyed (#765):
-    /// its elements alone, reached by their stride. One emptied is not, when
-    /// its slot may be read after: its count is the literal's.
+    /// so made too (#765), its elements reached by their stride: only
+    /// counted, read, written and destroyed, its elements alone; lent,
+    /// sliced, appended to or grown, a header written in a block of the
+    /// frame sized at run time, its elements past it. One emptied is not,
+    /// when its slot may be read after: its count is the literal's.
     public static fn findArrays(_ function: SilFunction, _ summarise: () -> Dictionary<String, Bool[>..]>) -> HeaderlessArrays {
         var literals: BuiltinInst[>..] = []
         for block in function.blocks {
@@ -360,16 +363,6 @@ public struct StackHeaders {
         let result = HeaderlessArrays()
         for (literal, flow) in flows {
             if flow.reads || shared.contains(literal) {
-                continue
-            }
-
-            // Of elements whose size is known only at run time (a generic
-            // function compiled once, docs/06 §6.2): its elements alone, in
-            // a block of the frame as large as its count of them, by the
-            // stride its element's metadata gives. What needs more — a
-            // header written for a callee or a slice, a count that
-            // changes, room to grow — keeps the runtime's array.
-            if StackHeaders.runtimeSized(literal.type) && (flow.lent || flow.sliced || flow.grows || flow.appends > 0) {
                 continue
             }
 
@@ -419,8 +412,14 @@ public struct StackHeaders {
                 }
             }
 
+            // Of elements whose size is known only at run time (a generic
+            // function compiled once, docs/06 §6.2): a block of the frame
+            // as large as its count of them, by the stride its element's
+            // metadata gives. Appended to, it is laid out as one lent, its
+            // count in the header written there: the one layout made by
+            // that stride (#765).
             result.arrays.insert(literal)
-            if flow.lent || grows {
+            if flow.lent || grows || flow.appends > 0 && StackHeaders.runtimeSized(literal.type) {
                 result.lent.insert(literal)
             }
 
@@ -573,6 +572,15 @@ public struct StackHeaders {
         }
 
         return StackHeaders.inRegisters(ArrayType(slice.element))
+    }
+
+    /// A slice of an array of elements whose size is known only at run time.
+    static fn sliceRuntimeSized(_ type: SilType) -> Bool {
+        guard let slice = type as? SliceType else {
+            return false
+        }
+
+        return SilType.isIndirect(slice.element)
     }
 
     /// An array whose elements are held in registers: one that may be its elements alone.

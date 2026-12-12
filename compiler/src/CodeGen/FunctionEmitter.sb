@@ -70,6 +70,10 @@ public final class FunctionEmitter {
     /// in the function's text, tell it from the heap's array it may become.
     var frameBlocks: Dictionary<BuiltinInst, String> = [:]
 
+    /// The capacity of each headerless array of elements whose size is
+    /// known only at run time, computed where the function starts.
+    var frameCapacities: Dictionary<BuiltinInst, String> = [:]
+
     var soleBlockSlotsMade: Set<SilValue>? = none
 
     var soleBlocksMade: Set<SilInstruction>? = none
@@ -345,6 +349,59 @@ extension FunctionEmitter {
         return literal.operands.count + (frameArrays.appended[literal] ?? 0)
     }
 
+    /// The bytes of the header of a headerless array of elements whose
+    /// size is known only at run time, before its elements: the header's
+    /// (40 on a 64-bit target, 36 on wasm32) rounded up to the 16 any
+    /// element is aligned to at most, as the runtime's arrays made in the
+    /// frame have (sable_stack_array).
+    static var runtimeSizedHeaderBytes: Int => 48
+
+    /// Whether a headerless array's elements are of a size known only at
+    /// run time (a generic function compiled once, docs/06 §6.2, #765): its
+    /// block's size, its capacity and its elements' places are computed from
+    /// their stride, which their metadata gives.
+    fn sizedAtRunTime(_ literal: BuiltinInst) -> Bool => SilType.isIndirect((literal.type as! ArrayType).element)
+
+    /// frameCapacity as IR. Of elements sized at run time, one that grows
+    /// has as many more as StackHeaders.grownRoom bytes hold by their
+    /// stride, computed where the function starts (as many as the bytes, of
+    /// elements of no size, which take none).
+    fn frameCapacityText(_ literal: BuiltinInst) -> String {
+        if !sizedAtRunTime(literal) || !frameArrays.grown.contains(literal) {
+            return "\(frameCapacity(literal))"
+        }
+
+        if let made = frameCapacities[literal] {
+            return made
+        }
+
+        let stride = opaqueStride((literal.type as! ArrayType).element)
+        let sizeless = fresh()
+        let divisor = fresh()
+        let more = fresh()
+        let capacity = fresh()
+        entryAllocas.append("  \(sizeless) = icmp eq i64 \(stride), 0\n")
+        entryAllocas.append("  \(divisor) = select i1 \(sizeless), i64 1, i64 \(stride)\n")
+        entryAllocas.append("  \(more) = udiv i64 \(StackHeaders.grownRoom), \(divisor)\n")
+        entryAllocas.append("  \(capacity) = add nuw nsw i64 \(more), \(literal.operands.count)\n")
+        frameCapacities[literal] = capacity
+        return capacity
+    }
+
+    /// Where a headerless array's elements start in its block of the frame,
+    /// past the header written there: by the layout of one lent, or of
+    /// elements sized at run time, at runtimeSizedHeaderBytes.
+    fn frameRoomOf(_ literal: BuiltinInst, _ block: String) -> String {
+        let room = fresh()
+        if sizedAtRunTime(literal) {
+            line("\(room) = getelementptr inbounds i8, ptr \(block), i64 \(FunctionEmitter.runtimeSizedHeaderBytes)")
+        } else {
+            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(block), i32 0, i32 1")
+        }
+
+        return room
+    }
+
     /// The layout of a headerless array appended to: its count, and its
     /// elements with room for as many more as it is appended to.
     fn countedArrayType(_ literal: BuiltinInst) -> String => "{ i64, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
@@ -363,17 +420,16 @@ extension FunctionEmitter {
             return elements
         }
 
-        var layout: String
         if frameArrays.lent.contains(literal) {
-            layout = lentArrayType(literal)
-        } else if frameArrays.appended[literal] != none {
-            layout = countedArrayType(literal)
-        } else {
+            return frameRoomOf(literal, array)
+        }
+
+        if frameArrays.appended[literal] == none {
             return array
         }
 
         let elements = fresh()
-        line("\(elements) = getelementptr inbounds \(layout), ptr \(array), i32 0, i32 1")
+        line("\(elements) = getelementptr inbounds \(countedArrayType(literal)), ptr \(array), i32 0, i32 1")
         return elements
     }
 
@@ -425,9 +481,9 @@ extension FunctionEmitter {
     /// the heap's snapshots), so that its first append makes it an array of
     /// the heap, which the snapshots see holding them.
     fn frameRoom(_ literal: BuiltinInst) -> String {
-        let capacity = frameCapacity(literal)
-        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == literal.operands.count {
-            return "\(capacity)"
+        let capacity = frameCapacityText(literal)
+        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == "\(literal.operands.count)" {
+            return capacity
         }
 
         let tracked = fresh()
@@ -439,10 +495,48 @@ extension FunctionEmitter {
         return room
     }
 
-    /// The frame's block of a headerless array that grows: its header and its room.
+    /// The header of a headerless array lent written in its block of the
+    /// frame: what a function lent it reads, and the capacity, as the
+    /// runtime's would be; nothing counted, but itself, as the first of
+    /// those that hold one held by its slices. Where its elements go.
+    fn writeFrameHeader(_ literal: BuiltinInst, _ block: String) -> String {
+        if frameArrays.held.contains(literal) {
+            line("store i32 1, ptr \(frameHolds(literal))")
+        }
+
+        let room = frameRoomOf(literal, block)
+        let countField = fresh()
+        let capacityField = fresh()
+        let elementsField = fresh()
+        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 1")
+        line("store i64 \(literal.operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 2")
+        line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 3")
+        line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        return room
+    }
+
+    /// The frame's block of a headerless array that grows or is held, or of
+    /// elements sized at run time that is lent: its header and its room.
     fn frameBlock(_ literal: BuiltinInst) -> String {
         if let made = frameBlocks[literal] {
             return made
+        }
+
+        // Of elements sized at run time: a block of the header's bytes and
+        // the elements' by their stride, made where the function starts.
+        if sizedAtRunTime(literal) {
+            let stride = opaqueStride((literal.type as! ArrayType).element)
+            let capacity = frameCapacityText(literal)
+            let elementBytes = fresh()
+            let bytes = fresh()
+            let block = fresh()
+            entryAllocas.append("  \(elementBytes) = mul nuw nsw i64 \(stride), \(capacity)\n")
+            entryAllocas.append("  \(bytes) = add nuw nsw i64 \(elementBytes), \(FunctionEmitter.runtimeSizedHeaderBytes)\n")
+            entryAllocas.append("  \(block) = alloca i8, i64 \(bytes), align 16\n")
+            frameBlocks[literal] = block
+            return block
         }
 
         let made = scratch(lentArrayType(literal), align: LlvmEmitter.heapAlign)
@@ -615,10 +709,15 @@ extension FunctionEmitter {
             line("br i1 \(more), label %\(body), label %\(after)")
             continueAt(body)
             let at = fresh()
-            let value = fresh()
             line("\(at) = \(elementAt(element, elements, index))")
-            line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-            own(false, element, value)
+            if LlvmEmitter.held(element) {
+                opaqueWitness(element, LlvmEmitter.destroyWitness, [at])
+            } else {
+                let value = fresh()
+                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+                own(false, element, value)
+            }
+
             line("br label %\(step)")
             continueAt(step)
             line("\(next) = add nuw nsw i64 \(index), 1")
@@ -643,14 +742,14 @@ extension FunctionEmitter {
 
         // Its elements moved out of the frame to a buffer: the buffer freed.
         if grows {
-            let room = fresh()
+            let room = frameRoomOf(literal, array)
             let moved = fresh()
             let free = newLabel("arrayfree")
-            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
             line("\(moved) = icmp ne ptr \(elements), \(room)")
             line("br i1 \(moved), label %\(free), label %\(gone!)")
             continueAt(free)
-            line("call void @sable_frame_array_free(ptr \(array), i64 \(LlvmEmitter.size(element)))")
+            let size = sizedAtRunTime(literal) ? opaqueStride(element) : "\(LlvmEmitter.size(element))"
+            line("call void @sable_frame_array_free(ptr \(array), i64 \(size))")
         }
 
         if let gone = gone {
@@ -661,11 +760,10 @@ extension FunctionEmitter {
         // Emptied: the frame's again, as it was made, empty.
         if let slot = emptied {
             let frame = frameBlock(literal)
-            let room = fresh()
+            let room = frameRoomOf(literal, frame)
             let countField = fresh()
             let capacityField = fresh()
             let elementsField = fresh()
-            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(frame), i32 0, i32 1")
             line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 1")
             line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
             line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 2")

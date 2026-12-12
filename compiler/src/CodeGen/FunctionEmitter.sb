@@ -23,6 +23,12 @@ public final class FunctionEmitter {
     let suffix: String
     let copy: Bool
 
+    /// The suffix of the copies its calls go to, where they have one
+    /// (LlvmEmitter.buildCallee): its own, or for a function whose
+    /// instructions' features pass vectors otherwise than the baseline, its
+    /// copies' (LlvmEmitterVectorised.sb's featureCopies).
+    let calls: String
+
     /// Whether this is a build for AVX2 or AVX-512 of a function taking or
     /// giving a vector, called through its entry that passes them in memory
     /// (LlvmEmitterVectorised.sb): not 'noinline', so that the entry, and a
@@ -135,12 +141,13 @@ public final class FunctionEmitter {
 
     // Fields other parts added.
 
-    public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false, entered: Bool = false) {
+    public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false, entered: Bool = false, calls: String? = none) {
         self.emitter = emitter
         self.function = function
         self.suffix = suffix
         self.copy = copy
         self.entered = entered
+        self.calls = calls ?? suffix
     }
 }
 
@@ -1919,38 +1926,45 @@ extension FunctionEmitter {
 
         let symbol = LlvmEmitter.global(function.name + suffix)
         let inlining = function.inline == .Always ? " alwaysinline" : function.inline == .Never ? " noinline" : ""
+        // The features the function is compiled for beyond the target's: a
+        // build's or a copy's, and the processor's instructions it uses —
+        // what LLVM then inlines only into a function with them too. The
+        // baseline's build is no longer to be inlined into its chooser,
+        // which has not.
+        var built = emitter.buildFeatures(suffix)
         var attributes: String
         if copy {
-            attributes = inlining + " " + (suffix == LlvmEmitter.widestSuffix ? LlvmEmitter.widestTarget : LlvmEmitter.wideTarget)
+            attributes = inlining
         } else if suffix == LlvmEmitter.baselineSuffix {
             attributes = " alwaysinline"
-        } else if suffix == LlvmEmitter.wideSuffix {
-            attributes = entered ? " " + LlvmEmitter.wideTarget : " " + LlvmEmitter.wideAttributes
-        } else if suffix == LlvmEmitter.widestSuffix {
-            attributes = entered ? " " + LlvmEmitter.widestTarget : " " + LlvmEmitter.widestAttributes
+        } else if suffix == LlvmEmitter.wideSuffix || suffix == LlvmEmitter.widestSuffix {
+            attributes = entered ? "" : " noinline"
         } else {
             attributes = inlining + (Inliner.cold(function) ? " cold" : "")
         }
 
-        // The processor's instructions it uses, with the build's features
-        // where it is a build for AVX2 or AVX-512: what LLVM then inlines
-        // only into a function with them too. The baseline's build is no
-        // longer to be inlined into its chooser, which has not.
         if !instructionFeatures.isEmpty {
+            // Those the build or copy is not already compiled for.
+            let had = "," + (built ?? "") + ","
             var features: String[>..] = []
             for feature in instructionFeatures {
-                features.append(feature)
+                if !had.contains("," + feature + ",") {
+                    features.append(feature)
+                }
             }
 
             features.sort()
             let more = features.joined(separator: ",")
-            if attributes.contains(LlvmEmitter.widestTarget) {
-                attributes = attributes.replacing(LlvmEmitter.widestTarget, with: LlvmEmitter.targetFeatures(LlvmEmitter.widestFeatures + "," + more))
-            } else if attributes.contains(LlvmEmitter.wideTarget) {
-                attributes = attributes.replacing(LlvmEmitter.wideTarget, with: LlvmEmitter.targetFeatures(LlvmEmitter.wideFeatures + "," + more))
+            if let features = built {
+                built = more.isEmpty ? features : features + "," + more
             } else {
-                attributes = attributes.replacing(" alwaysinline", with: "") + " " + LlvmEmitter.targetFeatures(more)
+                attributes = attributes.replacing(" alwaysinline", with: "")
+                built = more
             }
+        }
+
+        if let features = built {
+            attributes += " " + LlvmEmitter.targetFeatures(features)
         }
 
         text.append("define ")

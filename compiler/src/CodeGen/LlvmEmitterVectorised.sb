@@ -33,20 +33,9 @@ extension LlvmEmitter {
     /// and DQ.
     static var widestFeatures: String => LlvmEmitter.wideFeatures + ",+avx512f,+avx512vl,+avx512bw,+avx512dq"
 
-    /// The features of the AVX2 build and of the functions it has copies of
-    /// (buildCopies).
-    static var wideTarget: String => LlvmEmitter.targetFeatures(LlvmEmitter.wideFeatures)
-
-    /// The same for AVX-512.
-    static var widestTarget: String => LlvmEmitter.targetFeatures(LlvmEmitter.widestFeatures)
-
     /// A function's attribute of features beyond the target's, which
     /// NativeBuild.withHostAttributes adds to the target's own.
     static fn targetFeatures(_ features: String) -> String => "\"target-features\"=\"\(features)\""
-
-    static var wideAttributes: String => "noinline \(LlvmEmitter.wideTarget)"
-
-    static var widestAttributes: String => "noinline \(LlvmEmitter.widestTarget)"
 
     /// The size of the vector registers a build of a function has: what
     /// 'vector_bytes' is in it.
@@ -62,8 +51,67 @@ extension LlvmEmitter {
         return 16
     }
 
+    /// The features a build, or a copy, with the suffix is compiled for
+    /// beyond the target's, or none for the baseline's.
+    fn buildFeatures(_ suffix: String) -> String? {
+        if suffix == LlvmEmitter.wideSuffix {
+            return LlvmEmitter.wideFeatures
+        }
+
+        if suffix == LlvmEmitter.widestSuffix {
+            return LlvmEmitter.widestFeatures
+        }
+
+        return copyFeatures[suffix]
+    }
+
     fn function(_ function: SilFunction, _ output: TextBuilder) {
         guard hasBuilds(function), let copies = buildCopies(function) else {
+            if let found = featureCopies(function) {
+                let suffix = found.suffix
+                var fresh: SilFunction[>..] = []
+                for c in found.copies {
+                    if buildCopied.insert(c.name + suffix) {
+                        fresh.append(c)
+                    }
+                }
+
+                // One taking or giving a vector is compiled as a copy of
+                // itself for its features, which a caller with the same ones
+                // calls directly; any other calls it through its entry, by a
+                // function of its own name compiled for the baseline.
+                let entered = LlvmEmitter.signatureHoldsVector(function.type)
+                if entered {
+                    // Copied already where a caller with its features reached it first.
+                    if buildCopied.insert(function.name + suffix) {
+                        output.append(FunctionEmitter(self, function, suffix: suffix, copy: true).emit())
+                        output.append('\n')
+                    }
+
+                    output.append(entry(function, suffix))
+                } else {
+                    output.append(FunctionEmitter(self, function, calls: suffix).emit())
+                    output.append('\n')
+                }
+
+                for copy in fresh {
+                    output.append(FunctionEmitter(self, copy, suffix: suffix, copy: true).emit())
+                    output.append('\n')
+                }
+
+                if entered {
+                    let linked = linkage(function.name)
+                    let inComdat = comdat("@" + LlvmEmitter.global(function.name), linked).isEmpty ? "" : " comdat"
+                    let inline = function.inline == .Never ? " noinline" : ""
+                    output.append("define \(linked)\(LlvmEmitter.returnType(function.type)) @\(LlvmEmitter.global(function.name))(\(entryCaller(function).parameters)) nounwind\(inline)\(inComdat) {\n")
+                    output.append("entry:\n\(entryCaller(function).allocas)")
+                    output.append(entryCall(function, suffix, "with"))
+                    output.append("}\n\n")
+                }
+
+                return
+            }
+
             output.append(FunctionEmitter(self, function).emit())
             output.append('\n')
             return
@@ -72,7 +120,8 @@ extension LlvmEmitter {
         // Every copy is known before any build that calls it is written.
         var fresh: SilFunction[>..] = []
         for c in copies {
-            if buildCopied.insert(c.name) {
+            if buildCopied.insert(c.name + LlvmEmitter.wideSuffix) {
+                buildCopied.insert(c.name + LlvmEmitter.widestSuffix)
                 fresh.append(c)
             }
         }
@@ -100,53 +149,19 @@ extension LlvmEmitter {
         }
 
         let type = LlvmEmitter.returnType(function.type)
-        let resultInMemory = entered && LlvmEmitter.returnHoldsVector(function.type)
-        var parameters: String[>..] = []
-        var passed: String[>..] = []
-        // What an entry is given: the place for the result, then each
-        // vector's place, all on this function's stack.
-        var placed: String[>..] = resultInMemory ? ["ptr %result.place"] : []
-        var allocas = resultInMemory ? "  %result.place = alloca \(type)\n" : ""
-        var stores = ""
-        let entryArguments = function.entry.arguments
-        for i in 0..<entryArguments.count {
-            let a = entryArguments[i]
-            let given = a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)"
-            parameters.append(a.type is AddressType ? "ptr noalias %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
-            passed.append(given)
-            if entered && !(a.type is AddressType) && LlvmEmitter.holdsVector(a.type) {
-                allocas += "  %p\(i).place = alloca \(LlvmEmitter.parameterType(a.type))\n"
-                stores += "  store \(given), ptr %p\(i).place\n"
-                placed.append("ptr %p\(i).place")
-            } else {
-                placed.append(given)
-            }
-        }
-
-        let arguments = passed.joined(separator: ", ")
+        let caller = entryCaller(function)
         fn call(_ suffix: String) -> String {
             let label = suffix.slice(from: 1, to: suffix.count)
             if entered && suffix != LlvmEmitter.baselineSuffix {
-                // Not a tail call: the entry reads this function's stack.
-                let callee = LlvmEmitter.global(function.name + suffix + LlvmEmitter.entrySuffix)
-                let given = placed.joined(separator: ", ")
-                if resultInMemory {
-                    return "\(stores)  call void @\(callee)(\(given))\n  %\(label).result = load \(type), ptr %result.place\n  ret \(type) %\(label).result\n"
-                }
-
-                if type == "void" {
-                    return "\(stores)  call void @\(callee)(\(given))\n  ret void\n"
-                }
-
-                return "\(stores)  %\(label).result = call \(type) @\(callee)(\(given))\n  ret \(type) %\(label).result\n"
+                return entryCall(function, suffix, label)
             }
 
             let callee = LlvmEmitter.global(function.name + suffix)
             if type == "void" {
-                return "  tail call void @\(callee)(\(arguments))\n  ret void\n"
+                return "  tail call void @\(callee)(\(caller.arguments))\n  ret void\n"
             }
 
-            return "  %\(label).result = tail call \(type) @\(callee)(\(arguments))\n  ret \(type) %\(label).result\n"
+            return "  %\(label).result = tail call \(type) @\(callee)(\(caller.arguments))\n  ret \(type) %\(label).result\n"
         }
 
         let linked = linkage(function.name)
@@ -155,8 +170,8 @@ extension LlvmEmitter {
         // Asked once for the program, and kept in the runtime's word (1 is
         // AVX2, 2 AVX-512 and never without 1). sable_vector_available asks;
         // the word is read again after it, for the AVX-512 bit.
-        output.append("define \(linked)\(type) @\(LlvmEmitter.global(function.name))(\(parameters.joined(separator: ", "))) nounwind\(inline)\(inComdat) {\n")
-        output.append("entry:\n\(allocas)  %known = load atomic i32, ptr @sable_processor_known monotonic, align 4\n")
+        output.append("define \(linked)\(type) @\(LlvmEmitter.global(function.name))(\(caller.parameters)) nounwind\(inline)\(inComdat) {\n")
+        output.append("entry:\n\(entered ? caller.allocas : "")  %known = load atomic i32, ptr @sable_processor_known monotonic, align 4\n")
         output.append("  %asked = icmp ne i32 %known, 0\n")
         output.append("  br i1 %asked, label %choose, label %ask, !prof !{!\"branch_weights\", i32 1000, i32 1}\n")
         output.append("ask:\n  %answer = call zeroext i1 @sable_vector_available()\n  %found = load atomic i32, ptr @sable_processor_known monotonic, align 4\n  br label %choose\n")
@@ -175,15 +190,70 @@ extension LlvmEmitter {
     }
 
     /// What the chooser calls a build for AVX2 or AVX-512 of a function
-    /// taking or giving a vector by: its entry, compiled for the build's
-    /// features, given each vector's place and, where what it returns holds
-    /// one, the place for that, which it reads and writes around the build.
-    /// A vector in registers is not passed in the same ones with those
-    /// features as without (a 32-byte one in a ymm register, or in two xmm
-    /// ones; a mask in a k register with AVX-512), but its place is a
-    /// pointer in every build, so the chooser, compiled for the baseline,
-    /// and each entry agree.
+    /// taking or giving a vector by, and a function compiled for the
+    /// baseline calls one compiled for its instructions' features by
+    /// (featureCopies): its entry, compiled for the build's features, given
+    /// each vector's place and, where what it returns holds one, the place
+    /// for that, which it reads and writes around the build. A vector in
+    /// registers is not passed in the same ones with those features as
+    /// without (a 32-byte one in a ymm register, or in two xmm ones; a mask
+    /// in a k register with AVX-512), but its place is a pointer in every
+    /// build, so the caller, compiled for the baseline, and each entry agree.
     static var entrySuffix: String => "$entry"
+
+    /// The signature of a function calling an entry for 'function', compiled
+    /// for the baseline and of its signature: its parameters, the
+    /// arguments of a call with the same, and the places of its vectors and
+    /// its result on its stack.
+    fn entryCaller(_ function: SilFunction) -> (parameters: String, arguments: String, allocas: String) {
+        var parameters: String[>..] = []
+        var passed: String[>..] = []
+        var allocas = LlvmEmitter.returnHoldsVector(function.type) ? "  %result.place = alloca \(LlvmEmitter.returnType(function.type))\n" : ""
+        let entryArguments = function.entry.arguments
+        for i in 0..<entryArguments.count {
+            let a = entryArguments[i]
+            parameters.append(a.type is AddressType ? "ptr noalias %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
+            passed.append(a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
+            if !(a.type is AddressType) && LlvmEmitter.holdsVector(a.type) {
+                allocas += "  %p\(i).place = alloca \(LlvmEmitter.parameterType(a.type))\n"
+            }
+        }
+
+        return (parameters: parameters.joined(separator: ", "), arguments: passed.joined(separator: ", "), allocas: allocas)
+    }
+
+    /// Its call of the entry for the build or copy with 'suffix', and its
+    /// return: each vector stored in its place first. Not a tail call: the
+    /// entry reads the caller's stack.
+    fn entryCall(_ function: SilFunction, _ suffix: String, _ label: String) -> String {
+        let type = LlvmEmitter.returnType(function.type)
+        let resultInMemory = LlvmEmitter.returnHoldsVector(function.type)
+        var stores = ""
+        var placed: String[>..] = resultInMemory ? ["ptr %result.place"] : []
+        let entryArguments = function.entry.arguments
+        for i in 0..<entryArguments.count {
+            let a = entryArguments[i]
+            let given = a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)"
+            if !(a.type is AddressType) && LlvmEmitter.holdsVector(a.type) {
+                stores += "  store \(given), ptr %p\(i).place\n"
+                placed.append("ptr %p\(i).place")
+            } else {
+                placed.append(given)
+            }
+        }
+
+        let callee = LlvmEmitter.global(function.name + suffix + LlvmEmitter.entrySuffix)
+        let given = placed.joined(separator: ", ")
+        if resultInMemory {
+            return "\(stores)  call void @\(callee)(\(given))\n  %\(label).result = load \(type), ptr %result.place\n  ret \(type) %\(label).result\n"
+        }
+
+        if type == "void" {
+            return "\(stores)  call void @\(callee)(\(given))\n  ret void\n"
+        }
+
+        return "\(stores)  %\(label).result = call \(type) @\(callee)(\(given))\n  ret \(type) %\(label).result\n"
+    }
 
     fn entry(_ function: SilFunction, _ suffix: String) -> String {
         let type = LlvmEmitter.returnType(function.type)
@@ -215,7 +285,7 @@ extension LlvmEmitter {
 
         let symbol = LlvmEmitter.global(function.name + suffix + LlvmEmitter.entrySuffix)
         let inComdat = comdat("@" + symbol, linked).isEmpty ? "" : " comdat"
-        let attributes = suffix == LlvmEmitter.widestSuffix ? LlvmEmitter.widestAttributes : LlvmEmitter.wideAttributes
+        let attributes = "noinline " + LlvmEmitter.targetFeatures(buildFeatures(suffix)!)
         let build = LlvmEmitter.global(function.name + suffix)
         let arguments = passed.joined(separator: ", ")
         let text = TextBuilder()
@@ -315,7 +385,12 @@ extension LlvmEmitter {
     /// A callee that has builds itself (hasBuilds) is not copied: the build
     /// calls its build of the same width (buildCallee), vectors in
     /// registers, as both are compiled for the same features.
-    fn buildCopies(_ function: SilFunction) -> SilFunction[>..]? {
+    ///
+    /// With 'builds' false, for a function whose instructions' features pass
+    /// vectors otherwise than the baseline (featureCopies): no closure's
+    /// code, and a callee with builds a vector crosses to is as one without
+    /// a body, as its chooser is compiled for the baseline.
+    fn buildCopies(_ function: SilFunction, builds: Bool = true) -> SilFunction[>..]? {
         var found: SilFunction[>..] = []
         var seen = Set([function.name])
         var work: SilFunction[>..] = [function]
@@ -324,7 +399,7 @@ extension LlvmEmitter {
             for block in caller.blocks {
                 for instruction in block.instructions {
                     if let partial = instruction as? PartialApplyInst, let reference = partial.function as? FunctionRefInst, let code = silModule!.find(reference.function) {
-                        if !code.blocks.isEmpty && !code.type.isAsync && !dispatched(code) && !LlvmEmitter.signatureHoldsVector(code.type) && seen.insert(code.name) {
+                        if builds && !code.blocks.isEmpty && !code.type.isAsync && !dispatched(code) && !LlvmEmitter.signatureHoldsVector(code.type) && seen.insert(code.name) {
                             found.append(code)
                             work.append(code)
                         }
@@ -363,7 +438,7 @@ extension LlvmEmitter {
                             work.append(called)
                         }
                     } else if vectors {
-                        guard let called = callee, hasBuilds(called) else {
+                        guard builds, let called = callee, hasBuilds(called) else {
                             return none
                         }
                     }
@@ -374,23 +449,75 @@ extension LlvmEmitter {
         return found
     }
 
-    /// The name a build with 'suffix' calls 'callee' by: its own copy, if it
-    /// has one, or where it is 'called' (not a closure's code, which may
-    /// escape) and has builds, its build of the same width.
+    /// The name a build or a copy with 'suffix' calls 'callee' by: its own
+    /// copy, if it has one, or where it is 'called' (not a closure's code,
+    /// which may escape) and has builds, its build of the same width.
     fn buildCallee(_ callee: String, _ suffix: String, called: Bool = false) -> String {
-        if suffix != LlvmEmitter.wideSuffix && suffix != LlvmEmitter.widestSuffix {
+        if suffix.isEmpty || suffix == LlvmEmitter.baselineSuffix {
             return callee
         }
 
-        if buildCopied.contains(callee) {
+        if buildCopied.contains(callee + suffix) {
             return callee + suffix
         }
 
-        if called, let function = silModule!.find(callee), hasBuilds(function) {
+        if called, suffix == LlvmEmitter.wideSuffix || suffix == LlvmEmitter.widestSuffix, let function = silModule!.find(callee), hasBuilds(function) {
             return callee + suffix
         }
 
         return callee
+    }
+
+    /// The copies a function compiled for its instructions' features
+    /// (FunctionEmitter.instructionFeatures) calls, where those features
+    /// pass vectors otherwise than the baseline does — AVX's, which pass a
+    /// vector of 32 bytes in a ymm register rather than two xmm ones, and
+    /// AVX-512's, which pass a mask in a k register — and their suffix, or
+    /// none: the functions a vector crosses a call to, and those it inlines,
+    /// each compiled for the same features as it, as a '@vectorised'
+    /// function's builds have theirs (buildCopies). Without them, at -O0,
+    /// where a helper is not inlined, a function using '.Aes256''s
+    /// instructions gave a helper a 32-byte vector the helper read from
+    /// elsewhere, and the program crashed (#896). Its own callers are not
+    /// asked: one compiled for the baseline that passes it a vector of more
+    /// than 16 bytes would not agree with it.
+    fn featureCopies(_ function: SilFunction) -> (suffix: String, copies: SilFunction[>..])? {
+        // One whose signature has a value held in memory keeps it.
+        let held = LlvmEmitter.returnsInMemory(function.type) || LlvmEmitter.throwsInMemory(function.type) || function.type.parameters.contains(where: { SilType.isInMemory($0) })
+        guard arch == "x86_64", !function.blocks.isEmpty, !function.type.isAsync, !held || !LlvmEmitter.signatureHoldsVector(function.type) else {
+            return none
+        }
+
+        var features: Set<String> = Set()
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let builtin = instruction as? BuiltinInst, let family = SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type }),
+                    (SimdBuiltins.instructionArch(builtin.name) ?? "x86_64") == "x86_64", let more = FunctionEmitter.featuresOf(family, "x86_64") {
+                    for feature in more {
+                        features.insert(feature)
+                    }
+                }
+            }
+        }
+
+        if !features.contains(where: { $0.hasPrefix("+avx") }) {
+            return none
+        }
+
+        var sorted: String[>..] = []
+        for feature in features {
+            sorted.append(feature)
+        }
+
+        sorted.sort()
+        guard let copies = buildCopies(function, builds: false), !copies.isEmpty || LlvmEmitter.signatureHoldsVector(function.type) else {
+            return none
+        }
+
+        let joined = sorted.joined(separator: ",")
+        let suffix = "$with." + joined.replacing("+", with: "").replacing(",", with: ".")
+        copyFeatures[suffix] = joined
+        return (suffix: suffix, copies: copies)
     }
 
     /// Whether a value of the type is, or has in it, a vector — not behind a

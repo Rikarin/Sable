@@ -796,14 +796,61 @@ struct AesInstructions {
     }
 
     // ---- CTR and GCM by VAES and VPCLMULQDQ ----
-    //
-    // Written out, with no function of their own called on a register of
-    // more than 16 bytes (only builtins, and loads and stores of 16): a
-    // function not compiled for AVX that took or gave one would pass it
-    // otherwise than these do, and where it is not inlined (-O0, as tests
-    // build) the program would crash.
 
     #if arch(x86_64)
+
+    /// The two blocks at an address, as one register.
+    @inline(always)
+    unsafe static fn loadTwo(_ address: Int) -> SIMD<U8, 32> => RawPtr<U8>(address: address).load(as: SIMD<U8, 32>.self)
+
+    /// The four blocks at an address, as one register.
+    @inline(always)
+    unsafe static fn loadFour(_ address: Int) -> SIMD<U8, 64> => RawPtr<U8>(address: address).load(as: SIMD<U8, 64>.self)
+
+    @inline(always)
+    unsafe static fn storeTwo(_ blocks: SIMD<U8, 32>, _ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: blocks)
+    }
+
+    @inline(always)
+    unsafe static fn storeFour(_ blocks: SIMD<U8, 64>, _ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: blocks)
+    }
+
+    /// The round key at an address in each block of a register.
+    @inline(always)
+    unsafe static fn roundKeyTwo(_ address: Int) -> SIMD<U8, 32> {
+        let k = load(address)
+        return SIMD<U8, 32>.concat(k, k)
+    }
+
+    @inline(always)
+    unsafe static fn roundKeyFour(_ address: Int) -> SIMD<U8, 64> {
+        let k = roundKeyTwo(address)
+        return SIMD<U8, 64>.concat(k, k)
+    }
+
+    /// The parts of the products of a register of blocks, their bytes the
+    /// other way round, by the powers of H at an address, added to those of
+    /// others.
+    @inline(always)
+    unsafe static fn accumulateTwo(_ x: SIMD<U64, 4>, _ powers: Int, _ low: inout SIMD<U64, 4>, _ middle: inout SIMD<U64, 4>, _ high: inout SIMD<U64, 4>) {
+        let p = SIMD<U64, 4>.reinterpreting(loadTwo(powers))
+        accumulate(x, p, p.swizzled(SIMD<U8, 4>([1, 0, 3, 2])), &low, &middle, &high)
+    }
+
+    @inline(always)
+    unsafe static fn accumulateFour(_ x: SIMD<U64, 8>, _ powers: Int, _ low: inout SIMD<U64, 8>, _ middle: inout SIMD<U64, 8>, _ high: inout SIMD<U64, 8>) {
+        let p = SIMD<U64, 8>.reinterpreting(loadFour(powers))
+        accumulate(x, p, p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6])), &low, &middle, &high)
+    }
+
+    /// A register's halves added.
+    @inline(always)
+    static fn folded(_ x: SIMD<U64, 4>) -> SIMD<U64, 2> => SIMD<U64, 2>.lowHalf(of: x) ^ SIMD<U64, 2>.highHalf(of: x)
+
+    @inline(always)
+    static fn folded(_ x: SIMD<U64, 8>) -> SIMD<U64, 2> => folded(SIMD<U64, 4>.lowHalf(of: x) ^ SIMD<U64, 4>.highHalf(of: x))
 
     /// What 'strides' does by registers of two blocks (.Aes256), sixteen
     /// blocks at a time: how many bytes it did.
@@ -822,8 +869,7 @@ struct AesInstructions {
         var total = sum
         var done = 0
         while count &- done >= 256 {
-            var k = load(keys)
-            let first = SIMD<U8, 32>.concat(k, k)
+            let first = roundKeyTwo(keys)
             var b0 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
             next = next &+ step
             var b1 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
@@ -842,8 +888,7 @@ struct AesInstructions {
             next = next &+ step
             var round = 1
             while round < rounds {
-                k = load(keys &+ 16 &* round)
-                let r = SIMD<U8, 32>.concat(k, k)
+                let r = roundKeyTwo(keys &+ 16 &* round)
                 b0 = b0.aesEncryptRound(key: r)
                 b1 = b1.aesEncryptRound(key: r)
                 b2 = b2.aesEncryptRound(key: r)
@@ -855,18 +900,17 @@ struct AesInstructions {
                 round += 1
             }
 
-            k = load(keys &+ 16 &* rounds)
-            let last = SIMD<U8, 32>.concat(k, k)
+            let last = roundKeyTwo(keys &+ 16 &* rounds)
             let at = input &+ done
             let to = output &+ done
-            let i0 = SIMD<U8, 32>.concat(load(at), load(at &+ 16))
-            let i1 = SIMD<U8, 32>.concat(load(at &+ 32), load(at &+ 32 &+ 16))
-            let i2 = SIMD<U8, 32>.concat(load(at &+ 64), load(at &+ 64 &+ 16))
-            let i3 = SIMD<U8, 32>.concat(load(at &+ 96), load(at &+ 96 &+ 16))
-            let i4 = SIMD<U8, 32>.concat(load(at &+ 128), load(at &+ 128 &+ 16))
-            let i5 = SIMD<U8, 32>.concat(load(at &+ 160), load(at &+ 160 &+ 16))
-            let i6 = SIMD<U8, 32>.concat(load(at &+ 192), load(at &+ 192 &+ 16))
-            let i7 = SIMD<U8, 32>.concat(load(at &+ 224), load(at &+ 224 &+ 16))
+            let i0 = loadTwo(at)
+            let i1 = loadTwo(at &+ 32)
+            let i2 = loadTwo(at &+ 64)
+            let i3 = loadTwo(at &+ 96)
+            let i4 = loadTwo(at &+ 128)
+            let i5 = loadTwo(at &+ 160)
+            let i6 = loadTwo(at &+ 192)
+            let i7 = loadTwo(at &+ 224)
             b0 = b0.aesEncryptLastRound(key: last) ^ i0
             b1 = b1.aesEncryptLastRound(key: last) ^ i1
             b2 = b2.aesEncryptLastRound(key: last) ^ i2
@@ -875,72 +919,27 @@ struct AesInstructions {
             b5 = b5.aesEncryptLastRound(key: last) ^ i5
             b6 = b6.aesEncryptLastRound(key: last) ^ i6
             b7 = b7.aesEncryptLastRound(key: last) ^ i7
-            store(SIMD<U8, 16>.lowHalf(of: b0), to)
-            store(SIMD<U8, 16>.highHalf(of: b0), to &+ 16)
-            store(SIMD<U8, 16>.lowHalf(of: b1), to &+ 32)
-            store(SIMD<U8, 16>.highHalf(of: b1), to &+ 48)
-            store(SIMD<U8, 16>.lowHalf(of: b2), to &+ 64)
-            store(SIMD<U8, 16>.highHalf(of: b2), to &+ 80)
-            store(SIMD<U8, 16>.lowHalf(of: b3), to &+ 96)
-            store(SIMD<U8, 16>.highHalf(of: b3), to &+ 112)
-            store(SIMD<U8, 16>.lowHalf(of: b4), to &+ 128)
-            store(SIMD<U8, 16>.highHalf(of: b4), to &+ 144)
-            store(SIMD<U8, 16>.lowHalf(of: b5), to &+ 160)
-            store(SIMD<U8, 16>.highHalf(of: b5), to &+ 176)
-            store(SIMD<U8, 16>.lowHalf(of: b6), to &+ 192)
-            store(SIMD<U8, 16>.highHalf(of: b6), to &+ 208)
-            store(SIMD<U8, 16>.lowHalf(of: b7), to &+ 224)
-            store(SIMD<U8, 16>.highHalf(of: b7), to &+ 240)
+            storeTwo(b0, to)
+            storeTwo(b1, to &+ 32)
+            storeTwo(b2, to &+ 64)
+            storeTwo(b3, to &+ 96)
+            storeTwo(b4, to &+ 128)
+            storeTwo(b5, to &+ 160)
+            storeTwo(b6, to &+ 192)
+            storeTwo(b7, to &+ 224)
             if mode != counting {
-                var x = SIMD<U64, 4>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 4>.concat(total, zero)
-                var p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h), load(h &+ 16)))
-                var q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                var low = x.carrylessMultiplyLow(p)
-                var high = x.carrylessMultiplyHigh(p)
-                var middle = x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i1 : b1).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 32), load(h &+ 32 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i2 : b2).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 64), load(h &+ 64 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i3 : b3).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 96), load(h &+ 96 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i4 : b4).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 128), load(h &+ 128 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i5 : b5).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 160), load(h &+ 160 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i6 : b6).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 192), load(h &+ 192 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 4>.reinterpreting((opens ? i7 : b7).swizzled(reverse))
-                p = SIMD<U64, 4>.reinterpreting(SIMD<U8, 32>.concat(load(h &+ 224), load(h &+ 224 &+ 16)))
-                q = p.swizzled(SIMD<U8, 4>([1, 0, 3, 2]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                total = reduce(SIMD<U64, 2>.lowHalf(of: low) ^ SIMD<U64, 2>.highHalf(of: low), SIMD<U64, 2>.lowHalf(of: middle) ^ SIMD<U64, 2>.highHalf(of: middle), SIMD<U64, 2>.lowHalf(of: high) ^ SIMD<U64, 2>.highHalf(of: high))
+                var low = SIMD<U64, 4>()
+                var middle = SIMD<U64, 4>()
+                var high = SIMD<U64, 4>()
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 4>.concat(total, zero), h, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i1 : b1).swizzled(reverse)), h &+ 32, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i2 : b2).swizzled(reverse)), h &+ 64, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i3 : b3).swizzled(reverse)), h &+ 96, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i4 : b4).swizzled(reverse)), h &+ 128, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i5 : b5).swizzled(reverse)), h &+ 160, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i6 : b6).swizzled(reverse)), h &+ 192, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i7 : b7).swizzled(reverse)), h &+ 224, &low, &middle, &high)
+                total = reduce(folded(low), folded(middle), folded(high))
             }
 
             done = done &+ 256
@@ -967,8 +966,7 @@ struct AesInstructions {
         var total = sum
         var done = 0
         while count &- done >= 512 {
-            var k = load(keys)
-            let first = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(k, k), SIMD<U8, 32>.concat(k, k))
+            let first = roundKeyFour(keys)
             var b0 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
             next = next &+ step
             var b1 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
@@ -987,8 +985,7 @@ struct AesInstructions {
             next = next &+ step
             var round = 1
             while round < rounds {
-                k = load(keys &+ 16 &* round)
-                let r = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(k, k), SIMD<U8, 32>.concat(k, k))
+                let r = roundKeyFour(keys &+ 16 &* round)
                 b0 = b0.aesEncryptRound(key: r)
                 b1 = b1.aesEncryptRound(key: r)
                 b2 = b2.aesEncryptRound(key: r)
@@ -1000,18 +997,17 @@ struct AesInstructions {
                 round += 1
             }
 
-            k = load(keys &+ 16 &* rounds)
-            let last = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(k, k), SIMD<U8, 32>.concat(k, k))
+            let last = roundKeyFour(keys &+ 16 &* rounds)
             let at = input &+ done
             let to = output &+ done
-            let i0 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at), load(at &+ 16)), SIMD<U8, 32>.concat(load(at &+ 32), load(at &+ 48)))
-            let i1 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 64), load(at &+ 64 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 64 &+ 32), load(at &+ 64 &+ 48)))
-            let i2 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 128), load(at &+ 128 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 128 &+ 32), load(at &+ 128 &+ 48)))
-            let i3 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 192), load(at &+ 192 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 192 &+ 32), load(at &+ 192 &+ 48)))
-            let i4 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 256), load(at &+ 256 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 256 &+ 32), load(at &+ 256 &+ 48)))
-            let i5 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 320), load(at &+ 320 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 320 &+ 32), load(at &+ 320 &+ 48)))
-            let i6 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 384), load(at &+ 384 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 384 &+ 32), load(at &+ 384 &+ 48)))
-            let i7 = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(at &+ 448), load(at &+ 448 &+ 16)), SIMD<U8, 32>.concat(load(at &+ 448 &+ 32), load(at &+ 448 &+ 48)))
+            let i0 = loadFour(at)
+            let i1 = loadFour(at &+ 64)
+            let i2 = loadFour(at &+ 128)
+            let i3 = loadFour(at &+ 192)
+            let i4 = loadFour(at &+ 256)
+            let i5 = loadFour(at &+ 320)
+            let i6 = loadFour(at &+ 384)
+            let i7 = loadFour(at &+ 448)
             b0 = b0.aesEncryptLastRound(key: last) ^ i0
             b1 = b1.aesEncryptLastRound(key: last) ^ i1
             b2 = b2.aesEncryptLastRound(key: last) ^ i2
@@ -1020,88 +1016,27 @@ struct AesInstructions {
             b5 = b5.aesEncryptLastRound(key: last) ^ i5
             b6 = b6.aesEncryptLastRound(key: last) ^ i6
             b7 = b7.aesEncryptLastRound(key: last) ^ i7
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b0)), to)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b0)), to &+ 16)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b0)), to &+ 32)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b0)), to &+ 48)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b1)), to &+ 64)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b1)), to &+ 80)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b1)), to &+ 96)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b1)), to &+ 112)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b2)), to &+ 128)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b2)), to &+ 144)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b2)), to &+ 160)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b2)), to &+ 176)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b3)), to &+ 192)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b3)), to &+ 208)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b3)), to &+ 224)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b3)), to &+ 240)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b4)), to &+ 256)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b4)), to &+ 272)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b4)), to &+ 288)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b4)), to &+ 304)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b5)), to &+ 320)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b5)), to &+ 336)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b5)), to &+ 352)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b5)), to &+ 368)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b6)), to &+ 384)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b6)), to &+ 400)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b6)), to &+ 416)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b6)), to &+ 432)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.lowHalf(of: b7)), to &+ 448)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.lowHalf(of: b7)), to &+ 464)
-            store(SIMD<U8, 16>.lowHalf(of: SIMD<U8, 32>.highHalf(of: b7)), to &+ 480)
-            store(SIMD<U8, 16>.highHalf(of: SIMD<U8, 32>.highHalf(of: b7)), to &+ 496)
+            storeFour(b0, to)
+            storeFour(b1, to &+ 64)
+            storeFour(b2, to &+ 128)
+            storeFour(b3, to &+ 192)
+            storeFour(b4, to &+ 256)
+            storeFour(b5, to &+ 320)
+            storeFour(b6, to &+ 384)
+            storeFour(b7, to &+ 448)
             if mode != counting {
-                var x = SIMD<U64, 8>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 8>.concat(SIMD<U64, 4>.concat(total, zero), SIMD<U64, 4>.concat(zero, zero))
-                var p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h), load(h &+ 16)), SIMD<U8, 32>.concat(load(h &+ 32), load(h &+ 48))))
-                var q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                var low = x.carrylessMultiplyLow(p)
-                var high = x.carrylessMultiplyHigh(p)
-                var middle = x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i1 : b1).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 64), load(h &+ 64 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 64 &+ 32), load(h &+ 64 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i2 : b2).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 128), load(h &+ 128 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 128 &+ 32), load(h &+ 128 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i3 : b3).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 192), load(h &+ 192 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 192 &+ 32), load(h &+ 192 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i4 : b4).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 256), load(h &+ 256 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 256 &+ 32), load(h &+ 256 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i5 : b5).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 320), load(h &+ 320 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 320 &+ 32), load(h &+ 320 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i6 : b6).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 384), load(h &+ 384 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 384 &+ 32), load(h &+ 384 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                x = SIMD<U64, 8>.reinterpreting((opens ? i7 : b7).swizzled(reverse))
-                p = SIMD<U64, 8>.reinterpreting(SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(load(h &+ 448), load(h &+ 448 &+ 16)), SIMD<U8, 32>.concat(load(h &+ 448 &+ 32), load(h &+ 448 &+ 48))))
-                q = p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6]))
-                low = low ^ x.carrylessMultiplyLow(p)
-                high = high ^ x.carrylessMultiplyHigh(p)
-                middle = middle ^ x.carrylessMultiplyLow(q) ^ x.carrylessMultiplyHigh(q)
-                total = reduce(SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.lowHalf(of: low)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.lowHalf(of: low)) ^ SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.highHalf(of: low)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.highHalf(of: low)), SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.lowHalf(of: middle)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.lowHalf(of: middle)) ^ SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.highHalf(of: middle)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.highHalf(of: middle)), SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.lowHalf(of: high)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.lowHalf(of: high)) ^ SIMD<U64, 2>.lowHalf(of: SIMD<U64, 4>.highHalf(of: high)) ^ SIMD<U64, 2>.highHalf(of: SIMD<U64, 4>.highHalf(of: high)))
+                var low = SIMD<U64, 8>()
+                var middle = SIMD<U64, 8>()
+                var high = SIMD<U64, 8>()
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 8>.concat(SIMD<U64, 4>.concat(total, zero), SIMD<U64, 4>()), h, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i1 : b1).swizzled(reverse)), h &+ 64, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i2 : b2).swizzled(reverse)), h &+ 128, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i3 : b3).swizzled(reverse)), h &+ 192, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i4 : b4).swizzled(reverse)), h &+ 256, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i5 : b5).swizzled(reverse)), h &+ 320, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i6 : b6).swizzled(reverse)), h &+ 384, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i7 : b7).swizzled(reverse)), h &+ 448, &low, &middle, &high)
+                total = reduce(folded(low), folded(middle), folded(high))
             }
 
             done = done &+ 512
@@ -1157,7 +1092,7 @@ struct AesInstructions {
     /// The parts of a product, by H to some power and the same with its
     /// halves swapped, added to those of others.
     @inline(always)
-    static fn accumulate(_ x: SIMD<U64, 2>, _ power: SIMD<U64, 2>, _ swapped: SIMD<U64, 2>, _ low: inout SIMD<U64, 2>, _ middle: inout SIMD<U64, 2>, _ high: inout SIMD<U64, 2>) {
+    static fn accumulate<N: Int>(_ x: SIMD<U64, N>, _ power: SIMD<U64, N>, _ swapped: SIMD<U64, N>, _ low: inout SIMD<U64, N>, _ middle: inout SIMD<U64, N>, _ high: inout SIMD<U64, N>) {
         low = low ^ x.carrylessMultiplyLow(power)
         high = high ^ x.carrylessMultiplyHigh(power)
         middle = middle ^ x.carrylessMultiplyLow(swapped) ^ x.carrylessMultiplyHigh(swapped)

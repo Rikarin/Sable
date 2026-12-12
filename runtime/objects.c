@@ -82,7 +82,13 @@ enum {
     SABLE_TYPE_BOOL = 64,        // a Bool: an enum of it and empty cases takes its spare values, 2 on
     SABLE_TYPE_STRUCTURAL = 256, // a structural union, 'A | B': its arguments its cases' types, by name
     SABLE_TYPE_CHAR = 128,       // a Char: an enum of it and empty cases takes the values past U+10FFFF
+    SABLE_TYPE_SPARE_TAG = 512,  // an enum whose tag, at its start, has values to spare: an enum of it and
+                                 // empty cases takes them, from the first, which the flags hold from bit 32
+    SABLE_TYPE_WIDE_TAG = 1024,  // with SABLE_TYPE_SPARE_TAG: the tag is four bytes, not one
 };
+
+// The first value a tag with SABLE_TYPE_SPARE_TAG never takes.
+#define SABLE_TYPE_SPARE_SHIFT 32
 
 // A stored field: where it is in an instance, and what it holds. The names
 // are null in a program built with --deny-reflection. An enum's are its

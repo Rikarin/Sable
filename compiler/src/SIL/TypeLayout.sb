@@ -35,9 +35,14 @@ import Sable.Concurrency
 /// nothing — is the reference itself, null for none. One case holding a
 /// Bool or a Char and the rest nothing is that scalar, each other case one
 /// of the values it never takes (its niche): 'Bool?' is a byte with none 2,
-/// 'Char?' four bytes with none U+110000. Anything else is a tag — a byte,
-/// unless there are more than 256 cases — and room for the largest payload,
-/// in units of the most aligned one, after the tag.
+/// 'Char?' four bytes with none U+110000. One case holding an enum whose tag
+/// has values to spare (spareTag) and the rest nothing is that enum, each
+/// other case one of the values its tag never takes, as Swift lays out an
+/// optional of an enum (#851): 'Outcome<Int, any Error>?' is the union's 16
+/// bytes with none its tag's 2, 'U??' none 3 and '.Some(none)' 2. Anything
+/// else is a tag — a byte, unless there are more than 256 cases — and room
+/// for the largest payload, in units of the most aligned one, after the
+/// tag.
 public struct TypeLayout {
     /// How an aggregate is laid out: for each part, its offset in bytes; its
     /// size, a multiple of its alignment; its alignment; and whether it needs
@@ -187,6 +192,10 @@ public struct TypeLayout {
                 return niche.bytes
             }
 
+            if let niche = TypeLayout.tagNiche(enumType) {
+                return TypeLayout.size(niche.payload)
+            }
+
             return TypeLayout.taggedSize(enumType)
         }
 
@@ -282,6 +291,10 @@ public struct TypeLayout {
 
             if let niche = TypeLayout.niche(enumType) {
                 return niche.bytes
+            }
+
+            if let niche = TypeLayout.tagNiche(enumType) {
+                return TypeLayout.align(niche.payload)
             }
 
             return (TypeLayout.area(enumType).unit).max(other: TypeLayout.tagBytes(enumType))
@@ -485,6 +498,55 @@ public struct TypeLayout {
         return none
     }
 
+    /// An enum held in the spare values of its one payload's tag
+    /// (spareTag): one case holding an enum, the rest nothing, as many as
+    /// the tag has values to spare. The enum is its payload, at its start;
+    /// 'bytes' is the tag's, 'spare' its first value no payload takes.
+    public static fn tagNiche(_ type: EnumType) -> NicheLayout? {
+        var payloads = 0
+        var withPayload = 0
+        for (i, c) in type.cases.enumerated() {
+            if c.payload != none {
+                payloads += 1
+                withPayload = i
+            }
+        }
+
+        guard payloads == 1, let inner = type.cases[withPayload].payload as? EnumType, let tag = TypeLayout.spareTag(inner) else {
+            return none
+        }
+
+        if tag.first + type.cases.count - 1 > TypeLayout.tagLimit(tag.bytes) {
+            return none
+        }
+
+        return NicheLayout(withPayload, inner, tag.bytes, tag.first)
+    }
+
+    /// The tag a value of an enum starts with, where it has values to
+    /// spare: its bytes, and the first value no value of the enum has. A
+    /// tagged enum's tag past its cases; one held in such a tag (tagNiche),
+    /// past the values its own cases take. None for an enum laid out at
+    /// run time, whose metadata says (MetadataFlags.spareTag), and for one
+    /// in a reference or a scalar.
+    public static fn spareTag(_ type: EnumType) -> (bytes: Int, first: Int)? {
+        if type.cases.isEmpty || SilType.isIndirect(type) || TypeLayout.isNullable(type) || TypeLayout.niche(type) != none {
+            return none
+        }
+
+        if let niche = TypeLayout.tagNiche(type) {
+            let first = niche.spare + type.cases.count - 1
+            return first < TypeLayout.tagLimit(niche.bytes) ? (bytes: niche.bytes, first: first) : none
+        }
+
+        let bytes = TypeLayout.tagBytes(type)
+        return type.cases.count < TypeLayout.tagLimit(bytes) ? (bytes: bytes, first: type.cases.count) : none
+    }
+
+    /// The values a tag of so many bytes holds, as far as the spare ones go:
+    /// a byte's 256; four bytes', those a signed word reads as positive.
+    public static fn tagLimit(_ bytes: Int) -> Int => bytes == 1 ? 256 : 0x7FFFFFFF
+
     /// A tagged enum's tag: a byte, or four for more than 256 cases.
     public static fn tagBytes(_ type: EnumType) -> Int => type.cases.count <= 256 ? 1 : 4
 
@@ -521,9 +583,13 @@ public struct TypeLayout {
     }
 
     /// Where a case's payload is in a value of the enum: at the start when
-    /// the enum is the payload itself (a nullable reference, a niche), else
-    /// after the tag.
-    public static fn payloadOffset(_ type: EnumType) -> Int => TypeLayout.isNullable(type) || TypeLayout.niche(type) != none ? 0 : TypeLayout.areaOffset(type)
+    /// the enum is the payload itself (a nullable reference, a niche, a
+    /// tag's spare values), else after the tag.
+    public static fn payloadOffset(_ type: EnumType) -> Int => TypeLayout.isTagged(type) ? TypeLayout.areaOffset(type) : 0
+
+    /// Whether the enum is laid out as a tag and a payload area after it:
+    /// neither a reference, nor a scalar's niche, nor its payload's tag's.
+    public static fn isTagged(_ type: EnumType) -> Bool => !TypeLayout.isNullable(type) && TypeLayout.niche(type) == none && TypeLayout.tagNiche(type) == none
 
     public static fn taggedSize(_ type: EnumType) -> Int {
         let area = TypeLayout.area(type)

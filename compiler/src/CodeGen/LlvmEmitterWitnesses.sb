@@ -141,6 +141,11 @@ extension LlvmEmitter {
                 return LlvmEmitter.nicheType(niche)
             }
 
+            // In its payload's tag's spare values: the payload's own type.
+            if let niche = LlvmEmitter.tagNiche(enumType) {
+                return LlvmEmitter.type(niche.payload)
+            }
+
             let area = LlvmEmitter.area(enumType)
             return area.count > 0
                 ? "{ \(LlvmEmitter.tagType(enumType)), [\(area.count) x i\(area.unit * 8)] }"
@@ -271,7 +276,12 @@ extension LlvmEmitter {
 
     static fn niche(_ type: EnumType) -> TypeLayout.NicheLayout? => TypeLayout.niche(type)
 
-    /// The integer type a niche-held enum is.
+    static fn tagNiche(_ type: EnumType) -> TypeLayout.NicheLayout? => TypeLayout.tagNiche(type)
+
+    /// Whether the enum is a tag and a payload area after it.
+    static fn isTagged(_ type: EnumType) -> Bool => TypeLayout.isTagged(type)
+
+    /// The integer type a niche-held enum is, or the tag whose spare values hold one.
     static fn nicheType(_ niche: TypeLayout.NicheLayout) -> String => "i\(niche.bytes * 8)"
 
     /// A tagged enum's tag: a byte, or four for more than 256 cases.
@@ -653,6 +663,14 @@ extension LlvmEmitter {
             }
 
             body.append("  ret void\n")
+        } else if let enumType = type as? EnumType, let niche = LlvmEmitter.tagNiche(enumType) {
+            // In its payload's tag's spare values: the payload, where a value the payload takes is.
+            let tagType = LlvmEmitter.nicheType(niche)
+            body.append("  %tag = load \(tagType), ptr %v\n  %present = icmp ult \(tagType) %tag, \(niche.spare)\n  br i1 %present, label %some, label %done\n")
+            body.append("some:\n")
+            part(body, niche.payload, "%v")
+            body.append("  ret void\n")
+            body.append("done:\n  ret void\n")
         } else if let enumType = type as? EnumType {
             // By case: the payload of each that holds references, where it is.
             let tagType = LlvmEmitter.tagType(enumType)
@@ -748,6 +766,14 @@ extension LlvmEmitter {
             // A slice: the buffer it shares.
             parts(slice.parts.elements, LlvmEmitter.layoutOf(slice.parts).slots)
             body.append("  ret void\n")
+        } else if let enumType = type as? EnumType, let niche = LlvmEmitter.tagNiche(enumType) {
+            // In its payload's tag's spare values: the payload, where its tag is one the payload takes.
+            let tag = fresh()
+            let present = fresh()
+            body.append("  \(tag) = extractvalue \(llvmType) %v, 0\n  \(present) = icmp ult \(LlvmEmitter.nicheType(niche)) \(tag), \(niche.spare)\n")
+            body.append("  br i1 \(present), label %some, label %done\nsome:\n")
+            ownership(body, "  ", what, niche.payload, "%v")
+            body.append("  ret void\ndone:\n  ret void\n")
         } else if let enumType = type as? EnumType {
             // By case: each payload that holds references is unpacked and handled.
             let slot = fresh()

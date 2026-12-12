@@ -246,6 +246,11 @@ CLASS, STRUCT, ENUM, UNION, OPTIONAL, TUPLE, FUNCTION, ARRAY, SLICE, EXISTENTIAL
 
 FIELD_TYPES, NULLABLE, BOOL_NICHE, CHAR_NICHE = 16, 32, 64, 128
 
+# An enum whose tag has values to spare: an enum of it and empty cases takes
+# them (#851), from the first, which the flags hold from bit 32 on; the tag a
+# byte, or four with WIDE_TAG.
+SPARE_TAG, WIDE_TAG, SPARE_SHIFT = 512, 1024, 32
+
 
 def _ref(field_address, bits):
     """A record's pointer to data (SableRef, runtime/objects.c), read: the distance from its field, as an ELF program keeps it; 0 for none."""
@@ -314,6 +319,10 @@ class TypeInfo(object):
                 return ("niche", some, 2, 1), 0
             if payload.flags & CHAR_NICHE:
                 return ("niche", some, 0x110000, 4), 0
+            if payload.flags & SPARE_TAG:
+                first, tag = payload.flags >> SPARE_SHIFT, 4 if payload.flags & WIDE_TAG else 1
+                if first + len(parts) - 1 <= (256 if tag == 1 else 0x7FFFFFFF):
+                    return ("niche", some, first, tag), 0
         tag = 1 if len(parts) <= 256 else 4
         unit = max([1] + [parts[i].alignment for i in held])
         if all(parts[i].size == 0 for i in held):

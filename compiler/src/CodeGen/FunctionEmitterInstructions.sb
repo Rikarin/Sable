@@ -804,7 +804,7 @@ extension FunctionEmitter {
 
         // A nullable reference and a niche are their payload; a tagged enum has it past the tag, or where its metadata says.
         if let payloadAddress = instruction as? EnumPayloadAddrInst {
-            names[payloadAddress] = LlvmEmitter.isNullable(payloadAddress.enumType) || LlvmEmitter.niche(payloadAddress.enumType) != none
+            names[payloadAddress] = !SilType.isIndirect(payloadAddress.enumType) && !LlvmEmitter.isTagged(payloadAddress.enumType)
                 ? name(payloadAddress.address)
                 : enumPayloadAt(name(payloadAddress.address), payloadAddress.enumType)
             return
@@ -837,6 +837,20 @@ extension FunctionEmitter {
                 }
             } else {
                 names[nicheInst] = "\(niche.valueOf(nicheInst.enumType, nicheInst.caseIndex))"
+            }
+
+            return
+        }
+
+        // In its payload's tag's spare values: the payload, or a value
+        // whose tag is the case's spare value.
+        if let nicheInst = instruction as? EnumInst, let niche = LlvmEmitter.tagNiche(nicheInst.enumType) {
+            if let payload = nicheInst.payload {
+                names[nicheInst] = name(payload)
+            } else {
+                let made = fresh()
+                names[nicheInst] = made
+                line("\(made) = insertvalue \(LlvmEmitter.type(nicheInst.enumType)) zeroinitializer, \(LlvmEmitter.nicheType(niche)) \(niche.valueOf(nicheInst.enumType, nicheInst.caseIndex)), 0")
             }
 
             return
@@ -1427,6 +1441,10 @@ extension FunctionEmitter {
 
         if SilType.isIndirect(made.type) {
             line("call void @sable_enum_inject(ptr \(buffer), i64 \(made.caseIndex), ptr \(opaqueMetadata(made.type)))")
+        } else if let niche = LlvmEmitter.tagNiche(made.enumType) {
+            if made.caseIndex != niche.someIndex {
+                line("store \(LlvmEmitter.nicheType(niche)) \(niche.valueOf(made.enumType, made.caseIndex)), ptr \(buffer)")
+            }
         } else {
             line("store \(LlvmEmitter.tagType(made.enumType)) \(made.caseIndex), ptr \(buffer)")
         }
@@ -1436,6 +1454,10 @@ extension FunctionEmitter {
     /// metadata says, for one laid out at run time; past the tag, for
     /// one holding an inline array, which is always tagged.
     fn enumPayloadAt(_ value: String, _ enumType: EnumType) -> String {
+        if !SilType.isIndirect(enumType) && LlvmEmitter.tagNiche(enumType) != none {
+            return value
+        }
+
         let at = fresh()
         line(SilType.isIndirect(enumType)
             ? "\(at) = call ptr @sable_enum_payload(ptr \(value), ptr \(opaqueMetadata(enumType)))"
@@ -1466,6 +1488,25 @@ extension FunctionEmitter {
         let tag = fresh()
         if SilType.isIndirect(enumType) {
             line("\(tag) = call i64 @sable_enum_tag(ptr \(value), ptr \(opaqueMetadata(enumType)))")
+        } else if let niche = LlvmEmitter.tagNiche(enumType) {
+            // In its payload's tag's spare values: the payload's case below
+            // them, each spare value its case.
+            let stored = fresh()
+            line("\(stored) = load \(LlvmEmitter.nicheType(niche)), ptr \(value)")
+            var chosen = "\(niche.someIndex)"
+            for caseIndex in 0..<enumType.cases.count {
+                if caseIndex == niche.someIndex {
+                    continue
+                }
+
+                let isCase = fresh()
+                let picked = fresh()
+                line("\(isCase) = icmp eq \(LlvmEmitter.nicheType(niche)) \(stored), \(niche.valueOf(enumType, caseIndex))")
+                line("\(picked) = select i1 \(isCase), i64 \(caseIndex), i64 \(chosen)")
+                chosen = picked
+            }
+
+            line("\(tag) = add i64 \(chosen), 0")
         } else {
             let stored = fresh()
             line("\(stored) = load \(LlvmEmitter.tagType(enumType)), ptr \(value)\(LlvmEmitter.tagRange(enumType))")
@@ -1716,7 +1757,15 @@ extension FunctionEmitter {
         }
 
         if let niche = LlvmEmitter.niche(enumType) {
-            switchNiche(switchEnum, niche)
+            switchNiche(switchEnum, niche, value)
+            return
+        }
+
+        // In its payload's tag's spare values: the tag the value starts with.
+        if let niche = LlvmEmitter.tagNiche(enumType) {
+            let tag = fresh()
+            line("\(tag) = extractvalue \(type) \(value), 0")
+            switchNiche(switchEnum, niche, tag)
             return
         }
 
@@ -1776,12 +1825,15 @@ extension FunctionEmitter {
         line("switch \(tagType) \(tag), label %\(fallback) [ \(arms.joined(separator: " ")) ]")
     }
 
-    /// A switch on an enum in a scalar's niche: a value the payload can
-    /// take is the payload's case, unpacked on an edge of its own; each
-    /// spare value is its case.
-    fn switchNiche(_ switchEnum: SwitchEnumInst, _ niche: TypeLayout.NicheLayout) {
+    /// A switch on an enum in a scalar's niche, or in its payload's tag's
+    /// (TypeLayout.tagNiche): a value the payload can take is the
+    /// payload's case, unpacked on an edge of its own — the value itself,
+    /// for a tag's; each spare value is its case. 'scalar' is the scalar,
+    /// or the tag.
+    fn switchNiche(_ switchEnum: SwitchEnumInst, _ niche: TypeLayout.NicheLayout, _ scalar: String) {
         let enumType = switchEnum.value.type as! EnumType
         let value = name(switchEnum.value)
+        let inTag = LlvmEmitter.niche(enumType) == none
 
         var fallback: String
         if let defaultBlock = switchEnum.defaultTarget {
@@ -1804,19 +1856,25 @@ extension FunctionEmitter {
             let unpacked = fresh()
             extra.append(edge)
             extra.append(":\n")
-            extra.append(niche.payload == .bool ? "  \(unpacked) = trunc i8 \(value) to i1\n" : "  \(unpacked) = add i32 \(value), 0\n")
+            if !inTag {
+                extra.append(niche.payload == .bool ? "  \(unpacked) = trunc i8 \(value) to i1\n" : "  \(unpacked) = add i32 \(value), 0\n")
+            }
+
             extra.append("  br label %\(labels[target]!)\n")
-            addIncoming(target.arguments[0], unpacked, edge)
+            if !target.arguments.isEmpty {
+                addIncoming(target.arguments[0], inTag ? value : unpacked, edge)
+            }
+
             payloadTarget = edge
         }
 
         let spare = newLabel("spare")
         let isPayload = fresh()
-        line("\(isPayload) = icmp ult \(LlvmEmitter.nicheType(niche)) \(value), \(niche.spare)")
+        line("\(isPayload) = icmp ult \(LlvmEmitter.nicheType(niche)) \(scalar), \(niche.spare)")
         line("br i1 \(isPayload), label %\(payloadTarget), label %\(spare)")
         extra.append(spare)
         extra.append(":\n")
-        extra.append("  switch \(LlvmEmitter.nicheType(niche)) \(value), label %\(fallback) [ \(arms.joined(separator: " ")) ]\n")
+        extra.append("  switch \(LlvmEmitter.nicheType(niche)) \(scalar), label %\(fallback) [ \(arms.joined(separator: " ")) ]\n")
     }
 
     /// What a call calls, and with what: a function as it is; a closure

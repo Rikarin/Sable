@@ -797,8 +797,13 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
 }
 
 // A run of another array's elements added at the end, each copied, grown as
-// sable_array_append_all grows an array. The run is never its own: an array
-// that is sliced never grows (StackHeaders.findArrays).
+// sable_array_append_all grows an array. The run is never its own: one that
+// is sliced and grows is moved to the heap before it grows while a slice
+// holds it (StackHeaders.findArrays). Leaving the frame's room, it is grown
+// from what it holds, as an array of the heap holding as many, its capacity
+// its count, would be: not by half the room again, which an array of the
+// heap never had (19 Ints appended to '[]' took 24, not 19), as
+// sable_frame_array_grow does for one element (#807).
 void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
     if (count == 0) {
         return;
@@ -807,7 +812,8 @@ void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, 
     int64_t size = type->element_size;
     SableArray *array = *slot;
     if (array->count + count > array->capacity) {
-        int64_t wanted = array->capacity + array->capacity / 2;
+        int64_t held = array == frame && frame->elements == room ? array->count : array->capacity;
+        int64_t wanted = held + held / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
         frame_array_resize(slot, type, frame, room, wanted < 4 ? 4 : wanted);
         array = *slot;

@@ -615,6 +615,11 @@ extension FunctionEmitter {
             // not, grown, the first time into an array of the heap that the
             // slot then holds, whose header is the frame's in layout.
             if let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+                // Held by a slice or a copy: moved to the heap first, so that they see no change.
+                if frameArrays.held.contains(growing) {
+                    unshareFrameArray(growing, operands[0])
+                }
+
                 let element = (growing.type as! ArrayType).element
                 let array = fresh()
                 let countField = fresh()
@@ -1211,7 +1216,14 @@ extension FunctionEmitter {
         // runtime's, given its slot, the array in the frame and its room
         // there, as an append that grows it is; the slot holds the frame's
         // array or the heap's it moved to, the same in layout.
-        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all" || name == "array_remove_last" || name == "array_clear", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+            // Held by a slice or a copy: moved to the heap first, so that
+            // they see no change, and a run appended from one of them is
+            // never the array's own.
+            if frameArrays.held.contains(growing) {
+                unshareFrameArray(growing, operands[0])
+            }
+
             let element = (growing.type as! ArrayType).element
             let metadata = arrayMetadataOf(ArrayType(element))
             if name == "array_truncate" {
@@ -1219,6 +1231,37 @@ extension FunctionEmitter {
                 line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
                 siteForRuntime()
                 line("call void @sable_frame_array_truncate(ptr \(array), ptr \(metadata), i64 \(operands[1]))")
+                return true
+            }
+
+            // Emptied: cut short to none, its room kept, in the frame or out of it.
+            if name == "array_clear" {
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                siteForRuntime()
+                line("call void @sable_frame_array_truncate(ptr \(array), ptr \(metadata), i64 0)")
+                return true
+            }
+
+            // Its last element taken out where it is, its count one less;
+            // an empty one traps, as the runtime's removeLast does.
+            if name == "array_remove_last" {
+                let array = fresh()
+                let countField = fresh()
+                let count = fresh()
+                let empty = fresh()
+                let lowered = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+                line("\(count) = load i64, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                line("\(empty) = icmp slt i64 \(count), 1")
+                trapIf(empty, "removeLast of an empty array")
+                line("\(lowered) = sub nsw i64 \(count), 1")
+                line("store i64 \(lowered), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                let elements = frameElements(growing, array)
+                let at = fresh()
+                line("\(at) = \(elementAt(element, elements, lowered))")
+                line("\(result()) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
                 return true
             }
 

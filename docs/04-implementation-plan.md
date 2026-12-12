@@ -926,16 +926,28 @@ so that a slice reads them after the array is let go of; a write while a
 slice holds it first moves it to an array of the heap
 (`sable_frame_array_copy`), which the slot holds from then on as any
 array, retained by the slices made of it, so that the slices see the
-elements as they were. One sliced that also grows or is emptied, changed
-while a loop goes over it, handed to a callee that may keep or write it,
-or built with debug information keeps the runtime's header, as
-does one handed to the runtime other than to read, write, slice or grow
-it as above: `array_address`, `array_append_holes`, `array_append_raw`,
-`array_append_repeating`, `array_append_utf8`, `array_capacity`,
-`array_clear`, `array_get_in_bounds`, `array_lend_range`,
-`array_mismatch`, `array_of_slice`, `array_of_slice_take`,
-`array_remove_last`, `array_return_range`, `array_rotate`,
-`array_shares`, `array_store_slice`, `array_take` and `array_unshare`. One
+elements as they were. Sliced and grown, it is held so too, and sliced
+and emptied (`= []`), its slices keep its elements; so is one copied out of its slot (a loop's copy of what it goes over,
+changed as it goes), the copy counted in the frame's header as a slice
+is: a write or a growth while a slice or a copy holds it moves it to the
+heap first, so that they see none, and one held that is written or
+copied and appended to checks its room at each append, as one appended to
+in a loop does, since the slot may hold the heap's array by then (#626).
+Compared (`array_mismatch`, `==`) or asked whether it shares another's
+elements (`array_shares`), it is lent: those read the count and the
+elements' address of the header written in the frame. Its last element
+taken out (`removeLast`, `array_remove_last`) or emptied (`clear`,
+`array_clear`), it grows as one cut short does: the element is moved out
+where it is and the count lowered, or the count set to none, its room
+kept. One held that
+grows and is emptied, handed to a callee that may keep or write it, or
+built with debug information keeps the runtime's header, as does one
+handed to the runtime other than to read, write, slice, compare or grow
+it as above (`array_get_in_bounds` is an `array_get`, lowered so): `array_address`,
+`array_append_holes`, `array_append_raw`, `array_append_repeating`,
+`array_append_utf8`, `array_capacity`, `array_lend_range`,
+`array_of_slice`, `array_of_slice_take`, `array_return_range`,
+`array_rotate`, `array_store_slice`, `array_take` and `array_unshare`. One
 appended to a counted number of times that also keeps its header is still
 given room in the frame for the appends (`StackHeaders.Room`), its
 capacity theirs too, and appends there, inline. Kept on the heap, a slice

@@ -797,8 +797,9 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
 }
 
 // A run of another array's elements added at the end, each copied, grown as
-// sable_array_append_all grows an array. The run is never its own: an array
-// that is sliced never grows (StackHeaders.findArrays).
+// sable_array_append_all grows an array. The run is never its own: one that
+// is sliced and grows is moved to the heap before it grows while a slice
+// holds it (StackHeaders.findArrays).
 void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
     if (count == 0) {
         return;

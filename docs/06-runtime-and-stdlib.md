@@ -2609,7 +2609,10 @@ two agree by construction. The rest move lanes (`swizzled`, `concat`,
 give a mask as bits (`mask.bits`, x86's movemask, with `firstTrue`,
 `lastTrue` and `trueCount` over them),
 look bytes up in a table of them (`table.lookup(indices)`, NEON's tbl;
-where `Platform.hasByteLookup` is false, a lane at a time),
+on x86-64 SSSE3's pshufb, sixteen entries a shuffle and a register of
+indices at a time, in a function compiled for it — the AVX2 and AVX-512
+builds, and one using the processor's instructions; elsewhere, where
+`Platform.hasByteLookup` is false, a lane at a time),
 add neighbouring lanes' products into lanes twice as wide
 (`multiplyAddAdjacent`: I16 by I16 to I32, wrapping, x86's pmaddwd; U8 by
 I8 to I16, saturating, pmaddubsw, which the baseline has not and the builds

@@ -2252,6 +2252,80 @@ What would make it faster still, and was not done:
 Not measured: Linux and macOS; a quiet machine (the runs moved by 20–40%
 between one another); the C# compiler, deleted.
 
+### Against the C#'s figure (#861)
+
+What #706 left, timed in more parts (12 Dec 2026, warm checks of a copy of
+`compiler/` at b88e52f0 with its own copy of the repository, the machine at
+94–100% load from other agents' builds; processor seconds unless said):
+`bind: bodies` 38–46; `sil checks` 93–106, of which `sil: roots` 41–45
+(5.5 wall on `-j` threads, 23 on one: the shared module's counts are
+atomic), computing the constants 11–16, lowering the functions 23, lowering
+the instances and what they reach 13; `lints` 19–22, of which
+`redundant_types` 9–11. A sampling profile of a release build names only
+the PDB's public functions, too few to say more; these parts were timed by
+`phaseStart`/`phaseEnd` put in for the purpose and taken out.
+
+Three things were cheap:
+
+- **`redundant_types` parsed the whole file for each attempt** (721 in a
+  check of `compiler/`, 3.3 s): the deletions are now one change of the
+  text, from the first to the end of the last, parsed from the file's own
+  parse (`ParsedFile.withChange`), which gives the tree a full parse does;
+  1.8 s. A speculative model no longer checks the file's `@test` functions
+  and binds their arguments again for each attempt.
+- **`unused_import` walked up from each token of the file** to see whether
+  it was in an import line; those lines are the unit's own, before its
+  members, and their tokens are now skipped by place: 2.5–2.9 s to 1.6–1.8.
+- **Computing the constants went through every instruction of every lowered
+  function for each constant** (`lowerDemanded`), to find what they call:
+  each function is gone through once now (`Evaluation.scanned`), 5 s less.
+
+Three interleaved pairs of warm checks, the machine at full load (seconds;
+processor seconds for the phases; "after, `-j 1`" one run):
+
+| Phase | before | after | after, `-j 1` |
+|---|---:|---:|---:|
+| bind: bodies | 38.6 / 38.5 / 37.7 | 36.6 / 38.2 / 39.8 | 38.2 |
+| sil checks | 97.5 / 101.0 / 100.1 | 92.9 / 96.1 / 97.0 | 73.3 |
+| lint: unused_import | 2.8 / 2.4 / 2.5 | 1.6 / 1.7 / 1.8 | 1.8 |
+| lint: redundant_types | 10.3 / 9.5 / 9.2 | 7.6 / 8.5 / 8.6 | 8.4 |
+| lints | 21.6 / 19.3 / 18.7 | 15.8 / 17.5 / 18.0 | 17.6 |
+| peak memory (MB) | 3603 / 3933 / 3991 | 3730 / 3266 / 3716 | 3586 |
+| **the process** (wall) | 170 / 145 / 139 | 143 / 136 / 140 | 150 |
+
+The diagnostics (85 warnings) were the same bytes in every run, `-j 1`'s
+too.
+
+What is left is binding the bodies (about 38 s) and lowering for the
+checks (about 35 s, the roots aside), each on one thread, and the
+constants:
+
+- **The constants are computed three times** in a check of `compiler/`,
+  once for each target's compilation, and each time the first constant
+  computed lowers every method of every class lowering has met (388 of
+  them, through the globals' types): about 11,000 functions, 4–5 s, for
+  `bTreeMostKeys = 2 * bTreeDegree - 1` in Sable.Collections. That every
+  method of a class is lowered with it is by design (#512: its vtable may
+  call any); lowering only the methods of the classes the lowered code
+  makes, and their superclasses, would make it a fraction, but changes
+  what compile-time evaluation can reach, and is left to an issue of its
+  own.
+- **Binding in parallel and lowering in parallel** need the binder's and
+  SilGen's shared state made safe first, as #706 found: the compilation's
+  tables, the symbols' lazily worked-out state (members by name, a
+  function's return and thrown types, `isGeneratorKnown`, associated types,
+  constraints and default types, attributes: some forty fields that a body
+  being bound fills in, each read by every other) and, in lowering, the
+  153 members of SilGen that FunctionLowering reaches (names, lowered
+  types, the instances asked for, thunks, closures, the module). Not one of
+  them may be written from two threads, and the runtime has no check that
+  would say so; filling them all before the bodies, or keeping them per
+  thread and merging them in the files' order, is a change to most of the
+  binder and of SilGen, not done here. Until then the check stays above
+  the C#'s 56 s on this machine.
+
+Not measured: Linux and macOS; a quiet machine.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

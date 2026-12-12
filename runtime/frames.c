@@ -88,7 +88,13 @@ static void *slab_push(FrameSlab *slab, size_t size) {
     void *frame = slab->top;
     memset(frame, 0, size);
     slab->top += size;
-    thread_count(&current_thread()->frames_made, 1);
+
+    // Counted only for SABLE_STATS's report: another look at the thread's
+    // state, on every call, otherwise.
+    if (__builtin_expect(sable_counting, 0)) {
+        thread_count(&current_thread()->frames_made, 1);
+    }
+
     return frame;
 }
 

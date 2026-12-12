@@ -2688,6 +2688,61 @@ algorithms are `rethrows(Failure)`: `rethrows(E)` throws what the closures
 do and E as well, read at each call, so they throw only where the sequence
 or a closure does; the lazy views' iterators throw their base's Failure.
 
+### Compile-time evaluation, as implemented
+
+Each `const` is computed, and each `comptime` block run, in the SIL
+interpreter while the program is compiled (SYNTAX.md §21;
+`compiler/src/SIL/SilGenConstants.sb`), by a generator of its own that
+lowers only what the evaluation can run, as it is needed:
+
+- A constant's initialiser is lowered into a function of no parameters
+  that stores its value, then everything that code refers to
+  (`function_ref`: the functions it calls, the closures it makes, the
+  witnesses of the conformances it makes existentials of, instances of
+  generic functions), and what those refer to, until nothing is missing
+  (`lowerDemanded`). Each function is gone through once (#861).
+- A method reached only through a vtable is lowered once the code lowered
+  both makes an object of its class or a subclass (`alloc_ref`) and calls
+  its slot (`class_method`), whichever comes second (#880). A class's
+  vtable is built when the class is first made, each slot naming its
+  method whether lowered yet or not: the interpreter can only dispatch on
+  an object some lowered code made, through a slot some lowered code
+  calls, so the method is lowered before the code that reaches it runs. A
+  class's deinit is lowered with its first `alloc_ref`. Until #880 every
+  method of every class lowering had met was lowered before the first
+  constant was computed (#512) — 11,000 functions of 388 classes in a
+  check of `compiler/` — and a vtable built for one constant was emptied
+  for the next, so a second constant dispatching on the same class failed
+  ("no method").
+- A constant read by code being lowered is computed first, unless it is
+  being computed: read where the initialiser reads it, that is a cycle
+  (S3221); read from code merely lowered alongside, it is read from its
+  global, or waits its turn (`deferred`).
+
+Within one `sable check` of a package, the targets and the tests are each a
+compilation of their own; a constant computed by one is taken by the others
+where nothing it depends on can differ (`SilGenConstantShare.sb`). Its value
+depends on the code its module can see: the files of its module and of every
+module that imports, transitively, with Sable.Core; the options they are
+parsed with (target, `#if` symbols, features), which decide every `#if` and
+`os()` (the attributes the package's generators answer to are left out:
+they decide only whether an attribute may be written); and the files
+elsewhere that extend a type of those modules (a conformance or a member the
+code may meet: a public extension member is seen without an import). The
+first compilation keeps each
+value a literal can say under that closure — the files' paths, texts and
+options — and a later one whose closure for the constant's module is the
+same, file for file and byte for byte, takes it as a library's interface
+gives a constant, without lowering anything for it. Where any of it differs
+— another `#if` symbol defined, a file changed, a test module extending a
+library type — it is computed again. So in a check of `compiler/` the
+binary's compilation takes 30 of the 40 constants the library target's
+computed, and computes again the 10 whose closure differs between the two
+programs; the tests' takes none, Sable.Testing extending Sable.Core's
+types. A constant that failed, or holds an
+object, is computed in each compilation. `sable check --timings` times the
+evaluation as `sil: constants`.
+
 ### 4.4 Exit criteria
 
 - [x] Stdlib is self-hosted Sable, no C# in the shipping library — every

@@ -2324,6 +2324,40 @@ constants:
   binder and of SilGen, not done here. Until then the check stays above
   the C#'s 56 s on this machine.
 
+**The constants since #880.** Evaluation now lowers a method reached only
+through a vtable once the code it lowered both makes the class and calls
+the slot, and the deinit with the class; and `sable check` of a package
+keeps what each compilation computes for the next where the files the
+constant's module sees, their text and options, and the extensions of their
+types from elsewhere are the same (docs/04, "Compile-time evaluation, as
+implemented"). `--timings` times it as `sil: constants`, a part of `sil
+checks`. Counted in a check of `compiler/`: the compilations that compute
+constants lower 25, 311, 278 and 334 functions, against about 11,000 each
+before; the binary's compilation takes 30 of its 40 constants from the
+library target's, the tests' none (Sable.Testing extends Sable.Core's
+types, which keeps them apart).
+
+Three interleaved pairs of warm checks (12 Dec 2026, a copy of the
+repository at a69096b0, `target/check` removed before each, the machine
+loaded by other agents' builds and tests; processor seconds but the
+process's wall):
+
+| Phase | before | after |
+|---|---:|---:|
+| sil: constants | 9.2 / 8.0 / 11.1 | 3.8 / 3.8 / 5.7 |
+| sil checks | 88.6 / 85.3 / 93.6 | 84.3 / 81.1 / 91.8 |
+| bind: bodies | 32.1 / 30.1 / 33.7 | 31.3 / 29.6 / 45.7 |
+| peak memory (MB) | 3075 / 3310 / 3206 | 3307 / 3138 / 3249 |
+| **the process** (wall) | 111 / 121 / 117 | 100 / 97 / 152 |
+
+The constants went from 8–11 s to 4–6 s of processor time; the third
+"after" ran while the machine was busiest (its binding, which this does not
+touch, took 46 s against 30–34). The diagnostics (64 warnings) were the
+same bytes in every run. What is left of the constants was not timed
+apart: with some 300 functions lowered, it is likely the setup each
+evaluation does before its first constant, once per compilation (naming
+every function of the program in `lowerAll`, the globals' types).
+
 Not measured: Linux and macOS; a quiet machine.
 
 ## What the C# compiler uses from .NET

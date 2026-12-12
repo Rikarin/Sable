@@ -147,9 +147,9 @@ fn main() {
 //@ run: dump sil --each-pass
 //@ view: sil after=lowering sil_global:M.*
 //@ check: clean
-// Computing Limit makes a Box, so every method of Box is lowered with it,
-// 'over' among them, which reads Limit: no cycle, as computing Limit does
-// not call it. One global.
+// Computing Limit makes a Box; 'over', which reads Limit, is not lowered
+// with it, as no code computing Limit calls it (#880; until then every
+// method of Box was): no cycle. One global.
 module M
 final class Box {
     let n: Int
@@ -166,8 +166,8 @@ fn main() { print(read()) }
 //@ check: clean
 // #512: a module's global made from a class, one of whose methods reaches a
 // constant (as JsonScan's powersOfTen is reached from a decoder): computing
-// the constant lowers every method of the class, as its vtable may call
-// any; the read there is no cycle. M.scaled is lowered.
+// the constant lowers only what it runs, not the class's methods (#880),
+// and a read from those would be no cycle. M.scaled is lowered.
 module M
 const powersOfTen: F64[4] = [1.0, 1e1, 1e2, 1e3]
 
@@ -186,9 +186,9 @@ fn main() { print(read()) }
 //=== constant-reached-through-code-lowered-with-another
 //@ run: interpret
 //@ check: clean
-// Computing Limit lowers every method of Box, 'over' among them, which reads
-// Twice, whose initialiser reads Limit: Twice is not a cycle, as computing
-// Limit does not call 'over'; it is computed once Limit is. read = 6.
+// 'over' reads Twice, whose initialiser reads Limit: Twice is not a cycle,
+// as computing Limit does not call 'over' (nor lowers it, #880); it is
+// computed once Limit is. read = 6.
 module M
 final class Box {
     let n: Int
@@ -199,6 +199,94 @@ const Limit = Box(3)
 const Twice: Int = Limit.n * 2
 fn read() -> Int => Twice
 fn main() { print("read = \(read())") }
+
+//=== constant-reaches-a-method-through-a-vtable
+//@ run: interpret
+//@ check: clean
+// #880: evaluation lowers a method reached only through a vtable once code
+// it lowered both makes the class and calls the slot. Square's area and
+// sides are reached through Shape's slots alone. Two constants dispatch on
+// one class: the vtable the first built is still there for the second
+// (it was emptied, "no method #area"). Sides makes Square and Shape before
+// any code calls 'sides', whose methods then wait for the call.
+// first = 9, second = 16, sides = 4.
+module M
+class Shape {
+    const init() { }
+    const fn area() -> Int => 0
+    const fn sides() -> Int => 0
+}
+
+final class Square: Shape {
+    let side: Int
+    const init(_ side: Int) {
+        self.side = side
+        super.init()
+    }
+    override const fn area() -> Int => side * side
+    override const fn sides() -> Int => 4
+}
+
+const fn areaOf(_ shape: Shape) -> Int => shape.area()
+const fn sidesOf(_ shapes: Shape[>..]) -> Int => shapes[0].sides() + shapes[1].sides()
+
+const First: Int = areaOf(Square(3))
+const Second: Int = areaOf(Square(4))
+const Sides: Int = sidesOf([Square(1), Shape()])
+
+fn main() {
+    print("first = \(First)")
+    print("second = \(Second)")
+    print("sides = \(Sides)")
+}
+
+//=== constant-reaches-a-method-through-a-protocol-witness
+//@ run: interpret
+//@ check: clean
+// #880: a method reached through an existential's witness table is lowered
+// with the table, which the code making the existential refers to.
+// witnessed = 70.
+module M
+protocol Measured {
+    const fn measure() -> Int
+}
+
+struct Rod: Measured {
+    let length: Int
+    const fn measure() -> Int => length * 10
+}
+
+const fn measured(_ item: any Measured) -> Int => item.measure()
+const Witnessed: Int = measured(Rod(length: 7))
+
+fn main() { print("witnessed = \(Witnessed)") }
+
+//=== constant-reaches-a-method-through-a-closure
+//@ run: interpret
+//@ check: clean
+// #880: a closure's code is lowered with the function that makes it, and
+// what it calls with it: here a method through a vtable, which only the
+// closure calls. through a closure = 26.
+module M
+class Shape {
+    const init() { }
+    const fn area() -> Int => 0
+}
+
+final class Square: Shape {
+    let side: Int
+    const init(_ side: Int) {
+        self.side = side
+        super.init()
+    }
+    override const fn area() -> Int => side * side
+}
+
+const fn applied(_ f: (Int) -> Int, _ n: Int) -> Int => f(n)
+const fn shape(_ n: Int) -> Shape => Square(n)
+const ThroughClosure: Int = applied({ n in shape(n).area() + 1 }, 5)
+
+fn main() { print("through a closure = \(ThroughClosure)") }
 
 //=== division-by-zero
 //@ run: check

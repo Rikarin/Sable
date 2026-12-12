@@ -1,0 +1,282 @@
+module Compiler.SIL
+
+// Constants computed once per check (#880): 'sable check' of a package
+// compiles each target and the tests apart, and each compilation computed
+// every constant again. A constant's value depends only on the code its
+// module can see — its module's files and those of every module it
+// imports, the standard library's core among them — and on the options
+// they are parsed with (the target 'os()' and 'arch()' ask about, the
+// symbols '#if' tests); and on the conformances and members extensions
+// add to their types from elsewhere. Where all of that is the same files,
+// with the same text and options, in two compilations, the second takes the
+// value the first computed; where anything of it differs — a file changed,
+// another '#if' symbol defined, a module of the tests extending a type of
+// the library — it is computed again.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+
+/// What a constant's value depends on in a compilation: each file its
+/// module can see, by path, with its text and the options it is parsed
+/// with, in order of path. Two are the same only if every file is.
+struct ConstantClosure: Equatable {
+    let files: (path: String, text: String, options: String)[>..]
+    let digest: Int
+
+    init(_ files: (path: String, text: String, options: String)[>..]) {
+        self.files = files
+        var hasher = Hasher(seed: 880)
+        for file in files {
+            hasher.combine(file.path)
+            hasher.combine(file.text.utf8Count)
+            hasher.combine(file.options)
+        }
+
+        digest = hasher.finalize()
+    }
+
+    static operator == (lhs: ConstantClosure, rhs: ConstantClosure) -> Bool {
+        if lhs.digest != rhs.digest || lhs.files.count != rhs.files.count {
+            return false
+        }
+
+        for i in 0..<lhs.files.count {
+            let a = lhs.files[i]
+            let b = rhs.files[i]
+            if a.path != b.path || a.options != b.options || a.text != b.text {
+                return false
+            }
+        }
+
+        return true
+    }
+}
+
+/// The constants computed in one closure, by LibrarySymbols.constantKey.
+final class SharedClosure {
+    let closure: ConstantClosure
+    var values: Dictionary<String, ComputedValue> = [:]
+
+    init(_ closure: ConstantClosure) {
+        self.closure = closure
+    }
+}
+
+/// The constants computed by the compilations of one check, for the next
+/// to take rather than compute again ('SilGen.beginSharingConstants').
+public final class SharedConstants {
+    static let current: Mutex<SharedConstants?> = Mutex(none)
+
+    let closures: Mutex<SharedClosure[>..]> = Mutex([])
+
+    /// How many constants were taken from another compilation, and how many
+    /// were computed and kept: what a test of the sharing asks.
+    public var taken: Int => counts.withLock({ $0.taken })
+    public var kept: Int => counts.withLock({ $0.kept })
+    let counts: Mutex<(taken: Int, kept: Int)> = Mutex((taken: 0, kept: 0))
+
+    public init() { }
+
+    /// The value another compilation computed for the constant, in a
+    /// closure the same as this one.
+    fn value(_ closure: ConstantClosure, _ key: String) -> ComputedValue? {
+        var found: ComputedValue? = none
+        closures.withLock({ known in
+            for shared in known {
+                if shared.closure == closure {
+                    found = shared.values[key]
+                    return
+                }
+            }
+        })
+
+        if found != none {
+            counts.withLock({ $0.taken += 1 })
+        }
+
+        return found
+    }
+
+    /// Keeps the value computed for the constant, for a later compilation.
+    fn keep(_ closure: ConstantClosure, _ key: String, _ value: ComputedValue) {
+        closures.withLock({ known in
+            for shared in known {
+                if shared.closure == closure {
+                    shared.values[key] = value
+                    return
+                }
+            }
+
+            let made = SharedClosure(closure)
+            made.values[key] = value
+            known.append(made)
+        })
+
+        counts.withLock({ $0.kept += 1 })
+    }
+}
+
+/// Of one compilation, the closure of each module a constant is declared
+/// in, worked out as it is first asked for.
+final class ConstantClosures {
+    let compilation: Compilation
+    var filesOf: Dictionary<String, SourceFile[>..]> = [:]
+    var importsOf: Dictionary<String, Set<String>> = [:]
+    var made: Dictionary<String, ConstantClosure> = [:]
+
+    /// Of each file, the modules whose types its extensions extend; built
+    /// when a closure is first asked for.
+    var extending: (tree: SourceFile, modules: Set<String>?)[>..]? = none
+
+    init(_ compilation: Compilation) {
+        self.compilation = compilation
+        for tree in compilation.syntaxTrees {
+            let named = tree.moduleName ?? ""
+            filesOf[named, default: []].append(tree)
+            var imports = importsOf[named] ?? Set()
+            for imported in tree.header.imports {
+                imports.insert(imported)
+            }
+
+            importsOf[named] = imports
+        }
+    }
+
+    /// The closure of the module the constant is declared in.
+    fn closureOf(_ field: FieldSymbol) -> ConstantClosure? {
+        guard field.declarations.count == 1, let tree = compilation.treeOf(field.declarations[0]) else {
+            return none
+        }
+
+        let named = tree.moduleName ?? ""
+        if let known = made[named] {
+            return known
+        }
+
+        // The module, what it imports, and what those import; every module
+        // sees the standard library's core.
+        var modules = Set([named, CoreLibrary.moduleName])
+        var queue: String[>..] = [named, CoreLibrary.moduleName]
+        while !queue.isEmpty {
+            let next = queue.removeLast()
+            for imported in importsOf[next] ?? Set() {
+                if modules.insert(imported) {
+                    queue.append(imported)
+                }
+            }
+        }
+
+        var trees: SourceFile[>..] = []
+        for name in modules {
+            trees.append(contentsOf: filesOf[name] ?? [])
+        }
+
+        // A file outside it that extends one of its types: what it adds,
+        // a conformance or a member, the code inside may meet.
+        for found in extensions() {
+            if modules.contains(found.tree.moduleName ?? "") {
+                continue
+            }
+
+            guard let extended = found.modules else {
+                trees.append(found.tree)
+                continue
+            }
+
+            if !extended.isDisjoint(with: modules) {
+                trees.append(found.tree)
+            }
+        }
+
+        trees.sort(by: { a, b in a.path < b.path })
+        var files: (path: String, text: String, options: String)[>..] = []
+        for tree in trees {
+            files.append((path: tree.path, text: tree.text, options: ConstantClosures.describe(tree.options)))
+        }
+
+        let closure = ConstantClosure(files)
+        made[named] = closure
+        return closure
+    }
+
+    /// Each file that declares an extension, with the modules of the types
+    /// it extends: none where one of them cannot be said.
+    fn extensions() -> (tree: SourceFile, modules: Set<String>?)[>..] {
+        if let known = extending {
+            return known
+        }
+
+        var byTree: Dictionary<SourceFile, Set<String>> = [:]
+        var unknown: Set<SourceFile> = Set()
+        var order: SourceFile[>..] = []
+        for pending in compilation.extensions {
+            guard let tree = compilation.treeOf(pending.syntax.node) else {
+                continue
+            }
+
+            if byTree[tree] == none {
+                order.append(tree)
+                byTree[tree] = Set<String>()
+            }
+
+            if let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol, !ext.extendedType.declarations.isEmpty,
+                let declaring = compilation.treeOf(ext.extendedType.declarations[0]) {
+                byTree[tree]!.insert(declaring.moduleName ?? "")
+            } else {
+                unknown.insert(tree)
+            }
+        }
+
+        var found: (tree: SourceFile, modules: Set<String>?)[>..] = []
+        for tree in order {
+            found.append((tree: tree, modules: unknown.contains(tree) ? none : byTree[tree]))
+        }
+
+        extending = found
+        return found
+    }
+
+    /// The options as text: two files parsed with options that say the
+    /// same are parsed alike. The attributes the package's generators
+    /// answer to are left out: a test program's are its dev-dependencies'
+    /// too, and they decide only whether an attribute may be written,
+    /// which a program whose constants are computed has got right.
+    static fn describe(_ options: ParseOptions) -> String {
+        let symbols = options.symbols.sorted().joined(separator: ",")
+        let features = options.features.sorted().joined(separator: ",")
+        var minimum = ""
+        if let version = options.minimumOs {
+            minimum = "\(version.major).\(version.minor).\(version.build).\(version.revision)"
+        }
+
+        return "\(options.targetOs)|\(options.targetArch)|\(minimum)|\(symbols)|\(features)"
+    }
+}
+
+extension SilGen {
+    /// Keeps the constants each compilation computes, from now until
+    /// 'endSharingConstants', for those after it to take where they cannot
+    /// differ (#880): what 'sable check' of a package does around its
+    /// targets and tests. False, and nothing begun, where a sharing is
+    /// under way already: the one that began it ends it.
+    public static fn beginSharingConstants() -> Bool {
+        return SharedConstants.current.withLock({ current in
+            if current != none {
+                return false
+            }
+
+            current = SharedConstants()
+            return true
+        })
+    }
+
+    /// Ends the sharing begun, letting go of what it kept.
+    public static fn endSharingConstants() {
+        SharedConstants.current.withLock({ current in current = none })
+    }
+
+    /// The sharing under way, if one is.
+    public static var sharedConstants: SharedConstants? => SharedConstants.current.withLock({ $0 })
+}

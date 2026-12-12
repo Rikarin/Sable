@@ -851,6 +851,8 @@ to code compiled once, and registered as boxers are; or, with none, of the
 registry. A cast to an instance of a generic protocol, `any Repo<Order>`,
 tries each type of the program that conforms, and each generic type's
 instance whose arguments that says (`Sql<Order>`, for `Sql<T>: Repo<T>`).
+A value of a type known there cast to one only its metadata knows,
+`Ping(..) as! R`, is put in an `any Any` and cast the same way (#864).
 
 **A generic type without its type arguments** is a value too: `Stack.self` is
 a `GenericType` — its name, how many type arguments it takes, and a function

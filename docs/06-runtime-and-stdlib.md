@@ -1691,6 +1691,13 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     ZonedDateTime, Period, Weekday Month, Disambiguation;
                     .NET custom/standard patterns, RFC 3339, RFC 2822,
                     ISO 8601, RFC 9557
+Sable.Transactions  Transaction (the ambient one a task-local, scope with
+                    TransactionScopeOption Required, RequiresNew, Suppress,
+                    IsolationLevel, a timeout on any Clock; made by hand,
+                    run, commit, rollback), TransactionResource (two-phase
+                    commit: prepare, commit, rollback, inDoubt,
+                    commitSinglePhase; Volatile and Durable), UnitOfWork
+                    (below)
 Sable.Process       Command (arguments, environment, directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity; spawn, output, status), Child (piped
@@ -3839,6 +3846,69 @@ throws `Unsupported`.
   `withTimeout`. The ports are /dev's tty and cu devices on macOS, the ttys
   of Linux that have a device, and the registry's SERIALCOMM on Windows.
   Tests use a pseudo-terminal, which has no control lines.
+
+### Transactions
+
+`Sable.Transactions` is .NET's `System.Transactions` (issue #248): work
+that commits across every resource enlisted in it, or across none.
+
+- **Scopes, not objects.** `Transaction.scope(_:isolation:timeout:)` runs
+  a closure in a transaction and gives what it gives: a new one commits as
+  the closure returns and rolls back as it throws, and there is no scope
+  object to forget to complete or dispose. `Required` joins the current
+  transaction, `RequiresNew` begins one of its own, `Suppress` runs with
+  none. A joining scope that throws rolls the whole transaction back at
+  once, and the scope that made it throws `TransactionError.Aborted` with
+  that error as its cause, even where the error was caught in between. A
+  joining scope names its transaction's isolation level or none: .NET's
+  `ArgumentException` for another becomes `InvalidOperation`.
+- **The current transaction is a task-local** (`TaskLocal`, #57), so it
+  flows across `await` and into the tasks the work spawns, a group's and
+  an `async let`'s, as .NET's does only with
+  `TransactionScopeAsyncFlowOption.Enabled`; a detached task begins with
+  none, unless handed `TaskLocals.capture()`. Resources enlisted from
+  several tasks at once are kept under a lock. Work that outlives its
+  scope finds the transaction ended; .NET's dependent clones are not here.
+- **Enlistment** is `TransactionResource`, `IEnlistmentNotification` and
+  `ISinglePhaseNotification` in one protocol: `prepare` votes `Prepared`
+  or `ReadOnly`, or throws to roll back; then `commit`, `rollback` or
+  `inDoubt`, which cannot fail. `commitSinglePhase` (by default prepare,
+  then commit) is asked of a resource alone, and of the one durable
+  resource after the volatile ones have prepared, so a transaction of one
+  database is that database's own transaction (#117's connections enlist
+  so). Several durable resources go through both phases. Volatile ones are
+  prepared first, so what they do as they prepare is inside the durable
+  ones' work, and are told the outcome after them. A resource that throws
+  from `prepare` is rolled back with the rest; one that voted `ReadOnly`
+  hears no more.
+- **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
+  monotonic otherwise: a timer task rolls the transaction back at the
+  deadline, its resources told at once, though the work goes on, and the
+  scope's end checks again. The cause is the library's `TimeoutError`.
+  There is no default timeout (.NET's is a minute), so a scope that asks
+  for none starts no task; the default isolation is `ReadCommitted`, not
+  .NET's `Serializable`, which deadlocks where most databases would not.
+- **A transaction made by hand,** `Transaction(isolation:)`, is .NET's
+  `CommittableTransaction`: made current for some work with `run`, and
+  committed with `commit()` by its maker; a scope's own is committed by
+  its scope alone.
+- **`UnitOfWork`** gathers changes, each the work that makes it and the
+  work that undoes it, and makes them in order in a `Required` scope on
+  `commit()`; where one throws, or the transaction rolls back after, those
+  made are undone, the last first. A change made through an enlisted
+  resource needs no undo; one made where there is no transaction (a file,
+  a service) does.
+- **The tier is core.** System.Transactions is the BCL's, and the data
+  providers that enlist in it (#117) must be able to import it from
+  whichever tier they are: an extension could not be. It imports
+  Sable.Concurrency and Sable.Time alone, and nothing imports it but what
+  enlists.
+- **What is not here**: transactions across processes (MSDTC, XA,
+  promotion), and with them a log of the coordinator's decisions and
+  recovery (`Reenlist`): a durable resource that prepared and was not told
+  the outcome recovers on its own. Where several services must agree, the
+  outbox pattern stands in: the message is written in the database's
+  transaction, to a table that a relay sends from after it commits.
 
 ### Dependency injection
 

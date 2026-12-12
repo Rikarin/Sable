@@ -1,0 +1,369 @@
+module ScopeTests
+
+// Transaction scopes: nesting, rollback on throw, the ambient transaction
+// across tasks, timeouts on a TestClock, transactions made by hand. Run
+// with
+//     tools/stdlib-coverage.sh Sable.Transactions
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Time
+import Sable.Transactions
+
+import TransactionSupport
+
+// What a scope threw, as a transaction's error, else none.
+fn transactionError(_ body: async () throws -> Void) async -> TransactionError? {
+    do {
+        try await body()
+    } catch {
+        return error as? TransactionError
+    }
+
+    return none
+}
+
+// The cause of an aborted transaction's error, as a Failure, if it is one.
+fn failure(_ error: TransactionError?) -> Failure? {
+    return error?.cause as? Failure
+}
+
+@test
+fn aScopeCommitsWhatItsWorkReturns() async throws {
+    let journal = Journal()
+    let value = try await Transaction.scope {
+        try require(Transaction.current).enlist(Recorder("a", journal))
+        return 7
+    }
+
+    assertEqual(value, 7)
+    assertEqual(journal.text, "a:prepare a:commit")
+    expect(Transaction.current == none)
+}
+
+@test
+fn aScopeWhoseWorkThrowsRollsBackAndThrowsIt() async {
+    let journal = Journal()
+    var seen: Transaction? = none
+    let thrown = await expectThrows(Failure.self) {
+        try await Transaction.scope {
+            seen = Transaction.current
+            try require(Transaction.current).enlist(Recorder("a", journal))
+            throw Failure("no stock")
+        }
+    }
+
+    assertEqual(thrown, Failure("no stock"))
+    assertEqual(journal.text, "a:rollback")
+    assertEqual(require(seen).status, .Aborted)
+}
+
+@test
+fn aRequiredScopeJoinsTheOneAroundIt() async throws {
+    let journal = Journal()
+    try await Transaction.scope {
+        let outer = require(Transaction.current)
+        try outer.enlist(Recorder("a", journal))
+        try await Transaction.scope(.Required) {
+            expect(Transaction.current === outer)
+            try outer.enlist(Recorder("b", journal))
+        }
+
+        expect(Transaction.current === outer)
+        assertEqual(outer.enlistmentCount, 2)
+    }
+
+    assertEqual(journal.text, "a:prepare b:prepare a:commit b:commit")
+}
+
+@test
+fn anInnerScopeThatThrowsDoomsTheWholeTransaction() async {
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope {
+            try require(Transaction.current).enlist(Recorder("a", journal))
+            _ = try? await Transaction.scope {
+                throw Failure("inner")
+            }
+
+            expect(require(Transaction.current).status == .Aborted)
+
+            // Neither another scope nor a resource can join it now.
+            let joining = await transactionError { try await Transaction.scope { await Task.yield() } }
+            assertEqual(failure(joining), Failure("inner"))
+            let enlisting = await transactionError { try require(Transaction.current).enlist(Recorder("b", journal)) }
+            assertEqual(failure(enlisting), Failure("inner"))
+        }
+    }
+
+    assertEqual(failure(error), Failure("inner"))
+    assertEqual(journal.text, "a:rollback")
+}
+
+@test
+fn aRequiresNewScopeEndsOnItsOwn() async {
+    let journal = Journal()
+    _ = try? await Transaction.scope {
+        let outer = require(Transaction.current)
+        try outer.enlist(Recorder("outer", journal))
+        try await Transaction.scope(.RequiresNew) {
+            let inner = require(Transaction.current)
+            expect(inner !== outer && inner.id != outer.id)
+            try inner.enlist(Recorder("inner", journal))
+        }
+
+        expect(Transaction.current === outer)
+        throw Failure("later")
+    }
+
+    assertEqual(journal.text, "inner:prepare inner:commit outer:rollback")
+}
+
+@test
+fn aSuppressScopeHasNoTransaction() async throws {
+    try await Transaction.scope(.Suppress) { expect(Transaction.current == none) }
+    try await Transaction.scope {
+        let outer = Transaction.current
+        try await Transaction.scope(.Suppress) {
+            expect(Transaction.current == none)
+
+            // A Required scope inside begins a transaction of its own.
+            try await Transaction.scope { expect(Transaction.current != none && Transaction.current !== outer) }
+        }
+
+        expect(Transaction.current === outer)
+    }
+}
+
+@test(arguments: [IsolationLevel.Serializable, .RepeatableRead, .ReadCommitted, .ReadUncommitted, .Snapshot])
+fn aNewTransactionHasTheIsolationAskedFor(_ level: IsolationLevel) async throws {
+    try await Transaction.scope(isolation: level) {
+        assertEqual(require(Transaction.current).isolationLevel, level)
+
+        // A joining scope asks for the same level, or none.
+        try await Transaction.scope(isolation: level) { }
+        try await Transaction.scope { assertEqual(require(Transaction.current).isolationLevel, level) }
+    }
+}
+
+@test
+fn theIsolationLevelsHaveSqlNames() {
+    assertEqual(IsolationLevel.Serializable.description(), "serializable")
+    assertEqual(IsolationLevel.RepeatableRead.description(), "repeatable read")
+    assertEqual(IsolationLevel.ReadCommitted.description(), "read committed")
+    assertEqual(IsolationLevel.ReadUncommitted.description(), "read uncommitted")
+    assertEqual(IsolationLevel.Snapshot.description(), "snapshot")
+}
+
+@test
+fn aScopeCannotJoinATransactionOfAnotherIsolation() async throws {
+    try await Transaction.scope {
+        let error = await transactionError {
+            try await Transaction.scope(isolation: .Serializable) { }
+        }
+
+        assertEqual(require(error).description(), "a scope of serializable isolation cannot join a transaction of read committed")
+        expect(require(Transaction.current).status == .Active)
+    }
+
+    assertEqual(try await Transaction.scope { require(Transaction.current).isolationLevel }, .ReadCommitted)
+}
+
+@test
+fn theTransactionFlowsAcrossAwaitsAndIntoChildTasks() async throws {
+    let journal = Journal()
+    try await Transaction.scope {
+        let outer = require(Transaction.current)
+        await Task.yield()
+        expect(Transaction.current === outer)
+
+        let child = Task.spawn {
+            try! Transaction.current!.enlist(Recorder("child", journal))
+            return Transaction.current === outer
+        }
+
+        expect(await child.value)
+
+        let joined = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<3 {
+                group.spawn {
+                    await Task.yield()
+                    return Transaction.current === outer
+                }
+            }
+
+            var all = true
+            for await one in group {
+                all = all && one
+            }
+
+            return all
+        }
+
+        expect(joined)
+        async let fromLet = Transaction.current === outer
+        expect(await fromLet)
+    }
+
+    assertEqual(journal.text, "child:prepare child:commit")
+}
+
+@test
+fn aDetachedTaskBeginsWithNoTransaction() async throws {
+    try await Transaction.scope {
+        let detached = await Task.detached { Transaction.current == none }.value
+        expect(detached)
+
+        // Unless it is handed the task-locals.
+        let outer = require(Transaction.current)
+        let kept = TaskLocals.capture()
+        let handed = await Task.detached { kept.run { Transaction.current === outer } }.value
+        expect(handed)
+    }
+}
+
+@test
+fn aRollbackAskedForEndsTheTransactionAtOnce() async {
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("a", journal))
+            await transaction.rollback(cause: Failure("changed my mind"))
+            assertEqual(journal.text, "a:rollback")
+
+            // Asked again, it does nothing more.
+            await transaction.rollback()
+        }
+    }
+
+    assertEqual(failure(error), Failure("changed my mind"))
+    assertEqual(require(error).description(), "the transaction was rolled back: changed my mind")
+    assertEqual(journal.text, "a:rollback")
+
+    let plain = await transactionError { try await Transaction.scope { await Transaction.current!.rollback() } }
+    expect(require(plain).cause == none)
+    assertEqual(require(plain).description(), "the transaction was rolled back")
+}
+
+@test
+fn aScopeOutlastingItsTimeoutIsRolledBackAtOnce() async {
+    let clock = TestClock()
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope(timeout: Duration.seconds(30), clock: clock) {
+            let transaction = require(Transaction.current)
+            try transaction.enlist(Recorder("a", journal))
+            await clock.advance(by: Duration.seconds(29))
+            assertEqual(transaction.status, .Active)
+            await clock.advance(by: Duration.seconds(1))
+
+            // Rolled back while the work goes on, which may not enlist more.
+            assertEqual(transaction.status, .Aborted)
+            assertEqual(journal.text, "a:rollback")
+            let late = await transactionError { try transaction.enlist(Recorder("b", journal)) }
+            expect(late?.cause is TimeoutError)
+        }
+    }
+
+    let timeout = require(error?.cause as? TimeoutError)
+    assertEqual(timeout.duration, Duration.seconds(30))
+    assertEqual(require(error).description(), "the transaction was rolled back: timed out after 30s")
+    assertEqual(journal.text, "a:rollback")
+}
+
+@test
+fn aScopeWithinItsTimeoutCommitsAndLeavesNoTimer() async throws {
+    let clock = TestClock()
+    let journal = Journal()
+    try await Transaction.scope(timeout: Duration.seconds(30), clock: clock) {
+        try require(Transaction.current).enlist(Recorder("a", journal))
+        await clock.advance(by: Duration.seconds(10))
+    }
+
+    assertEqual(journal.text, "a:prepare a:commit")
+    await Task.settle()
+    assertEqual(clock.sleeperCount, 0)
+}
+
+@test
+fn aJoiningScopesTimeoutRollsBackTheTransaction() async {
+    let clock = TestClock()
+    let journal = Journal()
+    let error = await transactionError {
+        try await Transaction.scope(timeout: Duration.minutes(5), clock: clock) {
+            try require(Transaction.current).enlist(Recorder("a", journal))
+            try await Transaction.scope(.Required, timeout: Duration.seconds(1), clock: clock) {
+                await clock.advance(by: Duration.seconds(2))
+            }
+        }
+    }
+
+    expect(error?.cause is TimeoutError)
+    assertEqual(journal.text, "a:rollback")
+}
+
+@test
+fn aTimeoutOnTheMonotonicClockCommitsWorkDoneInTime() async throws {
+    let saved = try await Transaction.scope(.RequiresNew, timeout: Duration.hours(1)) { "saved" }
+    assertEqual(saved, "saved")
+}
+
+@test
+fn aTransactionMadeByHandIsCommittedByItsMaker() async throws {
+    let journal = Journal()
+    let transaction = Transaction(isolation: .RepeatableRead)
+    assertEqual(transaction.status, .Active)
+    try await transaction.run {
+        expect(Transaction.current === transaction)
+        try transaction.enlist(Recorder("a", journal))
+
+        // A scope inside joins it, and does not commit it.
+        try await Transaction.scope { expect(Transaction.current === transaction) }
+    }
+
+    assertEqual(journal.text, "")
+    try await transaction.commit()
+    assertEqual(transaction.status, .Committed)
+    assertEqual(journal.text, "a:prepare a:commit")
+
+    // It ends once.
+    let again = await transactionError { try await transaction.commit() }
+    assertEqual(require(again).description(), "the transaction has ended")
+    let enlisting = await transactionError { try transaction.enlist(Recorder("b", journal)) }
+    assertEqual(require(enlisting).description(), "the transaction has ended")
+    let running = await transactionError { try await transaction.run { await Task.yield() } }
+    assertEqual(require(running).description(), "the transaction has ended")
+}
+
+@test
+fn workThatThrowsInARunRollsTheTransactionBack() async {
+    let journal = Journal()
+    let transaction = Transaction()
+    try! transaction.enlist(Recorder("a", journal))
+    let thrown = await expectThrows(Failure.self) { try await transaction.run {
+        throw Failure("bad")
+    } }
+
+    assertEqual(thrown, Failure("bad"))
+    assertEqual(transaction.status, .Aborted)
+    let error = await transactionError { try await transaction.commit() }
+    assertEqual(failure(error), Failure("bad"))
+    assertEqual(journal.text, "a:rollback")
+}
+
+@test
+fn aScopesTransactionIsCommittedByItsScopeAlone() async throws {
+    try await Transaction.scope {
+        let error = await transactionError { try await Transaction.current!.commit() }
+        assertEqual(require(error).description(), "a scope's transaction is committed by its scope")
+        assertEqual(require(Transaction.current).status, .Active)
+    }
+}
+
+@test
+fn transactionsAreNumberedApart() {
+    let first = Transaction()
+    let second = Transaction()
+    expect(first.id != second.id)
+}

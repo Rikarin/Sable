@@ -1,0 +1,134 @@
+module Sable.Transactions
+
+import Sable.Concurrency
+
+/// What takes part in a transaction and is told how it ends: a database
+/// connection's transaction, a message queue's, a cache, state in memory.
+/// .NET's `IEnlistmentNotification` and `ISinglePhaseNotification`, the
+/// resource manager's side of two-phase commit. It is enlisted with
+/// `Transaction.enlist(_:durability:)`, `ResourceDurability.Volatile` or
+/// `.Durable`.
+///
+/// As the transaction commits, each resource is asked to `prepare`: to
+/// make its work sure to commit, and say so (`PrepareVote.Prepared`), or
+/// say it did nothing to commit (`.ReadOnly`, after which it hears no
+/// more), or throw, which rolls the transaction back. Once every one has
+/// prepared, each that voted `Prepared` is told to `commit`; where one did
+/// not, every one but those read-only is told to `rollback`, the one that
+/// threw too. A transaction rolled back before it commits tells them so
+/// at once.
+///
+/// A transaction of one resource asks it to `commitSinglePhase` instead,
+/// and so does one of several with one durable resource, once the
+/// volatile ones have prepared: no prepare is needed where no other
+/// resource waits on the answer. Should that resource not know whether it
+/// committed — a connection lost as the commit went — it throws
+/// `TransactionError.InDoubt`, and the prepared ones are told `inDoubt`.
+///
+/// `commit`, `rollback` and `inDoubt` cannot fail: what a resource that
+/// voted `Prepared` cannot then do is its own to recover. A resource is
+/// told each at most once, from one task at a time.
+///
+/// ```sable
+/// // A value in memory, changed by a transaction only as it commits.
+/// @immutable
+/// final class Pending: TransactionResource {
+///     let value: Mutex<Int>
+///     let next: Int
+///     init(_ value: Mutex<Int>, _ next: Int) {
+///         self.value = value
+///         self.next = next
+///     }
+///     fn prepare() async throws -> PrepareVote { return .Prepared }
+///     fn commit() async { value.withLock { $0 = next } }
+///     fn rollback() async { }
+/// }
+///
+/// let total = Mutex(1)
+/// try! await Transaction.scope { try Transaction.current!.enlist(Pending(total, 2)) }
+/// assert(total.withLock { $0 } == 2)
+/// _ = try? await Transaction.scope {
+///     try Transaction.current!.enlist(Pending(total, 3))
+///     throw CancellationError()
+/// }
+/// assert(total.withLock { $0 } == 2)
+/// ```
+public protocol TransactionResource: Sendable {
+    /// Phase one: makes the work sure to commit if told to, and votes; or
+    /// throws, which rolls the transaction back.
+    fn prepare() async throws -> PrepareVote
+
+    /// Phase two: keeps the work prepared.
+    fn commit() async
+
+    /// Undoes the work: before phase one, or in place of phase two.
+    fn rollback() async
+
+    /// The transaction's outcome is not known: its resource that committed
+    /// in a single phase could not say. Nothing by default.
+    fn inDoubt() async
+
+    /// Commits in one step, the only resource that must: returns once
+    /// committed; throws `TransactionError.InDoubt` where it cannot tell
+    /// whether it did, and any other error where it did not, having rolled
+    /// back. By default prepares, then commits, and rolls back where the
+    /// prepare throws.
+    fn commitSinglePhase() async throws
+}
+
+extension TransactionResource {
+    public fn inDoubt() async { }
+
+    public fn commitSinglePhase() async throws {
+        var vote = PrepareVote.ReadOnly
+        do {
+            vote = try await prepare()
+        } catch {
+            await rollback()
+            throw error
+        }
+
+        if vote == .Prepared {
+            await commit()
+        }
+    }
+}
+
+/// What a resource answers as it is asked to prepare: .NET's
+/// `PreparingEnlistment.Prepared` and `Done`. To vote to roll back, the
+/// prepare throws.
+///
+/// ```sable
+/// assert(PrepareVote.Prepared != PrepareVote.ReadOnly)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum PrepareVote {
+    /// Its work will commit when told to; it waits to be told which.
+    Prepared
+
+    /// It has nothing to commit, and need hear no more.
+    ReadOnly
+}
+
+/// How a resource takes part: .NET's `EnlistVolatile` and
+/// `EnlistDurable`.
+///
+/// ```sable
+/// assert(ResourceDurability.Volatile != ResourceDurability.Durable)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public enum ResourceDurability {
+    /// Work that is lost with the process — a cache, state in memory, a
+    /// unit of work's changes — prepared first, so that what it does as it
+    /// prepares is in the durable resources' work, and told the outcome
+    /// after them.
+    Volatile
+
+    /// Work kept past a crash: a database's. One durable resource commits
+    /// in a single phase, after the volatile ones have prepared; several
+    /// go through both phases. What a durable resource prepared and was
+    /// not told the outcome of is its own to recover: no log of the
+    /// coordinator's decisions is kept, and the transaction does not span
+    /// processes (docs/06, "Transactions").
+    Durable
+}

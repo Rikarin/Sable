@@ -1,0 +1,126 @@
+module TransactionSupport
+
+import Sable.Concurrency
+import Sable.Transactions
+
+/// What the tests' resources were told, in order.
+@immutable
+public final class Journal: Sendable {
+    let entries: Mutex<String[>..]>
+
+    public init() {
+        entries = Mutex([])
+    }
+
+    public fn add(_ entry: String) {
+        entries.withLock { $0.append(entry) }
+    }
+
+    /// Each 'name:event', joined by spaces.
+    public var text: String => entries.withLock { $0.joined(separator: " ") }
+}
+
+/// The error the tests' work and resources throw.
+@derive(Equatable, Debug)
+public struct Failure: Error {
+    public let why: String
+
+    public init(_ why: String) {
+        self.why = why
+    }
+
+    public fn description() -> String {
+        return why
+    }
+}
+
+/// How a resource answers as it is asked to prepare.
+@derive(Equatable, Debug)
+public enum Vote {
+    Prepared
+    ReadOnly
+    Throws
+}
+
+/// A resource that notes what it is told, and votes as it was made to.
+@immutable
+public final class Recorder: TransactionResource {
+    let name: String
+    let journal: Journal
+    let vote: Vote
+
+    public init(_ name: String, _ journal: Journal, vote: Vote = .Prepared) {
+        self.name = name
+        self.journal = journal
+        self.vote = vote
+    }
+
+    public fn prepare() async throws -> PrepareVote {
+        journal.add("\(name):prepare")
+        await Task.yield()
+        return match vote {
+            case .Prepared => .Prepared
+            case .ReadOnly => .ReadOnly
+            case .Throws   => throw Failure("\(name) cannot prepare")
+        }
+    }
+
+    public fn commit() async {
+        journal.add("\(name):commit")
+    }
+
+    public fn rollback() async {
+        journal.add("\(name):rollback")
+    }
+
+    public fn inDoubt() async {
+        journal.add("\(name):inDoubt")
+    }
+}
+
+/// How a resource that commits in one phase ends it.
+@derive(Equatable, Debug)
+public enum SinglePhase {
+    Commits
+    Aborts
+    InDoubt
+}
+
+/// A resource, a database's say, that commits in a single phase of its
+/// own when it is the one that must.
+@immutable
+public final class OnePhase: TransactionResource {
+    let name: String
+    let journal: Journal
+    let ending: SinglePhase
+
+    public init(_ name: String, _ journal: Journal, ending: SinglePhase = .Commits) {
+        self.name = name
+        self.journal = journal
+        self.ending = ending
+    }
+
+    public fn prepare() async throws -> PrepareVote {
+        journal.add("\(name):prepare")
+        return .Prepared
+    }
+
+    public fn commit() async {
+        journal.add("\(name):commit")
+    }
+
+    public fn rollback() async {
+        journal.add("\(name):rollback")
+    }
+
+    public fn commitSinglePhase() async throws {
+        journal.add("\(name):singlePhase")
+        if ending == .Aborts {
+            throw Failure("\(name) aborted")
+        }
+
+        if ending == .InDoubt {
+            throw TransactionError.InDoubt(Failure("\(name) lost"))
+        }
+    }
+}

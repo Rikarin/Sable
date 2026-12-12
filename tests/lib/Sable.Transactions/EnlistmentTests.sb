@@ -1,0 +1,180 @@
+module EnlistmentTests
+
+// How a transaction's resources are asked to prepare and told the
+// outcome: one phase or two, volatile and durable, votes, failures. Run
+// with
+//     tools/stdlib-coverage.sh Sable.Transactions
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Transactions
+
+import TransactionSupport
+
+// A transaction of the resources, committed: what it threw, if anything.
+fn commit(_ resources: (any TransactionResource, ResourceDurability)[>..]) async -> TransactionError? {
+    let transaction = Transaction()
+    for (resource, durability) in resources {
+        try! transaction.enlist(resource, durability: durability)
+    }
+
+    do {
+        try await transaction.commit()
+    } catch {
+        return error
+    }
+
+    return none
+}
+
+@test
+fn aTransactionOfNoResourceCommits() async {
+    let transaction = Transaction()
+    try! await transaction.commit()
+    assertEqual(transaction.status, .Committed)
+    assertEqual(transaction.enlistmentCount, 0)
+}
+
+@test
+fn aResourceAloneCommitsInOnePhase() async {
+    let journal = Journal()
+    expect(await commit([(OnePhase("db", journal), .Durable)]) == none)
+    assertEqual(journal.text, "db:singlePhase")
+}
+
+@test
+fn aResourceAloneThatCannotPrepareRollsBack() async {
+    let journal = Journal()
+    let error = await commit([(Recorder("cache", journal, vote: .Throws), .Volatile)])
+    assertEqual(error?.cause as? Failure, Failure("cache cannot prepare"))
+    assertEqual(journal.text, "cache:prepare cache:rollback")
+}
+
+@test
+fn aResourceAloneThatVotesReadOnlyHearsNoMore() async {
+    let journal = Journal()
+    expect(await commit([(Recorder("reader", journal, vote: .ReadOnly), .Durable)]) == none)
+    assertEqual(journal.text, "reader:prepare")
+}
+
+@test
+fn oneDurableResourceCommitsInOnePhaseAfterTheVolatileOnesPrepare() async {
+    let journal = Journal()
+    let error = await commit([
+        (OnePhase("db", journal), .Durable),
+        (Recorder("cache", journal), .Volatile),
+        (Recorder("index", journal), .Volatile),
+    ])
+
+    expect(error == none)
+    assertEqual(journal.text, "cache:prepare index:prepare db:singlePhase cache:commit index:commit")
+}
+
+@test
+fn aDurableResourceThatAbortsRollsTheVolatileOnesBack() async {
+    let journal = Journal()
+    let error = await commit([(Recorder("cache", journal), .Volatile), (OnePhase("db", journal, ending: .Aborts), .Durable)])
+    assertEqual(error?.cause as? Failure, Failure("db aborted"))
+    assertEqual(journal.text, "cache:prepare db:singlePhase cache:rollback")
+}
+
+@test
+fn aDurableResourceInDoubtTellsTheVolatileOnes() async {
+    let journal = Journal()
+    let transaction = Transaction()
+    try! transaction.enlist(Recorder("cache", journal))
+    try! transaction.enlist(OnePhase("db", journal, ending: .InDoubt), durability: .Durable)
+    let error = await expectThrows(TransactionError.self) { try await transaction.commit() }
+    assertEqual(error?.cause as? Failure, Failure("db lost"))
+    assertEqual(require(error).description(), "whether the transaction committed is not known: db lost")
+    assertEqual(transaction.status, .InDoubt)
+    assertEqual(journal.text, "cache:prepare db:singlePhase cache:inDoubt")
+}
+
+@test
+fn aResourceThatCommitsInOnePhaseByDefaultPreparesThenCommits() async {
+    let journal = Journal()
+    expect(await commit([(Recorder("cache", journal), .Volatile), (Recorder("db", journal), .Durable)]) == none)
+    assertEqual(journal.text, "cache:prepare db:prepare db:commit cache:commit")
+}
+
+@test
+fn severalDurableResourcesGoThroughBothPhases() async {
+    let journal = Journal()
+    let error = await commit([
+        (OnePhase("orders", journal), .Durable),
+        (Recorder("cache", journal), .Volatile),
+        (Recorder("queue", journal), .Durable),
+    ])
+
+    expect(error == none)
+    assertEqual(journal.text, "cache:prepare orders:prepare queue:prepare orders:commit queue:commit cache:commit")
+}
+
+@test
+fn aReadOnlyVoteIsLeftOutOfPhaseTwo() async {
+    let journal = Journal()
+    let error = await commit([
+        (Recorder("a", journal), .Durable),
+        (Recorder("reader", journal, vote: .ReadOnly), .Durable),
+        (Recorder("b", journal), .Durable),
+    ])
+
+    expect(error == none)
+    assertEqual(journal.text, "a:prepare reader:prepare b:prepare a:commit b:commit")
+}
+
+@test
+fn aVolatileResourceThatCannotPrepareRollsEveryOneBack() async {
+    let journal = Journal()
+    let error = await commit([
+        (Recorder("reader", journal, vote: .ReadOnly), .Volatile),
+        (Recorder("cache", journal, vote: .Throws), .Volatile),
+        (Recorder("db", journal), .Durable),
+    ])
+
+    assertEqual(error?.cause as? Failure, Failure("cache cannot prepare"))
+    assertEqual(require(error).description(), "the transaction was rolled back: cache cannot prepare")
+    assertEqual(journal.text, "reader:prepare cache:prepare cache:rollback db:rollback")
+}
+
+@test
+fn aDurableResourceThatCannotPrepareRollsEveryOneBack() async {
+    let journal = Journal()
+    let transaction = Transaction()
+    try! transaction.enlist(Recorder("cache", journal))
+    try! transaction.enlist(Recorder("orders", journal), durability: .Durable)
+    try! transaction.enlist(Recorder("queue", journal, vote: .Throws), durability: .Durable)
+    try! transaction.enlist(Recorder("audit", journal), durability: .Durable)
+    let error = await expectThrows(TransactionError.self) { try await transaction.commit() }
+    assertEqual(error?.cause as? Failure, Failure("queue cannot prepare"))
+    assertEqual(transaction.status, .Aborted)
+    assertEqual(journal.text, "cache:prepare orders:prepare queue:prepare cache:rollback orders:rollback queue:rollback audit:rollback")
+}
+
+@test
+fn resourcesEnlistedFromChildTasksAllTakePart() async throws {
+    let journal = Journal()
+    try await Transaction.scope {
+        await withTaskGroup(of: Void.self) { group in
+            for name in ["a", "b", "c", "d"] {
+                group.spawn { try! Transaction.current!.enlist(Recorder(name, journal), durability: .Durable) }
+            }
+        }
+
+        assertEqual(require(Transaction.current).enlistmentCount, 4)
+    }
+
+    for name in ["a", "b", "c", "d"] {
+        expect(journal.text.contains("\(name):commit"))
+    }
+}
+
+@test
+fn theErrorsSayWhatHappened() {
+    assertEqual(TransactionError.InvalidOperation("why").description(), "why")
+    assertEqual(TransactionError.InvalidOperation("why").debugDescription(), "why")
+    expect(TransactionError.InvalidOperation("why").cause == none)
+    assertEqual(TransactionError.InDoubt(none).description(), "whether the transaction committed is not known")
+    assertEqual(TransactionError.Aborted(Failure("x")).cause as? Failure, Failure("x"))
+}

@@ -1285,15 +1285,11 @@ extension FunctionLowering {
         // whether what it holds is of a class that conforms.
         let kind = sub(operand.type).typeKind
         if kind == .Class || kind == .Actor {
-            guard let value = expression(operand), let classType = value.type as? ClassType else {
+            guard let value = expression(operand), value.type is ClassType else {
                 return none
             }
 
-            let box = emit(AllocRefInst(generator.existentialBox(classType)))
-            _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
-            let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
-            _ = emit(DestroyValueInst(box))
-            return asked
+            return castObject(value, cast)
         }
 
         guard let existential = borrow(operand) else {
@@ -1305,16 +1301,38 @@ extension FunctionLowering {
         return result
     }
 
-    /// 'shape as? Square', and 'as!', which traps where 'as?' gives none.
-    fn existentialDowncast(_ conversion: BoundConversion) -> SilValue? {
-        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
-        let target = castTarget(SilGen.asked(conversion, sub(conversion.type)))
-        guard let cast = castBox(conversion.operand, target, conversion), let result = cast.type as? EnumType else {
-            return none
+    /// An object, owned, asked by 'cast' whether its class conforms: put
+    /// in the box of its static class first, as castBox does.
+    fn castObject(_ value: SilValue, _ cast: (name: String, type: FunctionType)) -> SilValue {
+        let box = emit(AllocRefInst(generator.existentialBox(value.type as! ClassType)))
+        _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
+        let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
+        _ = emit(DestroyValueInst(box))
+        return asked
+    }
+
+    /// castBox of a value already lowered, owned, which it ends: an object
+    /// or an existential.
+    fn castHeld(_ value: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
+        guard let cast = generator.existentialCast(target, at.syntax) else {
+            destroy(value)
+            return missing(at, "the cast to '\(target.toDisplayString())'")
         }
 
-        if optional {
-            return cast
+        if value.type is ClassType {
+            return castObject(value, cast)
+        }
+
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(StructExtractInst(value, 0))]))
+        destroy(value)
+        return result
+    }
+
+    /// What a cast's optional result holds, which the code has said is
+    /// there: a trap, with 'message', where it is none.
+    fn forcedSome(_ cast: SilValue, _ message: String) -> SilValue? {
+        guard let result = cast.type as? EnumType else {
+            return none
         }
 
         let someIndex = result.caseIndex("Some")
@@ -1324,13 +1342,28 @@ extension FunctionLowering {
         jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), message))
         jump(UnreachableInst())
 
         current = present
         let value = owned(payload)
         destroy(cast)
         return value
+    }
+
+    /// 'shape as? Square', and 'as!', which traps where 'as?' gives none.
+    fn existentialDowncast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
+        let target = castTarget(SilGen.asked(conversion, sub(conversion.type)))
+        guard let cast = castBox(conversion.operand, target, conversion), cast.type is EnumType else {
+            return none
+        }
+
+        if optional {
+            return cast
+        }
+
+        return forcedSome(cast, "cast to '\(target.toDisplayString())' failed")
     }
 
     /// A call of the instance of a generic function that serves every type

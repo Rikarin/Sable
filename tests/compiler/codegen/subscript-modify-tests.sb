@@ -439,7 +439,7 @@ fn main() {
     var groups: [Int: Int[>..]] = [:]
     group(&groups, 1, 2)
 }
-//=== a-mutating-call-whose-arguments-reach-the-receiver-reads-and-sets-back-1
+//=== a-mutating-call-whose-arguments-reach-the-receiver-evaluates-them-before-the-access-1
 //@ run: run
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -460,9 +460,9 @@ fn main() {
     push(&groups, 5)
     print("\(groups[1]!)")
 }
-//=== a-mutating-call-whose-arguments-reach-the-receiver-reads-and-sets-back-2
+//=== a-mutating-call-whose-arguments-reach-the-receiver-evaluates-them-before-the-access-2
 //@ run: dump sil -O0
-//@ view: grep -o (?m)^sil @Test\.grow (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:])))|^sil @Test\.push (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))
+//@ view: grep -o (?m)^sil @Test\.grow (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.push (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))
 module Test
 @inline(never)
 fn grow(_ groups: inout [Int: Int[>..]]) {
@@ -479,6 +479,152 @@ fn main() {
     grow(&groups)
     push(&groups, 5)
     print("\(groups[1]!)")
+}
+//=== a-mutating-calls-arguments-are-evaluated-in-order-before-the-modify
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Log {
+    var text: String = ""
+}
+
+struct Place {
+    let at: Int
+}
+
+struct Index {
+    var places: [String: Place[>..]] = [:]
+}
+
+final class Owner {
+    var index = Index()
+    let log = Log()
+
+    fn key(_ s: String) -> String {
+        log.text += "k"
+        return s
+    }
+
+    fn place(_ i: Int) -> Place {
+        log.text += "p"
+        return Place(at: i)
+    }
+
+    fn add(_ s: String, _ i: Int) {
+        index.places[key(s), default: []].append(place(i))
+    }
+
+    // The argument reads the dictionary it is appended to.
+    fn addCount(_ s: String) {
+        index.places[key(s), default: []].append(place(index.places.count))
+    }
+
+    fn addForced(_ s: String, _ i: Int) {
+        index.places[key(s)]!.append(place(i))
+    }
+}
+
+struct Box {
+    var lists: [Int: Int[>..]] = [0: []]
+}
+
+fn noted(_ log: Log, _ text: String, _ value: Int) -> Int {
+    log.text += text
+    return value
+}
+
+// Changes the list the call appends to, before its access begins.
+fn grow(_ lists: inout [Int: Int[>..]], _ log: Log) -> Int {
+    log.text += "g"
+    lists[0, default: []].append(100)
+    return lists[0]!.count
+}
+
+fn local(_ log: Log) -> [Int: Int[>..]] {
+    var lists: [Int: Int[>..]] = [0: [], 1: []]
+    for i in 0..<3 {
+        lists[noted(log, "k", i % 2)]!.append(noted(log, "v", i))
+    }
+
+    lists[0]!.append(lists.count)
+    lists[1, default: []].append(lists[0]!.count)
+    lists[0]!.append(grow(&lists, log))
+    return lists
+}
+
+fn field(_ log: Log) -> Box {
+    var box = Box()
+    box.lists[noted(log, "K", 0)]!.append(noted(log, "V", box.lists[0]!.count + 1))
+    box.lists[noted(log, "K", 0)]!.append(contentsOf: [noted(log, "A", 7), noted(log, "B", 8)])
+    return box
+}
+
+@main
+fn main() {
+    let owner = Owner()
+    owner.add("a", 1)
+    owner.add("a", 2)
+    owner.addCount("b")
+    owner.addCount("c")
+    owner.addForced("a", 3)
+    print("\(owner.index.places["a"]!.count) \(owner.index.places["b"]![0].at) \(owner.index.places["c"]![0].at) \(owner.log.text)")
+
+    let log = Log()
+    let lists = local(log)
+    print("\(lists[0]!) \(lists[1]!) \(log.text)")
+    let box = field(log)
+    print("\(box.lists[0]!) \(log.text)")
+
+    // A local a closure captures, which any call may reach; and a closure
+    // argument, which runs inside the call, reads it and sets it back.
+    var captured: [Int: Int[>..]] = [0: []]
+    let size = { captured[0]!.count }
+    captured[noted(log, "x", 0)]!.append(size())
+    captured[0, default: []].append(size())
+    captured[0]!.sort(by: { $0 + size() > $1 + size() })
+    print("\(captured[0]!) \(log.text)")
+}
+//=== a-mutating-calls-arguments-are-evaluated-in-order-before-the-modify-in-sil
+//@ source: a-mutating-calls-arguments-are-evaluated-in-order-before-the-modify
+//@ run: dump sil -O0 --function Test.Owner.add --function Test.Owner.addCount --function Test.Owner.addForced --function Test.local --function Test.field
+//@ view: grep ^sil @|function_ref @Test\.(?:Owner\.)?(?:key|place|noted|grow) |function_ref @[^\s:]*\.subscript[^\s:]*?\.(?:get|set|modify)(?=[$\s:])
+//=== a-mutating-calls-arguments-with-calls-append-in-place-counted
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+module Test
+
+struct Place {
+    let at: Int
+}
+
+final class Index {
+    var places: [String: Place[>..]] = [:]
+}
+
+fn place(_ i: Int) -> Place {
+    return Place(at: i)
+}
+
+fn key(_ i: Int) -> String {
+    return i % 2 == 0 ? "even" : "odd"
+}
+
+// Each append is to the list where it is kept: a list read out and set
+// back would be copied by each, a thousand allocations.
+@main
+fn main() {
+    let index = Index()
+    var lists: [String: Place[>..]] = ["k": []]
+    let size = { lists.count }
+    for i in 0..<1000 {
+        index.places[key(i), default: []].append(place(i))
+        lists["k"]!.append(place(i))
+    }
+
+    print("\(index.places["even"]!.count) \(index.places["odd"]!.count) \(lists["k"]!.count) \(size())")
 }
 //=== changing-a-dictionarys-optional-value-is-one-probe
 //@ run: dump sil -O0
@@ -501,7 +647,7 @@ fn main() {
 }
 //=== a-mutating-member-of-a-dictionarys-value-is-one-probe
 //@ run: dump sil -O0
-//@ view: grep -o (?m)^sil @Test\.push (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.chain (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.negate (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.grow (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:])))
+//@ view: grep -o (?m)^sil @Test\.push (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.chain (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.negate (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))|^sil @Test\.grow (?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*function_ref @[^\s:]*\.subscript[^\s:]*\.modify(?=[$\s:]))(?![^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*(?:function_ref @[^\s:]*\.subscript[^\s:]*\.get(?=[$\s:])|function_ref @[^\s:]*\.subscript[^\s:]*\.set(?=[$\s:])))
 module Test
 @inline(never)
 fn push(_ d: inout [String: Int[>..]], _ k: String, _ v: Int) {

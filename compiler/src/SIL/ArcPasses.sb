@@ -80,14 +80,45 @@ struct SilEdit {
 final class Uses {
     var uses: Dictionary<SilValue, SilInstruction[>..]> = [:]
 
+    // An instruction's operands are few: one used twice is found by looking
+    // back over those before it, not with a set made for each instruction,
+    // which was most of what this cost (#703). The table is made big enough
+    // for a value per instruction at the start.
     init(_ function: SilFunction) {
+        var count = 0
+        for block in function.blocks {
+            count += block.instructions.count + block.arguments.count
+        }
+
+        uses.reserveCapacity(count)
         for block in function.blocks {
             for instruction in block.instructions {
-                var seen = Set<SilValue>()
-                for operand in instruction.operands {
-                    if seen.insert(operand) {
+                let operands = instruction.operandList
+                let n = operands.count
+                if n > 16 {
+                    var seen = Set<SilValue>()
+                    for operand in operands {
+                        if seen.insert(operand) {
+                            uses[operand, default: []].append(instruction)
+                        }
+                    }
+
+                    continue
+                }
+
+                var k = 0
+                while k < n {
+                    let operand = operands[k]
+                    var j = 0
+                    while j < k && !(operands[j] === operand) {
+                        j += 1
+                    }
+
+                    if j == k {
                         uses[operand, default: []].append(instruction)
                     }
+
+                    k += 1
                 }
             }
         }
@@ -426,7 +457,9 @@ public final class BorrowLoads: SilPass {
         }
 
         // The blocks between: each only branches on, towards the join, or
-        // traps, and writes nothing; none leads back to the load.
+        // traps, and writes nothing; none leads back to the load. At most
+        // 128: an initialiser of a dozen optionals each worked out by '&&'
+        // and '?:', inlined (FileMetadata's, #807), has 33.
         var between = Set<SilBlock>()
         var pending = block.successors
         var used: Set<SilBlock>? = none
@@ -451,7 +484,7 @@ public final class BorrowLoads: SilPass {
             // ends nothing and leads nowhere: the borrow ends with the trap.
             let nextTerminator = next.terminator
             let traps = nextTerminator is UnreachableInst && !returning.contains(next)
-            if next === block || between.count >= 32 || !(traps || nextTerminator is BranchInst || nextTerminator is CondBranchInst || nextTerminator is SwitchEnumInst) {
+            if next === block || between.count >= 128 || !(traps || nextTerminator is BranchInst || nextTerminator is CondBranchInst || nextTerminator is SwitchEnumInst) {
                 return none
             }
 
@@ -974,6 +1007,9 @@ public final class BorrowLoads: SilPass {
 ///   which is then destroyed — a view of something, such as a string's
 ///   'utf8': its fields are the values it was made of, each destroyed where
 ///   it was, and a copy made to put in it is then one of the two above.
+/// - A struct only lent. '%s = struct (%c)' of copies, lent to a call and
+///   then destroyed in its block while what they copied lives on: 'struct
+///   [borrowed]' of what they copied, without the copies or the destroy.
 public final class ForwardCopies: SilPass {
     public init() { }
 
@@ -994,6 +1030,11 @@ public final class ForwardCopies: SilPass {
                         break
                     }
 
+                    if let load = instruction as? LoadInst, load.kind == .Take, load.address is AllocStackInst, ForwardCopies.tryStoredThenTaken(block, i, load, uses) {
+                        changed = true
+                        break
+                    }
+
                     if let read = instruction as? BuiltinInst, read.name == "array_get", !read.type.isTrivial {
                         if ForwardCopies.tryBorrowedElement(block, i, read, uses) || ForwardCopies.tryBorrowedElementAcrossSwitch(function, block, i, read, uses)
                             || ForwardCopies.tryElementOfHeldArray(function, block, i, read, uses) {
@@ -1005,7 +1046,7 @@ public final class ForwardCopies: SilPass {
                         continue
                     }
 
-                    if let made = instruction as? StructInst, ForwardCopies.tryTakeApart(function, block, made, uses) {
+                    if let made = instruction as? StructInst, ForwardCopies.tryTakeApart(function, block, made, uses) || ForwardCopies.tryLendStruct(function, block, made, uses) {
                         changed = true
                         break
                     }
@@ -1227,6 +1268,128 @@ public final class ForwardCopies: SilPass {
         }
 
         SilEdit.remove(block, made)
+        return true
+    }
+
+    /// A struct made of copies only to be lent — a view of a string's bytes
+    /// passed to a call, 'isDotNamed(text.utf8)' (#807) — and destroyed in
+    /// its own block, while what each copy is of lives on, is made of those
+    /// borrowed: 'struct [borrowed]', no copy, no destroy. What a copy is of
+    /// stays alive to the destroy as tryBorrowedCopy has it; a 'load_borrow'
+    /// of storage only what is given its address writes, ended before, ends
+    /// at the destroy instead, where nothing between writes the storage.
+    static fn tryLendStruct(_ function: SilFunction, _ block: SilBlock, _ made: StructInst, _ uses: Uses) -> Bool {
+        if made.borrowed || made.type.isTrivial || made.structType.deinitFunction != none || made.structType.isInline {
+            return false
+        }
+
+        // Lent in the block, then destroyed once, after every other use.
+        let madeAt = SilEdit.indexOf(block.instructions, made)
+        var destroy: DestroyValueInst? = none
+        for user in uses.of(made) {
+            if !SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) < madeAt {
+                return false
+            }
+
+            if let found = user as? DestroyValueInst, !found.uncounted, destroy == none {
+                destroy = found
+                continue
+            }
+
+            if user.isTerminator || Uses.consumes(user, made) {
+                return false
+            }
+        }
+
+        guard let ending = destroy else {
+            return false
+        }
+
+        let end = SilEdit.indexOf(block.instructions, ending)
+        if uses.of(made).contains(where: { u in SilEdit.indexOf(block.instructions, u) > end }) {
+            return false
+        }
+
+        // Each field that holds an object is a copy made in the block for
+        // the struct alone, of something that lives to the destroy.
+        var copies: CopyValueInst[>..] = []
+        var sunk: EndBorrowInst[>..] = []
+        for field in made.operands {
+            if field.type.isTrivial {
+                continue
+            }
+
+            guard let copy = field as? CopyValueInst, SilEdit.same(copy.block, block), uses.of(copy).count == 1, !copies.contains(where: { $0 === copy }) else {
+                return false
+            }
+
+            let source = copy.value
+            let root = ForwardCopies.root(source)
+            if root == none && !ForwardCopies.isParameterBorrow(source) {
+                return false
+            }
+
+            var k = SilEdit.indexOf(block.instructions, copy) + 1
+            while k < end {
+                let instruction = block.instructions[k]
+                if let kept = root, Uses.consumes(instruction, kept) || ForwardCopies.endsBorrowOf(instruction, kept) {
+                    guard let ended = instruction as? EndBorrowInst, ForwardCopies.lastsTo(ended, block, k, end), !sunk.contains(where: { $0 === ended }) else {
+                        return false
+                    }
+
+                    sunk.append(ended)
+                }
+
+                k += 1
+            }
+
+            copies.append(copy)
+        }
+
+        if copies.isEmpty {
+            return false
+        }
+
+        for copy in copies {
+            Uses.replace(function, copy, copy.value)
+            SilEdit.remove(block, copy)
+        }
+
+        // The borrows sunk end where the struct was destroyed, after every
+        // use of it.
+        made.borrowed = true
+        for ended in sunk {
+            SilEdit.remove(block, ended)
+        }
+
+        var place = SilEdit.indexOf(block.instructions, ending)
+        SilEdit.remove(block, ending)
+        for ended in sunk {
+            block.instructions.insert(ended, at: place)
+            place += 1
+        }
+
+        return true
+    }
+
+    /// Whether a 'load_borrow''s end can move from 'at' down to 'until':
+    /// what it reads is a stack slot, an inout parameter or a constant
+    /// global, which only what is given its address writes, and nothing
+    /// between is given it but to read it.
+    static fn lastsTo(_ ended: EndBorrowInst, _ block: SilBlock, _ at: Int, _ until: Int) -> Bool {
+        guard let load = ended.borrowed as? LoadBorrowInst, let storage = BorrowLoads.exclusiveOf(load.address) else {
+            return false
+        }
+
+        var k = at + 1
+        while k < until {
+            if BorrowLoads.mayWrite(block.instructions[k], storage, none) {
+                return false
+            }
+
+            k += 1
+        }
+
         return true
     }
 
@@ -1579,7 +1742,7 @@ public final class ForwardCopies: SilPass {
         // element or only traps.
         for target in cases {
             if function.blocks.count(where: { b in
-                b.successors.contains(where: { $0 === target })
+                b.branchesTo(target)
             }) != 1
                 || (destroys[target] == none && !(target.terminator is UnreachableInst)) {
                 return false
@@ -1720,6 +1883,48 @@ public final class ForwardCopies: SilPass {
         }
 
         return false
+    }
+
+    /// A slot that only passes a value on: stored, then taken in the same
+    /// block with nothing between, then at most destroyed — empty — and
+    /// freed. The take is the value stored, and the slot is not used. A
+    /// 'match' arm's binding the arm gives as its value is this
+    /// ('case .Array(let items) => items', #841): the copy stored is then
+    /// the one the binding the match initialises is stored with, which
+    /// BorrowLets can borrow.
+    static fn tryStoredThenTaken(_ block: SilBlock, _ index: Int, _ load: LoadInst, _ uses: Uses) -> Bool {
+        let slot = load.address as! AllocStackInst
+        if slot.unmanaged || index == 0 {
+            return false
+        }
+
+        guard let store = block.instructions[index - 1] as? StoreInst, store.address === slot, !(store.value === slot) else {
+            return false
+        }
+
+        var destroys: DestroyAddrInst[>..] = []
+        for user in uses.of(slot) {
+            if user === store || user === load || user is DeallocStackInst {
+                continue
+            }
+
+            // Only an end of the emptied slot, after the take in its block.
+            guard let destroy = user as? DestroyAddrInst, !destroy.uncounted, SilEdit.same(destroy.block, block), SilEdit.indexOf(block.instructions, destroy) > index else {
+                return false
+            }
+
+            destroys.append(destroy)
+        }
+
+        let value = store.value
+        Uses.replace(block.function, load, value)
+        for destroy in destroys {
+            SilEdit.remove(block, destroy)
+        }
+
+        SilEdit.remove(block, load)
+        SilEdit.remove(block, store)
+        return true
     }
 
     /// A local's last use, a call's 'consuming' argument: the value is moved
@@ -2286,7 +2491,7 @@ public final class ForwardCopies: SilPass {
 
         var switched: SilValue? = none
         for predecessor in block.function.blocks {
-            if !predecessor.successors.contains(where: { $0 === block }) {
+            if !predecessor.branchesTo(block) {
                 continue
             }
 

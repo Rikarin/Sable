@@ -568,6 +568,12 @@ extension ShapeChecker {
             selfType = v(readType)
         }
 
+        // On an existential: opened where it is called, as a type known by
+        // the metadata and the tables it holds (docs/06 §6.2).
+        if let existential = selfType as? ExistentialTypeSymbol {
+            return openedRequirementAllowed(call, existential, proto, selfParameter!)
+        }
+
         // On a type known here: that type's own member, as lowering calls
         // it.
         if let knownType = selfType, !mentions(knownType) {
@@ -631,42 +637,10 @@ extension ShapeChecker {
         // knows by its metadata, or that the program names, with the tables
         // asked; what is called may write one out.
         if let ownShape = generator.ownShape(callee) {
-            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-            for parameter in ownShape.parameters {
-                let given = parameter.opaqueParameter == none ? call.substitution.lookup(parameter) : SilGen.opaqueGiven(call, parameter)
-                guard let found = given else {
-                    return no()
-                }
-
-                let bound = v(found)
-                map[parameter] = bound
-                if isOwn(bound) {
-                    let has = known(bound)
-                    if !ownShape.protocolsOf(parameter).allSatisfy({ needed in
-                        has.contains(where: { $0 === needed })
-                    }) {
-                        return no()
-                    }
-                } else if mentions(bound) {
-                    if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
-                        return no()
-                    }
-                } else {
-                    guard bound is NamedTypeSymbol || bound is ArrayTypeSymbol, let lowered = generator.lower(bound) else {
-                        return no()
-                    }
-
-                    if let nominal = lowered as? NominalType, nominal.isNoncopyable {
-                        return no()
-                    }
-
-                    if bound.equals(core.never) || !ownShape.protocolsOf(parameter).allSatisfy({ needed in Conversions.satisfies(bound, needed) && self.generator.meetsOnce(bound, needed) }) {
-                        return no()
-                    }
-                }
+            guard let ownBound = ownBindings(call, ownShape) else {
+                return no()
             }
 
-            let ownBound = TypeSubstitution(map)
             describes = true
             debugDescribes = true
             var i = 0
@@ -694,6 +668,112 @@ extension ShapeChecker {
 
         let returned = SilGen.resultOf(callee)!
         return SilGen.mentions(returned, [selfParameter!]) ? sameThrough(returned, proto, onType, call.type) : !mentions(call.type)
+    }
+
+    /// What a call binds a requirement's own type parameters to: each a
+    /// type this code knows by its metadata, or one the program names, with
+    /// the tables asked. None where one is not.
+    fn ownBindings(_ call: BoundCall, _ ownShape: GenericShape) -> TypeSubstitution? {
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for parameter in ownShape.parameters {
+            let given = parameter.opaqueParameter == none ? call.substitution.lookup(parameter) : SilGen.opaqueGiven(call, parameter)
+            guard let found = given else {
+                return none
+            }
+
+            let bound = v(found)
+            map[parameter] = bound
+            if isOwn(bound) {
+                let has = known(bound)
+                if !ownShape.protocolsOf(parameter).allSatisfy({ needed in
+                    has.contains(where: { $0 === needed })
+                }) {
+                    return none
+                }
+            } else if mentions(bound) {
+                if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
+                    return none
+                }
+            } else {
+                guard bound is NamedTypeSymbol || bound is ArrayTypeSymbol, let lowered = generator.lower(bound) else {
+                    return none
+                }
+
+                if let nominal = lowered as? NominalType, nominal.isNoncopyable {
+                    return none
+                }
+
+                if bound.equals(core.never) || !ownShape.protocolsOf(parameter).allSatisfy({ needed in Conversions.satisfies(bound, needed) && self.generator.meetsOnce(bound, needed) }) {
+                    return none
+                }
+            }
+        }
+
+        return TypeSubstitution(map)
+    }
+
+    /// A requirement generic over parameters of its own, called on an
+    /// existential: lowering opens it, as code that knows its types does,
+    /// and calls the entry of the table it holds, given what the call binds
+    /// the requirement's own type parameters to (#813). An existential of
+    /// protocols that are not generic, and a requirement whose signature
+    /// names neither Self nor an associated type, whose results would be
+    /// erased again.
+    fn openedRequirementAllowed(_ call: BoundCall, _ existential: ExistentialTypeSymbol, _ proto: NamedTypeSymbol, _ selfParameter: TypeParameterSymbol) -> Bool {
+        let callee = call.function
+        guard existential.metatypeOf == none, !mentions(existential), let receiver = call.receiver, !(receiver is BoundTypeExpression), !(receiver.type is MetatypeTypeSymbol),
+            let ownShape = generator.ownShape(callee) else {
+            return no()
+        }
+
+        var parts: NamedTypeSymbol[>..] = []
+        for part in CompositionTypeSymbol.partsOf(existential.constraint) {
+            guard let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, named.originalDefinition.typeParameters.isEmpty else {
+                return no()
+            }
+
+            parts.append(named.originalDefinition)
+        }
+
+        if !SilGen.protocolClosure(parts).contains(where: { $0 === proto }) {
+            return no()
+        }
+
+        // One that changes the value changes it in the box, made the
+        // existential's own: the existential is a place.
+        if callee.isMutating && !isPlace(receiver) {
+            return no()
+        }
+
+        guard let ownBound = ownBindings(call, ownShape) else {
+            return no()
+        }
+
+        // Its 'some P' parameters' types read as what the call binds them to.
+        if callee.parameters.contains(where: { SilGen.mentions(SilGen.substitute(ownBound, $0.type), [selfParameter]) })
+            || SilGen.mentions(SilGen.substitute(ownBound, SilGen.resultOf(callee)!), [selfParameter]) {
+            return no()
+        }
+
+        if let thrown = callee.thrownType {
+            let read = SilGen.substitute(ownBound, thrown)
+            if SilGen.mentions(read, [selfParameter]) || !throwsAllowed(read) {
+                return no()
+            }
+        }
+
+        describes = true
+        debugDescribes = true
+        var i = 0
+        while i < callee.parameters.count && i < call.arguments.count {
+            if !ownTypeAs(callee.parameters[i].type, SilGen.passedAsItIs(call.arguments[i]).type, ownBound, proto, selfParameter, existential) {
+                return no()
+            }
+
+            i += 1
+        }
+
+        return ownTypeAs(SilGen.resultOf(callee)!, call.type, ownBound, proto, selfParameter, existential)
     }
 
     /// Whether a requirement's type, with its own type parameters bound,
@@ -724,9 +804,10 @@ extension ShapeChecker {
         }
 
         // A stored field of a generic struct this function holds, where its
-        // metadata says.
+        // metadata says; or of one that is not generic, where it is.
         if let holder = access.receiver, !field.isStatic, !field.isComputed, field.builtin == none, let owner = holder.type as? NamedTypeSymbol,
-            owner.typeKind == .Struct || owner.typeKind == .Class || owner.typeKind == .Actor, owner.isConstructed || owner.isGenericDefinition, simple(holder.type), simple(access.type) {
+            owner.typeKind == .Struct || owner.typeKind == .Class || owner.typeKind == .Actor, owner.isConstructed || owner.isGenericDefinition || !mentions(owner), simple(holder.type),
+            simple(access.type) {
             return true
         }
 

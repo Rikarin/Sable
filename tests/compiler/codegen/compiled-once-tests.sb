@@ -687,6 +687,223 @@ fn main() {
     print("\(bump(&two, 2)) \(two.count())")
     all.append(two)
 }
+//=== a-generic-requirement-forwarded-to-an-existential-is-compiled-once
+// (#813) A witness reached through an existential is compiled once, and a
+// conformer whose generic member calls the same requirement on an 'any
+// Store' it holds is one: the existential opened there, given the metadata
+// of the member's own 'some Named' or K. Explicit type parameters, a result
+// of one, a mutating requirement on a field, an error, and a class.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+final class Tag: Named {
+    let text: String
+    init(_ text: String) { self.text = text }
+    fn name() -> String => "tag " + text
+}
+
+protocol Store {
+    fn get(_ key: some Named) -> String
+    fn find<K: Named>(_ key: K, _ n: Int) -> String
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K
+    mutating fn put(_ key: some Named)
+    fn load(_ key: some Named) throws(Missing) -> String
+}
+
+struct Missing: Error {
+    let what: String
+}
+
+struct Leaf: Store {
+    var log: String[>..] = []
+    fn get(_ key: some Named) -> String => "leaf:" + key.name()
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => "leaf \(n):" + key.name()
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => first ? a : b
+    mutating fn put(_ key: some Named) {
+        log.append(key.name())
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String {
+        if log.contains(key.name()) {
+            return "loaded " + key.name()
+        }
+
+        throw Missing(what: key.name())
+    }
+}
+
+struct Layered: Store {
+    var layers: (any Store)[>..]
+    var top: any Store
+    fn get(_ key: some Named) -> String => layers[0].get(key)
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => layers[layers.count - 1].find(key, n + 1)
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => layers[0].pick(a, b, first: !first)
+    mutating fn put(_ key: some Named) {
+        top.put(key)
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String {
+        for layer in layers {
+            do {
+                return try layer.load(key)
+            } catch {
+            }
+        }
+
+        return try top.load(key)
+    }
+}
+
+class Shelf: Store {
+    var inner: any Store
+    init(_ inner: any Store) { self.inner = inner }
+    fn get(_ key: some Named) -> String => "shelf(" + inner.get(key) + ")"
+    fn find<K: Named>(_ key: K, _ n: Int) -> String => "shelf(" + inner.find(key, n) + ")"
+    fn pick<K: Named>(_ a: K, _ b: K, first: Bool) -> K => inner.pick(a, b, first: first)
+    fn put(_ key: some Named) {
+        inner.put(key)
+    }
+
+    fn load(_ key: some Named) throws(Missing) -> String => try inner.load(key)
+}
+
+fn read(_ store: any Store) -> String => store.get(Plain())
+
+@main
+fn main() {
+    print(read(Leaf()))
+    print(read(Layered(layers: [Leaf()], top: Leaf())))
+    let stores: (any Store)[>..] = [Leaf(), Layered(layers: [Leaf(), Shelf(Leaf())], top: Leaf()), Shelf(Layered(layers: [Leaf()], top: Leaf()))]
+    for store in stores {
+        print(store.get(Tag("t")))
+        print(store.find(Plain(), 1))
+        print(store.pick(Tag("a"), Tag("b"), first: true).name())
+    }
+
+    var layered: any Store = Layered(layers: [], top: Leaf())
+    layered.put(Plain())
+    layered.put(Tag("x"))
+    if let shown = layered as? Layered, let leaf = shown.top as? Leaf {
+        print(leaf.log)
+    }
+
+    for key in ["plain", "x", "z"] {
+        do {
+            print(try layered.load(Tag(key)))
+        } catch {
+            print("missing \(error.what)")
+        }
+    }
+
+    let shelf = Shelf(Leaf())
+    var shelved: any Store = shelf
+    shelved.put(Tag("y"))
+    if let leaf = shelf.inner as? Leaf {
+        print(leaf.log)
+    }
+}
+//=== layered-files-forward-generic-members-to-their-layers
+// (#813) As a composite file system does: a class whose throwing members,
+// generic over the path's type, find the layer to call through an optional
+// existential ('??'), 'try?' a layer, and forward two type parameters.
+module Test
+
+struct Failure: Error {
+    let path: String
+}
+
+protocol PathLike {
+    var text: String { get }
+}
+
+struct Path: PathLike {
+    let text: String
+}
+
+extension String: PathLike {
+    var text: String => self
+}
+
+protocol Files {
+    fn read(_ path: some PathLike) throws(Failure) -> String
+    fn has(_ path: some PathLike) throws(Failure) -> Bool
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure)
+}
+
+final class Memory: Files {
+    var files: [String: String]
+    init(_ files: [String: String]) { self.files = files }
+    fn read(_ path: some PathLike) throws(Failure) -> String {
+        guard let found = files[path.text] else {
+            throw Failure(path: path.text)
+        }
+
+        return found
+    }
+
+    fn has(_ path: some PathLike) throws(Failure) -> Bool {
+        if files[path.text] == none {
+            throw Failure(path: path.text)
+        }
+
+        return true
+    }
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure) {
+        guard let found = files.remove(source.text) else {
+            throw Failure(path: source.text)
+        }
+
+        files[target.text] = found
+    }
+}
+
+final class Composite: Files {
+    let layers: (any Files)[>..]
+    init(_ layers: (any Files)[>..]) { self.layers = layers }
+
+    fn holder(_ path: some PathLike) -> (any Files)? {
+        for layer in layers {
+            if (try? layer.has(path)) != none {
+                return layer
+            }
+        }
+
+        return none
+    }
+
+    fn read(_ path: some PathLike) throws(Failure) -> String => try (holder(path) ?? layers[0]).read(path)
+
+    fn has(_ path: some PathLike) throws(Failure) -> Bool => try (holder(path) ?? layers[0]).has(path)
+
+    fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target) throws(Failure) {
+        try layers[0].rename(from: source, to: target)
+    }
+}
+
+@main
+fn main() {
+    let top = Memory(["a": "top a"])
+    let files: any Files = Composite([top, Memory(["a": "low a", "b": "low b"])])
+    for name in ["a", "b", "c"] {
+        do {
+            print(try files.read(Path(text: name)))
+        } catch {
+            print("no \(error.path)")
+        }
+    }
+
+    try! files.rename(from: "a", to: Path(text: "z"))
+    print(try! files.read("z"))
+    print(try! files.read("a"))
+}
 //=== any-any-holds-a-value-of-any-type
 module Test
 
@@ -1739,3 +1956,367 @@ fn main() {
         let held = boxed(Local { n: 4 })
         print((held as! any Named).name())
     }
+//=== an-overridden-generic-method-is-compiled-once-for-its-slot
+// (#819) A method generic over a 'some P' of its own that a subclass
+// overrides takes a slot in the vtable, which holds it compiled once: a call
+// through the base, through 'any Store' (the witness calling the slot) and
+// through the subclass reaches the override, whatever types it passes; a
+// subclass that does not override inherits the base's, and 'super' calls
+// the base's own. Keys of a class and of a struct holding a string, two 'some'
+// parameters, a typed error, and an abstract method.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+struct Word: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+final class Tag: Named {
+    let label: String
+    init(_ label: String) {
+        self.label = label
+    }
+
+    fn name() -> String => "tag " + label
+}
+
+struct Missing: Error {
+    var key: String
+}
+
+protocol Store {
+    fn get(_ key: some Named) -> String
+}
+
+class Base: Store {
+    var reads = 0
+    init() {}
+
+    fn get(_ key: some Named) -> String {
+        reads += 1
+        return "base:" + key.name()
+    }
+
+    fn both(_ a: some Named, _ b: some Named) -> String[>..] => [get(a), get(b)]
+
+    fn find(_ key: some Named) throws(Missing) -> Int {
+        if key.name().isEmpty {
+            throw Missing { key: "" }
+        }
+
+        return key.name().utf8Count
+    }
+}
+
+class Derived: Base {
+    override init() {
+        super.init()
+    }
+
+    override fn get(_ key: some Named) -> String => "derived:" + key.name() + "/" + super.get(key)
+
+    override fn find(_ key: some Named) throws(Missing) -> Int {
+        if key.name() == "plain" {
+            throw Missing { key: key.name() }
+        }
+
+        return try super.find(key) * 10
+    }
+}
+
+class Inheriting: Derived {
+    override init() {
+        super.init()
+    }
+}
+
+class Other: Base {
+    override init() {
+        super.init()
+    }
+}
+
+abstract class Shape {
+    init() {}
+    abstract fn label(_ key: some Named) -> String
+}
+
+class Square: Shape {
+    override init() {
+        super.init()
+    }
+
+    override fn label(_ key: some Named) -> String => "square:" + key.name()
+}
+
+fn read(_ store: any Store) -> String => store.get(Plain())
+
+fn readEach(_ stores: (any Store)[>..], _ key: some Named) -> String[>..] {
+    var all: String[>..] = []
+    for store in stores {
+        all.append(store.get(key))
+    }
+
+    return all
+}
+
+fn tryFind(_ base: Base, _ key: some Named) -> String {
+    do {
+        return "\(try base.find(key))"
+    } catch {
+        return "missing '\(error.key)'"
+    }
+}
+
+@main
+fn main() {
+    print(read(Base()))
+    print(read(Derived()))
+    let b: Base = Derived()
+    print(b.get(Plain()))
+    print(b.get(Word { text: "w" + "ord" }))
+    print(b.get(Tag("t")))
+    print(b.both(Tag("u"), Tag("v")))
+    print(b.reads)
+
+    let d = Derived()
+    print(d.get(Word { text: "direct" }))
+    let i: Base = Inheriting()
+    print(i.get(Tag("inherited")))
+    let o: Base = Other()
+    print(o.get(Plain()))
+    print(readEach([Base(), Derived(), Inheriting(), Other()], Tag("each")))
+
+    print(tryFind(Base(), Plain()))
+    print(tryFind(Derived(), Plain()))
+    print(tryFind(Derived(), Word { text: "abc" }))
+    print(tryFind(Inheriting(), Word { text: "" }))
+    let shape: Shape = Square()
+    print(shape.label(Tag("s")))
+}
+//=== each-some-parameter-is-a-type-parameter-of-its-own
+// (#825) Two 'some Named' parameters of one function given values of
+// different types are two type parameters, as '<A: Named, B: Named>' are: a
+// free function passing its own to another's in the other order, one taking
+// a closure, one returning a closure of both and one giving each to a
+// closure whose parameter is of its type, a struct's method and a generic
+// type's, specialised; an overridden method, compiled once for its
+// vtable slot, through the base and through 'any Joiner'.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+struct Word: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+final class Tag: Named {
+    let label: String
+    init(_ label: String) {
+        self.label = label
+    }
+
+    fn name() -> String => "tag " + label
+}
+
+fn both(_ a: some Named, _ b: some Named) -> String => a.name() + "+" + b.name()
+
+fn one(_ x: some Named) -> String => x.name()
+
+fn around(_ a: some Named, _ n: Int, _ b: some Named) -> String => both(b, a) + " \(n) " + one(b) + " " + both(a, a)
+
+fn joined(_ a: some Named, _ b: some Named, _ join: (String, String) -> String) -> String => join(a.name(), b.name())
+
+fn later(_ a: some Named, _ b: some Named) -> () -> String {
+    return { b.name() + "-" + a.name() }
+}
+
+fn applied<T>(_ value: T, _ f: (T) -> String) -> String => f(value)
+
+// Closures whose parameter is of each 'some' parameter's type.
+fn each(_ a: some Named, _ b: some Named) -> String {
+    let named = { (x: String) in x + "." }
+    return applied(a, { $0.name() + "<" }) + applied(b, { named($0.name()) }) + [b, b].map({ $0.name() }).joined(separator: ",")
+}
+
+struct Pairs {
+    var sep: String
+    fn pair(_ a: some Named, _ b: some Named) -> String => a.name() + sep + b.name()
+}
+
+struct Box<T: Named> {
+    var item: T
+    fn with(_ a: some Named, _ b: some Named) -> String => item.name() + ":" + a.name() + "+" + b.name()
+    fn tagged(_ a: some Named, _ b: some Named) -> (item: T, names: String) => (item, a.name() + b.name())
+}
+
+protocol Joiner {
+    fn join(_ a: some Named, _ b: some Named) -> String
+}
+
+class Pairer: Joiner {
+    init() {}
+    fn join(_ a: some Named, _ b: some Named) -> String => "base " + both(a, b)
+}
+
+class Swapper: Pairer {
+    override init() {
+        super.init()
+    }
+
+    override fn join(_ a: some Named, _ b: some Named) -> String => "swap " + super.join(b, a)
+}
+
+fn joinAll(_ joiners: (any Joiner)[>..], _ a: some Named, _ b: some Named) -> String[>..] {
+    var all: String[>..] = []
+    for joiner in joiners {
+        all.append(joiner.join(a, b))
+    }
+
+    return all
+}
+
+@main
+fn main() {
+    print(both(Plain(), Plain()))
+    print(both(Plain(), Tag("t")))
+    print(both(Tag("u"), Word { text: "w" }))
+    print(around(Plain(), 2, Tag("v")))
+    print(joined(Word { text: "x" }, Tag("y"), { $0 + "&" + $1 }))
+    let made = later(Tag("c"), Plain())
+    print(made())
+    print(each(Plain(), Tag("e")))
+    print(Pairs(sep: "|").pair(Tag("p"), Plain()))
+    let box = Box(item: Tag("box"))
+    print(box.with(Plain(), Word { text: "q" }))
+    let tagged = box.tagged(Plain(), Tag("r"))
+    print(tagged.item.name() + " " + tagged.names)
+    let base: Pairer = Swapper()
+    print(base.join(Plain(), Tag("s")))
+    print(Pairer().join(Tag("a"), Word { text: "b" }))
+    print(joinAll([Pairer(), Swapper()], Word { text: "j" }, Tag("k")))
+}
+//=== a-local-function-with-some-parameters-is-generic
+// (#831) A local function with 'some Named' parameters is generic, as one
+// with '<T: Named>' is: one 'some' and two, given the same and different
+// types, specialised; one capturing locals, one in a closure, ones in a
+// generic function, and ones that recurse polymorphically, compiled once,
+// capturing or not. An instance of a local function, lowered after another
+// instance of the function around it, calls that instance's own: 'outer's
+// 'deep' and 'twice' call 'pair' of the same 'outer'.
+module Test
+
+protocol Named {
+    fn name() -> String
+}
+
+struct Plain: Named {
+    fn name() -> String => "plain"
+}
+
+struct Word: Named {
+    var text: String
+    fn name() -> String => text
+}
+
+final class Tag: Named {
+    let label: String
+    init(_ label: String) {
+        self.label = label
+    }
+
+    fn name() -> String => "tag " + label
+}
+
+struct Wrap<T: Named>: Named {
+    var inner: T
+    fn name() -> String => "w(" + inner.name() + ")"
+}
+
+fn outer<T: Named>(_ given: T, _ times: Int) -> String {
+    fn pair(_ a: some Named) -> String => given.name() + "/" + a.name()
+
+    fn twice<U: Named>(_ a: U) -> String => pair(a) + " " + pair(a)
+
+    fn deep(_ a: some Named, _ depth: Int) -> String {
+        if depth == 0 {
+            return pair(a)
+        }
+
+        return deep(Wrap(inner: a), depth - 1)
+    }
+
+    return pair(Plain()) + " " + twice(given) + " " + deep(given, times)
+}
+
+@main
+fn main() {
+    fn one(_ a: some Named) -> String => a.name()
+    print(one(Plain()))
+    print(one(Tag("t")))
+
+    fn two(_ a: some Named, _ b: some Named) -> String => a.name() + "+" + b.name()
+    print(two(Plain(), Plain()))
+    print(two(Word { text: "w" }, Tag("u")))
+
+    let head = "h:"
+    var count = 0
+    fn counted(_ a: some Named, _ b: some Named) -> String {
+        count += 1
+        return head + a.name() + "," + b.name() + " \(count)"
+    }
+
+    print(counted(Tag("c"), Plain()))
+    print(counted(Plain(), Word { text: "d" }))
+    print(count)
+
+    let inClosure = { (n: Int) -> String in
+        fn inner(_ a: some Named, _ b: some Named) -> String => a.name() + b.name() + "\(n)" + head
+        return inner(Word { text: "x" }, Tag("y")) + " " + inner(Plain(), Plain())
+    }
+
+    print(inClosure(7))
+
+    fn deep(_ a: some Named, _ depth: Int) -> String {
+        if depth == 0 {
+            return a.name()
+        }
+
+        return deep(Wrap(inner: a), depth - 1)
+    }
+
+    print(deep(Plain(), 3))
+    print(deep(Tag("r"), 1))
+
+    let mark = "!"
+    fn deeper(_ a: some Named, _ b: some Named, _ depth: Int) -> String {
+        if depth == 0 {
+            return a.name() + b.name() + mark
+        }
+
+        return deeper(b, Wrap(inner: a), depth - 1)
+    }
+
+    print(deeper(Plain(), Tag("s"), 3))
+    print(outer(Tag("o"), 2))
+    print(outer(Word { text: "p" }, 0))
+}
+//=== a-local-function-with-some-parameters-is-generic-in-sil
+//@ source: a-local-function-with-some-parameters-is-generic
+//@ run: dump sil
+//@ view: grep ^sil @Test\.(main|outer)

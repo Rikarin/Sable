@@ -112,6 +112,18 @@ public final class LlvmEmitter {
     static let layouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
     static let objectLayouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
 
+    /// Whether this thread's module carries an F16 as its bits, an i16,
+    /// converted to a float for each operation and back (#625): on wasm32,
+    /// whose backend in LLVM 19 and 20 (wasi-sdk 25's) promotes a half to
+    /// a float and cannot promote every operation LLVM makes of one (a
+    /// FREEZE, which an '&&' of comparisons, a frozen load or a bitcast
+    /// becomes: "Do not know how to promote this operator's result").
+    /// The module then has no half but at C's calls, which pass one as C
+    /// does. Set by emitModule, as TypeLayout.pointerBytes is.
+    static let halfBitsSet: ThreadLocal<Bool> = ThreadLocal { false }
+
+    static var halfBits: Bool => LlvmEmitter.halfBitsSet.value
+
     // Fields other parts added.
 }
 
@@ -333,6 +345,7 @@ extension LlvmEmitter {
         headerReadersMade = none
         flagLookersMade = none
         TypeLayout.pointerBytes = arch == "wasm32" ? 4 : 8
+        LlvmEmitter.halfBitsSet.value = arch == "wasm32"
         relative = !windows && arch != "wasm32"
         checkExclusivity = silModule.checkExclusivity
         debug?.begin(silModule)
@@ -853,7 +866,14 @@ extension LlvmEmitter {
         text.append("declare i64 @llvm.smax.i64(i64, i64)\n")
         text.append("declare i1 @llvm.expect.i1(i1, i1)\n")
 
-        for t in ["half", "float", "double"] {
+        // No half's on wasm32, where an F16 is its bits (halfBits).
+        if !LlvmEmitter.halfBits {
+            text.append("declare half @llvm.fabs.f16(half)\n")
+            text.append("declare half @llvm.minnum.f16(half, half)\n")
+            text.append("declare half @llvm.maxnum.f16(half, half)\n")
+        }
+
+        for t in LlvmEmitter.halfBits ? ["float", "double"] : ["half", "float", "double"] {
             let suffix = t == "half" ? "f16" : t == "float" ? "f32" : "f64"
             for op in ["sqrt", "floor", "ceil", "trunc", "round", "nearbyint"] {
                 text.append("declare \(t) @llvm.\(op).\(suffix)(\(t))\n")
@@ -917,8 +937,6 @@ extension LlvmEmitter {
         declare ptr @sable_string_concat_many(i64, ptr)
         declare i32 @sable_string_at(ptr, i64)
         declare ptr @sable_string_slice(ptr, i64, i64)
-        declare zeroext i1 @sable_string_contains(ptr, i32)
-        declare i64 @sable_string_index_of(ptr, i32)
         declare ptr @sable_string_trimmed(ptr)
         declare void @sable_io_write(ptr)
         declare void @sable_io_write_error(ptr)
@@ -1025,13 +1043,6 @@ extension LlvmEmitter {
         declare i64 @sable_process_service(i64)
         declare i64 @sable_memory_allocations()
         declare ptr @sable_string_split(ptr, i32)
-        declare i64 @sable_string_hash(ptr, i64)
-        declare i64 @sable_string_hash_range(ptr, i64, i64, i64)
-        declare i64 @sable_string_count_range(ptr, i64, i64)
-        declare i64 @sable_string_compare_range(ptr, i64, i64, ptr, i64, i64)
-        declare i64 @sable_string_utf8_find_range(ptr, i64, i64, ptr, i64, i64)
-        declare i64 @sable_string_utf8_find_any(ptr, i64, i64, ptr)
-        declare i64 @sable_string_utf8_find_last_range(ptr, i64, i64, ptr, i64, i64)
         @sable_hash_seed = external global i64
         declare i64 @sable_random_bits()
         declare void @sable_random_fill(ptr, i64)
@@ -1055,7 +1066,6 @@ extension LlvmEmitter {
         declare i64 @sable_utf8_to_utf16(ptr, i64, i64, ptr, i64)
         declare i64 @sable_utf16_to_utf8(ptr, i64, i64, ptr, i64)
         declare ptr @sable_string_join(ptr, ptr)
-        declare i64 @sable_string_compare(ptr, ptr)
         declare i64 @sable_string_find(ptr, ptr, i64)
         declare ptr @sable_string_from_char(i32)
         declare ptr @sable_string_from_int(i64)
@@ -1072,12 +1082,10 @@ extension LlvmEmitter {
         declare zeroext i1 @sable_string_to_f32(ptr, i64, i64, ptr)
         declare zeroext i1 @sable_char_is_digit(i32)
         declare zeroext i1 @sable_char_from_int(i64, ptr)
-        declare i64 @sable_array_count(ptr)
         declare ptr @sable_array_element(ptr, i64)
         declare ptr @sable_array_append_slot(ptr nocapture, ptr) cold
         declare ptr @sable_array_mutable_element(ptr nocapture, ptr, i64) cold
         declare ptr @sable_array_remove_last(ptr nocapture, ptr) cold
-        declare i64 @sable_array_capacity(ptr)
         declare void @sable_array_reserve(ptr nocapture, ptr, i64)
         declare void @sable_array_truncate(ptr nocapture, ptr, i64)
         declare void @sable_array_append_utf8(ptr nocapture, ptr, ptr, i64, i64)
@@ -1091,6 +1099,8 @@ extension LlvmEmitter {
         declare ptr @sable_array_from_elements(ptr nocapture readonly, i64, ptr)
         declare void @sable_inline_rotate(ptr nocapture, i64, ptr, i64, i64, i64)
         declare void @sable_inline_truncate(ptr nocapture, ptr nocapture, ptr, i64)
+        declare void @sable_inline_append_all(ptr nocapture, ptr nocapture, i64, ptr, ptr nocapture readonly, i64, i64)
+        declare void @sable_inline_append_repeating(ptr nocapture, ptr nocapture, i64, ptr, ptr nocapture readonly, i64)
         declare void @sable_inline_store_slice(ptr nocapture, i64, ptr, i64, i64, ptr, i64, i64)
         declare void @sable_inline_restore(ptr nocapture, i64, ptr, ptr, i64, i64)
         declare void @sable_array_store_slice(ptr nocapture, ptr, i64, i64, ptr, i64, i64)
@@ -1271,6 +1281,7 @@ extension LlvmEmitter {
         declare i64 @sable_net_interface_index(ptr)
         declare void @sable_tasks_drain()
         declare void @sable_task_run_until_main()
+        declare i64 @sable_task_main_browser(ptr, ptr)
         declare ptr @sable_frame_alloc(i64)
         declare void @sable_frame_free(ptr)
         declare void @sable_coverage_hit(i64)
@@ -1333,9 +1344,6 @@ extension LlvmEmitter {
         declare { i128, i1 } @llvm.uadd.with.overflow.i128(i128, i128)
         declare { i128, i1 } @llvm.usub.with.overflow.i128(i128, i128)
         declare { i128, i1 } @llvm.umul.with.overflow.i128(i128, i128)
-        declare half @llvm.fabs.f16(half)
-        declare half @llvm.minnum.f16(half, half)
-        declare half @llvm.maxnum.f16(half, half)
         declare void @sable_print_i128(i64, i64)
         declare void @sable_print_u128(i64, i64)
         declare void @sable_print_f16(float)
@@ -1345,21 +1353,13 @@ extension LlvmEmitter {
         declare ptr @sable_string_from_u128(i64, i64)
         declare ptr @sable_string_from_f16(float)
         declare ptr @sable_string_from_bf16(float)
-        declare i64 @sable_string_cursor_end(ptr)
-        declare i32 @sable_string_cursor_scalar(ptr, i64)
-        declare i64 @sable_string_cursor_next(ptr, i64)
-        declare i64 @sable_string_cursor_previous(ptr, i64)
         declare i32 @sable_string_index_scalar(ptr, i64)
         declare i64 @sable_string_index_after(ptr, i64)
         declare i64 @sable_string_index_before(ptr, i64)
         declare ptr @sable_string_utf8_slice(ptr, i64, i64)
-        declare i64 @sable_string_utf8_find(ptr, ptr, i64)
-        declare i64 @sable_string_utf8_find_last(ptr, ptr, i64)
         declare i64 @sable_utf8_validate(ptr, i64, i64)
         declare i64 @sable_array_mismatch(ptr, i64, i64, ptr, i64, i64, i64)
         declare i64 @sable_opaque_mismatch(ptr, i64, i64, ptr, i64, i64, ptr)
-        declare i64 @sable_bytes_find(ptr, i64, i64, i8)
-        declare i64 @sable_bytes_find_any(ptr, i64, i64, ptr, i64, i64)
         declare i64 @sable_bytes_count(ptr, i64, i64, i8)
         declare ptr @sable_string_from_utf8_unchecked(ptr, i64, i64)
         declare ptr @sable_string_from_ascii_words(i64, i64, i64, i64, i64, i64)
@@ -1416,6 +1416,49 @@ extension LlvmEmitter {
             // and count, and never change; these read them and nothing else.
             text.append("declare zeroext i1 @sable_string_equal(ptr nocapture readonly, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
             text.append("declare i64 @sable_string_count(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            // A cursor over those bytes, and a part's place in them: decode
+            // and step over a scalar, memchr and memcmp, with nothing checked
+            // that could trap (an index's own checks, sable_string_index_*,
+            // trap, and are not these), no processor feature looked up, and
+            // a loop as long as the bytes at most.
+            text.append("declare i64 @sable_string_cursor_end(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i32 @sable_string_cursor_scalar(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_cursor_next(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_cursor_previous(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_utf8_find(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_utf8_find_last(ptr nocapture readonly, ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            // The same of a range of the bytes, whose offsets the library
+            // has checked: memcmp, find_bytes (sixteen bytes a load, none
+            // past the range), count_scalars, decode, and hashing.c's
+            // hash_bytes (loads and multiplies, the key passed in).
+            // sable_string_compare's last load may reach back into the
+            // count before the bytes, in the same object. Not
+            // sable_string_find, sable_string_at or sable_string_slice:
+            // offset_of keeps a cache of cursors under a lock, and the
+            // last two trap.
+            text.append("declare i64 @sable_string_compare(ptr nocapture readonly, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_compare_range(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_count_range(ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_utf8_find_range(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_utf8_find_any(ptr nocapture readonly, i64, i64, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_utf8_find_last_range(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_hash(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_hash_range(ptr nocapture readonly, i64, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_string_index_of(ptr nocapture readonly, i32) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare zeroext i1 @sable_string_contains(ptr nocapture readonly, i32) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            // arrays.c: an array's count and capacity, read from its header
+            // (none of a null array, the empty one of the heap).
+            text.append("declare i64 @sable_array_count(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            text.append("declare i64 @sable_array_capacity(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
+            // arrays.c: a byte, or one of a set, found in a slice: memchr, or
+            // a table in its own frame. The bytes are reached through the
+            // array's elements pointer, not the argument, so 'memory(read)'
+            // rather than argmem: they read and write nothing else. Not
+            // sable_bytes_count, sable_array_mismatch or sable_utf8_validate,
+            // which ask processor_known and may store what it finds in
+            // sable_processor_known, a global the program's IR reads.
+            text.append("declare i64 @sable_bytes_find(ptr nocapture readonly, i64, i64, i8) nounwind willreturn nofree nosync memory(read)\n")
+            text.append("declare i64 @sable_bytes_find_any(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(read)\n")
             // exclusivity.c: the address of a thread-local, read once a call
             // (as llvm.threadlocal.address is, 'memory(none)'): a function
             // runs on one thread from its entry to its return, as its code

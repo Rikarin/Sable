@@ -1,0 +1,239 @@
+module Sable.Security
+
+import Sable.Serialize
+
+/// Who a principal is, as one scheme authenticated it: its claims, which of
+/// them is the name and which the roles, and the identity acting for it,
+/// where one does (delegation: RFC 8693's `act`). .NET's `ClaimsIdentity`.
+/// One a scheme authenticated is authenticated; one of no scheme is not,
+/// whatever its claims.
+///
+/// ```sable
+/// let ada = Identity(scheme: "Bearer", claims: [Claim(.subject, "u_123"), Claim(.name, "Ada"), Claim(.role, "admin")])
+/// assert(ada.isAuthenticated && ada.name == "Ada")
+/// assert(ada.isInRole("admin") && !ada.isInRole("auditor"))
+/// assert(ada.first(.subject)?.value == "u_123")
+/// assert(!Identity(claims: [Claim(.name, "guest")]).isAuthenticated)
+/// ```
+@derive(Equatable, Debug)
+public struct Identity: Sendable, Serializable {
+    /// The scheme that authenticated it ("Bearer", "Cookies", "Negotiate"),
+    /// .NET's `AuthenticationType`: none for one not authenticated.
+    public let scheme: String?
+
+    /// What is said of it, in order.
+    public var claims: Claim[>..]
+
+    /// The type of the claim that is its name.
+    public let nameType: ClaimType
+
+    /// The type of the claims that are its roles.
+    public let roleType: ClaimType
+
+    // The identity acting for this one, if any: none, or one.
+    let actingParties: Identity[>..]
+
+    /// An identity of the claims, authenticated by the scheme if one is
+    /// given; its name the `name` claim and its roles the `role` claims,
+    /// unless told.
+    public init(scheme: String? = none, claims: Claim[>..] = [], nameType: ClaimType = .name, roleType: ClaimType = .role, actingParty: Identity? = none) {
+        self.scheme = scheme
+        self.claims = claims
+        self.nameType = nameType
+        self.roleType = roleType
+        if let actingParty = actingParty {
+            actingParties = [actingParty]
+        } else {
+            actingParties = []
+        }
+    }
+
+    /// Whether a scheme authenticated it.
+    public var isAuthenticated: Bool {
+        get {
+            if let scheme = scheme {
+                return !scheme.isEmpty
+            }
+
+            return false
+        }
+    }
+
+    /// The value of its first claim of the name type.
+    public var name: String? => first(nameType)?.value
+
+    /// The values of its claims of the role type, in order.
+    public var roles: String[>..] => values(roleType)
+
+    /// The identity acting for this one: the caller a service acts for is
+    /// the subject, and the service the acting party.
+    ///
+    /// ```sable
+    /// let service = Identity(scheme: "Bearer", claims: [Claim(.subject, "billing-service")])
+    /// let user = Identity(scheme: "Bearer", claims: [Claim(.subject, "u_123")], actingParty: service)
+    /// assert(user.actingParty?.first(.subject)?.value == "billing-service")
+    /// ```
+    public var actingParty: Identity? {
+        get {
+            if actingParties.isEmpty {
+                return none
+            }
+
+            return actingParties[0]
+        }
+    }
+
+    /// Whether one of its role claims is the role.
+    public fn isInRole(_ role: String) -> Bool {
+        return hasClaim(roleType, role)
+    }
+
+    /// Its first claim of the type.
+    public fn first(_ type: ClaimType) -> Claim? {
+        for claim in claims {
+            if claim.type == type {
+                return claim
+            }
+        }
+
+        return none
+    }
+
+    /// Its first claim of the type of the name.
+    public fn first(_ type: String) -> Claim? => first(ClaimType(type))
+
+    /// Its first claim the predicate takes.
+    public fn first(where accepts: (Claim) -> Bool) -> Claim? {
+        for claim in claims {
+            if accepts(claim) {
+                return claim
+            }
+        }
+
+        return none
+    }
+
+    /// Its claims of the type, in order.
+    public fn all(_ type: ClaimType) -> Claim[>..] {
+        var found: Claim[>..] = []
+        for claim in claims {
+            if claim.type == type {
+                found.append(claim)
+            }
+        }
+
+        return found
+    }
+
+    /// Its claims of the type of the name, in order.
+    public fn all(_ type: String) -> Claim[>..] => all(ClaimType(type))
+
+    /// The values of its claims of the type, in order.
+    ///
+    /// ```sable
+    /// let reader = Identity(scheme: "Bearer", claims: [Claim(.scope, "orders:read"), Claim(.scope, "orders:write")])
+    /// assert(reader.values(.scope) == ["orders:read", "orders:write"])
+    /// ```
+    public fn values(_ type: ClaimType) -> String[>..] {
+        var found: String[>..] = []
+        for claim in claims {
+            if claim.type == type {
+                found.append(claim.value)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether it has a claim of the type.
+    public fn hasClaim(_ type: ClaimType) -> Bool => first(type) != none
+
+    /// Whether it has a claim of the type of the name.
+    public fn hasClaim(_ type: String) -> Bool => hasClaim(ClaimType(type))
+
+    /// Whether it has a claim of the type and the value.
+    public fn hasClaim(_ type: ClaimType, _ value: String) -> Bool {
+        for claim in claims {
+            if claim.type == type && claim.value == value {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether it has a claim of the type of the name and the value.
+    public fn hasClaim(_ type: String, _ value: String) -> Bool => hasClaim(ClaimType(type), value)
+
+    /// This identity with the claim added, last.
+    public fn adding(_ claim: Claim) -> Identity {
+        var added = self
+        added.claims.append(claim)
+        return added
+    }
+
+    /// This identity without its claims of the type.
+    ///
+    /// ```sable
+    /// let ada = Identity(scheme: "Bearer", claims: [Claim(.name, "Ada"), Claim(.role, "admin")])
+    /// assert(!ada.removing(.role).isInRole("admin"))
+    /// ```
+    public fn removing(_ type: ClaimType) -> Identity {
+        var kept = self
+        kept.claims = []
+        for claim in claims {
+            if claim.type != type {
+                kept.claims.append(claim)
+            }
+        }
+
+        return kept
+    }
+
+    /// Written as a struct of its scheme, its name and role types where
+    /// they are not the defaults, its claims and its acting party.
+    public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("Identity", count: none)
+        if let scheme = scheme {
+            try encoder.encodeField("scheme")
+            try encoder.encodeString(scheme)
+        }
+
+        if nameType != .name {
+            try encoder.encodeField("nameType")
+            try encoder.encodeString(nameType.text)
+        }
+
+        if roleType != .role {
+            try encoder.encodeField("roleType")
+            try encoder.encodeString(roleType.text)
+        }
+
+        try encoder.encodeField("claims")
+        try claims.encode(to: encoder)
+        if let actingParty = actingParty {
+            try encoder.encodeField("actingParty")
+            try actingParty.encode(to: encoder)
+        }
+
+        try encoder.endStruct()
+    }
+
+    public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Identity {
+        try decoder.beginStruct("Identity")
+        let scheme = try Optional<String>.decode(from: decoder.field("scheme"))
+        let nameType = try Optional<String>.decode(from: decoder.field("nameType"))
+        let roleType = try Optional<String>.decode(from: decoder.field("roleType"))
+        var claims: Claim[>..] = []
+        if decoder.hasField("claims") {
+            claims = try decoder.field("claims").decodeElements(Claim.self)
+        }
+
+        var actingParty: Identity? = none
+        if decoder.hasField("actingParty") {
+            actingParty = try Identity.decode(from: decoder.field("actingParty"))
+        }
+
+        return Identity(scheme: scheme, claims: claims, nameType: nameType.map { ClaimType($0) } ?? .name, roleType: roleType.map { ClaimType($0) } ?? .role, actingParty: actingParty)
+    }
+}

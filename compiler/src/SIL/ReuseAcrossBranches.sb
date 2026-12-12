@@ -1,0 +1,167 @@
+module Compiler.SIL
+
+// Perceus's reuse (#637) across a branch: a release that ends its block,
+// and an allocation of the same size class in a block it branches to, are
+// brought into one block for ReuseMemory to pair.
+
+/// Moves a release that ends its block — nothing after it but what makes
+/// values, then a branch — into each block the branch leads to, where one
+/// of them allocates an object of the size class of what is released:
+/// 'held = none' before 'if wide { return Point(x, x * 2) } return
+/// Point(x, x)'. In each branch the release is then followed in its block
+/// by the allocation, and ReuseMemory pairs them; in one that allocates
+/// nothing, it is a release, as it was.
+///
+/// Still frame-limited: the memory is kept from the release to the
+/// allocation in the branch, with no call between, as in a block (the
+/// "frame-limited" reuse of Lorenzen and Leijen, which bounds peak memory).
+///
+/// Only where nothing can tell the release came later: what it may free
+/// runs no deinit and is held by no weak or unowned reference
+/// ('ForwardCopies.movesUnseen'); nothing between uses what is released,
+/// calls, or allocates; and each block it goes to is reached from its
+/// block alone, so that every path through it releases once.
+public final class ReuseAcrossBranches: SilPass {
+    public init() { }
+
+    public var name: String => "reuse-across-branches"
+
+    public fn run(_ function: SilFunction) {
+        // A release moved may be moved again, from a branch that allocates
+        // nothing before branching again.
+        var rounds = 0
+        var moved = true
+        while moved && rounds < ReuseAcrossBranches.depth {
+            moved = false
+            for block in function.blocks {
+                if ReuseAcrossBranches.sink(function, block) {
+                    moved = true
+                }
+            }
+
+            rounds += 1
+        }
+    }
+
+    /// How many branches a release is followed across, at most.
+    static let depth = 4
+
+    /// Moves the release that ends the block into the blocks it branches
+    /// to, where that lets one of them reuse its memory.
+    static fn sink(_ function: SilFunction, _ block: SilBlock) -> Bool {
+        guard let terminator = block.terminator, terminator is BranchInst || terminator is CondBranchInst || terminator is SwitchEnumInst else {
+            return false
+        }
+
+        let targets = block.successors
+        if targets.isEmpty {
+            return false
+        }
+
+        for i in 0..<targets.count {
+            if ReuseMemory.onlyPredecessor(targets[i]) !== block {
+                return false
+            }
+
+            for j in 0..<i {
+                if targets[j] === targets[i] {
+                    return false
+                }
+            }
+        }
+
+        // The release: the last instruction before the terminator that is
+        // not one that only makes a value.
+        let end = block.instructions.count - 1
+        var at = end - 1
+        while at >= 0 && ReuseAcrossBranches.makesAValue(block.instructions[at]) {
+            at -= 1
+        }
+
+        guard at >= 0 else {
+            return false
+        }
+
+        let release = block.instructions[at]
+        guard !ReuseMemory.isPaired(release), let sizeClass = ReuseMemory.releasedClass(release), let (root, type) = ReuseAcrossBranches.released(release),
+            ForwardCopies.movesUnseen(function, type) else {
+            return false
+        }
+
+        // Nothing it passes over, the branch included, uses what it releases.
+        for k in (at + 1)...end {
+            if block.instructions[k].operands.contains(where: { !$0.type.isTrivial && OwnUpcasts.dependsOn($0, root) }) || block.instructions[k].operands.contains(where: { $0 == root }) {
+                return false
+            }
+        }
+
+        if !targets.contains(where: { ReuseAcrossBranches.allocates($0, sizeClass, ReuseAcrossBranches.depth) }) {
+            return false
+        }
+
+        _ = block.instructions.remove(at: at)
+        for i in 0..<targets.count {
+            let placed = i == 0 ? release : release.clone({ $0 }, { $0 })
+            placed.block = targets[i]
+            targets[i].instructions.insert(placed, at: 0)
+        }
+
+        return true
+    }
+
+    /// What the release releases: the value, or the slot it holds it in,
+    /// and the type of what is released.
+    static fn released(_ release: SilInstruction) -> (SilValue, SilType)? {
+        if let store = release as? StoreInst, let slot = ReuseMemory.ownedSlot(store.address) {
+            return (slot, slot.elementType)
+        }
+
+        return ReuseMemory.released(release)
+    }
+
+    /// Whether the block allocates an object of the size class before it
+    /// calls or releases another of the class, as ReuseMemory pairs them; or
+    /// makes values alone and branches on to blocks that do, each reached
+    /// from it alone, through no more than 'depth' branches.
+    static fn allocates(_ block: SilBlock, _ sizeClass: Int, _ depth: Int) -> Bool {
+        var inert = true
+        for instruction in block.instructions {
+            if let alloc = instruction as? AllocRefInst, ReuseMemory.isMadeOnTheHeap(alloc), ReuseMemory.sizeClass(alloc.classType) == sizeClass {
+                return true
+            }
+
+            if instruction is ApplyInst || instruction is PartialApplyInst || ReuseMemory.releasedClass(instruction) != none {
+                return false
+            }
+
+            if !instruction.isTerminator && !ReuseAcrossBranches.makesAValue(instruction) {
+                inert = false
+            }
+        }
+
+        guard inert, depth > 1, let terminator = block.terminator, terminator is BranchInst || terminator is CondBranchInst || terminator is SwitchEnumInst else {
+            return false
+        }
+
+        return block.successors.contains(where: { $0 !== block && ReuseMemory.onlyPredecessor($0) === block && ReuseAcrossBranches.allocates($0, sizeClass, depth - 1) })
+    }
+
+    /// Whether the instruction only makes a value, of what it is given: a
+    /// literal, a value put together or taken apart, arithmetic.
+    static fn makesAValue(_ instruction: SilInstruction) -> Bool {
+        if let builtin = instruction as? BuiltinInst {
+            return ReuseAcrossBranches.isArithmetic(builtin.name)
+        }
+
+        return instruction is IntegerLiteralInst || instruction is FloatLiteralInst || instruction is EnumInst || instruction is StructInst || instruction is TupleInst
+            || instruction is TupleExtractInst || instruction is StructExtractInst
+    }
+
+    /// Whether a builtin of the name computes from its operands alone:
+    /// arithmetic, conversions and comparisons. One may trap, which a
+    /// release moved past cannot tell, as it runs no deinit.
+    static fn isArithmetic(_ name: String) -> Bool {
+        let operations = ["add_", "sub_", "mul_", "div_", "rem_", "neg_", "abs_", "min_", "max_", "and_", "or_", "xor_", "not_", "shl_", "shr_", "wrapping_", "convert_", "cmp_"]
+        return operations.contains(where: { name.hasPrefix($0) })
+    }
+}

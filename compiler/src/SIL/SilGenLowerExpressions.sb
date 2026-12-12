@@ -268,6 +268,13 @@ extension FunctionLowering {
             return optionalTest(ofHeld)
         }
 
+        // 'value is any Named' of a 'T' this instance makes an optional:
+        // asked of what it holds, as 'value as? any Named' asks it.
+        if let ofHeld = bound as? BoundTypeTest, !(ofHeld.operand.type is OptionalTypeSymbol), !(sub(ofHeld.testedType) is OptionalTypeSymbol),
+            let known = sub(ofHeld.operand.type) as? OptionalTypeSymbol {
+            return optionalTest(BoundTypeTest(ofHeld.syntax, core.bool, BoundConversion(ofHeld.operand.syntax, known, ofHeld.operand, .Identity), ofHeld.testedType))
+        }
+
         if let test = bound as? BoundTypeTest {
             return typeTest(test)
         }
@@ -704,6 +711,16 @@ extension FunctionLowering {
 
         let marked = FunctionLowering.isMarkedCast(conversion.syntax)
 
+        // 'value as? any Named' of a 'T' this instance makes an optional:
+        // asked as of the optional it is, as a function written for that
+        // optional asks it.
+        if !(conversion.operand.type is OptionalTypeSymbol), let known = sub(conversion.operand.type) as? OptionalTypeSymbol {
+            let seen = BoundConversion(conversion.syntax, conversion.type, BoundConversion(conversion.operand.syntax, known, conversion.operand, .Identity), .Explicit)
+            if isOptionalCast(seen) {
+                return ExpressionCase(optionalCast(seen))
+            }
+        }
+
         // 'e as? IoError' of an optional: asked of what it holds.
         if conversion.operand.type is OptionalTypeSymbol && isOptionalCast(conversion) {
             return ExpressionCase(optionalCast(conversion))
@@ -777,7 +794,7 @@ extension FunctionLowering {
         // The C#'s BoundTypeTest and BoundValueParameter cases come here,
         // between the conversions: they take none.
 
-        if marked && isKnownHere(conversion.operand.type) {
+        if marked && (isKnownHere(conversion.operand.type) || isKnownErasure(conversion)) {
             return ExpressionCase(knownCast(conversion))
         }
 
@@ -890,13 +907,13 @@ extension FunctionLowering {
             return
         }
 
-        if !callee.typeParameters.isEmpty {
+        if !callee.ownTypeParameters.isEmpty {
             // It is instantiated for each call's type arguments, as a
             // generic function of the module is — with this instance's
             // for the type parameters around it.
             let genericName = generator.localFunctionName(function.name, callee.name)
             if !generator.captures(callee) {
-                generator.declareLocalGeneric(callee, localBody, genericName, source)
+                generator.declareLocalGeneric(callee, localBody, genericName, source, substitution)
                 return
             }
 
@@ -920,7 +937,7 @@ extension FunctionLowering {
                 byKey[capture.key] = capture
             }
 
-            generator.declareLocalGeneric(callee, localBody, genericName, source, ClosureInfo(contextType, byKey))
+            generator.declareLocalGeneric(callee, localBody, genericName, source, substitution, ClosureInfo(contextType, byKey))
             return
         }
 
@@ -982,7 +999,7 @@ extension FunctionLowering {
         }
 
         // A generic one calling itself: its own context.
-        if local === symbol, let own = context, !local.typeParameters.isEmpty {
+        if local === symbol, let own = context, !local.ownTypeParameters.isEmpty {
             return emit(CopyValueInst(own))
         }
 
@@ -1580,18 +1597,86 @@ extension FunctionLowering {
             return moved.addArgument(array)
         }
 
-        var slot: AllocStackInst? = none
-        if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(.Of(local.local)) ?? false) {
-            slot = found
-        } else if let parameter = operand as? BoundParameterAccess, let spilledSlot = spilled[parameter.parameter] {
-            slot = spilledSlot
+        // 'move s.field': the field taken out of the local where it is, the
+        // others left in it, destroyed with it; the field is moved, not
+        // copied, and the local's other fields stay usable (#832).
+        if let field = movedField(operand) {
+            return emit(LoadInst(field, .Take))
         }
 
+        let slot = movedSlot(operand)
         guard let taken = slot, !taken.elementType.isTrivial else {
             return expression(operand)
         }
 
-        return emit(LoadInst(taken, .Take))
+        // The slot holds the declared type; a narrowed 'move x' is of the
+        // narrowed one (#809).
+        let whole = emit(LoadInst(taken, .Take))
+        if narrowedBinding(operand) != none {
+            return narrowedTaken(operand, whole)
+        }
+
+        return whole
+    }
+
+    /// The slot 'move' takes a local's, or a spilled parameter's, value out
+    /// of: none for one a closure shares, in a box.
+    fn movedSlot(_ operand: BoundExpression) -> AllocStackInst? {
+        if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(.Of(local.local)) ?? false) {
+            return found
+        }
+
+        if let parameter = operand as? BoundParameterAccess, let spilledSlot = spilled[parameter.parameter] {
+            return spilledSlot
+        }
+
+        return none
+    }
+
+    /// The address of a stored field 'move' takes out of a local struct
+    /// ('move s.field', 'move s.inner.field'): every struct on the way held
+    /// in the slot by value, copyable and with no deinit, which would need
+    /// the field; none for anything else, which 'move' copies.
+    fn movedField(_ operand: BoundExpression) -> SilValue? {
+        var accesses: BoundFieldAccess[>..] = []
+        var root = operand
+        while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
+            sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
+            accesses.insert(access, at: 0)
+            root = receiver
+        }
+
+        guard !accesses.isEmpty, let slot = movedSlot(root) else {
+            return none
+        }
+
+        var indices: Int[>..] = []
+        var type = slot.elementType
+        for access in accesses {
+            guard let structType = type as? StructType, structType.deinitFunction == none, !structType.isNoncopyable, !structType.isInline,
+                !SilType.isIndirect(structType), !SilType.isInMemory(structType) else {
+                return none
+            }
+
+            let index = structType.fieldIndex(access.field.name)
+            if index < 0 {
+                return none
+            }
+
+            indices.append(index)
+            type = structType.fields[index].type
+        }
+
+        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType || MoveChecker.isMoveOnly(type) || SilType.mentionsOpaque(type) {
+            return none
+        }
+
+        var address: SilValue = slot
+        for index in indices {
+            address = emit(StructElementAddrInst(address, index))
+        }
+
+        return address
     }
 
     /// A field's value, read as its storage says: a copy, or the object a weak or unowned reference holds.

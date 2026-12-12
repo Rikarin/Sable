@@ -190,6 +190,61 @@ struct Pipeline {
         eachPassTo: ((String) -> Void)? = none,
         madeAgain: Bool = false
     ) -> (String, SilModule?, Bool, String[>..]) {
+        // A compile to be made again is made after the first has returned,
+        // so that its module, the whole library lowered, is gone before the
+        // second is lowered (#703); the library's symbols are kept between
+        // the two, and a command that compiles one program lets go of the
+        // library's trees, which the second then parses only where it
+        // binds or lowers them.
+        var warned = warning
+        var again = madeAgain
+        while true {
+            let (result, next) = Pipeline.attempt(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, warned, collected, timings: timings, eachPassTo: eachPassTo, madeAgain: again)
+            guard let made = next else {
+                return result
+            }
+
+            Pipeline.beforeMakingAgain(made, given[0].options)
+            // The warnings, written already, only returned.
+            warned = warned == true ? false : warned
+            again = true
+        }
+    }
+
+    /// Between a compile and the same made again (compileOnce): the
+    /// symbols of a library found to check are kept, and a command that
+    /// compiles one program lets go of the library's trees.
+    static fn beforeMakingAgain(_ made: MakeAgain, _ options: ParseOptions) {
+        if let whole = made.passed, !whole.always {
+            Library.keepSymbols(made.program, whole.library, options, whole.constants)
+        }
+
+        if Library.releasesAfterLowering {
+            Library.release()
+        }
+    }
+
+    /// One attempt at 'compileOnce''s compile: its result, or what to make
+    /// it again with, the result then unused.
+    static fn attempt(
+        _ given: SourceFile[>..],
+        _ eachPass: Bool,
+        _ optLevel: String,
+        _ printing: Bool,
+        _ debug: Bool,
+        _ checkExclusivity: Bool,
+        _ checkOverflow: Bool,
+        _ checkArc: Bool,
+        _ denyReflection: Bool,
+        _ library: Bool,
+        _ paragraphs: Bool,
+        _ profile: (any SilPass)?,
+        _ warning: Bool?,
+        _ collected: PipelineErrors?,
+        timings: BuildTimings?,
+        eachPassTo: ((String) -> Void)?,
+        madeAgain: Bool
+    ) -> ((String, SilModule?, Bool, String[>..]), MakeAgain?) {
         // 'warning': none, the warnings are not wanted; true, they are
         // written first; false, only returned. 'collected': the errors are
         // kept there rather than written, for the caller to write after the
@@ -212,57 +267,17 @@ struct Pipeline {
             }
 
             errors.report(reported)
-            return ("", none, true, generatorWarnings)
+            return (("", none, true, generatorWarnings), none)
         }
 
-        started = BuildTimings.start(timings)
-        var files = program
-        files.append(contentsOf: Library.forProgram(program, options))
-        BuildTimings.end(timings, "library source", started)
-        started = BuildTimings.start(timings)
-        let compilation = Compilation.create(files, options)
-        BuildTimings.end(timings, "bind: declare", started)
-        if debug {
-            Pipeline.embedded = Pipeline.embeddedSources(files, program)
+        // Checked and lowered by a function of its own, so that the
+        // compilation, the standard library's trees and the rest of the
+        // front end's work are gone before the passes run (#703).
+        let (lowered, loweringErrors, warnings, check) = Pipeline.checkAndLower(program, generatorWarnings, options, debug, denyReflection, library, paragraphs, warning, errors, timings, madeAgain)
+        guard let silModule = lowered else {
+            return (("", none, true, warnings), none)
         }
 
-        // The standard library's bodies, once it is known to check cleanly
-        // with a program that cannot change that, are neither checked again
-        // nor lowered beyond what the program reaches (Library.CheckFor);
-        // until then, or for a program that reaches into it, they are bound
-        // and lowered whole with the program's, as asking for every
-        // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
-        // starts from its exports, and is lowered whole.
-        started = BuildTimings.start(timings)
-        let check = library ? none : LibraryCheck.checkFor(compilation, program)
-        let standard = madeAgain ? check?.files : check?.skipped
-        let checkedWhole = check != none && standard == none
-        let checked = standard.map({ skipped in
-            compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
-        }) ?? compilation.getAllDiagnosticsByFile()
-
-        BuildTimings.end(timings, "bind: check", started)
-
-        var warnings = generatorWarnings
-        if warning != none {
-            started = BuildTimings.start(timings)
-            warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
-            BuildTimings.end(timings, "warnings", started)
-        }
-
-        if reportingWarnings {
-            Pipeline.report(warnings, paragraphs)
-        }
-
-        let checkErrors = Pipeline.formatted(checked, program)
-        if !checkErrors.isEmpty {
-            errors.report(checkErrors)
-            return ("", none, true, warnings)
-        }
-
-        started = BuildTimings.start(timings)
-        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denyReflection) : SilGen.lowerByFile(compilation, denyReflection: denyReflection, onDemand: standard)
-        BuildTimings.end(timings, "sil", started)
         silModule.checkExclusivity = checkExclusivity
         silModule.checkArc = checkArc
         if !checkOverflow {
@@ -272,10 +287,18 @@ struct Pipeline {
         // From here a failure still prints the module as lowered: the C#'s
         // result carries it, and '--emit sil' and 'dump sil' show it.
         let unfinished = { printing && !eachPass ? SilPrinter.print(silModule) : "" }
-        let loweringErrors = Pipeline.formatted(diagnostics, program)
         if !loweringErrors.isEmpty {
+            // Lowered for the check without the refusals: the program's
+            // errors are those of a build that knew the library checks,
+            // its refusals with them.
+            // Made again (compileOnce's loop), the library not marked as
+            // checking: these errors may be its own.
+            if denyReflection && check != none {
+                return (("", none, false, warnings), MakeAgain(passed: none, program: program))
+            }
+
             errors.report(loweringErrors)
-            return (unfinished(), none, true, warnings)
+            return ((unfinished(), none, true, warnings), none)
         }
 
         started = BuildTimings.start(timings)
@@ -286,20 +309,30 @@ struct Pipeline {
                 errors.internalError("internal error: SIL verification failed: \(problem)")
             }
 
-            return (unfinished(), none, true, warnings)
+            return ((unfinished(), none, true, warnings), none)
         }
 
         if silModule.entryPoint == none && !library {
             errors.report(["error: no entry point: mark a function '@main' or name one 'main'"])
-            return (unfinished(), none, true, warnings)
+            return ((unfinished(), none, true, warnings), none)
         }
 
         // Checked and lowered whole with the program, and all well: the
         // library checks cleanly. Made again as a compile that knew it is,
         // before any pass; the warnings, written already, only returned.
-        if checkedWhole {
-            check?.passed()
-            return Pipeline.compileOnce(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, reportingWarnings ? false : warning, collected, timings: timings, eachPassTo: eachPassTo, madeAgain: true)
+        // Its symbols are kept, for the compiles after it to take the
+        // library's declarations from (Library.keptSymbols), once this
+        // compile's module is gone (compileOnce).
+        if let whole = check {
+            whole.passed()
+            return (("", none, false, warnings), MakeAgain(passed: whole, program: program))
+        }
+
+        // A command that compiles one program is done with the standard
+        // library's trees now: the passes and the code generator read the
+        // module alone.
+        if Library.releasesAfterLowering {
+            Library.release()
         }
 
         // The SIL passes the opt-level asks for, over what the program can
@@ -311,7 +344,7 @@ struct Pipeline {
                 output.append(Pipeline.printed(silModule))
             }
 
-            return (output.build(), silModule, false, warnings)
+            return ((output.build(), silModule, false, warnings), none)
         }
 
         started = BuildTimings.start(timings)
@@ -341,7 +374,7 @@ struct Pipeline {
             } : none, finished: BuildTimings.lap(timings, "pass: "))
         } catch {
             errors.internalError("internal error: \(error)")
-            return (output.build(), none, true, warnings)
+            return ((output.build(), none, true, warnings), none)
         }
 
         BuildTimings.end(timings, "passes", started)
@@ -350,7 +383,121 @@ struct Pipeline {
             output.append(Pipeline.printed(silModule))
         }
 
-        return (output.build(), silModule, false, warnings)
+        return ((output.build(), silModule, false, warnings), none)
+    }
+
+    /// The program checked and lowered to SIL: the module, or none when
+    /// it did not check (the errors reported); what lowering reported,
+    /// formatted; the warnings (written first with 'warning' true); and,
+    /// for a compile that checked and lowered the standard library whole
+    /// with the program, its LibraryCheck, which 'compileOnce' says passed
+    /// once the module is found sound. The compilation and the library's
+    /// trees it read are this function's, and go as it returns: the passes
+    /// run without them (#703).
+    static fn checkAndLower(
+        _ program: SourceFile[>..],
+        _ generatorWarnings: String[>..],
+        _ options: ParseOptions,
+        _ debug: Bool,
+        _ denyReflection: Bool,
+        _ library: Bool,
+        _ paragraphs: Bool,
+        _ warning: Bool?,
+        _ errors: PipelineErrors,
+        _ timings: BuildTimings?,
+        _ madeAgain: Bool
+    ) -> (SilModule?, String[>..], String[>..], LibraryCheck?) {
+        var started = BuildTimings.start(timings)
+        var files = program
+        let libraryFiles = Library.forProgram(program, options)
+        files.append(contentsOf: libraryFiles)
+        BuildTimings.end(timings, "library source", started)
+        started = BuildTimings.start(timings)
+        // The library's declarations from its symbols where a compile that
+        // checked it kept them (Library.keptSymbols): its files are then
+        // parsed only where their bodies are bound or lowered (#703).
+        var kept: LibrarySymbols[>..] = []
+        if !library, let symbols = Library.keptSymbols(program, libraryFiles, options) {
+            kept.append(symbols)
+        }
+
+        var compilation = Compilation.create(files, options, libraries: kept)
+        BuildTimings.end(timings, "bind: declare", started)
+        if debug {
+            Pipeline.embedded = Pipeline.embeddedSources(files, program)
+        }
+
+        // The standard library's bodies, once it is known to check cleanly
+        // with a program that cannot change that, are neither checked again
+        // nor lowered beyond what the program reaches (Library.CheckFor);
+        // until then, or for a program that reaches into it, they are bound
+        // and lowered whole with the program's, as asking for every
+        // diagnostic binds them (GetAllDiagnosticsByFile). A library C links
+        // starts from its exports, and is lowered whole.
+        started = BuildTimings.start(timings)
+        var check = library ? none : LibraryCheck.checkFor(compilation, program)
+        // A program that reaches into the library, or a compile that checks
+        // it whole, binds its bodies: declared from its source, as ever.
+        if !kept.isEmpty && compilation.isAgainstInterface && (check == none || (!madeAgain && check?.skipped == none)) {
+            started = BuildTimings.start(timings)
+            compilation = .create(files, options)
+            check = LibraryCheck.checkFor(compilation, program)
+            BuildTimings.end(timings, "bind: declare", started)
+            started = BuildTimings.start(timings)
+        }
+
+        let standard = madeAgain ? check?.files : check?.skipped
+        let checkedWhole = check != none && standard == none
+        let checked = standard.map({ skipped in
+            compilation.getAllDiagnosticsByFile(bodiesOf: { !skipped($0) })
+        }) ?? compilation.getAllDiagnosticsByFile()
+
+        BuildTimings.end(timings, "bind: check", started)
+
+        var warnings = generatorWarnings
+        if warning != none {
+            started = BuildTimings.start(timings)
+            warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+            BuildTimings.end(timings, "warnings", started)
+        }
+
+        if warning == true {
+            Pipeline.report(warnings, paragraphs)
+        }
+
+        let checkErrors = Pipeline.formatted(checked, program)
+        if !checkErrors.isEmpty {
+            errors.report(checkErrors)
+            return (none, [], warnings, none)
+        }
+
+        started = BuildTimings.start(timings)
+        // '--deny-reflection' refuses what the program asks of reflection
+        // (docs/diagnostics/S3450.md), not the library's own: lowered whole,
+        // the library would be refused the Mirror of the default 'mirror()'
+        // each Reflectable type of the program is given, though the program
+        // reaches none of it (#827). So a check of the library lowers it as
+        // any build does; the build made again after, and one that knew the
+        // library checks, lower with it what the program reaches, and
+        // refuse that.
+        let denying = denyReflection && !checkedWhole
+        let (silModule, diagnostics) = library ? SilGen.lowerLibraryByFile(compilation, denyReflection: denying) : SilGen.lowerByFile(compilation, denyReflection: denying, onDemand: standard)
+        BuildTimings.end(timings, "sil", started)
+        // The library's files read, of the compile that is not made again.
+        if checkedWhole, let whole = check {
+            whole.constants = SilGen.constantValues(compilation)
+        } else if let measured = timings {
+            var parsed = 0
+            for tree in libraryFiles {
+                if tree.isParsed {
+                    parsed += 1
+                }
+            }
+
+            measured.count("library files parsed", by: parsed)
+        }
+
+        return (silModule, Pipeline.formatted(diagnostics, program), warnings, checkedWhole ? check : none)
     }
 
     /// The module as the C#'s '--emit sil' and 'dump sil' print it: after
@@ -417,4 +564,12 @@ final class PipelineErrors {
             Lines.writeError(line + (paragraphs ? Platform.newline + Platform.newline : Platform.newline))
         }
     }
+}
+
+/// A compile to be made again (Pipeline.compileOnce): the check of the
+/// library that passed with it, if it checked the library whole, and the
+/// program it compiled, its generators' files among them.
+struct MakeAgain {
+    let passed: LibraryCheck?
+    let program: SourceFile[>..]
 }

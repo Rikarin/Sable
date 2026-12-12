@@ -1,0 +1,425 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// How a JWE's content key is had, 'alg' (RFC 7518 §4, RFC 8037 §3.2):
+/// encrypted with an RSA key, the key itself ("dir"), wrapped with AES key
+/// wrap or AES-GCM, agreed with ECDH-ES (P-256, P-384, P-521, X25519) and
+/// used or wrapped with, or wrapped with a key derived from a password
+/// (PBES2).
+///
+/// ```sable
+/// assert(JweAlgorithm.named("ECDH-ES+A128KW") == .EcdhEsA128Kw)
+/// assert(JweAlgorithm.Direct.name == "dir")
+/// assert(JweAlgorithm.named("RSA-OAEP-256") == .RsaOaep256)
+/// assert(JweAlgorithm.named("RSA-OAEP-1024") == none)
+/// ```
+@derive(Equatable, Hashable, Debug, CaseIterable)
+public enum JweAlgorithm: Sendable {
+    /// "RSA1_5": RSAES-PKCS1-v1_5, for what needs it. Whoever decrypts by
+    /// it must not tell those who send JWEs whether the key decrypted
+    /// (Bleichenbacher's attack): a padding that is wrong is taken for a
+    /// random content key (RFC 7516 §11.5), which the content then does not
+    /// open, as it would not with another key.
+    Rsa1_5
+
+    /// "RSA-OAEP": RSAES-OAEP of SHA-1, which is sound though SHA-1's
+    /// collisions are not: OAEP does not rest on them. "RSA-OAEP-256" and
+    /// the others are of SHA-2.
+    RsaOaep
+    RsaOaep256
+    RsaOaep384
+    RsaOaep512
+
+    /// "dir": the key is the content key.
+    Direct
+    A128Kw
+    A192Kw
+    A256Kw
+    A128GcmKw
+    A192GcmKw
+    A256GcmKw
+
+    /// "ECDH-ES": the key agreed is the content key.
+    EcdhEs
+    EcdhEsA128Kw
+    EcdhEsA192Kw
+    EcdhEsA256Kw
+    Pbes2Hs256A128Kw
+    Pbes2Hs384A192Kw
+    Pbes2Hs512A256Kw
+
+    /// Its name in a header.
+    public var name: String => match self {
+        case .Rsa1_5           => "RSA1_5"
+        case .RsaOaep          => "RSA-OAEP"
+        case .RsaOaep256       => "RSA-OAEP-256"
+        case .RsaOaep384       => "RSA-OAEP-384"
+        case .RsaOaep512       => "RSA-OAEP-512"
+        case .Direct           => "dir"
+        case .A128Kw           => "A128KW"
+        case .A192Kw           => "A192KW"
+        case .A256Kw           => "A256KW"
+        case .A128GcmKw        => "A128GCMKW"
+        case .A192GcmKw        => "A192GCMKW"
+        case .A256GcmKw        => "A256GCMKW"
+        case .EcdhEs           => "ECDH-ES"
+        case .EcdhEsA128Kw     => "ECDH-ES+A128KW"
+        case .EcdhEsA192Kw     => "ECDH-ES+A192KW"
+        case .EcdhEsA256Kw     => "ECDH-ES+A256KW"
+        case .Pbes2Hs256A128Kw => "PBES2-HS256+A128KW"
+        case .Pbes2Hs384A192Kw => "PBES2-HS384+A192KW"
+        case .Pbes2Hs512A256Kw => "PBES2-HS512+A256KW"
+    }
+
+    /// The algorithm of that name, if the library has it.
+    public static fn named(_ name: String) -> JweAlgorithm? {
+        for algorithm in JweAlgorithm.cases() {
+            if algorithm.name == name {
+                return algorithm
+            }
+        }
+
+        return none
+    }
+
+    /// The most PBES2 iterations a JWE is decrypted with: more is work
+    /// that one who sends it may make the receiver do (RFC 8725 §3.6).
+    public static var maximumIterations: Int => 1000000
+
+    /// How long the key that wraps is, of those that wrap.
+    var wrappingByteCount: Int => match self {
+        case .A128Kw | .A128GcmKw | .EcdhEsA128Kw | .Pbes2Hs256A128Kw => 16
+        case .A192Kw | .A192GcmKw | .EcdhEsA192Kw | .Pbes2Hs384A192Kw => 24
+        default                                                       => 32
+    }
+
+    var isGcmKw: Bool => self == .A128GcmKw || self == .A192GcmKw || self == .A256GcmKw
+
+    var isEcdh: Bool => self == .EcdhEs || self == .EcdhEsA128Kw || self == .EcdhEsA192Kw || self == .EcdhEsA256Kw
+
+    var isPbes2: Bool => self == .Pbes2Hs256A128Kw || self == .Pbes2Hs384A192Kw || self == .Pbes2Hs512A256Kw
+
+    /// The RSA padding, of the RSA algorithms.
+    var rsaPadding: RsaEncryptionPadding? => match self {
+        case .Rsa1_5     => .Pkcs1
+        case .RsaOaep    => .Oaep(.Sha1)
+        case .RsaOaep256 => .Oaep(.Sha256)
+        case .RsaOaep384 => .Oaep(.Sha384)
+        case .RsaOaep512 => .Oaep(.Sha512)
+        default          => none
+    }
+
+    /// A content key for the encryption, the key encrypted, and the header
+    /// members that say how; of the header given, 'apu', 'apv', 'p2c'.
+    fn wrap(for key: JsonWebKey, encryption: JweEncryption, header: JoseHeader) throws(JoseError) -> (SymmetricKey, U8[>..], Member[>..]) {
+        try key.check(algorithm: keyAlgorithm(key, encryption), use: "enc", operations: ["encrypt", "wrapKey", "deriveKey"])
+        if let padding = rsaPadding {
+            guard let theirs = JweAlgorithm.rsaPublicKey(key) else {
+                throw unsuitable(key)
+            }
+
+            try checkRsa(theirs)
+            let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
+            do {
+                return (content, try theirs.encrypt(content.bytes(), padding: padding), [])
+            } catch {
+                throw .UnsuitableKey(reason: error.description())
+            }
+        }
+
+        if isEcdh {
+            guard let theirs = key.publicKey else {
+                throw unsuitable(key)
+            }
+
+            let mine = try JweAlgorithm.ephemeral(for: theirs)
+            let agreed = try agree(mine, theirs, encryption: encryption, header: header)
+            let epk = member("epk", try Base64Url.parseObject(text: mine.publicKey.jwk, "a key"))
+            if self == .EcdhEs {
+                return (agreed, [], [epk])
+            }
+
+            let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
+            return (content, try JweAlgorithm.aesWrap(agreed, content), [epk])
+        }
+
+        guard let secret = JweAlgorithm.secret(key) else {
+            throw unsuitable(key)
+        }
+
+        if self == .Direct {
+            if secret.byteCount != encryption.keyByteCount {
+                throw .UnsuitableKey(reason: "a key of \(secret.byteCount) bytes for \(encryption.name), which takes \(encryption.keyByteCount)")
+            }
+
+            return (secret, [], [])
+        }
+
+        let content = SymmetricKey.random(byteCount: encryption.keyByteCount)
+        if isPbes2 {
+            let salt = SecureRandom.bytes(16)
+            var count = 600000
+            if let given = header["p2c"] {
+                count = asNumber(given).map({ $0 as Int }) ?? 0
+            }
+
+            let wrapping = try derive(secret, salt, count)
+            return (content, try JweAlgorithm.aesWrap(wrapping, content), [member("p2s", text(Base64Url.encode(salt))), member("p2c", integer(count))])
+        }
+
+        try checkLength(secret)
+        if isGcmKw {
+            let iv = SecureRandom.bytes(12)
+            do {
+                let box = try AesGcm(key: secret).seal(content.bytes(), nonce: iv, associatedData: [])
+                return (content, box.ciphertext, [member("iv", text(Base64Url.encode(iv))), member("tag", text(Base64Url.encode(box.tag)))])
+            } catch {
+                throw .Unsupported(reason: error.description())
+            }
+        }
+
+        return (content, try JweAlgorithm.aesWrap(secret, content), [])
+    }
+
+    /// The content key, of the key encrypted, as the header says it was.
+    fn unwrap(_ encrypted: U8[:], with key: JsonWebKey, encryption: JweEncryption, header: JoseHeader) throws(JoseError) -> SymmetricKey {
+        try key.check(algorithm: keyAlgorithm(key, encryption), use: "enc", operations: ["decrypt", "unwrapKey", "deriveKey"])
+        if let padding = rsaPadding {
+            guard case .Private(.Rsa(let mine)) = key.material else {
+                throw unsuitable(key)
+            }
+
+            try checkRsa(mine.publicKey)
+            // Of RSA1_5, a content key that is not one is a random one
+            // (RFC 7516 §11.5): the content does not open by it, as by
+            // another key's, and nothing says which it was.
+            let random = SymmetricKey.random(byteCount: encryption.keyByteCount)
+            var content: SymmetricKey? = none
+            if let bytes = try? mine.decrypt(encrypted, padding: padding) {
+                if bytes.count == encryption.keyByteCount {
+                    content = SymmetricKey(bytes)
+                }
+            }
+
+            if let content {
+                return content
+            }
+
+            if self == .Rsa1_5 {
+                return random
+            }
+
+            throw .DecryptionFailed
+        }
+
+        if isEcdh {
+            guard case .Private(let mine) = key.material else {
+                throw unsuitable(key)
+            }
+
+            guard let epk = header["epk"] else {
+                throw .Malformed(reason: "a JWE by \(name) without 'epk'")
+            }
+
+            let theirs = try JsonWebKey(epk)
+            guard case .Public(let point) = theirs.material else {
+                throw .Malformed(reason: "'epk' of a JWE is not a public key")
+            }
+
+            let agreed = try agree(mine, point, encryption: encryption, header: header)
+            if self == .EcdhEs {
+                if !encrypted.isEmpty {
+                    throw .Malformed(reason: "a JWE by ECDH-ES with an encrypted key")
+                }
+
+                return agreed
+            }
+
+            return try JweAlgorithm.aesUnwrap(agreed, encrypted)
+        }
+
+        guard let secret = JweAlgorithm.secret(key) else {
+            throw unsuitable(key)
+        }
+
+        if self == .Direct {
+            if !encrypted.isEmpty {
+                throw .Malformed(reason: "a JWE by 'dir' with an encrypted key")
+            }
+
+            return secret
+        }
+
+        if isPbes2 {
+            guard let salt = try Base64Url.bytesMember(object(header.members), "p2s", "a JWE's header"), let given = header["p2c"], let count = asNumber(given) else {
+                throw .Malformed(reason: "a JWE by \(name) without 'p2s' and 'p2c'")
+            }
+
+            if count > JweAlgorithm.maximumIterations as F64 {
+                throw .Unsupported(reason: "a JWE of \(count as Int) PBES2 iterations, more than \(JweAlgorithm.maximumIterations)")
+            }
+
+            return try JweAlgorithm.aesUnwrap(try derive(secret, salt, count as Int), encrypted)
+        }
+
+        try checkLength(secret)
+        if isGcmKw {
+            let what = "a JWE's header"
+            guard let iv = try Base64Url.bytesMember(object(header.members), "iv", what), let tag = try Base64Url.bytesMember(object(header.members), "tag", what) else {
+                throw .Malformed(reason: "a JWE by \(name) without 'iv' and 'tag'")
+            }
+
+            guard let bytes = try? AesGcm(key: secret).open(SealedBox(nonce: iv, ciphertext: encrypted.toArray(), tag: tag)) else {
+                throw .DecryptionFailed
+            }
+
+            return SymmetricKey(bytes)
+        }
+
+        return try JweAlgorithm.aesUnwrap(secret, encrypted)
+    }
+
+    /// The algorithm a key must say it is for: of a key used directly, the
+    /// encryption's will do (RFC 7520 §5.6 has one).
+    fn keyAlgorithm(_ key: JsonWebKey, _ encryption: JweEncryption) -> String {
+        return self == .Direct && key.algorithm == encryption.name ? encryption.name : name
+    }
+
+    /// RFC 7518 §4.2, §4.3: 2048 bits, at least.
+    fn checkRsa(_ key: RsaPublicKey) throws(JoseError) {
+        if key.bitCount < 2048 {
+            throw .UnsuitableKey(reason: "an RSA key of \(key.bitCount) bits for \(name), which takes 2048 at least")
+        }
+    }
+
+    static fn rsaPublicKey(_ key: JsonWebKey) -> RsaPublicKey? {
+        if let theirs = key.publicKey {
+            if case .Rsa(let own) = theirs {
+                return own
+            }
+        }
+
+        return none
+    }
+
+    fn checkLength(_ secret: SymmetricKey) throws(JoseError) {
+        if secret.byteCount != wrappingByteCount {
+            throw .UnsuitableKey(reason: "a key of \(secret.byteCount) bytes for \(name), which takes \(wrappingByteCount)")
+        }
+    }
+
+    fn unsuitable(_ key: JsonWebKey) -> JoseError {
+        let kind = match key.material {
+            case .Symmetric(_)     => "a secret key"
+            case .Private(let own) => "a private key \(own.debugDescription())"
+            case .Public(let own)  => "a public key \(own.debugDescription())"
+        }
+
+        return .UnsuitableKey(reason: "\(kind) is not one \(name) takes")
+    }
+
+    static fn secret(_ key: JsonWebKey) -> SymmetricKey? {
+        if case .Symmetric(let secret) = key.material {
+            return secret
+        }
+
+        return none
+    }
+
+    static fn aesWrap(_ wrapping: SymmetricKey, _ content: SymmetricKey) throws(JoseError) -> U8[>..] {
+        do {
+            return try AesKeyWrap(key: wrapping).wrap(content)
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    static fn aesUnwrap(_ wrapping: SymmetricKey, _ encrypted: U8[:]) throws(JoseError) -> SymmetricKey {
+        guard let content = try? AesKeyWrap(key: wrapping).unwrap(encrypted) else {
+            throw .DecryptionFailed
+        }
+
+        return content
+    }
+
+    /// PBES2's key (RFC 7518 §4.8): PBKDF2 of the password, the salt the
+    /// algorithm's name, a zero and the salt given.
+    fn derive(_ password: SymmetricKey, _ given: U8[:], _ count: Int) throws(JoseError) -> SymmetricKey {
+        if count < 1000 {
+            throw .Malformed(reason: "a JWE of \(count) PBES2 iterations, fewer than 1000")
+        }
+
+        var salt = name.utf8.toArray()
+        salt.append(0)
+        salt.append(contentsOf: given)
+        do {
+            return match self {
+                case .Pbes2Hs384A192Kw => try Pbkdf2<Sha384>.deriveKey(from: password, salt: salt, iterations: count, byteCount: 24)
+                case .Pbes2Hs512A256Kw => try Pbkdf2<Sha512>.deriveKey(from: password, salt: salt, iterations: count, byteCount: 32)
+                default                => try Pbkdf2<Sha256>.deriveKey(from: password, salt: salt, iterations: count, byteCount: 16)
+            }
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    /// A key of the curve the other is of, made now.
+    static fn ephemeral(for theirs: PublicKey) throws(JoseError) -> PrivateKey {
+        return match theirs {
+            case .P256(_)   => .P256(EcdsaPrivateKey<P256>.generate())
+            case .P384(_)   => .P384(EcdsaPrivateKey<P384>.generate())
+            case .P521(_)   => .P521(EcdsaPrivateKey<P521>.generate())
+            case .X25519(_) => .X25519(.generate())
+            default         => throw .UnsuitableKey(reason: "a key of no curve ECDH-ES agrees on: \(theirs.debugDescription())")
+        }
+    }
+
+    /// The key agreed (RFC 7518 §4.6.2): the shared secret, through the
+    /// Concat KDF of SHA-256, for the encryption or for the key wrap.
+    fn agree(_ mine: PrivateKey, _ theirs: PublicKey, encryption: JweEncryption, header: JoseHeader) throws(JoseError) -> SymmetricKey {
+        var shared: SymmetricKey
+        do {
+            shared = match (mine, theirs) {
+                case (.P256(let a), .P256(let b))     => try EcdhPrivateKey<P256>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P256>(b.bytes))
+                case (.P384(let a), .P384(let b))     => try EcdhPrivateKey<P384>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P384>(b.bytes))
+                case (.P521(let a), .P521(let b))     => try EcdhPrivateKey<P521>(a.bytes()).sharedSecret(with: try EcdhPublicKey<P521>(b.bytes))
+                case (.X25519(let a), .X25519(let b)) => try a.sharedSecret(with: b)
+                default                               => throw CryptoError.InvalidKey(reason: "keys that ECDH-ES does not agree with: \(mine.debugDescription()) and \(theirs.debugDescription())")
+            }
+        } catch {
+            throw .UnsuitableKey(reason: error.description())
+        }
+
+        let what = "a JWE's header"
+        let all = object(header.members)
+        let partyU = try Base64Url.bytesMember(all, "apu", what) ?? []
+        let partyV = try Base64Url.bytesMember(all, "apv", what) ?? []
+        let identifier = self == .EcdhEs ? encryption.name : name
+        let count = self == .EcdhEs ? encryption.keyByteCount : wrappingByteCount
+        var other: U8[>..] = []
+        for field in [identifier.utf8.toArray(), partyU, partyV] {
+            other.append(contentsOf: JweAlgorithm.bigEndian(field.count))
+            other.append(contentsOf: field)
+        }
+
+        other.append(contentsOf: JweAlgorithm.bigEndian(count * 8))
+        var derived: U8[>..] = []
+        var counter = 1
+        let secret = shared.bytes()
+        while derived.count < count {
+            var input = JweAlgorithm.bigEndian(counter)
+            input.append(contentsOf: secret)
+            input.append(contentsOf: other)
+            derived.append(contentsOf: Sha256.hash(input).bytes)
+            counter += 1
+        }
+
+        return SymmetricKey(derived[..<count])
+    }
+
+    static fn bigEndian(_ value: Int) -> U8[>..] {
+        return [U8((value >> 24) & 0xFF), U8((value >> 16) & 0xFF), U8((value >> 8) & 0xFF), U8(value & 0xFF)]
+    }
+}

@@ -401,7 +401,14 @@ fn main() async {
 // program's own, optimised, crashed wasi-sdk 25's LLVM 19 ("Do not know
 // how to promote this operator's result"). Built and run, they compare as
 // IEEE says: a NaN equals nothing. So do vectors of halves, and an F16's
-// bounds check before it becomes an Int. Passing is the test.
+// bounds check before it becomes an Int. A half, a struct and a vector of
+// them read from raw memory (frozen as their bits), F16s widened and
+// compared in an '&&', and tests of their bits, which InstCombine would
+// make comparisons of the halves, build and give what they say. On wasm32
+// an F16 is carried as its bits: its arithmetic, its intrinsics, its
+// conversions, its text and its vectors' give what they give natively
+// (numeric-intrinsic-tests.sb's an-f16-is-its-bits-on-wasm32). Passing is
+// the test.
 module Main
 
 import Sable.Math.Geometry
@@ -409,6 +416,23 @@ import Sable.Math.Geometry
 @inline(never)
 fn bothSame(_ a: F16, _ b: F16, _ c: F16, _ d: F16) -> Bool {
     return a == b && c == d
+}
+
+@inline(never)
+fn read(_ p: RawPtr<F16>, _ q: RawPtr<Half2>, _ r: RawPtr<SIMD<F16, 4>>) -> F16 {
+    unsafe {
+        return p.load(at: 1) + q.load().y + r.load()[2]
+    }
+}
+
+@inline(never)
+fn small(_ a: F16, _ b: F16) -> Bool {
+    return F32(a) < 0.5 && F64(b) > 0.25
+}
+
+@inline(never)
+fn zeroAndInfinite(_ a: F16, _ b: F16) -> Bool {
+    return a.bits == 0 && (b.bits & 0x7fff) == 0x7c00
 }
 
 @inline(never)
@@ -421,7 +445,44 @@ fn whole(_ h: F16) -> Int {
     return Int(h)
 }
 
+@inline(never)
+fn arithmetic(_ a: F16, _ b: F16) -> F16 {
+    return (a + b) * a / b - (-a) + a.truncatingRemainder(dividingBy: b)
+}
+
+@inline(never)
+fn functions(_ a: F16, _ b: F16) -> F16 {
+    return a.squareRoot() + a.fusedMultiplyAdd(b, 0.5) + a.floor() + a.remainder(dividingBy: b) + a.minimum(b) + a.nextUp + a.scaled(byPowerOfTwo: 3) + a.copySign(-b)
+}
+
+@inline(never)
+fn conversions(_ a: F16, _ i: Int, _ wide: I128, _ d: F64, _ f: F32) -> String {
+    return "\(Int(a)) \(F64(a)) \(F32(a)) \(F16(i)) \(F16(wide)) \(F16(d)) \(F16(f)) \(a.exponent) \(a unchecked as I8) \(a.bits)"
+}
+
+@inline(never)
+fn lanes(_ a: SIMD<F16, 4>, _ b: SIMD<F16, 4>) -> String {
+    let sum = a + b * a - b / a
+    let root = sum.squareRoot()
+    let wide = SIMD<F32, 4>.converting(a)
+    let whole = SIMD<I32, 4>.converting(a)
+    let back = SIMD<F16, 4>.converting(whole)
+    return "\(sum.toArray()) \(root.toArray()) \(sum.reduceAdd()) \(sum.reduceMax()) \(wide.toArray()) \(whole.toArray()) \(back.toArray()) \(a.lanesLess(than: b).allTrue) \(a.min(b).toArray())"
+}
+
 fn main() {
+    if arithmetic(1.5, 0.25) != 12 || "\(functions(2.25, 0.75))" != "24.44" {
+        fatalError("F16 arithmetic wrong")
+    }
+
+    if conversions(-2.75, 70000, -3, 0.1, 65519.0) != "-2 -2.75 -2.75 inf -3.0 0.1 65500.0 1 -2 49536" {
+        fatalError("F16 conversions wrong")
+    }
+
+    if lanes(SIMD<F16, 4>([1, 2, 0.5, -3]), SIMD<F16, 4>([2, 3, 4, 5])) != "[1.0, 6.5, -5.5, -16.33] [1.0, 2.549, nan, nan] -14.33 6.5 [1.0, 2.0, 0.5, -3.0] [1, 2, 0, -3] [1.0, 2.0, 0.0, -3.0] true [1.0, 2.0, 0.5, -3.0]" {
+        fatalError("F16 lanes wrong")
+    }
+
     let x = SIMD<F16, 4>([1, 2, 0, -3])
     if !lanesSame(x, SIMD<F16, 4>([1, 2, -0, -3])) || lanesSame(x, SIMD<F16, 4>([1, 2, F16.nan, -3])) || whole(-2.5) != -2 {
         fatalError("F16 lanes compared wrongly")
@@ -432,5 +493,26 @@ fn main() {
     let c = Half2(0.5, 3)
     if !(a == b) || a == c || !bothSame(1, 1, 2, 2) || bothSame(1, 1, 2, 3) || bothSame(F16.nan, F16.nan, 1, 1) || !bothSame(0, -0, 1, 1) {
         fatalError("F16 compared wrongly")
+    }
+
+    unsafe {
+        let p = RawPtr<F16>.allocate(count: 2)
+        p.initialize(to: 1.5, at: 0)
+        p.initialize(to: 2.25, at: 1)
+        let q = RawPtr<Half2>.allocate(count: 1)
+        q.initialize(to: Half2(3, -4.5))
+        let r = RawPtr<SIMD<F16, 4>>.allocate(count: 1)
+        r.initialize(to: SIMD<F16, 4>([1.0, 2.0, 0.125, 4.0]))
+        let sum = read(p, q, r)
+        p.deallocate()
+        q.deallocate()
+        r.deallocate()
+        if sum != -2.125 {
+            fatalError("F16s read from raw memory wrongly")
+        }
+    }
+
+    if !small(0.25, 0.5) || small(0.25, 0.25) || small(F16.nan, 1) || !zeroAndInfinite(0, -F16.infinity) || zeroAndInfinite(-0.0, F16.infinity) || zeroAndInfinite(0, F16.nan) {
+        fatalError("F16s widened or tested by their bits wrongly")
     }
 }

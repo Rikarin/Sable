@@ -1,0 +1,240 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// What a JWK's key is: a private key, which has its public one; a public
+/// key alone; or a secret one, of a JWK whose 'kty' is "oct".
+@derive(Equatable, Debug)
+public union JwkMaterial: Sendable {
+    Private(PrivateKey)
+    Public(PublicKey)
+    Symmetric(SymmetricKey)
+}
+
+/// A JSON Web Key (RFC 7517): a key, and what it says of itself — its id,
+/// the one algorithm it is for, whether it signs or encrypts, and which
+/// operations it may do. A key of a kind the library has not is an error to
+/// read (a key set leaves it out).
+///
+/// .NET's `JsonWebKey`.
+///
+/// ```sable
+/// let key = JsonWebKey(Ed25519PrivateKey.generate().anyKey, keyId: "1", use: "sig")
+/// let read = try! JsonWebKey.parse(key.json)
+/// assert(read == key && read.keyId == "1")
+/// assert(read.publicJwk!.material == .Public(key.publicKey!))
+/// ```
+@derive(Equatable, Debug)
+public struct JsonWebKey: Sendable {
+    /// The key.
+    public let material: JwkMaterial
+
+    /// 'kid': which key it is, among others.
+    public var keyId: String?
+
+    /// 'alg': the one algorithm it is for, if it says.
+    public var algorithm: String?
+
+    /// 'use': "sig" or "enc", if it says.
+    public var use: String?
+
+    /// 'key_ops': the operations it may do, if it says: "sign", "verify",
+    /// "encrypt", "decrypt", "wrapKey", "unwrapKey", "deriveKey",
+    /// "deriveBits".
+    public var operations: String[>..]?
+
+    /// A JWK of the key and what is said of it.
+    public init(_ material: JwkMaterial, keyId: String? = none, algorithm: String? = none, use: String? = none, operations: String[>..]? = none) {
+        self.material = material
+        self.keyId = keyId
+        self.algorithm = algorithm
+        self.use = use
+        self.operations = operations
+    }
+
+    /// A JWK of a private key.
+    public init(_ key: PrivateKey, keyId: String? = none, algorithm: String? = none, use: String? = none) {
+        self.init(.Private(key), keyId: keyId, algorithm: algorithm, use: use)
+    }
+
+    /// A JWK of a public key.
+    public init(_ key: PublicKey, keyId: String? = none, algorithm: String? = none, use: String? = none) {
+        self.init(.Public(key), keyId: keyId, algorithm: algorithm, use: use)
+    }
+
+    /// A JWK of a secret key ("oct").
+    public init(_ key: SymmetricKey, keyId: String? = none, algorithm: String? = none, use: String? = none) {
+        self.init(.Symmetric(key), keyId: keyId, algorithm: algorithm, use: use)
+    }
+
+    /// The JWK the JSON object is.
+    public static fn parse(_ json: String) throws(JoseError) -> JsonWebKey {
+        return try JsonWebKey(Base64Url.parseObject(text: json, "a JWK"))
+    }
+
+    init(_ value: JsonValue) throws(JoseError) {
+        let what = "a JWK"
+        guard let kind = try Base64Url.textMember(value, "kty", what) else {
+            throw .Malformed(reason: "a JWK without 'kty'")
+        }
+
+        if kind == "oct" {
+            guard let secret = try Base64Url.bytesMember(value, "k", what) else {
+                throw .Malformed(reason: "a JWK of a secret key without 'k'")
+            }
+
+            material = .Symmetric(SymmetricKey(secret))
+        } else if kind == "RSA" || kind == "EC" || kind == "OKP" {
+            let text = render(value)
+            do {
+                if field(value, "d") != none {
+                    material = .Private(try PrivateKey.parse(jwk: text))
+                } else {
+                    material = .Public(try PublicKey.parse(jwk: text))
+                }
+            } catch {
+                throw .Unsupported(reason: error.description())
+            }
+        } else {
+            throw .Unsupported(reason: "a JWK of a kind the library does not have: '\(kind)'")
+        }
+
+        keyId = try Base64Url.textMember(value, "kid", what)
+        algorithm = try Base64Url.textMember(value, "alg", what)
+        use = try Base64Url.textMember(value, "use", what)
+        if let list = field(value, "key_ops") {
+            var names: String[>..] = []
+            for item in itemsOf(list) {
+                guard let name = asText(item) else {
+                    throw .Malformed(reason: "'key_ops' of a JWK is not a list of names")
+                }
+
+                names.append(name)
+            }
+
+            operations = names
+        } else {
+            operations = none
+        }
+    }
+
+    /// The key's public JWK, with what is said of it; none of a secret key.
+    public var publicJwk: JsonWebKey? {
+        get {
+            return match material {
+                case .Private(let key) => JsonWebKey(.Public(key.publicKey), keyId: keyId, algorithm: algorithm, use: use, operations: operations)
+                case .Public(_)        => self
+                case .Symmetric(_)     => none
+            }
+        }
+    }
+
+    /// The public key, of a private or a public JWK.
+    public var publicKey: PublicKey? => match material {
+        case .Private(let key) => key.publicKey
+        case .Public(let key)  => key
+        case .Symmetric(_)     => none
+    }
+
+    /// The key's members: 'kty' and those of its kind (RFC 7518 §6, RFC
+    /// 8037).
+    var keyMembers: Member[>..] {
+        get {
+            let text = match material {
+                case .Private(let key)   => key.jwk()
+                case .Public(let key)    => key.jwk
+                case .Symmetric(let key) => "{\"kty\":\"oct\",\"k\":\"\(Base64Url.encode(key.bytes()))\"}"
+            }
+
+            return membersOf(try! Base64Url.parseObject(text: text, "a JWK"))
+        }
+    }
+
+    /// The JWK as JSON, on one line: its key's members, then 'kid', 'alg',
+    /// 'use' and 'key_ops' where they are said.
+    public var json: String {
+        get {
+            var members = keyMembers
+            if let keyId {
+                members.append(member("kid", text(keyId)))
+            }
+
+            if let algorithm {
+                members.append(member("alg", text(algorithm)))
+            }
+
+            if let use {
+                members.append(member("use", text(use)))
+            }
+
+            if let operations {
+                members.append(member("key_ops", array(operations.map({ text($0) }))))
+            }
+
+            return render(object(members))
+        }
+    }
+
+    /// The JWK's thumbprint (RFC 7638): the digest of its public key's
+    /// required members, in Base64url. Of a private key and its public
+    /// key, the same.
+    ///
+    /// ```sable
+    /// let key = try! JsonWebKey.parse("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}")
+    /// assert(key.thumbprint() == "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k")
+    /// ```
+    public fn thumbprint(hash: HashAlgorithm = .Sha256) -> String {
+        let all = (publicJwk ?? self).keyMembers
+        var kind = ""
+        for one in all {
+            if one.key == "kty" {
+                kind = asText(one.value) ?? ""
+            }
+        }
+
+        let names: String[>..] = match kind {
+            case "RSA" => ["e", "kty", "n"]
+            case "EC"  => ["crv", "kty", "x", "y"]
+            case "OKP" => ["crv", "kty", "x"]
+            case _     => ["k", "kty"]
+        }
+
+        var picked: Member[>..] = []
+        for name in names {
+            for one in all {
+                if one.key == name {
+                    picked.append(one)
+                }
+            }
+        }
+
+        return Base64Url.encode(hash.digest(of: render(object(picked)).utf8.toArray()).bytes)
+    }
+
+    /// Throws unless what the key says of itself lets it do the operation
+    /// with the algorithm.
+    fn check(algorithm name: String, use wanted: String, operations allowed: String[:]) throws(JoseError) {
+        if let algorithm {
+            if algorithm != name {
+                throw .UnsuitableKey(reason: "a key for '\(algorithm)', not '\(name)'")
+            }
+        }
+
+        if let use {
+            if use != wanted {
+                throw .UnsuitableKey(reason: "a key whose use is '\(use)', not '\(wanted)'")
+            }
+        }
+
+        if let operations {
+            for operation in operations {
+                if allowed.contains(operation) {
+                    return
+                }
+            }
+
+            throw .UnsuitableKey(reason: "a key whose operations are none of \(allowed.joined(separator: ", "))")
+        }
+    }
+}

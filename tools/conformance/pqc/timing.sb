@@ -1,0 +1,147 @@
+// A dudect-style check of the post-quantum algorithms' timing (Reparaz,
+// Balasch and Verbauwhede, "Dude, is my code constant time?", 2017): the
+// times of two classes of inputs that differ in a secret alone, measured
+// interleaved in a random order, and Welch's t of the two, of all of them
+// and of those under the 90th and 50th percentiles. |t| over 10 is a leak
+// to dudect, over 4.5 a sign of one; a loaded machine adds noise, not
+// a difference of the classes, but a burst of it can pass 10 once: a check
+// over 10 is measured again, up to three times in all, and a leak is one
+// over 10 every time. The last line is the result: "no leak", and status 0,
+// or "leak" and the checks that leak, and status 1.
+//
+//   sable build tools/conformance/pqc/timing.sb -o timing && ./timing [samples]
+//
+// ML-KEM-768's decapsulation: ciphertexts as made, and the same with a byte
+// changed, which implicit rejection must not tell apart. ML-DSA-65's and
+// SLH-DSA-SHAKE-128f's signing: two keys, deterministic, of random messages
+// (ML-DSA's rejection loop turns on the message too, as FIPS 204 allows).
+
+module PostQuantumTiming
+
+import Sable.Crypto
+import Sable.IO
+import Sable.Time
+
+struct Welch {
+    var count: F64[>..] = [0.0, 0.0]
+    var mean: F64[>..] = [0.0, 0.0]
+    var squares: F64[>..] = [0.0, 0.0]
+
+    mutating fn add(_ value: F64, _ group: Int) {
+        count[group] += 1.0
+        let delta = value - mean[group]
+        mean[group] += delta / count[group]
+        squares[group] += delta * (value - mean[group])
+    }
+
+    fn t() -> F64 {
+        let v0 = squares[0] / (count[0] - 1.0)
+        let v1 = squares[1] / (count[1] - 1.0)
+        return (mean[0] - mean[1]) / (v0 / count[0] + v1 / count[1]).squareRoot()
+    }
+}
+
+// Times each sample once, its class a random bit, says t, and gives the
+// greatest |t|.
+fn measure(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> F64 {
+    let classes = SecureRandom.bytes(samples)
+    var times: F64[>..] = []
+    var i = 0
+    while i < samples {
+        let start = Instant.now()
+        run(Int(classes[i] & 1), i)
+        times.append(F64((Instant.now() - start).totalNanoseconds))
+        i += 1
+    }
+
+    var sorted = times
+    sorted.sort()
+    var line = name + ":"
+    var most = 0.0
+    for (label, limit) in [("all", .infinity), ("p90", sorted[samples * 9 / 10]), ("p50", sorted[samples / 2])] {
+        var welch = Welch()
+        var j = 0
+        while j < samples {
+            if times[j] < limit {
+                welch.add(times[j], Int(classes[j] & 1))
+            }
+
+            j += 1
+        }
+
+        let t = welch.t()
+        line += " \(label) t = \(F64(Int(t * 100.0)) / 100.0)"
+        if t > 10.0 || t < -10.0 {
+            line += " (over 10)"
+        }
+
+        if t.abs() > most {
+            most = t.abs()
+        }
+    }
+
+    print(line + ", median \(Int(sorted[samples / 2])) ns")
+    return most
+}
+
+// Whether the check leaks: |t| over 10 in each of up to three runs.
+fn leaks(_ name: String, _ samples: Int, _ run: (Int, Int) -> Void) -> Bool {
+    for _ in 0..<3 {
+        if measure(name, samples, run) <= 10.0 {
+            return false
+        }
+    }
+
+    return true
+}
+
+fn main() {
+    let arguments = Environment.arguments()
+    let samples = arguments.isEmpty ? 20000 : try! Int.parse(arguments[0])
+
+    let kem = MlKemPrivateKey<MlKem768>.generate()
+    var ciphertexts: U8[>..][>..] = []
+    var i = 0
+    while i < samples {
+        ciphertexts.append(kem.publicKey.encapsulate().ciphertext)
+        i += 1
+    }
+
+    var changed = ciphertexts
+    i = 0
+    while i < samples {
+        changed[i][i % 1088] ^= 1
+        i += 1
+    }
+
+    var leaking: String[>..] = []
+    if leaks("ML-KEM-768 decapsulation", samples, { group, at in
+        _ = try! kem.decapsulate(group == 0 ? ciphertexts[at] : changed[at])
+    }) {
+        leaking.append("ML-KEM-768 decapsulation")
+    }
+
+    let messages = (0..<samples).map { _ in SecureRandom.bytes(32) }
+    let zeros = U8[>..](repeating: 0, count: 32)
+    let dsa = [MlDsaPrivateKey<MlDsa65>.generate(), MlDsaPrivateKey<MlDsa65>.generate()]
+    if leaks("ML-DSA-65 signing", samples, { group, at in
+        _ = try! dsa[group].sign(messages[at], randomness: zeros)
+    }) {
+        leaking.append("ML-DSA-65 signing")
+    }
+
+    let slh = [SlhDsaPrivateKey<SlhDsaShake128f>.generate(), SlhDsaPrivateKey<SlhDsaShake128f>.generate()]
+    let slhSamples = samples / 20
+    if leaks("SLH-DSA-SHAKE-128f signing", slhSamples, { group, at in
+        _ = try! slh[group].sign(messages[at], randomness: slh[group].publicKey.bytes[..<16])
+    }) {
+        leaking.append("SLH-DSA-SHAKE-128f signing")
+    }
+
+    if leaking.isEmpty {
+        print("no leak: |t| at most 10 in a run of each check")
+    } else {
+        print("leak: " + leaking.joined(separator: ", "))
+        Runtime.exit(1)
+    }
+}

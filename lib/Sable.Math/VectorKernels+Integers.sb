@@ -1,0 +1,225 @@
+module Sable.Math
+
+// TensorPrimitives over integers and bits — the bitwise operations, bits
+// counted, Hamming distances — and conversions between F32 and the half-width
+// floats, F16 and BF16. The bitwise operations take sixteen elements a step,
+// whatever their width; the counts take one at a time, which the builds for
+// AVX2 and AVX-512 count with POPCNT.
+
+extension TensorPrimitives {
+    /// Writes each 'x[i] & y[i]' to 'destination[i]'. Traps unless x and y
+    /// are the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// let x: U8[>..] = [0b1100, 0xFF]
+    /// let y: U8[>..] = [0b1010, 0x0F]
+    /// var result: U8[>..] = [0, 0]
+    /// TensorPrimitives.bitwiseAnd(x, y, into: &result)
+    /// assert(result == [0b1000, 0x0F])
+    /// ```
+    @vectorised
+    public static fn bitwiseAnd<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) {
+        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .And)
+    }
+
+    /// Writes each 'x[i] | y[i]' to 'destination[i]'. Traps unless x and y
+    /// are the same length and the destination at least as long.
+    @vectorised
+    public static fn bitwiseOr<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) {
+        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .Or)
+    }
+
+    /// Writes each 'x[i] ^ y[i]' to 'destination[i]'. Traps unless x and y
+    /// are the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// let x: U32[>..] = [0b0110]
+    /// let y: U32[>..] = [0b0011]
+    /// var result: U32[>..] = [0]
+    /// TensorPrimitives.xor(x, y, into: &result)
+    /// assert(result == [0b0101])
+    /// ```
+    @vectorised
+    public static fn xor<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) {
+        bitwiseOf(x, y, &destination, SIMD<T, 16>(), .Xor)
+    }
+
+    /// Writes each '~x[i]' to 'destination[i]'. Traps unless the destination
+    /// is at least as long as x.
+    ///
+    /// ```sable
+    /// let x: U8[>..] = [0, 0xF0]
+    /// var result: U8[>..] = [0, 0]
+    /// TensorPrimitives.onesComplement(x, into: &result)
+    /// assert(result == [0xFF, 0x0F])
+    /// ```
+    @vectorised
+    public static fn onesComplement<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], into destination: inout T[>..]) {
+        bitwiseOf(x, x, &destination, SIMD<T, 16>(), .Not)
+    }
+
+    /// How many bits are set in all the elements together.
+    ///
+    /// ```sable
+    /// let x: U8[>..] = [0b1011, 0xFF, 0]
+    /// assert(TensorPrimitives.popCount(x) == 11)
+    /// ```
+    @vectorised
+    public static fn popCount<T: FixedWidthInteger>(_ x: T[:]) -> Int {
+        var total = 0
+        for value in x {
+            total += value.popCount
+        }
+
+        return total
+    }
+
+    /// How many bits differ between the two (.NET's `HammingBitDistance`):
+    /// the bits set in each 'x[i] ^ y[i]'. Traps unless the two are the same
+    /// length.
+    ///
+    /// ```sable
+    /// let x: U64[>..] = [0b1111, 1]
+    /// let y: U64[>..] = [0b1001, 1]
+    /// assert(TensorPrimitives.hammingBitDistance(x, y) == 2)
+    /// ```
+    @vectorised
+    public static fn hammingBitDistance<T: FixedWidthInteger>(_ x: T[:], _ y: T[:]) -> Int {
+        checkSameLength(x.count, y.count)
+        var total = 0
+        var i = 0
+        while i < x.count {
+            total += (x[i] ^ y[i]).popCount
+            i += 1
+        }
+
+        return total
+    }
+
+    /// How many elements differ between the two (.NET's `HammingDistance`).
+    /// Traps unless the two are the same length.
+    ///
+    /// ```sable
+    /// let x: F32[>..] = [1, 2, 3]
+    /// let y: F32[>..] = [1, 5, 3]
+    /// assert(TensorPrimitives.hammingDistance(x, y) == 1)
+    /// ```
+    public static fn hammingDistance<T: Equatable>(_ x: T[:], _ y: T[:]) -> Int {
+        checkSameLength(x.count, y.count)
+        var total = 0
+        var i = 0
+        while i < x.count {
+            if x[i] != y[i] {
+                total += 1
+            }
+
+            i += 1
+        }
+
+        return total
+    }
+
+    // ---- Conversions ----
+
+    /// Writes each F32 as the nearest F16 to 'destination[i]' (.NET's
+    /// `ConvertToHalf`): ±inf past F16's greatest, 65504. Traps unless the
+    /// destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var halves = F16[>..](repeating: 0, count: 2)
+    /// TensorPrimitives.convert([1.5, 1e6], into: &halves)
+    /// assert(halves[0] == 1.5 && halves[1] == F16.infinity)
+    /// ```
+    @vectorised
+    public static fn convert(_ x: F32[:], into destination: inout F16[>..]) => convertOf(x, &destination, SIMD<F32, 16>(), SIMD<F16, 16>())
+
+    /// Writes each F16 as the F32 it is to 'destination[i]' (.NET's
+    /// `ConvertToSingle`). Traps unless the destination is at least as long
+    /// as x.
+    @vectorised
+    public static fn convert(_ x: F16[:], into destination: inout F32[>..]) => convertOf(x, &destination, SIMD<F16, 16>(), SIMD<F32, 16>())
+
+    /// Writes each F32 as the nearest BF16, a tie to even, to
+    /// 'destination[i]'. Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var brains = BF16[>..](repeating: 0, count: 1)
+    /// TensorPrimitives.convert([3.0], into: &brains)
+    /// assert(brains[0] == 3)
+    /// ```
+    @vectorised
+    public static fn convert(_ x: F32[:], into destination: inout BF16[>..]) => convertOf(x, &destination, SIMD<F32, 16>(), SIMD<BF16, 16>())
+
+    /// Writes each BF16 as the F32 it is to 'destination[i]'. Traps unless the
+    /// destination is at least as long as x.
+    @vectorised
+    public static fn convert(_ x: BF16[:], into destination: inout F32[>..]) => convertOf(x, &destination, SIMD<BF16, 16>(), SIMD<F32, 16>())
+}
+
+/// What a bitwise kernel does to each pair.
+enum Bitwise {
+    And
+    Or
+    Xor
+    Not
+}
+
+fn checkSameLength(_ a: Int, _ b: Int) {
+    if a != b {
+        preconditionFailure("an operation on \(a) elements and \(b)")
+    }
+}
+
+@inline(always)
+fn bitwiseOf<T: SIMDScalar & FixedWidthInteger, N: Int>(_ x: T[:], _ y: T[:], _ destination: inout T[>..], _ _zero: SIMD<T, N>, _ op: Bitwise) {
+    let count = x.count
+    checkSameLength(count, y.count)
+    checkRoom(destination.count, count)
+    var i = 0
+    while i + N <= count {
+        let a = SIMD<T, N>.load(from: x, at: i)
+        let b = SIMD<T, N>.load(from: y, at: i)
+        switch op {
+            case .And: destination.store(a & b, at: i)
+            case .Or: destination.store(a | b, at: i)
+            case .Xor: destination.store(a ^ b, at: i)
+            case .Not: destination.store(~a, at: i)
+        }
+
+        i += N
+    }
+
+    while i < count {
+        switch op {
+            case .And: destination[i] = x[i] & y[i]
+            case .Or: destination[i] = x[i] | y[i]
+            case .Xor: destination[i] = x[i] ^ y[i]
+            case .Not: destination[i] = ~x[i]
+        }
+
+        i += 1
+    }
+}
+
+@inline(always)
+fn convertOf<A: SIMDScalar, B: SIMDScalar, N: Int>(_ x: A[:], _ destination: inout B[>..], _ _from: SIMD<A, N>, _ _to: SIMD<B, N>) {
+    let count = x.count
+    checkRoom(destination.count, count)
+    var i = 0
+    while i + N <= count {
+        destination.store(SIMD<B, N>.converting(SIMD<A, N>.load(from: x, at: i)), at: i)
+        i += N
+    }
+
+    if i < count {
+        var rest = SIMD<A, N>()
+        for j in i..<count {
+            rest[j - i] = x[j]
+        }
+
+        let done = SIMD<B, N>.converting(rest)
+        for j in i..<count {
+            destination[j] = done[j - i]
+        }
+    }
+}

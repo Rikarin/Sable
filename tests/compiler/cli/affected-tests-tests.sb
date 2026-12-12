@@ -104,7 +104,9 @@ import Sable.Build
 let manifest = Package {
     name: "app",
     version: "0.1.0",
-    tests: TestSelection { inputs: ["ci/"], data: ["ParserTests": ["tests/grammars/"]] },
+    tests: TestSelection {
+        reaches: [TestReach { code: ["ci/"] }, TestReach { code: ["tests/grammars/"], tests: ["tests/ParserTests.sb"] }],
+    },
 }
 //--- app/src/lexer.sb
 module Lexer
@@ -184,7 +186,9 @@ import Sable.Build
 let manifest = Package {
     name: "app",
     version: "0.2.0",
-    tests: TestSelection { inputs: ["ci/"], data: ["ParserTests": ["tests/grammars/"]] },
+    tests: TestSelection {
+        reaches: [TestReach { code: ["ci/"] }, TestReach { code: ["tests/grammars/"], tests: ["tests/ParserTests.sb"] }],
+    },
 }
 //--- edits/lexer-body.sb
 module Lexer
@@ -807,7 +811,7 @@ import Sable.Build
 let manifest = Package {
     name: "app",
     version: "0.1.0",
-    tests: TestSelection { inputs: ["../tests/lib/*", "ci/", "ci/../x", "ci\\x", "../"] },
+    tests: TestSelection { reaches: [TestReach { code: ["../tests/lib/*", "ci/", "ci/../x", "ci\\x", "../"] }] },
 }
 //--- src/lib.sb
 module App
@@ -853,3 +857,348 @@ import Sable.Testing
 fn adds() {
     expect(más() == 2)
 }
+//=== a-code-generator-is-reached-through-its-files
+//@ steps
+//@ requires: git
+//@ env: SABLE_HOME={case}/home GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false
+// #629: a [[tests.reaches]]'s code is the files it names and those they
+// depend on, by the names they write: Lower, which the emitter names, and
+// the extension of it that adds what the emitter calls; not the lint, in
+// the same module, nor the extension whose member nothing there calls, nor
+// Front, which Back does not import. A change to the runtime, outside the
+// package, is named by a pattern. A change reaching the code selects the
+// tests named, FrontTests though it imports none of it, and says that those
+// of another tool (../e2e/) are run apart; the tests are selected through
+// the modules all the same.
+cd repo
+$ git -c init.defaultBranch=main init -q
+$ git add .
+$ git commit -q -m base
+copy edits/lint.sb repo/cc/src/lint.sb
+cd repo/cc
+sable test --affected main --list
+cd repo
+$ git checkout -q -- .
+copy edits/format.sb repo/cc/src/format.sb
+cd repo/cc
+sable test --affected main --list
+cd repo
+$ git checkout -q -- .
+copy edits/unused.sb repo/cc/src/unused.sb
+cd repo/cc
+sable test --affected main --list
+cd repo
+$ git checkout -q -- .
+copy edits/lower.sb repo/cc/src/lower.sb
+cd repo/cc
+sable test --affected main --list
+cd repo
+$ git checkout -q -- .
+copy edits/used.sb repo/cc/src/used.sb
+cd repo/cc
+sable test --affected main --list --json
+cd repo
+$ git checkout -q -- .
+write repo/runtime/runtime.c "int x;\n"
+cd repo/cc
+sable test --affected main --list
+//--- repo/cc/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "cc",
+    version: "0.1.0",
+    tests: TestSelection {
+        reaches: [TestReach { code: ["src/emit/", "../runtime/"], tests: ["tests/FrontTests.sb", "../e2e/"] }],
+    },
+}
+//--- repo/runtime/runtime.c
+int x = 0;
+//--- repo/cc/src/emit/emitter.sb
+module Back
+
+struct Emitter {
+    fn emit() -> Int {
+        return Lower.lower() + Lower().widened()
+    }
+}
+//--- repo/cc/src/lower.sb
+module Back
+
+struct Lower {
+    static fn lower() -> Int {
+        return 1
+    }
+}
+//--- repo/cc/src/used.sb
+module Back
+
+extension Lower {
+    fn widened() -> Int {
+        return 2
+    }
+}
+//--- repo/cc/src/unused.sb
+module Back
+
+extension Lower {
+    fn narrowed() -> Int {
+        return 0
+    }
+}
+//--- repo/cc/src/lint.sb
+module Back
+
+struct Lint {
+    static fn check() -> Int {
+        return Lower.lower()
+    }
+}
+//--- repo/cc/src/format.sb
+module Front
+
+public fn format() -> Int {
+    return 0
+}
+//--- repo/cc/tests/BackTests.sb
+module BackTests
+
+import Back
+import Sable.Testing
+
+@test
+fn lowers() {
+    expect(Lower.lower() == 1)
+}
+//--- repo/cc/tests/FrontTests.sb
+module FrontTests
+
+import Front
+import Sable.Testing
+
+@test
+fn formats() {
+    expect(format() == 0)
+}
+//--- edits/lint.sb
+module Back
+
+struct Lint {
+    static fn check() -> Int {
+        return Lower.lower() + 0
+    }
+}
+//--- edits/format.sb
+module Front
+
+public fn format() -> Int {
+    return 1 - 1
+}
+//--- edits/unused.sb
+module Back
+
+extension Lower {
+    fn narrowed() -> Int {
+        return 1 - 1
+    }
+}
+//--- edits/lower.sb
+module Back
+
+struct Lower {
+    static fn lower() -> Int {
+        return 2 - 1
+    }
+}
+//--- edits/used.sb
+module Back
+
+extension Lower {
+    fn widened() -> Int {
+        return 3 - 1
+    }
+}
+//=== the-lock-file-is-compared-by-package
+//@ steps
+//@ requires: git
+//@ env: SABLE_HOME={case}/home GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false
+// #629: a lock file changed is read at the merge base and now, by
+// package: a package locked otherwise selects the members that depend on
+// it, directly or through another package, and no others; a lock file
+// that cannot be read is an input of every test.
+cd ws
+$ git -c init.defaultBranch=main init -q
+$ git add .
+$ git commit -q -m base
+copy edits/json-newer.lock ws/sable.lock
+sable test --affected main --list
+$ git checkout -q -- .
+copy edits/text-newer.lock ws/sable.lock
+sable test --affected main --list
+$ git checkout -q -- .
+write ws/sable.lock "not a lock\n"
+sable test --affected main --list
+//--- ws/workspace.sb
+import Sable.Build
+
+let workspace = Workspace { members: ["a", "b"] }
+//--- ws/a/package.sb
+import Sable.Build
+
+let manifest = Package { name: "a", version: "0.1.0" }
+//--- ws/a/src/lib.sb
+module A
+
+public fn one() -> Int {
+    return 1
+}
+//--- ws/a/tests/ATests.sb
+module ATests
+
+import A
+import Sable.Testing
+
+@test
+fn isOne() {
+    expect(one() == 1)
+}
+//--- ws/b/package.sb
+import Sable.Build
+
+let manifest = Package { name: "b", version: "0.1.0" }
+//--- ws/b/src/lib.sb
+module B
+
+public fn two() -> Int {
+    return 2
+}
+//--- ws/b/tests/BTests.sb
+module BTests
+
+import B
+import Sable.Testing
+
+@test
+fn isTwo() {
+    expect(two() == 2)
+}
+//--- ws/sable.lock
+# sable.lock: written by sable, to be read by sable. Do not edit it by hand.
+version = 1
+
+[[package]]
+name = "a"
+version = "0.1.0"
+source = "path+a"
+dependencies = [
+    "json 1.0.0",
+]
+
+[[package]]
+name = "b"
+version = "0.1.0"
+source = "path+b"
+dependencies = [
+    "text 2.0.0",
+]
+
+[[package]]
+name = "json"
+version = "1.0.0"
+source = "registry"
+checksum = "aa"
+dependencies = [
+    "unicode 1.0.0",
+]
+
+[[package]]
+name = "text"
+version = "2.0.0"
+source = "registry"
+checksum = "bb"
+
+[[package]]
+name = "unicode"
+version = "1.0.0"
+source = "registry"
+checksum = "cc"
+//--- edits/json-newer.lock
+# sable.lock: written by sable, to be read by sable. Do not edit it by hand.
+version = 1
+
+[[package]]
+name = "a"
+version = "0.1.0"
+source = "path+a"
+dependencies = [
+    "json 1.0.0",
+]
+
+[[package]]
+name = "b"
+version = "0.1.0"
+source = "path+b"
+dependencies = [
+    "text 2.0.0",
+]
+
+[[package]]
+name = "json"
+version = "1.0.0"
+source = "registry"
+checksum = "aa"
+dependencies = [
+    "unicode 1.1.0",
+]
+
+[[package]]
+name = "text"
+version = "2.0.0"
+source = "registry"
+checksum = "bb"
+
+[[package]]
+name = "unicode"
+version = "1.1.0"
+source = "registry"
+checksum = "dd"
+//--- edits/text-newer.lock
+# sable.lock: written by sable, to be read by sable. Do not edit it by hand.
+version = 1
+
+[[package]]
+name = "a"
+version = "0.1.0"
+source = "path+a"
+dependencies = [
+    "json 1.0.0",
+]
+
+[[package]]
+name = "b"
+version = "0.1.0"
+source = "path+b"
+dependencies = [
+    "text 2.0.1",
+]
+
+[[package]]
+name = "json"
+version = "1.0.0"
+source = "registry"
+checksum = "aa"
+dependencies = [
+    "unicode 1.0.0",
+]
+
+[[package]]
+name = "text"
+version = "2.0.1"
+source = "registry"
+checksum = "ee"
+
+[[package]]
+name = "unicode"
+version = "1.0.0"
+source = "registry"
+checksum = "cc"

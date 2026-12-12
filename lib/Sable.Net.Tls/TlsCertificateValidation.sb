@@ -1,0 +1,75 @@
+module Sable.Net.Tls
+
+import Sable.Crypto.X509
+import Sable.Time
+
+/// What a client's own check of a server's certificates is given
+/// (`TlsCertificateValidation`): the host connected to, the certificates
+/// the server sent, its own first, and why the verifier did not trust them
+/// — none where it did.
+///
+/// ```sable
+/// let check = TlsCertificateCheck(host: "localhost", certificates: [], error: .UnknownIssuer(issuer: "CN=Other"))
+/// assert(check.error != none && check.certificates.isEmpty)
+/// ```
+public struct TlsCertificateCheck: Sendable {
+    /// The name the client connected to, as it asked TLS for it.
+    public let host: String
+
+    /// The server's certificate, then those it sent to chain it to a root.
+    public let certificates: Certificate[>..]
+
+    /// Why the verifier refused them; none if it trusted them.
+    public let error: CertificateError?
+
+    public init(host: String, certificates: Certificate[>..], error: CertificateError?) {
+        self.host = host
+        self.certificates = certificates
+        self.error = error
+    }
+}
+
+/// A client's own check of a server's certificates, after the verifier's
+/// (`TlsServerTrust.Validated`): given what the verifier found, it has the
+/// last word, returning to trust them or throwing why not. .NET's
+/// `RemoteCertificateValidationCallback`.
+///
+/// ```sable
+/// // A certificate trusted where its only fault is its time.
+/// let validation = TlsCertificateValidation(CertificateVerifier(roots: .system())) { check in
+///     if let error = check.error {
+///         if case .Expired(_) = error {
+///             return
+///         }
+///
+///         throw error
+///     }
+/// }
+///
+/// let options = TlsClientOptions(trust: .Validated(validation))
+/// assert(validation.verifier.roots.certificates.count == options.trust.verifier!.roots.certificates.count)
+/// ```
+@immutable
+public final class TlsCertificateValidation: Sendable {
+    /// What verifies the certificates first, its finding given to the check.
+    public let verifier: CertificateVerifier
+    let check: (TlsCertificateCheck) throws(CertificateError) -> ()
+
+    public init(_ verifier: CertificateVerifier, _ check: @escaping @Sendable (TlsCertificateCheck) throws(CertificateError) -> ()) {
+        self.verifier = verifier
+        self.check = check
+    }
+
+    /// The certificates the server of the host sent verified at the time,
+    /// and judged by the check: it throws why they are not trusted.
+    fn validate(_ certificates: Certificate[>..], host: String, at time: UtcDateTime) throws(CertificateError) {
+        var found: CertificateError? = none
+        do {
+            _ = try verifier.verify(certificates[0], intermediates: certificates[1..<certificates.count], host: host, at: time)
+        } catch {
+            found = error
+        }
+
+        try check(TlsCertificateCheck(host: host, certificates: certificates, error: found))
+    }
+}

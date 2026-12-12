@@ -1,0 +1,86 @@
+module Sable.Crypto
+
+import Sable.Text
+
+/// An ML-DSA key to check signatures with (FIPS 204): of 1312, 1952 or 2592
+/// bytes, ρ and t₁. Any bytes of that count are one.
+///
+/// ```sable
+/// let key = MlDsaPrivateKey<MlDsa65>.generate()
+/// let received = try! MlDsaPublicKey<MlDsa65>(key.publicKey.bytes)
+/// assert(received == key.publicKey)
+/// assert(received.isValid(try! key.sign([1, 2, 3]), for: [1, 2, 3]))
+/// ```
+@derive(Equatable, Hashable)
+public struct MlDsaPublicKey<Parameters: MlDsaParameters>: Hashable, Debug, Sendable {
+    /// The key's bytes.
+    public let bytes: U8[>..]
+
+    /// The key those bytes are, if they are as many as the parameter set's.
+    public init(_ bytes: U8[:]) throws(CryptoError) {
+        let set = Parameters.parameterSet
+        if bytes.count != set.publicKeyByteCount {
+            throw .InvalidKey(reason: "an \(set.description()) public key of \(bytes.count) bytes, not \(set.publicKeyByteCount)")
+        }
+
+        self.bytes = bytes.toArray()
+    }
+
+    init(checked bytes: consuming U8[>..]) {
+        self.bytes = bytes
+    }
+
+    /// Whether the signature is this key's of the message, in the context
+    /// given when it was signed (ML-DSA.Verify). A context of more than 255
+    /// bytes is no signature's.
+    public fn isValid(_ signature: U8[:], for message: U8[:], context: U8[:] = []) -> Bool {
+        guard let mu = try? self.mu(for: message, context: context) else {
+            return false
+        }
+
+        return isValid(signature, mu: mu)
+    }
+
+    /// Whether the signature is this key's of a digest by a hash
+    /// (HashML-DSA.Verify), in the context given.
+    public fn isValid(_ signature: U8[:], digest: U8[:], hash: HashAlgorithm, context: U8[:] = []) -> Bool {
+        guard let domain = try? messagePrefix(context: context, digest: digest, hash: hash) else {
+            return false
+        }
+
+        return isValid(signature, mu: MlDsaScheme.mu(tr(), domain, digest))
+    }
+
+    /// Whether the signature is this key's of μ, the 64 bytes ML-DSA signs.
+    public fn isValid(_ signature: U8[:], mu: U8[:]) -> Bool {
+        if mu.count != 64 {
+            return false
+        }
+
+        return MlDsaScheme(Parameters.parameterSet).verify(bytes, mu: mu, signature: signature)
+    }
+
+    /// μ of a message in a context, SHAKE256(tr ‖ M′): what is signed, of 64
+    /// bytes, for `sign(mu:)` where the key is not at hand. It throws for a
+    /// context of more than 255 bytes.
+    ///
+    /// ```sable
+    /// let key = MlDsaPrivateKey<MlDsa87>.generate()
+    /// let mu = try! key.publicKey.mu(for: [1, 2, 3], context: [9])
+    /// assert(key.publicKey.isValid(try! key.sign(mu: mu), for: [1, 2, 3], context: [9]))
+    /// ```
+    public fn mu(for message: U8[:], context: U8[:] = []) throws(CryptoError) -> U8[>..] {
+        let domain = try messagePrefix(context: context, digest: none, hash: none)
+        return MlDsaScheme.mu(tr(), domain, message)
+    }
+
+    /// tr, the key's hash of 64 bytes.
+    fn tr() -> U8[>..] {
+        return Shake256.hash(bytes, count: 64)
+    }
+
+    /// The type and the key in hexadecimal.
+    public fn debugDescription() -> String {
+        return "MlDsaPublicKey<\(Parameters.parameterSet.description())>(" + Hex.encode(bytes) + ")"
+    }
+}

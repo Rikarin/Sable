@@ -11,6 +11,9 @@ module Sable.Concurrency
 // that has given its last item completes its targets, and one that faulted
 // faults them; a target that faulted faults the source that links to it,
 // so that whatever feeds the pipeline stops rather than waits for ever.
+// A block's work runs with the task-locals of the code that made it
+// (TaskLocals), as a child task of that code would: a pipeline made where
+// a principal, a logger's scope or baggage is current works with it.
 
 /// What a dataflow block takes items in by: every block but a source of
 /// its own, and what code feeding a pipeline sends to.
@@ -480,12 +483,21 @@ final class BlockEngine<In: Sendable, Out: Sendable> {
         turns = BlockTurns()
         running = Atomic(parallelism)
         workers = Mutex([])
+        // The workers have the task-locals of the code that made the block,
+        // as children of it would; where none is bound, nothing more is made.
+        let locals = TaskLocals.capture()
         var started: Task<Void>[>..] = []
         for _ in 0..<parallelism {
             let engine = self
-            started.append(Task.detached {
-                await engine.worker()
-            })
+            if locals.isEmpty {
+                started.append(Task.detached {
+                    await engine.worker()
+                })
+            } else {
+                started.append(Task.detached {
+                    await locals.run { await engine.worker() }
+                })
+            }
         }
 
         workers.withLock { $0 = started }

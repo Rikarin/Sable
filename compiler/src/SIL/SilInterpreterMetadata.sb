@@ -483,8 +483,19 @@ extension SilInterpreter {
     /// A value of a type parameter's type written out, '"\(x)"', or as
     /// '"\(x:?)"' writes it: by its type's describer, or, for a type no
     /// describer was made for — one generic code compiled once made at run
-    /// time — as 'sable_opaque_describe' writes it (#719).
+    /// time — as 'sable_opaque_describe' writes it (#719). Past as many
+    /// levels as Reflect.describe follows objects, '...', so a cycle through
+    /// existentials ends (#824).
     fn describedOpaque(_ value: AnyValue, _ type: MetadataModel, debug: Bool, _ depth: Int) throws(SilTrap) -> AnyValue {
+        if describingDepth >= SilGen.reflectionDepth {
+            return allocate(HeapString("..."))
+        }
+
+        describingDepth += 1
+        defer {
+            describingDepth -= 1
+        }
+
         let describers = debug ? silModule.debugDescribers : silModule.describers
         if let describer = describers[type.described.type.description], let describe = silModule.find(describer.function) {
             let arguments: AnyValue[>..] = [value, type]
@@ -842,6 +853,39 @@ extension SilInterpreter {
         return metadata.fields[at]
     }
 
+    /// A value of a type known by its metadata, taken into an existential's
+    /// box: its type's boxer's, or one made here for an instance of a
+    /// generic type made at run time; an existential's own box, as it is.
+    fn boxedOpaque(_ value: AnyValue, _ type: MetadataModel, _ depth: Int) throws(SilTrap) -> AnyValue {
+        if type.described.kind == .Existential, let existential = value as? AnyValue[>..] {
+            return existential[0]
+        }
+
+        guard let boxer = silModule.boxers[type.described.type.description], let box = silModule.find(boxer.function) else {
+            // An instance of a generic type made at run time: its
+            // box's class made here, the value moved in.
+            var boxType: ClassType
+            if let known = madeBoxes[type.type.description] {
+                boxType = known
+            } else {
+                boxType = ClassType("any$box$of$\(SilGen.sanitise(type.type.description))")
+                boxType.superclass = silModule.findType("any$box") as? ClassType
+                boxType.typeArguments = [type.type]
+                boxType.fields.append((name: "value", type: type.type))
+                madeBoxes[type.type.description] = boxType
+            }
+
+            let made = allocate(HeapObject(boxType))
+            made.fields[0] = value
+            return made
+        }
+
+        let arguments: AnyValue[>..] = [value, type]
+        let result = try call(box, arguments, depth + 1)
+        try release(type.type, value, depth)
+        return result
+    }
+
     /// A builtin over metadata, witness tables or value witnesses: its
     /// result; none when it is another.
     fn metadataBuiltin(_ builtin: BuiltinInst, _ operands: inout AnyValue[>..], _ depth: Int) throws(SilTrap) -> Answer? {
@@ -1078,33 +1122,26 @@ extension SilInterpreter {
             case "opaque_box" => {
                 let type = operands[1]! as! MetadataModel
                 let value = try (operands[0]! as! StorageReference).get()
-                if type.described.kind == .Existential, let existential = value as? AnyValue[>..] {
-                    return Answer(existential[0])
-                }
+                return Answer(try boxedOpaque(value, type, depth))
+            }
 
-                guard let boxer = silModule.boxers[type.described.type.description], let box = silModule.find(boxer.function) else {
-                    // An instance of a generic type made at run time: its
-                    // box's class made here, the value moved in.
-                    var boxType: ClassType
-                    if let known = madeBoxes[type.type.description] {
-                        boxType = known
-                    } else {
-                        boxType = ClassType("any$box$of$\(SilGen.sanitise(type.type.description))")
-                        boxType.superclass = silModule.findType("any$box") as? ClassType
-                        boxType.typeArguments = [type.type]
-                        boxType.fields.append((name: "value", type: type.type))
-                        madeBoxes[type.type.description] = boxType
+            // What an optional holds, at any depth, boxed; none where it
+            // holds none.
+            case "opaque_box_unwrapped" => {
+                var type = operands[1]! as! MetadataModel
+                var value = try (operands[0]! as! StorageReference).get()
+                let result = builtin.type as! EnumType
+                while type.described.kind == .Optional, let optional = type.type as? EnumType, let present = optional.cases.firstIndex(where: { $0.name == "Some" }),
+                    let wrapped = optional.cases[present].payload, let held = value as? EnumValue {
+                    if held.caseIndex != present {
+                        return Answer(EnumValue(result.caseIndex("None"), none))
                     }
 
-                    let made = allocate(HeapObject(boxType))
-                    made.fields[0] = value
-                    return Answer(made)
+                    value = held.payload
+                    type = metadataOf(wrapped)
                 }
 
-                let arguments: AnyValue[>..] = [value, type]
-                let result = try call(box, arguments, depth + 1)
-                try release(type.type, value, depth)
-                return Answer(result)
+                return Answer(EnumValue(result.caseIndex("Some"), try boxedOpaque(value, type, depth)))
             }
 
             case "existential_cast" => {

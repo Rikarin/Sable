@@ -1,0 +1,58 @@
+module Sable.Crypto
+
+/// ML-DSA's private key in PKCS #8 (RFC 9881): written as its seed where it
+/// was made from one, else expanded; read as its seed, expanded, or both,
+/// which must agree.
+///
+/// ```sable
+/// let key = MlDsaPrivateKey<MlDsa65>.generate()
+/// assert(key.pem().hasPrefix("-----BEGIN PRIVATE KEY-----"))
+/// assert(try! MlDsaPrivateKey<MlDsa65>.parse(pem: key.pem()) == key)
+/// let expanded = try! MlDsaPrivateKey<MlDsa65>(expanded: key.expanded())
+/// assert(try! MlDsaPrivateKey<MlDsa65>.parse(pkcs8: expanded.pkcs8()) == key)
+/// assert((try? MlDsaPrivateKey<MlDsa44>.parse(pkcs8: key.pkcs8())) == none)
+/// ```
+extension MlDsaPrivateKey {
+    /// The key of a PKCS #8 PrivateKeyInfo, in DER, of its parameter set.
+    public static fn parse(pkcs8: U8[:]) throws(CryptoError) -> MlDsaPrivateKey<Parameters> {
+        let set = Parameters.parameterSet
+        let (content, stated) = try KeyIdentifiers.privateKey(pkcs8: pkcs8, KeyIdentifiers.of(set), set.description())
+        let (seed, expanded) = try KeyIdentifiers.seedAndExpanded(content)
+        var key: MlDsaPrivateKey<Parameters>
+        if let seed {
+            key = try MlDsaPrivateKey(seed: seed)
+            if let expanded {
+                var own = key.expanded()
+                let same = constantTimeEquals(own, expanded)
+                own.zeroSecurely()
+                if !same {
+                    throw .InvalidKey(reason: "an \(set.description()) private key whose seed and expanded key differ")
+                }
+            }
+        } else {
+            key = try MlDsaPrivateKey(expanded: expanded!)
+        }
+
+        if let stated, key.publicKey.bytes != stated {
+            throw .InvalidKey(reason: "a private key with another's public key")
+        }
+
+        return key
+    }
+
+    /// The key of the text's first PEM block of a PKCS #8 PrivateKeyInfo
+    /// ("PRIVATE KEY").
+    public static fn parse(pem: String) throws(CryptoError) -> MlDsaPrivateKey<Parameters> {
+        return try .parse(pkcs8: try PemBlock.first(pem, ["PRIVATE KEY"]).bytes)
+    }
+
+    /// The key as a PKCS #8 PrivateKeyInfo, in DER.
+    public fn pkcs8() -> U8[>..] {
+        return PrivateKey.info(KeyIdentifiers.of(Parameters.parameterSet), none, KeyIdentifiers.seedOrExpanded(seed(), { self.expanded() }))
+    }
+
+    /// The key as a PKCS #8 PrivateKeyInfo, in PEM.
+    public fn pem() -> String {
+        return PemBlock(label: "PRIVATE KEY", bytes: pkcs8()).text
+    }
+}

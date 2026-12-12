@@ -1,0 +1,182 @@
+module DigestAuthTests
+
+// DigestAuthHandler and DigestChallenge (Sable.Net.Http, RFC 7616): RFC
+// 7616's examples, and a server on loopback that checks each response's
+// digest. Run with
+//     tools/stdlib-coverage.sh Sable.Net.Http
+
+import HttpSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Text
+
+let rfcChallenge = "realm=\"http-auth@example.org\", qop=\"auth, auth-int\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""
+
+fn challenge(_ text: String) -> DigestChallenge? {
+    return DigestChallenge.best(try! AuthenticationHeader.challenges(text))
+}
+
+/// RFC 7616 §3.9.1: the same request answered with MD5 and with SHA-256.
+@test(arguments: [
+    ("MD5", "8ca523f5e9506fed4657c9700eebdbec"),
+    ("SHA-256", "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"),
+])
+fn rfc7616sExamplesAreAnswered(_ algorithm: String, _ response: String) throws {
+    let given = challenge("Digest \(rfcChallenge), algorithm=\(algorithm)")!
+    let value = DigestAuthHandler.credentials(given, user: "Mufasa", password: "Circle of Life", method: "GET", uri: "/dir/index.html", cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ")
+    let sent = try AuthenticationHeader.parse(value)
+    expect(sent.parameter("response") == response, value)
+    expect(sent.parameter("username") == "Mufasa" && sent.parameter("nc") == "00000001" && sent.parameter("qop") == "auth")
+    expect(sent.parameter("opaque") == "FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS" && sent.parameter("algorithm") == algorithm)
+    expect(value.contains("algorithm=\(algorithm), ") && value.contains("nc=00000001, ") && value.contains("uri=\"/dir/index.html\""), value)
+}
+
+@test
+fn challengesAreChosenAndRead() {
+    let both = challenge("Digest realm=\"a\", nonce=\"1\", algorithm=MD5, Digest realm=\"a\", nonce=\"2\", algorithm=SHA-256-sess, stale=TRUE, userhash=true")!
+    expect(both.algorithm == .Sha256 && both.isSession && both.isStale && both.userHash && both.nonce == "2")
+    let old = challenge("Basic realm=\"x\", Digest realm=\"a\", nonce=\"n\"")!
+    expect(old.algorithm == .Md5 && !old.hasQop && old.algorithmName == none && !old.isStale)
+    let md5 = challenge("Digest realm=\"a\", nonce=\"1\", algorithm=md5-sess, Digest realm=\"a\", nonce=\"2\", algorithm=MD5")!
+    expect(md5.nonce == "1" && md5.isSession)
+    expect(challenge("Digest realm=\"a\", nonce=\"1\", algorithm=SHA-512-256") == none)
+    expect(challenge("Digest realm=\"a\", nonce=\"1\", qop=\"auth-int\"") == none)
+    expect(challenge("Digest realm=\"a\"") == none && challenge("Digest nonce=\"1\"") == none && challenge("Bearer") == none)
+}
+
+@test
+fn usersAreSentHashedOrExtendedAndSessionsAndOldServersAnswered() throws {
+    var hashed = challenge("Digest realm=\"r\", nonce=\"n\", qop=auth, algorithm=SHA-256-sess, userhash=true")!
+    hashed.count = 255
+    let value = DigestAuthHandler.credentials(hashed, user: "u", password: "p", method: "POST", uri: "/x?y", cnonce: "c")
+    let sent = try AuthenticationHeader.parse(value)
+    expect(sent.parameter("username") == "\(Sha256.hash(utf8: "u:r"))" && sent.parameter("userhash") == "true" && sent.parameter("nc") == "000000ff")
+    let a1 = "\(Sha256.hash(utf8: "\(Sha256.hash(utf8: "u:r:p")):n:c"))"
+    let a2 = "\(Sha256.hash(utf8: "POST:/x?y"))"
+    expect(sent.parameter("response") == "\(Sha256.hash(utf8: "\(a1):n:000000ff:c:auth:\(a2)"))")
+    let old = challenge("Digest realm=\"r\", nonce=\"n\"")!
+    let plain = DigestAuthHandler.credentials(old, user: "Jäsøn", password: "p", method: "GET", uri: "/", cnonce: "c")
+    expect(plain.contains("username*=UTF-8''J%C3%A4s%C3%B8n, ") && !plain.contains("nc=") && !plain.contains("algorithm"), plain)
+    let oldResponse = "\(Insecure.Md5.hash(utf8: "\(Insecure.Md5.hash(utf8: "Jäsøn:r:p")):n:\(Insecure.Md5.hash(utf8: "GET:/"))"))"
+    expect(try AuthenticationHeader.parse(plain).parameter("response") == oldResponse)
+}
+
+/// Whether the request's Authorization answers the nonce for the user
+/// "Mufasa" of the password "Circle of Life", by SHA-256.
+fn answers(_ head: Http1RequestHead, _ nonce: String) -> Bool {
+    guard let sent = head.headers.authorization, let cnonce = sent.parameter("cnonce"), let count = sent.parameter("nc") else {
+        return false
+    }
+
+    var expected = challenge("Digest realm=\"test\", qop=\"auth\", algorithm=SHA-256, nonce=\"\(nonce)\"")!
+    expected.count = (try? Int.parse(count, radix: 16)) ?? 0
+    let wanted = DigestAuthHandler.credentials(expected, user: "Mufasa", password: "Circle of Life", method: head.method.name, uri: head.target, cnonce: cnonce)
+    return sent.parameter("response") == (try? AuthenticationHeader.parse(wanted))?.parameter("response") && sent.parameter("nonce") == nonce
+}
+
+fn refused(_ nonce: String, stale: Bool = false) -> Reply {
+    var reply = Reply(.unauthorized)
+    reply.headers.add("WWW-Authenticate", "Basic realm=\"test\"")
+    reply.headers.add("WWW-Authenticate", "Digest realm=\"test\", qop=\"auth\", algorithm=SHA-256, nonce=\"\(nonce)\"" + (stale ? ", stale=true" : ""))
+    return reply
+}
+
+@test
+fn aServerOnLoopbackTakesTheAnswersAndAStaleNonceIsAnsweredAgain() async throws {
+    let listener = listen()
+    let log = Log()
+    let server = Task.spawn {
+        await serve(listener, log: log) { request in
+            // The first nonce is good for two requests, then stale.
+            let count = request.head.headers.authorization?.parameter("nc") ?? ""
+            if answers(request.head, "one") && count != "00000003" {
+                return Reply(.ok, text: "yes \(count)")
+            }
+
+            if answers(request.head, "two") {
+                return Reply(.ok, text: "again \(count)")
+            }
+
+            return refused(request.head.headers.authorization == none ? "one" : "two", stale: request.head.headers.authorization != none)
+        }
+    }
+
+    let connections = directHandler()
+    let client = HttpClient(DigestAuthHandler(connections, user: "Mufasa", password: "Circle of Life"))
+    let base = "http://127.0.0.1:\(listener.port)"
+    expect(try await client.getText(base + "/a") == "yes 00000001")
+    expect(try await client.getText(base + "/b?c") == "yes 00000002")
+    expect(try await client.getText(base + "/d") == "again 00000001")
+    connections.closeConnections()
+    listener.close()
+    expect(await server.value == 5)
+    expect(log.requests[0].head.headers.authorization == none)
+    expect(log.requests[3].head.headers.authorization?.parameter("nc") == "00000003")
+}
+
+@test
+fn wrongCredentialsAreNotSentTwice() async throws {
+    let fake = FakeHttpHandler()
+    var challenge = HttpHeaders()
+    challenge.add("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\", qop=auth")
+    fake.respond(.unauthorized, headers: challenge, always: true)
+    let client = HttpClient(DigestAuthHandler(fake, user: "u", password: "wrong"))
+    expect(try await client.get("https://example.com/").status == .unauthorized)
+    expect(fake.requests.count == 2)
+    // The nonce kept is sent at once, and refused again it is not retried.
+    expect(try await client.get("https://example.com/").status == .unauthorized)
+    expect(fake.requests.count == 3 && fake.requests[2].headers.authorization?.parameter("nc") == "00000002")
+}
+
+@test
+fn whatCannotBeAnsweredIsGivenBack() async throws {
+    let fake = FakeHttpHandler()
+    var unknown = HttpHeaders()
+    unknown.add("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256")
+    fake.respond(.unauthorized, headers: unknown)
+    fake.respond(.unauthorized)
+    fake.respond(.ok)
+    let client = HttpClient(DigestAuthHandler(fake, user: "u", password: "p"))
+    expect(try await client.get("https://example.com/").status == .unauthorized)
+    expect(try await client.get("https://example.com/").status == .unauthorized)
+    var own = HttpRequest(.get, try! Url.parse("https://example.com/"))
+    own.headers.authorization = .bearer("t")
+    expect(try await client.send(own).status == .ok)
+    expect(fake.requests.count == 3 && fake.requests[2].headers["Authorization"] == "Bearer t")
+}
+
+/// A body read once, which cannot be sent again.
+final class Once: AsyncReader {
+    var done = false
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if done {
+            return []
+        }
+
+        done = true
+        return [1]
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await read(upTo: bytes.count)
+        bytes[0..<got.count] = got
+        return got.count
+    }
+}
+
+@test
+fn aBodyThatCannotBeSentAgainIsNotRetried() async throws {
+    let fake = FakeHttpHandler()
+    var challenge = HttpHeaders()
+    challenge.add("WWW-Authenticate", "Digest realm=\"r\", nonce=\"n\"")
+    fake.respond(.unauthorized, headers: challenge)
+    var request = HttpRequest(.post, try! Url.parse("https://example.com/"))
+    request.body = HttpBody(stream: Once())
+    let response = try await DigestAuthHandler(fake, user: "u", password: "p").send(request)
+    expect(response.status == .unauthorized && fake.requests.count == 1)
+}

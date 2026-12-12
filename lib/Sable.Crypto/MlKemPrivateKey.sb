@@ -1,0 +1,142 @@
+module Sable.Crypto
+
+/// An ML-KEM key to decapsulate with (FIPS 203): whoever has its public key
+/// can encapsulate a secret of 32 bytes for its holder, a key exchange that
+/// a quantum computer is not known to break. ML-KEM-768 is the parameter set
+/// to choose; X25519MlKem768PrivateKey joins it with X25519 as TLS does,
+/// and XWingPrivateKey as X-Wing does.
+///
+/// A key is kept as FIPS 203 gives it, expanded, and as the seed of 64 bytes
+/// it was made from, where it was; the seed is what to store.
+///
+/// ```sable
+/// let key = MlKemPrivateKey<MlKem768>.generate()
+/// let (secret, ciphertext) = key.publicKey.encapsulate()
+/// assert(try! key.decapsulate(ciphertext) == secret)
+/// assert(secret.byteCount == 32)
+/// ```
+public struct MlKemPrivateKey<Parameters: MlKemParameters>: Equatable, Debug, Sendable {
+    // The key, expanded: ŝ, the public key, its hash and z; then the seed,
+    // d and z, if there is one.
+    let memory: SecretMemory
+    let seeded: Bool
+
+    /// The key others encapsulate secrets for this one with.
+    public let publicKey: MlKemPublicKey<Parameters>
+
+    /// The key of a seed of 64 bytes, d and z (FIPS 203's
+    /// ML-KEM.KeyGen_internal): the same seed is the same key.
+    ///
+    /// ```sable
+    /// let seed = U8[>..](repeating: 7, count: 64)
+    /// let key = try! MlKemPrivateKey<MlKem512>(seed: seed)
+    /// assert(key.seed() == seed && key == (try! MlKemPrivateKey<MlKem512>(seed: seed)))
+    /// ```
+    public init(seed: U8[:]) throws(CryptoError) {
+        if seed.count != 64 {
+            throw .InvalidKey(reason: "an ML-KEM seed of \(seed.count) bytes, not 64")
+        }
+
+        self.init(checked: seed)
+    }
+
+    init(checked seed: U8[:]) {
+        let scheme = MlKemScheme(Parameters.parameterSet)
+        let expandedCount = Parameters.parameterSet.expandedKeyByteCount
+        let memory = SecretMemory(count: expandedCount + 64)
+        unsafe {
+            store(seed, at: memory.address + expandedCount)
+            let expanded = scheme.generate(memory.address + expandedCount)
+            NativeMemory.copy(from: RawPtr<U8>(address: expanded.address), to: RawPtr<U8>(address: memory.address), byteCount: expandedCount)
+        }
+
+        self.memory = memory
+        seeded = true
+        publicKey = MlKemPublicKey(checked: memory.bytes(from: scheme.secretBytes, count: Parameters.parameterSet.publicKeyByteCount))
+    }
+
+    /// The key as FIPS 203 encodes it, expanded: ŝ, the public key, the
+    /// public key's SHA3-256 hash and z. The public key must be one, and
+    /// the hash its own (FIPS 203 §7.3).
+    ///
+    /// ```sable
+    /// let key = MlKemPrivateKey<MlKem768>.generate()
+    /// let read = try! MlKemPrivateKey<MlKem768>(expanded: key.expanded())
+    /// assert(read == key && read.seed() == none)
+    /// ```
+    public init(expanded bytes: U8[:]) throws(CryptoError) {
+        let set = Parameters.parameterSet
+        let scheme = MlKemScheme(set)
+        if bytes.count != set.expandedKeyByteCount {
+            throw .InvalidKey(reason: "an \(set.description()) private key of \(bytes.count) bytes, not \(set.expandedKeyByteCount)")
+        }
+
+        let publicBytes = bytes[scheme.secretBytes..<scheme.secretBytes + set.publicKeyByteCount]
+        if !scheme.isPublicKey(publicBytes) {
+            throw .InvalidKey(reason: "an \(set.description()) private key whose public key has a coefficient of q or more")
+        }
+
+        let hash = bytes[scheme.secretBytes + set.publicKeyByteCount..<scheme.secretBytes + set.publicKeyByteCount + 32]
+        if !constantTimeEquals(Sha3_256.hash(publicBytes).bytes, hash) {
+            throw .InvalidKey(reason: "an \(set.description()) private key whose public key's hash is not in it")
+        }
+
+        memory = SecretMemory(bytes)
+        seeded = false
+        publicKey = MlKemPublicKey(checked: publicBytes.toArray())
+    }
+
+    /// A new key from the system's random source.
+    public static fn generate() -> MlKemPrivateKey<Parameters> {
+        var seed = SecureRandom.bytes(64)
+        let key = MlKemPrivateKey(checked: seed)
+        seed.zeroSecurely()
+        return key
+    }
+
+    /// The seed of 64 bytes the key was made from, if it was made from one
+    /// (and not read expanded).
+    public fn seed() -> U8[>..]? {
+        if !seeded {
+            return none
+        }
+
+        return memory.bytes(from: Parameters.parameterSet.expandedKeyByteCount, count: 64)
+    }
+
+    /// The key as FIPS 203 encodes it, expanded.
+    public fn expanded() -> U8[>..] {
+        return memory.bytes(from: 0, count: Parameters.parameterSet.expandedKeyByteCount)
+    }
+
+    /// The secret a ciphertext encapsulates. A ciphertext of the right
+    /// length that was not made for this key gives a secret too, which no
+    /// one else can know (FIPS 203's implicit rejection): what it was made
+    /// with does not show; that the secrets differ shows later, when they
+    /// are used.
+    ///
+    /// ```sable
+    /// let key = MlKemPrivateKey<MlKem512>.generate()
+    /// var (secret, ciphertext) = key.publicKey.encapsulate()
+    /// ciphertext[0] ^= 1
+    /// assert(try! key.decapsulate(ciphertext) != secret)
+    /// ```
+    public fn decapsulate(_ ciphertext: U8[:]) throws(CryptoError) -> SymmetricKey {
+        let set = Parameters.parameterSet
+        if ciphertext.count != set.ciphertextByteCount {
+            throw .InvalidParameter(reason: "an \(set.description()) ciphertext of \(ciphertext.count) bytes, not \(set.ciphertextByteCount)")
+        }
+
+        return MlKemScheme(set).decapsulate(memory, ciphertext)
+    }
+
+    /// Whether the two are the same key, in constant time.
+    public operator == (lhs: MlKemPrivateKey<Parameters>, rhs: MlKemPrivateKey<Parameters>) -> Bool {
+        return secretsEqual(lhs.memory, rhs.memory, count: Parameters.parameterSet.expandedKeyByteCount)
+    }
+
+    /// What kind of key it is, and not what it is.
+    public fn debugDescription() -> String {
+        return "MlKemPrivateKey<\(Parameters.parameterSet.description())>"
+    }
+}

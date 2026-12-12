@@ -1,0 +1,146 @@
+module IniXmlConfigurationTests
+
+// INI and XML configuration files, as .NET's IniConfigurationProvider and
+// XmlConfigurationProvider read them, and a directory of a file a key
+// (KeyPerFileConfigurationProvider).
+
+import Sable.Configuration
+import Sable.IO
+import Sable.Testing
+
+fn shown(_ values: ConfigurationValues) -> String {
+    var all: String[>..] = []
+    for key in values.keys {
+        all.append("\(key)=\(values.value(key)!)")
+    }
+
+    return all.joined(separator: " ")
+}
+
+fn failure(_ format: ConfigurationFormat, _ text: String) -> String {
+    do {
+        _ = try format.parse(text, source: "f")
+        return "parsed"
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn anIniFileIsSectionsOfKeys() {
+    let text = """
+        ; comment
+        # comment
+        / comment
+        Top = 1
+
+        [Data:Primary]
+        Host = db.local
+        Quoted = "  spaced  "
+        Empty =
+        Url = a=b
+
+        [ Logging ]
+        Level=Debug
+        One="
+        """
+    let values = try! ConfigurationFormat.Ini.parse(text)
+    expect(shown(values) == "Top=1 Data:Primary:Host=db.local Data:Primary:Quoted=  spaced   Data:Primary:Empty= Data:Primary:Url=a=b Logging:Level=Debug Logging:One=\"")
+}
+
+@test(arguments: [
+    ("[a]\nb\n", "line 2: no '=' after the key, nor a [section]"),
+    ("a=1\nA=2\n", "line 2: the key 'A' is there twice"),
+    ("[s]\na=1\n[S]\nA=2\n", "line 4: the key 'S:A' is there twice"),
+])
+fn anIniFileThatIsNotOneIsMalformed(_ text: String, _ reason: String) {
+    expect(failure(.Ini, text).contains(reason), failure(.Ini, text))
+}
+
+@test
+fn anXmlFileIsElementsAndAttributes() {
+    let text = """
+        <?xml version="1.0"?>
+        <configuration Mode="live">
+          <!-- the database -->
+          <Data>
+            <Primary Host="db" Port="5432" />
+            <Timeout>30</Timeout>
+            <Note><![CDATA[a < b]]></Note>
+          </Data>
+          <Server Name="web"><Port>80</Port></Server>
+          <Server Name="api"><Port>81</Port></Server>
+          <Host>a</Host>
+          <host>b</host>
+          <Empty></Empty>
+        </configuration>
+        """
+    let values = try! ConfigurationFormat.Xml.parse(text)
+    expect(shown(values) == "Mode=live Data:Primary:Host=db Data:Primary:Port=5432 Data:Timeout=30 Data:Note=a < b Server:web:Name=web Server:web:Port=80 Server:api:Name=api Server:api:Port=81 Host:0=a host:1=b Empty=", shown(values))
+}
+
+@test
+fn anXmlElementsTextAndAttributesAreBothThere() {
+    let values = try! ConfigurationFormat.Xml.parse("<c><Level Default=\"Info\">Warning</Level><a xmlns=\"urn:x\"/></c>")
+    expect(values.value("Level") == "Warning" && values.value("Level:Default") == "Info" && values.value("a") == "")
+}
+
+@test(arguments: [
+    ("<c x:a=\"1\" xmlns:x=\"urn:x\"/>", "configuration has no namespaces"),
+    ("<c><x:a xmlns:x=\"urn:x\"/></c>", "configuration has no namespaces"),
+    ("<c><a></c>", "f"),
+    ("<c a=\"1\"><a>2</a></c>", "the key 'a' is there twice"),
+])
+fn anXmlFileThatIsNotOneIsMalformed(_ text: String, _ reason: String) {
+    expect(failure(.Xml, text).contains(reason), failure(.Xml, text))
+}
+
+@test
+async fn iniAndXmlFilesAreReadByTheirNames() {
+    let directory = try! Temp.directory()
+    let ini = directory.path.appending("app.ini")
+    let xml = directory.path.appending("app.XML")
+    try! File.write(ini, "[Http]\nPort=1\n")
+    try! File.write(xml, "<settings><Http Host=\"b\"/></settings>")
+    var builder = ConfigurationBuilder()
+    builder.addFile(ini)
+    builder.addFile(xml)
+    let configuration = try! await builder.build()
+    expect(configuration.value("Http:Port") == "1" && configuration.value("Http:Host") == "b")
+}
+
+@test
+async fn aDirectoryIsAFileAKey() {
+    let directory = try! Temp.directory()
+    try! File.write(directory.path.appending("Database__Password"), "hunter2\r\n")
+    try! File.write(directory.path.appending("Token"), "a\n\n")
+    try! File.write(directory.path.appending("Plain"), "x")
+    try! File.write(directory.path.appending("ignore.readme"), "-")
+    try! Directory.create(directory.path.appending("nested"))
+    try! File.write(directory.path.appending("nested").appending("Inner"), "-")
+    var builder = ConfigurationBuilder()
+    builder.addKeyPerFile(directory.path)
+    let configuration = try! await builder.build()
+    expect(configuration.value("Database:Password") == "hunter2")
+    expect(configuration.value("Token") == "a\n" && configuration.value("Plain") == "x")
+    expect(configuration.value("ignore.readme") == none && configuration.value("Inner") == none && configuration.value("nested") == none)
+    expect(!configuration.debugView().contains("hunter2"))
+    let all = try! await KeyPerFileConfigurationProvider(directory.path, ignoring: "").load()
+    expect(all.value("ignore.readme") == "-")
+}
+
+@test
+async fn aMissingDirectoryIsAnErrorUnlessOptional() {
+    let directory = try! Temp.directory()
+    let absent = directory.path.appending("none")
+    expect((try! await KeyPerFileConfigurationProvider(absent, optional: true).load()).isEmpty)
+    do {
+        _ = try await KeyPerFileConfigurationProvider(absent).load()
+        fail("a missing directory was read")
+    } catch {
+        expect(error.description().contains("none"))
+    }
+
+    let provider = KeyPerFileConfigurationProvider(directory.path, reloadOnChange: true)
+    expect(provider.files == [directory.path] && provider.isSecret && provider.name == "\(directory.path)")
+}

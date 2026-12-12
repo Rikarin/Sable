@@ -1,13 +1,14 @@
 module Sable.Diagnostics
 
-/// What a sensitive field's value is written as (`sensitive(_:_:)`):
+/// What a sensitive field's value is written as (`sensitive(_:_:as:)`):
 /// nothing, by default (`ErasingRedactor`), a mark (`ReplacingRedactor`),
-/// or what the program's own makes of it. .NET's `Redactor`.
+/// another redactor's for each kind of data (`ClassifiedRedactor`), or what
+/// the program's own makes of it. .NET's `Redactor`.
 ///
 /// ```sable
 /// struct Length: Redactor {
-///     fn redact(_ value: String, key: String) -> String {
-///         return "#\(value.count)"
+///     fn redact(_ field: Field) -> String {
+///         return "#\(field.value.count)"
 ///     }
 /// }
 ///
@@ -18,8 +19,9 @@ module Sable.Diagnostics
 /// assert(log.lines() == ["INFO payments: charged card=#16"])
 /// ```
 public protocol Redactor: Sendable {
-    /// The value of the field of the key, as it may be written.
-    fn redact(_ value: String, key: String) -> String
+    /// The field's value, as it may be written: told its key and its
+    /// classifications too.
+    fn redact(_ field: Field) -> String
 }
 
 /// Writes a sensitive value as nothing: what a logger does unless told
@@ -27,7 +29,7 @@ public protocol Redactor: Sendable {
 public struct ErasingRedactor: Redactor {
     public init() { }
 
-    public fn redact(_ value: String, key: String) -> String {
+    public fn redact(_ field: Field) -> String {
         return ""
     }
 }
@@ -48,8 +50,65 @@ public struct ReplacingRedactor: Redactor {
         self.replacement = replacement
     }
 
-    public fn redact(_ value: String, key: String) -> String {
+    public fn redact(_ field: Field) -> String {
         return replacement
+    }
+}
+
+/// Redacts each kind of data by the redactor it is told for it, and what
+/// is of no such kind by its fallback: .NET's redactor provider, with
+/// `SetRedactor` for each classification and `SetFallbackRedactor`. A
+/// value of several kinds is redacted by the first of its classifications
+/// that has a redactor.
+///
+/// ```sable
+/// let card = DataClassification("Payments", "Card")
+/// let email = DataClassification("Contoso", "EUII")
+/// let redactor = ClassifiedRedactor(fallback: ReplacingRedactor("***"))
+///     .redacting(card, by: ReplacingRedactor("[card]"))
+///     .redacting(email, by: ErasingRedactor())
+/// let log = Logger("payments")
+/// log.redactor = redactor
+/// log.keepLines()
+/// log.info("charged", [sensitive("card", "4111", as: [card]), sensitive("email", "a@b.example", as: [email]), sensitive("token", "t")])
+/// assert(log.lines() == ["INFO payments: charged card=[card] email=\"\" token=***"])
+/// ```
+public struct ClassifiedRedactor: Redactor {
+    /// What redacts a value of no kind that has its own redactor.
+    public let fallback: any Redactor
+    var redactors: (DataClassification, any Redactor)[>..]
+
+    /// Each kind redacted by the fallback, until told otherwise.
+    public init(fallback: any Redactor = ErasingRedactor()) {
+        self.fallback = fallback
+        redactors = []
+    }
+
+    /// With values of the kind redacted by the redactor, in place of what
+    /// redacted them before.
+    public fn redacting(_ classification: DataClassification, by redactor: any Redactor) -> ClassifiedRedactor {
+        var classified = self
+        classified.redactors = classified.redactors.filter { $0.0 != classification }
+        classified.redactors.append((classification, redactor))
+        return classified
+    }
+
+    /// The redactor of the kinds of data: that of the first that has one,
+    /// or the fallback.
+    public fn redactor(for classifications: DataClassification[>..]) -> any Redactor {
+        for classification in classifications {
+            for (kind, redactor) in redactors {
+                if kind == classification {
+                    return redactor
+                }
+            }
+        }
+
+        return fallback
+    }
+
+    public fn redact(_ field: Field) -> String {
+        return redactor(for: field.classifications).redact(field)
     }
 }
 

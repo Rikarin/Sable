@@ -251,3 +251,155 @@ export default {};
 module Main
 
 fn main() {}
+//=== a-browsers-async-main-is-run-by-the-runtime-which-goes-back-to-the-page
+//@ run: dump ir --target wasm32-browser
+//@ view: grep sable_task_main_browser|main\$finish"\(|main\$entry"\(\)|main\$resume"\(
+//@ check: clean
+// #797: a browser's async entry is polled by the runtime, which goes back
+// to the page when the tasks wait for it and runs on as the page calls
+// sable_run; what the entry does once main has finished is its finish, which
+// the runtime calls then, whichever call that is. Its resume returns a Bool
+// as C's bool, 'zeroext i1', the type the runtime calls it with: LTO makes
+// that call direct, and wasm-ld links a trap for one of another type.
+module Main
+
+async fn main() -> Int {
+    await Task.yield()
+    return 2
+}
+//=== a-test-awaits-what-the-page-settles-after-main-returned
+//@ run: test -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+//@ view: none
+//@ check: clean
+// #797: a test waits for what the page settles later. The harness's async
+// main returns to the page while the tests wait, and the page settles each
+// call in a promise's reaction, which runs only once it has: 'later' says
+// that main was still waiting then. A rejection arrives as a thrown
+// JavaScriptError; two waits at once go on in the order the page settles
+// them, which is not the order they began in (the gates, opened by the page
+// in the order it chooses, not by a clock); and text crosses both ways as
+// it is, beyond ASCII. Where clang, a WASI sysroot and Node are, as in CI's
+// browser job.
+module Main
+
+import Sable.Testing
+
+@extern("js", "page.later")
+fn later(_ handle: I32)
+
+actor Order {
+    var names: String[>..] = []
+
+    fn add(_ name: String) {
+        names.append(name)
+    }
+}
+
+@test
+fn awaitsWhatThePageResolvesAfterMainReturned() async throws {
+    let text = try await JavaScript.wait { handle in later(handle) }
+    expect(text == "resolved after main returned")
+}
+
+@test
+fn aRejectionIsThrown() async {
+    var thrown = ""
+    do {
+        _ = try await JavaScript.call("page.refuse", "this")
+    } catch {
+        thrown = error.message
+    }
+
+    expect(thrown == "refused: this")
+}
+
+@test
+fn twoWaitsGoOnInTheOrderThePageSettlesThem() async {
+    let order = Order()
+    let first = Task.spawn {
+        await order.add((try? await JavaScript.call("page.gate", "a")) ?? "failed")
+    }
+    let second = Task.spawn {
+        await order.add((try? await JavaScript.call("page.gate", "b")) ?? "failed")
+    }
+    await first.value
+    await second.value
+    let names = await order.names
+    expect(names == ["b", "a"])
+}
+
+@test
+fn textCrossesBothWaysAsItIs() async throws {
+    let back = try await JavaScript.call("page.echo", "Zoë, 東京, 🦊", "!")
+    expect(back == "10 🦊 ,京東 ,ëoZ!")
+}
+//--- page.mjs
+// The gates: each call's promise, resolved once both have begun, b's first.
+// Resolved in a microtask of their own, after the second call's promise has
+// been given to the program to settle by (program.settle, which waits for it
+// with 'then'): a promise resolved before then has its reaction queued only
+// as 'then' is called, behind one resolved later that had it already.
+const gates = {};
+export default program => ({
+    page: {
+        later: handle => program.settle(handle, Promise.resolve().then(() =>
+            program.exports.sable_main_waiting() ? "resolved after main returned" : "resolved in main")),
+        refuse: what => Promise.reject(new Error(`refused: ${what}`)),
+        gate: name => new Promise(resolve => {
+            gates[name] = resolve;
+            if (gates.a && gates.b) {
+                queueMicrotask(() => {
+                    gates.b("b");
+                    gates.a("a");
+                });
+            }
+        }),
+        echo: (text, tail) => `${[...text].length} ${[...text].reverse().join("")}${tail}`,
+    },
+});
+//=== an-async-main-goes-back-to-the-page-and-ends-once-it-has-what-it-waits-for
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+// #797: 'sable run' of an async main that waits for the page: Node's
+// process ends with main's status once main has finished, after the page
+// settled what it waited for.
+module Main
+
+async fn main() -> Int {
+    print("asked")
+    let reply = (try? await JavaScript.call("page.greet", "Zoë")) ?? "refused"
+    print(reply)
+    return 4
+}
+//--- page.mjs
+export default { page: { greet: name => Promise.resolve(`hello, ${name}`) } };
+//=== tasks-main-leaves-run-on-as-the-page-settles-their-calls
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+// #797: a main that is not async returns, and its status is the program's;
+// a task it started that waits for the page stays, and runs on once the
+// page has settled the call.
+module Main
+
+fn main() {
+    _ = Task.spawn {
+        print((try? await JavaScript.call("page.greet", "東京")) ?? "refused")
+    }
+    print("main returned")
+}
+//--- page.mjs
+export default { page: { greet: name => Promise.resolve(`hello, ${name}`) } };
+//=== a-program-whose-call-the-page-never-settles-says-so
+//@ run: run -q --target wasm32-browser --imports page.mjs {file}
+//@ requires: node env:SABLE_WASI_TESTS
+// #797: an async main waiting for a call the page never settles: nothing is
+// left to run, and Node's process ends saying so, with 1.
+module Main
+
+async fn main() {
+    _ = try? await JavaScript.call("page.never")
+    print("not reached")
+}
+//--- page.mjs
+export default { page: { never: () => new Promise(() => {}) } };

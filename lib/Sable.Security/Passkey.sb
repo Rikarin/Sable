@@ -1,0 +1,263 @@
+module Sable.Security
+
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// A user's passkey: a WebAuthn credential registered with a
+/// `RelyingParty`, kept with its user. ASP.NET Core Identity's
+/// `UserPasskeyInfo`.
+@derive(Equatable, Debug)
+public struct Passkey: Sendable {
+    /// The credential's id, as the authenticator chose it.
+    public let credentialId: U8[>..]
+
+    /// Its public key, a COSE_Key in CBOR.
+    public let publicKey: U8[>..]
+
+    /// The COSE algorithm it signs with (-7 ES256, -8 EdDSA, -257 RS256).
+    public let algorithm: Int
+
+    /// The last signature count the authenticator gave; 0 for one that
+    /// does not count.
+    public var signCount: Int
+
+    /// The authenticator's model, as its attestation names it.
+    public let aaguid: U8[>..]
+
+    /// How the browser can reach the authenticator ("internal", "usb",
+    /// "hybrid"…).
+    public let transports: String[>..]
+
+    /// Whether the credential may be backed up (synced).
+    public let isBackupEligible: Bool
+
+    /// Whether it is backed up, as last said.
+    public var isBackedUp: Bool
+
+    /// Whether the user was verified when it was last used.
+    public var isUserVerified: Bool
+
+    /// The format of the attestation it was registered with.
+    public let attestationFormat: String
+
+    public let createdAt: UtcDateTime
+    public var lastUsedAt: UtcDateTime?
+
+    /// What the user calls it.
+    public var name: String?
+}
+
+/// What a browser gives back from `navigator.credentials.create()`: the
+/// client's data and the attestation object, and the transports.
+///
+/// ```sable
+/// let json = "{\"id\":\"AQI\",\"rawId\":\"AQI\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"oA\",\"transports\":[\"internal\"]}}"
+/// let registration = try! PasskeyRegistration.parse(json: json)
+/// assert(registration.clientDataJson == [0x7B, 0x7D] && registration.attestationObject == [0xA0])
+/// assert(registration.transports == ["internal"])
+/// ```
+public struct PasskeyRegistration: Sendable {
+    /// The client's data, JSON in UTF-8, as it was signed.
+    public let clientDataJson: U8[>..]
+
+    /// The attestation object, CBOR.
+    public let attestationObject: U8[>..]
+
+    public let transports: String[>..]
+
+    public init(clientDataJson: U8[>..], attestationObject: U8[>..], transports: String[>..] = []) {
+        self.clientDataJson = clientDataJson
+        self.attestationObject = attestationObject
+        self.transports = transports
+    }
+
+    /// The registration of a `PublicKeyCredential`'s JSON (its `toJSON()`,
+    /// WebAuthn's `RegistrationResponseJSON`), its bytes in Base64Url.
+    /// Throws `PasskeyRejected` for JSON that is not one.
+    public static fn parse(json: String) throws(IdentityError) -> PasskeyRegistration {
+        let response = try credentialResponse(json)
+        var transports: String[>..] = []
+        if let listed = field(response, "transports") {
+            for item in itemsOf(listed) {
+                if let name = asText(item) {
+                    transports.append(name)
+                }
+            }
+        }
+
+        return PasskeyRegistration(clientDataJson: try base64Field(response, "clientDataJSON"), attestationObject: try base64Field(response, "attestationObject"), transports: transports)
+    }
+}
+
+/// What a browser gives back from `navigator.credentials.get()`: the
+/// credential's id, the client's data, the authenticator's data, the
+/// signature, and the user's handle (a discoverable credential's).
+///
+/// ```sable
+/// let json = "{\"id\":\"AQI\",\"rawId\":\"AQI\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\",\"userHandle\":\"dTE\"}}"
+/// let assertion = try! PasskeyAssertion.parse(json: json)
+/// assert(assertion.credentialId == [1, 2] && assertion.userHandle == [0x75, 0x31])
+/// ```
+public struct PasskeyAssertion: Sendable {
+    public let credentialId: U8[>..]
+
+    /// The client's data, JSON in UTF-8, as it was signed.
+    public let clientDataJson: U8[>..]
+    public let authenticatorData: U8[>..]
+    public let signature: U8[>..]
+
+    /// The id of the user the credential is of, where it says.
+    public let userHandle: U8[>..]?
+
+    public init(credentialId: U8[>..], clientDataJson: U8[>..], authenticatorData: U8[>..], signature: U8[>..], userHandle: U8[>..]? = none) {
+        self.credentialId = credentialId
+        self.clientDataJson = clientDataJson
+        self.authenticatorData = authenticatorData
+        self.signature = signature
+        self.userHandle = userHandle
+    }
+
+    /// The assertion of a `PublicKeyCredential`'s JSON (its `toJSON()`,
+    /// WebAuthn's `AuthenticationResponseJSON`). Throws `PasskeyRejected`
+    /// for JSON that is not one.
+    public static fn parse(json: String) throws(IdentityError) -> PasskeyAssertion {
+        let response = try credentialResponse(json)
+        var handle: U8[>..]? = none
+        if let given = field(response, "userHandle") {
+            if !isNull(given) {
+                handle = try base64Field(response, "userHandle")
+            }
+        }
+
+        let id = try base64Field(try parseJson(json), "rawId")
+        return PasskeyAssertion(
+            credentialId: id,
+            clientDataJson: try base64Field(response, "clientDataJSON"),
+            authenticatorData: try base64Field(response, "authenticatorData"),
+            signature: try base64Field(response, "signature"),
+            userHandle: handle
+        )
+    }
+}
+
+/// What a page passes to `navigator.credentials.create()` to register a
+/// passkey (`PublicKeyCredential.parseCreationOptionsFromJSON(json)`):
+/// WebAuthn's `PublicKeyCredentialCreationOptionsJSON`.
+public struct PasskeyCreationOptions: Sendable {
+    public let challenge: U8[>..]
+    public let relyingParty: RelyingParty
+
+    /// The user's handle: their id's UTF-8.
+    public let userHandle: U8[>..]
+    public let userName: String
+    public let displayName: String
+
+    /// The user's passkeys, not to be registered again.
+    public let excludeCredentials: U8[>..][>..]
+
+    public init(challenge: U8[>..], relyingParty: RelyingParty, userHandle: U8[>..], userName: String, displayName: String, excludeCredentials: U8[>..][>..]) {
+        self.challenge = challenge
+        self.relyingParty = relyingParty
+        self.userHandle = userHandle
+        self.userName = userName
+        self.displayName = displayName
+        self.excludeCredentials = excludeCredentials
+    }
+
+    /// The options as JSON.
+    public var json: String {
+        get {
+            var excluded: JsonValue[>..] = []
+            for id in excludeCredentials {
+                excluded.append(object([member("type", text("public-key")), member("id", text(base64Url(id)))]))
+            }
+
+            var parameters: JsonValue[>..] = []
+            for algorithm in relyingParty.algorithms {
+                parameters.append(object([member("type", text("public-key")), member("alg", integer(algorithm))]))
+            }
+
+            return render(object([
+                member("rp", object([member("id", text(relyingParty.id)), member("name", text(relyingParty.name))])),
+                member("user", object([member("id", text(base64Url(userHandle))), member("name", text(userName)), member("displayName", text(displayName))])),
+                member("challenge", text(base64Url(challenge))),
+                member("pubKeyCredParams", array(parameters)),
+                member("timeout", integer(relyingParty.timeout.totalMilliseconds)),
+                member("excludeCredentials", array(excluded)),
+                member("authenticatorSelection", object([member("residentKey", text("preferred")), member("userVerification", text(relyingParty.userVerification.name))])),
+                member("attestation", text(relyingParty.attestationRoots == none ? "none" : "direct")),
+            ]))
+        }
+    }
+}
+
+/// What a page passes to `navigator.credentials.get()` to sign in by a
+/// passkey (`PublicKeyCredential.parseRequestOptionsFromJSON(json)`):
+/// WebAuthn's `PublicKeyCredentialRequestOptionsJSON`. Of no credentials,
+/// for a passkey the authenticator finds itself.
+public struct PasskeyRequestOptions: Sendable {
+    public let challenge: U8[>..]
+    public let relyingParty: RelyingParty
+
+    /// The passkeys that may sign in: a user's, or none, for any.
+    public let allowCredentials: U8[>..][>..]
+
+    public init(challenge: U8[>..], relyingParty: RelyingParty, allowCredentials: U8[>..][>..]) {
+        self.challenge = challenge
+        self.relyingParty = relyingParty
+        self.allowCredentials = allowCredentials
+    }
+
+    /// The options as JSON.
+    public var json: String {
+        get {
+            var allowed: JsonValue[>..] = []
+            for id in allowCredentials {
+                allowed.append(object([member("type", text("public-key")), member("id", text(base64Url(id)))]))
+            }
+
+            return render(object([
+                member("challenge", text(base64Url(challenge))),
+                member("timeout", integer(relyingParty.timeout.totalMilliseconds)),
+                member("rpId", text(relyingParty.id)),
+                member("allowCredentials", array(allowed)),
+                member("userVerification", text(relyingParty.userVerification.name)),
+            ]))
+        }
+    }
+}
+
+fn base64Url(_ bytes: U8[:]) -> String {
+    return Base64.encode(bytes, alphabet: .UrlSafe, padding: false)
+}
+
+fn parseJson(_ json: String) throws(IdentityError) -> JsonValue {
+    do {
+        return try parse(json)
+    } catch {
+        throw rejected("the credential is not JSON")
+    }
+}
+
+// A credential's JSON's `response`.
+fn credentialResponse(_ json: String) throws(IdentityError) -> JsonValue {
+    guard let response = field(try parseJson(json), "response") else {
+        throw rejected("the credential has no response")
+    }
+
+    return response
+}
+
+// The bytes of an object's member, in Base64Url.
+fn base64Field(_ value: JsonValue, _ name: String) throws(IdentityError) -> U8[>..] {
+    guard let encoded = field(value, name).flatMap({ asText($0) }) else {
+        throw rejected("the credential has no \(name)")
+    }
+
+    do {
+        return try Base64.decode(encoded, alphabet: .UrlSafe, padding: .Either)
+    } catch {
+        throw rejected("the credential's \(name) is not Base64Url")
+    }
+}

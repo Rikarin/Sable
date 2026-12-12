@@ -576,10 +576,15 @@ final class AsyncLowerer {
         entry.sourceFile = main.sourceFile
         entry.line = main.line
         let start = entry.addBlock()
+        let frame = start.append(ApplyInst(start.append(FunctionRefInst(main.name, startType(main.type))), frameHead))
+        if silModule.outlivesMain && (main.type.result == .unit || main.type.result == .int) {
+            enterForThePage(main, entry, start, frame, frameHead, drained: drained)
+            return
+        }
+
         let poll = entry.addBlock()
         let wait = entry.addBlock()
         let done = entry.addBlock()
-        let frame = start.append(ApplyInst(start.append(FunctionRefInst(main.name, startType(main.type))), frameHead))
         _ = start.append(BranchInst(poll))
         let resume = poll.append(LoadInst(poll.append(RefElementAddrInst(frame, AsyncLowering.resumeField)), .Trivial))
         let finished = poll.append(ApplyInst(resume, .bool, [frame]))
@@ -605,6 +610,47 @@ final class AsyncLowerer {
         silModule.entryPoint = entry.name
         if let unit = silModule.unit {
             unit.owned.insert(entry.name)
+        }
+    }
+
+    /// A browser's async entry (docs/05 §5.2.16): the runtime polls the
+    /// frame ('task_main_browser'), running the other tasks while it waits.
+    /// When nothing can run until the page settles a call of its or a
+    /// sleep ends, the entry returns to the page, which calls the runtime
+    /// again later (sable_run), and it goes on. The rest the entry would do
+    /// once the frame has finished is a function of its own, the finish,
+    /// which the runtime calls then, whichever call that is: the result
+    /// read as the status, the frame given back, and the tasks drained.
+    /// The globals are never destroyed: the page calls in after.
+    fn enterForThePage(_ main: SilFunction, _ entry: SilFunction, _ start: SilBlock, _ frame: SilValue, _ frameHead: ClassType, drained: Bool) {
+        let finish = SilFunction(main.name + "$finish", FunctionType([.object], .int))
+        finish.sourceFile = main.sourceFile
+        finish.line = main.line
+        finish.parameterNames.append("$frame")
+        let body = finish.addBlock()
+        let frameSelf = body.append(UncheckedRefCastInst(body.addArgument(.object), frameHead))
+        var status: SilValue = body.append(IntegerLiteralInst(.int, 0))
+        if main.type.result == .int {
+            status = body.append(LoadInst(body.append(RefElementAddrInst(frameSelf, frameHead.fieldIndex("$result"))), .Trivial))
+        }
+
+        _ = body.append(BuiltinInst("async_frame_free", .unit, [frameSelf]))
+        if drained {
+            _ = body.append(BuiltinInst("task_drain", .unit))
+        }
+
+        _ = body.append(ReturnInst(status))
+        _ = silModule.add(finish)
+
+        // Its status once it has finished, or 0 while it waits for the page.
+        let finishing = start.append(FunctionRefInst(finish.name, finish.type))
+        let returned = start.append(BuiltinInst("task_main_browser", .int, [frame, finishing]))
+        _ = start.append(ReturnInst(main.type.result == .int ? returned : none))
+        _ = silModule.add(entry)
+        silModule.entryPoint = entry.name
+        if let unit = silModule.unit {
+            unit.owned.insert(entry.name)
+            unit.owned.insert(finish.name)
         }
     }
 

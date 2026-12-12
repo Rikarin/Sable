@@ -1,0 +1,613 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Text
+import Sable.Time
+
+/// Users' accounts: made, found, signed in, their passwords changed and
+/// reset, their addresses confirmed, locked out after failures, and the
+/// principals made of them. ASP.NET Core Identity's `UserManager<TUser>`
+/// and `SignInManager<TUser>`, on a `UserStore`, with no HTTP in it: a web
+/// framework's endpoints are a thin layer over it.
+///
+/// Each method that changes a user takes one and gives it as it is after,
+/// saved. Time is the clock's: `TestClock(at: UtcDateTime…)` in a test.
+/// Tokens are made with the manager's key, which managers that share users
+/// share; each is of a user and a purpose, good for a while, and no longer
+/// once the user's security stamp has changed.
+///
+/// ```sable
+/// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+/// let ada = try! await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+/// let result = try! await users.signIn("ada@example.com", password: "correct horse")
+/// assert(result.principal?.first(.subject)?.value == ada.id)
+/// assert(try! await users.signIn("ada", password: "wrong") == .Failed)
+/// ```
+@immutable
+public final class UserManager: Sendable {
+    /// Where its users are.
+    public let store: any UserStore
+
+    /// How their passwords are hashed.
+    public let hasher: PasswordHasher
+
+    public let options: IdentityOptions
+
+    // What its tokens are signed with.
+    let tokenKey: SymmetricKey
+
+    let clock: IdentityClock
+
+    /// A manager of the store's users, whose tokens are signed with the
+    /// key (a new one, for this manager alone, unless told), on the clock:
+    /// `TestClock(at: UtcDateTime…)` in a test.
+    public init<C: Clock>(
+        store: any UserStore,
+        hasher: PasswordHasher = PasswordHasher(),
+        options: IdentityOptions = IdentityOptions(),
+        tokenKey: SymmetricKey = SymmetricKey.random(byteCount: 32),
+        clock: C
+    ) where C.Instant == UtcDateTime {
+        self.store = store
+        self.hasher = hasher
+        self.options = options
+        self.tokenKey = tokenKey
+        self.clock = IdentityClock { clock.now() }
+    }
+
+    /// A manager of the store's users, on the system's clock.
+    public convenience init(
+        store: any UserStore,
+        hasher: PasswordHasher = PasswordHasher(),
+        options: IdentityOptions = IdentityOptions(),
+        tokenKey: SymmetricKey = SymmetricKey.random(byteCount: 32)
+    ) {
+        self.init(store: store, hasher: hasher, options: options, tokenKey: tokenKey, clock: SystemClock())
+    }
+
+    /// The time now, on its clock.
+    public var now: UtcDateTime => clock.now()
+
+    // ---- Users ---------------------------------------------------------------------
+
+    /// A new user, saved: the name and address checked, and the password,
+    /// if one is given, checked by the policy and hashed.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// _ = try! await users.create(userName: "ada")
+    /// do {
+    ///     _ = try await users.create(userName: "ADA")
+    /// } catch {
+    ///     assert(error == .DuplicateUserName(userName: "ADA"))
+    /// }
+    /// ```
+    public fn create(userName: String, email: String? = none, password: String? = none) async throws(IdentityError) -> User {
+        var user = User(userName: userName, email: email)
+        user.lockoutEnabled = options.lockout.enabledForNewUsers
+        try validate(user)
+        if let password = password {
+            try await checkPolicy(password)
+            user.passwordHash = hasher.hash(password: password)
+        }
+
+        try await store.create(user)
+        return user
+    }
+
+    /// The user, its name and address checked, saved over what the store
+    /// has: its claims, roles or phone number changed, say. Throws
+    /// `ConcurrencyFailure` if the store's copy has changed since this one
+    /// was read.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var ada = try! await users.create(userName: "ada")
+    /// ada.roles.append("admin")
+    /// ada = try! await users.update(ada)
+    /// assert(try! await users.findByName("ada")!.isInRole("admin"))
+    /// ```
+    public fn update(_ user: User) async throws(IdentityError) -> User {
+        try validate(user)
+        return try await save(user)
+    }
+
+    /// Takes the user out of the store.
+    public fn delete(_ user: User) async throws(IdentityError) {
+        try await store.delete(id: user.id)
+    }
+
+    /// The user of the id.
+    public fn findById(_ id: String) async throws(IdentityError) -> User? {
+        return try await store.findById(id)
+    }
+
+    /// The user of the name, in any case.
+    public fn findByName(_ userName: String) async throws(IdentityError) -> User? {
+        return try await store.findByName(normalizedName(userName))
+    }
+
+    /// The user of the address, in any case.
+    public fn findByEmail(_ email: String) async throws(IdentityError) -> User? {
+        return try await store.findByEmail(normalizedName(email))
+    }
+
+    // ---- Passwords -----------------------------------------------------------------
+
+    /// Whether the password is the user's. A hash of other parameters than
+    /// the hasher's is made again and saved. Does not count as a failure to
+    /// sign in: `signIn` does.
+    public fn checkPassword(_ user: User, _ password: String) async throws(IdentityError) -> Bool {
+        return try await verifyPassword(user, password) != none
+    }
+
+    /// The user with a new password, given the one they have; a new
+    /// security stamp.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// ada = try! await users.changePassword(ada, from: "correct horse", to: "battery staple")
+    /// assert(try! await users.checkPassword(ada, "battery staple"))
+    /// ```
+    public fn changePassword(_ user: User, from current: String, to new: String) async throws(IdentityError) -> User {
+        guard let checked = try await verifyPassword(user, current) else {
+            throw .PasswordMismatch
+        }
+
+        return try await setPassword(checked, new)
+    }
+
+    /// The user, who has no password, with one.
+    public fn addPassword(_ user: User, _ password: String) async throws(IdentityError) -> User {
+        if user.hasPassword {
+            throw .UserAlreadyHasPassword
+        }
+
+        return try await setPassword(user, password)
+    }
+
+    /// The user with no password, to sign in some other way; a new security
+    /// stamp.
+    public fn removePassword(_ user: User) async throws(IdentityError) -> User {
+        var changed = user
+        changed.passwordHash = none
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// A token the user resets their password with: sent to their address.
+    public fn passwordResetToken(for user: User) -> String {
+        return token(for: user, purpose: "ResetPassword")
+    }
+
+    /// The user with a new password, given a token of
+    /// `passwordResetToken(for:)`; a new security stamp, so the token is
+    /// good once.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", password: "forgotten password")
+    /// let token = users.passwordResetToken(for: ada)
+    /// let reset = try! await users.resetPassword(ada, token: token, to: "a new password")
+    /// assert(try! await users.checkPassword(reset, "a new password"))
+    /// assert(!users.verifyToken(token, for: reset, purpose: "ResetPassword"))
+    /// ```
+    public fn resetPassword(_ user: User, token: String, to password: String) async throws(IdentityError) -> User {
+        if !verifyToken(token, for: user, purpose: "ResetPassword") {
+            throw .InvalidToken
+        }
+
+        return try await setPassword(user, password)
+    }
+
+    // ---- Addresses -----------------------------------------------------------------
+
+    /// A token the user confirms their address with: sent to it.
+    public fn emailConfirmationToken(for user: User) -> String {
+        return token(for: user, purpose: "EmailConfirmation:" + (user.normalizedEmail ?? ""))
+    }
+
+    /// The user, their address confirmed, given a token of
+    /// `emailConfirmationToken(for:)` of that address.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", email: "ada@example.com")
+    /// let confirmed = try! await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    /// assert(confirmed.emailConfirmed)
+    /// ```
+    public fn confirmEmail(_ user: User, token: String) async throws(IdentityError) -> User {
+        if user.email == none || !verifyToken(token, for: user, purpose: "EmailConfirmation:" + (user.normalizedEmail ?? "")) {
+            throw .InvalidToken
+        }
+
+        var changed = user
+        changed.emailConfirmed = true
+        return try await save(changed)
+    }
+
+    /// A token the user changes their address to the new one with: sent
+    /// to the new one.
+    public fn changeEmailToken(for user: User, to email: String) -> String {
+        return token(for: user, purpose: "ChangeEmail:" + normalizedName(email))
+    }
+
+    /// The user of the new address, confirmed, given a token of
+    /// `changeEmailToken(for:to:)` of it; a new security stamp.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", email: "ada@example.com")
+    /// let token = users.changeEmailToken(for: ada, to: "ada@example.org")
+    /// let moved = try! await users.changeEmail(ada, to: "ada@example.org", token: token)
+    /// assert(moved.email == "ada@example.org" && moved.emailConfirmed)
+    /// ```
+    public fn changeEmail(_ user: User, to email: String, token: String) async throws(IdentityError) -> User {
+        if !verifyToken(token, for: user, purpose: "ChangeEmail:" + normalizedName(email)) {
+            throw .InvalidToken
+        }
+
+        var changed = user
+        changed.email = email
+        changed.emailConfirmed = true
+        changed.securityStamp = newStamp()
+        try validate(changed)
+        return try await save(changed)
+    }
+
+    // ---- Security stamps and tokens ------------------------------------------------
+
+    /// The user with a new security stamp: every token issued before, and
+    /// every principal made before, is no longer good. What signing out
+    /// everywhere does.
+    public fn updateSecurityStamp(_ user: User) async throws(IdentityError) -> User {
+        var changed = user
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// A token of the user and the purpose, good for the options' token
+    /// lifetime and until the user's security stamp changes: the time it
+    /// was made and an HMAC-SHA-256 of that, the purpose, the user's id and
+    /// stamp, in Base64Url. .NET's `GenerateUserTokenAsync`.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let token = users.token(for: ada, purpose: "Invite")
+    /// assert(users.verifyToken(token, for: ada, purpose: "Invite"))
+    /// assert(!users.verifyToken(token, for: ada, purpose: "Delete"))
+    /// ```
+    public fn token(for user: User, purpose: String) -> String {
+        let issued = now.secondsSinceEpoch
+        var bytes = U8[>..](repeating: 0, count: 8)
+        bytes.writeU64(U64(issued), at: 0, endian: .Big)
+        bytes.append(contentsOf: tokenCode(user, purpose, issued))
+        return Base64.encode(bytes, alphabet: .UrlSafe, padding: false)
+    }
+
+    /// Whether the token is one of `token(for:purpose:)` of the user and the
+    /// purpose, not expired, made since the user's security stamp last
+    /// changed. Compared in constant time.
+    public fn verifyToken(_ token: String, for user: User, purpose: String) -> Bool {
+        return verifyToken(token, for: user, purpose: purpose, lifetime: options.tokenLifetime)
+    }
+
+    fn verifyToken(_ token: String, for user: User, purpose: String, lifetime: Duration) -> Bool {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try Base64.decode(token, alphabet: .UrlSafe, padding: .Forbidden)
+        } catch {
+            return false
+        }
+
+        if bytes.count != 40 {
+            return false
+        }
+
+        let issued = Int(bytes.readU64(at: 0, endian: .Big) & 0x7FFF_FFFF_FFFF_FFFF)
+        let age = now.secondsSinceEpoch - issued
+        if age < 0 || age > lifetime.totalSeconds {
+            return false
+        }
+
+        return constantTimeEquals(bytes[8...], tokenCode(user, purpose, issued))
+    }
+
+    // The code that signs a token: of the purpose, the user's id and stamp,
+    // and the time it was made, each after its length.
+    fn tokenCode(_ user: User, _ purpose: String, _ issued: Int) -> U8[>..] {
+        var mac = Hmac<Sha256>(key: tokenKey)
+        for part in [purpose, user.id, user.securityStamp] {
+            var length = U8[>..](repeating: 0, count: 4)
+            length.writeU32(U32(part.utf8Count), at: 0, endian: .Big)
+            mac.update(length)
+            mac.update(utf8: part)
+        }
+
+        var time = U8[>..](repeating: 0, count: 8)
+        time.writeU64(U64(issued), at: 0, endian: .Big)
+        mac.update(time)
+        return mac.finalize().bytes
+    }
+
+    /// A principal of the user: their id the subject, their name, address,
+    /// roles and claims, and their security stamp, by which `validate`
+    /// knows it is still good. Authenticated by the scheme.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var ada = try! await users.create(userName: "ada", email: "ada@example.com")
+    /// ada.roles = ["admin"]
+    /// let principal = users.principal(for: ada)
+    /// assert(principal.name == "ada" && principal.isInRole("admin") && principal.identity?.scheme == "Identity")
+    /// ```
+    public fn principal(for user: User, scheme: String = "Identity") -> Principal {
+        var claims: Claim[>..] = [Claim(.subject, user.id), Claim(.name, user.userName)]
+        if let email = user.email {
+            claims.append(Claim(.email, email))
+        }
+
+        for role in user.roles {
+            claims.append(Claim(.role, role))
+        }
+
+        claims.append(contentsOf: user.claims)
+        claims.append(Claim(UserManager.securityStampClaim, user.securityStamp))
+        return Principal(Identity(scheme: scheme, claims: claims))
+    }
+
+    /// The type of the claim of a principal's security stamp: .NET's.
+    public static let securityStampClaim = ClaimType("AspNet.Identity.SecurityStamp")
+
+    /// The user the principal is of, as the store has them now, if their
+    /// security stamp is still the principal's: what a cookie's session is
+    /// checked by now and then. None if not, or if the user is gone.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada")
+    /// let principal = users.principal(for: ada)
+    /// assert(try! await users.validate(principal)?.id == ada.id)
+    /// _ = try! await users.updateSecurityStamp(ada)
+    /// assert(try! await users.validate(principal) == none)
+    /// ```
+    public fn validate(_ principal: Principal) async throws(IdentityError) -> User? {
+        guard let id = principal.first(.subject)?.value else {
+            return none
+        }
+
+        guard let stamp = principal.first(UserManager.securityStampClaim)?.value else {
+            return none
+        }
+
+        guard let user = try await store.findById(id) else {
+            return none
+        }
+
+        return sameText(stamp, user.securityStamp) ? user : none
+    }
+
+    // ---- Lockout -------------------------------------------------------------------
+
+    /// Whether the user is locked out now.
+    public fn isLockedOut(_ user: User) -> Bool {
+        if !user.lockoutEnabled {
+            return false
+        }
+
+        if let end = user.lockoutEnd {
+            return end > now
+        }
+
+        return false
+    }
+
+    /// The user locked out until then, or no longer, for none.
+    public fn setLockoutEnd(_ user: User, _ end: UtcDateTime?) async throws(IdentityError) -> User {
+        var changed = user
+        changed.lockoutEnd = end
+        return try await save(changed)
+    }
+
+    /// The user, one more failure to sign in counted: locked out at the
+    /// options' most, and the count begun again.
+    public fn accessFailed(_ user: User) async throws(IdentityError) -> User {
+        if !user.lockoutEnabled {
+            return user
+        }
+
+        var changed = user
+        changed.accessFailedCount += 1
+        if changed.accessFailedCount >= options.lockout.maximumFailedAttempts {
+            changed.lockoutEnd = now.adding(options.lockout.duration)
+            changed.accessFailedCount = 0
+        }
+
+        return try await save(changed)
+    }
+
+    /// The user with no failures counted.
+    public fn resetAccessFailedCount(_ user: User) async throws(IdentityError) -> User {
+        if user.accessFailedCount == 0 {
+            return user
+        }
+
+        var changed = user
+        changed.accessFailedCount = 0
+        return try await save(changed)
+    }
+
+    // ---- Signing in ----------------------------------------------------------------
+
+    /// The user of the name, or else of the address, signed in by the
+    /// password: `Success`, or `RequiresTwoFactor` for a user with a second
+    /// factor; `LockedOut` without the password checked; `NotAllowed` for
+    /// an address not confirmed where the options require one; `Failed`
+    /// for no such user or a wrong password, which counts to a lockout.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(lockout: .after(2, for: Duration.minutes(5))))
+    /// _ = try! await users.create(userName: "ada", password: "correct horse")
+    /// assert(try! await users.signIn("ada", password: "wrong") == .Failed)
+    /// let locked = try! await users.signIn("ada", password: "wrong again")
+    /// assert(try! await users.signIn("ada", password: "correct horse") == locked)
+    /// ```
+    public fn signIn(_ name: String, password: String) async throws(IdentityError) -> SignInResult {
+        var found = try await findByName(name)
+        if found == none {
+            found = try await findByEmail(name)
+        }
+
+        guard let user = found else {
+            // As long as a user's password would take, so as not to say
+            // who has an account.
+            _ = hasher.hash(password: password)
+            return .Failed
+        }
+
+        return try await signIn(user, password: password)
+    }
+
+    /// The user signed in by the password, as `signIn(_:password:)` has it.
+    public fn signIn(_ user: User, password: String) async throws(IdentityError) -> SignInResult {
+        if let refused = refusal(user) {
+            return refused
+        }
+
+        guard let checked = try await verifyPassword(user, password) else {
+            return try await failed(user)
+        }
+
+        return try await passwordSucceeded(checked)
+    }
+
+    // What a user is refused before anything is checked: a lockout, or an
+    // address not confirmed.
+    fn refusal(_ user: User) -> SignInResult? {
+        if isLockedOut(user) {
+            return .LockedOut(until: user.lockoutEnd!)
+        }
+
+        if options.requireConfirmedEmail && !user.emailConfirmed {
+            return .NotAllowed(reason: "the address is not confirmed")
+        }
+
+        return none
+    }
+
+    // After the password: a second factor asked for, or the user signed in.
+    fn passwordSucceeded(_ user: User) async throws(IdentityError) -> SignInResult {
+        if user.twoFactorEnabled {
+            return .RequiresTwoFactor(challenge: twoFactorChallenge(user))
+        }
+
+        return try await succeeded(user)
+    }
+
+    // The user signed in: failures forgotten, a principal made.
+    fn succeeded(_ user: User) async throws(IdentityError) -> SignInResult {
+        var changed = user
+        changed.accessFailedCount = 0
+        changed.lockoutEnd = none
+        let saved = user.accessFailedCount == 0 && user.lockoutEnd == none ? user : try await save(changed)
+        return .Success(user: saved, principal: principal(for: saved))
+    }
+
+    // A failure counted: locked out, if that was the last.
+    fn failed(_ user: User) async throws(IdentityError) -> SignInResult {
+        let counted = try await accessFailed(user)
+        if isLockedOut(counted) {
+            return .LockedOut(until: counted.lockoutEnd!)
+        }
+
+        return .Failed
+    }
+
+    // ---- What the rest share -------------------------------------------------------
+
+    // The user, if the password is theirs, with the hash made again and
+    // saved where it is of other parameters.
+    fn verifyPassword(_ user: User, _ password: String) async throws(IdentityError) -> User? {
+        guard let stored = user.passwordHash else {
+            return none
+        }
+
+        let verified = hasher.verify(password: password, against: stored)
+        if verified == .Failed {
+            return none
+        }
+
+        if verified == .SuccessRehashNeeded {
+            var rehashed = user
+            rehashed.passwordHash = hasher.hash(password: password)
+            return try await save(rehashed)
+        }
+
+        return user
+    }
+
+    fn setPassword(_ user: User, _ password: String) async throws(IdentityError) -> User {
+        try await checkPolicy(password)
+        var changed = user
+        changed.passwordHash = hasher.hash(password: password)
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    fn checkPolicy(_ password: String) async throws(IdentityError) {
+        if let problem = await options.passwords.problem(password) {
+            throw problem
+        }
+    }
+
+    // The user saved, of a new concurrency stamp, over the copy it was.
+    fn save(_ user: User) async throws(IdentityError) -> User {
+        var saved = user
+        saved.concurrencyStamp = "\(UUID.random())"
+        try await store.update(saved, expectedStamp: user.concurrencyStamp)
+        return saved
+    }
+
+    fn validate(_ user: User) throws(IdentityError) {
+        if user.userName.isEmpty {
+            throw .InvalidUserName(userName: user.userName)
+        }
+
+        if let allowed = options.userNameCharacters {
+            for c in user.userName {
+                if !allowed.contains(c) {
+                    throw .InvalidUserName(userName: user.userName)
+                }
+            }
+        }
+
+        if let email = user.email {
+            let parts = email.split('@')
+            if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty || email.contains(" ") {
+                throw .InvalidEmail(email: email)
+            }
+        }
+    }
+}
+
+// A clock's reading, kept as an object's so that a manager is Sendable.
+@immutable
+final class IdentityClock: Sendable {
+    let now: () -> UtcDateTime
+
+    init(_ now: @escaping @Sendable () -> UtcDateTime) {
+        self.now = now
+    }
+}
+
+/// A new security stamp: 20 random bytes in Base32, as .NET's.
+fn newStamp() -> String {
+    return Base32.encode(SecureRandom.bytes(20), padding: false)
+}
+
+/// Whether the two are the same text, compared in constant time.
+fn sameText(_ a: String, _ b: String) -> Bool {
+    return constantTimeEquals(a.utf8Bytes(), b.utf8Bytes())
+}

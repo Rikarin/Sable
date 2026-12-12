@@ -1,0 +1,240 @@
+module Examples.OpenApi
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Web
+import Sable.Web.Server
+
+// ---------------------------------------------------------------------------
+// An API described by OpenAPI, both ways round: a server whose routes say
+// what they read and answer, its OpenAPI 3.1 document at /openapi.json and
+// a page that explores it at /docs; and the typed client '@openApiClient'
+// wrote from that document as the program was compiled. With an address
+// it serves there until it is ended:
+//
+//     sable run examples/11-openapi.sb -- 127.0.0.1:8080
+//
+// With none it checks that its document is still the one the client was
+// written from, and calls itself through the client, in memory.
+// ---------------------------------------------------------------------------
+
+@derive(Serializable)
+struct Todo: Sendable {
+    var id: Int
+    var title: String
+    var done: Bool
+}
+
+@derive(Serializable)
+struct NewTodo {
+    var title: String
+}
+
+/// The todos the server keeps.
+@immutable
+final class Todos {
+    let all: Mutex<Todo[>..]> = Mutex([])
+
+    init() { }
+
+    fn add(_ title: String) -> Todo {
+        return all.withLock { todos in
+            let made = Todo(id: todos.count + 1, title: title, done: false)
+            todos.append(made)
+            return made
+        }
+    }
+
+    fn find(_ id: Int) -> Todo? {
+        return all.withLock { todos in
+            todos.first(where: { $0.id == id })
+        }
+    }
+}
+
+/// The server's routes, its document and the page that explores it.
+fn routes(_ app: WebApplication) {
+    let todos = Todos()
+    app.get("/todos") { () -> JsonBody<Todo[>..]> in
+        JsonBody(todos.all.withLock { $0 })
+    }.named("listTodos").withSummary("Lists the todos")
+
+    app.post("/todos") { (body: JsonBody<NewTodo>) -> JsonBody<Todo> in JsonBody(todos.add(body.value.title)) }.named("addTodo").withSummary("Adds a todo")
+    app.get("/todos/{id:int}") { (id: RouteValue<Int>) -> Results<JsonBody<Todo>, HttpStatus> in
+        guard let todo = todos.find(id.value) else {
+            return .Second(.notFound)
+        }
+
+        return .First(JsonBody(todo))
+    }.named("getTodo").withSummary("Finds a todo").produces(status: 404)
+
+    app.mapOpenApi("/openapi.json", options())
+    app.mapApiExplorer("/docs")
+}
+
+fn options() -> OpenApiOptions {
+    return OpenApiOptions(title: "Todos", version: "1.0.0")
+}
+
+/// The client, written from the server's document: what /openapi.json
+/// answers, kept here as a client's package would keep it (or list the
+/// file among its generators' inputs: '@openApiClient(file: "openapi.json")').
+@openApiClient(source: """
+    {
+      "openapi": "3.1.1",
+      "info": {
+        "title": "Todos",
+        "version": "1.0.0"
+      },
+      "paths": {
+        "/todos": {
+          "get": {
+            "summary": "Lists the todos",
+            "operationId": "listTodos",
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Todo"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "post": {
+            "summary": "Adds a todo",
+            "operationId": "addTodo",
+            "requestBody": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NewTodo"
+                  }
+                }
+              },
+              "required": true
+            },
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Todo"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "/todos/{id}": {
+          "get": {
+            "summary": "Finds a todo",
+            "operationId": "getTodo",
+            "parameters": [
+              {
+                "name": "id",
+                "in": "path",
+                "required": true,
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            ],
+            "responses": {
+              "200": {
+                "description": "OK",
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "$ref": "#/components/schemas/Todo"
+                    }
+                  }
+                }
+              },
+              "404": {
+                "description": "Not Found"
+              }
+            }
+          }
+        }
+      },
+      "components": {
+        "schemas": {
+          "Todo": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "done": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "done"
+            ]
+          },
+          "NewTodo": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title"
+            ]
+          }
+        }
+      }
+    }
+    """)
+enum TodosApi { }
+
+fn main() async throws {
+    if let wanted = Environment.arguments().first {
+        let builder = WebApplication.builder()
+        builder.server.endpoints = [ServerEndpoint(try SocketAddress.parse(wanted))]
+        let app = try await builder.build()
+        routes(app)
+        print("serving http://\(wanted)/docs")
+        try await app.run()
+        return
+    }
+
+    let app = WebApplication()
+    routes(app)
+    let served = try app.openApiDocument(options())
+    let written = try parse(TodosApi.openApiDocument)
+    print(same(served, written) ? "the client's document is the server's" : "the server's document has changed: \(differences(served, written))")
+    let client = TodosApi.Client(TestServer(app).client())
+    let first = try await client.addTodo(body: TodosApi.NewTodo(title: "describe the API"))
+    _ = try await client.addTodo(body: TodosApi.NewTodo(title: "write its client"))
+    print("added \(first.id): \(first.title)")
+    for todo in try await client.listTodos() {
+        print("\(todo.id) \(todo.title) \(todo.done ? "done" : "to do")")
+    }
+
+    print("found \(try await client.getTodo(id: 2).title)")
+    do {
+        _ = try await client.getTodo(id: 9)
+    } catch {
+        print("todo 9: \(error.description())")
+    }
+}

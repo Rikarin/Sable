@@ -1,0 +1,138 @@
+module LinearAlgebraTests
+
+// The linear algebra's edges (NumpyLinearAlgebraTests.sb has NumPy's values):
+// singular and indefinite matrices, empty ones, rank-deficient and zero
+// matrices, column-major input, and the shapes each traps on.
+
+import Sable.Math
+import Sable.Math.Tensors
+import Sable.Testing
+
+fn close(_ a: F64[:], _ b: F64[:], _ tolerance: F64 = 1e-12) -> Bool {
+    if a.count != b.count {
+        return false
+    }
+
+    for i in 0..<a.count {
+        if (a[i] - b[i]).abs() > tolerance {
+            return false
+        }
+    }
+
+    return true
+}
+
+fn identity(_ n: Int) -> Tensor<F64> => Tensor(shape: [n, n], layout: .RowMajor) { (at: Int[:]) -> F64 in at[0] == at[1] ? 1.0 : 0.0 }
+
+@test
+fn aSingularMatrixHasNoInverseAndSolvesNothing() {
+    let a = Tensor<F64>(shape: [3, 3], elements: [1, 2, 3, 2, 4, 6, 1, 0, 1])
+    let lu = LUFactorization.factor(a)
+    expect(lu.isSingular)
+    assertEqual(lu.determinant, 0)
+    expect(a.inverse() == none)
+    expect(Tensor.solve(a, Tensor<F64>(shape: [3], elements: [1, 2, 3])) == none)
+    let zero = Tensor<F64>(shape: [2, 2], repeating: 0)
+    expect(zero.inverse() == none)
+    assertEqual(zero.determinant(), 0)
+}
+
+@test
+fn emptyMatricesHaveEmptyFactors() {
+    let empty = Tensor<F64>(shape: [0, 0], elements: [])
+    assertEqual(empty.determinant(), 1)
+    expect(empty.inverse()!.shape == [0, 0])
+    expect(empty.eigenvalues()!.isEmpty)
+    expect(SymmetricEigendecomposition.factor(empty).values.isEmpty)
+    expect(CholeskyFactorization.factor(empty)!.lower.shape == [0, 0])
+    expect(SingularValueDecomposition.factor(empty).singularValues.isEmpty)
+    assertEqual(SingularValueDecomposition.factor(empty).rank(), 0)
+}
+
+@test
+fn choleskyNeedsAPositiveDefiniteMatrix() {
+    let indefinite = Tensor<F64>(shape: [2, 2], elements: [1, 2, 2, 1])
+    expect(CholeskyFactorization.factor(indefinite) == none)
+    let semidefinite = Tensor<F64>(shape: [2, 2], elements: [1, 1, 1, 1])
+    expect(CholeskyFactorization.factor(semidefinite) == none)
+    let a = Tensor<F64>(shape: [3, 3], elements: [4, 12, -16, 12, 37, -43, -16, -43, 98])
+    let c = CholeskyFactorization.factor(a)!
+    expect(close(c.lower.toArray(), [2, 0, 0, 6, 1, 0, -8, 5, 3]))
+    let b = Tensor<F64>(shape: [3, 2], elements: [1, 0, 0, 1, 0, 0])
+    let x = c.solve(b)
+    expect(close(Tensor.matmul(a, x).toArray(), b.toArray(), 1e-10))
+}
+
+@test
+fn aColumnMajorMatrixIsTheSameMatrix() {
+    let a = Tensor<F64>(shape: [3, 3], elements: [2, -1, 0, -1, 2, -1, 0, -1, 2])
+    let f = a.laidOut(.ColumnMajor)
+    assertEqual(a.determinant(), f.determinant())
+    expect(close(a.inverse()!.toArray(), f.inverse()!.toArray()))
+    expect(close(SymmetricEigendecomposition.factor(a).values, SymmetricEigendecomposition.factor(f).values))
+    let wide = Tensor<F64>(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    expect(close(QRFactorization.factor(wide).r.toArray(), QRFactorization.factor(wide.laidOut(.ColumnMajor)).r.toArray()))
+}
+
+@test
+fn aRankDeficientMatrixHasZeroSingularValuesAndOrthonormalVectors() {
+    for a in [Tensor<F64>(shape: [3, 3], repeating: 0), Tensor<F64>(shape: [4, 3], elements: [1, 2, 3, 2, 4, 6, 3, 6, 9, 1, 2, 3])] {
+        let svd = SingularValueDecomposition.factor(a)
+        let u = svd.u
+        let product = Tensor.matmul(u.transposed(), u)
+        expect(close(product.toArray(), identity(3).toArray(), 1e-12), "UᵀU of \(a.toArray())")
+        let s = svd.singularValues
+        let sigma = Tensor<F64>(shape: [3, 3], layout: .RowMajor) { (at: Int[:]) -> F64 in at[0] == at[1] ? s[at[0]] : 0.0 }
+        expect(close(Tensor.matmul(Tensor.matmul(u, sigma), svd.vt).toArray(), a.toArray(), 1e-12))
+        expect(svd.rank() <= 1)
+    }
+
+    let a = Tensor<F64>(shape: [2, 2], elements: [1.0, 0, 0, 1e-20])
+    assertEqual(SingularValueDecomposition.factor(a).rank(), 1)
+    assertEqual(SingularValueDecomposition.factor(a).rank(tolerance: 0.0), 2)
+}
+
+@test
+fn leastSquaresOfDependentColumnsIsNone() {
+    let a = Tensor<F64>(shape: [3, 2], elements: [1, 2, 1, 2, 1, 2])
+    expect(QRFactorization.factor(a).solve(Tensor<F64>(shape: [3], elements: [1, 2, 3])) == none)
+    let b = Tensor<F64>(shape: [3, 2], elements: [1, 0, 0, 1, 1, 1])
+    let x = QRFactorization.factor(b).solve(Tensor<F64>(shape: [3, 2], elements: [1, 0, 0, 1, 1, 1]))!
+    expect(close(x.toArray(), identity(2).toArray(), 1e-12))
+}
+
+@test
+fn eigenvaluesOfTriangularAndDiagonalMatrices() {
+    let upper = Tensor<F64>(shape: [3, 3], elements: [3, 1, 2, 0, -1, 5, 0, 0, 2])
+    let values = upper.eigenvalues()!
+    expect(close([values[0].real, values[1].real, values[2].real], [-1, 2, 3]))
+    let e = SymmetricEigendecomposition.factor(Tensor<F64>(shape: [3, 3], elements: [5, 0, 0, 0, -2, 0, 0, 0, 1]))
+    expect(e.values == [-2, 1, 5])
+    // A larger matrix needs more steps, and its exceptional shifts.
+    let n = 12
+    let big = Tensor<F64>(shape: [n, n], layout: .RowMajor) { (at: Int[:]) -> F64 in F64(((at[0] * 5 + at[1] * 3) % 7) - 3) }
+    var trace = 0.0
+    for i in 0..<n {
+        trace += big[i, i]
+    }
+
+    var sum = 0.0
+    var imaginary = 0.0
+    for v in big.eigenvalues()! {
+        sum += v.real
+        imaginary += v.imaginary
+    }
+
+    expect((sum - trace).abs() < 1e-9 && imaginary.abs() < 1e-9, "the eigenvalues sum to the trace")
+}
+
+@test
+fn theShapesEachTrapsOn() {
+    let wide = Tensor<F64>(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
+    let vector = Tensor<F64>(shape: [3], elements: [1, 2, 3])
+    _ = expectPanic { _ = wide.determinant() }
+    _ = expectPanic { _ = vector.inverse() }
+    _ = expectPanic { _ = Tensor.solve(identity(2), vector) }
+    _ = expectPanic { _ = QRFactorization.factor(wide).solve(Tensor<F64>(shape: [2], elements: [1, 2])) }
+    _ = expectPanic { _ = wide.eigenvalues() }
+}

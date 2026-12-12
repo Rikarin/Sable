@@ -4,13 +4,17 @@ import Sable.Crypto
 
 /// An ephemeral key for one group of the key exchange (RFC 8446
 /// §4.2.8): what its key_share offers, and what makes the shared secret
-/// with the other end's.
+/// with the other end's. A key of X25519MLKEM768 is a client's alone: the
+/// server encapsulates a secret to it, and sends the ciphertext as its
+/// share.
 ///
 /// ```sable
 /// let share = TlsKeyShare.X25519(X25519PrivateKey.generate())
 /// assert(share.group == .X25519 && share.publicBytes.count == 32)
 /// assert(TlsKeyShare.generate(.P256).group == .P256)
 /// assert(TlsKeyShare.P256(EcdhPrivateKey<P256>.generate()).publicBytes.count == 65)
+/// assert(TlsKeyShare.generate(.P384).publicBytes.count == 97)
+/// assert(TlsKeyShare.generate(.X25519MlKem768).publicBytes.count == 1216)
 /// ```
 public union TlsKeyShare: Sendable {
     /// x25519.
@@ -19,26 +23,39 @@ public union TlsKeyShare: Sendable {
     /// secp256r1.
     P256(EcdhPrivateKey<Sable.Crypto.P256>)
 
+    /// secp384r1.
+    P384(EcdhPrivateKey<Sable.Crypto.P384>)
+
+    /// X25519MLKEM768, a client's.
+    X25519MlKem768(X25519MlKem768PrivateKey)
+
     /// A new ephemeral key of the group.
     public static fn generate(_ group: TlsGroup) -> TlsKeyShare => match group {
-        case .X25519 => .X25519(.generate())
-        case .P256   => .P256(EcdhPrivateKey<Sable.Crypto.P256>.generate())
+        case .X25519         => .X25519(.generate())
+        case .P256           => .P256(EcdhPrivateKey<Sable.Crypto.P256>.generate())
+        case .P384           => .P384(EcdhPrivateKey<Sable.Crypto.P384>.generate())
+        case .X25519MlKem768 => .X25519MlKem768(.generate())
     }
 
     /// The group it is of.
     public var group: TlsGroup => match self {
-        case .X25519(_) => .X25519
-        case .P256(_)   => .P256
+        case .X25519(_)         => .X25519
+        case .P256(_)           => .P256
+        case .P384(_)           => .P384
+        case .X25519MlKem768(_) => .X25519MlKem768
     }
 
     /// The public key as key_share sends it.
     public var publicBytes: U8[>..] => match self {
-        case .X25519(let key) => key.publicKey.bytes
-        case .P256(let key)   => key.publicKey.bytes
+        case .X25519(let key)         => key.publicKey.bytes
+        case .P256(let key)           => key.publicKey.bytes
+        case .P384(let key)           => key.publicKey.bytes
+        case .X25519MlKem768(let key) => key.publicKey.bytes
     }
 
     /// The secret shared with the server's key, or illegal_parameter for a
-    /// key that is no point of the group.
+    /// key that is no point of the group; of X25519MLKEM768, the secret the
+    /// server's ciphertext encapsulates.
     public fn sharedSecret(with server: U8[:]) throws(TlsError) -> SymmetricKey {
         do {
             match self {
@@ -52,9 +69,38 @@ public union TlsKeyShare: Sendable {
 
                     return key.sharedSecret(with: try EcdhPublicKey<Sable.Crypto.P256>(server))
                 }
+                case .P384(let key) => {
+                    if server.count != 97 || server[0] != 4 {
+                        throw CryptoError.InvalidKey(reason: "a compressed point")
+                    }
+
+                    return key.sharedSecret(with: try EcdhPublicKey<Sable.Crypto.P384>(server))
+                }
+                case .X25519MlKem768(let key) => {
+                    return try key.decapsulate(server)
+                }
             }
         } catch {
             throw .Failed(.illegalParameter, reason: "the other end's key share is no key of its group: \(error.description())")
         }
+    }
+
+    /// A server's answer to a client's share of the group: the secret
+    /// shared, and the server's share. Of a curve, the server's key's own,
+    /// given or made afresh; of X25519MLKEM768, a ciphertext of 1120 bytes
+    /// encapsulating a new secret to the client's key. illegal_parameter for
+    /// a client's share that is no key of its group.
+    static fn answer(_ group: TlsGroup, to client: U8[:], own: TlsKeyShare? = none) throws(TlsError) -> (sharedSecret: SymmetricKey, publicBytes: U8[>..]) {
+        if group == .X25519MlKem768 {
+            do {
+                let (secret, ciphertext) = try X25519MlKem768PublicKey(client).encapsulate()
+                return (secret, ciphertext)
+            } catch {
+                throw .Failed(.illegalParameter, reason: "the other end's key share is no key of its group: \(error.description())")
+            }
+        }
+
+        let key = own ?? TlsKeyShare.generate(group)
+        return (try key.sharedSecret(with: client), key.publicBytes)
     }
 }

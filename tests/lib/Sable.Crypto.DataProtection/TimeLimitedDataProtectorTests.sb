@@ -1,0 +1,73 @@
+module TimeLimitedDataProtectorTests
+
+// TimeLimitedDataProtector (Sable.Crypto.DataProtection): expiration by
+// the key ring's clock, a TestClock. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.DataProtection
+
+import DataProtectionSupport
+import Sable.Crypto.DataProtection
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+@test
+fn aPayloadUnprotectsUntilItsExpiration() async throws {
+    let clock = testClock()
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: clock)).timeLimited()
+    let payload = try protector.protect([1, 2], lifetime: .minutes(10))
+    assertEqual(payload.count, 64 + 8 + 2)
+    expect(try protector.unprotect(payload) == [1, 2])
+    await clock.advance(by: Duration.minutes(10) - Duration.milliseconds(1))
+    expect(try protector.unprotect(payload) == [1, 2])
+    await clock.advance(by: .milliseconds(1))
+    expectThrows(DataProtectionError.Expired(start().adding(.minutes(10)))) { _ = try protector.unprotect(payload) }
+}
+
+@test
+fn anExpirationIsGivenToTheMillisecond() async throws {
+    let clock = testClock()
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: clock)).timeLimited()
+    let at = start().adding(.milliseconds(1500))
+    let payload = try protector.protect([3], expiration: at)
+    await clock.advance(by: .milliseconds(1499))
+    expect(try protector.unprotect(payload) == [3])
+    await clock.advance(by: .milliseconds(1))
+    expectThrows(DataProtectionError.Expired(at)) { _ = try protector.unprotect(payload) }
+    expectThrows(DataProtectionError.Expired(start())) { _ = try protector.unprotect(try protector.protect([4], expiration: start())) }
+}
+
+@test
+fn textRoundTripsUntilItExpires() async throws {
+    let clock = testClock()
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: clock)).timeLimited()
+    let token = try protector.protect("reset ana", lifetime: .hours(1))
+    let fixed = try protector.protect("invite", expiration: start().adding(.hours(2)))
+    assertEqual(try protector.unprotect(token), "reset ana")
+    assertEqual(try protector.unprotect(fixed), "invite")
+    await clock.advance(by: .hours(1))
+    expectThrows(DataProtectionError.Expired(start().adding(.hours(1)))) { _ = try protector.unprotect(token) }
+    assertEqual(try protector.unprotect(fixed), "invite")
+    expectThrows(DataProtectionError.InvalidPayload(reason: "the text is not URL-safe Base64")) { _ = try protector.unprotect("@@") }
+}
+
+@test
+fn timeLimitedPayloadsAreNotThoseOfTheProtectorItCameFrom() throws {
+    let ring = KeyRing(clock: testClock())
+    let plain = DataProtector(purpose: "test", keyRing: ring)
+    let limited = plain.timeLimited()
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try plain.unprotect(try limited.protect([1], lifetime: .hours(1))) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try limited.unprotect(try plain.protect([1, 2, 3, 4, 5, 6, 7, 8, 9])) }
+    let below = limited.protector(purpose: "Invites")
+    assertEqual(below.protector.purposes, ["test", "Sable.DataProtection.TimeLimited", "Invites"])
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try limited.unprotect(try below.protect([1], lifetime: .hours(1))) }
+    expect(try below.unprotect(try below.protect([1], lifetime: .hours(1))) == [1])
+}
+
+@test
+fn aPayloadWithoutItsExpirationIsRefused() throws {
+    let limited = DataProtector(purpose: "test", keyRing: KeyRing(clock: testClock())).timeLimited()
+    let short = try limited.protector.protect([1, 2, 3])
+    expectThrows(DataProtectionError.InvalidPayload(reason: "a time-limited payload has its expiration")) { _ = try limited.unprotect(short) }
+    let text = Base64.encode(try limited.protect([0xFF], lifetime: .hours(1)), alphabet: .UrlSafe, padding: false)
+    expectThrows(DataProtectionError.InvalidPayload(reason: "the payload is not of text")) { _ = try limited.unprotect(text) }
+}

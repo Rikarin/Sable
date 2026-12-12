@@ -1,0 +1,249 @@
+module Sable.IO
+
+/// An open file read and written by a task that suspends while the system
+/// does it, so that no worker waits for the disk: .NET's `FileStream`
+/// opened for async, with its `ReadAsync` and `WriteAsync`, and
+/// `RandomAccess`'s. A read or write is done on the runtime's blocking
+/// pool (`Task.blocking`'s), and the task goes on once it is; on WASI,
+/// which has no thread to give it to, it is done at once, the worker
+/// waiting for it.
+///
+/// It reads into the caller's buffer, as `read(into:)` does, with no array
+/// made for the bytes. A read or write once begun is seen through: a task
+/// cancelled meanwhile waits for it to be done, and keeps what it read.
+/// Deeply immutable, so Sendable: tasks may share one, any number of them
+/// reading and writing at offsets at once, one at a time at the position.
+///
+/// ```sable
+/// fn patched(_ path: String) async throws(IoError) -> U8[>..] {
+///     let file = try AsyncFileHandle(taking: try File.open(path, options: .writing))
+///     try await file.write([1, 2, 3])
+///     try await file.write(at: 0, [9])
+///     file.close()
+///
+///     let reading = try AsyncFileHandle(taking: try File.open(path))
+///     var buffer = U8[>..](repeating: 0, count: 4)
+///     let got = try await reading.read(at: 1, into: &buffer[0...])
+///     return buffer[0..<got].toArray()
+/// }
+/// ```
+@immutable
+public final class AsyncFileHandle: AsyncReader, AsyncWriter, Seekable, Sendable {
+    // The system's handle: -1 once closed.
+    let held: Atomic<Int>
+
+    /// The path it was opened by.
+    public let path: String
+
+    /// The file's handle taken over, the file closed as if by `close()`;
+    /// `.InvalidInput` for a standard stream's, which is not its to give.
+    ///
+    /// ```sable
+    /// let path = "sable-async-file-handle-example.txt"
+    /// let file = try! File.open(path, options: .writing)
+    /// let taken = try! AsyncFileHandle(taking: file)
+    /// assert(taken.isOpen && !file.isOpen && taken.path == path)
+    /// taken.close()
+    /// try! File.remove(path)
+    /// ```
+    public init(taking file: FileHandle) throws(IoError) {
+        let path = file.path
+        held = Atomic(try file.releaseHandle())
+        self.path = path
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Whether it is still open.
+    public var isOpen: Bool => held.load() != -1
+
+    @discardable
+    fn live() throws(IoError) -> Int {
+        let handle = held.load()
+        if handle == -1 {
+            throw .InvalidInput(path: path)
+        }
+
+        return handle
+    }
+
+    /// Up to as many bytes as the slice has, read into it from the
+    /// position, which moves past them: how many, none at the end.
+    ///
+    /// ```sable
+    /// fn sum(_ file: AsyncFileHandle) async throws(IoError) -> Int {
+    ///     var buffer = U8[>..](repeating: 0, count: 4096)
+    ///     var total = 0
+    ///     while true {
+    ///         let got = try await file.read(into: &buffer[0...])
+    ///         if got == 0 {
+    ///             return total
+    ///         }
+    ///         for byte in buffer[0..<got] {
+    ///             total += Int(byte)
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        return try await reading(&bytes, at: -1)
+    }
+
+    /// Up to 'count' bytes from the position, which moves past them: none at
+    /// the end.
+    public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if count <= 0 {
+            try live()
+            return []
+        }
+
+        var bytes = U8[>..](repeating: 0, count: count)
+        let got = try await reading(&bytes[0...], at: -1)
+        bytes.removeLast(count - got)
+        return bytes
+    }
+
+    /// Up to as many bytes as the slice has, read into it from the offset,
+    /// the position left alone where the system allows (POSIX; Windows
+    /// moves it): how many, none past the end.
+    public fn read(at offset: Int, into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if offset < 0 {
+            throw .InvalidInput(path: path)
+        }
+
+        return try await reading(&bytes, at: offset)
+    }
+
+    /// Every one of the bytes written at the position, which moves past them.
+    public fn write(_ bytes: U8[:]) async throws(IoError) {
+        try await writing(bytes, at: -1)
+    }
+
+    /// Every one of the bytes written at the offset.
+    public fn write(at offset: Int, _ bytes: U8[:]) async throws(IoError) {
+        if offset < 0 {
+            throw .InvalidInput(path: path)
+        }
+
+        try await writing(bytes, at: offset)
+    }
+
+    /// What is written made to reach the disk (fsync, FlushFileBuffers), on
+    /// the blocking pool while the task waits.
+    public fn sync() async throws(IoError) {
+        let handle = try live()
+        let path = path
+        try await Task.blocking { () throws(IoError) in
+            if !Runtime.fileSync(handle) {
+                throw .lastFileError(path)
+            }
+        }
+    }
+
+    /// The position moved: where it is now.
+    @discardable
+    public fn seek(_ offset: Int, from origin: SeekOrigin) throws(IoError) -> Int {
+        let whence = match origin {
+            case .Start   => 0
+            case .Current => 1
+            case .End     => 2
+        }
+
+        let at = Runtime.fileSeek(try live(), offset, whence)
+        if at < 0 {
+            throw .lastFileError(path)
+        }
+
+        return at
+    }
+
+    /// What it is, its length, its times, its permissions and attributes.
+    public fn metadata() throws(IoError) -> FileMetadata {
+        let parts = Runtime.fileMetadata(try live())
+        if parts.isEmpty {
+            throw .lastFileError(path)
+        }
+
+        return FileMetadata(parts: parts, dotNamed: isDotNamed(path.utf8))
+    }
+
+    /// Closed now: reading or writing it after throws `.InvalidInput`.
+    /// Closing it again does nothing; closing it while a read or write of
+    /// it is still to be done is not to be.
+    public fn close() {
+        let handle = held.exchange(-1)
+        if handle != -1 {
+            _ = Runtime.fileClose(handle)
+        }
+    }
+
+    // A read from the position (-1) or the offset. A task cancelled before
+    // it begins throws Cancelled; one cancelled after gets what it read.
+    fn reading(_ bytes: inout U8[:], at offset: Int) async throws(IoError) -> Int {
+        let handle = try live()
+        if bytes.isEmpty {
+            return 0
+        }
+
+        if Task.isCancelled {
+            throw .Cancelled
+        }
+
+        let count = bytes.count
+        let request = bytes.withMutablePointer { start in fileRequest(handle, start.address, count, offset, 0) }
+        return try await finished(request)
+    }
+
+    fn writing(_ bytes: U8[:], at offset: Int) async throws(IoError) {
+        var from = 0
+        while from < bytes.count {
+            let handle = try live()
+            if Task.isCancelled {
+                throw .Cancelled
+            }
+
+            let rest = bytes[from...]
+            let count = rest.count
+            let at = offset < 0 ? -1 : offset + from
+            let request = rest.withPointer { start in fileRequest(handle, start.address, count, at, 1) }
+            from += try await finished(request)
+        }
+    }
+
+    // The request waited for until it is done, and ended: how many bytes it
+    // read or wrote. The bytes are its till then, so a task cancelled while
+    // it waits waits on, giving way to the others between looks.
+    fn finished(_ request: Int) async throws(IoError) -> Int {
+        while true {
+            let done = fileRequestEnd(request)
+            if done >= 0 {
+                return done
+            }
+
+            if done == -1 {
+                throw .lastFileError(path)
+            }
+
+            await Runtime.waitForSocket(fileRequestEvent(request), writable: false)
+            if Task.isCancelled {
+                await Task.yield()
+            }
+        }
+    }
+}
+
+// The runtime's sable_file_request, sable_file_request_event and
+// sable_file_request_end (runtime/io.c), as '@builtin("file_request")' and
+// the rest will call them once the release tools/bootstrap/release.txt pins
+// knows them: until then '@extern', which the interpreter cannot call
+// (#751). Integers alone, the bytes' address among them.
+@extern("c", "sable_file_request")
+fn fileRequest(_ file: Int, _ address: Int, _ count: Int, _ offset: Int, _ writing: Int) -> Int
+
+@extern("c", "sable_file_request_event")
+fn fileRequestEvent(_ request: Int) -> Int
+
+@extern("c", "sable_file_request_end")
+fn fileRequestEnd(_ request: Int) -> Int

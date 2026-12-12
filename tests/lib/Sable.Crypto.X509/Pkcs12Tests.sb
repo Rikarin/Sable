@@ -1,0 +1,276 @@
+module Pkcs12Tests
+
+// PKCS #12 files (Sable.Crypto.X509): OpenSSL's of each scheme
+// (tools/conformance/pkcs12/make.py made the files of pkcs12/) read, the
+// library's written and read, and read back by OpenSSL where it is there.
+// Run with tools/stdlib-coverage.sh Sable.Crypto.X509.
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Asn1
+import Sable.Testing
+
+let password: String = "sable-\u{E9}t\u{E9}"
+
+fn fixture(_ name: String) -> U8[>..] {
+    return try! File.readBytes("tests/lib/Sable.Crypto.X509/pkcs12/\(name)")
+}
+
+fn text(_ name: String) -> String {
+    return try! File.read("tests/lib/Sable.Crypto.X509/pkcs12/\(name)")
+}
+
+// OpenSSL 3's own, -legacy's (RC2 and Triple DES, a MAC of SHA-1), each
+// scheme, PBMAC1, none, and the empty password.
+@test(arguments: ["ec-aes256", "ec-legacy", "ec-3des-sha1", "ec-aes128-sha512", "ec-pbmac1", "ec-plain", "ec-empty"])
+fn openSslsFilesAreRead(_ name: String) throws {
+    let given = name == "ec-empty" ? "" : password
+    let file = try Pkcs12.parse(der: fixture("\(name).p12"), password: given)
+    expect(file.privateKey == try PrivateKey.parse(pem: text("ec.key")))
+    expect(file.certificate == try Certificate.parse(pem: text("ec.crt")))
+    expect(file.chain == [try Certificate.parse(pem: text("root.crt"))])
+    expect(file.friendlyName == "Sable EC")
+    if name != "ec-plain" {
+        expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(der: fixture("\(name).p12"), password: "sable-ete") }
+    }
+
+    if name != "ec-plain" && name != "ec-empty" {
+        expectThrows(CertificateError.LimitExceeded(reason: "a PKCS #12 file of 2048 iterations, more than the 100 allowed")) {
+            _ = try Pkcs12.parse(der: fixture("\(name).p12"), password: password, iterationLimit: 100)
+        }
+    }
+}
+
+@test
+fn anRsaKeyIsRead() throws {
+    let file = try Pkcs12.parse(der: fixture("rsa-aes256.p12"), password: password)
+    expect(file.privateKey == try PrivateKey.parse(pem: text("rsa.key")))
+    expect(file.certificate == try Certificate.parse(pem: text("rsa.crt")))
+    expect(file.chain.isEmpty && file.friendlyName == none)
+}
+
+@test
+fn theLibrarysFilesAreReadBack() throws {
+    let rootKey = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P384>.generate().anyKey
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let encryption = PasswordEncryption(keyByteCount: 16, hash: .Sha512, iterations: 5)
+    for file in [
+        Pkcs12(privateKey: key, certificate: leaf, chain: [root], friendlyName: "\u{1F511} key"),
+        Pkcs12(privateKey: key, certificate: none),
+        Pkcs12(privateKey: none, certificate: none, chain: [root, leaf], friendlyName: none),
+    ] {
+        let der = file.der(password: password, encryption: encryption)
+        expect(try Pkcs12.parse(der: der, password: password) == file)
+        expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(der: der, password: "") }
+    }
+
+    // A key whose certificate does not name it is found by its public key.
+    let unnamed = Pkcs12(privateKey: key, certificate: leaf)
+    var copy = Pkcs12(privateKey: none, certificate: none, chain: [root, leaf]).der(password: password)
+    expect(try Pkcs12.parse(der: copy, password: password).certificate == none)
+    copy = unnamed.der(password: "")
+    expect(try Pkcs12.parse(der: copy, password: "") == unnamed)
+}
+
+@test
+fn openSslReadsTheLibrarysFiles() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Sable")).selfSigned(with: key)
+    let directory = try Temp.directory()
+    let path = "\(directory.path)/file.p12"
+    try File.writeBytes(path, Pkcs12(privateKey: key, certificate: certificate, friendlyName: "sable").der(password: "secret"))
+    let done = try Process.run("openssl", ["pkcs12", "-in", path, "-passin", "pass:secret", "-nodes"])
+    expect(done.succeeded)
+    let pem = done.output
+    expect(try Certificate.parse(pem: pem) == certificate)
+    expect(try PrivateKey.parse(pem: pem) == key)
+    let refused = try Process.run("openssl", ["pkcs12", "-in", path, "-passin", "pass:other", "-nodes"])
+    expect(!refused.succeeded)
+}
+
+// What `openssl pkcs12` gives of a file (make.py's ec-bundle.pem, of a run
+// of its own): notes of the bags, the certificates, and the key encrypted.
+@test
+fn openSslsBundleIsRead() throws {
+    let bundle = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: password)
+    let key = require(bundle.privateKey)
+    let certificate = require(bundle.certificate)
+    expect(try certificate.publicKey() == key.publicKey && "\(certificate.subject)" == "CN=Sable Test EC")
+    expect(bundle.chain.count == 1 && "\(bundle.chain[0].subject)" == "CN=Sable Test Root")
+    expect(bundle.friendlyName == none)
+    expectThrows(CertificateError.InvalidPassword) { _ = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: "sable-ete") }
+    expectThrows(CertificateError.LimitExceeded(reason: "an encryption of 2048 iterations, more than the 10 allowed")) {
+        _ = try Pkcs12.parse(pem: text("ec-bundle.pem"), password: password, iterationLimit: 10)
+    }
+}
+
+@test
+fn bundlesAreWrittenAndRead() throws {
+    let rootKey = Ed25519PrivateKey.generate().anyKey
+    let root = try CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let leaf = try CertificateBuilder(subject: DistinguishedName(commonName: "Leaf")).issued(to: key.publicKey, by: root, signingKey: rootKey)
+    let encryption = PasswordEncryption(keyByteCount: 16, iterations: 3)
+    for bundle in [
+        Pkcs12(privateKey: key, certificate: leaf, chain: [root]),
+        Pkcs12(privateKey: key, certificate: none),
+        Pkcs12(privateKey: none, certificate: none, chain: [root, leaf]),
+    ] {
+        expect(try Pkcs12.parse(pem: bundle.pem(password: password, encryption: encryption), password: password) == bundle)
+        expect(try Pkcs12.parse(pem: bundle.pem(password: none)) == bundle)
+    }
+
+    // The leaf found by its key wherever it is; a second key refused.
+    let reordered = root.pem + key.pem() + leaf.pem
+    expect(try Pkcs12.parse(pem: reordered) == Pkcs12(privateKey: key, certificate: leaf, chain: [root]))
+    expectThrows(CertificateError.Unsupported(reason: "a PEM bundle of more private keys than one")) {
+        _ = try Pkcs12.parse(pem: key.pem() + rootKey.pem())
+    }
+
+    expectThrows { _ = try Pkcs12.parse(pem: "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n") }
+}
+
+@test
+fn openSslReadsTheLibrarysBundles() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "Sable")).selfSigned(with: key)
+    let directory = try Temp.directory()
+    let path = "\(directory.path)/bundle.pem"
+    let p12 = "\(directory.path)/bundle.p12"
+    try File.write(path, Pkcs12(privateKey: key, certificate: certificate).pem(password: "secret"))
+    let done = try Process.run("openssl", ["pkcs12", "-export", "-in", path, "-passin", "pass:secret", "-out", p12, "-passout", "pass:other"])
+    expect(done.succeeded)
+    let read = try Pkcs12.parse(der: try File.readBytes(p12), password: "other")
+    expect(read.privateKey == key && read.certificate == certificate)
+}
+
+@test
+fn whatIsNoFileIsRefused() throws {
+    let key = Ed25519PrivateKey.generate().anyKey
+    let der = Pkcs12(privateKey: key, certificate: none).der(password: password, encryption: PasswordEncryption(iterations: 1))
+    expectThrows { _ = try Pkcs12.parse(der: [0x30, 0x00], password: password) }
+    expectThrows { _ = try Pkcs12.parse(der: der[..<(der.count - 1)], password: password) }
+    var changed = der.toArray()
+    changed[40] ^= 1
+    expectThrows { _ = try Pkcs12.parse(der: changed, password: password) }
+
+    // A file of two keys.
+    let first = keyBag(key)
+    let two = pfx([dataInfo(bags([first, keyBag(X25519PrivateKey.generate().anyKey)]))])
+    expectThrows(CertificateError.Unsupported(reason: "a PKCS #12 file of 2 private keys")) { _ = try Pkcs12.parse(der: two, password: "") }
+    // Bags in a bag of bags, and of kinds that are passed over.
+    let nested = pfx([dataInfo(bags([bagOfBags(bags([first])), otherBag()]))])
+    expect(try Pkcs12.parse(der: nested, password: "").privateKey == key)
+    // Contents of another kind than data or encrypted data.
+    let enveloped = pfx([contentInfo("1.2.840.113549.1.7.3", [0x30, 0x00])])
+    expectThrows(CertificateError.Unsupported(reason: "a PKCS #12 file of contents encrypted with a public key: 1.2.840.113549.1.7.3")) {
+        _ = try Pkcs12.parse(der: enveloped, password: "")
+    }
+
+    // A version that is not 3, and an authSafe that is signed.
+    expectThrows { _ = try Pkcs12.parse(der: write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeInt(2)
+        try writer.endSequence()
+    }, password: "") }
+
+    expectThrows { _ = try Pkcs12.parse(der: write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeInt(3)
+        try writer.writeEncoded(contentInfo("1.2.840.113549.1.7.2", [0x30, 0x00]))
+        try writer.endSequence()
+    }, password: "") }
+}
+
+@test
+fn macsOfOtherKindsAreRefused() {
+    let content = bags([keyBag(Ed25519PrivateKey.generate().anyKey)])
+    let unknown = pfxWithMac(content, "1.2.840.113549.2.5", iterations: 1)
+    expectThrows(CertificateError.Unsupported(reason: "a PKCS #12 MAC of 1.2.840.113549.2.5")) { _ = try Pkcs12.parse(der: unknown, password: "") }
+    let noIterations = pfxWithMac(content, "1.3.14.3.2.26", iterations: 0)
+    expectThrows(CertificateError.Malformed(reason: "a PKCS #12 file of 0 iterations")) { _ = try Pkcs12.parse(der: noIterations, password: "") }
+}
+
+fn write(_ body: (AsnWriter) throws(AsnError) -> Void) -> U8[>..] {
+    let writer = AsnWriter(rules: .Der)
+    try! body(writer)
+    return try! writer.bytes()
+}
+
+fn contentInfo(_ kind: String, _ content: U8[:]) -> U8[>..] {
+    return write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(kind)
+        try writer.beginExplicit(.context(0))
+        try writer.writeEncoded(content)
+        try writer.endExplicit()
+        try writer.endSequence()
+    }
+}
+
+fn dataInfo(_ bytes: U8[:]) -> U8[>..] {
+    return contentInfo("1.2.840.113549.1.7.1", write { (writer) throws(AsnError) in try writer.writeOctetString(bytes) })
+}
+
+fn bags(_ items: U8[>..][:]) -> U8[>..] {
+    return write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        for item in items {
+            try writer.writeEncoded(item)
+        }
+
+        try writer.endSequence()
+    }
+}
+
+fn bag(_ kind: String, _ value: U8[:]) -> U8[>..] {
+    return contentInfo(kind, value)
+}
+
+fn keyBag(_ key: PrivateKey) -> U8[>..] {
+    return bag("1.2.840.113549.1.12.10.1.1", key.pkcs8())
+}
+
+fn bagOfBags(_ inner: U8[:]) -> U8[>..] {
+    return bag("1.2.840.113549.1.12.10.1.6", inner)
+}
+
+fn otherBag() -> U8[>..] {
+    return bag("1.2.840.113549.1.12.10.1.5", [0x05, 0x00])
+}
+
+fn pfx(_ infos: U8[>..][:]) -> U8[>..] {
+    return write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeInt(3)
+        try writer.writeEncoded(dataInfo(bags(infos)))
+        try writer.endSequence()
+    }
+}
+
+fn pfxWithMac(_ content: U8[:], _ hash: String, iterations: Int) -> U8[>..] {
+    return write { (writer) throws(AsnError) in
+        try writer.beginSequence()
+        try writer.writeInt(3)
+        try writer.writeEncoded(dataInfo(bags([dataInfo(content)])))
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(hash)
+        try writer.endSequence()
+        try writer.writeOctetString(U8[>..](repeating: 0, count: 20))
+        try writer.endSequence()
+        try writer.writeOctetString([1, 2, 3, 4])
+        try writer.writeInt(iterations)
+        try writer.endSequence()
+        try writer.endSequence()
+    }
+}

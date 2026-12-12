@@ -70,6 +70,27 @@ The caller monomorphises against the real type, so this costs nothing — it is 
 abstraction barrier, not an indirection. Two calls to the same function return
 the same concrete type; the compiler knows it, the programmer does not.
 
+As a parameter's type, `some P` is the other way round: the caller picks the
+type, and the parameter is an anonymous type parameter. Each `some` parameter
+is a type parameter of its own, so
+
+```sable
+fn both(_ a: some Named, _ b: some Named) -> String
+```
+
+is `fn both<A: Named, B: Named>(_ a: A, _ b: B) -> String`: `a` and `b` may
+be of different types, and in the body they are two types. A function that
+wants one type for both names it: `fn both<T: Named>(_ a: T, _ b: T)`. Only a
+parameter's whole type can be `some P`: one inside it (`() -> some P`,
+`(some P) -> Int`, `(some P)[]`, `some P...`) or in a closure's parameter is
+no type a call could choose, and is an error (S3115). Taken as a value, such
+a function is given its types by the function type wanted, as a generic one
+is: `let f: (S) -> String = name` for `fn name(_ x: some Named) -> String`.
+A `some P` result that hides a `some` parameter's type
+(`fn through(_ x: some Named) -> some Named => x`) hides, at each call, the
+type that call gave the parameter, as a generic function's hides its type
+arguments.
+
 ### `any P` — existentials
 
 ```
@@ -355,6 +376,12 @@ fn f(x: Int | String | None) {
 Narrowing is tracked per-binding in a flow lattice over the union's case set,
 and is invalidated on assignment to the binding or on a call that could mutate
 it (for `var` captured by reference).
+
+Narrowing adds what can be done with a binding and never takes anything away:
+inside `if c != none` (or after `guard c != none`, or in the body of
+`while c != none`), `c` is still the optional it is declared wherever an
+optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`
+and the optional's own members (`c.map { … }`) all work as they do outside.
 
 ---
 

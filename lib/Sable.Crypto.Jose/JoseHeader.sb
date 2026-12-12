@@ -1,0 +1,146 @@
+module Sable.Crypto.Jose
+
+import Sable.Serialize
+
+/// A JOSE header (RFC 7515 §4, RFC 7516 §4): a JSON object's members, in
+/// the order they were written or set, which is the order they are
+/// written in. The registered ones have names of their own; any other is
+/// read and set by its name.
+///
+/// ```sable
+/// var header = JoseHeader(algorithm: "HS256", type: "JWT")
+/// header["x-trace"] = text("1")
+/// assert(header.json == "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"x-trace\":\"1\"}")
+/// assert(header.keyId == none)
+/// ```
+public struct JoseHeader {
+    /// The members, in order.
+    public var members: Member[>..]
+
+    /// A header of the members given, in that order.
+    public init(algorithm: String? = none, encryption: String? = none, keyId: String? = none, type: String? = none, contentType: String? = none) {
+        members = []
+        self["alg"] = algorithm.map({ JsonValue.Text(value: $0) })
+        self["enc"] = encryption.map({ JsonValue.Text(value: $0) })
+        self["kid"] = keyId.map({ JsonValue.Text(value: $0) })
+        self["typ"] = type.map({ JsonValue.Text(value: $0) })
+        self["cty"] = contentType.map({ JsonValue.Text(value: $0) })
+    }
+
+    /// A header of the members, in that order.
+    public init(members: Member[>..]) {
+        self.members = members
+    }
+
+    /// The header the JSON object is.
+    public static fn parse(json: String) throws(JoseError) -> JoseHeader {
+        return JoseHeader(members: membersOf(try Base64Url.parseObject(text: json, "a JOSE header")))
+    }
+
+    /// The value of the member; none when there is none, and setting none
+    /// takes it out. A new member goes last.
+    public subscript(name: String) -> JsonValue? {
+        get {
+            return valueOf(members, name)
+        }
+        set {
+            members = setting(members, name, newValue)
+        }
+    }
+
+    /// Whether the header has a member of that name.
+    public fn contains(_ name: String) -> Bool {
+        return self[name] != none
+    }
+
+    /// The member, if it is text.
+    public fn text(_ name: String) -> String? {
+        if let value = self[name] {
+            return asText(value)
+        }
+
+        return none
+    }
+
+    /// 'alg': how it is signed, or how its key is encrypted.
+    public var algorithm: String? => text("alg")
+
+    /// 'enc': how its content is encrypted.
+    public var encryption: String? => text("enc")
+
+    /// 'kid': which key.
+    public var keyId: String? => text("kid")
+
+    /// 'typ': what the whole is, "JWT" say.
+    public var type: String? => text("typ")
+
+    /// 'cty': what the payload is.
+    public var contentType: String? => text("cty")
+
+    /// 'crit': the members that whoever reads it must understand.
+    public var critical: String[>..]? {
+        get {
+            guard let value = self["crit"] else {
+                return none
+            }
+
+            var names: String[>..] = []
+            for item in itemsOf(value) {
+                if let name = asText(item) {
+                    names.append(name)
+                }
+            }
+
+            return names
+        }
+    }
+
+    /// The header as JSON, on one line.
+    public var json: String => render(object(members))
+
+    /// The header's members and another's, of which none may have a name
+    /// that this has (RFC 7515 §7.2.1).
+    fn joined(_ other: JoseHeader?, _ what: String) throws(JoseError) -> JoseHeader {
+        guard let other else {
+            return self
+        }
+
+        var all = members
+        for one in other.members {
+            if contains(one.key) {
+                throw .Malformed(reason: "\(what) has '\(one.key)' in both its headers")
+            }
+
+            all.append(one)
+        }
+
+        return JoseHeader(members: all)
+    }
+
+    /// Throws unless every member the header says is critical is one the
+    /// library understands, and is there (RFC 7515 §4.1.11).
+    fn checkCritical(understood: String[:]) throws(JoseError) {
+        guard let value = self["crit"] else {
+            return
+        }
+
+        let items = itemsOf(value)
+        if items.isEmpty {
+            throw .Malformed(reason: "'crit' is not a list of names")
+        }
+
+        for item in items {
+            guard let name = asText(item) else {
+                throw .Malformed(reason: "'crit' is not a list of names")
+            }
+
+            if !understood.contains(name) {
+                throw .Unsupported(reason: "a critical header member the library does not understand: '\(name)'")
+            }
+
+            if !contains(name) {
+                throw .Malformed(reason: "'crit' names '\(name)', which the header has not")
+            }
+        }
+    }
+}

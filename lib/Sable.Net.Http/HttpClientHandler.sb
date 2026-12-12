@@ -37,7 +37,7 @@ public final class HttpClientHandler: HttpHandler {
     public init<C: Clock>(options: HttpConnectionOptions = HttpConnectionOptions(), clock: C) {
         self.options = options
         let start = clock.now()
-        pool = ConnectionPool(idleTimeout: options.pooledConnectionIdleTimeout, now: { clock.now().durationSince(start) })
+        pool = ConnectionPool(idleTimeout: options.pooledConnectionIdleTimeout, lifetime: options.pooledConnectionLifetime, maxPerOrigin: options.maxConnectionsPerServer ?? Int.max, now: { clock.now().durationSince(start) })
     }
 
     /// A handler of the options, on the monotonic clock.
@@ -342,17 +342,28 @@ public final class HttpClientHandler: HttpHandler {
             }
         }
 
+        // An idle HTTP/1.1 connection, or room for a new one: where the
+        // origin has as many as it may, a wait for one to come back.
+        var reserved = false
         if !(request.version >= .Http2 && request.versionPolicy != .OrLower) {
-            while let idle = pool.takeIdle(key) {
-                if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
-                    return response
+            while !reserved {
+                while let idle = pool.takeIdle(key) {
+                    if let response = try await sendHttp1(idle, request, key, proxy, reused: true) {
+                        return response
+                    }
+
+                    idle.close()
+                    if let body = request.body {
+                        if !body.isReplayable {
+                            throw .Io(.UnexpectedEof)
+                        }
+                    }
                 }
 
-                idle.close()
-                if let body = request.body {
-                    if !body.isReplayable {
-                        throw .Io(.UnexpectedEof)
-                    }
+                if let waiter = pool.reserve(key) {
+                    _ = await waiter.receive()
+                } else {
+                    reserved = true
                 }
             }
         }
@@ -366,6 +377,10 @@ public final class HttpClientHandler: HttpHandler {
             lock = opening
             if let shared = pool.http2(key) {
                 opening.unlock()
+                if reserved {
+                    pool.release(key)
+                }
+
                 if let response = try await sendShared(shared, request, last: attempt >= 3) {
                     return response
                 }
@@ -379,12 +394,20 @@ public final class HttpClientHandler: HttpHandler {
             opened = try await open(request, key, proxy)
         } catch {
             lock?.unlock()
+            if reserved {
+                pool.release(key)
+            }
+
             throw error
         }
 
         if let http2 = opened.http2 {
             let shared = pool.adoptHttp2(key, http2)
             lock?.unlock()
+            if reserved {
+                pool.release(key)
+            }
+
             if let response = try await sendShared(shared, request, last: attempt >= 3) {
                 return response
             }
@@ -393,6 +416,9 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         lock?.unlock()
+        if reserved {
+            pool.count(key, opened.http1!)
+        }
 
         if request.version >= .Http2 && request.versionPolicy != .OrLower {
             opened.http1!.close()
@@ -523,7 +549,7 @@ public final class HttpClientHandler: HttpHandler {
             if let through = proxy {
                 let proxyHost = HttpClientHandler.bare(through.url.hostname)
 
-                tcp = try await TcpStream.connect(host: proxyHost, port: through.url.effectivePort ?? 80, timeout: options.connectTimeout)
+                tcp = try await TcpStream.connect(host: proxyHost, port: through.url.effectivePort ?? (through.isSocks ? 1080 : 80), timeout: options.connectTimeout)
             } else if let address = options.connectTo {
                 tcp = try await TcpStream.connect(address, timeout: options.connectTimeout)
             } else {
@@ -535,7 +561,9 @@ public final class HttpClientHandler: HttpHandler {
 
         let stream = tcp!
         if let through = proxy {
-            if secure || tunnel {
+            if through.isSocks {
+                try await Socks.connect(stream, through, host: host, port: port)
+            } else if secure || tunnel {
                 try await HttpClientHandler.tunnel(stream, through, url.hostname + ":" + "\(port)")
             }
         }
@@ -626,10 +654,11 @@ public final class HttpClientHandler: HttpHandler {
             headers.set("Content-Length", "0")
         }
 
-        // Through a proxy, an http request goes to it whole, its URL absolute.
+        // Through a proxy of HTTP, an http request goes to it whole, its URL
+        // absolute; through SOCKS's tunnel, as to the server.
         var target = request.target
         if let through = proxy {
-            if !request.isSecure {
+            if !request.isSecure && !through.isSocks {
                 target = request.url.scheme + "://" + request.authority + request.target
                 if let credentials = through.authorization {
                     headers.add("Proxy-Authorization", credentials)
@@ -638,8 +667,38 @@ public final class HttpClientHandler: HttpHandler {
         }
 
         var bytes = Http1.requestHead(Http1RequestHead(request.method, target, headers: headers))
+        // Expect: 100-continue: the head alone, the body once the server
+        // says to go on, or the time is up (RFC 9110 §10.1.1).
+        var continuing: ContinueGate? = none
+        var timer: Task<HttpError?>? = none
+        var bodyUnsent = false
+        defer {
+            timer?.cancel()
+        }
+
         do {
-            if let body = toSend {
+            if let body = toSend, options.expect100ContinueTimeout > Duration.zero && headers.hasToken("100-continue", in: "Expect") {
+                try await connection.transport.send(bytes)
+                let gate = ContinueGate()
+                let transport = connection.transport
+                let wait = options.expect100ContinueTimeout
+                let isChunked = chunked
+                continuing = gate
+                // The body and the connection's writing are the timer's
+                // alone once it claims the gate: this task then only reads,
+                // and waits for it before going on.
+                unsafe {
+                    timer = Task.spawn { () -> HttpError? in
+                        do {
+                            try await Task.sleep(for: wait)
+                        } catch {
+                            return none
+                        }
+
+                        return gate.claim() ? await ContinueGate.send(body, isChunked, transport) : none
+                    }
+                }
+            } else if let body = toSend {
                 var sent = false
                 if !chunked {
                     if let whole = body.bytesAtHand {
@@ -694,6 +753,26 @@ public final class HttpClientHandler: HttpHandler {
                 throw .InvalidResponse("the connection was closed before a response came")
             }
 
+            if let gate = continuing {
+                if received.status.code == 100 || !received.status.isInformational {
+                    continuing = none
+                    if gate.claim() {
+                        timer?.cancel()
+                        if received.status.code == 100 {
+                            if let failed = await ContinueGate.send(toSend!, chunked, connection.transport) {
+                                connection.close()
+                                throw failed
+                            }
+                        } else {
+                            bodyUnsent = true
+                        }
+                    } else if let failed = await timer!.value {
+                        connection.close()
+                        throw failed
+                    }
+                }
+            }
+
             if !received.status.isInformational || received.status.code == 101 {
                 head = received
             }
@@ -708,7 +787,7 @@ public final class HttpClientHandler: HttpHandler {
             throw error
         }
 
-        let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101
+        let keep = Http1.keepsAlive(response.version, response.headers) && framing != .UntilClose && response.status.code != 101 && !bodyUnsent
         let pool = self.pool
         let body = connection.reader.body(framing, contentType: response.headers["Content-Type"], onEnd: { finished in
             if finished && keep {
@@ -725,6 +804,36 @@ public final class HttpClientHandler: HttpHandler {
         var result = HttpResponse(response.status, headers: response.headers, body: body)
         result.version = response.version
         return result
+    }
+}
+
+/// Who sends the body of a request that expects `100 Continue`: the
+/// response that comes, or the time running out, whichever claims it
+/// first.
+@immutable
+final class ContinueGate {
+    let decided: Mutex<Bool> = Mutex(false)
+
+    /// Whether this caller is the one: the first to ask.
+    fn claim() -> Bool {
+        return decided.withLock { taken in
+            if taken {
+                return false
+            }
+
+            taken = true
+            return true
+        }
+    }
+
+    /// The body written; the error that stopped it, if one did.
+    static fn send(_ body: HttpBody, _ chunked: Bool, _ transport: Transport) async -> HttpError? {
+        do {
+            try await Http1.writeBody(body, chunked: chunked, to: transport)
+            return none
+        } catch {
+            return error
+        }
     }
 }
 
@@ -748,13 +857,28 @@ final class DecodedStream: AsyncReader {
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
         let got = try await decoding.read(upTo: count)
         if got.isEmpty && count > 0 {
-            do {
-                try await original.discard()
-            } catch {
-                throw error.asIoError
-            }
+            try await self.finish()
         }
 
         return got
+    }
+
+    /// Decompressed into the slice where it lies.
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        let got = try await decoding.read(into: &bytes)
+        if got == 0 && !bytes.isEmpty {
+            try await self.finish()
+        }
+
+        return got
+    }
+
+    // The body under it read to its end.
+    fn finish() async throws(IoError) {
+        do {
+            try await original.discard()
+        } catch {
+            throw error.asIoError
+        }
     }
 }

@@ -1,0 +1,364 @@
+module JsonWebEncryptionTests
+
+// JsonWebEncryption (Sable.Crypto.Jose): RFC 7520 §5's encryptions the
+// library has in every form, every algorithm and encryption round trip,
+// and what must be refused. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Cookbook
+import JoseSupport
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Serialize
+import Sable.Testing
+
+fn keysOf(_ one: EncryptedCase) -> JsonWebKeySet {
+    return JsonWebKeySet(one.keys.map({ try! JsonWebKey.parse($0) }))
+}
+
+/// The cookbook's case of that section.
+fn cookbook(_ section: String) -> EncryptedCase {
+    for one in encrypted {
+        if one.section == section {
+            return one
+        }
+    }
+
+    preconditionFailure("no case of section \(section)")
+}
+
+fn rsaPublic(_ key: JsonWebKey) -> RsaPublicKey {
+    guard case .Rsa(let own) = key.publicKey! else {
+        preconditionFailure("not an RSA key")
+    }
+
+    return own
+}
+
+/// RFC 7520 §3.4's RSA key, of 2048 bits, which says nothing of itself.
+fn rsaKey() -> JsonWebKey {
+    return JsonWebKey(try! JsonWebKey.parse(rsaPrivateKey).material)
+}
+
+let allAlgorithms: JweAlgorithm[] = JweAlgorithm.cases()
+let allEncryptions: JweEncryption[] = JweEncryption.cases()
+
+/// The same JSON, whatever the order of its members.
+fn sameJson(_ a: String, _ b: String) -> Bool {
+    return renderWith(try! parse(a), canonical()) == renderWith(try! parse(b), canonical())
+}
+
+@test(arguments: encrypted)
+fn everyFormOfTheCookbookIsDecrypted(_ one: EncryptedCase) throws {
+    let keys = keysOf(one)
+    var forms: JsonWebEncryption[>..] = [try .parse(json: one.json)]
+    if let compact = one.compact {
+        forms.append(try JsonWebEncryption.parse(compact: compact))
+    }
+
+    if let flattened = one.flattened {
+        forms.append(try JsonWebEncryption.parse(json: flattened))
+    }
+
+    for jwe in forms {
+        expect(try jwe.decrypt(with: keys, algorithms: allAlgorithms, encryptions: allEncryptions) == one.plaintext.utf8.toArray())
+        for key in keys.keys {
+            expect(try jwe.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) == one.plaintext.utf8.toArray())
+        }
+    }
+
+    // Written again, each form is what was read.
+    expect(sameJson(try forms[0].json(), one.json))
+    if let compact = one.compact {
+        expect(try forms[1].compact() == compact)
+    }
+
+    if let flattened = one.flattened {
+        expect(sameJson(try forms[forms.count - 1].json(flattened: true), flattened))
+    }
+}
+
+@test
+fn everyAlgorithmAndEncryptionRoundTrips() throws {
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    let rsa = rsaKey()
+    let keys: (JweAlgorithm, JsonWebKey)[>..] = [
+        (.Rsa1_5, rsa),
+        (.RsaOaep, rsa),
+        (.RsaOaep256, rsa),
+        (.RsaOaep384, rsa),
+        (.RsaOaep512, rsa),
+        (.A128Kw, JsonWebKey(.random(byteCount: 16))),
+        (.A192Kw, JsonWebKey(.random(byteCount: 24))),
+        (.A256Kw, JsonWebKey(.random(byteCount: 32))),
+        (.A128GcmKw, JsonWebKey(.random(byteCount: 16))),
+        (.A192GcmKw, JsonWebKey(.random(byteCount: 24))),
+        (.A256GcmKw, JsonWebKey(.random(byteCount: 32))),
+        (.EcdhEs, ec),
+        (.EcdhEsA128Kw, JsonWebKey(EcdsaPrivateKey<P384>.generate().anyKey)),
+        (.EcdhEsA192Kw, JsonWebKey(EcdsaPrivateKey<P521>.generate().anyKey)),
+        (.EcdhEsA256Kw, JsonWebKey(X25519PrivateKey.generate().anyKey)),
+        (.Pbes2Hs256A128Kw, JsonWebKey(SymmetricKey("password".utf8.toArray()))),
+        (.Pbes2Hs384A192Kw, JsonWebKey(SymmetricKey("password".utf8.toArray()))),
+        (.Pbes2Hs512A256Kw, JsonWebKey(SymmetricKey("password".utf8.toArray()))),
+    ]
+    let few = JoseHeader(members: [member("p2c", integer(1000))])
+    for (algorithm, key) in keys {
+        expect(JweAlgorithm.named(algorithm.name) == algorithm)
+        for encryption in allEncryptions {
+            expect(JweEncryption.named(encryption.name) == encryption)
+            let jwe = try JsonWebEncryption.encrypt([1, 2, 3], for: key.publicJwk ?? key, algorithm: algorithm, encryption: encryption, header: few)
+            let read = try JsonWebEncryption.parse(compact: try jwe.compact())
+            expect(try read.decrypt(with: key, algorithms: [algorithm], encryptions: [encryption]) == [1, 2, 3], "\(algorithm.name) \(encryption.name)")
+        }
+    }
+
+    for encryption in allEncryptions {
+        let key = JsonWebKey(.random(byteCount: encryption.keyByteCount))
+        let jwe = try JsonWebEncryption.encrypt([4], for: key, algorithm: .Direct, encryption: encryption)
+        expect(try jwe.decrypt(with: key, algorithms: [JweAlgorithm.Direct], encryptions: [encryption]) == [4])
+    }
+}
+
+@test
+fn contentIsCompressedWhenAsked() throws {
+    let key = JsonWebKey(.random(byteCount: 16))
+    let text = U8[>..](repeating: 0x61, count: 1000)
+    let jwe = try JsonWebEncryption.encrypt(text, for: key, algorithm: .A128Kw, encryption: .A128Gcm, compressed: true)
+    expect(jwe.protectedHeader.text("zip") == "DEF" && jwe.ciphertext.count < 100)
+    expect(try jwe.decrypt(with: key, algorithms: [.A128Kw], encryptions: [.A128Gcm]) == text)
+}
+
+@test
+fn additionalDataIsAuthenticated() throws {
+    let key = JsonWebKey(.random(byteCount: 16))
+    let jwe = try JsonWebEncryption.encrypt([1], for: key, algorithm: .A128Kw, encryption: .A128CbcHs256, additionalData: [9, 9])
+    expectThrows(saying: "a JWE in compact form has one recipient, a protected header alone and no additional data") { _ = try jwe.compact() }
+    let json = try jwe.json(flattened: true)
+    expect(try JsonWebEncryption.parse(json: json).decrypt(with: key, algorithms: [.A128Kw], encryptions: [.A128CbcHs256]) == [1])
+    let changed = json.replacing("\"aad\":\"CQk\"", with: "\"aad\":\"CQg\"")
+    expect(changed != json)
+    expectThrows(JoseError.DecryptionFailed) { _ = try JsonWebEncryption.parse(json: changed).decrypt(with: key, algorithms: [.A128Kw], encryptions: [.A128CbcHs256]) }
+}
+
+@test
+fn anAlgorithmOrEncryptionNotAllowedIsRefused() throws {
+    let one = cookbook("5.8")
+    let jwe = try JsonWebEncryption.parse(compact: one.compact!)
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "A128KW")) { _ = try jwe.decrypt(with: keysOf(one), algorithms: [.A256Kw], encryptions: allEncryptions) }
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "A128GCM")) { _ = try jwe.decrypt(with: keysOf(one), algorithms: allAlgorithms, encryptions: [.A256Gcm]) }
+}
+
+@test
+fn anotherKeyDecryptsNothing() throws {
+    let one = cookbook("5.8")
+    let jwe = try JsonWebEncryption.parse(compact: one.compact!)
+    let other = JsonWebKey(.random(byteCount: 16))
+    expectThrows(JoseError.DecryptionFailed) { _ = try jwe.decrypt(with: other, algorithms: allAlgorithms, encryptions: allEncryptions) }
+    expectThrows(JoseError.UnsuitableKey(reason: "a key of 32 bytes for A128KW, which takes 16")) {
+        _ = try jwe.decrypt(with: JsonWebKey(.random(byteCount: 32)), algorithms: allAlgorithms, encryptions: allEncryptions)
+    }
+
+    expectThrows(JoseError.UnsuitableKey(reason: "no key of id '81b20965-8332-43d9-a468-82160ad91ac8'")) {
+        _ = try jwe.decrypt(with: JsonWebKeySet([other]), algorithms: allAlgorithms, encryptions: allEncryptions)
+    }
+}
+
+@test
+fn aCiphertextOrTagChangedIsRefused() throws {
+    for one in [cookbook("5.1"), cookbook("5.2"), cookbook("5.5"), cookbook("5.6")] {
+        let parts = one.compact!.split(separator: '.')
+        for i in 3...4 {
+            var changed = parts
+            changed[i] = "AAAA" + changed[i]
+            let jwe = try JsonWebEncryption.parse(compact: changed.joined(separator: "."))
+            expectThrows(JoseError.DecryptionFailed, one.section) { _ = try jwe.decrypt(with: keysOf(one), algorithms: allAlgorithms, encryptions: allEncryptions) }
+        }
+    }
+}
+
+@test
+fn keysThatTheAlgorithmDoesNotTakeAreRefused() throws {
+    let secret = JsonWebKey(.random(byteCount: 16))
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    expectThrows(JoseError.UnsuitableKey(reason: "a secret key is not one ECDH-ES takes")) {
+        _ = try JsonWebEncryption.encrypt([1], for: secret, algorithm: .EcdhEs, encryption: .A128Gcm)
+    }
+
+    expectThrows(JoseError.UnsuitableKey(reason: "a public key \(ec.publicKey!.debugDescription()) is not one A128KW takes")) {
+        _ = try JsonWebEncryption.encrypt([1], for: ec.publicJwk!, algorithm: .A128Kw, encryption: .A128Gcm)
+    }
+
+    expectThrows(JoseError.UnsuitableKey(reason: "a key of 16 bytes for A256GCM, which takes 32")) {
+        _ = try JsonWebEncryption.encrypt([1], for: secret, algorithm: .Direct, encryption: .A256Gcm)
+    }
+
+    let ed = JsonWebKey(Ed25519PrivateKey.generate().anyKey)
+    expectThrows(JoseError.self) { _ = try JsonWebEncryption.encrypt([1], for: ed, algorithm: .EcdhEs, encryption: .A128Gcm) }
+    var signing = secret
+    signing.use = "sig"
+    expectThrows(JoseError.UnsuitableKey(reason: "a key whose use is 'sig', not 'enc'")) {
+        _ = try JsonWebEncryption.encrypt([1], for: signing, algorithm: .A128Kw, encryption: .A128Gcm)
+    }
+
+    // A public key cannot decrypt, and a key of another curve agrees nothing.
+    let jwe = try JsonWebEncryption.encrypt([1], for: ec.publicJwk!, algorithm: .EcdhEs, encryption: .A128Gcm)
+    expectThrows(JoseError.self) { _ = try jwe.decrypt(with: ec.publicJwk!, algorithms: [.EcdhEs], encryptions: [.A128Gcm]) }
+    expectThrows(JoseError.self) { _ = try jwe.decrypt(with: JsonWebKey(EcdsaPrivateKey<P384>.generate().anyKey), algorithms: [.EcdhEs], encryptions: [.A128Gcm]) }
+}
+
+// RFC 8725 §3.6: a sender may ask for any number of PBES2 iterations.
+@test
+fn tooManyIterationsAreRefused() throws {
+    let password = JsonWebKey(SymmetricKey("password".utf8.toArray()))
+    let jwe = try JsonWebEncryption.encrypt([1], for: password, algorithm: .Pbes2Hs256A128Kw, encryption: .A128Gcm, header: JoseHeader(members: [member("p2c", integer(1000))]))
+    expect(jwe.protectedHeader["p2c"] != none && jwe.protectedHeader["p2s"] != none)
+    var members = jwe.protectedHeader.members
+    members = members.map({ $0.key == "p2c" ? member("p2c", integer(2000000)) : $0 })
+    let parts = try jwe.compact().split(separator: '.')
+    let forged = Base64UrlText.of(JoseHeader(members: members).json) + "." + parts[1] + "." + parts[2] + "." + parts[3] + "." + parts[4]
+    expectThrows(saying: "a JWE of 2000000 PBES2 iterations, more than 1000000") {
+        _ = try JsonWebEncryption.parse(compact: forged).decrypt(with: password, algorithms: [.Pbes2Hs256A128Kw], encryptions: [.A128Gcm])
+    }
+
+    expectThrows(saying: "a JWE of 10 PBES2 iterations, fewer than 1000") {
+        _ = try JsonWebEncryption.encrypt([1], for: password, algorithm: .Pbes2Hs256A128Kw, encryption: .A128Gcm, header: JoseHeader(members: [member("p2c", integer(10))]))
+    }
+}
+
+@test(arguments: [
+    ("a.b.c.d", "a JWE in compact form has five parts, not 4"),
+    ("e30....", "a JWE without 'alg' and 'enc'"),
+    ("!....", "the protected header of a JWE is not Base64url"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0.!...", "the encrypted key of a JWE is not Base64url"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0..!..", "the IV of a JWE is not Base64url"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0...!.", "the ciphertext of a JWE is not Base64url"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0....!", "the tag of a JWE is not Base64url"),
+    ("eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIiwiY3JpdCI6WyJ4Il19....", "a critical header member the library does not understand: 'x'"),
+])
+fn malformedCompactFormsAreRefused(_ text: String, _ reason: String) {
+    expectThrows(saying: reason) { _ = try JsonWebEncryption.parse(compact: text) }
+}
+
+@test(arguments: [
+    (#"{"recipients":[],"ciphertext":""}"#, "a JWE without recipients"),
+    (#"{"recipients":[{}],"encrypted_key":"","ciphertext":""}"#, "a JWE in both JSON forms"),
+    (#"{"header":{"alg":"dir","enc":"A128GCM"}}"#, "a JWE without 'ciphertext'"),
+    (#"{"header":1,"ciphertext":""}"#, "'header' of a JWE recipient is not a JSON object"),
+    (#"{"unprotected":[],"header":{"alg":"dir","enc":"A128GCM"},"ciphertext":""}"#, "'unprotected' of a JWE is not a JSON object"),
+    (#"{"unprotected":{"crit":["x"]},"header":{"alg":"dir","enc":"A128GCM"},"ciphertext":""}"#, "'crit' is in a JWE's unprotected header"),
+    (#"{"header":{"alg":"dir","enc":"A128GCM","crit":["x"]},"ciphertext":""}"#, "'crit' is in a JWE's unprotected header"),
+    (#"{"header":{"alg":"dir","enc":"A128GCM","zip":"DEF"},"ciphertext":""}"#, "'zip' is in a JWE's unprotected header"),
+    (#"{"unprotected":{"alg":"dir"},"header":{"alg":"dir","enc":"A128GCM"},"ciphertext":""}"#, "a JWE has 'alg' in both its headers"),
+])
+fn malformedJsonFormsAreRefused(_ text: String, _ reason: String) {
+    expectThrows(saying: reason) { _ = try JsonWebEncryption.parse(json: text) }
+}
+
+@test
+fn formsThatCannotHoldTheJweAreRefused() throws {
+    let several = try JsonWebEncryption.parse(json: cookbook("5.13").json)
+    expect(several.recipients.count == 3)
+    expectThrows(saying: "a JWE in compact form has one recipient, a protected header alone and no additional data") { _ = try several.compact() }
+    expectThrows(saying: "a JWE in the flattened JSON form has one recipient, not 3") { _ = try several.json(flattened: true) }
+    expect(try several.header(of: several.recipients[0]).algorithm == "RSA1_5")
+    expect(try several.header(of: several.recipients[1]).algorithm == "ECDH-ES+A256KW")
+}
+
+@test
+fn whatTheLibraryHasNotIsRefused() throws {
+    let header = Base64UrlText.of(#"{"alg":"ECDH-1PU","enc":"A128GCM"}"#)
+    let other = try JsonWebEncryption.parse(compact: header + ".AA.AA.AA.AA")
+    let key = JsonWebKey(.random(byteCount: 16))
+    expectThrows(saying: "a JWE algorithm the library does not have: 'ECDH-1PU'") { _ = try other.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) }
+    let enc = try JsonWebEncryption.parse(compact: Base64UrlText.of(#"{"alg":"dir","enc":"A128CTR"}"#) + "....")
+    expectThrows(saying: "a JWE encryption the library does not have: 'A128CTR'") { _ = try enc.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) }
+    expectThrows(saying: "a header that names another algorithm than A128KW with A128GCM") {
+        _ = try JsonWebEncryption.encrypt([1], for: key, algorithm: .A128Kw, encryption: .A128Gcm, header: JoseHeader(encryption: "A256GCM"))
+    }
+}
+
+@test
+fn headerMembersTheAlgorithmNeedsMustBeThere() throws {
+    let key = JsonWebKey(.random(byteCount: 16))
+    for (name, reason) in [("A128GCMKW", "a JWE by A128GCMKW without 'iv' and 'tag'"), ("PBES2-HS256+A128KW", "a JWE by PBES2-HS256+A128KW without 'p2s' and 'p2c'"), ("ECDH-ES", "a JWE by ECDH-ES without 'epk'")] {
+        let jwe = try JsonWebEncryption.parse(compact: Base64UrlText.of("{\"alg\":\"\(name)\",\"enc\":\"A128GCM\"}") + ".AAAA.AA.AA.AA")
+        let used = name == "ECDH-ES" ? JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey) : key
+        expectThrows(saying: reason) { _ = try jwe.decrypt(with: used, algorithms: allAlgorithms, encryptions: allEncryptions) }
+    }
+
+    let direct = try JsonWebEncryption.parse(compact: Base64UrlText.of(#"{"alg":"dir","enc":"A128GCM"}"#) + ".AAAA.AA.AA.AA")
+    expectThrows(saying: "a JWE by 'dir' with an encrypted key") { _ = try direct.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) }
+    let zipped = try JsonWebEncryption.parse(compact: Base64UrlText.of(#"{"alg":"dir","enc":"A128GCM","zip":"LZW"}"#) + "....")
+    expectThrows(JoseError.DecryptionFailed) { _ = try zipped.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) }
+}
+
+// RFC 7516 §11.5, RFC 8725 §2.1: of RSA1_5, a content key that is no key
+// says no more than another key's: both are a content that does not open.
+// Of OAEP, a padding that is wrong is refused as such.
+@test
+fn anRsaKeyThatIsNotTheOneDecryptsNothing() throws {
+    let other = JsonWebKey(RsaPrivateKey.generate(bits: 2048).anyKey)
+    for section in ["5.1", "5.2"] {
+        let one = cookbook(section)
+        let jwe = try JsonWebEncryption.parse(compact: one.compact!)
+        var key = other
+        key.algorithm = try jwe.header(of: jwe.recipients[0]).algorithm
+        expectThrows(JoseError.DecryptionFailed, section) { _ = try jwe.decrypt(with: key, algorithms: allAlgorithms, encryptions: allEncryptions) }
+
+        // An encrypted key changed, or not as long as the modulus.
+        let parts = one.compact!.split(separator: '.')
+        for encryptedKey in ["AAAA" + String(parts[1].dropFirst(4)), "AAAA", ""] {
+            var changed = parts
+            changed[1] = encryptedKey
+            let read = try JsonWebEncryption.parse(compact: changed.joined(separator: "."))
+            expectThrows(JoseError.DecryptionFailed, section) { _ = try read.decrypt(with: keysOf(one), algorithms: allAlgorithms, encryptions: allEncryptions) }
+        }
+    }
+
+    // Of RSA1_5, a content key of another length is no key either.
+    let rsa = rsaKey()
+    let short = try rsaPublic(rsa).encrypt([1, 2, 3], padding: .Pkcs1)
+    let jwe = try JsonWebEncryption.encrypt([1], for: rsa, algorithm: .Rsa1_5, encryption: .A128Gcm)
+    let parts = try jwe.compact().split(separator: '.')
+    let forged = [parts[0], Base64UrlText.bytes(short), parts[2], parts[3], parts[4]].joined(separator: ".")
+    expectThrows(JoseError.DecryptionFailed) { _ = try JsonWebEncryption.parse(compact: forged).decrypt(with: rsa, algorithms: [.Rsa1_5], encryptions: [.A128Gcm]) }
+    let oaep = try JsonWebEncryption.encrypt([1], for: rsa, algorithm: .RsaOaep, encryption: .A128Gcm)
+    let oaepParts = try oaep.compact().split(separator: '.')
+    let shortOaep = try rsaPublic(rsa).encrypt([1, 2, 3], padding: .Oaep(.Sha1))
+    let forgedOaep = [oaepParts[0], Base64UrlText.bytes(shortOaep), oaepParts[2], oaepParts[3], oaepParts[4]].joined(separator: ".")
+    expectThrows(JoseError.DecryptionFailed) { _ = try JsonWebEncryption.parse(compact: forgedOaep).decrypt(with: rsa, algorithms: [.RsaOaep], encryptions: [.A128Gcm]) }
+}
+
+@test
+fn rsaKeysThatTheAlgorithmDoesNotTakeAreRefused() throws {
+    let rsa = rsaKey()
+    let jwe = try JsonWebEncryption.encrypt([1], for: rsa.publicJwk!, algorithm: .RsaOaep256, encryption: .A256Gcm)
+    expect(jwe.recipients[0].encryptedKey.count == 256)
+    expectThrows(JoseError.UnsuitableKey(reason: "a public key PublicKey.Rsa(2048 bits) is not one RSA-OAEP-256 takes")) {
+        _ = try jwe.decrypt(with: rsa.publicJwk!, algorithms: [.RsaOaep256], encryptions: [.A256Gcm])
+    }
+
+    expectThrows(JoseError.UnsuitableKey(reason: "a secret key is not one RSA-OAEP takes")) {
+        _ = try JsonWebEncryption.encrypt([1], for: JsonWebKey(.random(byteCount: 16)), algorithm: .RsaOaep, encryption: .A128Gcm)
+    }
+
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    expectThrows(JoseError.self) { _ = try JsonWebEncryption.encrypt([1], for: ec, algorithm: .Rsa1_5, encryption: .A128Gcm) }
+    expectThrows(JoseError.self) { _ = try jwe.decrypt(with: ec, algorithms: [.RsaOaep256], encryptions: [.A256Gcm]) }
+
+    // RFC 7518 §4.2: 2048 bits, at least. The library makes no smaller
+    // key, but one may be read.
+    var modulus: U8[>..] = [0xC1]
+    modulus.append(contentsOf: U8[>..](repeating: 0x35, count: 126))
+    modulus.append(0x01)
+    let small = JsonWebKey(PublicKey.Rsa(try RsaPublicKey(modulus: modulus, exponent: 65537)))
+    expectThrows(JoseError.UnsuitableKey(reason: "an RSA key of 1024 bits for RSA-OAEP, which takes 2048 at least")) {
+        _ = try JsonWebEncryption.encrypt([1], for: small, algorithm: .RsaOaep, encryption: .A128Gcm)
+    }
+
+    // RSA-OAEP-512 pads with 130 bytes: of a 2048-bit key, a content key of
+    // 64 bytes (A256CBC-HS512) still fits.
+    let big = try JsonWebEncryption.encrypt([1], for: rsa, algorithm: .RsaOaep512, encryption: .A256CbcHs512)
+    expect(try big.decrypt(with: rsa, algorithms: [.RsaOaep512], encryptions: [.A256CbcHs512]) == [1])
+}

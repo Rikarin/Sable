@@ -492,6 +492,12 @@ static int unix_datagram_send(const char *name, size_t name_length, const void *
 // a NET_ERROR_ in 'code'. It may wait, for as long as the system does.
 static int host_resolve(const char *host, int family, PlatformAddress **addresses, int *code);
 
+// The name the system has for an IP address (reverse DNS, its hosts file
+// first), in memory the caller frees, with no zero byte after it: its
+// length, or -1 with a NET_ERROR_ in 'code', NET_ERROR_NOT_FOUND where the
+// address has no name. It may wait, for as long as the system does.
+static int host_name_of(const PlatformAddress *address, char **name, int *code);
+
 enum {
     NET_INTERFACE_UP = 1,
     NET_INTERFACE_RUNNING = 2,
@@ -693,9 +699,9 @@ static bool file_metadata(PlatformFile file, FileMetadata *metadata, FileError *
 // shared or exclusive, and with FILE_LOCK_WAIT waiting while another holds
 // one in the way. 1 done; 0 another's lock in the way, without waiting;
 // -1 failing. A lock is the handle's (an open file description's) where
-// the system has OFD locks (Linux) and on Windows (LockFileEx); elsewhere
-// on POSIX a lock on the whole file is flock's, the handle's, and one on a
-// range fcntl's, the process's. Unsupported on WASI.
+// the system has OFD locks (Linux, macOS, iOS) and on Windows (LockFileEx);
+// elsewhere on POSIX a lock on the whole file is flock's, the handle's, and
+// one on a range fcntl's, the process's. Unsupported on WASI.
 enum { FILE_LOCK_NONE = 0, FILE_LOCK_SHARED = 1, FILE_LOCK_EXCLUSIVE = 2, FILE_LOCK_WAIT = 4 };
 static int file_lock(PlatformFile file, int64_t start, int64_t length, int how, FileError *error);
 static bool file_close(PlatformFile file, FileError *error);

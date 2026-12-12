@@ -118,6 +118,62 @@ struct Sponge: Sendable {
         }
     }
 
+    /// The output of one run of bytes and then another, as many bytes as
+    /// 'digest' has and no more than a block's, written into it: the state
+    /// in the thread's work memory, zeroed after, and nothing allocated.
+    static fn hash(_ first: U8[:], _ second: U8[:], rate: Int, suffix: U8, into digest: inout U8[:]) {
+        let work = WorkMemory(count: 200 + rate)
+        defer {
+            work.done()
+        }
+
+        let state = work.address
+        let block = state + 200
+        unsafe {
+            let buffered = Sponge.absorb(state, second, rate: rate, buffered: Sponge.absorb(state, first, rate: rate, buffered: 0))
+            Native.zero(block &+ buffered, rate - buffered)
+            store8(suffix, block &+ buffered)
+            let last = RawPtr<U8>(address: block).load(at: rate - 1)
+            store8(last | 0x80, block &+ rate &- 1)
+            Sponge.absorbBlock(state, rate: rate)
+            NativeMemory.copy(from: RawPtr<U8>(address: state), to: &digest, at: 0, byteCount: digest.count)
+        }
+    }
+
+    /// The bytes absorbed into the state at an address, after so many
+    /// buffered in its block: how many are buffered after them.
+    unsafe static fn absorb(_ state: Int, _ bytes: U8[:], rate: Int, buffered: Int) -> Int {
+        let block = state + 200
+        var at = 0
+        var held = buffered
+        if held > 0 {
+            at = rate - held < bytes.count ? rate - held : bytes.count
+            store(bytes[..<at], at: block &+ held)
+            held += at
+            if held < rate {
+                return held
+            }
+
+            Sponge.absorbBlock(state, rate: rate)
+            held = 0
+        }
+
+        let whole = (bytes.count - at) / rate * rate
+        if whole > 0 && !Native.blocks(Native.keccak(rate: rate), state, bytes[at..<at + whole]) {
+            let end = at + whole
+            while at < end {
+                store(bytes[at..<at + rate], at: block)
+                absorbKeccak(state, rate: rate)
+                at += rate
+            }
+        } else {
+            at += whole
+        }
+
+        store(bytes[at...], at: block)
+        return bytes.count - at
+    }
+
     /// The first 'count' bytes of the output of the bytes, no more than a
     /// block's, at once: the state in the thread's work memory, zeroed
     /// after, and no sponge or memory of its own.

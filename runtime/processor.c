@@ -3,7 +3,7 @@
 // it is called; the portable code runs everywhere else and does the same.
 
 enum {
-    PROCESSOR_AVX2 = 1,     // AVX2, BMI1, BMI2 and POPCNT, and a system that keeps the registers
+    PROCESSOR_AVX2 = 1,     // AVX2, BMI1, BMI2, POPCNT, FMA and F16C, and a system that keeps the registers
     PROCESSOR_AVX512 = 2,   // those, and AVX-512's F, VL, BW and DQ, and its registers kept as well
     PROCESSOR_ASKED = 128,
 };
@@ -19,8 +19,9 @@ enum {
 
 static int processor_features(void) {
     unsigned int a, b, c, d;
-    // OSXSAVE, AVX and POPCNT; then that the system saves the upper halves.
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 27 & 1) || !(c >> 28 & 1) || !(c >> 23 & 1)) {
+    // OSXSAVE, AVX, POPCNT, FMA and F16C (every processor with AVX2 but a
+    // few has the last two); then that the system saves the upper halves.
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 27 & 1) || !(c >> 28 & 1) || !(c >> 23 & 1) || !(c >> 12 & 1) || !(c >> 29 & 1)) {
         return 0;
     }
 

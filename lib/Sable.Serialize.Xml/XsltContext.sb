@@ -1,0 +1,1387 @@
+module Sable.Serialize.Xml
+
+// Running a compiled stylesheet (XsltStylesheet.sb) over a document: the
+// templates chosen for each node (§5), the instructions they hold (§7 and
+// on), XSLT's functions (§12), and the result tree they make, its nodes
+// those of an XmlDocument fragment.
+
+final class XsltContext {
+    let sheet: XsltStylesheet
+    let resolver: (String) -> XmlDocument?
+    let parameters: [String: XPathValue]
+
+    // The local variables in scope, innermost last, and where those of the
+    // template being run begin.
+    var names: String[>..] = []
+    var values: XPathValue[>..] = []
+    var base: Int = 0
+
+    var globals: [String: XPathValue] = [:]
+    var evaluating: String[>..] = []
+
+    // The current node (§1), the template rule being run and its mode, and
+    // the instruction whose expression is evaluated.
+    var current: XPathNode
+    var rule: XsltTemplate? = none
+    var mode: String? = none
+    var scope: [String: String] = [:]
+    var moduleUri: String = ""
+
+    // The parameters an xsl:call-template or xsl:apply-templates passes.
+    var passed: [String: XPathValue] = [:]
+
+    // The result tree: its root, and the elements open in it.
+    var fragment: XmlDocument = XmlDocument(fragment: true)
+    var stack: XmlElement[>..] = []
+
+    // The trees seen, by their roots, and their URIs.
+    var trees: XPathNode[>..] = []
+    var uris: String[>..] = []
+
+    // Of each pattern and tree, the nodes it matches, by their keys.
+    var matched: [String: [String: Bool]] = [:]
+
+    // Of each key and tree, its nodes by value.
+    var keyed: [String: [String: XPathNode[>..]]] = [:]
+    var documents: [String: XPathNode] = [:]
+    var messages: String[>..] = []
+    var depth: Int = 0
+    var evaluator: XPathEvaluator? = none
+
+    init(_ sheet: XsltStylesheet, _ resolver: @escaping (String) -> XmlDocument?, _ parameters: [String: XPathValue]) {
+        self.sheet = sheet
+        self.resolver = resolver
+        self.parameters = parameters
+        current = XPathNode(XmlDocument(fragment: true))
+    }
+
+    fn run(_ document: XmlDocument, _ uri: String) throws(XsltError) -> XmlDocument {
+        evaluator = XPathEvaluator([:], host: self)
+        let source = XPathNode(stripped(document))
+        _ = tree(source, uri)
+        current = source
+        moduleUri = sheet.base
+        for name in sheet.globalOrder {
+            do {
+                _ = try global(name, 0)
+            } catch {
+                throw XsltError(error.reason)
+            }
+        }
+
+        try applyTemplates([source], none, [:])
+        return fragment
+    }
+
+    // ---- Trees -----------------------------------------------------------
+
+    // The tree's index, the tree added if it is new.
+    fn tree(_ node: XPathNode, _ uri: String = "") -> Int {
+        for i in 0..<trees.count {
+            if trees[i].sameTree(node) {
+                return i
+            }
+        }
+
+        trees.append(xpathRoot(node))
+        uris.append(uri)
+        return trees.count - 1
+    }
+
+    // The document, its white space stripped as xsl:strip-space says
+    // (§3.4): a copy, where there is any to strip.
+    fn stripped(_ document: XmlDocument) -> XmlDocument {
+        if sheet.spaceRules.isEmpty {
+            return document
+        }
+
+        let copy = XmlDocument()
+        copy.documentType = document.documentType
+        copy.idAttributes = document.idAttributes
+        for child in document.children {
+            copy.append(xsltClone(child, self, false))
+        }
+
+        return copy
+    }
+
+    // Whether whitespace-only text in the element is stripped.
+    fn strips(_ element: XmlElement) -> Bool {
+        var best: XsltSpaceRule? = none
+        for rule in sheet.spaceRules {
+            if let namespace = rule.namespace {
+                if namespace != element.namespace {
+                    continue
+                }
+            }
+
+            if let local = rule.local {
+                if local != element.localName {
+                    continue
+                }
+            }
+
+            if let chosen = best {
+                if rule.precedence < chosen.precedence || rule.precedence == chosen.precedence && rule.priority < chosen.priority {
+                    continue
+                }
+            }
+
+            best = rule
+        }
+
+        return best?.strip ?? false
+    }
+
+    // A key for the node, unique in its tree.
+    fn key(_ node: XPathNode) -> String {
+        var made = "\(node.kind == .Text ? "t" : node.kind == .Namespace ? "n" : "")"
+        for i in node.path {
+            made += "\(i)."
+        }
+
+        return made
+    }
+
+    // Whether the node matches the pattern's alternative of that id.
+    fn matches(_ pattern: XPathExpression, _ id: Int, _ node: XPathNode) throws(XPathError) -> Bool {
+        let index = tree(node)
+        let slot = "\(id)#\(index)"
+        if matched[slot] == none {
+            var set: [String: Bool] = [:]
+            let saved = current
+            current = trees[index]
+            let value = try evaluator!.evaluate(pattern, trees[index], 1, 1)
+            current = saved
+            for each in value.nodes ?? [] {
+                set[key(each)] = true
+            }
+
+            matched[slot] = set
+        }
+
+        return matched[slot]![key(node)] ?? false
+    }
+
+    fn matches(_ pattern: XsltPattern, _ node: XPathNode) throws(XPathError) -> Bool {
+        for i in 0..<pattern.alternatives.count {
+            if try matches(pattern.alternatives[i], pattern.ids[i], node) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // ---- Evaluating ------------------------------------------------------
+
+    fn evaluate(_ expression: XPathExpression, _ node: XPathNode, _ position: Int, _ size: Int, _ at: XsltInstruction) throws(XsltError) -> XPathValue {
+        let savedScope = scope
+        let savedModule = moduleUri
+        scope = at.scope
+        moduleUri = at.base
+        do {
+            let value = try evaluator!.evaluate(expression, node, position, size)
+            scope = savedScope
+            moduleUri = savedModule
+            return value
+        } catch {
+            scope = savedScope
+            moduleUri = savedModule
+            throw XsltError(error.reason.hasPrefix("\(at.at): ") ? error.reason : "\(at.at): \(error.reason)")
+        }
+    }
+
+    fn string(_ avt: XsltAvt, _ node: XPathNode, _ position: Int, _ size: Int, _ at: XsltInstruction) throws(XsltError) -> String {
+        var made = ""
+        for part in avt.parts {
+            match part {
+                case .Literal(let text)          => made += text
+                case .Expression(let expression) => made += try evaluate(expression, node, position, size, at).string
+            }
+        }
+
+        return made
+    }
+
+    // What XPath's $name is: a local variable, or a global one.
+    fn variable(_ name: String, _ offset: Int) throws(XPathError) -> XPathValue {
+        var i = names.count - 1
+        while i >= base {
+            if names[i] == name {
+                return values[i]
+            }
+
+            i -= 1
+        }
+
+        return try global(name, offset)
+    }
+
+    fn global(_ name: String, _ offset: Int) throws(XPathError) -> XPathValue {
+        if let value = globals[name] {
+            return value
+        }
+
+        guard let made = sheet.globals[name] else {
+            throw XPathError(offset: offset, reason: "no variable $\(name)")
+        }
+
+        if evaluating.contains(name) {
+            throw XPathError(offset: offset, reason: "the variable $\(name) is defined by itself")
+        }
+
+        evaluating.append(name)
+        let savedBase = base
+        let savedCurrent = current
+        let savedPassed = passed
+        base = names.count
+        current = trees[0]
+        passed = [:]
+        var value: XPathValue = .Text("")
+        if made.instruction.kind == .Param && parameters[name] != none {
+            value = parameters[name]!
+        } else {
+            do {
+                value = try bound(made.instruction, trees[0], 1, 1)
+            } catch {
+                base = savedBase
+                current = savedCurrent
+                passed = savedPassed
+                evaluating.removeLast()
+                throw XPathError(offset: offset, reason: error.reason)
+            }
+        }
+
+        base = savedBase
+        current = savedCurrent
+        passed = savedPassed
+        evaluating.removeLast()
+        globals[name] = value
+        return value
+    }
+
+    // The value of a variable or parameter: its select's, its content's
+    // as a result tree fragment, or "".
+    fn bound(_ instruction: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XPathValue {
+        if let select = instruction.select {
+            return try evaluate(select, node, position, size, instruction)
+        }
+
+        if instruction.children.isEmpty {
+            return .Text("")
+        }
+
+        return .Nodes([XPathNode(try made(instruction.children, node, position, size))])
+    }
+
+    // The result tree fragment the instructions make.
+    fn made(_ body: XsltInstruction[>..], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> XmlDocument {
+        let savedFragment = fragment
+        let savedStack = stack
+        fragment = XmlDocument(fragment: true)
+        stack = []
+        do {
+            try run(body, node, position, size)
+        } catch {
+            fragment = savedFragment
+            stack = savedStack
+            throw error
+        }
+
+        let made = fragment
+        fragment = savedFragment
+        stack = savedStack
+        return made
+    }
+
+    // The text the instructions make: of their text nodes (§7.3).
+    fn text(_ body: XsltInstruction[>..], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> String {
+        let made = try made(body, node, position, size)
+        var text = ""
+        for child in made.children {
+            match child {
+                case .Text(let each)  => text += each
+                case .CData(let each) => text += each
+                default               => { }
+            }
+        }
+
+        return text
+    }
+
+    // ---- Templates (§5) --------------------------------------------------
+
+    fn applyTemplates(_ nodes: XPathNode[>..], _ mode: String?, _ params: [String: XPathValue]) throws(XsltError) {
+        var i = 0
+        for node in nodes {
+            i += 1
+            try applyTemplate(node, mode, i, nodes.count, params, none)
+        }
+    }
+
+    // Runs the template rule for the node: of the highest precedence and
+    // priority, the last of those; or, with `imports`, one of a stylesheet
+    // the template imports.
+    fn applyTemplate(_ node: XPathNode, _ mode: String?, _ position: Int, _ size: Int, _ params: [String: XPathValue], _ imports: XsltTemplate?) throws(XsltError) {
+        var found: XsltTemplate? = none
+        for each in sheet.rules {
+            if each.template.mode != mode {
+                continue
+            }
+
+            if let imports = imports {
+                if each.template.precedence >= imports.precedence || each.template.precedence < imports.importMin {
+                    continue
+                }
+            }
+
+            var holds = false
+            do {
+                holds = try matches(each.pattern, each.index, node)
+            } catch {
+                throw XsltError("xsl:template: \(error.reason)")
+            }
+
+            if holds {
+                found = each.template
+                break
+            }
+        }
+
+        guard let template = found else {
+            try builtIn(node, mode, params)
+            return
+        }
+
+        depth += 1
+        if depth > 250 {
+            throw XsltError("xsl:template: templates nested too deep")
+        }
+
+        let savedRule = rule
+        let savedMode = self.mode
+        let savedCurrent = current
+        let savedBase = base
+        let savedPassed = passed
+        rule = template
+        self.mode = mode
+        current = node
+        base = names.count
+        passed = params
+        defer {
+            rule = savedRule
+            self.mode = savedMode
+            current = savedCurrent
+            names.removeLast(names.count - base)
+            values.removeLast(values.count - base)
+            base = savedBase
+            passed = savedPassed
+            depth -= 1
+        }
+
+        try run(template.body, node, position, size)
+    }
+
+    // The built-in template rules (§5.8).
+    fn builtIn(_ node: XPathNode, _ mode: String?, _ params: [String: XPathValue]) throws(XsltError) {
+        match node.kind {
+            case .Root, .Element => {
+                let savedCurrent = current
+                defer {
+                    current = savedCurrent
+                }
+
+                try applyTemplates(node.children, mode, params)
+            }
+            case .Text, .Attribute => addText(node.value, false)
+            default                => { }
+        }
+    }
+
+    // ---- Instructions (§7) -----------------------------------------------
+
+    fn run(_ body: XsltInstruction[>..], _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        let mark = names.count
+        defer {
+            names.removeLast(names.count - mark)
+            values.removeLast(values.count - mark)
+        }
+
+        for each in body {
+            try execute(each, node, position, size)
+        }
+    }
+
+    fn execute(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) {
+        match at.kind {
+            case .Text => addText(at.text, at.flag)
+            case .Literal => {
+                let (lead, namespace) = aliased(xmlPrefix(at.text), at.uri)
+                let element = XmlElement(lead.isEmpty ? xmlLocalName(at.text) : "\(lead):\(xmlLocalName(at.text))", namespace: namespace)
+                for (each, bound) in at.namespaces {
+                    let (p, n) = aliased(each, bound)
+                    if p != lead || n == namespace {
+                        addNamespace(element, p, n)
+                    }
+                }
+
+                addNode(.Element(element))
+                stack.append(element)
+                defer {
+                    stack.removeLast()
+                }
+
+                try useAttributeSets(at.attributeSets, node, position, size, [])
+                for attribute in at.attributes {
+                    let value = try string(attribute.value, node, position, size, at)
+                    var name = attribute.name
+                    var space = attribute.namespace
+                    if !space.isEmpty {
+                        let (p, n) = aliased(xmlPrefix(name), space)
+                        name = p.isEmpty ? xmlLocalName(name) : "\(p):\(xmlLocalName(name))"
+                        space = n
+                    }
+
+                    addAttribute(name, space, value)
+                }
+
+                try run(at.children, node, position, size)
+            }
+            case .ApplyTemplates => {
+                var nodes: XPathNode[>..] = []
+                if let select = at.select {
+                    guard let all = try evaluate(select, node, position, size, at).nodes else {
+                        throw XsltError("\(at.at): the select gives no nodes")
+                    }
+
+                    nodes = all
+                } else {
+                    nodes = node.children
+                }
+
+                let params = try parameters(at, node, position, size)
+                nodes = try sorted(nodes, at)
+                try applyTemplates(nodes, at.mode, params)
+            }
+            case .CallTemplate => {
+                guard let template = sheet.named[at.text] else {
+                    throw XsltError("\(at.at): no template is named \(at.text)")
+                }
+
+                let params = try parameters(at, node, position, size)
+                depth += 1
+                if depth > 250 {
+                    throw XsltError("\(at.at): templates nested too deep")
+                }
+
+                let savedBase = base
+                let savedPassed = passed
+                base = names.count
+                passed = params
+                defer {
+                    names.removeLast(names.count - base)
+                    values.removeLast(values.count - base)
+                    base = savedBase
+                    passed = savedPassed
+                    depth -= 1
+                }
+
+                try run(template.body, node, position, size)
+            }
+            case .ApplyImports => {
+                guard let template = rule else {
+                    throw XsltError("\(at.at): no template rule is being run")
+                }
+
+                try applyTemplate(node, mode, position, size, [:], template)
+            }
+            case .ForEach => {
+                guard let all = try evaluate(at.select!, node, position, size, at).nodes else {
+                    throw XsltError("\(at.at): the select gives no nodes")
+                }
+
+                let nodes = try sorted(all, at)
+                let savedCurrent = current
+                let savedRule = rule
+                rule = none
+                defer {
+                    current = savedCurrent
+                    rule = savedRule
+                }
+
+                var i = 0
+                for each in nodes {
+                    i += 1
+                    current = each
+                    try run(at.children, each, i, nodes.count)
+                }
+            }
+            case .ValueOf => addText(try evaluate(at.select!, node, position, size, at).string, at.flag)
+            case .CopyOf => {
+                let value = try evaluate(at.select!, node, position, size, at)
+                if let nodes = value.nodes {
+                    for each in nodes {
+                        copy(each, true)
+                    }
+                } else {
+                    addText(value.string, false)
+                }
+            }
+            case .Copy => {
+                if node.kind == .Element {
+                    let source = node.element!
+                    let element = XmlElement(source.name, namespace: source.namespace)
+                    for each in node.namespaces() {
+                        if each.name != "xml" {
+                            addNamespace(element, each.name, each.value)
+                        }
+                    }
+
+                    addNode(.Element(element))
+                    stack.append(element)
+                    defer {
+                        stack.removeLast()
+                    }
+
+                    try useAttributeSets(at.attributeSets, node, position, size, [])
+                    try run(at.children, node, position, size)
+                } else if node.kind == .Root {
+                    try useAttributeSets(at.attributeSets, node, position, size, [])
+                    try run(at.children, node, position, size)
+                } else {
+                    copy(node, false)
+                }
+            }
+            case .Element => {
+                let name = try string(at.name!, node, position, size, at)
+                var namespace = ""
+                if !xmlIsName(name, colons: true) || xmlColon(name) == 0 {
+                    // Not a QName: the content alone (§7.1.2).
+                    try run(at.children, node, position, size)
+                    return
+                }
+
+                if let given = at.namespace {
+                    namespace = try string(given, node, position, size, at)
+                } else {
+                    guard let bound = at.scope[xmlPrefix(name)] ?? (xmlPrefix(name).isEmpty ? "" : none) else {
+                        // A prefix with no namespace: the content alone.
+                        try run(at.children, node, position, size)
+                        return
+                    }
+
+                    namespace = bound
+                }
+
+                let element = XmlElement(name, namespace: namespace)
+                addNode(.Element(element))
+                stack.append(element)
+                defer {
+                    stack.removeLast()
+                }
+
+                try useAttributeSets(at.attributeSets, node, position, size, [])
+                try run(at.children, node, position, size)
+            }
+            case .Attribute => {
+                let name = try string(at.name!, node, position, size, at)
+                if !xmlIsName(name, colons: true) || xmlColon(name) == 0 || name == "xmlns" {
+                    return
+                }
+
+                var namespace = ""
+                var written = name
+                if let given = at.namespace {
+                    namespace = try string(given, node, position, size, at)
+                    if namespace.isEmpty {
+                        written = xmlLocalName(name)
+                    } else if xmlPrefix(name).isEmpty || xmlPrefix(name) == "xmlns" {
+                        written = "ns0:\(xmlLocalName(name))"
+                    }
+                } else if !xmlPrefix(name).isEmpty {
+                    guard let bound = at.scope[xmlPrefix(name)] else {
+                        // A prefix with no namespace: no attribute.
+                        return
+                    }
+
+                    namespace = bound
+                }
+
+                if xmlPrefix(name) == "xmlns" && at.namespace == none {
+                    return
+                }
+
+                addAttribute(written, namespace, try text(at.children, node, position, size))
+            }
+            case .Comment => {
+                var text = try text(at.children, node, position, size)
+                text = xsltSeparated(text, 0x2D, 0x2D)
+                if text.hasSuffix("-") {
+                    text += " "
+                }
+
+                addNode(.Comment(text))
+            }
+            case .ProcessingInstruction => {
+                let name = try string(at.name!, node, position, size, at)
+                if !xmlIsName(name, colons: false) || name.lowercased() == "xml" {
+                    return
+                }
+
+                var text = try text(at.children, node, position, size)
+                text = xsltSeparated(text, 0x3F, 0x3E)
+                var start = 0
+                for b in text.utf8 {
+                    if !xmlIsSpace(b) {
+                        break
+                    }
+
+                    start += 1
+                }
+
+                addNode(.ProcessingInstruction(name, xmlSlice(text, start, text.utf8Count)))
+            }
+            case .If => {
+                if try evaluate(at.select!, node, position, size, at).boolean {
+                    try run(at.children, node, position, size)
+                }
+            }
+            case .Choose => {
+                for branch in at.children {
+                    if branch.kind == .Otherwise || try evaluate(branch.select!, node, position, size, branch).boolean {
+                        try run(branch.children, node, position, size)
+                        return
+                    }
+                }
+            }
+            case .Variable, .Param => {
+                var i = names.count - 1
+                while i >= base {
+                    if names[i] == at.text && at.kind == .Variable {
+                        // Shadowing a variable of the same template is an
+                        // error (§11.5); processors take the inner one.
+                        break
+                    }
+
+                    i -= 1
+                }
+
+                var value: XPathValue = .Text("")
+                if at.kind == .Param && passed[at.text] != none {
+                    value = passed[at.text]!
+                } else {
+                    value = try bound(at, node, position, size)
+                }
+
+                names.append(at.text)
+                values.append(value)
+            }
+            case .Number => addText(try number(at, node, position, size), false)
+            case .Message => {
+                let text = try text(at.children, node, position, size)
+                messages.append(text)
+                if at.flag {
+                    throw XsltError("xsl:message: \(text)")
+                }
+            }
+            case .Fallback => { }
+            case .Unknown => {
+                if at.children.isEmpty {
+                    throw XsltError("\(at.at): no such instruction, and no xsl:fallback")
+                }
+
+                for fallback in at.children {
+                    try run(fallback.children, node, position, size)
+                }
+            }
+            default => { }
+        }
+    }
+
+    // The xsl:with-params, evaluated where the call is.
+    fn parameters(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> [String: XPathValue] {
+        var all: [String: XPathValue] = [:]
+        for param in at.params {
+            all[param.text] = try bound(param, node, position, size)
+        }
+
+        return all
+    }
+
+    fn useAttributeSets(_ sets: String[>..], _ node: XPathNode, _ position: Int, _ size: Int, _ seen: String[>..]) throws(XsltError) {
+        for name in sets {
+            guard let set = sheet.attributeSets[name] else {
+                throw XsltError("no attribute set \(name)")
+            }
+
+            if seen.contains(name) {
+                throw XsltError("the attribute set \(name) uses itself")
+            }
+
+            var inner = seen
+            inner.append(name)
+            for i in 0..<set.uses.count {
+                try useAttributeSets(set.uses[i], node, position, size, inner)
+                let savedBase = base
+                base = names.count
+                defer {
+                    base = savedBase
+                }
+
+                for attribute in set.attributes[i] {
+                    try execute(attribute, node, position, size)
+                }
+            }
+        }
+    }
+
+    // The nodes in the order the instruction's xsl:sorts give (§10).
+    fn sorted(_ nodes: XPathNode[>..], _ at: XsltInstruction) throws(XsltError) -> XPathNode[>..] {
+        if at.sorts.isEmpty || nodes.count < 2 {
+            return nodes
+        }
+
+        var texts: String[>..][>..] = []
+        var numbers: F64[>..][>..] = []
+        var descending: Bool[>..] = []
+        var isNumber: Bool[>..] = []
+        var upperFirst: Bool[>..] = []
+        let savedCurrent = current
+        defer {
+            current = savedCurrent
+        }
+
+        for sort in at.sorts {
+            var keys: String[>..] = []
+            var values: F64[>..] = []
+            var i = 0
+            for node in nodes {
+                i += 1
+                current = node
+                let text = try evaluate(sort.select, node, i, nodes.count, at).string
+                keys.append(text)
+                values.append(xpathNumber(text))
+            }
+
+            current = savedCurrent
+            let order = sort.order == none ? "ascending" : try string(sort.order!, savedCurrent, 1, 1, at)
+            let type = sort.dataType == none ? "text" : try string(sort.dataType!, savedCurrent, 1, 1, at)
+            let caseOrder = sort.caseOrder == none ? "upper-first" : try string(sort.caseOrder!, savedCurrent, 1, 1, at)
+            texts.append(keys)
+            numbers.append(values)
+            descending.append(order == "descending")
+            isNumber.append(type == "number")
+            upperFirst.append(caseOrder != "lower-first")
+        }
+
+        var order: Int[>..] = []
+        for i in 0..<nodes.count {
+            order.append(i)
+        }
+
+        order.sort { a, b in
+            for k in 0..<texts.count {
+                var c = 0
+                if isNumber[k] {
+                    let x = numbers[k][a]
+                    let y = numbers[k][b]
+                    if x.isNaN || y.isNaN {
+                        c = x.isNaN && y.isNaN ? 0 : x.isNaN ? -1 : 1
+                    } else {
+                        c = x < y ? -1 : x > y ? 1 : 0
+                    }
+                } else {
+                    c = xsltCompareText(texts[k][a], texts[k][b], upperFirst[k])
+                }
+
+                if c != 0 {
+                    return descending[k] ? c > 0 : c < 0
+                }
+            }
+
+            return false
+        }
+
+        var made: XPathNode[>..] = []
+        for i in order {
+            made.append(nodes[i])
+        }
+
+        return made
+    }
+
+    // ---- The result tree -------------------------------------------------
+
+    fn addNode(_ node: XmlNode) {
+        if stack.isEmpty {
+            fragment.append(node)
+        } else {
+            stack[stack.count - 1].append(node)
+        }
+    }
+
+    // Text: escaped as the output method escapes it, or, disabled, as it is
+    // (§16.4), kept as CDATA, which no other result is.
+    fn addText(_ text: String, _ raw: Bool) {
+        if text.isEmpty {
+            return
+        }
+
+        addNode(raw ? .CData(text) : .Text(text))
+    }
+
+    // An attribute of the element stack, if nothing has been added to it
+    // yet; one of the same name replaced.
+    fn addAttribute(_ name: String, _ namespace: String, _ value: String) {
+        if stack.isEmpty {
+            return
+        }
+
+        let element = stack[stack.count - 1]
+        if !element.children.isEmpty {
+            return
+        }
+
+        let local = xmlLocalName(name)
+        for i in 0..<element.attributes.count {
+            let each = element.attributes[i]
+            if !each.isNamespaceDeclaration && each.localName == local && each.namespace == namespace {
+                element.attributes[i] = XmlAttribute(name, value, namespace: namespace)
+                return
+            }
+        }
+
+        element.attributes.append(XmlAttribute(name, value, namespace: namespace))
+    }
+
+    // A namespace node, as a declaration.
+    fn addNamespace(_ element: XmlElement, _ lead: String, _ namespace: String) {
+        let name = lead.isEmpty ? "xmlns" : "xmlns:\(lead)"
+        for each in element.attributes {
+            if each.name == name {
+                return
+            }
+        }
+
+        element.attributes.append(XmlAttribute(name, namespace, namespace: xmlNamespaceXmlns))
+    }
+
+    // The prefix and namespace a namespace alias gives (§7.1.1).
+    fn aliased(_ lead: String, _ namespace: String) -> (String, String) {
+        if let pair = sheet.aliases[namespace] {
+            return pair
+        }
+
+        return (lead, namespace)
+    }
+
+    // Copies the node to the result: deep, or for xsl:copy, the node alone.
+    fn copy(_ node: XPathNode, _ deep: Bool) {
+        match node.kind {
+            case .Root => {
+                for child in node.children {
+                    copy(child, deep)
+                }
+            }
+            case .Element => {
+                let source = node.element!
+                let element = XmlElement(source.name, namespace: source.namespace)
+                for each in node.namespaces() {
+                    if each.name != "xml" {
+                        addNamespace(element, each.name, each.value)
+                    }
+                }
+
+                addNode(.Element(element))
+                stack.append(element)
+                for attribute in node.attributes {
+                    addAttribute(attribute.name, attribute.namespace, attribute.value)
+                }
+
+                for child in node.children {
+                    copy(child, deep)
+                }
+
+                stack.removeLast()
+            }
+            case .Attribute => addAttribute(node.name, node.namespace, node.value)
+            case .Namespace => {
+                if !stack.isEmpty && stack[stack.count - 1].children.isEmpty {
+                    addNamespace(stack[stack.count - 1], node.name, node.value)
+                }
+            }
+            case .Text => {
+                var raw = false
+                if let child = node.childNode {
+                    match child {
+                        case .CData(_) => raw = node.document?.isFragment ?? false
+                        default        => { }
+                    }
+                }
+
+                addText(node.value, raw)
+            }
+            case .Comment => {
+                addNode(.Comment(node.value))
+            }
+            case .ProcessingInstruction => {
+                addNode(.ProcessingInstruction(node.name, node.value))
+            }
+        }
+    }
+
+    // ---- Functions (§12) -------------------------------------------------
+
+    fn call(_ index: Int, _ values: XPathValue[>..], _ node: XPathNode, _ offset: Int) throws(XPathError) -> XPathValue {
+        let name = xpathFunctions[index]
+        match name {
+            case "current" => return .Nodes([current])
+            case "document" => {
+                var found: XPathNode[>..] = []
+                if let nodes = values[0].nodes {
+                    var base: String? = none
+                    if values.count > 1 {
+                        if let given = values[1].nodes {
+                            if !given.isEmpty {
+                                base = uris[tree(given[0])]
+                            }
+                        }
+                    }
+
+                    for each in nodes {
+                        let uri = each.value
+                        let from = base ?? baseOf(each)
+                        if let loaded = try document(uri, from, offset) {
+                            found.append(loaded)
+                        }
+                    }
+                } else {
+                    var from = moduleUri
+                    if values.count > 1 {
+                        if let given = values[1].nodes {
+                            if !given.isEmpty {
+                                from = baseOf(given[0])
+                            }
+                        }
+                    }
+
+                    if let loaded = try document(values[0].string, from, offset) {
+                        found.append(loaded)
+                    }
+                }
+
+                return .Nodes(xpathSorted(found))
+            }
+            case "key" => {
+                guard let keyName = xsltExpand(values[0].string, scope) else {
+                    throw XPathError(offset: offset, reason: "no namespace for the key \(values[0].string)")
+                }
+
+                guard let definitions = sheet.keys[keyName] else {
+                    throw XPathError(offset: offset, reason: "no key \(values[0].string)")
+                }
+
+                let index = tree(node)
+                let slot = "\(keyName)#\(index)"
+                if keyed[slot] == none {
+                    keyed[slot] = try keyIndex(definitions, index)
+                }
+
+                let table = keyed[slot]!
+                var found: XPathNode[>..] = []
+                if let nodes = values[1].nodes {
+                    for each in nodes {
+                        found.append(contentsOf: table[each.value] ?? [])
+                    }
+                } else {
+                    found.append(contentsOf: table[values[1].string] ?? [])
+                }
+
+                return .Nodes(xpathSorted(found))
+            }
+            case "format-number" => {
+                var formatName = ""
+                if values.count > 2 {
+                    guard let expanded = xsltExpand(values[2].string, scope) else {
+                        throw XPathError(offset: offset, reason: "no namespace for the decimal format \(values[2].string)")
+                    }
+
+                    formatName = expanded
+                    if sheet.decimalFormats[formatName] == none {
+                        throw XPathError(offset: offset, reason: "no decimal format \(values[2].string)")
+                    }
+                }
+
+                let format = sheet.decimalFormats[formatName] ?? XsltDecimalFormat()
+                return .Text(xsltFormatNumber(values[0].number, values[1].string, format))
+            }
+            case "unparsed-entity-uri" => return .Text("")
+            case "generate-id" => {
+                var target = node
+                if !values.isEmpty {
+                    guard let nodes = values[0].nodes else {
+                        throw XPathError(offset: offset, reason: "generate-id() wants nodes")
+                    }
+
+                    if nodes.isEmpty {
+                        return .Text("")
+                    }
+
+                    target = xpathSorted(nodes)[0]
+                }
+
+                var made = "N\(tree(target))"
+                made += target.kind == .Namespace ? "n" : target.kind == .Text ? "t" : "e"
+                for i in target.path {
+                    made += i < 0 ? "m\(-i)" : "x\(i)"
+                }
+
+                return .Text(made)
+            }
+            case "system-property" => {
+                let text = values[0].string
+                guard let expanded = xsltExpand(text, scope) else {
+                    throw XPathError(offset: offset, reason: "no namespace for \(text)")
+                }
+
+                if expanded == "{\(xsltNamespace)}version" {
+                    return .Number(1.0)
+                }
+
+                return .Text(expanded == "{\(xsltNamespace)}vendor" ? "Sable" : "")
+            }
+            case "element-available" => {
+                let text = values[0].string
+                guard let expanded = xsltExpand(text, scope) else {
+                    throw XPathError(offset: offset, reason: "no namespace for \(text)")
+                }
+
+                for each in xsltInstructions {
+                    if expanded == "{\(xsltNamespace)}\(each)" {
+                        return .Boolean(true)
+                    }
+                }
+
+                return .Boolean(false)
+            }
+            case "function-available" => {
+                let text = values[0].string
+                let index = xpathFunctionIndex(text, scope, true)
+                return .Boolean(index >= 0 && !xpathFunctions[index].isEmpty)
+            }
+            case "node-set" => {
+                if let nodes = values[0].nodes {
+                    return .Nodes(nodes)
+                }
+
+                let made = XmlDocument(fragment: true)
+                made.append(.Text(values[0].string))
+                return .Nodes([XPathNode(made)])
+            }
+            default => {
+                throw XPathError(offset: offset, reason: "no function \(values[0].string): there is none of its namespace")
+            }
+        }
+    }
+
+    // The base URI of the node: its tree's, or the stylesheet module's.
+    fn baseOf(_ node: XPathNode) -> String {
+        let index = tree(node)
+        return uris[index]
+    }
+
+    // The document at the URI, from the base, read once; none for one that
+    // cannot be read (§12.1 lets a processor recover so).
+    fn document(_ uri: String, _ base: String, _ offset: Int) throws(XPathError) -> XPathNode? {
+        var reference = uri
+        var hash = -1
+        var i = 0
+        for b in uri.utf8 {
+            if b == 0x23 {
+                hash = i
+                break
+            }
+
+            i += 1
+        }
+
+        if hash >= 0 {
+            reference = xmlSlice(uri, 0, hash)
+        }
+
+        let target = xsltResolve(reference, base)
+        if let found = documents[target] {
+            return found
+        }
+
+        var document: XmlDocument? = none
+        if reference.isEmpty {
+            document = sheet.modules[base] ?? sheet.modules[sheet.base]
+        } else if let moduleUri = sheet.modules[target] {
+            document = moduleUri
+        } else {
+            document = resolver(target)
+        }
+
+        guard let loaded = document else {
+            return none
+        }
+
+        let node = XPathNode(reference.isEmpty ? loaded : stripped(loaded))
+        _ = tree(node, target)
+        documents[target] = node
+        return node
+    }
+
+    // A key's nodes in the tree, by each value of their use (§12.2).
+    fn keyIndex(_ definitions: XsltKeyDefinition[>..], _ index: Int) throws(XPathError) -> [String: XPathNode[>..]] {
+        var table: [String: XPathNode[>..]] = [:]
+        let root = trees[index]
+        let saved = current
+        defer {
+            current = saved
+        }
+
+        for definition in definitions {
+            for alternative in definition.pattern.alternatives {
+                current = root
+                let nodes = try evaluator!.evaluate(alternative, root, 1, 1).nodes ?? []
+                for node in nodes {
+                    current = node
+                    let value = try evaluator!.evaluate(definition.use, node, 1, 1)
+                    var texts: String[>..] = []
+                    if let all = value.nodes {
+                        for each in all {
+                            texts.append(each.value)
+                        }
+                    } else {
+                        texts.append(value.string)
+                    }
+
+                    for text in texts {
+                        var list = table[text] ?? []
+                        list.append(node)
+                        table[text] = list
+                    }
+                }
+            }
+        }
+
+        return table
+    }
+
+    // ---- Numbering (§7.7) ------------------------------------------------
+
+    fn number(_ at: XsltInstruction, _ node: XPathNode, _ position: Int, _ size: Int) throws(XsltError) -> String {
+        let numbering = at.number!
+        var numbers: Int[>..] = []
+        if let value = numbering.value {
+            let n = xpathRound(try evaluate(value, node, position, size, at).number)
+            if n.isNaN || n.isInfinite {
+                return xpathFormat(n)
+            }
+
+            numbers.append(Int(n))
+        } else {
+            do {
+                numbers = try count(numbering, node)
+            } catch {
+                throw XsltError("\(at.at): \(error.reason)")
+            }
+        }
+
+        if numbers.isEmpty {
+            return ""
+        }
+
+        let format = try string(numbering.format, node, position, size, at)
+        var separator = ""
+        var groupSize = 0
+        if let given = numbering.groupingSeparator {
+            if let sizeGiven = numbering.groupingSize {
+                separator = try string(given, node, position, size, at)
+                groupSize = Int(xpathNumber(try string(sizeGiven, node, position, size, at)).isNaN ? 0 : xpathNumber(try string(sizeGiven, node, position, size, at)))
+            }
+        }
+
+        return xsltFormatNumbers(numbers, format, separator, groupSize)
+    }
+
+    // Whether the node counts where no count pattern is given: of the same
+    // kind and name as the one numbered.
+    fn countsAs(_ node: XPathNode, _ like: XPathNode) -> Bool {
+        if node.kind != like.kind {
+            return false
+        }
+
+        if node.kind == .Element || node.kind == .Attribute {
+            return node.localName == like.localName && node.namespace == like.namespace
+        }
+
+        if node.kind == .ProcessingInstruction {
+            return node.name == like.name
+        }
+
+        return true
+    }
+
+    fn counts(_ numbering: XsltNumbering, _ node: XPathNode, _ like: XPathNode) throws(XPathError) -> Bool {
+        if let pattern = numbering.count {
+            return try matches(pattern, node)
+        }
+
+        return countsAs(node, like)
+    }
+
+    fn isFrom(_ numbering: XsltNumbering, _ node: XPathNode) throws(XPathError) -> Bool {
+        if let pattern = numbering.from {
+            return try matches(pattern, node)
+        }
+
+        return false
+    }
+
+    fn count(_ numbering: XsltNumbering, _ node: XPathNode) throws(XPathError) -> Int[>..] {
+        if numbering.level == "any" {
+            var all: XPathNode[>..] = []
+            xpathAxis(xpathPreceding, node, .Node, &all)
+            xpathAxis(xpathAncestorOrSelf, node, .Node, &all)
+            if node.kind == .Attribute || node.kind == .Namespace {
+                all.append(node)
+            }
+
+            let ordered = xpathSorted(all)
+            var n = 0
+            for each in ordered {
+                if try isFrom(numbering, each) {
+                    n = 0
+                }
+
+                if try counts(numbering, each, node) {
+                    n += 1
+                }
+            }
+
+            return [n]
+        }
+
+        // The ancestors-or-self that count, nearest first, up to a from.
+        var chain: XPathNode[>..] = []
+        var each: XPathNode? = node
+        while let at = each {
+            if try counts(numbering, at, node) {
+                chain.append(at)
+                if numbering.level == "single" {
+                    break
+                }
+            }
+
+            if try isFrom(numbering, at) {
+                break
+            }
+
+            each = at.parent
+        }
+
+        if numbering.from != none && numbering.level == "single" && !chain.isEmpty {
+            // The counted node must be below a from.
+            var above: XPathNode? = chain[0].parent
+            var found = false
+            while let at = above {
+                if try isFrom(numbering, at) {
+                    found = true
+                    break
+                }
+
+                above = at.parent
+            }
+
+            if !found {
+                return []
+            }
+        }
+
+        var numbers: Int[>..] = []
+        for counted in chain {
+            var n = 1
+            var siblings: XPathNode[>..] = []
+            xpathAxis(xpathPrecedingSibling, counted, .Node, &siblings)
+            for sibling in siblings {
+                if try counts(numbering, sibling, node) {
+                    n += 1
+                }
+            }
+
+            numbers.append(n)
+        }
+
+        numbers.reverse()
+        return numbers
+    }
+}
+
+// The node deep-copied, white space stripped where the context says.
+fn xsltClone(_ node: XmlNode, _ context: XsltContext, _ preserve: Bool) -> XmlNode {
+    match node {
+        case .Element(let element) => {
+            let copy = XmlElement(element.name, namespace: element.namespace, attributes: element.attributes)
+            var keep = preserve
+            if let space = element.attribute("space", namespace: xmlNamespaceXml) {
+                keep = space == "preserve"
+            }
+
+            let strip = !keep && context.strips(element)
+            for child in element.children {
+                match child {
+                    case .Text(let text) => {
+                        if strip && xsltIsSpace(text) {
+                            continue
+                        }
+                    }
+                    default => { }
+                }
+
+                copy.append(xsltClone(child, context, keep))
+            }
+
+            return .Element(copy)
+        }
+        default => return node
+    }
+}
+
+// The text with a space put between the two bytes wherever `first` is
+// followed by `second`: "--" in a comment, "?>" in a processing instruction.
+fn xsltSeparated(_ text: String, _ first: U8, _ second: U8) -> String {
+    var made: U8[>..] = []
+    var last: U8 = 0
+    for b in text.utf8 {
+        if last == first && b == second {
+            made.append(0x20)
+        }
+
+        made.append(b)
+        last = b
+    }
+
+    return xmlString(made)
+}
+
+// Text keys compared: by their letters regardless of case, then by case.
+fn xsltCompareText(_ a: String, _ b: String, _ upperFirst: Bool) -> Int {
+    let x = a.lowercased()
+    let y = b.lowercased()
+    if x != y {
+        return x < y ? -1 : 1
+    }
+
+    if a == b {
+        return 0
+    }
+
+    // The same letters: the one whose first differing letter is upper
+    // case first, or lower.
+    let lower = a < b
+    return upperFirst == lower ? -1 : 1
+}

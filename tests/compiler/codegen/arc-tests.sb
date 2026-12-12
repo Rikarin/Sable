@@ -367,7 +367,9 @@ fn main() {
 }
 //=== an-element-is-borrowed-across-a-call-that-cannot-write-its-array-and-copied-cheaply-where-one-can
 // The copy in 'restyled' asks first whether there is anything to count.
-// 'style' in 'measured' held unmanaged, no "array_get"; 'restyled' copies.
+// 'style' in 'measured' held unmanaged, no "array_get"; 'restyled' copies
+// the fields of 'style' it reads after the call, not 'style' whole (#788),
+// and 'flat', read only after, whole.
 module Test
 final class Tag {
     let n: Int
@@ -825,6 +827,97 @@ fn main() {
     print(p.wholeAfter(5))
     print(p.writes(0))
     print("\(t.styles[1].b) \(t.styles[5].a) \(t.styles[0].b) \(t.heavies[4].list.count)")
+    current = none
+}
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+// 'let h = tree.heavies[i]' of a struct with references beside its bits,
+// lent to a function out of line, then a callback that writes the
+// element, then fields with references read (#788). The element is lent
+// where the array holds it; each field read after the callback is copied
+// before it ('copy_value' of a 'struct_extract'), so it is as it was
+// bound, and let go of where the binding would have been. The rest of the
+// element is neither copied nor retained: the callback's write lets its
+// Tag go at once ('gone 1' before the sum). 'late' reads a field with
+// references in a branch only: its copy is made before the callback too.
+module Test
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("gone \(n)") }
+}
+
+struct Heavy {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var list: Int[>..] = []
+    var name: String = ""
+    var tag: Tag? = none
+}
+
+final class Tree {
+    var heavies: Heavy[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+var current: Tree? = none
+
+@inline(never)
+fn readHeavy(_ heavy: Heavy) -> F32 { return heavy.a + F32(heavy.list.count) + heavy.edges[2] }
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn listAfter(_ i: Int) -> Int {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return Int(a + m + h.b) + h.list.count + h.list[1]
+    }
+
+    @inline(never)
+    fn tagAfter(_ i: Int) -> String {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        return "\(a + m) \(h.name) \(h.tag?.n ?? -1)"
+    }
+
+    @inline(never)
+    fn late(_ i: Int, _ named: Bool) -> String {
+        let h = tree.heavies[i]
+        let a = readHeavy(h)
+        let m = tree.measure(i)
+        if named {
+            return "\(a + m) \(h.name)"
+        }
+
+        return "\(a + m) \(h.b)"
+    }
+}
+
+@main
+fn main() {
+    let t = Tree()
+    current = t
+    for i in 0..<6 {
+        var heavy = Heavy(a: F32(i), b: F32(i * 10), list: [i, i * 3], name: "h\(i)", tag: Tag(i))
+        heavy.edges[2] = F32(i + 1)
+        t.heavies.append(heavy)
+    }
+
+    // The callback writes the element bound with a new one.
+    t.measure = { i in
+        current!.heavies[i] = Heavy(a: 1000, b: 2000, list: [1, 2, 3], name: "new", tag: Tag(100 + i))
+        return 0.5
+    }
+    let p = Pass(tree: t)
+    print(p.listAfter(1))
+    print(p.tagAfter(2))
+    print(p.late(3, true))
+    print(p.late(4, false))
+    print("\(t.heavies[1].list.count) \(t.heavies[2].name) \(t.heavies[3].tag?.n ?? -1)")
     current = none
 }
 //=== an-element-copied-over-a-value-of-any-layout-is-copied-once-and-what-it-held-let-go-of-after
@@ -1676,6 +1769,325 @@ fn main() {
     }
     print(found)
 }
+//=== an-identity-cast-bound-by-a-let-borrows-what-it-casts
+// 'value as? String' of a 'value' the instance makes a String, and 'animal
+// as? Animal' of a subclass, bound by 'if let' or 'guard let': the binding
+// borrows the parameter, as 'as!' does (#835). Was a retain and a release
+// for each of length, guarded and legs: 3000 retains.
+module Test
+
+protocol Named {
+    var name: String { get }
+}
+
+extension String: Named {
+    var name: String => self
+}
+
+class Animal {
+    let legs: Int
+    init(_ legs: Int) { self.legs = legs }
+}
+
+final class Dog: Animal { }
+
+@inline(never)
+fn length<T: Named>(_ value: T) -> Int {
+    if let text = value as? String {
+        return text.utf8.count
+    }
+    return 0
+}
+
+@inline(never)
+fn guarded<T: Named>(_ value: T) -> Int {
+    guard let text = value as? String else {
+        return -1
+    }
+    return text.utf8.count
+}
+
+@inline(never)
+fn forced<T: Named>(_ value: T) -> Int {
+    let text = value as! String
+    return text.utf8.count
+}
+
+@inline(never)
+fn legs<T: Animal>(_ animal: T) -> Int {
+    if let known = animal as? Animal {
+        return known.legs
+    }
+    return 0
+}
+
+@main
+fn main() {
+    let text = "path/" + "\(40)"
+    let dog = Dog(4)
+    var total = 0
+    for _ in 0..<1000 {
+        total += length(text) + guarded(text) + forced(text) + legs(dog)
+    }
+    print(total)
+}
+//=== a-lent-value-an-inlined-callee-returns-is-not-copied
+// 'given' of a String returns the String it was lent, a copy; inlined into
+// 'measure', which only reads it, the copy goes: the cast's 'if let' (whose
+// other path, never taken here, is not inlined nor counted against it) and
+// the callee's slot of the copy, taken out to return it, are the copy
+// itself (#835). Was a retain and a release a call: 1000 retains.
+module Test
+
+protocol Named {
+    var name: String { get }
+}
+
+extension String: Named {
+    var name: String => self
+}
+
+struct Refused: Error { }
+
+@inline(never)
+fn refused(_ text: String) -> Refused {
+    return Refused()
+}
+
+extension Named {
+    fn given() throws(Refused) -> String {
+        if let text = self as? String {
+            if text.contains(character: '\u{0}') {
+                throw refused(text)
+            }
+            return text
+        }
+        return name
+    }
+}
+
+@inline(never)
+fn measure<T: Named>(_ value: T) -> Int {
+    do {
+        return try value.given().utf8.count
+    } catch {
+        return -1
+    }
+}
+
+@main
+fn main() {
+    let text = "path/" + "\(40)"
+    var total = 0
+    for _ in 0..<1000 {
+        total += measure(text)
+    }
+    print(total)
+}
+//=== a-local-read-across-many-branches-of-an-inlined-initialiser-is-borrowed
+// 'parts', given to an initialiser that only reads it and is inlined, is
+// borrowed from its slot across the initialiser's branches, a '&&' and a
+// '?:' for each optional: more than 32 blocks between the load and its
+// destroy, where BorrowLoads stopped looking (#807: FileMetadata.of, a
+// retain a call since its fields grew). Was 1000 retains.
+module Test
+
+struct Stat {
+    let size: Int
+    let created: Int?
+    let inode: Int?
+    let device: Int?
+    let links: Int?
+    let uid: Int?
+    let gid: Int?
+
+    init(parts: Int[>..]) {
+        size = parts[0]
+        let all = parts.count >= 8
+        created = all && parts[1] != 0 ? parts[2] : none
+        inode = all && parts[3] != 0 ? parts[4] : none
+        device = all && parts[3] != 0 ? parts[5] : none
+        links = all && parts[3] != 0 ? parts[6] : none
+        uid = all && parts[7] != 0 ? parts[1] : none
+        gid = all && parts[7] != 0 ? parts[2] : none
+    }
+}
+
+struct Missing: Error { }
+
+@inline(never)
+fn numbers(_ n: Int) -> Int[>..] {
+    return [n, 1, 2, 3, 4, 5, 6, 7]
+}
+
+@inline(never)
+fn stat(_ n: Int) throws(Missing) -> Stat {
+    let parts = numbers(n)
+    if parts.isEmpty {
+        throw Missing()
+    }
+
+    return Stat(parts: parts)
+}
+
+@main
+fn main() {
+    var total = 0
+    for i in 0..<1000 {
+        let s = try! stat(i)
+        total += s.size + (s.created ?? 0) + (s.gid ?? 0)
+    }
+    print(total)
+}
+//=== a-tuple-a-let-takes-apart-is-moved-into-its-bindings
+// 'let (key, zero) = agree(n)' of a tuple the call returns: each element is
+// taken out of it into its binding, none borrowed and copied (X25519's
+// sharedSecret, 2000 retains an agreement more when it was split out).
+// Was 1000 retains.
+module Test
+
+final class Box {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+struct Key {
+    let box: Box
+}
+
+struct Bad: Error { }
+
+@inline(never)
+fn agree(_ n: Int) -> (Key, Bool) {
+    return (Key(box: Box(n)), n < 0)
+}
+
+@inline(never)
+fn shared(_ n: Int) throws(Bad) -> Key {
+    let (key, zero) = agree(n)
+    if zero {
+        throw Bad()
+    }
+
+    return key
+}
+
+@main
+fn main() {
+    var total = 0
+    for i in 0..<1000 {
+        total += (try! shared(i)).box.n
+    }
+    print(total)
+}
+//=== a-struct-copied-from-a-lent-parameter-is-borrowed
+// A struct of two references and bits, bound by 'if let pair = value as?
+// Pair' or 'let pair = value.pair' (a getter returning self) in an instance
+// of Pair: the binding borrows the parameter, as one of a single reference
+// does (#835; FileMetadata.of a FilePath's dotNamed on Linux, #807). Was
+// 4000 retains.
+module Test
+
+final class Name {
+    let text: String
+    init(_ text: String) { self.text = text }
+}
+
+protocol Named {
+    var pair: Pair { get }
+}
+
+struct Pair: Named {
+    let first: Name
+    let second: Name
+    let style: Int
+
+    var pair: Pair => self
+}
+
+@inline(never)
+fn cast<T: Named>(_ value: T) -> Int {
+    if let pair = value as? Pair {
+        return pair.first.text.utf8.count + pair.style
+    }
+
+    return 0
+}
+
+@inline(never)
+fn got<T: Named>(_ value: T) -> Int {
+    let pair = value.pair
+    return pair.style == 1 ? pair.first.text.utf8.count : pair.second.text.utf8.count
+}
+
+@main
+fn main() {
+    let pair = Pair(first: Name("a" + "\(1)"), second: Name("b"), style: 1)
+    var total = 0
+    for _ in 0..<1000 {
+        total += cast(pair) + got(pair)
+    }
+    print(total)
+}
+//=== a-view-only-lent-to-a-call-borrows-what-it-views
+// A string's 'utf8', made only to be passed to a call that reads it: of a
+// parameter, of a local bound to one, and of 'if let text = self as?
+// String' in a protocol extension (PathLike.dotNamed's 'isDotNamed(text.
+// utf8)', a retain a File.metadata on Linux and macOS, #807). The view is
+// made of what it views, borrowed, not of a copy. Was 3000 retains.
+module Test
+
+protocol Named {
+    var label: String { get }
+}
+
+extension String: Named {
+    var label: String => self
+}
+
+extension Named {
+    var dotted: Bool {
+        get {
+            if let text = self as? String {
+                return startsWithDot(text.utf8)
+            }
+
+            return label.isEmpty
+        }
+    }
+}
+
+@inline(never)
+fn startsWithDot<Bytes: RandomAccessCollection>(_ bytes: Bytes) -> Bool where Bytes.Element == U8, Bytes.Index == Int {
+    return bytes.count > 0 && bytes[0] == 46
+}
+
+@inline(never)
+fn direct(_ name: String) -> Bool {
+    return startsWithDot(name.utf8)
+}
+
+@inline(never)
+fn local(_ name: String) -> Bool {
+    let text = name
+    return startsWithDot(text.utf8)
+}
+
+@inline(never)
+fn cast(_ name: some Named) -> Bool {
+    return name.dotted
+}
+
+@main
+fn main() {
+    var total = 0
+    let names = [".hidden-\(total)", "shown-\(total)"]
+    for i in 0..<1000 {
+        let name = names[i % 2]
+        total += (direct(name) ? 1 : 0) + (local(name) ? 10 : 0) + (cast(name) ? 100 : 0)
+    }
+    print(total)
+}
 //=== a-view-of-a-stored-property-of-self-borrows-it
 // Only 'renote' retains, the note it views as it writes it: 2.
 // With no inliner, the getter 'utf8' is made at the call: the methods
@@ -2068,6 +2480,19 @@ fn main() {
 //@ source: a-plain-element-lent-out-of-line-across-a-call-that-may-write-its-array-is-read-where-the-array-holds-it
 //@ run: dump ir -O --function Test.Pass.wholeAfter --function Test.Pass.writes
 //@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-in-optimised-sil
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: dump sil -O --function Test.Pass.listAfter --function Test.Pass.tagAfter --function Test.Pass.late
+//@ view: grep ^sil @|alloc_stack \$Test\.Heavy|"array_get_borrowed"|"array_get"\(%\d+, %1\)|copy_value|destroy_addr|struct_extract %\d+, #(?:b|list|name|tag)
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-in-optimised-ir
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: dump ir -O --after-llvm --function Test.Pass.listAfter --function Test.Pass.tagAfter
+//@ view: grep -c llvm\.mem(move|cpy)\.p0
+//=== an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after-counted
+//@ source: an-element-with-references-lent-out-of-line-across-a-call-that-may-write-its-array-keeps-only-the-fields-read-after
+//@ run: run -O
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures-in-optimised-sil-contexts
 //@ source: a-closure-made-in-the-frame-retains-nothing-it-captures
 //@ run: dump sil -O
@@ -2145,7 +2570,7 @@ fn main() {
 //=== the-runtimes-entry-points-are-declared-with-what-they-do
 //@ source: a-read-only-walk-holds-its-nodes-unretained
 //@ run: dump ir -O
-//@ view: grep ^declare .*@sable_(alloc|alloc_uninitialised|retain|release|release_last|string_equal|string_count|access_state_here|stack_object|stack_array)\(
+//@ view: grep ^declare .*@sable_(alloc|alloc_uninitialised|retain|release|release_last|string_equal|string_count|string_cursor_end|string_cursor_scalar|string_cursor_next|string_cursor_previous|string_utf8_find|string_utf8_find_last|string_compare|string_compare_range|string_count_range|string_utf8_find_range|string_utf8_find_any|string_utf8_find_last_range|string_hash|string_hash_range|string_index_of|string_contains|array_count|array_capacity|bytes_find|bytes_find_any|access_state_here|stack_object|stack_array)\(
 // #710: what holds of each, in runtime/, which LLVM never sees.
 //=== a-walk-that-writes-keeps-its-nodes-retained-in-sil
 //@ source: a-walk-that-writes-keeps-its-nodes-retained
@@ -2183,6 +2608,59 @@ fn main() {
 //@ run: run
 //@ env: SABLE_STATS=1
 //@ view: grep allocations
+//=== an-identity-cast-bound-by-a-let-borrows-what-it-casts-counted
+//@ source: an-identity-cast-bound-by-a-let-borrows-what-it-casts
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-identity-cast-bound-by-a-let-borrows-what-it-casts-in-optimised-sil
+//@ source: an-identity-cast-bound-by-a-let-borrows-what-it-casts
+//@ run: dump sil -O --function Test.length$of$String --function Test.guarded$of$String --function Test.legs$of$Test.Dog
+//@ view: grep ^sil @|copy_value|destroy|alloc_stack
+//=== a-lent-value-an-inlined-callee-returns-is-not-copied-counted
+//@ source: a-lent-value-an-inlined-callee-returns-is-not-copied
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-lent-value-an-inlined-callee-returns-is-not-copied-in-optimised-sil
+//@ source: a-lent-value-an-inlined-callee-returns-is-not-copied
+//@ run: dump sil -O --function Test.measure$of$String
+//=== a-local-read-across-many-branches-of-an-inlined-initialiser-is-borrowed-counted
+//@ source: a-local-read-across-many-branches-of-an-inlined-initialiser-is-borrowed
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-local-read-across-many-branches-of-an-inlined-initialiser-is-borrowed-in-optimised-sil
+//@ source: a-local-read-across-many-branches-of-an-inlined-initialiser-is-borrowed
+//@ run: dump sil -O --function Test.stat
+//@ view: grep ^sil @|= load|copy_value
+//=== a-tuple-a-let-takes-apart-is-moved-into-its-bindings-counted
+//@ source: a-tuple-a-let-takes-apart-is-moved-into-its-bindings
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-tuple-a-let-takes-apart-is-moved-into-its-bindings-in-optimised-sil
+//@ source: a-tuple-a-let-takes-apart-is-moved-into-its-bindings
+//@ run: dump sil -O --function Test.shared
+//@ view: grep ^sil @|= load|copy_value|tuple_extract
+//=== a-struct-copied-from-a-lent-parameter-is-borrowed-counted
+//@ source: a-struct-copied-from-a-lent-parameter-is-borrowed
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-struct-copied-from-a-lent-parameter-is-borrowed-in-optimised-sil
+//@ source: a-struct-copied-from-a-lent-parameter-is-borrowed
+//@ run: dump sil -O --function Test.cast$of$Test.Pair --function Test.got$of$Test.Pair
+//@ view: grep ^sil @|copy_value|destroy|alloc_stack
+//=== a-view-only-lent-to-a-call-borrows-what-it-views-counted
+//@ source: a-view-only-lent-to-a-call-borrows-what-it-views
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== a-view-only-lent-to-a-call-borrows-what-it-views-in-optimised-sil
+//@ source: a-view-only-lent-to-a-call-borrows-what-it-views
+//@ run: dump sil -O --function Test.direct --function Test.local --function Test.cast$of$String
+//@ view: grep ^sil @|copy_value|destroy_value|struct .*Utf8View
 //=== a-view-of-a-stored-property-of-self-borrows-it-in-optimised-sil
 //@ source: a-view-of-a-stored-property-of-self-borrows-it
 //@ run: dump sil -O --function Test.Reader.next --function Test.Reader.peek

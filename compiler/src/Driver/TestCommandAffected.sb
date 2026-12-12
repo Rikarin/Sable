@@ -33,8 +33,15 @@ extension TestCommand {
             return code
         }
 
-        let packageName = parsed.value("package")
-        let filter = parsed.value("filter")
+        let packageNames = parsed.values("package")
+        // Several '--filter's select what any of them does, as the harness
+        // takes them.
+        let filters = parsed.values("filter")
+        var filter = filters.first
+        if filters.count > 1 {
+            filter = filters.map { "(\($0))" }.joined(separator: " | ")
+        }
+
         let list = parsed.flag("list")
         let doc = parsed.flag("doc")
         let json = list && parsed.occurrences(["json"]).contains(where: { $0.value == "-" })
@@ -62,7 +69,7 @@ extension TestCommand {
         var root: String
         do {
             let workspace = try Workspace.load(NativeBuild.fullPath("."))
-            members = try PackageBuilder.selected(workspace, packageName)
+            members = try PackageBuilder.selected(workspace, packageNames)
             guard let found = try AffectedScopes.root(workspace.root) else {
                 var errors = StandardError()
                 errors.write("sable: --affected compares with git, and \(workspace.root) is not in a git repository\(Platform.newline)")
@@ -289,7 +296,20 @@ extension TestCommand {
             said += "  every test: \(why)\(newline)"
         }
 
-        if tests.isEmpty {
+        // A reach whose tests are another tool's says so: they are not run here.
+        for reach in selection.reached {
+            if selection.everything == none {
+                said += "  reached: \(reach.reason)\(newline)"
+            }
+
+            if !reach.apart.isEmpty {
+                said += "  run apart: \(reach.apart.joined(separator: ", ")): no test here has them, another tool runs them\(newline)"
+            }
+        }
+
+        if tests.isEmpty && selection.reached.contains(where: { !$0.apart.isEmpty }) {
+            said += "  nothing to test here: what changed reaches only tests run apart\(newline)"
+        } else if tests.isEmpty {
             said += "  nothing to test: no test depends on what changed\(newline)"
         }
 
@@ -313,7 +333,7 @@ extension TestCommand {
         }
 
         if !selection.unmapped.isEmpty {
-            said += "unmapped (declare them in [tests] inputs or data, or they reach no test):\(newline)"
+            said += "unmapped (name them in [[tests.reaches]], or they reach no test):\(newline)"
             for line in selection.unmapped {
                 said += "  \(line)\(newline)"
             }
@@ -325,7 +345,10 @@ extension TestCommand {
     /// The selection as one JSON object, for CI to build its jobs from: the
     /// tests, each with its kind, directory, package, the changed file that
     /// reached it and the systems it is for; the systems the whole needs;
-    /// the changed files and those mapped to nothing.
+    /// the changed files and those mapped to nothing; and the
+    /// '[[tests.reaches]]' naming tests that a change reached, each with its
+    /// package, why, its tests (relative to the root) and those of them run
+    /// apart, by another tool, for no unit here has them.
     static fn writeAffectedJson(_ since: String, _ changes: AffectedChange[>..], _ selection: AffectedSelection, _ tests: AffectedEntry[>..], _ doc: Bool) {
         let json = JsonText(relaxed: true)
         json.startObject()
@@ -336,6 +359,27 @@ extension TestCommand {
             json.null("everything")
         }
 
+        json.startArray("reached")
+        for reach in selection.reached {
+            json.startObject()
+            json.string("package", reach.packageName)
+            json.string("reason", reach.reason)
+            json.startArray("tests")
+            for pattern in reach.tests {
+                json.stringValue(pattern)
+            }
+
+            json.endArray()
+            json.startArray("apart")
+            for pattern in reach.apart {
+                json.stringValue(pattern)
+            }
+
+            json.endArray()
+            json.endObject()
+        }
+
+        json.endArray()
         json.number("count", tests.count)
         json.startArray("platforms")
         // None but those named, when every test is for some systems alone.

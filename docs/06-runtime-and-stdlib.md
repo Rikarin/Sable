@@ -383,11 +383,18 @@ its associated types (`next() -> Element?`, `index(after: Index) ->
 Index`) is passed by the address of its caller's storage. A requirement
 whose error is of an associated type, `throws(Failure)`, writes the error
 where its caller says and throws that address: the witness of a conformer
-whose `Failure` is `Never` never writes it. A requirement that convention
-cannot pass yet (generic itself, an initialiser, async with a value of
-`Self` or an associated type other than `self`, or `Self` inside another
-type than an optional or a tuple) has an empty entry, and a call of it
-through an existential is not lowered (S7000). Each witness
+whose `Failure` is `Never` never writes it. A requirement generic over
+parameters of its own (`get(_ key: some Named)`, `find<K: Named>`) takes
+each one's metadata after its parameters, as a generic function compiled
+once does, and its witness is the conformer's member compiled once; code
+compiled once calls one on an existential it holds as other code does,
+opening the existential and passing the metadata it has (#813). Where the
+member cannot be compiled once, the entry traps, and a value of the type
+put in an existential of the protocol is an error at the type's declaration
+(S7005). A requirement that convention cannot pass yet (an initialiser,
+async with a value of `Self` or an associated type other than `self`, or
+`Self` inside another type than an optional or a tuple) has an empty entry,
+and a call of it through an existential is not lowered (S7000). Each witness
 (`$generic$witness$T$P$i$name`) is the requirement lowered as if its body
 called itself on the conforming type, so it is met as code that knows the
 type meets it: the type's member — through its vtable for a class a
@@ -523,12 +530,16 @@ so it is held indirectly, and nothing is allocated on the heap for it.
   that are classes may differ: a copy taking or returning an optional, a
   tuple or a struct of its `T` keeps its own. Copies whose code is the
   same, types and all (a generic type's static helper that does not use
-  its `Value`), are left to LLVM, which merges them after its inliner has
-  had them: shared before, they change what it inlines, and the programs
-  that showed it grew. At `-Os`, whose SIL inliner runs after, a copy
+  its `Value`, as `Dictionary.placeEntries`), share where that surely
+  saves: a copy of twelve instructions or more, whose kind's copies that
+  go save 200 instructions or more (its instructions times their
+  number). Fewer, and LLVM, which inlines a function called once, would
+  have inlined each copy into its caller, where the one kept, called
+  twice, becomes a function of its own and its calls cost more than
+  they save. At `-Os`, whose SIL inliner runs after, a copy
   it would inline is left to it: inlined, the ARC passes tidy it with its
   caller, which a call would keep from them. LLVM merges what is the same in its IR besides
-  (`-fmerge-functions`).
+  (`-fmerge-functions`), after its inliner has had it.
   `SABLE_SHARE_LAYOUTS=0` turns the pass off, and
   `SABLE_SHARE_LAYOUTS_TRACE=1` names each copy shared.
 
@@ -582,7 +593,9 @@ its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
 says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
 a generic type's method that calls itself on `Nest<Nest<T>>`, is served
-too. S7003 is left for a function that cannot be compiled once at all (the
+too, as is a local function (its `<T>` or its `some P` parameters), whose
+code compiled once has the types around it as the instance of the function
+around it that declared it has them (#831). S7003 is left for a function that cannot be compiled once at all (the
 list below).
 
 A slice of them (`T[:]`) is a view of such a buffer, laid out as any
@@ -909,9 +922,14 @@ these it met (`2` also says each instance a unit makes).
   `Validator<V>`, `some Sequence<Int>`), and the members of a generic
   protocol: a table's entries take the protocol's arguments as they are, so
   there is one per instance.
-- *A method generic over its own parameters that a subclass may override*:
-  a vtable slot is one function, and what it would be asked for is not known
-  where the subclass is compiled.
+- *A method generic over type parameters it names* (`fn get<K: Named>`):
+  no subclass may override it (S3043), and its calls are made for each type.
+  One generic over a `some P` of its own may be overridden: a vtable slot
+  is one function, and a call through the base does not know which runs, so
+  the slot holds it compiled once, as every override in it, and every call
+  through the vtable — whatever types it knows — passes the argument's
+  metadata and tables (#819). One that cannot be compiled once, or of a
+  generic class in a hierarchy, is S7006 at the method.
 - *What is written per type by the compiler*: `Mirror` and `Reflect`,
   `Error`'s description by default (`"\(self)"`: it is the type's own
   describer), and a forwarder that only calls a requirement, which is
@@ -1032,8 +1050,13 @@ type: `Reflectable.mirror()`, a requirement every such type has from its
 extension, is the value's own `Mirror` (as `Mirror<any Any>`), which the
 compiler asks for when a `Reflect` member is given an existential
 (`Reflect.heldCaseName` and the others). Any other value is the existential
-as before: `existential`, `<any Any>`. Only an existential given directly is
-looked into; one that is a part of a value is still written `<any Any>`, so
+as before: `existential`, `any Any`. Only an existential given directly is
+looked into. Its description is another matter: `print`, a hole, `?` and
+`Reflect.describe` of an existential, alone or a part of a value, write out
+what it holds whatever its type, by the describer of the type its box holds
+(`generic_describe`, as code compiled once writes a value), made for every
+type boxed once a program writes an existential out (#824). Describers
+called inside one another stop at eight levels with `...`, as objects do, so
 that a cycle through existentials ends.
 
 *What it costs* (#75; Windows x64, `sable build`, a struct of two public
@@ -1266,7 +1289,10 @@ Sable.Globalization Locale (BCP 47; current, invariant), numbers, money,
 Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     generic over ElementaryFunctions; Complex<T> with
                     them all (Kahan's branch cuts, signed zeros, one point
-                    at infinity); integer math; interpolation
+                    at infinity); FourierTransform<T> (a plan for complex
+                    FFTs of any count, mixed radix, forward and inverse;
+                    Opus's and Vorbis's MDCTs go by it); integer math;
+                    interpolation
                     (saturate, inverseLerp, remap, smoothStep,
                     smootherStep; lerp is the floats' method), wrap,
                     pingPong, wrapAngle, deltaAngle, moveTowards, and
@@ -1291,7 +1317,10 @@ Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
                     broadcasting and basic indexing, reductions along an axis,
                     matmul, softmax, reshape, transpose, permute, squeeze,
                     concatenate, stack, split, gather; DLPack in and out;
-                    Array2D, Array3D (below)
+                    exp, log, tanh, sigmoid, abs, squareRoot by name;
+                    dense linear algebra (LU, Cholesky, QR, SVD, symmetric
+                    eigendecomposition, eigenvalues, determinant, inverse,
+                    solve, least squares); Array2D, Array3D (below)
 Sable.Math.Geometry Vector2, Vector3, Vector4, Matrix3x2, Matrix3x3, Matrix4x4,
                     Quaternion, Plane and Transform of F32s, Int2 to Int4,
                     Vector3D (F64); Ray, BoundingBox, BoundingSphere,
@@ -1311,7 +1340,10 @@ Sable.Math.Sparse   SparseMatrix<T> (CSR; F32, F64, Complex),
 Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     OpenOptions (positional reads and writes, metadata,
                     setLength, sync, shared and exclusive locks on the
-                    file or a range: FileLockKind, below), BufferedReader BufferedWriter
+                    file or a range: FileLockKind, below), AsyncFileHandle
+                    (a file read and written, at the position or at
+                    offsets, by a task that suspends while the blocking
+                    pool does it: no worker waits), BufferedReader BufferedWriter
                     MemoryStream TextReader EncodingWriter, NullStream,
                     TakeReader and ChainReader (take, chain), BinaryReader
                     and BinaryWriter (typed values over a stream, as
@@ -1324,9 +1356,10 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     DriveKind), Directory (create, list, lazy entries,
                     walk with attributes to skip, glob, copy, remove,
                     recursively too),
-                    Glob, Temp (files and directories removed as they are
+                    Glob, FileMatcher (include and exclude globs; .NET's
+                    FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests), FileWatcher (below; renames, filters),
+                    for tests and of what a program embeds, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
@@ -1413,7 +1446,10 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     (redacted fields), TracingHandler (traceparent),
                     HeaderPropagationHandler; FakeHttpHandler for tests
                     (below). HttpMethod HttpStatus HttpHeaders HttpBody
-                    HttpRequest HttpResponse HttpError; the codecs, for a
+                    HttpRequest HttpResponse HttpError; MultipartBody
+                    (multipart/form-data and other subtypes, each part's
+                    body read as it is sent; Sable.Web's MultipartReader
+                    reads it); the codecs, for a
                     server too: Http1 and Http1Reader (heads, chunked
                     bodies with trailers), Http2Frame Http2FrameReader
                     Http2Settings, HpackEncoder HpackDecoder (RFC 7541),
@@ -1422,11 +1458,12 @@ Sable.Net.Http      HttpClient (a base address, default fields, a timeout
                     WebSocket (RFC 6455), client and server, with
                     permessage-deflate (RFC 7692), fragments, a keep-alive
                     of pings on a Clock, its messages an AsyncSequence and
-                    over a stream of HTTP/2 (RFC 8441), and a client's
-                    over HTTP/3's too (RFC 9220); ServerSentEvent and
-                    ServerSentEventReader (HTML's text/event-stream, as an
-                    EventSource reads it). Not yet: QPACK's dynamic table,
-                    HTTP/3 server push, a server's WebSocket over HTTP/3
+                    over a stream of HTTP/2 (RFC 8441) or HTTP/3 (RFC
+                    9220); ServerSentEvent and ServerSentEventReader
+                    (HTML's text/event-stream, as an EventSource reads
+                    it); fields' typed values and DigestAuthHandler
+                    ("Typed fields", below). Not yet: QPACK's dynamic
+                    table, HTTP/3 server push
 Sable.Net.Grpc      gRPC's client over HTTP/2: GrpcChannel (an address
                     and its connections, or any HttpHandler, as a
                     FakeHttpHandler in tests), GrpcCall (unary, a server's
@@ -1623,7 +1660,9 @@ Sable.Concurrency   Channel and ThrowingChannel (unbounded, or bounded with
                     BlockingQueue (bounded or not, completed, consumed
                     by a for loop),
                     Thread (spawn, scope, park, blockOn), JoinHandle,
-                    ThreadLocal, TaskLocal, parallelFor parallelInvoke
+                    ThreadLocal, TaskLocal, TaskLocals (captured, run
+                    elsewhere; a dataflow block's work has its maker's),
+                    parallelFor parallelInvoke
                     parallelForEach, an array's and a range's parallel,
                     parallelModify parallelSplit parallelSort (§6.7),
                     ConcurrentDictionary (sharded)
@@ -1666,11 +1705,18 @@ Sable.Hosting       ApplicationBuilder and Host (services started in order,
                     timeout; signals; failure policies), HostedService,
                     ApplicationLifetime, recurring jobs (CronExpression,
                     intervals, overlap policies), HostClock (any Clock),
-                    Systemd (sd_notify), WindowsService
+                    Systemd (sd_notify), WindowsService; HealthChecks
+                    (HealthCheck, reports), publishers of a worker's health
+                    (addHealthChecks, HealthCheckPublisher,
+                    LogHealthCheckPublisher)
 Sable.CommandLine   ArgumentParser (options, flags, arguments by position,
                     subcommands; environment fallbacks, defaults, choices,
                     response files; help, usage, --version; errors that
-                    suggest what was meant), ParsedArguments, ArgumentToken;
+                    suggest what was meant; aliases, hidden ones, actions
+                    and run, styled help; completion scripts for bash, zsh,
+                    fish and PowerShell), ParsedArguments, ArgumentToken;
+                    ParsableCommand, which @commandLine derives from a
+                    struct's fields;
                     ProgressBar, ProgressGroup, ProgressTarget (bars redrawn
                     in place on a terminal, nothing elsewhere)
 Sable.Configuration ConfigurationBuilder and Configuration (providers layered,
@@ -1769,11 +1815,49 @@ Sable.Crypto        HashFunction and Digest: SHA-2, SHA-3, BLAKE2b, BLAKE3,
                     Hazmat.AesCbc, AesCtr, AesCfb and AesEcb;
                     SymmetricKey, SecureRandom, constantTimeEquals,
                     secureZero; Ed25519, ECDSA (P-256, P-384, P-521) and RSA
-                    (PSS, PKCS #1 v1.5) signatures, X25519 and ECDH, keys in
-                    PEM, DER (SPKI, PKCS #8, PKCS #1, SEC 1) and JWK
+                    (PSS, PKCS #1 v1.5) signatures, RSA encryption (OAEP,
+                    PKCS #1 v1.5), X25519 and ECDH, keys in PEM, DER (SPKI,
+                    PKCS #8, encrypted PKCS #8, PKCS #1, SEC 1) and JWK;
+                    PasswordEncryption (PBES2); SecretStore (the system's
+                    store of secrets)
+Sable.Crypto.Jose   JsonWebKey and JsonWebKeySet (RFC 7517, RFC 7638
+                    thumbprints), JsonWebSignature (RFC 7515, every form),
+                    JsonWebEncryption (RFC 7516: RSA1_5, RSA-OAEP, dir,
+                    AES and AES-GCM key wrap, ECDH-ES, PBES2; AES-GCM and
+                    AES-CBC-HMAC), JsonWebToken, JwtClaims and
+                    JwtValidator (RFC 7519, RFC 8725's checks);
+                    OpenIdConfiguration (OpenID Connect Discovery 1.0,
+                    the issuer checked) and JsonWebKeySetCache (an
+                    issuer's JWKS kept for its max-age, fetched again for
+                    a 'kid' it has not, at most once an interval, the last
+                    good set served while a fetch fails; over
+                    Sable.Net.Http, core as this is); CoseKey,
+                    CoseSign1, CoseSign, CoseMac0, CoseMac, CoseEncrypt0
+                    and CoseEncrypt (RFC 9052, RFC 9053, RFC 8230: ECDSA,
+                    EdDSA, RSA, HMAC, AES-MAC, AES-GCM, AES-CCM,
+                    ChaCha20-Poly1305; recipients direct, by AES key wrap
+                    or RSA-OAEP; Partial IVs)
 Sable.Crypto.X509   Certificate, CertificateVerifier (RFC 5280 paths, name
                     constraints, host names, revocation lists), TrustStore
-                    (the system's), CertificateBuilder, CertificateRequest
+                    (the system's stores), CertificateBuilder,
+                    CertificateRequest, Pkcs12 (and PEM bundles),
+                    CmsSignedData, CmsEnvelopedData, TimestampRequest and
+                    TimestampToken (RFC 3161)
+Sable.Crypto.DataProtection
+                    DataProtector (purpose-scoped AES-GCM payloads naming
+                    their key, purposes in a hierarchy),
+                    TimeLimitedDataProtector; KeyRing (rotation, revocation,
+                    refresh), KeyRepository (DirectoryKeyRepository, on
+                    disk or an InMemoryFileSystem), KeyEncryptor
+                    (SecretKeyEncryptor, PasswordKeyEncryptor)
+Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
+                    (scheme, name and role types, acting party), Principal
+                    (identities; current per task: Principal.with),
+                    ClaimMapping (a token's JSON claims: Entra ID, Auth0,
+                    Keycloak), ClaimsTransformation, ClaimRenaming; Policy
+                    (and, or, not; roles, claims, schemes, checks, named
+                    requirements), Authorizer, ResourceHandler,
+                    AuthorizationResult (why denied)
 Sable.Diagnostics   Logger (structured, with the current span's ids;
                     Logger.Of<T>, of T's name, which a container injects
                     through Sable.DependencyInjection; scopes in a
@@ -2465,8 +2549,27 @@ M-series machine (arm64, NEON): a dot product, a sum and a multiply over
 time, start-up included, against 84 ms for .NET 11 with
 System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). `softmax` works
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
-two units in the last place rather than as libm's. F16 and BF16 kernels are
-still to come.
+two units in the last place rather than as libm's.
+
+Beyond those (`VectorKernels+Functions.sb`, `VectorKernels+Integers.sb`), each
+into a destination or to a number as .NET's: of each element `abs`, `negate`,
+`squareRoot`, `exp`, `log`, `tanh` and `sigmoid`; arithmetic with a number for
+the second operand; `multiplyAdd` of three arrays, or with a number for the
+multiplier or the addend (rounded twice, as .NET's, not fused); `product`,
+`sumOfSquares`, `sumOfMagnitudes`, `distance`, and `argmax` and `argmin`
+(.NET's `IndexOfMax`, the first NaN where there is one); over integers
+`bitwiseAnd`, `bitwiseOr`, `xor`, `onesComplement`, `popCount`,
+`hammingBitDistance`, and `hammingDistance` of any equatable elements; and
+`convert` between F32 and F16 or BF16. The logarithm, tangent and logistic
+function are Cephes' (`VectorFunctions.sb`), worked out in the lanes'
+arithmetic like the exponential, the last elements in a vector padded with
+zeros, so each is the same number on every processor and wherever it lies:
+within 2 units in the last place for `exp` and `log` and 3 for `tanh` and
+`sigmoid`, held to libm's F64 functions by `tests/lib/Sable.Math`. A
+`Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
+`exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
+(`benchmarks/library/tensor-functions` against .NET's). Kernels of F16 and
+BF16 elements, rather than conversions to them, are still to come.
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last
@@ -2490,7 +2593,14 @@ Sable code is compiled for the processor's baseline (SSE2, NEON), and a
 function marked `@vectorised` for AVX2 and for AVX-512 (F, VL, BW and DQ) as
 well (`compiler/src/CodeGen/LlvmEmitterVectorised.sb`): its name is then a
 function that calls the widest one this processor can run, which the runtime
-has asked it once (`sable_processor_known`). Array searches, sums and
+has asked it once (`sable_processor_known`). The build for AVX2 has BMI1,
+BMI2, POPCNT, FMA and F16C with it, which the runtime asks for too: a fused
+multiply-add asked for (`SIMD.fusedMultiplyAdd`, matmul's) is one instruction
+there, where x86's baseline calls libm's `fmaf` a lane at a time, and a
+conversion to or from F16 is `vcvtps2ph`; nothing is fused that was not asked
+to be, so every build gives the same bits. What a closure made in a
+`@vectorised` function does (a loop in `withPointer`'s body) is compiled for
+each build too. Array searches, sums and
 extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
 inputs of over 240 bytes. The builds differ in one thing, the builtin
 `vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
@@ -2929,10 +3039,29 @@ A `Tensor` owns its elements and is a value, copied on write.
   3.4 ms against 12.9 ms for .NET 11 with System.Numerics.Tensors 11.0, whose
   Tensor has no matrix product (its Multiply is elementwise), so the port is
   TensorPrimitives' MultiplyAdd, a row at a time
-  (`benchmarks/library/tensor-matmul`, Apple M1 Max). OpenBLAS is on neither
+  (`benchmarks/library/tensor-matmul`, Apple M1 Max); on an Intel Raptor
+  Lake (AVX2, Windows) 2.7 ms, the kernel being `@vectorised`: x86-64's
+  baseline has no fused multiply-add, and calls libm's `fmaf` a lane at a
+  time (170 to 300 ms, `SABLE_PORTABLE=1`). OpenBLAS is on neither
   this machine nor CI's image; CI's NumPy job logs NumPy's matmul of the same
   matrices, which is the OpenBLAS its wheel brings. Other number types
   multiply element by element.
+- **Linear algebra** of a matrix of F32s or F64s (generic over
+  `BinaryFloatingPoint`), NumPy's linalg on rank 2: `LUFactorization` (partial
+  pivoting, getrf's), `CholeskyFactorization` (none unless positive definite),
+  `QRFactorization` (Householder, geqrf's reflections, so R's signs are
+  LAPACK's; Q reduced; a least-squares `solve`), `SingularValueDecomposition`
+  (one-sided Jacobi, reduced, with `rank`) and `SymmetricEigendecomposition`
+  (cyclic Jacobi, values from the least up), each made by a static `factor`
+  as Sable.Math.Sparse's are; on the tensor, `determinant()`, `inverse()` and
+  `Tensor.solve` by LU, and `eigenvalues()` of any square matrix (balanced,
+  reduced to Hessenberg form, then Francis' double-shift QR, EISPACK's as
+  Numerical Recipes gives them) as `Complex`es ordered by their parts.
+  `tools/conformance/tensors/numpy_linalg_cases.py` writes
+  `tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb` from NumPy's
+  results to ten digits, which F64 results must be within 1e-9 of and F32
+  within 1e-4, scaled by the greatest. They are loops over the elements, not
+  blocked: for the sizes a program solves on the side, not LAPACK's.
 - **Elementwise work** goes a run at a time (`Runs`): the dimensions every
   operand lets it merged, so that two contiguous tensors, or one and a
   number, are one run, and a broadcast operand repeats within a run by a step
@@ -3094,7 +3223,8 @@ changed after 2022g (Bogota, Cancun, Merida, Casey, Tehran, Chisinau and
 two of their aliases) and on the whole history of 399 of the 593 zones;
 the rest differ before 1970, where Linux builds the database with its
 `backzone` file and ICU does not, or after 2022. `system()` is `TZ`'s
-zone, else the IANA zone of the Windows id it is set to
+zone (an id, a POSIX rule, or a TZif file by its absolute path, a drive's
+or a share's here), else the IANA zone of the Windows id it is set to
 (`GetDynamicTimeZoneInformation`'s key name, by CLDR's table below, in
 the user's "Country or region"), else, where there is no data or its
 clocks keep standard time all year, the rule they keep this year, as a
@@ -3167,6 +3297,19 @@ imports nothing and reads its zones through `Sable.Core`'s `Runtime`.
 - **The interpreter** makes the same calls on POSIX, through the C library;
   on Windows it makes .NET's, whose recursive removal follows no reparse
   point but is by path.
+- **File providers.** .NET's `IFileProvider` is `FileSystem`: its physical
+  provider `DiskFileSystem`, its embedded one an `InMemoryFileSystem` made
+  of what the program carries (`InMemoryFileSystem(embedded:
+  #embed(directory: "wwwroot", bytes: true))`, spec/SYNTAX.md §21.1), its
+  composite `CompositeFileSystem`, and FileSystemGlobbing's `Matcher`
+  `FileMatcher`. A provider's root is its user's: `StaticFileMiddleware`
+  and `StaticAssets` take one, so `DiskFileSystem` has none of its own. A
+  provider's change tokens (`Watch(filter)`) are not on `FileSystem`
+  (#608): the disk's changes are `FileWatcher`'s, which configuration's
+  reload already uses, and memory and what is embedded do not change but
+  by the program's own writes; a cache's entry that goes with a change
+  takes a `CancellationToken` (`CacheEntryOptions.expiresWhen`), which a
+  watcher's events cancel.
 
 ### Processes and signals
 
@@ -3632,10 +3775,14 @@ throws `Unsupported`.
   the runtime gives an older SDK the numbers), the handle's as Windows'
   `LockFileEx` locks are, so two handles of one process conflict as two
   processes do; where there are none the whole file is `flock`'s, the
-  handle's, and a range `fcntl`'s, the process's. POSIX's locks are advisory, Windows'
-  mandatory (another handle's read or write of a locked range fails). A
-  waiting `lock` blocks its thread, as a file handle's reads do. WASI throws
-  `Unsupported`.
+  handle's, and a range `fcntl`'s, the process's. POSIX's locks are
+  advisory, Windows' mandatory (another handle's read or write of an
+  exclusively locked range fails, and its write of a shared one). POSIX's
+  `fcntl` wants a handle opened to write for an exclusive lock (`EBADF`,
+  `.InvalidInput`), Windows either kind of handle. Windows lets an ended
+  process's locks go when it gets to it, so a test waits in `lock` for
+  them rather than trying once. A waiting `lock` blocks its thread, as a
+  file handle's reads do. WASI throws `Unsupported`.
 - **Fifo.** A writer waits for a reader by looking again (an open for writing
   fails with ENXIO until there is one). A reader is opened at once; reading
   nothing before any writer has come is no end, which macOS's poll cannot
@@ -3769,6 +3916,13 @@ provider.withScope { scope in
 - **Keys.** A service is known by its `Type` and, for a keyed one, a string.
   It is kept as an `any Any` and given as the type asked for, so one that only
   the running program knows is a service like any other: `resolve(type)`.
+  Keys of any `Equatable` type, and .NET's `KeyedService.AnyKey` (one
+  registration answering every key), are not done (#608): Sable has no
+  literal protocols, so a key of a type of its own would make every
+  `key: "hot"` written today a `key: AnyKey("hot")`, and an enum's key is
+  its `rawValue` or its description, a string all the same; a registration
+  for any key would need the key asked for given to its closure, which the
+  provider's entries, made once per key, do not have.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
@@ -3942,6 +4096,43 @@ string catalogs, with Project Fluent's syntax for the files (issue #135).
 - **What is not here**: Fluent's isolation marks around placeables, and
   `DATETIME`.
 
+### Claims, principals and authorization
+
+`Sable.Security` is .NET's `System.Security.Claims` with the evaluation of
+ASP.NET Core's authorization policies, and nothing of HTTP (issue #279), so
+that a web handler, a gRPC service, a message's consumer, a job and a test
+share one model of who is calling.
+
+- **Values.** `Claim` (type, value, value type, issuer, original issuer,
+  properties), `Identity` (the scheme that authenticated it, its claims,
+  which type is its name and which its roles, the identity acting for it,
+  RFC 8693's `act`) and `Principal` (one or more identities) are
+  `Sendable`, `Serializable` and `Equatable`. A `ClaimType` is the OpenID
+  Connect name (`sub`, `email`, `role`); .NET's URIs are read as the name
+  they stand for, and `uri` gives them back.
+- **The current principal is task-local.** `principal.with { }` binds it
+  for the body, across every `await` and into the tasks spawned there; a
+  detached task begins anonymous. A dataflow block's work runs with the
+  task-locals of the code that made it (`TaskLocals`, Sable.Concurrency),
+  so a pipeline made under a principal works as it. Nothing is global or a
+  thread's.
+- **Tokens' claims.** `ClaimMapping` turns the JSON object a token
+  vouches for into an identity: `roles` a role each, `scope` and `scp` a
+  scope each, `act` the acting party, `iss` the issuer; `.auth0(namespace:)`
+  and `.keycloak(client:)` add those providers' ways (namespaced claims,
+  `realm_access` and `resource_access` roles). Reading and verifying a JWT
+  is the JOSE module's (#96), which gives it the payload.
+  `ClaimsTransformation` enriches a principal after authentication.
+- **Policies are values.** `Policy` is a union of requirements (authenticated,
+  roles, claims, schemes, a closure, a named requirement) composed with
+  `and`, `or` and `not`; `Authorizer` evaluates one, asking a named
+  requirement of its `ResourceHandler`s of the resource's type (generic
+  over it; any denial denies, else one allowing allows), and its
+  `AuthorizationResult` says why access was denied.
+- **What is not here**: attribute-based (Cedar-style) policies, a
+  `BootstrapContext`, and the web layer's authentication middleware (#102),
+  which binds the principal and calls an authorizer.
+
 ### Rate limiting
 
 `Sable.RateLimiting` is .NET's `System.Threading.RateLimiting` (issue #85),
@@ -4000,13 +4191,89 @@ Microsoft.Extensions.Http.Resilience's handler (issue #86).
   `HttpError` (`Timeout`, `Cancelled`, or `Rejected` with the strategy's
   error). `ResiliencePipeline<HttpResponse>.standardHttp` is
   `AddStandardResilienceHandler`'s pipeline, retrying 408, 429, 5xx and
-  errors and waiting as `Retry-After` says, in seconds. `RetryHandler`
+  errors and waiting as `Retry-After` says (`RetryAfter`: seconds, or an
+  HTTP date after the response's `Date`). `RetryHandler`
   (Sable.Net.Http) stays for the core library's own use, which cannot
   import an extension.
 - **What is not here**: strategies of the program's own, an action of its
-  own for each hedged attempt, `Retry-After` as an HTTP date, and
-  registering pipelines by key in a container (a named HTTP client has its
-  own: `addResilience`, `addStandardResilience`).
+  own for each hedged attempt, and registering pipelines by key in a
+  container (a named HTTP client has its own: `addResilience`,
+  `addStandardResilience`).
+
+### Typed fields, and what networking leaves out
+
+`Sable.Net.Http` reads and writes the fields whose values have a grammar
+of their own as values of a type, each `Parsable` and `Formattable`, and
+`HttpHeaders` has them as properties (none for a field missing or not of
+its type, a field set to none removed): `MediaType` (`mediaType`, and
+`accept`'s ranges, weighed and matched as RFC 9110 §12.5.1 has it),
+`CacheControl` (RFC 9111 §5.2, RFC 8246, RFC 5861), `EntityTag` and
+`EntityTagCondition` (`eTag`, `ifMatch`, `ifNoneMatch`), `HttpRange`,
+`ByteRange` and `ContentRange` (`range`, `contentRange`),
+`ContentDisposition` (RFC 6266 and RFC 7578, `filename*` of RFC 8187),
+`AuthenticationHeader` (`authorization`, and `wwwAuthenticate`'s
+challenges, a comma between two parameters told from one before another
+scheme), `RetryAfter`, and `HttpDate` (IMF-fixdate, and RFC 850's and
+asctime's read). They share one lexer of tokens, quoted strings and
+parameters (`HeaderParameter`). Sable.Web's negotiation, static files,
+downloads and multipart forms, the server's `Date`, Basic and Bearer
+credentials and Sable.Resilience's `Retry-After` are read and written
+through them; no module parses these fields by itself.
+
+`DigestAuthHandler` answers a Digest challenge (RFC 7616): SHA-256 before
+MD5, each with or without `-sess`, `userhash`, `username*` for a user that
+is not ASCII, the nonce kept and counted for later requests and answered
+again when it is stale. A request of HTTP/1.1 that has
+`Expect: 100-continue` and a body sends its head alone and the body once
+`100 Continue` comes or `expect100ContinueTimeout` (a second) has passed;
+a final status first is the answer, the body not sent and the connection
+not kept. Both ends of a TLS connection export keying material
+(`exportKeyingMaterial`: RFC 8446 §7.5, RFC 5705 for TLS 1.2), the same
+bytes as OpenSSL's; `Dns.hostName(of:)` is reverse DNS.
+
+What #604 asked for that is not here, and why:
+
+- **The system's proxy settings** on Windows and macOS. A program takes
+  `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, or an
+  `HttpProxy` it is given. The systems' own settings are mostly a proxy
+  auto-config script (WPAD, a `.pac` URL), which is JavaScript: running
+  one needs an engine the library does not have, and taking the static
+  settings alone would route the same machine's requests one way here
+  and another in the browser. Not yet.
+- **`Expect: 100-continue` over HTTP/2 and HTTP/3.** The body is sent at
+  once, as RFC 9110 lets a client: a stream refused early is reset, and
+  costs no connection.
+- **Digest's SHA-512/256 and `auth-int`.** Sable.Crypto has no SHA-512/256
+  (SHA-512 of other initial values), and `auth-int` hashes the whole body
+  before it is sent, which a streamed body cannot have; a challenge of
+  either alone is given back as the 401 it is. Few servers offer them
+  without SHA-256 or MD5 beside.
+- **OCSP stapling.** Sable.Crypto.X509 has no OCSP (X.509, below):
+  revocation is by the lists a verifier is given. A stapled response
+  that is not checked is worth nothing, and checking one is reading
+  OCSP's responses and their signers' certificates. Not yet: with OCSP.
+- **A datagram's destination and interface** (`IP_PKTINFO`, .NET's
+  `ReceiveMessageFrom`) and sending from a chosen source address. It is
+  recvmsg's and sendmsg's control data on each system (`IP_PKTINFO` and
+  `IPV6_PKTINFO` on Linux, `IP_RECVDSTADDR` on macOS, WSARecvMsg and
+  WSASendMsg on Windows) through the receive and send paths that ECN and
+  GSO already take, and a server bound to a wildcard address meanwhile
+  binds a socket to each of its addresses instead. Not yet.
+- **A lookup that stops when cancelled.** The system's resolver cannot
+  be told to stop: `getaddrinfo` runs on a thread of the runtime's, and a
+  task that is cancelled or out of time returns at once, the thread left
+  to end by itself (32 at most). Stopping one needs each system's own
+  asynchronous resolver (glibc's `getaddrinfo_a`, which musl has not;
+  `GetAddrInfoExW` and `GetAddrInfoExCancel` on Windows;
+  `DNSServiceGetAddrInfo` on macOS), three paths for what the caller
+  already does not wait for. Not yet.
+- **An interface's gateways, DNS servers and statistics.** They are each
+  system's routing table and resolver configuration (a netlink route dump
+  and resolv.conf on Linux, the routing sysctl and SystemConfiguration on
+  macOS, `GetAdaptersAddresses` on Windows), and the DNS servers of
+  systemd-resolved, macOS and Windows are per interface while resolv.conf's
+  are not: `NetworkStatistics` has the machine's TCP and UDP counters, and
+  no interface's. Not yet.
 
 ### HTTP client factory
 
@@ -4313,9 +4580,9 @@ on another (`HttpServerRequest.replacing`, `context.request`).
 | `HttpLoggingMiddleware` | `UseHttpLogging` | fields not listed logged as "[Redacted]", `Authorization`, `Cookie`, `Set-Cookie` always; no query, no bodies |
 | `HeaderPropagationMiddleware` | `UseHeaderPropagation` | only the fields named go on to the clients a request calls (`HeaderPropagationHandler`) |
 | `ExceptionHandlerMiddleware`, `DeveloperExceptionPageMiddleware`, `StatusCodePagesMiddleware` | `UseExceptionHandler`, `UseDeveloperExceptionPage`, `UseStatusCodePages` | a 500 that says nothing of the error; the developer page (development only) hides `Authorization` and `Cookie`; empty errors get a problem's details |
-| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an HMAC of an `HttpOnly`, `SameSite=Strict` cookie's random token, compared in constant time |
+| `AntiforgeryMiddleware` (`Antiforgery`) | `UseAntiforgery` | form posts (and `text/plain`, which a cross-site form can send) need the page's token: an `HttpOnly`, `SameSite=Strict` cookie's random token protected by a `DataProtector`, compared in constant time |
 | `SessionMiddleware` (`Session`) | `UseSession` | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS; 20 idle minutes; an unknown identifier never taken up; `renew()` on sign-in; no cookie until something is set; any `DistributedCache` as the store |
-| `mapHealthChecks` (`HealthChecks`, `DistributedCacheHealthCheck`, `ClosureHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
+| `mapHealthChecks` (Sable.Hosting's `HealthChecks` and `ClosureHealthCheck`, `DistributedCacheHealthCheck`) | `MapHealthChecks` | text of the status by default (the JSON report, `detailed`, says more than a stranger should know); 503 when unhealthy; `no-store`; each check within its timeout |
 
 Time is a clock each is given (a test's `TestClock`). Not here: a
 database's own health check (there is no database module: a
@@ -4362,9 +4629,30 @@ the usage and a pointer to `--help` to the standard error with 2.
   while drawn is erased, and one left on standard error by an exit, a panic
   or Ctrl-C is erased by the runtime as it undoes raw mode
   (`Console.statusLines`).
-- **Not yet.** A declarative form (a generator over a struct's fields, as
-  the issue sketches with `@derive(CommandLine)`), shell completion
-  scripts, and styling the help when it is written to a terminal.
+- **Completions.** `completionScript(for:)` writes a bash, zsh, fish or
+  PowerShell script (`CompletionShell`, `Parsable` for a `completions
+  <shell>` argument) that completes each level's subcommands, options,
+  choices and file names; what is hidden is not completed.
+- **Commands.** An option, a flag or a subcommand has `aliases`; one
+  `isHidden` (`hidden()`) is taken but neither shown, completed nor
+  suggested. `action(_:)` is what a command does, and `run()` parses and
+  does the action of the command given, or its nearest parent's, giving
+  the status. Help written by `parseOrExit` or `run` to a terminal is
+  styled as clap's (headings bold and underlined, names bold).
+- **Derived.** `@commandLine` on a struct (a library generator, docs/08,
+  so the library's interface is kept: what it writes is source in the
+  program) writes its conformance to `ParsableCommand`: `parser()`, an
+  option, a flag or an argument for each stored field, named in kebab
+  case, and `init(parsed:)`, which reads them back, so `Serve.parse(args)`
+  is a `Serve`. A field's type says what it is: a `Bool` a flag, an
+  optional one that may be missing, an array one that repeats, one with a
+  value where it is declared keeps it, any other is required; `@option`,
+  `@flag` (on an `Int`, counted) and `@argument` take `ArgumentParser`'s
+  own arguments and `name:`. `subcommands: [Check.self]` adds each one's
+  parser; what was parsed is read into the subcommand's type with its own
+  `init(parsed:)`. swift-argument-parser's `@derive`-like spelling,
+  `@derive(CommandLine)`, is not used: `@derive` is the compiler's
+  (§6.5), and a generator is how the library derives code of its own.
 
 ### Configuration
 
@@ -4505,9 +4793,11 @@ by limbs: no table is indexed by a secret anywhere.
   `deterministic: true` is the RFC's.
 - **Key formats.** `PublicKey` and `PrivateKey` are keys of any algorithm, and
   `AsymmetricPublicKey`'s and `AsymmetricPrivateKey`'s conformers those of
-  one. DER is read by its own rules alone. Encrypted PKCS #8 is not read, nor
-  curves by their parameters, nor RSA keys of more than two primes or without
-  them.
+  one. DER is read by its own rules alone. Encrypted PKCS #8 is PBES2's
+  (PBKDF2 and AES) when written, and when read PBES2 with Triple DES and
+  PKCS #12's own schemes too, deciphered by `LegacyCiphers`, with a limit
+  on the iterations a file may ask for. Curves by their parameters are not
+  read, nor RSA keys of more than two primes or without them.
 - **Randomness** is one source, `sable_random_fill` of the runtime, for
   `SecureRandom`, `SystemRandomNumberGenerator` and UUIDs: arc4random_buf on
   Apple's systems, BCryptGenRandom, WASI's random_get, and on Linux a
@@ -4646,6 +4936,87 @@ mathematics; only which roots are trusted is the system's (`TrustStore.system`).
   asked for (runtime/trust.c), so no program links with them. Elsewhere, and in
   the interpreter, the distribution's bundle is read. SSL_CERT_FILE and
   SSL_CERT_DIR, where they are set, are read instead on every system.
+- **The system's other stores** (`TrustStore.system(_:)`, read, never
+  changed): Personal, Intermediate, Root and Distrusted are Windows' MY, CA,
+  ROOT and Disallowed, and on macOS the keychains' identities, every
+  certificate of the keychains, the anchors, and what the trust settings
+  distrust
+  (runtime/keystore.c, the libraries loaded as trust.c loads them). On
+  Linux the roots alone, of the bundle: NSS's databases (cert9.db, which is
+  SQLite, of NSS's own records) are not read, as the library has no SQLite
+  and Firefox's and Chrome's stores are theirs, not the system's.
+- **PKCS #12** (`Pkcs12`) reads what OpenSSL, .NET, Java and Windows write —
+  PBES2, PKCS #12's own schemes of SHA-1 with Triple DES, RC2 or RC4, a MAC
+  of HMAC or PBMAC1, or none — with a limit on the iterations a file may ask
+  for, so that an untrusted file cannot make reading it last for ever, and
+  refuses a file of more keys than one. It writes PBES2 with AES and
+  HMAC-SHA-256 alone, as OpenSSL 3 does. A PEM bundle (a key, encrypted or
+  not, and certificates, as `openssl pkcs12` gives them) is read and
+  written by the same type.
+- **CMS** (`CmsSignedData`, `CmsEnvelopedData`, RFC 5652) signs with
+  signed attributes, attached or detached, and verifies by issuer and
+  serial or by key identifier; it encrypts AES-CBC content to RSA (OAEP or
+  PKCS #1 v1.5) and to NIST curves (ECDH, X9.63, AES key wrap), and
+  decrypts what `openssl cms` writes, a wrong PKCS #1 padding giving a
+  random key (RFC 3218).
+- **Timestamps** (RFC 3161): `TimestampRequest` is what is sent to an
+  authority, `TimestampToken` what it answers. `verify` asks that the token
+  be of the request's digest, nonce and policy (or of the message), that
+  its one signer's certificate be for timestamping alone with the purpose
+  critical, as OpenSSL asks too, and that the ESS signing certificate
+  attribute, of RFC 2634 or RFC 5816, name it; trusting the certificate is
+  the caller's, by `CertificateVerifier` at the token's time. `issue` makes
+  tokens as an authority, with an ESS attribute of SHA-256. Nothing is sent
+  over HTTP here: that is Sable.Net's, which this module does not import.
+- **Interop** is tested both ways: tools/conformance/pkcs12/make.py has
+  OpenSSL make the files of tests/lib, which the library reads, and the
+  tests have `openssl` read, decrypt and verify the library's where it is on
+  the PATH.
+- **Secrets** (`SecretStore` of Sable.Crypto) are Windows' Credential
+  Manager's, macOS's keychain's and, on Linux, the kernel's keyring of the
+  user, which keeps them while the user has a session; elsewhere
+  `CryptoError.Unavailable`. libsecret is not used: it is GLib's and needs
+  a D-Bus session with a Secret Service daemon running, which servers,
+  containers and CI do not have, while every Linux has the keyring. What
+  this gives up is a secret kept past a reboot on a Linux desktop.
+- **Keys held in hardware** (the Secure Enclave, a TPM through CNG,
+  PKCS #11) are not had. A `PrivateKey` is its numbers, which such keys
+  never give out: they need a key that signs by asking the device, which
+  this module's signers do not take yet, and each device's library is the
+  vendor's.
+
+### Data protection
+
+`Sable.Crypto.DataProtection` is ASP.NET Core's data protection: what a
+program encrypts to read back itself — a cookie, a token in a link, a value a
+client keeps. A `DataProtector` is of purposes, the application's and each
+part's below it, and a payload unprotects only by a protector of the same
+purposes over the same `KeyRing`.
+
+- **A payload** is `'S' 'D' 'P' 1`, the key's id, a random salt of 16 bytes,
+  a nonce of 12, the ciphertext and a tag of 16: AES-256-GCM under a key
+  derived by HKDF-SHA256 from the ring's key, the salt and a SHA-256 of the
+  purposes (each length-prefixed), the first 36 bytes its associated data.
+  A key of its own for each payload keeps a key's nonces from ever meeting.
+- **The ring** makes its keys as needed: one active now where none is, and
+  the default's successor once the default is within `renewalWindow` (two
+  days) of its expiration, active from that expiration, so that every
+  process has read it before it protects anything. A key lives 90 days; it
+  unprotects for as long as it is in the ring and not revoked. Revocations
+  (`revoke`, `revokeAll(createdBefore:)`) are documents too. The ring reads
+  its repository again after `refreshInterval` (a day) and whenever a
+  payload names a key it does not have. Its time is a `Clock`'s, a
+  `TestClock` in tests.
+- **Storage** is a `KeyRepository` of named documents (JSON):
+  `DirectoryKeyRepository` writes each to a file of its own under another
+  name and renames it, on disk or in an `InMemoryFileSystem`. Other stores —
+  a database, a vault — are the program's to write; the library has none.
+- **At rest** a key is stored as it is unless the options give a
+  `KeyEncryptor`: `SecretKeyEncryptor` (AES-GCM under a key kept elsewhere)
+  or `PasswordKeyEncryptor` (under a key Argon2id derives from a password,
+  its parameters stored). The key's id is the associated data. Old
+  encryptors go in `keyDecryptors`; a key none decrypts is never a default.
+- `Sable.Web`'s `Antiforgery` protects its request tokens with one.
 
 ### Calling C
 
@@ -4868,9 +5239,58 @@ What holds it together:
 - **What crosses is C's.** Integers, floats, `Bool` and pointers; an `Int`
   or an `I64` is a BigInt in JavaScript, an `I32` a number. A string or an
   object goes as bytes and an address, or as a handle the page keeps a
-  table of.
+  table of — or, waited for, as text (below).
 - **Every `@export` is the module's.** On wasm32, `@export("c")` is exported
   too: the module's host is what calls it.
+
+#### Waiting for the page
+
+What the page finishes later — a `fetch`, a timer, a user's answer, any
+promise — is waited for by a task (#797), with Sable.Core's `JavaScript`,
+which the browser's program alone has:
+
+```sable
+// The page: imports: { page: { fetchText: url => fetch(url).then(r => r.text()) } }
+async fn readme() throws(JavaScriptError) -> String {
+    return try await JavaScript.call("page.fetchText", "README.md")
+}
+```
+
+- **`JavaScript.call(function, arguments...)`** calls the page's function,
+  named as `@extern("js")` names one (`"page.fetchText"`, or the name alone
+  in `env`), with the texts as JavaScript strings, and waits for the text of
+  what it gives: what it returns, or what the promise it returns resolves
+  with. What it throws or rejects with is thrown, a `JavaScriptError` with
+  its message. The loader (`sable.mjs`) gives the program its import
+  `sable.call`, which finds the function among the imports the page gave
+  `load`.
+- **`JavaScript.wait { handle in … }`** is the step below: the body is given
+  the call's handle, an `I32`, to pass to the page through an
+  `@extern("js")` function with the work it starts, and the page settles it
+  once with `program.settle(handle, promise)` — or `program.resolve(handle,
+  value)` and `program.reject(handle, error)` — when the work is done, as
+  soon as within the body.
+- **Text crosses as itself.** The program's arguments go as UTF-8, with
+  their byte counts, which the loader decodes; what the page gives back is a
+  string as it is, an object as JSON, nothing as "", anything else as
+  `String` writes it, which the loader encodes as UTF-8 into room the
+  runtime makes (`sable_page_room`) before it settles the call
+  (`sable_page_settle`). Any of Unicode crosses, either way.
+- **The task waits; the program returns.** A task waiting for the page parks
+  in a wait list, as on a `WaitList`; when no task can run until the page
+  settles a call or a sleeper is due, the executor goes back to the page,
+  and the page's call into the program — `main`, an export — returns, the
+  tasks staying where they suspended. Settling a call queues its task, and
+  the loader runs the program on (`program.run()`, the runtime's `sable_run`)
+  as the page's microtasks run: the tasks go on in the order the page
+  settled their calls. A sleep is a `setTimeout` of the loader's
+  (`sable_next_wake`). An async `main` returns to the page while it waits,
+  and `program.ended` is its status once it has finished; `main` itself
+  gives `undefined` then (docs/05 §5.2.16).
+- **Not a continuation.** A cancellation does not end the wait: the work is
+  the page's to stop, and the task goes on when the page settles it.
+  `withContinuation` is for code that calls back on the program's side;
+  only the page settles a call of its, between its calls into the program.
 
 `BrowserTests` builds the example and runs it under Node with a stand-in for
 `requestAnimationFrame`; `InteropTests` (Sable.Symbols) checks the names.
@@ -5137,7 +5557,12 @@ closure runs and a panic in it is reported as not caught.
   WASI preview 2's sockets — which the
   parked worker waits in until the earliest timer: a task waiting for a
   socket, a child's pipe, its end or a signal suspends, and no worker blocks. Work that must block runs on a
-  blocking pool (`Task.blocking`). (See docs/04, "Async, as implemented".)
+  blocking pool (`Task.blocking`); so do the runtime's own jobs, a file's
+  read or write for `AsyncFileHandle`, whose task waits for an event the
+  job sets once it is done, as for a socket (runtime/io.c; no system has a
+  readiness for files; IOCP needs a handle opened overlapped, and io_uring
+  is yet to be measured against the pool). On WASI, with no thread to give it to, the job is done at once.
+  (See docs/04, "Async, as implemented".)
 - Tasks are heap-allocated with a growable stack segment chain; `async`
   functions are compiled to state machines so a suspended task costs only its
   live state, not a full stack. (As built: frames on a bump-allocated slab of

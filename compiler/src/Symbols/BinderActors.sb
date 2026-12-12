@@ -148,7 +148,10 @@ extension Binder {
     /// whose captures are checked; a named function, which captures
     /// nothing; or a '@Sendable' parameter, checked where its closure was
     /// written. Any other closure's captures cannot be seen.
-    fn checkSendableClosure(_ argument: BoundExpression, _ spawner: String, scoped: Bool = false) {
+    /// 'label' is what the argument is written after in the call's
+    /// parentheses, 'body: ' or nothing, which the fix of S3236 writes when
+    /// it moves a trailing closure into them.
+    fn checkSendableClosure(_ argument: BoundExpression, _ spawner: String, scoped: Bool = false, label: String = "") {
         var unconverted = argument
         while let conversion = unconverted as? BoundConversion {
             unconverted = conversion.operand
@@ -156,12 +159,12 @@ extension Binder {
 
         // A thunk that converts a function is as Sendable as the function.
         if let closure = unconverted as? BoundClosure, let wrapped = closure.wrapped {
-            checkSendableClosure(wrapped, spawner, scoped: scoped)
+            checkSendableClosure(wrapped, spawner, scoped: scoped, label: label)
             return
         }
 
         if let closure = unconverted as? BoundClosure {
-            checkTaskCaptures(closure, spawner, scoped: scoped)
+            checkTaskCaptures(closure, spawner, scoped: scoped, label: label)
             return
         }
 
@@ -169,7 +172,13 @@ extension Binder {
             return
         }
 
-        if unconverted is BoundFunctionReference || unconverted is BoundFunctionGroup || unconverted is BoundError {
+        // '.Validated(let check)': a '@Sendable' payload, checked where it was given.
+        if let access = unconverted as? BoundLocalAccess, access.local.isSendable {
+            return
+        }
+
+        // 'none', of an optional closure: no closure, and nothing captured.
+        if unconverted is BoundFunctionReference || unconverted is BoundFunctionGroup || unconverted is BoundError || Binder.isNone(unconverted) {
             return
         }
 
@@ -191,7 +200,7 @@ extension Binder {
     /// the other reads: it is captured by value, '[x = x]', or not at all. A
     /// thread of a 'Thread.scope' may, where it is the thread's alone, which
     /// ScopeChecker sees to.
-    fn checkTaskCaptures(_ closure: BoundClosure, _ spawner: String, scoped: Bool = false) {
+    fn checkTaskCaptures(_ closure: BoundClosure, _ spawner: String, scoped: Bool = false, label: String = "") {
         var inner = Set<Symbol>()
         inner.insert(closure.symbol)
         var listed = Set<Symbol>()
@@ -250,12 +259,19 @@ extension Binder {
                 reported.insert(local)
                 var seen: TypeSymbol[>..] = []
                 if local.isMutable && !scoped {
-                    error(
-                        .ERR_TaskCaptureNotSendable,
-                        access.syntax.span,
-                        "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture, or capture its value in a capture list, '[\(local.name) = \(local.name)]'"
-                    )
-                } else if let reason = Sendability.why(local.type, &seen) {
+                    let shared = "'\(local.name)' is a 'var' the task made by \(spawner) would share with the code around it, each changing what the other reads; copy it into a 'let' to capture"
+                    guard let (advice, fix) = Binder.captureListAdvice(closure.syntax, local.name, label) else {
+                        error(.ERR_TaskCaptureNotSendable, access.syntax.span, shared)
+                        continue
+                    }
+
+                    var diagnostic = SableDiagnostic.error(.ERR_TaskCaptureNotSendable, access.syntax.span, "\(shared), or capture its value in \(advice)")
+                    if let change = fix {
+                        diagnostic.fixes = [change]
+                    }
+
+                    diagnosticBag.add(diagnostic)
+                } else if !local.isSendable, let reason = Sendability.why(local.type, &seen) {
                     reportTaskCapture(access.syntax, local.name, local.type, reason, spawner)
                 }
             } else if let access = node as? BoundParameterAccess {
@@ -289,6 +305,85 @@ extension Binder {
                 }
             }
         }
+    }
+
+    /// Where a capture list that copies 'name' goes, as S3236 shows it,
+    /// and the fix that writes it there: before the closure's '{' or its
+    /// parameters, a trailing closure moved into the call's parentheses
+    /// first, or in the list the closure has. None for a closure that has
+    /// no list to write, the one 'async let' makes of its expression.
+    static fn captureListAdvice(_ closure: SyntaxNode, _ name: String, _ label: String) -> (String, DiagnosticFix?)? {
+        let entry = "\(name) = \(name)"
+        let title = "Capture '\(name)' by its value"
+        var list: CaptureListSyntax? = none
+        var after = ""
+        if let brace = BraceClosureExpressionSyntax.cast(closure) {
+            list = brace.captureList ?? brace.header?.captureList
+            after = "{ ... }"
+            if list == none, let parent = closure.parent, let call = InvocationExpressionSyntax.cast(parent), let trailing = call.trailingClosure, trailing.node == closure {
+                return Binder.trailingCaptureAdvice(call, brace, entry, title, label)
+            }
+        } else if let arrow = ClosureExpressionSyntax.cast(closure) {
+            list = arrow.captureList
+            after = "\(arrow.signature.node.text) => ..."
+        } else {
+            return none
+        }
+
+        guard let written = list else {
+            let form = "[\(entry)] \(after)"
+            return ("a capture list before the closure, '\(form)'", DiagnosticFix(title, [TextChange(TextSpan(start: closure.span.start, length: 0), "[\(entry)] ")]))
+        }
+
+        let close = written.closeBracketToken
+        let items = written.items.count
+        let listText = written.node.text
+        let form = items == 0 ? "[\(entry)]" : "\(Lexer.slice(listText, 0, listText.utf8Count - 1)), \(entry)]"
+
+        // A list after the '{' is reported (S1015), and not added to.
+        if close.isMissing || written.node.span.start > closure.span.start {
+            return ("the closure's capture list, '\(form)'", none)
+        }
+
+        return ("the closure's capture list, '\(form)'", DiagnosticFix(title, [TextChange(TextSpan(start: close.span.start, length: 0), items == 0 ? entry : ", \(entry)")]))
+    }
+
+    /// What an argument for 'parameter' is written after in a call's
+    /// parentheses: 'body: ', or nothing for a parameter with no label.
+    static fn writtenLabel(_ parameter: ParameterSymbol) -> String {
+        let label = parameter.label ?? parameter.name
+        return label == "_" ? "" : "\(label): "
+    }
+
+    /// S3236's advice for a call's trailing closure, which cannot have a
+    /// capture list: it is passed in the parentheses with one, after the
+    /// parameter's 'label'.
+    static fn trailingCaptureAdvice(_ call: InvocationExpressionSyntax, _ brace: BraceClosureExpressionSyntax, _ entry: String, _ title: String, _ label: String) -> (String, DiagnosticFix?) {
+        let callee = call.expression.node.text
+        let closure = brace.node.span
+        let moved = "\(label)[\(entry)] "
+        var form = "\(callee)(\(moved){ ... })"
+        var replaced: TextSpan? = none
+        var opening = "(" + moved
+        if let arguments = call.argumentList {
+            if arguments.arguments.count != 0 {
+                form = "\(callee)(..., \(moved){ ... })"
+                opening = ", " + moved
+                replaced = arguments.closeToken.isMissing ? none : TextSpan(from: arguments.closeToken.span.start, to: closure.start)
+            } else {
+                opening = moved
+                replaced = arguments.closeToken.isMissing ? none : TextSpan(from: arguments.openToken.span.end, to: closure.start)
+            }
+        } else {
+            replaced = TextSpan(from: call.expression.node.span.end, to: closure.start)
+        }
+
+        let advice = "a capture list before the closure, which a trailing closure cannot have: pass it in the parentheses, '\(form)'"
+        guard let span = replaced, call.labeledClosures.count == 0, call.questionToken == none else {
+            return (advice, none)
+        }
+
+        return (advice, DiagnosticFix(title, [TextChange(span, opening), TextChange(TextSpan(start: closure.end, length: 0), ")")]))
     }
 
     fn reportSharedStorage(_ access: BoundExpression, _ name: String, _ what: String, _ spawner: String) {

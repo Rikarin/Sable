@@ -36,6 +36,10 @@ struct AttributeTargets {
     static let parameter: Int = 1 << 19
     static let genericParameter: Int = 1 << 20
     static let unit: Int = 1 << 21
+    static let local: Int = 1 << 22
+
+    /// A union case's payload, written on its type: 'Validated(@Sendable (Int) -> Bool)'.
+    static let casePayload: Int = 1 << 23
 
     static let type: Int = structure | classType | actorType | proto | unionType | enumeration
     static let callable: Int = function | initializer | deinitializer | subscripts | operatorDeclaration | accessor
@@ -49,7 +53,7 @@ extension Compilation {
     /// Every attribute there is, with where it may go and how that place is
     /// described (the C#'s KnownAttributes).
     static fn knownAttribute(_ name: String) -> (Int, String)? {
-        let declarations = AttributeTargets.anything & ~AttributeTargets.unit
+        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local & ~AttributeTargets.casePayload
         return match name {
             case "inline"        => (AttributeTargets.callable, "a function")
             case "inlinable"     => (AttributeTargets.callable, "a function")
@@ -62,7 +66,7 @@ extension Compilation {
             case "immortal"      => (AttributeTargets.field, "a 'static let'")
             case "flags"         => (AttributeTargets.enumeration, "an enum")
             case "escaping"      => (AttributeTargets.parameter, "a closure parameter")
-            case "Sendable"      => (AttributeTargets.parameter, "a closure parameter")
+            case "Sendable"      => (AttributeTargets.parameter | AttributeTargets.casePayload, "a closure parameter or a union case's closure payload")
             case "autoclosure"   => (AttributeTargets.parameter, "a parameter")
             case "polymorphic"   => (AttributeTargets.callable, "a generic function")
             case "deprecated"    => (declarations, "a declaration")
@@ -92,7 +96,8 @@ extension Compilation {
             // runtime, which are checked where they are read.
             case "allow"   => (AttributeTargets.anything, "a declaration")
             case "warn"    => (AttributeTargets.anything, "a declaration")
-            case "builtin" => (AttributeTargets.anything, "a declaration")
+            case "deny"    => (AttributeTargets.anything, "a declaration")
+            case "builtin" => (AttributeTargets.anything & ~AttributeTargets.local, "a declaration")
             default        => none
         }
     }
@@ -203,6 +208,10 @@ extension Compilation {
             return (AttributeTargets.unit, "a module declaration")
         }
 
+        if LocalDeclarationStatementSyntax.cast(node) != none {
+            return (AttributeTargets.local, "a local")
+        }
+
         if AttributedTypeSyntax.cast(node) != none {
             if let parent = Compilation.syntaxParent(node) {
                 // 'f(_ k: @escaping () -> Int)': the parameter's, written on its type.
@@ -221,6 +230,11 @@ extension Compilation {
                     let function = Compilation.syntaxParent(tuple), FunctionTypeSyntax.cast(function) != none {
                     return (AttributeTargets.parameter, "a function type's parameter")
                 }
+
+                // 'Validated(@Sendable (Int) -> Bool)': a union case's payload.
+                if UnionCaseFieldSyntax.cast(parent) != none {
+                    return (AttributeTargets.casePayload, "a union case's payload")
+                }
             }
 
             return (AttributeTargets.nothing, "a type")
@@ -233,7 +247,7 @@ extension Compilation {
     /// lints or protocols of its own. (A second '@builtin', '@extern' or
     /// '@export' is reported where it is read.)
     static fn isRepeatableAttribute(_ name: String) -> Bool {
-        return name == "allow" || name == "warn" || name == "derive" || name == "builtin" || name == "extern" || name == "export"
+        return name == "allow" || name == "warn" || name == "deny" || name == "derive" || name == "builtin" || name == "extern" || name == "export"
     }
 
     /// An attribute's name as written: 'inline' for '@inline(always)'.
@@ -323,6 +337,13 @@ extension Compilation {
             }
 
             guard let known = Compilation.knownAttribute(name) else {
+                // A local has nothing for an attribute of the program's own,
+                // or a generator's, to be read from.
+                if let parent = Compilation.syntaxParent(attribute.node), LocalDeclarationStatementSyntax.cast(parent) != none {
+                    reportDeclaration(.ERR_AttributeDoesNotApply, attribute.node.span, "'@\(name)' does not apply to a local: a local takes '@allow', '@warn' and '@deny'")
+                    continue
+                }
+
                 let generator = Compilation.isGeneratorAttribute(tree, attribute, name)
                 if generator.0 {
                     if let problem = generator.1 {
@@ -419,6 +440,10 @@ extension Compilation {
                 typeBinder.deferLate([unowned self] { self.checkEscaping(attribute, name) })
             }
 
+            if name == "Sendable" && target == AttributeTargets.casePayload {
+                typeBinder.deferLate([unowned self] { self.checkSendablePayload(attribute) })
+            }
+
             if name == "autoclosure" && onParameter {
                 typeBinder.deferLate([unowned self] { self.checkAutoclosure(attribute) })
             }
@@ -484,6 +509,44 @@ extension Compilation {
                 attribute.node.span,
                 "'@\(name)' applies to a closure parameter, and '\(parameter.name)' is of type '\(type.toDisplayString())'"
             )
+        }
+    }
+
+    /// '@Sendable' on a union case's payload says the closure it carries may
+    /// run in a task (SYNTAX.md §19), so that the union may be Sendable; on a
+    /// payload of any other type it says nothing.
+    fn checkSendablePayload(_ attribute: AttributeSyntax) {
+        guard let written = Compilation.syntaxParent(attribute.node), let field = Compilation.syntaxParent(written) else {
+            return
+        }
+
+        var owner = field.parent
+        while let at = owner, getDeclaredSymbol(at) == none {
+            owner = at.parent
+        }
+
+        guard let at = owner, let unionType = getDeclaredSymbol(at) as? NamedTypeSymbol else {
+            return
+        }
+
+        for member in unionType.members {
+            guard let unionCase = member as? UnionCaseSymbol else {
+                continue
+            }
+
+            for payload in unionCase.payload where payload.declaringSyntax.contains(where: { $0 == field }) {
+                let type = payload.type
+                let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+                if !type.isError && !(held is FunctionTypeSymbol) {
+                    reportDeclaration(
+                        .ERR_AttributeDoesNotApply,
+                        attribute.node.span,
+                        "'@Sendable' applies to a closure, and this payload of '\(unionCase.name)' is of type '\(type.toDisplayString())'"
+                    )
+                }
+
+                return
+            }
         }
     }
 
@@ -828,13 +891,14 @@ extension Compilation {
     /// driver has (and a test holds to this).
     public static fn libraryGeneratorAttributes() -> (String, String[>..], String[>..])[>..] {
         return [
+            ("Sable.CommandLine", ["commandLine"], ["argument", "flag", "option"]),
             ("Sable.DependencyInjection", ["injectable", "container", "interceptable"], ["keyed", "inject", "include", "singleton", "scoped", "transient"]),
             ("Sable.Diagnostics", ["events"], ["event"]),
             ("Sable.Localization", ["localizable"], []),
             ("Sable.Serialize.Protobuf", ["protobuf"], []),
             ("Sable.Syntax", ["syntax"], ["base", "body", "category", "kinds", "text", "tokens", "trivia"]),
             ("Sable.Testing", ["mockable"], []),
-            ("Sable.Web", ["controller"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),
+            ("Sable.Web", ["controller", "openApiClient"], ["allowAnonymous", "apiVersion", "authorize", "body", "consumes", "delete", "filter", "get", "header", "patch", "post", "produces", "put", "query", "route", "service"]),
         ]
     }
 

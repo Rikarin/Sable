@@ -1,0 +1,108 @@
+module Sable.Crypto
+
+/// An X-Wing key to decapsulate with (draft-connolly-cfrg-xwing-kem): ML-KEM-768
+/// and X25519 joined, so that a secret stays one while either of them
+/// holds, against a quantum computer or a flaw in the newer of the two. The
+/// key is a seed of 32 bytes; the shared secret is 32 bytes too.
+///
+/// ```sable
+/// let key = XWingPrivateKey.generate()
+/// let (secret, ciphertext) = key.publicKey.encapsulate()
+/// assert(try! key.decapsulate(ciphertext) == secret)
+/// ```
+public struct XWingPrivateKey: Equatable, Debug, Sendable {
+    let memory: SecretMemory
+    let mlKem: MlKemPrivateKey<MlKem768>
+    let x25519: X25519PrivateKey
+
+    /// The key others encapsulate secrets to.
+    public let publicKey: XWingPublicKey
+
+    /// The key of a seed of 32 bytes, expanded by SHAKE256 into ML-KEM-768's
+    /// seed and X25519's key: the same seed is the same key.
+    ///
+    /// ```sable
+    /// let key = XWingPrivateKey.generate()
+    /// assert(try! XWingPrivateKey(seed: key.seed()) == key)
+    /// ```
+    public init(seed: U8[:]) throws(CryptoError) {
+        if seed.count != 32 {
+            throw .InvalidKey(reason: "an X-Wing seed of \(seed.count) bytes, not 32")
+        }
+
+        self.init(checked: seed)
+    }
+
+    init(checked seed: U8[:]) {
+        memory = SecretMemory(seed)
+        var expanded = Shake256.hash(seed, count: 96)
+        mlKem = MlKemPrivateKey(checked: expanded[..<64])
+        x25519 = X25519PrivateKey(checked: expanded[64...])
+        expanded.zeroSecurely()
+        var bytes = mlKem.publicKey.bytes
+        bytes.append(contentsOf: x25519.publicKey.bytes)
+        publicKey = XWingPublicKey(checked: bytes)
+    }
+
+    /// A new key from the system's random source.
+    public static fn generate() -> XWingPrivateKey {
+        var seed = SecureRandom.bytes(32)
+        let key = XWingPrivateKey(checked: seed)
+        seed.zeroSecurely()
+        return key
+    }
+
+    /// The key's seed of 32 bytes.
+    public fn seed() -> U8[>..] {
+        return memory.bytes(from: 0, count: 32)
+    }
+
+    /// The secret a ciphertext of 1120 bytes encapsulates. One not made for
+    /// this key gives a secret too, which no one else can know, as ML-KEM's
+    /// does.
+    ///
+    /// ```sable
+    /// let key = XWingPrivateKey.generate()
+    /// var (secret, ciphertext) = key.publicKey.encapsulate()
+    /// ciphertext[0] ^= 1
+    /// assert(try! key.decapsulate(ciphertext) != secret)
+    /// ```
+    public fn decapsulate(_ ciphertext: U8[:]) throws(CryptoError) -> SymmetricKey {
+        if ciphertext.count != 1120 {
+            throw .InvalidParameter(reason: "an X-Wing ciphertext of \(ciphertext.count) bytes, not 1120")
+        }
+
+        let secretM = try mlKem.decapsulate(ciphertext[..<1088])
+        let (secretX, _) = x25519.agree(with: X25519PublicKey(checked: ciphertext[1088...].toArray()))
+        return xWingCombine(secretM, secretX, ciphertext[1088...], x25519.publicKey.bytes)
+    }
+
+    /// Whether the two are the same key, in constant time.
+    public operator == (lhs: XWingPrivateKey, rhs: XWingPrivateKey) -> Bool {
+        return secretsEqual(lhs.memory, rhs.memory, count: 32)
+    }
+
+    /// What kind of key it is, and not what it is.
+    public fn debugDescription() -> String {
+        return "XWingPrivateKey"
+    }
+}
+
+/// X-Wing's combiner: SHA3-256 of both secrets, X25519's ciphertext and
+/// public key, and the label.
+fn xWingCombine(_ secretM: SymmetricKey, _ secretX: SymmetricKey, _ ciphertextX: U8[:], _ publicX: U8[:]) -> SymmetricKey {
+    var hash = Sha3_256()
+    var bytes = secretM.bytes()
+    hash.update(bytes)
+    bytes.zeroSecurely()
+    bytes = secretX.bytes()
+    hash.update(bytes)
+    bytes.zeroSecurely()
+    hash.update(ciphertextX)
+    hash.update(publicX)
+    hash.update([0x5C, 0x2E, 0x2F, 0x2F, 0x5E, 0x5C])
+    bytes = hash.finalize().bytes
+    let secret = SymmetricKey(bytes)
+    bytes.zeroSecurely()
+    return secret
+}

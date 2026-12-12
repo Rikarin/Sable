@@ -143,3 +143,70 @@ fn theClientsCertificateCrossesTcp() async throws {
     tcp.close()
     expect(await server.value == "CN=bob")
 }
+
+/// A client of the PKI's whose own check has the last word, given what
+/// the verifier found, the check's argument kept.
+fn checking(_ pki: TestPki, _ seen: Mutex<TlsCertificateCheck?>, trusts: Bool) -> TlsClientOptions {
+    var options = pki.clientOptions()
+    let verifier = CertificateVerifier(roots: TrustStore([pki.root]))
+    options.trust = .Validated(TlsCertificateValidation(verifier) { check in
+        seen.withLock { $0 = check }
+        if !trusts {
+            throw CertificateError.Invalid(reason: "not this one")
+        }
+    })
+
+    return options
+}
+
+@test
+fn aClientsOwnCheckIsGivenWhatTheVerifierFound() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let seen = Mutex<TlsCertificateCheck?>(none)
+    var client = TlsClientConnection(host: "localhost", options: checking(pki, seen, trusts: true))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete)
+    let check = seen.withLock { $0 }
+    require(check != none)
+    expect(check!.host == "localhost" && check!.certificates == [pki.leaf])
+    expect(check!.error == none)
+}
+
+@test
+fn aClientsOwnCheckMayTrustWhatTheVerifierDidNot() throws {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let other = TestPki(key: .Ed25519(.generate()), root: "Another Root")
+    let seen = Mutex<TlsCertificateCheck?>(none)
+    var client = TlsClientConnection(host: "localhost", options: checking(pki, seen, trusts: true))
+    var server = TlsServerConnection(options: other.serverOptions())
+    try exchange(&client, &server)
+    expect(client.isHandshakeComplete)
+    guard case .UnknownIssuer(_) = seen.withLock({ $0 })!.error! else {
+        expect(false, "the verifier trusted a certificate of another root")
+        return
+    }
+}
+
+@test
+fn aClientsOwnCheckMayRefuseWhatTheVerifierTrusted() {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let seen = Mutex<TlsCertificateCheck?>(none)
+    var client = TlsClientConnection(host: "localhost", options: checking(pki, seen, trusts: false))
+    var server = TlsServerConnection(options: pki.serverOptions())
+    let error = expectThrows(TlsError.self) { try exchange(&client, &server) }
+    expect(error?.alert == .badCertificate, "\(error:?)")
+    expect(seen.withLock { $0 }!.error == none)
+    expect(!client.isHandshakeComplete)
+}
+
+@test
+fn aTrustsVerifierIsTheOneItVerifiesBy() {
+    let pki = TestPki(key: .Ed25519(.generate()))
+    let verifier = CertificateVerifier(roots: TrustStore([pki.root]))
+    expect(TlsServerTrust.Verified(verifier).verifier!.roots.certificates == [pki.root])
+    expect(TlsServerTrust.Pinned([pki.leaf]).verifier == none)
+    let validated = TlsServerTrust.Validated(TlsCertificateValidation(verifier) { _ in })
+    expect(validated.verifier!.roots.certificates == [pki.root])
+    expect(TlsServerTrust.system().verifier != none)
+}

@@ -17,10 +17,10 @@
 // called: a call between the release and the allocation: not paired.
 // stored: a store into another object between: not moved, not paired.
 // branched: the release ('held = none') before a branch, the allocations
-// after it: the memory would be kept across the branch, so not paired. The
-// slot's destroy at the end of its scope, in each branch, is passed over:
-// the store of none is in the block that alone leads to the branch, so the
-// slot holds none there. dropped: no
+// after it: the release is moved into each branch (ReuseAcrossBranches)
+// and paired there. The slot's destroy at the end of its scope, in each
+// branch, is passed over: the store of none is then in the branch's block,
+// so the slot holds none there. dropped: no
 // allocation after the release in the function, which would keep the
 // memory past its return: a release.
 module M
@@ -328,15 +328,15 @@ fn main() {
 //@ run: interpret -O2
 //@ check: clean
 // A union's boxed case, matched (bump): the parameter stays owned, each
-// binding is moved into its call ('load [take]', its slot then '.Leaf'),
-// and the release of the union, after its fields are copied out, is
-// paired with the box made after the calls. A union whose payload holds an
-// object with a deinit (noisy) is paired where its release already was,
-// with the Loud of the same size class made after the call, but its next
-// link is copied into the call, not moved: the move could be seen. A union
-// only read, released at the end with no call before the box made (later),
-// is paired as a class reference is. Not paired: a case whose rebuilt box is
-// of another size class (widen).
+// binding is moved into its call ('load [take]', its slot then left empty,
+// as it ends with the arm, #841), and the release of the union, after its
+// fields are copied out, is paired with the box made after the calls. A
+// union whose payload holds an object with a deinit (noisy) is paired where
+// its release already was, with the Loud of the same size class made after
+// the call, but its next link is copied into the call, not moved: the move
+// could be seen. A union only read, released at the end with no call
+// before the box made (later), is paired as a class reference is. Not
+// paired: a case whose rebuilt box is of another size class (widen).
 module M
 union Tree {
     Leaf
@@ -421,4 +421,162 @@ fn main() {
 //@ source: a-union-taken-apart
 //@ run: dump sil -O2
 //@ view: sil sil:M.bump sil:M.widen sil:M.noisy sil:M.later
+//@ check: clean
+//=== across-branches
+//@ run: interpret -O2
+//@ check: clean
+// A release that ends its block is moved into the blocks it branches to,
+// where one of them allocates an object of its size class, and paired there
+// (ReuseAcrossBranches, #637); in a branch that allocates nothing, or calls
+// first, it is a release as before.
+// both: the parameter's last use before an 'if', a Point made in each arm:
+// paired in each.
+// oneSide: a Point made in one arm only: paired there, a release in the
+// other.
+// calledFirst: a call in the arm before the Point: moved, not paired there.
+// joined: the arms join before the Point is made: not moved, as the join
+// is reached from both arms. (The slot's end there, which finds it empty,
+// is paired with the Point after it, as ReuseMemory pairs it in a block:
+// a null token, a new Point.)
+// widened: a Wide made in the arms, of another size class: not moved.
+// noisy: a class with a deinit of its own: not moved.
+// twice: a release before a branch to a block that branches again, the
+// Point made two branches on: moved twice, and paired.
+module M
+class Point {
+    var x: Int
+    var y: Int
+    init(_ x: Int, _ y: Int) {
+        self.x = x
+        self.y = y
+    }
+}
+
+class Wide {
+    var a: Int
+    var b: Int
+    var c: Int
+    var d: Int
+    var e: Int
+    var f: Int
+    init(_ a: Int) {
+        self.a = a
+        self.b = a
+        self.c = a
+        self.d = a
+        self.e = a
+        self.f = a
+    }
+}
+
+class Noisy {
+    var x: Int
+    init(_ x: Int) {
+        self.x = x
+    }
+    deinit {
+        print("gone \(x)")
+    }
+}
+
+@inline(never)
+fn twice(_ x: Int) -> Int {
+    return x * 2
+}
+
+fn both(_ p: consuming Point, _ wide: Bool) -> Point {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    if wide {
+        return Point(x, x * 2)
+    }
+    return Point(x + 1, x)
+}
+
+fn oneSide(_ p: consuming Point, _ wide: Bool) -> Point? {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    if wide {
+        return Point(x, x * 2)
+    }
+    return none
+}
+
+fn calledFirst(_ p: consuming Point, _ wide: Bool) -> Point {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    if wide {
+        let y = twice(x)
+        return Point(x, y)
+    }
+    return Point(x, x)
+}
+
+fn joined(_ p: consuming Point, _ wide: Bool) -> Point {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    var y = x
+    if wide {
+        y = x * 2
+    }
+    return Point(x, y)
+}
+
+fn widened(_ p: consuming Point, _ wide: Bool) -> Wide {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    if wide {
+        return Wide(x * 2)
+    }
+    return Wide(x)
+}
+
+fn noisy(_ n: consuming Noisy, _ wide: Bool) -> Noisy {
+    var held: Noisy? = n
+    let x = held?.x ?? 0
+    held = none
+    if wide {
+        return Noisy(x * 2)
+    }
+    return Noisy(x)
+}
+
+fn twiceOn(_ p: consuming Point, _ a: Bool, _ b: Bool) -> Point? {
+    var held: Point? = p
+    let x = held?.x ?? 0
+    held = none
+    if a {
+        if b {
+            return Point(x, x)
+        }
+        return none
+    }
+    return none
+}
+
+fn main() {
+    let a = both(Point(1, 2), true)
+    let b = both(Point(3, 4), false)
+    let c = oneSide(Point(5, 6), true)
+    let d = oneSide(Point(7, 8), false)
+    let e = calledFirst(Point(9, 10), true)
+    let f = joined(Point(11, 12), true)
+    let g = widened(Point(13, 14), false)
+    let h = noisy(Noisy(15), true)
+    let i = twiceOn(Point(16, 17), true, true)
+    print("\(a.y) \(b.x) \(c?.y ?? -1) \(d?.y ?? -1) \(e.y) \(f.y) \(g.f) \(h.x) \(i?.x ?? -1)")
+}
+//=== across-branches-O0
+//@ source: across-branches
+//@ run: interpret -O0
+//@ check: clean
+//=== across-branches-sil
+//@ source: across-branches
+//@ run: dump sil -O2
+//@ view: sil sil:M.both sil:M.oneSide sil:M.calledFirst sil:M.joined sil:M.widened sil:M.noisy sil:M.twiceOn
 //@ check: clean

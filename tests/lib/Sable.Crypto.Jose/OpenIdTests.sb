@@ -1,0 +1,489 @@
+module OpenIdTests
+
+// OpenIdConfiguration and JsonWebKeySetCache (Sable.Crypto.Jose): OpenID
+// Connect Discovery 1.0 and an issuer's JWK Set kept, fetched from an
+// issuer of the tests' own on loopback, its time a TestClock's. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Net
+import Sable.Net.Http
+import Sable.Testing
+import Sable.Time
+
+/// What the issuer answers with, as a test sets it.
+struct Served {
+    var configuration: String = ""
+    var keys: String = "{\"keys\":[]}"
+    var cacheControl: String? = none
+
+    /// Statuses the next requests are answered with, in the place of what
+    /// they ask for, one each.
+    var statuses: Int[>..] = []
+    var paths: String[>..] = []
+}
+
+/// An OpenID Provider on loopback, at a port of the system's choosing: its
+/// configuration at /.well-known/openid-configuration and its JWK Set at
+/// /keys, a connection a request, until `stop`.
+@immutable
+final class TestIssuer {
+    let listener: TcpListener
+    let served: Mutex<Served> = Mutex(Served())
+    let task: Mutex<Task<Void>?> = Mutex(none)
+
+    init() {
+        listener = try! .bind(SocketAddress(.v4Loopback, port: 0))
+        served.withLock { $0.configuration = "{\"issuer\":\"\(self.issuer)\",\"jwks_uri\":\"\(self.issuer)/keys\"}" }
+        let accepting = Task.spawn {
+            var answering: Task<Void>[>..] = []
+            while let tcp = try? await self.listener.accept() {
+                answering.append(Task.spawn { await self.answer(tcp) })
+            }
+
+            for one in answering {
+                await one.value
+            }
+        }
+
+        task.withLock { $0 = accepting }
+    }
+
+    var issuer: String => "http://127.0.0.1:\(listener.port)"
+
+    var paths: String[>..] => served.withLock { $0.paths }
+
+    /// How many times the set was fetched.
+    var keyFetches: Int => paths.filter({ $0 == "/keys" }).count
+
+    fn set(_ change: (inout Served) -> ()) {
+        served.withLock { change(&$0) }
+    }
+
+    /// The keys served from now on, with the Cache-Control given.
+    fn publish(_ keys: JsonWebKey[>..], cacheControl: String? = none) {
+        let json = JsonWebKeySet(keys).json
+        set { served in
+            served.keys = json
+            served.cacheControl = cacheControl
+        }
+    }
+
+    fn answer(_ tcp: TcpStream) async {
+        let reader = Http1Reader(tcp)
+        do {
+            if let head = try await reader.readRequestHead() {
+                _ = try await reader.body(try Http1.requestFraming(head)).bytes()
+                let (status, body, control) = served.withLock { (served: inout Served) in
+                    served.paths.append(head.target)
+                    if !served.statuses.isEmpty {
+                        return (served.statuses.remove(at: 0), "{}", served.cacheControl)
+                    }
+
+                    return match head.target {
+                        case "/.well-known/openid-configuration" => (200, served.configuration, none)
+                        case "/keys"                             => (200, served.keys, served.cacheControl)
+                        default                                  => (404, "", none)
+                    }
+                }
+
+                let bytes = body.utf8.toArray()
+                var headers = HttpHeaders()
+                headers.set("Content-Type", "application/json")
+                headers.set("Content-Length", "\(bytes.count)")
+                headers.set("Connection", "close")
+                if let value = control {
+                    headers.set("Cache-Control", value)
+                }
+
+                var reply = Http1.responseHead(Http1ResponseHead(HttpStatus(code: status), headers: headers))
+                reply.append(contentsOf: bytes)
+                try await tcp.write(reply)
+            }
+        } catch { }
+
+        tcp.close()
+    }
+
+    fn stop() async {
+        listener.close()
+        if let accepting = task.withLock({ $0 }) {
+            await accepting.value
+        }
+    }
+}
+
+/// A client that takes no proxy from the environment.
+fn client() -> HttpClient {
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    return HttpClient(HttpClientHandler(options: options))
+}
+
+/// What the body threw, if it did.
+fn failure(_ body: async () throws(JoseError) -> ()) async -> JoseError? {
+    do {
+        try await body()
+        return none
+    } catch {
+        return error
+    }
+}
+
+fn clock() -> TestClock<UtcDateTime> {
+    return TestClock(at: .fromUnix(1_800_000_000))
+}
+
+fn signingKey(_ id: String) -> JsonWebKey {
+    return JsonWebKey(Ed25519PrivateKey.generate().anyKey, keyId: id)
+}
+
+/// A token signed by the key, expiring an hour after the clock's start.
+fn token(_ key: JsonWebKey, issuer: String) -> String {
+    var claims = JwtClaims()
+    claims.issuer = issuer
+    claims.expiration = UtcDateTime.fromUnix(1_800_003_600)
+    return try! JsonWebToken.sign(claims, with: key, algorithm: .EdDsa)
+}
+
+fn cache(_ issuer: TestIssuer, _ time: TestClock<UtcDateTime>, refetch: Duration = .minutes(5)) -> JsonWebKeySetCache {
+    return JsonWebKeySetCache(uri: issuer.issuer + "/keys", client: client(), clock: time, refetchInterval: refetch)
+}
+
+// ---- Discovery ---------------------------------------------------------------
+
+@test
+fn theConfigurationIsFetchedFromTheWellKnownPath() async throws {
+    let issuer = TestIssuer()
+    let name = issuer.issuer
+    issuer.set { served in
+        served.configuration = "{\"issuer\":\"\(name)\",\"jwks_uri\":\"\(name)/keys\","
+            + "\"authorization_endpoint\":\"\(name)/authorize\",\"token_endpoint\":\"\(name)/token\","
+            + "\"userinfo_endpoint\":\"\(name)/me\",\"registration_endpoint\":\"\(name)/register\","
+            + "\"end_session_endpoint\":\"\(name)/logout\",\"scopes_supported\":[\"openid\",\"email\"],"
+            + "\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],"
+            + "\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"EdDSA\",\"ES256\",\"none\"],"
+            + "\"token_endpoint_auth_methods_supported\":[\"private_key_jwt\"],\"claims_supported\":[\"sub\"],"
+            + "\"code_challenge_methods_supported\":[\"S256\"],\"frontchannel_logout_supported\":true}"
+    }
+
+    let configuration = try await OpenIdConfiguration.fetch(issuer: name, client: client(), requiresHttps: false)
+    await issuer.stop()
+    expect(issuer.paths == ["/.well-known/openid-configuration"])
+    expect(configuration.issuer == name && configuration.jwksUri == name + "/keys")
+    expect(configuration.authorizationEndpoint == name + "/authorize" && configuration.tokenEndpoint == name + "/token")
+    expect(configuration.userInfoEndpoint == name + "/me" && configuration.registrationEndpoint == name + "/register")
+    expect(configuration.endSessionEndpoint == name + "/logout")
+    expect(configuration.scopesSupported == ["openid", "email"] && configuration.responseTypesSupported == ["code"])
+    expect(configuration.grantTypesSupported == ["authorization_code"] && configuration.subjectTypesSupported == ["public"])
+    expect(configuration.tokenEndpointAuthMethodsSupported == ["private_key_jwt"] && configuration.claimsSupported == ["sub"])
+    expect(configuration.codeChallengeMethodsSupported == ["S256"])
+    expect(configuration.idTokenSigningAlgValuesSupported == ["EdDSA", "ES256", "none"])
+    expect(configuration.signingAlgorithms == [.EdDsa, .Es256])
+    expect(configuration["frontchannel_logout_supported"] != none && configuration["nothing"] == none)
+}
+
+@test
+fn anIssuerWithATrailingSlashIsAskedWithoutIt() async throws {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "{\"issuer\":\"https://id.example.com/\",\"jwks_uri\":\"https://id.example.com/keys\"}")
+    let configuration = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com/", client: HttpClient(fake))
+    expect(configuration.issuer == "https://id.example.com/")
+    expect(fake.requests[0].url.href == "https://id.example.com/.well-known/openid-configuration")
+    expect(fake.requests[0].headers["Accept"] == "application/json")
+}
+
+@test
+fn aConfigurationNamingAnotherIssuerIsRefused() async {
+    let issuer = TestIssuer()
+    issuer.set { $0.configuration = "{\"issuer\":\"https://evil.example.com\",\"jwks_uri\":\"https://evil.example.com/keys\"}" }
+    let name = issuer.issuer
+    let error = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: name, client: client(), requiresHttps: false)
+    }
+
+    await issuer.stop()
+    expect(error == .InvalidClaim(name: "issuer", reason: "is 'https://evil.example.com', not '\(name)'"))
+}
+
+@test
+fn httpIsRefusedUnlessAllowed() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, text: "{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"http://id.example.com/keys\"}")
+    let plain = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: "http://id.example.com", client: HttpClient(fake))
+    }
+
+    expect(plain == .Unsupported(reason: "the issuer is not an https URL: 'http://id.example.com'"))
+    expect(fake.requests.isEmpty)
+    let keys = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com", client: HttpClient(fake))
+    }
+
+    expect(keys == .Unsupported(reason: "'jwks_uri' is not an https URL: 'http://id.example.com/keys'"))
+    let notUrl = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: "not a url", client: HttpClient(fake))
+    }
+
+    expect(notUrl == .Malformed(reason: "the issuer is not a URL: 'not a url'"))
+}
+
+@test
+fn aConfigurationThatCannotBeFetchedIsUnavailable() async {
+    let issuer = TestIssuer()
+    issuer.set { $0.statuses = [404] }
+    let name = issuer.issuer
+    let missing = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: name, client: client(), requiresHttps: false)
+    }
+
+    await issuer.stop()
+    expect(missing == .Unavailable(reason: "the configuration of '\(name)' could not be fetched: the answer was 404"))
+    // No answer at all.
+    let fake = FakeHttpHandler()
+    fake.fail(with: .Timeout(Duration.seconds(10)))
+    let unanswered = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com", client: HttpClient(fake))
+    }
+
+    expect(unanswered == .Unavailable(reason: "the configuration of 'https://id.example.com' could not be fetched: \(HttpError.Timeout(Duration.seconds(10)).description())"))
+}
+
+@test
+fn aBodyTooLargeIsUnavailable() async {
+    let fake = FakeHttpHandler()
+    fake.respond(.ok, bytes: U8[>..](repeating: 0x20, count: (1 << 20) + 1))
+    let error = await failure {
+        _ = try await OpenIdConfiguration.fetch(issuer: "https://id.example.com", client: HttpClient(fake))
+    }
+
+    expect(error?.description().hasPrefix("the configuration of 'https://id.example.com' could not be read: ") == true)
+}
+
+@test(arguments: [
+    ("not json", "an OpenID Provider's configuration is not JSON"),
+    ("{\"jwks_uri\":\"https://a/keys\"}", "an OpenID Provider's configuration without 'issuer'"),
+    ("{\"issuer\":\"https://a\"}", "an OpenID Provider's configuration without 'jwks_uri'"),
+    ("{\"issuer\":1,\"jwks_uri\":\"https://a/keys\"}", "'issuer' of an OpenID Provider's configuration is not text"),
+    ("{\"issuer\":\"https://a\",\"jwks_uri\":\"https://a/keys\",\"scopes_supported\":\"openid\"}", "'scopes_supported' of an OpenID Provider's configuration is not a list"),
+    ("{\"issuer\":\"https://a\",\"jwks_uri\":\"https://a/keys\",\"claims_supported\":[1]}", "'claims_supported' of an OpenID Provider's configuration is not a list of text"),
+])
+fn aMalformedConfigurationSaysWhy(_ json: String, _ reason: String) {
+    let error = expectThrows(JoseError.self) {
+        _ = try OpenIdConfiguration.parse(json)
+    }
+
+    expect(error == .Malformed(reason: reason))
+}
+
+// ---- The JWK Set kept --------------------------------------------------------
+
+@test
+fn theSetIsKeptForItsMaxAge() async throws {
+    let issuer = TestIssuer()
+    let key = signingKey("a")
+    issuer.publish([key.publicJwk!], cacheControl: "public, max-age=600")
+    let time = clock()
+    let keys = cache(issuer, time)
+    expect(keys.current == none && keys.expiration == none)
+    expect(try await keys.keys().key(id: "a") != none)
+    expect(keys.expiration == UtcDateTime.fromUnix(1_800_000_600))
+    await time.advance(by: .seconds(599))
+    _ = try await keys.keys(forKeyId: "a")
+    expect(issuer.keyFetches == 1)
+    await time.advance(by: .seconds(1))
+    _ = try await keys.keys(forKeyId: "a")
+    await issuer.stop()
+    expect(issuer.keyFetches == 2)
+    expect(keys.current?.key(id: "a") != none)
+}
+
+@test(arguments: [
+    (none, 3600),
+    ("max-age=60", 60),
+    ("no-store", 0),
+    ("no-cache", 0),
+    ("max-age=999999", 86400),
+])
+fn theAgeIsTheResponsesWithinBounds(_ control: String?, _ seconds: Int) async throws {
+    let fake = FakeHttpHandler()
+    var headers = HttpHeaders()
+    if let value = control {
+        headers.set("Cache-Control", value)
+    }
+
+    fake.respond(.ok, headers: headers, text: "{\"keys\":[]}")
+    let time = clock()
+    let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys", client: HttpClient(fake), clock: time)
+    _ = try await keys.keys()
+    expect(keys.expiration == UtcDateTime.fromUnix(1_800_000_000 + seconds))
+}
+
+@test
+fn aKeyRotatedInIsFetchedWhenATokenNamesIt() async throws {
+    let issuer = TestIssuer()
+    let old = signingKey("2026-11")
+    let new = signingKey("2026-12")
+    issuer.publish([old.publicJwk!], cacheControl: "max-age=86400")
+    let time = clock()
+    let keys = cache(issuer, time)
+    var validator = JwtValidator(algorithms: [.EdDsa])
+    validator.issuers = [issuer.issuer]
+    _ = try await validator.validate(token(old, issuer: issuer.issuer), keys: keys, clock: time)
+    // The issuer rotates; the set kept is fresh for a day, but the new kid
+    // is not in it.
+    issuer.publish([old.publicJwk!, new.publicJwk!], cacheControl: "max-age=86400")
+    await time.advance(by: .minutes(5))
+    let read = try await validator.validate(token(new, issuer: issuer.issuer), keys: keys, clock: time)
+    expect(read.header.keyId == "2026-12")
+    _ = try await validator.validate(token(old, issuer: issuer.issuer), keys: keys, clock: time)
+    await issuer.stop()
+    expect(issuer.keyFetches == 2)
+}
+
+@test
+fn aFloodOfUnknownKeyIdsFetchesOnceAnInterval() async throws {
+    let issuer = TestIssuer()
+    let key = signingKey("real")
+    issuer.publish([key.publicJwk!], cacheControl: "max-age=86400")
+    let time = clock()
+    let keys = cache(issuer, time)
+    let validator = JwtValidator(algorithms: [.EdDsa])
+    _ = try await keys.keys()
+    for i in 0..<50 {
+        let forged = signingKey("forged-\(i)")
+        let error = await failure {
+            _ = try await validator.validate(token(forged, issuer: "x"), keys: keys, clock: time)
+        }
+
+        expect(error == .UnsuitableKey(reason: "no key of id 'forged-\(i)'"))
+    }
+
+    // The first fetch was the interval's: none of the fifty made another.
+    expect(issuer.keyFetches == 1)
+    await time.advance(by: .minutes(5))
+    for _ in 0..<50 {
+        expect(try await keys.keys(forKeyId: "forged").key(id: "forged") == none)
+    }
+
+    await issuer.stop()
+    expect(issuer.keyFetches == 2)
+}
+
+@test
+fn tasksAskingAtOnceShareOneFetch() async throws {
+    let issuer = TestIssuer()
+    issuer.publish([signingKey("a").publicJwk!])
+    let keys = cache(issuer, clock())
+    var asking: Task<Int>[>..] = []
+    for _ in 0..<8 {
+        asking.append(Task.spawn { (try? await keys.keys(forKeyId: "a"))?.keys.count ?? -1 })
+    }
+
+    for one in asking {
+        expect(await one.value == 1)
+    }
+
+    await issuer.stop()
+    expect(issuer.keyFetches == 1)
+}
+
+@test
+fn theLastGoodSetServesWhileAFetchFails() async throws {
+    let issuer = TestIssuer()
+    let key = signingKey("a")
+    issuer.publish([key.publicJwk!], cacheControl: "max-age=60")
+    let time = clock()
+    let keys = cache(issuer, time, refetch: .minutes(1))
+    let validator = JwtValidator(algorithms: [.EdDsa])
+    _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    issuer.set { $0.statuses = [500, 500] }
+    await time.advance(by: .minutes(2))
+    // Stale, and the fetch fails: the set kept is used all the same.
+    _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    expect(issuer.keyFetches == 2)
+    await time.advance(by: .minutes(1))
+    _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    expect(issuer.keyFetches == 3)
+    await time.advance(by: .minutes(1))
+    _ = try await validator.validate(token(key, issuer: "x"), keys: keys, clock: time)
+    await issuer.stop()
+    // The one after the failures came, and is kept for its minute.
+    expect(issuer.keyFetches == 4 && keys.expiration == UtcDateTime.fromUnix(1_800_000_000 + 300))
+}
+
+@test
+fn withNoSetEverFetchedTheFailureIsThrownAndNotRetriedAtOnce() async throws {
+    let issuer = TestIssuer()
+    issuer.set { $0.statuses = [503] }
+    let time = clock()
+    let keys = cache(issuer, time)
+    let uri = issuer.issuer + "/keys"
+    for _ in 0..<3 {
+        let error = await failure {
+            _ = try await keys.keys(forKeyId: "a")
+        }
+
+        expect(error == .Unavailable(reason: "the JWK Set at '\(uri)' could not be fetched: the answer was 503"))
+    }
+
+    expect(issuer.keyFetches == 1)
+    await time.advance(by: .minutes(5))
+    let read = try await keys.keys(forKeyId: "a")
+    await issuer.stop()
+    expect(read.keys.isEmpty && issuer.keyFetches == 2)
+}
+
+@test
+fn aBodyThatIsNotAKeySetIsAFailure() async {
+    let issuer = TestIssuer()
+    issuer.set { $0.keys = "{\"no\":\"keys\"}" }
+    let keys = cache(issuer, clock())
+    let uri = issuer.issuer + "/keys"
+    let error = await failure {
+        _ = try await keys.keys()
+    }
+
+    await issuer.stop()
+    expect(error == .Unavailable(reason: "the JWK Set at '\(uri)' is not one: a JWK Set without 'keys'"))
+}
+
+@test
+fn aTokenRefusedByItsAlgorithmFetchesNothing() async {
+    let issuer = TestIssuer()
+    let keys = cache(issuer, clock())
+    let validator = JwtValidator(algorithms: [.Es256])
+    let error = await failure {
+        _ = try await validator.validate(token(signingKey("a"), issuer: "x"), keys: keys, clock: clock())
+    }
+
+    await issuer.stop()
+    expect(error == .AlgorithmNotAllowed(algorithm: "EdDSA"))
+    expect(issuer.keyFetches == 0)
+}
+
+@test
+fn theCacheOfADiscoveredIssuerFetchesItsJwksUri() async throws {
+    let issuer = TestIssuer()
+    let key = signingKey("a")
+    issuer.publish([key.publicJwk!])
+    let time = clock()
+    let configuration = try await OpenIdConfiguration.fetch(issuer: issuer.issuer, client: client(), requiresHttps: false)
+    let keys = JsonWebKeySetCache(configuration, client: client(), clock: time)
+    var validator = JwtValidator(algorithms: configuration.signingAlgorithms.isEmpty ? [.EdDsa] : configuration.signingAlgorithms)
+    validator.issuers = [configuration.issuer]
+    let read = try await validator.validate(token(key, issuer: issuer.issuer), keys: keys, clock: time)
+    await issuer.stop()
+    expect(read.claims.issuer == issuer.issuer)
+    expect(issuer.paths == ["/.well-known/openid-configuration", "/keys"])
+}
+
+@test
+fn theSystemsClockIsTheDefault() {
+    let keys = JsonWebKeySetCache(uri: "https://id.example.com/keys")
+    expect(keys.uri == "https://id.example.com/keys" && keys.defaultMaxAge == .hours(1))
+    expect(keys.maximumMaxAge == .days(1) && keys.refetchInterval == .minutes(5))
+}

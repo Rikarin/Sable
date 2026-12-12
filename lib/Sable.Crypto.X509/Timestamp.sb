@@ -1,0 +1,569 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// What is asked of a timestamping authority (RFC 3161's TimeStampReq): a
+/// timestamp of a message's digest, with a nonce to know the answer by, the
+/// authority's certificate in it if it is wanted, and a policy if one is.
+/// It is sent as `der` (HTTP's `application/timestamp-query`); the answer
+/// is read by `TimestampToken.parse(response:)` and checked by `verify`.
+///
+/// ```sable
+/// let request = try! TimestampRequest(hashing: "Hello".utf8Bytes())
+/// assert(request.hashAlgorithm == .Sha256 && request.nonce != none && request.wantsCertificates)
+/// assert((try! TimestampRequest.parse(der: request.der)) == request)
+/// ```
+@derive(Equatable, Debug)
+public struct TimestampRequest: Sendable {
+    /// What the digest is by.
+    public let hashAlgorithm: HashAlgorithm
+
+    /// The digest of the message to be timestamped.
+    public let digest: U8[>..]
+
+    /// The policy the timestamp is asked under, or none for the authority's.
+    public let policy: ObjectIdentifier?
+
+    /// The nonce, an INTEGER's two's complement bytes, which the answer
+    /// must repeat; none if there is none.
+    public let nonce: U8[>..]?
+
+    /// Whether the answer is to carry the authority's certificate.
+    public let wantsCertificates: Bool
+
+    /// The request of a digest already made: by SHA-1 or SHA-2, of the
+    /// hash's length. The nonce is random unless another is given, or none.
+    public init(
+        digest: U8[:],
+        hash: HashAlgorithm,
+        policy: ObjectIdentifier? = none,
+        nonce: U8[>..]? = TimestampRequest.randomNonce(),
+        wantsCertificates: Bool = true
+    ) throws(CertificateError) {
+        try TimestampIdentifiers.checkHash(hash)
+        if digest.count != hash.digestByteCount {
+            throw .Invalid(reason: "a digest of \(digest.count) bytes, not \(hash)'s \(hash.digestByteCount)")
+        }
+
+        if let nonce {
+            if nonce.isEmpty || (nonce.count > 1 && ((nonce[0] == 0 && nonce[1] < 0x80) || (nonce[0] == 0xFF && nonce[1] >= 0x80))) {
+                throw .Invalid(reason: "a nonce that is not an INTEGER's fewest bytes")
+            }
+        }
+
+        self.hashAlgorithm = hash
+        self.digest = digest.toArray()
+        self.policy = policy
+        self.nonce = nonce
+        self.wantsCertificates = wantsCertificates
+    }
+
+    /// The request of the message's digest by the hash, with a random nonce.
+    public init(hashing message: U8[:], hash: HashAlgorithm = .Sha256, policy: ObjectIdentifier? = none, wantsCertificates: Bool = true) throws(CertificateError) {
+        try TimestampIdentifiers.checkHash(hash)
+        try self.init(digest: hash.digest(of: message).bytes, hash: hash, policy: policy, wantsCertificates: wantsCertificates)
+    }
+
+    /// Eight random bytes, positive and as few as hold them.
+    public static fn randomNonce() -> U8[>..] {
+        var bytes = SecureRandom.bytes(8)
+        bytes[0] = (bytes[0] & 0x3F) | 0x40
+        return bytes
+    }
+
+    /// The request in DER.
+    public var der: U8[>..] {
+        get {
+            // What is written is of checked values, which no writing fails.
+            return try! self.written()
+        }
+    }
+
+    fn written() throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try TimestampIdentifiers.writeImprint(writer, hashAlgorithm, digest)
+        if let policy {
+            try writer.writeObjectIdentifier(policy)
+        }
+
+        if let nonce {
+            try writer.writeIntegerBytes(nonce)
+        }
+
+        if wantsCertificates {
+            try writer.writeBool(true)
+        }
+
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A request in DER, as an authority is sent it.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> TimestampRequest {
+        var hash = HashAlgorithm.Sha256
+        var digest: U8[>..] = []
+        var policy: ObjectIdentifier? = none
+        var nonce: U8[>..]? = none
+        var wants = false
+        do {
+            var reader = AsnReader(der, rules: .Der)
+            var request = try reader.readSequence()
+            try reader.finish()
+            if try request.readInt() != 1 {
+                throw AsnError.Malformed(at: 0, reason: "a timestamp request of another version than 1")
+            }
+
+            (hash, digest) = try TimestampIdentifiers.readImprint(&request)
+            if request.isNext(.objectIdentifier) {
+                policy = try request.readObjectIdentifier()
+            }
+
+            if request.isNext(.integer) {
+                nonce = (try request.readIntegerBytes()).toArray()
+            }
+
+            if request.isNext(.bool) {
+                wants = try request.readBool()
+            }
+
+            if request.isNext(.context(0)) {
+                _ = try request.readEncoded()
+            }
+
+            try request.finish()
+        } catch {
+            throw .Malformed(reason: "not a timestamp request: \(error.description())")
+        }
+
+        return try TimestampRequest(digest: digest, hash: hash, policy: policy, nonce: nonce, wantsCertificates: wants)
+    }
+}
+
+/// A timestamp (RFC 3161's TimeStampToken): a CMS SignedData of a TSTInfo,
+/// in which a timestamping authority signs that a digest was at a time.
+/// Reading takes what OpenSSL's `ts`, .NET's `Rfc3161TimestampToken` and
+/// the public authorities answer; `issue` makes one, as an authority does.
+///
+/// `verify` checks that it is of the request or of the message, that its
+/// one signer signed it, with a certificate for timestamping alone (the
+/// purpose critical, as the RFC asks) that the signer's ESS attribute, if
+/// it has one, names. Whether that certificate is to be believed is a
+/// `CertificateVerifier`'s to say, at the timestamp's time, with the
+/// purpose `.timeStamping`.
+///
+/// ```sable
+/// let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TSA"))
+/// builder.purposes = [.timeStamping]
+/// let authority = try! builder.issued(to: key.publicKey, by: root, signingKey: rootKey)
+///
+/// let message = "Hello".utf8Bytes()
+/// let request = try! TimestampRequest(hashing: message)
+/// let answer = try! TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [7], policy: ObjectIdentifier([1, 2, 3]))
+/// let token = try! TimestampToken.parse(response: answer.response)
+/// assert(token.digest == HashAlgorithm.Sha256.digest(of: message).bytes && token.serialNumber == [7])
+/// assert((try! token.verify(request)) == authority)
+/// assert((try! token.verify(message: message)) == authority)
+/// _ = try! CertificateVerifier(roots: TrustStore([root])).verify(authority, intermediates: token.signedData.certificates, purpose: .timeStamping, at: token.time)
+/// ```
+public struct TimestampToken: Sendable {
+    /// The token as signed: its `der` is the token's.
+    public let signedData: CmsSignedData
+
+    /// The policy the authority timestamped under.
+    public let policy: ObjectIdentifier
+
+    /// What the digest is by.
+    public let hashAlgorithm: HashAlgorithm
+
+    /// The digest of what is timestamped.
+    public let digest: U8[>..]
+
+    /// The authority's number of the token, an INTEGER's two's complement
+    /// bytes.
+    public let serialNumber: U8[>..]
+
+    /// When it was, as the authority says, to its fraction of a second.
+    public let time: UtcDateTime
+
+    /// How far from the time the moment may be, if the authority says.
+    public let accuracy: Duration?
+
+    /// Whether the authority's tokens are in the order of their times.
+    public let isOrdered: Bool
+
+    /// The request's nonce, if it had one.
+    public let nonce: U8[>..]?
+
+    /// The authority's name, if it gives it.
+    public let authorityName: GeneralName?
+
+    /// The token in DER, a ContentInfo, as a signature keeps it.
+    public var der: U8[>..] => signedData.der
+
+    /// The answer an authority sends with it (a TimeStampResp, of the status
+    /// granted), in DER: HTTP's `application/timestamp-reply`.
+    public var response: U8[>..] {
+        get {
+            // The token was read, so writing it again does not fail.
+            return try! self.responseWritten()
+        }
+    }
+
+    fn responseWritten() throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try writer.writeInt(0)
+        try writer.endSequence()
+        try writer.writeEncoded(signedData.der)
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A token in DER, a ContentInfo of a SignedData.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> TimestampToken {
+        let signed = try CmsSignedData.parse(der: der)
+        if signed.contentType != TimestampIdentifiers.tstInfo {
+            throw .Malformed(reason: "not a timestamp: a CMS SignedData of \(signed.contentType)")
+        }
+
+        guard let content = signed.content else {
+            throw .Malformed(reason: "a timestamp without its TSTInfo")
+        }
+
+        do {
+            return try TimestampToken(signed, content)
+        } catch {
+            throw .Malformed(reason: "a timestamp's TSTInfo: \(error.description())")
+        }
+    }
+
+    /// The token of an authority's answer, a TimeStampResp in DER. An answer
+    /// that is not granted, with or without changes, is an Invalid error of
+    /// its status, its text and its failure.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try TimestampToken.parse(response: [0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x02])
+    ///     assertionFailure("a refusal")
+    /// } catch {
+    ///     assert(error == .Invalid(reason: "the timestamping authority refused (status 2)"))
+    /// }
+    /// ```
+    public static fn parse(response: U8[:]) throws(CertificateError) -> TimestampToken {
+        var token: U8[>..]? = none
+        var refusal: String? = none
+        do {
+            var reader = AsnReader(response, rules: .Ber)
+            var answer = try reader.readSequence()
+            try reader.finish()
+            var info = try answer.readSequence()
+            let status = try info.readInt()
+            if status != 0 && status != 1 {
+                var said = "the timestamping authority refused (status \(status)"
+                if info.isNext(.sequence) {
+                    var texts = try info.readSequence()
+                    while !texts.isAtEnd {
+                        said += ": \(try texts.readString(.Utf8))"
+                    }
+                }
+
+                if info.isNext(.bitString) {
+                    let failure = try info.readNamedBitsAsFlags()
+                    said += ", failure \(failure)"
+                }
+
+                refusal = said + ")"
+            } else {
+                token = (try answer.readEncoded()).toArray()
+                try answer.finish()
+            }
+        } catch {
+            throw .Malformed(reason: "not a timestamp response: \(error.description())")
+        }
+
+        if let refusal {
+            throw .Invalid(reason: refusal)
+        }
+
+        return try .parse(der: token!)
+    }
+
+    init(_ signed: CmsSignedData, _ content: U8[:]) throws(AsnError) {
+        var reader = AsnReader(content, rules: .Der)
+        var info = try reader.readSequence()
+        try reader.finish()
+        if try info.readInt() != 1 {
+            throw .Malformed(at: 0, reason: "a TSTInfo of another version than 1")
+        }
+
+        signedData = signed
+        policy = try info.readObjectIdentifier()
+        (hashAlgorithm, digest) = try TimestampIdentifiers.readImprint(&info)
+        serialNumber = (try info.readIntegerBytes()).toArray()
+        time = (try info.readGeneralizedTime()).instant
+        var accuracy: Duration? = none
+        if info.isNext(.sequence) {
+            var parts = try info.readSequence()
+            var nanoseconds = 0
+            if parts.isNext(.integer) {
+                nanoseconds += try parts.readInt() * 1_000_000_000
+            }
+
+            if parts.isNext(.context(0)) {
+                nanoseconds += try parts.readInt(tag: .context(0)) * 1_000_000
+            }
+
+            if parts.isNext(.context(1)) {
+                nanoseconds += try parts.readInt(tag: .context(1)) * 1_000
+            }
+
+            try parts.finish()
+            accuracy = Duration.nanoseconds(nanoseconds)
+        }
+
+        self.accuracy = accuracy
+        isOrdered = info.isNext(.bool) ? try info.readBool() : false
+        nonce = info.isNext(.integer) ? (try info.readIntegerBytes()).toArray() : none
+        var name: GeneralName? = none
+        if info.isNext(.context(0)) {
+            var tagged = try info.readExplicit(.context(0))
+            name = try GeneralName(reading: &tagged)
+            try tagged.finish()
+        }
+
+        authorityName = name
+        if info.isNext(.context(1)) {
+            _ = try info.readEncoded()
+        }
+
+        try info.finish()
+    }
+
+    /// A token of the request, as an authority answers it: of the request's
+    /// digest and nonce, under its policy or else the one given, signed by
+    /// the key, whose certificate, for timestamping, it is, with the
+    /// certificate and the chain if the request wants them. The serial
+    /// number is the authority's to keep unique, a positive integer's
+    /// bytes; the signer's certificate is named by an ESS attribute of
+    /// SHA-256, as RFC 5816 has it.
+    public static fn issue(
+        for request: TimestampRequest,
+        key: PrivateKey,
+        certificate: Certificate,
+        chain: Certificate[:] = [],
+        serialNumber: U8[:],
+        time: UtcDateTime = UtcDateTime.now(),
+        policy: ObjectIdentifier,
+        accuracy: Duration? = none,
+        isOrdered: Bool = false,
+        algorithm: SignatureAlgorithm? = none
+    ) throws(CertificateError) -> TimestampToken {
+        if serialNumber.isEmpty {
+            throw .Invalid(reason: "a timestamp of no serial number")
+        }
+
+        if let accuracy {
+            if accuracy.totalNanoseconds < 1000 {
+                throw .Invalid(reason: "an accuracy of less than a microsecond")
+            }
+        }
+
+        let content = try! TimestampToken.tstInfo(request, serialNumber, time, request.policy ?? policy, accuracy, isOrdered)
+        let signed = try CmsSignedData.signed(content, key, certificate, chain, false, algorithm, time, TimestampIdentifiers.tstInfo, request.wantsCertificates) { (_) throws(AsnError) in
+            // ESS's SigningCertificateV2, of SHA-256, its default.
+            let writer = AsnWriter(rules: .Der)
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(TimestampIdentifiers.signingCertificateV2)
+            try writer.beginSetOf()
+            try writer.beginSequence()
+            try writer.beginSequence()
+            try writer.beginSequence()
+            try writer.writeOctetString(certificate.fingerprint(.Sha256).bytes)
+            try writer.endSequence()
+            try writer.endSequence()
+            try writer.endSequence()
+            try writer.endSetOf()
+            try writer.endSequence()
+            return [try writer.bytes()]
+        }
+
+        return try! TimestampToken(signed, signed.content!)
+    }
+
+    static fn tstInfo(
+        _ request: TimestampRequest,
+        _ serialNumber: U8[:],
+        _ time: UtcDateTime,
+        _ policy: ObjectIdentifier,
+        _ accuracy: Duration?,
+        _ isOrdered: Bool
+    ) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try writer.writeObjectIdentifier(policy)
+        try TimestampIdentifiers.writeImprint(writer, request.hashAlgorithm, request.digest)
+        try writer.writeUnsignedInteger(serialNumber)
+        try writer.writeGeneralizedTime(time.withOffset(.utc))
+        if let accuracy {
+            let microseconds = accuracy.totalNanoseconds / 1000
+            try writer.beginSequence()
+            if microseconds >= 1_000_000 {
+                try writer.writeInt(microseconds / 1_000_000)
+            }
+
+            if microseconds / 1000 % 1000 != 0 {
+                try writer.writeInt(microseconds / 1000 % 1000, tag: .context(0))
+            }
+
+            if microseconds % 1000 != 0 {
+                try writer.writeInt(microseconds % 1000, tag: .context(1))
+            }
+
+            try writer.endSequence()
+        }
+
+        if isOrdered {
+            try writer.writeBool(true)
+        }
+
+        if let nonce = request.nonce {
+            try writer.writeIntegerBytes(nonce)
+        }
+
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// The authority's certificate, if the token is of the request: its
+    /// digest, its nonce and the policy it asked for, if it did.
+    public fn verify(_ request: TimestampRequest, certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
+        if request.hashAlgorithm != hashAlgorithm || request.digest != digest {
+            throw .Invalid(reason: "a timestamp of another digest than the request's")
+        }
+
+        if request.nonce != nonce {
+            throw .Invalid(reason: "a timestamp of another nonce than the request's")
+        }
+
+        if let asked = request.policy {
+            if asked != policy {
+                throw .Invalid(reason: "a timestamp of another policy than the request's")
+            }
+        }
+
+        return try self.verifySigner(certificates)
+    }
+
+    /// The authority's certificate, if the token is of the message.
+    public fn verify(message: U8[:], certificates: Certificate[:] = []) throws(CertificateError) -> Certificate {
+        if hashAlgorithm.digest(of: message).bytes != digest {
+            throw .Invalid(reason: "a timestamp of another message")
+        }
+
+        return try self.verifySigner(certificates)
+    }
+
+    /// The signature, and that it is a timestamping authority's.
+    fn verifySigner(_ certificates: Certificate[:]) throws(CertificateError) -> Certificate {
+        if signedData.signers.count != 1 {
+            throw .Invalid(reason: "a timestamp of \(signedData.signers.count) signers, not one")
+        }
+
+        let authority = (try signedData.verify(certificates: certificates))[0]
+        let purpose = authority.extension(KnownExtensions.extendedKeyUsage)
+        if authority.purposes != [KeyPurpose.timeStamping] || !(purpose?.isCritical ?? false) {
+            throw .NotForPurpose(reason: "the certificate of \(authority.subject) is not one for timestamping alone, critically")
+        }
+
+        if let attributes = signedData.signers[0].signedAttributes {
+            var names = true
+            do {
+                names = try TimestampIdentifiers.namesSigner(attributes, authority)
+            } catch {
+                throw .Malformed(reason: "a timestamp's signing certificate attribute: \(error.description())")
+            }
+
+            if !names {
+                throw .Invalid(reason: "a timestamp whose signer names another certificate than \(authority.subject)")
+            }
+        }
+
+        return authority
+    }
+}
+
+/// The object identifiers of timestamps, and their message imprints.
+struct TimestampIdentifiers {
+    static let tstInfo: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 1, 4])
+    static let signingCertificate: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 2, 12])
+    static let signingCertificateV2: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 16, 2, 47])
+
+    static fn checkHash(_ hash: HashAlgorithm) throws(CertificateError) {
+        if hash != .Sha1 && hash != .Sha256 && hash != .Sha384 && hash != .Sha512 {
+            throw .Unsupported(reason: "a timestamp of a digest by \(hash)")
+        }
+    }
+
+    /// A MessageImprint: the hash's AlgorithmIdentifier and the digest.
+    static fn writeImprint(_ writer: AsnWriter, _ hash: HashAlgorithm, _ digest: U8[:]) throws(AsnError) {
+        try writer.beginSequence()
+        if hash == .Sha1 {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(CmsIdentifiers.sha1)
+            try writer.writeNull()
+            try writer.endSequence()
+        } else {
+            try SignatureAlgorithm.writeHash(writer, hash)
+        }
+
+        try writer.writeOctetString(digest)
+        try writer.endSequence()
+    }
+
+    static fn readImprint(_ reader: inout AsnReader) throws(AsnError) -> (HashAlgorithm, U8[>..]) {
+        var imprint = try reader.readSequence()
+        let hash = try CmsIdentifiers.readHash(&imprint)
+        let digest = (try imprint.readOctetString()).toArray()
+        try imprint.finish()
+        if digest.count != hash.digestByteCount {
+            throw .Malformed(at: 0, reason: "a digest of \(digest.count) bytes by \(hash)")
+        }
+
+        return (hash, digest)
+    }
+
+    /// Whether the signer's ESS signing certificate attribute (RFC 2634's,
+    /// of SHA-1, or RFC 5035's) names the certificate first, as the one it
+    /// signed with: true too where there is none.
+    static fn namesSigner(_ attributes: U8[:], _ certificate: Certificate) throws(AsnError) -> Bool {
+        var outer = AsnReader(attributes, rules: .Ber)
+        var set = try outer.readSet()
+        while !set.isAtEnd {
+            var attribute = try set.readSequence()
+            let identifier = try attribute.readObjectIdentifier()
+            if identifier == signingCertificate || identifier == signingCertificateV2 {
+                var values = try attribute.readSetOf()
+                var value = try values.readSequence()
+                var identifiers = try value.readSequence()
+                var first = try identifiers.readSequence()
+                var hash = identifier == signingCertificate ? HashAlgorithm.Sha1 : .Sha256
+                if first.isNext(.sequence) {
+                    hash = try CmsIdentifiers.readHash(&first)
+                }
+
+                return (try first.readOctetString()).toArray() == certificate.fingerprint(hash).bytes
+            }
+        }
+
+        return true
+    }
+}

@@ -1,0 +1,227 @@
+module XsltConformance
+
+// Answers what xslt-run.py asks of Sable.Serialize.Xml's XslTransform: a
+// request a line, its fields split by tabs: "standard" or
+// "execution-error", the stylesheet's path, the source document's, and the
+// reference output's (or "-"). The answer is "ok", or why not.
+//
+// A standard case passes when the output is the reference output: as XML,
+// both read as a list of nodes (more than one element, or text, at the top
+// is let), compared by their names, attributes (in any order, namespace
+// declarations left out), text (white space between elements left out),
+// comments and processing instructions; where the reference is no XML (an
+// html or text output), as their text with white space runs made one
+// space. An execution-error case passes when compiling or transforming
+// is an error.
+
+import Sable.IO
+import Sable.Serialize.Xml
+import Sable.Text
+
+// The node and what it holds, a line each.
+fn canonical(_ node: XmlNode, _ lines: inout String[>..]) {
+    match node {
+        case .Element(let element) => {
+            var attributes: String[>..] = []
+            for attribute in element.attributes {
+                if !attribute.isNamespaceDeclaration {
+                    attributes.append(" {\(attribute.namespace)}\(attribute.localName)=\(attribute.value)")
+                }
+            }
+
+            attributes.sort()
+            lines.append("<{\(element.namespace)}\(element.localName)" + attributes.joined(separator: ""))
+            var text = ""
+            for child in element.children {
+                match child {
+                    case .Text(let each)  => text += each
+                    case .CData(let each) => text += each
+                    default => {
+                        flush(&text, &lines)
+                        canonical(child, &lines)
+                    }
+                }
+            }
+
+            flush(&text, &lines)
+            lines.append(">")
+        }
+        case .Text(let text)                              => lines.append("text \(text)")
+        case .CData(let text)                             => lines.append("text \(text)")
+        case .Comment(let text)                           => lines.append("comment \(text)")
+        case .ProcessingInstruction(let target, let data) => lines.append("pi \(target) \(data)")
+        default                                           => { }
+    }
+}
+
+// The text without white space at its ends: an indenting output adds it.
+fn trimmed(_ text: String) -> String {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    var start = 0
+    var end = bytes.count
+    while start < end && (bytes[start] == 0x20 || bytes[start] == 0x0A || bytes[start] == 0x09 || bytes[start] == 0x0D) {
+        start += 1
+    }
+
+    while end > start && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x0A || bytes[end - 1] == 0x09 || bytes[end - 1] == 0x0D) {
+        end -= 1
+    }
+
+    return String.fromUtf8Lossy(bytes[start..<end])
+}
+
+fn flush(_ text: inout String, _ lines: inout String[>..]) {
+    if !text.splitWhitespace().isEmpty {
+        lines.append("text \(trimmed(text.replacing("\r\n", with: "\n")))")
+    }
+
+    text = ""
+}
+
+// The text after its XML declaration and DOCTYPE, if it has them.
+fn body(_ text: String) -> String {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    var at = 0
+    if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        at = 3
+    }
+
+    if starts(bytes, at, "<?xml") {
+        while at + 1 < bytes.count && !(bytes[at] == 0x3F && bytes[at + 1] == 0x3E) {
+            at += 1
+        }
+
+        at += 2
+    }
+
+    var after = at
+    while after < bytes.count && (bytes[after] == 0x20 || bytes[after] == 0x0A || bytes[after] == 0x0D || bytes[after] == 0x09) {
+        after += 1
+    }
+
+    if starts(bytes, after, "<!DOCTYPE") {
+        at = after
+        while at < bytes.count && bytes[at] != 0x3E {
+            at += 1
+        }
+
+        at += 1
+    }
+
+    return at >= bytes.count ? "" : String.fromUtf8Lossy(bytes[at..<bytes.count])
+}
+
+fn starts(_ bytes: U8[>..], _ at: Int, _ text: String) -> Bool {
+    var i = at
+    for b in text.utf8 {
+        if i >= bytes.count || bytes[i] != b {
+            return false
+        }
+
+        i += 1
+    }
+
+    return true
+}
+
+// The output's nodes, a line each; none where it is no XML.
+fn nodes(_ text: String) -> String? {
+    guard let document = try? Xml.parse("<conformance-root>" + body(text) + "</conformance-root>") else {
+        return none
+    }
+
+    var lines: String[>..] = []
+    canonical(.Element(document.root), &lines)
+    return lines.joined(separator: "\n")
+}
+
+// The reference's nodes: read with the encoding it declares, where it is
+// one document.
+fn referenceNodes(_ bytes: U8[>..]) -> String? {
+    if let document = try? Xml.parse(bytes: bytes) {
+        var lines: String[>..] = ["<{}conformance-root"]
+        var text = ""
+        for child in document.children {
+            match child {
+                case .Text(let each) => text += each
+                default => {
+                    flush(&text, &lines)
+                    canonical(child, &lines)
+                }
+            }
+        }
+
+        flush(&text, &lines)
+        lines.append(">")
+        return lines.joined(separator: "\n")
+    }
+
+    return nodes(String.fromUtf8Lossy(bytes))
+}
+
+fn collapsed(_ text: String) -> String {
+    var words: String[>..] = []
+    for word in body(text).splitWhitespace() {
+        words.append(String(word))
+    }
+
+    return words.joined(separator: " ").replacing("> ", with: ">").replacing(" <", with: "<")
+}
+
+fn answer(_ fields: String[>..]) -> String {
+    let kind = fields[0]
+    let stylesheetPath = fields[1]
+    let sourcePath = fields[2]
+    let referencePath = fields[3]
+    guard let stylesheetBytes = try? File.readBytes(stylesheetPath) else {
+        return "no stylesheet"
+    }
+
+    guard let sourceBytes = try? File.readBytes(sourcePath) else {
+        return "no source"
+    }
+
+    var output = ""
+    do {
+        let stylesheet = try Xml.parse(bytes: stylesheetBytes)
+        let source = try Xml.parse(bytes: sourceBytes)
+        let transform = try XslTransform(stylesheet, uri: stylesheetPath)
+        output = try transform.transform(source, uri: sourcePath)
+    } catch {
+        return kind == "execution-error" ? "ok" : "error: " + "\(error)".replacing("\n", with: " ")
+    }
+
+    if kind == "execution-error" {
+        return "no error"
+    }
+
+    guard let referenceBytes = try? File.readBytes(referencePath) else {
+        return "no reference"
+    }
+
+    if let wanted = referenceNodes(referenceBytes) {
+        if let made = nodes(output) {
+            return made == wanted ? "ok" : "differs: " + output.replacing("\n", with: "\\n").replacing("\r", with: "")
+        }
+    }
+
+    return collapsed(output) == collapsed(String.fromUtf8Lossy(referenceBytes)) ? "ok" : "differs as text: " + output.replacing("\n", with: "\\n").replacing("\r", with: "")
+}
+
+fn main() {
+    var input = BufferedReader(Console.standardInput)
+    let output = BufferedWriter(Console.standardOutput)
+    while let line = try! input.readLine() {
+        var fields: String[>..] = []
+        for field in line.split(separator: '\t') {
+            fields.append(String(field))
+        }
+
+        var text: U8[>..] = []
+        text.append(utf8: answer(fields) + "\n")
+        try! output.write(text)
+        try! output.flush()
+    }
+}

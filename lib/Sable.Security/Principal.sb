@@ -1,0 +1,242 @@
+module Sable.Security
+
+import Sable.Concurrency
+import Sable.Serialize
+
+/// Who is calling: the identities its schemes gave it, one or more (a
+/// cookie's and a client certificate's, say). .NET's `ClaimsPrincipal`. The
+/// same in a web handler, a gRPC service, a message's consumer, a
+/// background job, a command-line tool and a test.
+///
+/// The current one is task-local (`Principal.with`): it flows across every
+/// `await`, into the tasks spawned there, a task group's and an `async
+/// let`'s, and into the work of the dataflow blocks made there; never
+/// global and never a thread's. Code that needs it says so, by taking a
+/// principal or by reading `Principal.current`.
+///
+/// ```sable
+/// let principal = Principal(identities: [
+///     Identity(scheme: "Bearer", claims: [
+///         Claim(.subject, "u_123"), Claim(.name, "Ada"), Claim(.role, "admin"),
+///         Claim("tenant", "acme", issuer: "https://login.example.com")])])
+/// assert(principal.isAuthenticated && principal.name == "Ada" && principal.isInRole("admin"))
+/// assert(principal.first("tenant")?.value == "acme")
+/// let seen = principal.with { Principal.current.name }
+/// assert(seen == "Ada" && !Principal.current.isAuthenticated)
+/// ```
+@derive(Equatable, Debug)
+public struct Principal: Sendable, Serializable {
+    /// Its identities, the first its primary one.
+    public let identities: Identity[>..]
+
+    static let local: TaskLocal<Principal> = TaskLocal(Principal())
+
+    /// A principal of the identities.
+    public init(identities: Identity[>..] = []) {
+        self.identities = identities
+    }
+
+    /// A principal of the one identity.
+    public init(_ identity: Identity) {
+        identities = [identity]
+    }
+
+    /// One no scheme authenticated, of the name and roles, for a test: its
+    /// identity's scheme is "Test", its subject and name the name.
+    ///
+    /// ```sable
+    /// let ada = Principal.authenticated("ada", roles: ["admin"], claims: [Claim(.scope, "orders:write")])
+    /// assert(ada.isAuthenticated && ada.identity?.scheme == "Test")
+    /// assert(ada.isInRole("admin") && ada.hasClaim(.scope, "orders:write") && ada.first(.subject)?.value == "ada")
+    /// ```
+    public static fn authenticated(_ name: String, roles: String[>..] = [], claims: Claim[>..] = [], scheme: String = "Test") -> Principal {
+        var all: Claim[>..] = [Claim(.subject, name), Claim(.name, name)]
+        for role in roles {
+            all.append(Claim(.role, role))
+        }
+
+        all.append(contentsOf: claims)
+        return Principal(Identity(scheme: scheme, claims: all))
+    }
+
+    /// The principal current where this is asked: one of no identity,
+    /// anonymous, where none is.
+    public static var current: Principal => Principal.local.value
+
+    /// Whether a principal is current where this is asked.
+    public static var isBound: Bool => Principal.local.isBound
+
+    /// The body run with this principal current: what it gives, or throws.
+    public fn with<R, E: Error>(_ body: () throws(E) -> R) throws(E) -> R {
+        return try Principal.local.withValue(self, body)
+    }
+
+    /// The async body run with this principal current, across its `await`s
+    /// and in the tasks it spawns.
+    ///
+    /// ```sable
+    /// let ada = Principal.authenticated("ada")
+    /// let names = await ada.with {
+    ///     await withTaskGroup(of: String?.self) { group in
+    ///         group.spawn { Principal.current.name }
+    ///         return await group.next()!
+    ///     }
+    /// }
+    /// assert(names == "ada")
+    /// ```
+    public fn with<R, E: Error>(_ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await Principal.local.withValue(self, body)
+    }
+
+    /// The body run with the principal current: `principal.with(body)`.
+    public static fn with<R, E: Error>(_ principal: Principal, _ body: () throws(E) -> R) throws(E) -> R {
+        return try Principal.local.withValue(principal, body)
+    }
+
+    /// The async body run with the principal current.
+    public static fn with<R, E: Error>(_ principal: Principal, _ body: async () throws(E) -> R) async throws(E) -> R {
+        return try await Principal.local.withValue(principal, body)
+    }
+
+    /// Its primary identity: the first authenticated, or else the first.
+    public var identity: Identity? {
+        get {
+            for identity in identities {
+                if identity.isAuthenticated {
+                    return identity
+                }
+            }
+
+            if identities.isEmpty {
+                return none
+            }
+
+            return identities[0]
+        }
+    }
+
+    /// Whether a scheme authenticated one of its identities.
+    public var isAuthenticated: Bool => identity?.isAuthenticated ?? false
+
+    /// Its primary identity's name.
+    public var name: String? => identity?.name
+
+    /// Its claims, every identity's, in order.
+    public var claims: Claim[>..] {
+        get {
+            var all: Claim[>..] = []
+            for identity in identities {
+                all.append(contentsOf: identity.claims)
+            }
+
+            return all
+        }
+    }
+
+    /// Whether one of its identities is in the role, by that identity's
+    /// role type.
+    public fn isInRole(_ role: String) -> Bool {
+        for identity in identities {
+            if identity.isInRole(role) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The first claim of the type, of the first identity that has one.
+    public fn first(_ type: ClaimType) -> Claim? {
+        for identity in identities {
+            if let claim = identity.first(type) {
+                return claim
+            }
+        }
+
+        return none
+    }
+
+    /// The first claim of the type of the name.
+    public fn first(_ type: String) -> Claim? => first(ClaimType(type))
+
+    /// The first claim the predicate takes.
+    public fn first(where accepts: (Claim) -> Bool) -> Claim? {
+        for identity in identities {
+            if let claim = identity.first(where: accepts) {
+                return claim
+            }
+        }
+
+        return none
+    }
+
+    /// Every identity's claims of the type, in order.
+    ///
+    /// ```sable
+    /// let reader = Principal.authenticated("ada", claims: [Claim(.scope, "orders:read"), Claim(.scope, "orders:write")])
+    /// assert(reader.all("scope").count == 2)
+    /// ```
+    public fn all(_ type: ClaimType) -> Claim[>..] {
+        var found: Claim[>..] = []
+        for identity in identities {
+            found.append(contentsOf: identity.all(type))
+        }
+
+        return found
+    }
+
+    /// Every identity's claims of the type of the name, in order.
+    public fn all(_ type: String) -> Claim[>..] => all(ClaimType(type))
+
+    /// Whether one of its identities has a claim of the type.
+    public fn hasClaim(_ type: ClaimType) -> Bool => first(type) != none
+
+    /// Whether one of its identities has a claim of the type of the name.
+    public fn hasClaim(_ type: String) -> Bool => hasClaim(ClaimType(type))
+
+    /// Whether one of its identities has a claim of the type and the value.
+    public fn hasClaim(_ type: ClaimType, _ value: String) -> Bool {
+        for identity in identities {
+            if identity.hasClaim(type, value) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether one of its identities has a claim of the type of the name
+    /// and the value.
+    public fn hasClaim(_ type: String, _ value: String) -> Bool => hasClaim(ClaimType(type), value)
+
+    /// This principal with the identity added, last.
+    public fn adding(_ identity: Identity) -> Principal {
+        var all = identities
+        all.append(identity)
+        return Principal(identities: all)
+    }
+
+    /// Written as a struct of its identities.
+    ///
+    /// ```sable
+    /// let ada = Principal.authenticated("ada")
+    /// let text = try! Json.encode(ada)
+    /// assert(text == "{\"identities\":[{\"scheme\":\"Test\",\"claims\":[{\"type\":\"sub\",\"value\":\"ada\"},{\"type\":\"name\",\"value\":\"ada\"}]}]}")
+    /// assert(try! Json.decode(Principal.self, from: text) == ada)
+    /// ```
+    public fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.beginStruct("Principal", count: 1)
+        try encoder.encodeField("identities")
+        try identities.encode(to: encoder)
+        try encoder.endStruct()
+    }
+
+    public static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Principal {
+        try decoder.beginStruct("Principal")
+        if !decoder.hasField("identities") {
+            return Principal()
+        }
+
+        return Principal(identities: try decoder.field("identities").decodeElements(Identity.self))
+    }
+}

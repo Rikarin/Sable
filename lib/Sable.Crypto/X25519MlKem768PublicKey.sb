@@ -1,0 +1,82 @@
+module Sable.Crypto
+
+import Sable.Text
+
+/// An X25519MLKEM768 key share, a client's in TLS: ML-KEM-768's public key
+/// and X25519's, 1216 bytes.
+///
+/// ```sable
+/// let client = X25519MlKem768PrivateKey.generate()
+/// let share = try! X25519MlKem768PublicKey(client.publicKey.bytes)
+/// let (secret, serverShare) = try! share.encapsulate()
+/// assert(serverShare.count == 1120)
+/// assert(try! client.decapsulate(serverShare) == secret)
+/// ```
+@derive(Equatable, Hashable)
+public struct X25519MlKem768PublicKey: Hashable, Debug, Sendable {
+    /// The key share's bytes.
+    public let bytes: U8[>..]
+
+    /// The key share those 1216 bytes are, if ML-KEM-768's part is one.
+    public init(_ bytes: U8[:]) throws(CryptoError) {
+        if bytes.count != 1216 {
+            throw .InvalidKey(reason: "an X25519MLKEM768 public key of \(bytes.count) bytes, not 1216")
+        }
+
+        _ = try MlKemPublicKey<MlKem768>(bytes[..<1184])
+        self.bytes = bytes.toArray()
+    }
+
+    init(checked bytes: consuming U8[>..]) {
+        self.bytes = bytes
+    }
+
+    /// Its ML-KEM-768 part.
+    public var mlKem: MlKemPublicKey<MlKem768> => MlKemPublicKey(checked: bytes[..<1184].toArray())
+
+    /// Its X25519 part.
+    public var x25519: X25519PublicKey => X25519PublicKey(checked: bytes[1184...].toArray())
+
+    /// A new secret of 64 bytes, and the ciphertext of 1120 bytes that tells
+    /// it to the key's holder alone, the server's key share. It throws where
+    /// X25519's part is a point of small order.
+    public fn encapsulate() throws(CryptoError) -> (sharedSecret: SymmetricKey, ciphertext: U8[>..]) {
+        var randomness = SecureRandom.bytes(64)
+        defer {
+            randomness.zeroSecurely()
+        }
+
+        return try encapsulateWith(randomness)
+    }
+
+    /// The secret, and the ciphertext, of the 64 bytes of randomness given:
+    /// ML-KEM's 32, then X25519's key. For known-answer tests; anything else
+    /// wants `encapsulate()`.
+    ///
+    /// ```sable
+    /// let key = X25519MlKem768PrivateKey.generate().publicKey
+    /// let randomness = SecureRandom.bytes(64)
+    /// assert(try! key.encapsulate(randomness: randomness).ciphertext == (try! key.encapsulate(randomness: randomness)).ciphertext)
+    /// ```
+    public fn encapsulate(randomness: U8[:]) throws(CryptoError) -> (sharedSecret: SymmetricKey, ciphertext: U8[>..]) {
+        if randomness.count != 64 {
+            throw .InvalidParameter(reason: "X25519MLKEM768's randomness is of 64 bytes, not \(randomness.count)")
+        }
+
+        return try encapsulateWith(randomness)
+    }
+
+    fn encapsulateWith(_ randomness: U8[:]) throws(CryptoError) -> (sharedSecret: SymmetricKey, ciphertext: U8[>..]) {
+        let ephemeral = X25519PrivateKey(checked: randomness[32...])
+        let secretX = try ephemeral.sharedSecret(with: x25519)
+        let (secretM, ciphertextM) = MlKemScheme(.MlKem768).encapsulate(bytes[..<1184], randomness[..<32])
+        var ciphertext = ciphertextM
+        ciphertext.append(contentsOf: ephemeral.publicKey.bytes)
+        return (hybridSecret(secretM, secretX), ciphertext)
+    }
+
+    /// The type and the key in hexadecimal.
+    public fn debugDescription() -> String {
+        return "X25519MlKem768PublicKey(" + Hex.encode(bytes) + ")"
+    }
+}

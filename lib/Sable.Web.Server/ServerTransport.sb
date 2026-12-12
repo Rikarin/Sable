@@ -73,7 +73,10 @@ final class RawStream: AsyncReader, AsyncWriter {
 final class ServerTransport: AsyncReader, AsyncWriter {
     let raw: RawStream
     let tls: TlsStream<RawStream>?
+
+    // The bytes given back and not yet read again: pending[pendingAt...].
     var pending: U8[>..] = []
+    var pendingAt: Int = 0
 
     init(_ raw: RawStream, _ tls: TlsStream<RawStream>?) {
         self.raw = raw
@@ -87,20 +90,22 @@ final class ServerTransport: AsyncReader, AsyncWriter {
     /// The bytes read first, before any other.
     fn giveBack(_ bytes: U8[:]) {
         var all = bytes.toArray()
-        all.append(contentsOf: pending)
+        all.append(contentsOf: pending[pendingAt...])
         pending = all
+        pendingAt = 0
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
-        if !pending.isEmpty {
-            if count >= pending.count {
+        if pendingAt < pending.count {
+            if pendingAt == 0 && count >= pending.count {
                 let all = pending
                 pending = []
                 return all
             }
 
-            let taken = pending[0..<count].toArray()
-            pending = pending[count...].toArray()
+            let end = pending.count - pendingAt < count ? pending.count : pendingAt + count
+            let taken = pending[pendingAt..<end].toArray()
+            self.took(end)
             return taken
         }
 
@@ -112,10 +117,11 @@ final class ServerTransport: AsyncReader, AsyncWriter {
     }
 
     fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
-        if !pending.isEmpty {
-            let got = try await read(upTo: bytes.count)
-            bytes[0..<got.count] = got
-            return got.count
+        if pendingAt < pending.count {
+            let count = pending.count - pendingAt < bytes.count ? pending.count - pendingAt : bytes.count
+            bytes[0..<count] = pending[pendingAt..<pendingAt + count]
+            self.took(pendingAt + count)
+            return count
         }
 
         if let secure = tls {
@@ -123,6 +129,15 @@ final class ServerTransport: AsyncReader, AsyncWriter {
         }
 
         return try await raw.read(into: &bytes)
+    }
+
+    // The bytes given back read to 'end': all of them let go.
+    fn took(_ end: Int) {
+        pendingAt = end
+        if pendingAt == pending.count {
+            pending = []
+            pendingAt = 0
+        }
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {

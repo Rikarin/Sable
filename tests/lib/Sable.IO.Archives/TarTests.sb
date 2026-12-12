@@ -472,6 +472,76 @@ fn theAsyncOnesHaveGnusFormatToo() async throws {
     expect(back?.linkTarget == link.linkTarget)
 }
 
+// The bytes, at most 'step' at a time, copied into the reader's slice: a
+// read(upTo:) is a failure, so that none is made where read(into:) is.
+final class Trickle: AsyncReader {
+    let bytes: U8[>..]
+    let step: Int
+    var at: Int = 0
+
+    init(_ bytes: U8[>..], step: Int) {
+        self.bytes = bytes
+        self.step = step
+    }
+
+    fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        throw .InvalidData(what: "read(upTo:)")
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        var count = self.bytes.count - at < bytes.count ? self.bytes.count - at : bytes.count
+        count = count < step ? count : step
+        bytes[0..<count] = self.bytes[at..<at + count]
+        at += count
+        return count
+    }
+}
+
+@test(arguments: [1, 7, 4096])
+fn theAsyncReaderReadsIntoTheCallersBytes(_ step: Int) async throws {
+    let made = archive { (writer: TarWriter<MemoryStream>) throws(IoError) in
+        var entry = TarEntry("x".repeated(300))
+        entry.attributes = ["comment": "y"]
+        try writer.add(entry, bytes(1000))
+        try writer.add(TarEntry("skipped"), bytes(700))
+        try writer.add(TarEntry("last"), [1, 2, 3])
+    }
+
+    let reader = AsyncTarReader(Trickle(made, step: step))
+    let first = try await reader.next()
+    expect(first?.name == "x".repeated(300) && first!.attributes["comment"] == "y")
+    var room = U8[>..](repeating: 0, count: 300)
+    var all: U8[>..] = []
+    while true {
+        let got = try await reader.read(into: &room[0...])
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: room[0..<got])
+    }
+
+    expect(all == bytes(1000))
+    expect((try await reader.next())?.name == "skipped")
+    expect((try await reader.next())?.name == "last")
+    expect(try await reader.read(into: &room[0..<0]) == 0, "an empty slice reads none")
+    // As much as the reader under it gives, up to the slice's room.
+    expect(try await reader.read(into: &room[0..<2]) == (step == 1 ? 1 : 2) && room[0] == 1)
+    expect((try await reader.next()) == none)
+}
+
+@test
+fn theAsyncReaderFindsAnEntryCutShort() async throws {
+    let made = archive { (writer: TarWriter<MemoryStream>) throws(IoError) in try writer.add(TarEntry("a"), bytes(1000)) }
+    let reader = AsyncTarReader(Trickle(made[..<1024].toArray(), step: 4096))
+    expect((try await reader.next())?.size == 1000)
+    await expectThrows(saying: "the stream ended before what was needed") {
+        var room = U8[>..](repeating: 0, count: 2000)
+        expect(try await reader.read(into: &room[0...]) == 512)
+        _ = try await reader.read(into: &room[0...])
+    }
+}
+
 @test
 fn theAsyncReaderSaysWhatIsWrong() async throws {
     let cut = Pipe()

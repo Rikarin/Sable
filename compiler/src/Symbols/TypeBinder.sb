@@ -533,17 +533,65 @@ public final class TypeBinder {
 
         parameter.typeResolver = {
             let previous = self.diagnosticBag.anchoredAt(syntax.node)
+            defer {
+                self.diagnosticBag.restore(previous)
+            }
+
             let written = self.bindType(syntax.type, parameter.containingSymbol ?? parameter, scope)
-            self.diagnosticBag.restore(previous)
 
             // 'values: Int...' is written as the element type and is a
             // sequence of them inside the body.
-            if parameter.isVariadic {
-                return ArrayTypeSymbol(written, .Slice)
+            return self.parameterType(parameter.isVariadic ? ArrayTypeSymbol(written, .Slice) : written, parameter, syntax.type.node.span)
+        }
+    }
+
+    /// A parameter's type as its function takes it. A 'some P' that is the
+    /// parameter's type is its function's own type parameter: the first
+    /// 'some' parameter's is 1, the next 2, so each is a type parameter of
+    /// its own (FunctionSymbol.opaqueTypeParameters) and two given
+    /// different types are two types. One anywhere else in it — '() -> some
+    /// P', '(some P)[]', 'some P...' — stands for no type a call could
+    /// choose: S3115.
+    public fn parameterType(_ type: TypeSymbol, _ parameter: ParameterSymbol, _ span: TextSpan) -> TypeSymbol {
+        guard let function = parameter.containingSymbol as? FunctionSymbol else {
+            return type
+        }
+
+        guard let opaque = type as? OpaqueTypeSymbol, opaque.origin == none else {
+            if let loose = TypeBinder.someParameterIn(type) {
+                return error(.ERR_SomeNotAParameter, span, "'\(loose.toDisplayString())' in '\(type.toDisplayString())' is no type a call can choose: only a parameter's whole type may be 'some P'; give the function a type parameter, '<T: \(loose.constraint.toDisplayString())>', and write 'T'")
             }
 
-            return written
+            return type
         }
+
+        var position = 1
+        for other in function.parameters {
+            if other === parameter {
+                return opaque.at(position)
+            }
+
+            if let earlier = other.type as? OpaqueTypeSymbol, earlier.origin == none {
+                position += 1
+            }
+        }
+
+        return type
+    }
+
+    /// The first 'some P' in a type that is no result's or local's own, or
+    /// none.
+    public static fn someParameterIn(_ type: TypeSymbol) -> OpaqueTypeSymbol? {
+        var found: OpaqueTypeSymbol? = none
+        _ = TypeSubstitution.reveal(type, { opaque in
+            if found == none {
+                found = opaque
+            }
+
+            return none
+        })
+
+        return found
     }
 
     public fn bindUnionCaseFieldType(_ parameter: ParameterSymbol, _ syntax: UnionCaseFieldSyntax) {
@@ -642,14 +690,26 @@ public final class TypeBinder {
             return core.string
         }
 
-        // '#embed("file")' is a string literal; '#embed(directory: "dir")' an array of them, by path.
+        // '#embed("file")' is a string literal; '#embed(directory: "dir")' an array of them, by path;
+        // with 'bytes: true', 'U8[>..]' in place of each file's text.
         if let builtin = BuiltinExpressionSyntax.cast(node), builtin.nameToken.text == "embed", let list = builtin.argumentList, !list.arguments.isEmpty {
-            if list.arguments[0].nameToken == none {
-                return core.string
+            let last = list.arguments[list.arguments.count - 1]
+            var isBytes = false
+            if last.nameToken?.text == "bytes", let literal = LiteralExpressionSyntax.cast(last.expression.node) {
+                isBytes = literal.token.kind == SableKind.TrueKeyword.raw
             }
 
-            let labels: String?[>..] = ["path", "text"]
-            return ArrayTypeSymbol(TupleTypeSymbol([core.string, core.string], labels), .Grow)
+            var text: TypeSymbol = core.string
+            if isBytes {
+                text = ArrayTypeSymbol(core.u8, .Grow)
+            }
+
+            if list.arguments[0].nameToken == none {
+                return text
+            }
+
+            let labels: String?[>..] = ["path", isBytes ? "bytes" : "text"]
+            return ArrayTypeSymbol(TupleTypeSymbol([core.string, text], labels), .Grow)
         }
 
         if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty {

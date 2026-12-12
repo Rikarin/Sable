@@ -1,0 +1,222 @@
+module Sable.Math
+
+/// The discrete Fourier transform of a count of complex numbers, planned
+/// once and done any number of times (NumPy's `fft.fft` and `fft.ifft`,
+/// FFTW's plan): the forward transform Xₖ = Σ xⱼ e^(-2πi jk/n), unscaled, and
+/// the inverse with e^(+2πi jk/n), scaled by 1/n unless asked not to be.
+///
+/// A fast transform of any count: decimation in time, a stage for each of
+/// the count's factors, fours first, then a two, threes, fives and any other
+/// primes, whose stages take p² products a group (so a count that is a large
+/// prime takes n² time). The roots of unity are worked out once, in F64, and
+/// rounded to the float. An element's error is about the float's epsilon
+/// times the largest element times log n.
+///
+/// ```sable
+/// let plan = FourierTransform<F64>(count: 4)
+/// let x: Complex<F64>[>..] = [Complex(1, 0), Complex(0, 0), Complex(0, 0), Complex(0, 0)]
+/// var spectrum = Complex<F64>[>..](repeating: .zero, count: 4)
+/// plan.forward(x, into: &spectrum)
+/// assert(spectrum.allSatisfy { $0 == Complex(1, 0) })
+/// var back = Complex<F64>[>..](repeating: .zero, count: 4)
+/// plan.inverse(spectrum, into: &back)
+/// assert(back == x)
+/// ```
+public struct FourierTransform<T: BinaryFloatingPoint & ElementaryFunctions> {
+    /// How many numbers it transforms.
+    public let count: Int
+
+    // The radix of each stage, the first outermost.
+    let radices: Int[>..]
+
+    // e^(-2πi k/count) for each k below count.
+    let roots: Complex<T>[>..]
+
+    /// A plan for transforms of the count, which is 1 or more.
+    public init(count: Int) {
+        if count < 1 {
+            preconditionFailure("a Fourier transform of \(count) numbers")
+        }
+
+        self.count = count
+        var radices: Int[>..] = []
+        var rest = count
+        while rest % 4 == 0 {
+            radices.append(4)
+            rest /= 4
+        }
+
+        if rest % 2 == 0 {
+            radices.append(2)
+            rest /= 2
+        }
+
+        var p = 3
+        while rest > 1 {
+            while rest % p == 0 {
+                radices.append(p)
+                rest /= p
+            }
+
+            p += 2
+            if p * p > rest && rest > 1 {
+                radices.append(rest)
+                rest = 1
+            }
+        }
+
+        self.radices = radices
+        var roots: Complex<T>[>..] = []
+        roots.reserveCapacity(count)
+        for k in 0..<count {
+            let angle = -2 * F64.pi * F64(k) / F64(count)
+            roots.append(Complex(T.rounding(wideValue: F64.cos(angle)), T.rounding(wideValue: F64.sin(angle))))
+        }
+
+        self.roots = roots
+    }
+
+    /// Writes the transform of x to the destination: Xₖ = Σ xⱼ e^(-2πi jk/n),
+    /// unscaled. Traps unless x has the plan's count and the destination at
+    /// least as many.
+    public fn forward(_ x: Complex<T>[:], into destination: inout Complex<T>[>..]) {
+        check(x.count, destination.count)
+        stage(x, 0, 1, &destination, 0, count, 0, inverse: false)
+    }
+
+    /// Writes the inverse transform of x to the destination: xⱼ = (1/n) Σ Xₖ
+    /// e^(+2πi jk/n), or without the 1/n if not 'scaled' (the transform the
+    /// other way, as an inverse MDCT wants it). Traps unless x has the plan's
+    /// count and the destination at least as many.
+    ///
+    /// ```sable
+    /// let plan = FourierTransform<F32>(count: 2)
+    /// let x: Complex<F32>[>..] = [Complex(1, 0), Complex(3, 0)]
+    /// var y = Complex<F32>[>..](repeating: .zero, count: 2)
+    /// plan.inverse(x, into: &y, scaled: false)
+    /// assert(y == [Complex(4, 0), Complex(-2, 0)])
+    /// ```
+    public fn inverse(_ x: Complex<T>[:], into destination: inout Complex<T>[>..], scaled: Bool = true) {
+        check(x.count, destination.count)
+        stage(x, 0, 1, &destination, 0, count, 0, inverse: true)
+        if scaled {
+            let scale = T.one / T.rounding(wideValue: F64(count))
+            for i in 0..<count {
+                destination[i] = Complex(destination[i].real * scale, destination[i].imaginary * scale)
+            }
+        }
+    }
+
+    fn check(_ given: Int, _ room: Int) {
+        if given != count {
+            preconditionFailure("a Fourier transform of \(given) numbers by a plan for \(count)")
+        }
+
+        if room < count {
+            preconditionFailure("a destination of \(room) numbers for \(count)")
+        }
+    }
+
+    /// The transform of the n numbers of x from 'from', every 'stride'th, to
+    /// the destination from 'to': the radix's transforms of n/p numbers each,
+    /// then p-point transforms across them.
+    fn stage(_ x: Complex<T>[:], _ from: Int, _ stride: Int, _ destination: inout Complex<T>[>..], _ to: Int, _ n: Int, _ level: Int, inverse: Bool) {
+        if n == 1 {
+            destination[to] = x[from]
+            return
+        }
+
+        let p = radices[level]
+        let m = n / p
+        for r in 0..<p {
+            stage(x, from + r * stride, stride * p, &destination, to + r * m, m, level + 1, inverse: inverse)
+        }
+
+        // A twiddle e^(∓2πi e/n) is the (e · count/n)'th root.
+        let unit = count / n
+        if p == 2 {
+            for k in 0..<m {
+                let a = destination[to + k]
+                let b = times(destination[to + k + m], root(k * unit, inverse))
+                destination[to + k] = Complex(a.real + b.real, a.imaginary + b.imaginary)
+                destination[to + k + m] = Complex(a.real - b.real, a.imaginary - b.imaginary)
+            }
+
+            return
+        }
+
+        if p == 4 {
+            for k in 0..<m {
+                let x0 = destination[to + k]
+                let x1 = times(destination[to + k + m], root(k * unit, inverse))
+                let x2 = times(destination[to + k + 2 * m], root(2 * k * unit, inverse))
+                let x3 = times(destination[to + k + 3 * m], root(3 * k * unit, inverse))
+                let t0 = Complex(x0.real + x2.real, x0.imaginary + x2.imaginary)
+                let t1 = Complex(x0.real - x2.real, x0.imaginary - x2.imaginary)
+                let t2 = Complex(x1.real + x3.real, x1.imaginary + x3.imaginary)
+                // (x1 - x3) times -i forward, +i inverse.
+                let d = Complex(x1.real - x3.real, x1.imaginary - x3.imaginary)
+                let t3 = inverse ? Complex(-d.imaginary, d.real) : Complex(d.imaginary, -d.real)
+                destination[to + k] = Complex(t0.real + t2.real, t0.imaginary + t2.imaginary)
+                destination[to + k + m] = Complex(t1.real + t3.real, t1.imaginary + t3.imaginary)
+                destination[to + k + 2 * m] = Complex(t0.real - t2.real, t0.imaginary - t2.imaginary)
+                destination[to + k + 3 * m] = Complex(t1.real - t3.real, t1.imaginary - t3.imaginary)
+            }
+
+            return
+        }
+
+        // Any other radix: each output a sum of p products, the p inputs
+        // kept aside first (in place for three and five, which allocate
+        // nothing).
+        let zero = Complex(T.zero, T.zero)
+        if p <= 5 {
+            var twiddled: Complex<T>[5] = [zero, zero, zero, zero, zero]
+            for k in 0..<m {
+                for r in 0..<p {
+                    twiddled[r] = times(destination[to + r * m + k], root(r * k * unit, inverse))
+                }
+
+                combine(twiddled, p, &destination, to + k, m, unit, inverse)
+            }
+
+            return
+        }
+
+        var twiddled = Complex<T>[>..](repeating: zero, count: p)
+        for k in 0..<m {
+            for r in 0..<p {
+                twiddled[r] = times(destination[to + r * m + k], root(r * k * unit, inverse))
+            }
+
+            combine(twiddled, p, &destination, to + k, m, unit, inverse)
+        }
+    }
+
+    /// Writes the p-point transform of the twiddled inputs to the
+    /// destination from 'to', m apart.
+    @inline(always)
+    fn combine(_ twiddled: Complex<T>[:], _ p: Int, _ destination: inout Complex<T>[>..], _ to: Int, _ m: Int, _ unit: Int, _ inverse: Bool) {
+        for q in 0..<p {
+            var sum = twiddled[0]
+            for r in 1..<p {
+                let product = times(twiddled[r], root(((r * q) % p) * m * unit, inverse))
+                sum = Complex(sum.real + product.real, sum.imaginary + product.imaginary)
+            }
+
+            destination[to + q * m] = sum
+        }
+    }
+
+    /// e^(∓2πi k/count): the root, or its conjugate for the inverse.
+    @inline(always)
+    fn root(_ k: Int, _ inverse: Bool) -> Complex<T> {
+        let w = roots[k]
+        return inverse ? Complex(w.real, -w.imaginary) : w
+    }
+}
+
+@inline(always)
+fn times<T: BinaryFloatingPoint & ElementaryFunctions>(_ a: Complex<T>, _ b: Complex<T>) -> Complex<T> {
+    return Complex(a.real * b.real - a.imaginary * b.imaginary, a.real * b.imaginary + a.imaginary * b.real)
+}

@@ -147,6 +147,10 @@ extension Binder {
         let isChain = syntax.operatorToken.kind == SableKind.QuestionDotToken.raw
         if !isChain {
             receiver = Binder.implicitlyUnwrapped(receiver)
+        } else {
+            // 'c?.radius' inside 'if c != none' reaches through the optional
+            // 'c' is declared: narrowing takes nothing away (#811).
+            receiver = asDeclaredOptional(receiver)
         }
 
         var receiverType = receiver.type
@@ -190,6 +194,22 @@ extension Binder {
             return element
         }
 
+        // 'c.map { … }' inside 'if c != none': a member the narrowed type
+        // lacks is still the declared optional's own.
+        if !optionalChain && Binder.isNarrowedOptional(receiver) && lookupMemberOfKind(receiverType, name, instance: true) == none {
+            let declared = asDeclaredOptional(receiver)
+            if let optional = declared.type as? OptionalTypeSymbol, let own = lookupMember(optional, name) {
+                let ownMembers = own.members.filter { !Binder.isStaticMember($0) }
+                if !ownMembers.isEmpty {
+                    guard let seen = accessible(ownMembers, syntax.name.node) else {
+                        return BoundError(node, [declared])
+                    }
+
+                    return bindMemberGroup(node, declared, seen, own.owner, own.substitution)
+                }
+            }
+        }
+
         unmetRequirement = none
         guard let found = lookupMemberOfKind(receiverType, name, instance: true) else {
             if let unmet = unmetRequirement {
@@ -201,7 +221,7 @@ extension Binder {
             let throughType = receiverType.equals(core.type)
                 ? "; a 'Type' is known only at run time, so it reaches no static member of the type it holds: pass a 'T.Type' to reach them"
                 : ""
-            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)")
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)\(Binder.namedFunctionHint([receiver]))")
             return BoundError(node, [receiver])
         }
 

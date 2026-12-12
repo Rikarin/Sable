@@ -1,0 +1,85 @@
+module JwtClaimsTests
+
+// JwtClaims and JsonWebToken (Sable.Crypto.Jose): the registered claims,
+// a type of the program's own, and tokens made and read. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+@derive(Serializable)
+struct Profile {
+    var sub: String
+    var name: String
+    var exp: Int
+}
+
+@test
+fn theRegisteredClaimsAreSetAndRead() {
+    var claims = JwtClaims()
+    claims.issuer = "iss"
+    claims.subject = "sub"
+    claims.id = "jti"
+    claims.audiences = ["a"]
+    claims.expiration = .fromUnix(30)
+    claims.notBefore = .fromUnix(10)
+    claims.issuedAt = .fromUnix(20)
+    expect(claims.json == #"{"iss":"iss","sub":"sub","jti":"jti","aud":"a","exp":30,"nbf":10,"iat":20}"#)
+    expect(claims.issuer == "iss" && claims.subject == "sub" && claims.id == "jti")
+    expect(claims.audiences == ["a"])
+    expect(claims.expiration == UtcDateTime.fromUnix(30) && claims.notBefore == UtcDateTime.fromUnix(10) && claims.issuedAt == UtcDateTime.fromUnix(20))
+    claims.audiences = ["a", "b"]
+    expect(claims["aud"] != none && claims.audiences == ["a", "b"])
+    claims.audiences = []
+    claims.issuer = none
+    claims.expiration = none
+    expect(claims.json == #"{"sub":"sub","jti":"jti","nbf":10,"iat":20}"#)
+    expect(JwtClaims().audiences.isEmpty && JwtClaims().expiration == none)
+}
+
+@test
+fn aTimeMayHaveAFraction() throws {
+    let claims = try JwtClaims.parse(json: #"{"exp":1.5,"nbf":"x","iat":1e300,"aud":[1,"b"]}"#)
+    expect(claims.expiration == UtcDateTime.fromUnixMilliseconds(1500))
+    expect(claims.notBefore == none && claims.issuedAt == none)
+    expect(claims.audiences == ["b"])
+}
+
+@test
+fn claimsAreATypeOfTheProgramsOwn() throws {
+    let claims = try JwtClaims(Profile(sub: "u1", name: "Ann", exp: 99))
+    expect(claims.subject == "u1" && claims.expiration == UtcDateTime.fromUnix(99))
+    let back = try claims.decode(Profile.self)
+    expect(back.name == "Ann" && back.exp == 99)
+    expectThrows(saying: "a JWT's payload is not a JSON object") { _ = try JwtClaims(5) }
+    expectThrows(JoseError.self) { _ = try JwtClaims().decode(Profile.self) }
+}
+
+@test
+fn aTokenIsSignedAndRead() throws {
+    let key = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey, keyId: "ec")
+    let claims = try JwtClaims(Profile(sub: "u1", name: "Ann", exp: 99))
+    let token = try JsonWebToken.sign(claims, with: key, algorithm: .Es256)
+    let read = try JsonWebToken.parse(token)
+    expect(read.header.json == #"{"alg":"ES256","typ":"JWT","kid":"ec"}"#)
+    expect(try read.claims.decode(Profile.self).name == "Ann")
+    expect(read.signature.payload == claims.json.utf8.toArray())
+    _ = try read.signature.verify(with: key.publicJwk!, algorithms: [.Es256])
+}
+
+@test
+fn aTokensHeaderIsTheOneGiven() throws {
+    let key = JsonWebKey(.random(byteCount: 32), keyId: "mine")
+    var header = JoseHeader(algorithm: "HS256", keyId: "given", type: "at+jwt")
+    header["x"] = boolean(true)
+    let read = try JsonWebToken.parse(try JsonWebToken.sign(JwtClaims(), with: key, algorithm: .Hs256, header: header))
+    expect(read.header.json == #"{"alg":"HS256","kid":"given","typ":"at+jwt","x":true}"#)
+    let other = try JsonWebToken.parse(try JsonWebToken.sign(JwtClaims(), with: key, algorithm: .Hs256, header: JoseHeader(contentType: "x")))
+    expect(other.header.json == #"{"alg":"HS256","cty":"x","typ":"JWT","kid":"mine"}"#)
+    expectThrows(saying: "a header that names 'HS512' for a signature by HS256") {
+        _ = try JsonWebToken.sign(JwtClaims(), with: key, algorithm: .Hs256, header: JoseHeader(algorithm: "HS512"))
+    }
+}

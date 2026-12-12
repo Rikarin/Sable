@@ -46,6 +46,10 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
     // What is being made for a key by `getOrCreate`, which others wait for.
     var flights: [Key: Promise<Value, any Error>] = [:]
 
+    // The entries set with tokens (`expiresWhen`), once there are any: a
+    // word here until then.
+    var triggers: CacheTriggers<Key>? = none
+
     // What left, to be told outside the lock, if anyone listens.
     var gone: Evicted<Key, Value>[>..] = []
     var records: Bool = false
@@ -720,6 +724,78 @@ struct CacheStore<Key: Hashable & Sendable, Value: Sendable> {
         }
     }
 
+    // The entry of the key goes, as expired, if it is still the setting
+    // of it the stamp is: what its tokens' cancellation does.
+    mutating fn expire(_ key: Key, stamp: Int) {
+        guard let triggers = triggers else {
+            return
+        }
+
+        if triggers.of[key]?.stamp != stamp {
+            return
+        }
+
+        triggers.of.remove(key)
+        let node = probe(key, key.hashValue).1
+        if node != 0 {
+            drop(node, .Expired)
+        }
+    }
+
+    // The key's setting by tokens forgotten: what of its tokens' handlers
+    // is to be undone.
+    mutating fn untrigger(_ key: Key) -> CancellationRegistration[>..] {
+        guard let triggers = triggers else {
+            return []
+        }
+
+        return triggers.of.remove(key)?.registrations ?? []
+    }
+
+    // The setting of the key by tokens, numbered: its stamp.
+    mutating fn trigger(_ key: Key) -> Int {
+        if triggers == none {
+            triggers = CacheTriggers()
+        }
+
+        let all = triggers!
+        all.stamps += 1
+        all.of[key] = CacheTrigger(stamp: all.stamps, registrations: [])
+        changed = true
+        return all.stamps
+    }
+
+    // The handlers of the tokens of the setting of the key kept, if it is
+    // still the key's: whether it was.
+    mutating fn keep(_ registrations: CancellationRegistration[>..], of key: Key, stamp: Int) -> Bool {
+        guard let triggers = triggers else {
+            return false
+        }
+
+        if triggers.of[key]?.stamp != stamp {
+            return false
+        }
+
+        triggers.of[key]!.registrations = registrations
+        changed = true
+        return true
+    }
+
+    // Every setting by tokens forgotten: their handlers, to undo.
+    mutating fn untriggerAll() -> CancellationRegistration[>..] {
+        guard let triggers = triggers else {
+            return []
+        }
+
+        var all: CancellationRegistration[>..] = []
+        for (_, trigger) in triggers.of {
+            all.append(contentsOf: trigger.registrations)
+        }
+
+        triggers.of = [:]
+        return all
+    }
+
     mutating fn remove(_ key: Key) -> Value? {
         let node = probe(key, key.hashValue).1
         if node == 0 {
@@ -942,6 +1018,22 @@ fn aligned(_ offset: Int, _ alignment: Int) -> Int {
 }
 
 // An entry that left, and why.
+// A part's entries set with tokens: which setting of the key each was,
+// and what its tokens were told, to undo; and how many settings there
+// have been. Changed only under the part's lock.
+final class CacheTriggers<Key: Hashable & Sendable> {
+    var of: [Key: CacheTrigger] = [:]
+    var stamps: Int = 0
+
+    init() { }
+}
+
+// A setting of a key with tokens.
+struct CacheTrigger {
+    let stamp: Int
+    var registrations: CancellationRegistration[>..]
+}
+
 struct Evicted<Key, Value> {
     let key: Key
     let value: Value

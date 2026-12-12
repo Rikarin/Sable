@@ -1201,6 +1201,14 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
 }
 #endif
 
+// wasi:sockets' ip-name-lookup finds addresses, and no names.
+static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+    (void)address;
+    *name = NULL;
+    *code = NET_ERROR_UNSUPPORTED;
+    return -1;
+}
+
 // WASI has no sendfile, and hands no socket down by descriptor.
 static int64_t socket_send_file(PlatformSocket socket, PlatformFile file, int64_t offset, int64_t count) {
     (void)socket;

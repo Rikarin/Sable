@@ -29,6 +29,23 @@ fn http3Request(_ method: HttpMethod, _ url: String, body: HttpBody? = none) -> 
 }
 
 @test
+fn aRequestsBodyIsReadIntoTheHandlersBytesOrAsArraysOverHttp3() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        let got = try await readInTurns(request.body)
+        return HttpResponse(.ok, body: HttpBody(bytes: got))
+    }
+
+    let connections = pki.trustingHandler()
+    let client = HttpClient(connections)
+    let sent = counting(100_000)
+    let response = try await client.send(http3Request(.post, "https://localhost:\(running.port)/", body: HttpBody(bytes: sent)))
+    expect(try await response.body.bytes() == sent)
+    connections.closeConnections()
+    await running.stop()
+}
+
+@test
 fn aRequestIsAnsweredOverHttp3() async throws {
     let pki = TestPki()
     let running = await start(http3Options(pki, .http3Only)) { request in
@@ -556,5 +573,62 @@ fn aPushTheClientCancelsIsNotSentOrIsReset() async throws {
     let serverControl = try await quic.acceptStream()
     expect(!serverControl.isBidirectional)
     await quic.close(errorCode: 0)
+    await running.stop()
+}
+
+/// A WebSocket over HTTP/3 (RFC 9220): the client's extended CONNECT
+/// answered 200, and its messages echoed by a WebSocket of the server's
+/// over the stream's bodies, a message larger than a stream's first
+/// window among them.
+@test
+fn aWebSocketGoesOverHttp3ByAnExtendedConnect() async throws {
+    let pki = TestPki()
+    let running = await start(http3Options(pki, .http3Only)) { request in
+        if !request.isWebSocketRequest || request.version != .Http3 || request.connectProtocol != "websocket" || request.path != "/chat" {
+            return text("not a WebSocket", .badRequest)
+        }
+
+        let agreed = WebSocket.agree(request.headers, subprotocols: ["chat"])
+        let pipe = Pipe()
+        let writer = pipe.writer
+        let socket = WebSocket.over(request.body, writer: writer, agreed, ending: {
+            unsafe {
+                _ = Task.detached { await writer.complete() }
+            }
+        })
+
+        unsafe {
+            _ = Task.detached {
+                do {
+                    for try await message in socket.messages {
+                        try await socket.send(message)
+                    }
+                } catch { }
+
+                try? await socket.close()
+            }
+        }
+
+        return HttpResponse(.ok, headers: agreed.headers, body: HttpBody(stream: pipe.reader))
+    }
+
+    var options = WebSocketOptions()
+    options.version = .Http3
+    options.subprotocols = ["chat"]
+    options.connection.useEnvironmentProxy = false
+    options.connection.tls = pki.clientOptions()
+    let socket = try await WebSocket.connect("wss://localhost:\(running.port)/chat", options: options)
+    expect(socket.subprotocol == "chat")
+    try await socket.send(text: "over h3")
+    expect(try await socket.receive() == .Text("over h3"))
+    var large = U8[>..](repeating: 0, count: 300_000)
+    for i in 0..<large.count {
+        large[i] = U8(i % 251)
+    }
+
+    try await socket.send(binary: large)
+    expect(try await socket.receive() == .Binary(large))
+    try await socket.close()
+    expect(socket.closeStatus == .normalClosure)
     await running.stop()
 }

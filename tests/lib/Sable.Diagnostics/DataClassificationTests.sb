@@ -1,0 +1,68 @@
+module DataClassificationTests
+
+// DataClassification and ClassifiedRedactor (Sable.Diagnostics): the kinds
+// of sensitive data, and each redacted as it is told.
+
+import Sable.Diagnostics
+import Sable.Testing
+
+let card = DataClassification("Payments", "Card")
+let email = DataClassification("Contoso", "EUII")
+let secret = DataClassification("Contoso", "Secret")
+
+struct Length: Redactor {
+    fn redact(_ field: Field) -> String {
+        return "\(field.key)#\(field.value.count)"
+    }
+}
+
+@test
+fn aClassificationIsItsTaxonomyAndName() {
+    expect(card.description() == "Payments:Card")
+    expect(DataClassification.unknown.description() == "unknown")
+    expect("\(email)" == "Contoso:EUII")
+    expect(card == DataClassification("Payments", "Card") && card != email)
+    expect(card.hashValue == DataClassification("Payments", "Card").hashValue)
+}
+
+@test
+fn aFieldIsSensitiveWhenItHasAClassification() {
+    expect(!field("a", "b").isSensitive && field("a", 1).classifications.isEmpty && !field("a", true).isSensitive)
+    expect(sensitive("a", "b").classifications == [DataClassification.unknown])
+    expect(sensitive("a", "b", as: []).classifications == [DataClassification.unknown])
+    expect(sensitive("a", "b", as: [card, email]).classifications == [card, email])
+}
+
+@test
+fn eachKindIsRedactedByItsRedactor() {
+    let redactor = ClassifiedRedactor(fallback: ReplacingRedactor("?"))
+        .redacting(card, by: Length())
+        .redacting(email, by: ReplacingRedactor("[email]"))
+    expect(redactor.redact(sensitive("pan", "4111", as: [card])) == "pan#4")
+    expect(redactor.redact(sensitive("to", "a@b.example", as: [email])) == "[email]")
+    expect(redactor.redact(sensitive("x", "y", as: [secret])) == "?")
+    expect(redactor.redact(sensitive("x", "y")) == "?")
+    // The first of the value's kinds that has a redactor.
+    expect(redactor.redact(sensitive("both", "v", as: [secret, email, card])) == "[email]")
+}
+
+@test
+fn aKindToldAgainIsRedactedByTheLaterRedactor() {
+    let redactor = ClassifiedRedactor()
+        .redacting(card, by: ReplacingRedactor("a"))
+        .redacting(card, by: ReplacingRedactor("b"))
+    expect(redactor.redact(sensitive("c", "v", as: [card])) == "b")
+    expect(redactor.redact(sensitive("c", "v")) == "")
+    expect(redactor.fallback.redact(sensitive("c", "v")) == "")
+}
+
+@test
+fn aLoggerRedactsByTheKindsOfItsFields() {
+    let kept = InMemoryLogSink()
+    let log = Logger("orders", sinks: [kept])
+    log.redactor = ClassifiedRedactor(fallback: ReplacingRedactor("***")).redacting(card, by: Length())
+    log.info("paid", [sensitive("card", "4111111111111111", as: [card]), sensitive("name", "Ann"), field("id", 7)])
+    let record = kept.records[0]
+    expect(record.field("card") == "card#16" && record.field("name") == "***" && record.field("id") == "7")
+    expect(record.fields[0].classifications == [card])
+}

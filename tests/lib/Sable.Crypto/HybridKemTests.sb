@@ -1,0 +1,125 @@
+module HybridKemTests
+
+// X-Wing and X25519MLKEM768 (Sable.Crypto): the draft's X-Wing vectors,
+// secrets made of their parts, and what is refused.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Testing
+import Sable.Text
+
+fn digest(_ bytes: U8[:]) -> String {
+    return Hex.encode(Sha3_256.hash(bytes).bytes)
+}
+
+struct XWingVector: Sendable {
+    let seed: String
+    let publicKey: String
+    let randomness: String
+    let ciphertext: String
+    let secret: String
+}
+
+// draft-connolly-cfrg-xwing-kem-09's Appendix C, the public keys and
+// ciphertexts by their SHA3-256 hashes.
+let xWingVectors: XWingVector[>..] = [
+    XWingVector(seed: "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26", publicKey: "5121745904643ad9dfacca7869292c19a8a69533b53e60666b7db910b4ad6367",
+        randomness: "3cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2",
+        ciphertext: "c0abd149f83f45324ac3a7ddc7606c71f257e5ea86113522834a0ee1bcb34e3e", secret: "d2df0522128f09dd8e2c92b1e905c793d8f57a54c3da25861f10bf4ca613e384"),
+    XWingVector(seed: "badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea", publicKey: "799b6016e5daa56ffa1b5e79f7caf73413ceecd6df428642404cac41ddee4853",
+        randomness: "17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca9767be1fda69419dfb927e9df07348b196691abaeb580b32d",
+        ciphertext: "7680b7ba47ae09bac4b43001edcef9d98e50df20026e70ba6a424447e1f2b961", secret: "f2e86241c64d60f6649fbc6c5b7d17180b780a3f34355e64a85749949c45f150"),
+    XWingVector(seed: "ef58538b8d23f87732ea63b02b4fa0f4873360e2841928cd60dd4cee8cc0d4c9", publicKey: "1ef0c99a06026450564957a5402a788feffbbefdcce55d25de254d0a49eb095a",
+        randomness: "22a96188d032675c8ac850933c7aff1533b94c834adbb69c6115bad4692d8619f90b0cdf8a7b9c264029ac185b70b83f2801f2f4b3f70c593ea3aeeb613a7f1b",
+        ciphertext: "3088688d63201d5d844170b79f148b2791c15f346ff6f8bd559807fbd442f91f", secret: "953f7f4e8c5b5049bdc771d1dffada0dd961477d1a2ae0988baa7ea6898d893f"),
+]
+
+@test(arguments: xWingVectors)
+fn theDraftsXWingVectorsAgree(_ vector: XWingVector) {
+    let key = try! XWingPrivateKey(seed: hex(vector.seed))
+    expect(digest(key.publicKey.bytes) == vector.publicKey)
+    expect(key.seed() == hex(vector.seed))
+    let (secret, ciphertext) = try! key.publicKey.encapsulate(randomness: hex(vector.randomness))
+    expect(digest(ciphertext) == vector.ciphertext)
+    expect(Hex.encode(secret.bytes()) == vector.secret)
+    expect(Hex.encode((try! key.decapsulate(ciphertext)).bytes()) == vector.secret)
+}
+
+@test
+fn xWingRoundTrips() {
+    let key = XWingPrivateKey.generate()
+    let received = try! XWingPublicKey(key.publicKey.bytes)
+    expect(received == key.publicKey)
+    let (secret, ciphertext) = received.encapsulate()
+    expect(try! key.decapsulate(ciphertext) == secret)
+    expect(received.encapsulate().sharedSecret != secret)
+    expect(key != XWingPrivateKey.generate() && key == (try! XWingPrivateKey(seed: key.seed())))
+    expect(key.debugDescription() == "XWingPrivateKey" && key.publicKey.debugDescription().hasPrefix("XWingPublicKey("))
+}
+
+// X25519's part of small order is taken as it is: the secret rests on
+// ML-KEM's then.
+@test
+fn xWingTakesAnyCiphertext() {
+    let key = XWingPrivateKey.generate()
+    var (secret, ciphertext) = key.publicKey.encapsulate()
+    for i in 1088..<1120 {
+        ciphertext[i] = 0
+    }
+
+    expect(try! key.decapsulate(ciphertext) != secret)
+    var other = key.publicKey.encapsulate().ciphertext
+    other[5] ^= 1
+    expect(try! key.decapsulate(other) != secret)
+}
+
+@test
+fn xWingRefusesWrongLengths() {
+    let key = XWingPrivateKey.generate()
+    expectThrows(saying: "an X-Wing seed of 31 bytes, not 32") { _ = try XWingPrivateKey(seed: message(31)) }
+    expectThrows(saying: "an X-Wing public key of 1215 bytes, not 1216") { _ = try XWingPublicKey(key.publicKey.bytes[1...]) }
+    expectThrows(saying: "an X-Wing ciphertext of 1119 bytes, not 1120") { _ = try key.decapsulate(message(1119)) }
+    expectThrows(saying: "X-Wing's randomness is of 64 bytes, not 32") { _ = try key.publicKey.encapsulate(randomness: message(32)) }
+    var tooLarge = key.publicKey.bytes
+    tooLarge[0] = 0xFF
+    tooLarge[1] = 0x0F
+    expectThrows(CryptoError.self) { _ = try XWingPublicKey(tooLarge) }
+}
+
+// The secret is ML-KEM-768's, then X25519's, as each of them alone makes it.
+@test
+fn x25519MlKem768IsItsPartsJoined() {
+    let client = X25519MlKem768PrivateKey.generate()
+    let share = try! X25519MlKem768PublicKey(client.publicKey.bytes)
+    expect(share == client.publicKey && share.mlKem == client.mlKem.publicKey && share.x25519 == client.x25519.publicKey)
+    let randomness = message(64)
+    let (secret, serverShare) = try! share.encapsulate(randomness: randomness)
+    expect(serverShare.count == 1120 && secret.byteCount == 64)
+    let (secretM, ciphertextM) = try! client.mlKem.publicKey.encapsulate(randomness: randomness[..<32])
+    let ephemeral = try! X25519PrivateKey(randomness[32...])
+    var joined = ciphertextM
+    joined.append(contentsOf: ephemeral.publicKey.bytes)
+    expect(serverShare == joined)
+    var both = secretM.bytes()
+    both.append(contentsOf: (try! ephemeral.sharedSecret(with: client.x25519.publicKey)).bytes())
+    expect(secret.bytes() == both)
+    expect(try! client.decapsulate(serverShare) == secret)
+    expect(try! client.decapsulate(try! share.encapsulate().ciphertext) != secret)
+    expect(X25519MlKem768PrivateKey(mlKem: client.mlKem, x25519: client.x25519) == client)
+    expect(client != X25519MlKem768PrivateKey.generate())
+    expect(client.debugDescription() == "X25519MlKem768PrivateKey" && share.debugDescription().hasPrefix("X25519MlKem768PublicKey("))
+}
+
+@test
+fn x25519MlKem768RefusesWhatTlsRefuses() {
+    let client = X25519MlKem768PrivateKey.generate()
+    var smallOrder = client.publicKey.bytes
+    for i in 1184..<1216 {
+        smallOrder[i] = 0
+    }
+
+    expectThrows(saying: "an X25519 public key of small order") { _ = try X25519MlKem768PublicKey(smallOrder).encapsulate() }
+    expectThrows(saying: "an X25519MLKEM768 public key of 32 bytes, not 1216") { _ = try X25519MlKem768PublicKey(message(32)) }
+    expectThrows(saying: "an X25519MLKEM768 ciphertext of 1216 bytes, not 1120") { _ = try client.decapsulate(smallOrder) }
+    expectThrows(saying: "X25519MLKEM768's randomness is of 64 bytes, not 63") { _ = try client.publicKey.encapsulate(randomness: message(63)) }
+}

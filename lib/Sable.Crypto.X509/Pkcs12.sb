@@ -1,0 +1,702 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+import Sable.Text
+
+/// A PKCS #12 file (RFC 7292), a .p12 or .pfx: a private key, its
+/// certificate and those of who issued it, under a password. Reading takes
+/// what OpenSSL, .NET, Java and Windows write: PBES2 with AES or Triple
+/// DES, PKCS #12's old schemes of SHA-1 with Triple DES, RC2 or RC4, a MAC
+/// of HMAC or PBMAC1 (RFC 9579), or none. Writing is of PBES2 with AES alone
+/// and a MAC of HMAC-SHA-256, as OpenSSL 3 writes.
+///
+/// A file from elsewhere is read with limits: no derivation of more
+/// iterations than `iterationLimit`, so that a file cannot make reading it
+/// last for ever. A file of more private keys than one is refused.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Test")).selfSigned(with: key)
+/// let file = Pkcs12(privateKey: key, certificate: certificate, friendlyName: "test")
+/// let der = file.der(password: "secret")
+/// let read = try! Pkcs12.parse(der: der, password: "secret")
+/// assert(read == file)
+/// assert(read.privateKey == key && read.certificate == certificate && read.friendlyName == "test")
+/// ```
+@derive(Equatable, Debug)
+public struct Pkcs12: Sendable {
+    /// The private key, if the file has one.
+    public var privateKey: PrivateKey?
+
+    /// The key's certificate: the one whose key it is, of those of the file.
+    public var certificate: Certificate?
+
+    /// The others: those of who issued the key's certificate, or all the
+    /// file's if it has no key.
+    public var chain: Certificate[>..]
+
+    /// What the file calls the key, or the certificate, if it does.
+    public var friendlyName: String?
+
+    public init(privateKey: PrivateKey?, certificate: Certificate?, chain: Certificate[:] = [], friendlyName: String? = none) {
+        self.privateKey = privateKey
+        self.certificate = certificate
+        self.chain = chain.toArray()
+        self.friendlyName = friendlyName
+    }
+
+    /// The file's key and certificates, in DER (or BER, as Windows and Java
+    /// write some), under its password. InvalidPassword where the password
+    /// is not the file's; LimitExceeded where the file asks for more
+    /// iterations than the limit.
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let der = Pkcs12(privateKey: key, certificate: none).der(password: "right")
+    /// do {
+    ///     _ = try Pkcs12.parse(der: der, password: "wrong")
+    ///     assertionFailure("the wrong password")
+    /// } catch {
+    ///     assert(error == .InvalidPassword)
+    /// }
+    /// ```
+    public static fn parse(der: U8[:], password: String, iterationLimit: Int = 1_000_000) throws(CertificateError) -> Pkcs12 {
+        var reading = Pkcs12Reading(password: password, iterationLimit: iterationLimit)
+        do {
+            try reading.read(der)
+        } catch {
+            throw .Malformed(reason: "not a PKCS #12 file: \(error.description())")
+        }
+
+        if let failure = reading.failure {
+            throw failure
+        }
+
+        return try reading.made()
+    }
+
+    /// The file under the password, in DER: the certificates and the key
+    /// each encrypted by the encryption, and a MAC of HMAC-SHA-256 under a
+    /// key derived as PKCS #12 says, of as many iterations.
+    public fn der(password: String, encryption: PasswordEncryption = PasswordEncryption()) -> U8[>..] {
+        return try! self.written(password, encryption)
+    }
+
+    /// A bundle in PEM, as `openssl pkcs12` gives a file's contents and
+    /// servers keep a key with its certificates: a private key, encrypted
+    /// under the password ("ENCRYPTED PRIVATE KEY") or not, and
+    /// certificates. The key's certificate is the one of its public key;
+    /// the others are the chain, in their order. What is between the blocks
+    /// is passed over; a text of more private keys than one is refused.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Server")).selfSigned(with: key)
+    /// let bundle = Pkcs12(privateKey: key, certificate: certificate)
+    /// let pem = bundle.pem(password: "secret")
+    /// assert(pem.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+    /// assert((try! Pkcs12.parse(pem: pem, password: "secret")) == bundle)
+    /// assert((try! Pkcs12.parse(pem: bundle.pem(password: none))) == bundle)
+    /// ```
+    public static fn parse(pem: String, password: String = "", iterationLimit: Int = 1_000_000) throws(CertificateError) -> Pkcs12 {
+        var found: PrivateKey? = none
+        var certificates: Certificate[>..] = []
+        for block in try PemText.blocks(pem) {
+            if block.label == "CERTIFICATE" {
+                certificates.append(try Certificate.parse(der: block.bytes))
+            } else if block.label == "ENCRYPTED PRIVATE KEY" || block.label == "PRIVATE KEY" || block.label == "RSA PRIVATE KEY" || block.label == "EC PRIVATE KEY" {
+                if found != none {
+                    throw .Unsupported(reason: "a PEM bundle of more private keys than one")
+                }
+
+                found = try Pkcs12.key(block, password, iterationLimit)
+            }
+        }
+
+        guard let key = found else {
+            return Pkcs12(privateKey: none, certificate: none, chain: certificates)
+        }
+
+        var mine: Certificate? = none
+        var chain: Certificate[>..] = []
+        for each in certificates {
+            var isMine = false
+            if mine == none {
+                if let own = try? each.publicKey() {
+                    isMine = own == key.publicKey
+                }
+            }
+
+            if isMine {
+                mine = each
+            } else {
+                chain.append(each)
+            }
+        }
+
+        return Pkcs12(privateKey: key, certificate: mine, chain: chain)
+    }
+
+    static fn key(_ block: PemBlock, _ password: String, _ iterationLimit: Int) throws(CertificateError) -> PrivateKey {
+        do {
+            return try PrivateKey.parse(pem: block.text, password: password, iterationLimit: iterationLimit)
+        } catch {
+            let failure: CertificateError = match error {
+                case .AuthenticationFailed      => .InvalidPassword
+                case .LimitExceeded(let reason) => .LimitExceeded(reason: reason)
+                case _                          => .Malformed(reason: "the private key of a PEM bundle: \(error.description())")
+            }
+
+            throw failure
+        }
+    }
+
+    /// The bundle in PEM: the key, encrypted under the password unless it
+    /// is none, then its certificate and the chain.
+    public fn pem(password: String?, encryption: PasswordEncryption = PasswordEncryption()) -> String {
+        var text = ""
+        if let privateKey {
+            if let password {
+                text += privateKey.pem(password: password, encryption: encryption)
+            } else {
+                text += privateKey.pem()
+            }
+        }
+
+        if let certificate {
+            text += certificate.pem
+        }
+
+        for each in chain {
+            text += each.pem
+        }
+
+        return text
+    }
+
+    fn written(_ password: String, _ encryption: PasswordEncryption) throws(AsnError) -> U8[>..] {
+        // OpenSSL's name for a key and its certificate: the certificate's
+        // SHA-1 digest.
+        var keyId: U8[>..]? = none
+        if privateKey != none {
+            keyId = certificate?.fingerprint(.Sha1).bytes ?? [1]
+        }
+
+        var certificates: U8[>..][>..] = []
+        if let certificate {
+            certificates.append(try Pkcs12.certificateBag(certificate, keyId, friendlyName))
+        }
+
+        for each in chain {
+            certificates.append(try Pkcs12.certificateBag(each, none, none))
+        }
+
+        let parts = AsnWriter(rules: .Der)
+        try parts.beginSequence()
+        if !certificates.isEmpty {
+            let (algorithm, ciphertext) = encryption.seal(try Pkcs12.sequence(certificates), password: password)
+            try parts.beginSequence()
+            try parts.writeObjectIdentifier(Pkcs12Identifiers.encryptedData)
+            try parts.beginExplicit(.context(0))
+            try parts.beginSequence()
+            try parts.writeInt(0)
+            try parts.beginSequence()
+            try parts.writeObjectIdentifier(Pkcs12Identifiers.data)
+            try parts.writeEncoded(algorithm)
+            try parts.writeOctetString(ciphertext, tag: .context(0))
+            try parts.endSequence()
+            try parts.endSequence()
+            try parts.endExplicit()
+            try parts.endSequence()
+        }
+
+        if let privateKey {
+            var plain = privateKey.pkcs8()
+            let (algorithm, ciphertext) = encryption.seal(plain, password: password)
+            secureZero(&plain)
+            let bag = AsnWriter(rules: .Der)
+            try bag.beginSequence()
+            try bag.writeObjectIdentifier(Pkcs12Identifiers.shroudedKeyBag)
+            try bag.beginExplicit(.context(0))
+            try bag.beginSequence()
+            try bag.writeEncoded(algorithm)
+            try bag.writeOctetString(ciphertext)
+            try bag.endSequence()
+            try bag.endExplicit()
+            try Pkcs12.writeAttributes(bag, keyId, friendlyName)
+            try bag.endSequence()
+            try Pkcs12.writeData(parts, try Pkcs12.sequence([try bag.bytes()]))
+        }
+
+        try parts.endSequence()
+        let content = try parts.bytes()
+        let salt = SecureRandom.bytes(16)
+        let macKey = Pkcs12Kdf.derive(.Sha256, Pkcs12Kdf.password(password), salt, encryption.iterations, id: 3, count: 32)
+        let mac = Pkcs12Kdf.hmac(.Sha256, key: macKey, content)
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeInt(3)
+        try Pkcs12.writeData(writer, content)
+        try writer.beginSequence()
+        try writer.beginSequence()
+        try SignatureAlgorithm.writeHash(writer, .Sha256)
+        try writer.writeOctetString(mac.bytes)
+        try writer.endSequence()
+        try writer.writeOctetString(salt)
+        try writer.writeInt(encryption.iterations)
+        try writer.endSequence()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// A ContentInfo of data.
+    static fn writeData(_ writer: AsnWriter, _ bytes: U8[:]) throws(AsnError) {
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(Pkcs12Identifiers.data)
+        try writer.beginExplicit(.context(0))
+        try writer.writeOctetString(bytes)
+        try writer.endExplicit()
+        try writer.endSequence()
+    }
+
+    static fn sequence(_ items: U8[>..][:]) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        for item in items {
+            try writer.writeEncoded(item)
+        }
+
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    static fn certificateBag(_ certificate: Certificate, _ keyId: U8[>..]?, _ friendlyName: String?) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(Pkcs12Identifiers.certificateBag)
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(Pkcs12Identifiers.x509Certificate)
+        try writer.beginExplicit(.context(0))
+        try writer.writeOctetString(certificate.der)
+        try writer.endExplicit()
+        try writer.endSequence()
+        try writer.endExplicit()
+        try Pkcs12.writeAttributes(writer, keyId, friendlyName)
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    static fn writeAttributes(_ writer: AsnWriter, _ keyId: U8[>..]?, _ friendlyName: String?) throws(AsnError) {
+        if keyId == none && friendlyName == none {
+            return
+        }
+
+        try writer.beginSetOf()
+        if let friendlyName {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(Pkcs12Identifiers.friendlyName)
+            try writer.beginSetOf()
+            // UTF-16, as Windows and OpenSSL write what is past the BMP.
+            var units: U8[>..] = []
+            for unit in friendlyName.utf16 {
+                units.append(U8(unit >> 8))
+                units.append(U8(unit & 0xFF))
+            }
+
+            try writer.writeStringBytes(units, .Bmp)
+            try writer.endSetOf()
+            try writer.endSequence()
+        }
+
+        if let keyId {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(Pkcs12Identifiers.localKeyId)
+            try writer.beginSetOf()
+            try writer.writeOctetString(keyId)
+            try writer.endSetOf()
+            try writer.endSequence()
+        }
+
+        try writer.endSetOf()
+    }
+}
+
+/// The object identifiers of PKCS #7's and #12's parts.
+struct Pkcs12Identifiers {
+    static let data: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1])
+    static let encryptedData: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 6])
+    static let keyBag: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 12, 10, 1, 1])
+    static let shroudedKeyBag: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 12, 10, 1, 2])
+    static let certificateBag: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 12, 10, 1, 3])
+    static let safeContentsBag: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 12, 10, 1, 6])
+    static let x509Certificate: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 22, 1])
+    static let friendlyName: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 20])
+    static let localKeyId: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 21])
+    static let pbmac1: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 5, 14])
+    static let sha1: ObjectIdentifier = ObjectIdentifier([1, 3, 14, 3, 2, 26])
+}
+
+/// A key or a certificate of the file, with what the file says of it.
+struct Pkcs12Item<T> {
+    let value: T
+    let keyId: U8[>..]?
+    let friendlyName: String?
+}
+
+/// What reading a file has found so far.
+struct Pkcs12Reading {
+    let password: String
+    let iterationLimit: Int
+    var keys: Pkcs12Item<PrivateKey>[>..] = []
+    var certificates: Pkcs12Item<Certificate>[>..] = []
+
+    // What is wrong with the file that is not its DER.
+    var failure: CertificateError? = none
+
+    init(password: String, iterationLimit: Int) {
+        self.password = password
+        self.iterationLimit = iterationLimit
+    }
+
+    mutating fn read(_ der: U8[:]) throws(AsnError) {
+        var reader = AsnReader(der, rules: .Ber)
+        var pfx = try reader.readSequence()
+        try reader.finish()
+        let version = try pfx.readInt()
+        if version != 3 {
+            throw .OutOfRange(at: 0, reason: "version \(version) of PKCS #12")
+        }
+
+        var authSafe = try pfx.readSequence()
+        if try authSafe.readObjectIdentifier() != Pkcs12Identifiers.data {
+            throw .Malformed(at: 0, reason: "a PKCS #12 file signed with a public key, which the library does not read")
+        }
+
+        var explicit = try authSafe.readExplicit(.context(0))
+        let content = try explicit.readOctetString()
+        try explicit.finish()
+        try authSafe.finish()
+        if !pfx.isAtEnd {
+            var macData = try pfx.readSequence()
+            try pfx.finish()
+            if !(try self.checkMac(&macData, content)) {
+                return
+            }
+        }
+
+        var parts = AsnReader(content, rules: .Ber)
+        var safe = try parts.readSequence()
+        try parts.finish()
+        while !safe.isAtEnd && failure == none {
+            var info = try safe.readSequence()
+            let kind = try info.readObjectIdentifier()
+            var inner = try info.readExplicit(.context(0))
+            if kind == Pkcs12Identifiers.data {
+                try self.readBags(try inner.readOctetString(), depth: 0)
+            } else if kind == Pkcs12Identifiers.encryptedData {
+                var encrypted = try inner.readSequence()
+                _ = try encrypted.readInt()
+                var encryptedInfo = try encrypted.readSequence()
+                _ = try encryptedInfo.readObjectIdentifier()
+                let algorithm = try encryptedInfo.readEncoded()
+                let ciphertext = try encryptedInfo.readOctetString(tag: .context(0))
+                if let plain = self.decrypt(algorithm, ciphertext) {
+                    try self.readBags(plain, depth: 0)
+                }
+            } else {
+                failure = .Unsupported(reason: "a PKCS #12 file of contents encrypted with a public key: \(kind)")
+            }
+        }
+    }
+
+    /// Whether the MAC is right, or the failure.
+    mutating fn checkMac(_ macData: inout AsnReader, _ content: U8[:]) throws(AsnError) -> Bool {
+        var digestInfo = try macData.readSequence()
+        let algorithm = try digestInfo.readEncoded()
+        let mac = try digestInfo.readOctetString()
+        try digestInfo.finish()
+        let salt = try macData.readOctetString()
+        var iterations = 1
+        if !macData.isAtEnd {
+            iterations = try macData.readInt()
+        }
+
+        try macData.finish()
+        var reader = AsnReader(algorithm, rules: .Ber)
+        var sequence = try reader.readSequence()
+        let identifier = try sequence.readObjectIdentifier()
+        if identifier == Pkcs12Identifiers.pbmac1 {
+            return try self.checkPbmac1(try sequence.readEncoded(), mac, content)
+        }
+
+        let hash: HashAlgorithm
+        if identifier == Pkcs12Identifiers.sha1 {
+            hash = .Sha1
+        } else if identifier == SignatureIdentifiers.hashes[0] {
+            hash = .Sha256
+        } else if identifier == SignatureIdentifiers.hashes[1] {
+            hash = .Sha384
+        } else if identifier == SignatureIdentifiers.hashes[2] {
+            hash = .Sha512
+        } else {
+            failure = .Unsupported(reason: "a PKCS #12 MAC of \(identifier)")
+            return false
+        }
+
+        if !self.isWithin(iterations) {
+            return false
+        }
+
+        // No password and the empty one are not the same to PKCS #12, and
+        // either may be meant by "".
+        var tried: String?[>..] = [password]
+        if password.isEmpty {
+            tried.append(none)
+        }
+
+        for each in tried {
+            let key = Pkcs12Kdf.derive(hash, Pkcs12Kdf.password(each), salt, iterations, id: 3, count: hash.digestByteCount)
+            if Pkcs12Kdf.hmac(hash, key: key, content).bytes == mac {
+                return true
+            }
+        }
+
+        failure = .InvalidPassword
+        return false
+    }
+
+    /// PBMAC1's: HMAC under a key of PBKDF2, of the password in UTF-8.
+    mutating fn checkPbmac1(_ parameters: U8[:], _ mac: U8[:], _ content: U8[:]) throws(AsnError) -> Bool {
+        var reader = AsnReader(parameters, rules: .Ber)
+        var sequence = try reader.readSequence()
+        let derivation = try sequence.readEncoded()
+        var scheme = try sequence.readSequence()
+        let hmac = try scheme.readObjectIdentifier()
+        let (salt, iterations, statedLength, statedHash) = try Pkcs12Reading.pbkdf2(derivation)
+        let wanted: ObjectIdentifier[>..] = [
+            ObjectIdentifier([1, 2, 840, 113549, 2, 7]), ObjectIdentifier([1, 2, 840, 113549, 2, 9]),
+            ObjectIdentifier([1, 2, 840, 113549, 2, 10]), ObjectIdentifier([1, 2, 840, 113549, 2, 11]),
+        ]
+        let hashes: HashAlgorithm[>..] = [.Sha1, .Sha256, .Sha384, .Sha512]
+        guard let index = wanted.firstIndex(of: hmac), let hash = statedHash, let length = statedLength else {
+            failure = .Unsupported(reason: "a PKCS #12 MAC of PBMAC1 of \(hmac)")
+            return false
+        }
+
+        if !self.isWithin(iterations) {
+            return false
+        }
+
+        if length < 1 || length > 64 {
+            failure = .Malformed(reason: "a PKCS #12 MAC of a key of \(length) bytes")
+            return false
+        }
+
+        let key = Pkcs12Kdf.pbkdf2(hash, password.utf8Bytes(), salt, iterations, count: length)
+        if Pkcs12Kdf.hmac(hashes[index], key: key, content).bytes != mac {
+            failure = .InvalidPassword
+            return false
+        }
+
+        return true
+    }
+
+    /// PBKDF2-params: the salt, the iterations, the key's length and the
+    /// hash, the last two none where they are not of those the library has.
+    static fn pbkdf2(_ der: U8[:]) throws(AsnError) -> (U8[:], Int, Int?, HashAlgorithm?) {
+        var reader = AsnReader(der, rules: .Ber)
+        var sequence = try reader.readSequence()
+        _ = try sequence.readObjectIdentifier()
+        var parameters = try sequence.readSequence()
+        let salt = try parameters.readOctetString()
+        let iterations = try parameters.readInt()
+        var length: Int? = none
+        if parameters.isNext(.integer) {
+            length = try parameters.readInt()
+        }
+
+        var hash: HashAlgorithm? = .Sha1
+        if !parameters.isAtEnd {
+            var prf = try parameters.readSequence()
+            let identifier = try prf.readObjectIdentifier()
+            let arcs = identifier.arcs
+            hash = none
+            if arcs.count == 6 && ObjectIdentifier([1, 2, 840, 113549, 2]).isPrefix(of: identifier) {
+                hash = match arcs[5] {
+                    case 7  => .Sha1
+                    case 9  => .Sha256
+                    case 10 => .Sha384
+                    case 11 => .Sha512
+                    case _  => none
+                }
+            }
+        }
+
+        return (salt, iterations, length, hash)
+    }
+
+    mutating fn isWithin(_ iterations: Int) -> Bool {
+        if iterations < 1 {
+            failure = .Malformed(reason: "a PKCS #12 file of \(iterations) iterations")
+            return false
+        }
+
+        if iterations > iterationLimit {
+            failure = .LimitExceeded(reason: "a PKCS #12 file of \(iterations) iterations, more than the \(iterationLimit) allowed")
+            return false
+        }
+
+        return true
+    }
+
+    /// The bytes deciphered, or none and the failure.
+    mutating fn decrypt(_ algorithm: U8[:], _ ciphertext: U8[:]) -> U8[>..]? {
+        do {
+            return try PasswordEncryption.open(algorithm: algorithm, ciphertext: ciphertext, password: password, iterationLimit: iterationLimit)
+        } catch {
+            failure = match error {
+                case .AuthenticationFailed      => .InvalidPassword
+                case .LimitExceeded(let reason) => .LimitExceeded(reason: reason)
+                case _                          => .Unsupported(reason: error.description())
+            }
+
+            return none
+        }
+    }
+
+    /// The bags of a SafeContents.
+    mutating fn readBags(_ der: U8[:], depth: Int) throws(AsnError) {
+        var reader = AsnReader(der, rules: .Ber)
+        var bags = try reader.readSequence()
+        try reader.finish()
+        while !bags.isAtEnd && failure == none {
+            var bag = try bags.readSequence()
+            let kind = try bag.readObjectIdentifier()
+            var value = try bag.readExplicit(.context(0))
+            var keyId: U8[>..]? = none
+            var friendlyName: String? = none
+            if !bag.isAtEnd {
+                var attributes = try bag.readSetOf()
+                while !attributes.isAtEnd {
+                    var attribute = try attributes.readSequence()
+                    let identifier = try attribute.readObjectIdentifier()
+                    var values = try attribute.readSetOf()
+                    if identifier == Pkcs12Identifiers.localKeyId && !values.isAtEnd {
+                        keyId = (try values.readOctetString()).toArray()
+                    } else if identifier == Pkcs12Identifiers.friendlyName && !values.isAtEnd {
+                        let bytes = try values.readStringBytes(.Bmp)
+                        var units: U16[>..] = []
+                        var i = 0
+                        while i + 1 < bytes.count {
+                            units.append(U16(bytes[i]) << 8 | U16(bytes[i + 1]))
+                            i += 2
+                        }
+
+                        friendlyName = .fromUtf16Lossy(units)
+                    }
+                }
+            }
+
+            if kind == Pkcs12Identifiers.certificateBag {
+                var certificateBag = try value.readSequence()
+                if try certificateBag.readObjectIdentifier() == Pkcs12Identifiers.x509Certificate {
+                    var explicit = try certificateBag.readExplicit(.context(0))
+                    let bytes = try explicit.readOctetString()
+                    do {
+                        let certificate = try Certificate.parse(der: bytes)
+                        certificates.append(Pkcs12Item(value: certificate, keyId: keyId, friendlyName: friendlyName))
+                    } catch {
+                        failure = error
+                    }
+                }
+            } else if kind == Pkcs12Identifiers.keyBag || kind == Pkcs12Identifiers.shroudedKeyBag {
+                var plain: U8[>..]
+                if kind == Pkcs12Identifiers.keyBag {
+                    plain = (try value.readEncoded()).toArray()
+                } else {
+                    var info = try value.readSequence()
+                    let algorithm = try info.readEncoded()
+                    let ciphertext = try info.readOctetString()
+                    guard let opened = self.decrypt(algorithm, ciphertext) else {
+                        return
+                    }
+
+                    plain = opened
+                }
+
+                do {
+                    keys.append(Pkcs12Item(value: try PrivateKey.parse(pkcs8: plain), keyId: keyId, friendlyName: friendlyName))
+                } catch {
+                    // A wrong password may decipher to what has padding.
+                    failure = kind == Pkcs12Identifiers.keyBag ? .Unsupported(reason: "the key of a PKCS #12 file: \(error.description())") : .InvalidPassword
+                }
+
+                secureZero(&plain)
+            } else if kind == Pkcs12Identifiers.safeContentsBag && depth < 4 {
+                try self.readBags(try value.readEncoded(), depth: depth + 1)
+            }
+        }
+    }
+
+    /// The file of what was read.
+    fn made() throws(CertificateError) -> Pkcs12 {
+        if keys.count > 1 {
+            throw .Unsupported(reason: "a PKCS #12 file of \(keys.count) private keys")
+        }
+
+        guard let key = keys.first else {
+            var all: Certificate[>..] = []
+            var name: String? = none
+            for each in certificates {
+                all.append(each.value)
+                name = name ?? each.friendlyName
+            }
+
+            return Pkcs12(privateKey: none, certificate: none, chain: all, friendlyName: name)
+        }
+
+        // Its certificate: the one of the same name, or of its public key.
+        var mine: Int? = none
+        var i = 0
+        while i < certificates.count && mine == none {
+            if let keyId = key.keyId, let other = certificates[i].keyId {
+                if keyId == other {
+                    mine = i
+                }
+            }
+
+            i += 1
+        }
+
+        i = 0
+        while i < certificates.count && mine == none {
+            if let own = try? certificates[i].value.publicKey() {
+                if own == key.value.publicKey {
+                    mine = i
+                }
+            }
+
+            i += 1
+        }
+
+        var chain: Certificate[>..] = []
+        i = 0
+        while i < certificates.count {
+            if i != mine {
+                chain.append(certificates[i].value)
+            }
+
+            i += 1
+        }
+
+        var name = key.friendlyName
+        if let mine {
+            name = name ?? certificates[mine].friendlyName
+            return Pkcs12(privateKey: key.value, certificate: certificates[mine].value, chain: chain, friendlyName: name)
+        }
+
+        return Pkcs12(privateKey: key.value, certificate: none, chain: chain, friendlyName: name)
+    }
+}

@@ -1,0 +1,287 @@
+module JwtValidatorTests
+
+// JwtValidator (Sable.Crypto.Jose): RFC 7519 §3.1's token, and the JWT
+// pitfalls of RFC 8725 — "none", one algorithm for another, a key for
+// another, times, issuers, audiences and types. Its clock is a TestClock.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Cookbook
+import JoseSupport
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+// RFC 7519 §3.1, signed with RFC 7515 A.1's key: 'iss' "joe", 'exp'
+// 1300819380.
+let rfc7519 = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+let rfc7515Key = #"{"kty":"oct","k":"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow"}"#
+
+fn clock(_ seconds: Int) -> TestClock<UtcDateTime> {
+    return TestClock(at: .fromUnix(seconds))
+}
+
+fn hmacValidator() -> JwtValidator {
+    return JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([try! JsonWebKey.parse(rfc7515Key)]))
+}
+
+/// A token of the claims, HS256 with RFC 7515's key unless another is given.
+fn token(_ claims: JwtClaims, _ key: JsonWebKey = try! JsonWebKey.parse(rfc7515Key), _ algorithm: JwsAlgorithm = .Hs256, header: JoseHeader = JoseHeader()) -> String {
+    return try! JsonWebToken.sign(claims, with: key, algorithm: algorithm, header: header)
+}
+
+fn claims(expiring: Int?) -> JwtClaims {
+    var claims = JwtClaims()
+    claims.expiration = expiring.map({ UtcDateTime.fromUnix($0) })
+    return claims
+}
+
+@test
+fn rfc7519sTokenIsValidBeforeItExpires() throws {
+    var validator = hmacValidator()
+    validator.issuers = ["joe"]
+    validator.type = "JWT"
+    let read = try validator.validate(rfc7519, clock: clock(1300819000))
+    expect(read.claims.issuer == "joe")
+    expect(read.claims.expiration == UtcDateTime.fromUnix(1300819380))
+    expect(read.claims["http://example.com/is_root"] != none)
+}
+
+@test
+fn anExpiredTokenIsRefusedPastTheSkew() async throws {
+    let validator = hmacValidator()
+    let time = clock(1300819380)
+    // Within the minute of skew, it is taken.
+    _ = try validator.validate(rfc7519, clock: time)
+    await time.advance(by: .seconds(59))
+    _ = try validator.validate(rfc7519, clock: time)
+    await time.advance(by: .seconds(1))
+    expectThrows(JoseError.Expired) { _ = try validator.validate(rfc7519, clock: time) }
+    var strict = validator
+    strict.clockSkew = .zero
+    expectThrows(JoseError.Expired) { _ = try strict.validate(rfc7519, clock: clock(1300819380)) }
+}
+
+@test
+fn aTokenNotValidYetIsRefused() throws {
+    var early = claims(expiring: 5000)
+    early.notBefore = .fromUnix(2000)
+    let validator = hmacValidator()
+    expectThrows(JoseError.NotYetValid) { _ = try validator.validate(token(early), clock: clock(1939)) }
+    _ = try validator.validate(token(early), clock: clock(1940))
+    var issued = claims(expiring: 5000)
+    issued.issuedAt = .fromUnix(3000)
+    expectThrows(JoseError.NotYetValid) { _ = try validator.validate(token(issued), clock: clock(2000)) }
+    _ = try validator.validate(token(issued), clock: clock(3000))
+}
+
+@test
+fn aTokenWithoutExpirationIsRefusedUnlessThatIsAllowed() throws {
+    var validator = hmacValidator()
+    expectThrows(JoseError.InvalidClaim(name: "exp", reason: "is missing")) { _ = try validator.validate(token(JwtClaims()), clock: clock(0)) }
+    validator.requiresExpiration = false
+    _ = try validator.validate(token(JwtClaims()), clock: clock(0))
+}
+
+@test
+fn aTimeThatIsNoNumberIsRefused() {
+    var bad = claims(expiring: 5000)
+    bad["nbf"] = text("soon")
+    expectThrows(JoseError.InvalidClaim(name: "nbf", reason: "is not a number of seconds")) { _ = try hmacValidator().validate(token(bad), clock: clock(0)) }
+}
+
+// RFC 8725 §2.1: "none" is not taken unless it is allowed.
+@test
+fn anUnsecuredTokenIsRefusedUnlessAllowed() throws {
+    let unsecured = try JsonWebSignature.unsecured(payload: claims(expiring: 5000).json.utf8.toArray()).compact()
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "none")) { _ = try hmacValidator().validate(unsecured, clock: clock(0)) }
+    // A token whose "none" is changed from another's, its signature kept.
+    let signed = token(claims(expiring: 5000))
+    let parts = signed.split(separator: '.')
+    let stripped = Base64UrlText.of(#"{"alg":"none"}"#) + "." + parts[1] + "." + parts[2]
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "none")) { _ = try hmacValidator().validate(stripped, clock: clock(0)) }
+    let allowing = JwtValidator(algorithms: [.Unsecured], keys: JsonWebKeySet())
+    _ = try allowing.validate(unsecured, clock: clock(0))
+    expectThrows(JoseError.InvalidSignature) { _ = try allowing.validate(stripped, clock: clock(0)) }
+}
+
+@test
+fn anAlgorithmNotAllowedIsRefused() throws {
+    let rsa = try JsonWebKey.parse(rsaPrivateKey)
+    let validator = JwtValidator(algorithms: [.Ps256], keys: JsonWebKeySet([rsa.publicJwk!]))
+    let signed = token(claims(expiring: 5000), rsa, .Rs256)
+    expectThrows(JoseError.AlgorithmNotAllowed(algorithm: "RS256")) { _ = try validator.validate(signed, clock: clock(0)) }
+    let other = token(claims(expiring: 5000), rsa, .Ps256)
+    _ = try validator.validate(other, clock: clock(0))
+}
+
+// RFC 8725 §2.1: an HMAC made with the bytes of the RSA public key that the
+// verifier has, the token claiming HS256.
+@test
+fn anHmacOfThePublicKeysBytesIsRefused() throws {
+    let rsa = try JsonWebKey.parse(rsaPublicKey)
+    let validator = JwtValidator(algorithms: [.Rs256, .Hs256], keys: JsonWebKeySet([rsa]))
+    for bytes in [rsa.json.utf8.toArray(), rsa.publicKey!.pem.utf8.toArray(), rsa.publicKey!.spki] {
+        let forged = token(claims(expiring: 5000), JsonWebKey(SymmetricKey(bytes)), .Hs256)
+        expectThrows(JoseError.UnsuitableKey(reason: "a public key PublicKey.Rsa(2048 bits) is not one HS256 takes")) { _ = try validator.validate(forged, clock: clock(0)) }
+    }
+}
+
+@test
+fn aKeyForAnotherAlgorithmIsRefused() throws {
+    var rsa = try JsonWebKey.parse(rsaPrivateKey)
+    rsa.algorithm = "RS256"
+    let validator = JwtValidator(algorithms: [.Rs256, .Ps256], keys: JsonWebKeySet([rsa.publicJwk!]))
+    rsa.algorithm = none
+    let signed = token(claims(expiring: 5000), rsa, .Ps256)
+    expectThrows(JoseError.UnsuitableKey(reason: "a key for 'RS256', not 'PS256'")) { _ = try validator.validate(signed, clock: clock(0)) }
+}
+
+@test
+fn anUnknownKeyIdIsRefused() {
+    let key = JsonWebKey(.random(byteCount: 32), keyId: "elsewhere")
+    let signed = token(claims(expiring: 5000), key)
+    expectThrows(JoseError.UnsuitableKey(reason: "no key of id 'elsewhere'")) { _ = try hmacValidator().validate(signed, clock: clock(0)) }
+}
+
+@test
+fn aTokenChangedIsRefused() {
+    let parts = rfc7519.split(separator: '.')
+    var claims = claims(expiring: 1300819380)
+    claims.issuer = "eve"
+    let changed = parts[0] + "." + Base64UrlText.of(claims.json) + "." + parts[2]
+    expectThrows(JoseError.InvalidSignature) { _ = try hmacValidator().validate(changed, clock: clock(1300819000)) }
+}
+
+@test
+fn issuersAudiencesAndTypesAreChecked() throws {
+    var full = claims(expiring: 5000)
+    full.issuer = "https://issuer.example"
+    full.audiences = ["api", "web"]
+    let signed = token(full, header: JoseHeader(type: "at+jwt"))
+    var validator = hmacValidator()
+    validator.issuers = ["https://issuer.example"]
+    validator.audiences = ["web"]
+    validator.type = "application/AT+JWT"
+    _ = try validator.validate(signed, clock: clock(0))
+
+    var other = validator
+    other.issuers = ["https://other.example"]
+    expectThrows(JoseError.InvalidClaim(name: "iss", reason: "is 'https://issuer.example', which is not an issuer trusted")) { _ = try other.validate(signed, clock: clock(0)) }
+    other = validator
+    other.audiences = ["mobile"]
+    expectThrows(JoseError.InvalidClaim(name: "aud", reason: "names none of the audiences accepted")) { _ = try other.validate(signed, clock: clock(0)) }
+    other = validator
+    other.type = "JWT"
+    expectThrows(JoseError.InvalidClaim(name: "typ", reason: "is 'at+jwt', not 'JWT'")) { _ = try other.validate(signed, clock: clock(0)) }
+    expectThrows(JoseError.InvalidClaim(name: "typ", reason: "is '', not 'JWT'")) { _ = try other.validate(token(full, header: JoseHeader(type: "")), clock: clock(0)) }
+
+    var noIssuer = full
+    noIssuer.issuer = none
+    expectThrows(JoseError.InvalidClaim(name: "iss", reason: "is '', which is not an issuer trusted")) { _ = try validator.validate(token(noIssuer, header: JoseHeader(type: "at+jwt")), clock: clock(0)) }
+    var numbered = full
+    numbered["iss"] = integer(1)
+    expectThrows(JoseError.InvalidClaim(name: "iss", reason: "is not text")) { _ = try validator.validate(token(numbered, header: JoseHeader(type: "at+jwt")), clock: clock(0)) }
+}
+
+@test
+fn whatIsNoTokenIsRefused() {
+    let validator = hmacValidator()
+    expectThrows(saying: "a JWS in compact form has three parts, not 1") { _ = try validator.validate("token", clock: clock(0)) }
+    let unknown = Base64UrlText.of(#"{"alg":"HS1"}"#) + ".e30.AA"
+    expectThrows(saying: "a JWS algorithm the library does not have: 'HS1'") { _ = try validator.validate(unknown, clock: clock(0)) }
+    let list = Base64UrlText.of(#"{"alg":"HS256"}"#) + "." + Base64UrlText.of("[1]") + ".AA"
+    expectThrows(saying: "a JWT's payload is not a JSON object") { _ = try validator.validate(list, clock: clock(0)) }
+}
+
+/// RFC 7515 A.1's key, which the HMAC validator has.
+fn rfc7515Secret() -> SymmetricKey {
+    guard case .Symmetric(let secret) = try! JsonWebKey.parse(rfc7515Key).material else {
+        preconditionFailure("RFC 7515 A.1's key is a secret one")
+    }
+
+    return secret
+}
+
+/// A token of the header and claims HS256'd with the key, as anyone could
+/// make it, whatever the header says.
+fn forged(_ header: String, _ claims: JwtClaims, _ key: SymmetricKey) -> String {
+    let input = Base64UrlText.of(header) + "." + Base64UrlText.of(claims.json)
+    return input + "." + Base64UrlText.bytes(Hmac<Sha256>.authenticationCode(for: input.utf8.toArray(), using: key).bytes)
+}
+
+// RFC 8725 §3.10, CVE-2018-0114: a key the token carries ('jwk', 'x5c') or
+// points at ('jku', 'x5u') is no key of the validator's: it verifies
+// nothing, and nothing is fetched.
+@test
+fn aKeyTheTokenCarriesOrPointsAtIsNotTrusted() throws {
+    let attacker = SymmetricKey.random(byteCount: 32)
+    let carried = [
+        "\"jwk\":" + JsonWebKey(attacker).json,
+        #""jku":"https://attacker.example/keys.json""#,
+        #""x5u":"https://attacker.example/key.pem""#,
+        #""x5c":["MIIB"]"#,
+    ]
+    for one in carried {
+        let signed = forged("{\"alg\":\"HS256\"," + one + "}", claims(expiring: 5000), attacker)
+        expectThrows(JoseError.InvalidSignature, one) { _ = try hmacValidator().validate(signed, clock: clock(0)) }
+    }
+
+    // Of an asymmetric algorithm, the public key the token carries is not
+    // taken either: the validator has no key ES256 takes.
+    let ec = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey)
+    let header = try JoseHeader.parse(json: "{\"jwk\":" + ec.publicJwk!.json + "}")
+    let signed = token(claims(expiring: 5000), ec, .Es256, header: header)
+    let validator = JwtValidator(algorithms: [.Es256], keys: JsonWebKeySet([try JsonWebKey.parse(rfc7515Key)]))
+    expectThrows(JoseError.UnsuitableKey(reason: "a secret key is not one ES256 takes")) { _ = try validator.validate(signed, clock: clock(0)) }
+}
+
+// A 'kid' is a name looked up among the validator's keys, nothing else: one
+// of a path, a query or nothing names no key, and one that names a key does
+// not let another key verify the token.
+@test
+fn aKeyIdIsOnlyLookedUp() throws {
+    for id in ["../../../../dev/null", "' OR '1'='1", "", "http://attacker.example/key"] {
+        let header = "{\"alg\":\"HS256\",\"kid\":" + render(text(id)) + "}"
+        let signed = forged(header, claims(expiring: 5000), SymmetricKey([]))
+        expectThrows(JoseError.UnsuitableKey(reason: "no key of id '\(id)'"), id) { _ = try hmacValidator().validate(signed, clock: clock(0)) }
+    }
+
+    let first = JsonWebKey(.random(byteCount: 32), keyId: "first")
+    let second = JsonWebKey(.random(byteCount: 32), keyId: "second")
+    let validator = JwtValidator(algorithms: [.Hs256], keys: JsonWebKeySet([first, second]))
+    _ = try validator.validate(token(claims(expiring: 5000), second), clock: clock(0))
+    var claimingFirst = second
+    claimingFirst.keyId = "first"
+    expectThrows(JoseError.InvalidSignature) { _ = try validator.validate(token(claims(expiring: 5000), claimingFirst), clock: clock(0)) }
+}
+
+// RFC 7515 §4.1.11: a header member said to be critical that the library
+// does not understand refuses the token, even signed by the right key.
+@test
+fn aCriticalHeaderMemberNotUnderstoodIsRefused() throws {
+    let secret = rfc7515Secret()
+    let critical = forged(#"{"alg":"HS256","crit":["exp"],"exp":1}"#, claims(expiring: 5000), secret)
+    expectThrows(saying: "a critical header member the library does not understand: 'exp'") { _ = try hmacValidator().validate(critical, clock: clock(0)) }
+    let absent = forged(#"{"alg":"HS256","crit":["b64"]}"#, claims(expiring: 5000), secret)
+    expectThrows(saying: "a critical header member the library does not understand: 'b64'") { _ = try hmacValidator().validate(absent, clock: clock(0)) }
+    _ = try hmacValidator().validate(forged(#"{"alg":"HS256"}"#, claims(expiring: 5000), secret), clock: clock(0))
+}
+
+// RFC 8725 §3.8: a token not yet valid and one expired are refused alike,
+// whatever has signed them, and a time that is text is no time.
+@test
+fn timesAreCheckedOfEveryToken() throws {
+    var both = claims(expiring: 3000)
+    both.notBefore = .fromUnix(2000)
+    let validator = hmacValidator()
+    expectThrows(JoseError.NotYetValid) { _ = try validator.validate(token(both), clock: clock(0)) }
+    _ = try validator.validate(token(both), clock: clock(2500))
+    expectThrows(JoseError.Expired) { _ = try validator.validate(token(both), clock: clock(4000)) }
+    var textual = claims(expiring: none)
+    textual["exp"] = text("3000")
+    expectThrows(JoseError.InvalidClaim(name: "exp", reason: "is not a number of seconds")) { _ = try validator.validate(token(textual), clock: clock(0)) }
+}

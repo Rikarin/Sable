@@ -1,0 +1,173 @@
+module Sable.Net.Http
+
+/// A media type (RFC 9110 §8.3.1), or a range of them as `Accept` names
+/// one (§12.5.1): its type and subtype, lowercased, "*" for any, and its
+/// parameters as given. .NET's `MediaTypeHeaderValue` and
+/// `MediaTypeWithQualityHeaderValue`.
+///
+/// ```sable
+/// let type = try! MediaType.parse("Text/HTML; charset=\"UTF-8\"")
+/// assert(type.type == "text" && type.subtype == "html" && type.charset == "UTF-8")
+/// assert("\(type)" == "text/html; charset=UTF-8")
+/// assert(try! MediaType.parse("text/*").matches(type) && !type.matches(try! MediaType.parse("text/plain")))
+/// let accepted = MediaType.list("application/json, text/*;q=0.5, */*;q=0")
+/// assert(accepted.count == 3 && accepted[1].quality == 0.5)
+/// ```
+@derive(Equatable, Hashable, Debug)
+public struct MediaType: Formattable, Parsable, Sendable {
+    /// The type, lowercased: "text", "application", or "*".
+    public var type: String
+
+    /// The subtype, lowercased: "html", "json", or "*".
+    public var subtype: String
+
+    /// The parameters, in order.
+    public var parameters: HeaderParameter[>..] = []
+
+    /// The type of the names, lowercased, and the parameters.
+    ///
+    /// ```sable
+    /// assert("\(MediaType("application", "json", parameters: [HeaderParameter("charset", "utf-8")]))" == "application/json; charset=utf-8")
+    /// ```
+    public init(_ type: String, _ subtype: String, parameters: HeaderParameter[:] = []) {
+        self.type = type.asciiLowercased()
+        self.subtype = subtype.asciiLowercased()
+        self.parameters = parameters.toArray()
+    }
+
+    /// The media type of the text: ParseError if it is not one.
+    public static fn parse<S: StringProtocol>(_ text: S) throws(ParseError) -> MediaType {
+        var lexer = HeaderLexer(text.toString())
+        let type = try MediaType.read(&lexer)
+        try lexer.end("a media type")
+        return type
+    }
+
+    /// The media ranges of an `Accept`'s value, in order: those that are
+    /// not one are left out.
+    public static fn list(_ text: String) -> MediaType[>..] {
+        var all: MediaType[>..] = []
+        for part in HttpHeaders.listElements(text) {
+            if let type = try? MediaType.parse(part) {
+                all.append(type)
+            }
+        }
+
+        return all
+    }
+
+    static fn read(_ lexer: inout HeaderLexer) throws(ParseError) -> MediaType {
+        lexer.space()
+        guard let type = lexer.token() else {
+            throw lexer.failure("a media type of no type")
+        }
+
+        if !lexer.take(0x2F) {
+            throw lexer.failure("a media type of no '/'")
+        }
+
+        guard let subtype = lexer.token() else {
+            throw lexer.failure("a media type of no subtype")
+        }
+
+        if type == "*" && subtype != "*" {
+            throw lexer.failure("a media range of any type but one subtype")
+        }
+
+        return MediaType(type, subtype, parameters: try lexer.parameters())
+    }
+
+    /// "type/subtype", with no parameters.
+    public var essence: String => type + "/" + subtype
+
+    /// The value of the parameter of the name, whatever its case.
+    public fn parameter(_ name: String) -> String? => HeaderParameter.find(name, in: parameters)
+
+    /// Its `charset`, if it says one.
+    public var charset: String? {
+        get {
+            return parameter("charset")
+        }
+        set {
+            HeaderParameter.setting("charset", newValue, in: &parameters)
+        }
+    }
+
+    /// Its weight as an `Accept`'s range says (`q`, §12.4.2): 1 where it
+    /// says none, 0 where it says one that is not a number from 0 to 1.
+    public var quality: F64 {
+        get {
+            guard let given = parameter("q") else {
+                return 1
+            }
+
+            guard let value = try? F64.parse(given) else {
+                return 0
+            }
+
+            return value >= 0 && value <= 1 ? value : 0
+        }
+    }
+
+    /// Whether it is a range of any type ("*/*") or subtype ("text/*").
+    public var isWildcard: Bool => type == "*" || subtype == "*"
+
+    /// Whether the other type is in this range: of the same type and
+    /// subtype where this names them, and every parameter this has but
+    /// `q` the other's too.
+    public fn matches(_ other: MediaType) -> Bool {
+        if type != "*" && type != other.type || subtype != "*" && subtype != other.subtype {
+            return false
+        }
+
+        for parameter in parameters {
+            if HttpHeaders.sameName(parameter.name, "q") {
+                break
+            }
+
+            guard let theirs = other.parameter(parameter.name) else {
+                return false
+            }
+
+            if !HttpHeaders.sameName(theirs, parameter.value) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// How closely it names the other type when it matches it: 0 for
+    /// "*/*", 1 for "type/*", 2 for the type, and one more for each of its
+    /// parameters (§12.5.1's precedence).
+    public fn specificity(for other: MediaType) -> Int {
+        if type == "*" {
+            return 0
+        }
+
+        if subtype == "*" {
+            return 1
+        }
+
+        var count = 2
+        for parameter in parameters {
+            if HttpHeaders.sameName(parameter.name, "q") {
+                break
+            }
+
+            count += 1
+        }
+
+        return count
+    }
+
+    /// "type/subtype; name=value", a value quoted where it needs to be.
+    public fn format(_ spec: FormatSpec) -> String {
+        var text = essence
+        for parameter in parameters {
+            text += "; \(parameter)"
+        }
+
+        return spec.padded(text)
+    }
+}

@@ -180,8 +180,29 @@ extension SilGen {
                 let generic = unspecialised[name]
                 if isAbstract {
                     abstractStub(symbol, name, next.type)
-                } else if let local = localGenerics[symbol] {
-                    lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, localGenericClosures[name])
+                } else if let scope = localGenericScopes[name], let local = scope[symbol] {
+                    // The local generic functions are those of the instance
+                    // around it that asked for this one; its calls'
+                    // instances are asked for by this one, which is how one
+                    // of an endless series is seen, and served by it
+                    // compiled once (#831).
+                    enterLocalGenerics(scope)
+                    loweringInstance = name
+                    if let compiledOnce = generic {
+                        let opaqueCount = enterOpaque(compiledOnce.shape)
+                        let context = enterAssociatedContext(symbol)
+                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+                        if let made = silModule.find(name) {
+                            associatedRecipes(made, symbol, compiledOnce.shape)
+                        }
+
+                        leaveAssociatedContext(context)
+                        leaveOpaque(opaqueCount)
+                    } else {
+                        lowerLocalFunction(symbol, local.body, name, next.type, local.source, next.substitution, local.closure)
+                    }
+
+                    loweringInstance = none
                 } else if let declared = declarationsBySymbol[symbol] {
                     loweringInstance = name
 
@@ -691,9 +712,16 @@ extension SilGen {
     public fn subscriptSetter(_ indexer: FunctionSymbol) -> FunctionSymbol? => subscriptSetters[indexer]
 
     /// A subscript's 'modify', which changing part of what it gives goes
-    /// through; none when it has none, or one that yields.
+    /// through; none when it has none, or one that yields. None too for a
+    /// class's subscript a subclass may override: its 'modify' is not, and
+    /// a change goes through the getter and setter, each found through the
+    /// vtable (#818).
     public fn subscriptModify(_ indexer: FunctionSymbol) -> FunctionSymbol? {
         guard let modify = subscriptModifies[indexer], !SemanticModel.isYieldingModify(modify) else {
+            return none
+        }
+
+        if let getter = subscriptGetter(indexer), subscriptSetter(indexer) != none, isDynamic(getter) {
             return none
         }
 
@@ -751,14 +779,9 @@ extension SilGen {
             all.append(contentsOf: owner.typeParameters)
         }
 
-        all.append(contentsOf: symbol.typeParameters)
-        all.append(contentsOf: SilGen.opaqueParametersOf(symbol))
+        all.append(contentsOf: symbol.ownTypeParameters)
         return all
     }
-
-    /// The type parameter standing for each distinct 'some P' a function's
-    /// parameters have (FunctionSymbol.opaqueTypeParameters).
-    static fn opaqueParametersOf(_ symbol: FunctionSymbol) -> TypeParameterSymbol[>..] => symbol.opaqueTypeParameters
 
     /// A type with these type arguments in force, a 'some P' parameter's
     /// type among them. A 'some P' result or local is what it hides: code is
@@ -816,7 +839,7 @@ extension SilGen {
             own.append(argument(parameter))
         }
 
-        for parameter in SilGen.opaqueParametersOf(symbol) {
+        for parameter in symbol.opaqueTypeParameters {
             own.append(argument(parameter))
         }
 
@@ -907,7 +930,7 @@ extension SilGen {
         }
 
         // A generic local function that captures takes its context last.
-        if let local = localGenerics[symbol], let closure = local.closure, let context = closure.context {
+        if let context = localGenerics[symbol]?.closure?.context {
             var parameters = type.parameters
             parameters.append(context)
             var owned = type.owned
@@ -916,7 +939,10 @@ extension SilGen {
             }
 
             type = FunctionType(parameters, type.result, thrown: type.thrown, owned: owned)
-            localGenericClosures[name] = closure
+        }
+
+        if localGenerics[symbol] != none {
+            localGenericScopes[name] = localGenerics
         }
 
         instances[name] = type
@@ -1245,25 +1271,46 @@ extension SilGen {
         return false
     }
 
-    /// The slot a method takes in a vtable: its name, and its parameter
-    /// types, so that overloads differ.
+    /// The slot a method takes in a vtable, and its requirement's key in a
+    /// witness table: its name, its parameter types and its argument
+    /// labels, so that overloads differ, those that differ only in their
+    /// labels too (#812).
     public static fn slotName(_ method: FunctionSymbol) -> String {
         var name = method.name
         for parameter in method.parameters {
             name += "$" + SilGen.sanitise(parameter.type.toDisplayString())
         }
 
-        return name
+        return name + SilGen.labelsKey(method)
+    }
+
+    /// A function's argument labels, as its slot's name ends with them:
+    /// nothing where no parameter has one, else '$$' and each parameter's
+    /// label ('_' for none), joined by '$'. 'find(a: String)' is
+    /// 'find$String$$a'.
+    static fn labelsKey(_ function: FunctionSymbol) -> String {
+        guard function.parameters.contains(where: { ($0.label ?? $0.name) != "_" }) else {
+            return ""
+        }
+
+        return "$$" + function.parameters.map({ SilGen.sanitise($0.label ?? $0.name) }).joined(separator: "$")
     }
 
     /// The slot a method or a property's getter or setter takes in a
     /// vtable: an override takes the slot of what it overrides, whatever
     /// its own parameter types say — 'take(_ x: Int)' overriding
     /// 'take(_ x: T)' is 'take$T' — and an accessor is named for its
-    /// property, which an override shares.
+    /// property, which an override shares. A subscript's getter or setter
+    /// is named for the subscript it overrides, its labels too:
+    /// 'get$subscript$Int$$row' (#818).
     public static fn vTableSlot(_ method: FunctionSymbol) -> String {
         if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol {
             return "\(method.name)$\(property.name)"
+        }
+
+        if let indexer = SilGen.indexerOf(method) {
+            let root = ConformanceChecker.rootOverridden(indexer) ?? indexer
+            return (method.functionKind == .Subscript ? "get" : method.name) + "$" + SilGen.subscriptName(root) + SilGen.labelsKey(root)
         }
 
         return SilGen.slotName(ConformanceChecker.rootOverridden(method) ?? method)
@@ -1273,7 +1320,8 @@ extension SilGen {
     /// subclass may override — a property's getter and setter among them.
     /// Not a method generic over its own type parameters (#446): no override
     /// can have its signature (S3043), and the vtable holds no slot for it,
-    /// whose instances are as many as its calls.
+    /// whose instances are as many as its calls. One generic over a 'some
+    /// P' of its own is: its slot holds it compiled once (#819).
     public fn isDynamic(_ method: FunctionSymbol) -> Bool {
         guard SilGen.isVirtual(method) && method.typeParameters.isEmpty, let owner = SilGen.owner(method) else {
             return false
@@ -1282,7 +1330,25 @@ extension SilGen {
         return isInherited(owner)
     }
 
-    /// True for a member of a class that takes a slot in its vtable.
+    /// The subscript a function is the getter or setter of: itself for
+    /// one written '=> e', which is its own getter. None for anything else,
+    /// a 'modify' among them.
+    static fn indexerOf(_ method: FunctionSymbol) -> FunctionSymbol? {
+        if method.functionKind == .Subscript {
+            return method
+        }
+
+        if method.functionKind == .Accessor && (method.name == "get" || method.name == "set"), let indexer = method.containingSymbol as? FunctionSymbol,
+            indexer.functionKind == .Subscript {
+            return indexer
+        }
+
+        return none
+    }
+
+    /// True for a member of a class that takes a slot in its vtable: a
+    /// method, or the getter or setter of a property or of a subscript
+    /// (#818).
     static fn isVirtual(_ method: FunctionSymbol) -> Bool {
         if method.isStatic {
             return false
@@ -1291,6 +1357,10 @@ extension SilGen {
         var takesSlot = method.functionKind == .Ordinary && method.containingSymbol is NamedTypeSymbol
         if method.functionKind == .Accessor && (method.name == "get" || method.name == "set"), let property = method.containingSymbol as? FieldSymbol,
             property.containingSymbol is NamedTypeSymbol {
+            takesSlot = true
+        }
+
+        if let indexer = SilGen.indexerOf(method), !indexer.isStatic, indexer.typeParameters.isEmpty, indexer.containingSymbol is NamedTypeSymbol {
             takesSlot = true
         }
 
@@ -1359,6 +1429,8 @@ extension SilGen {
             }
         }
 
+        methods.append(contentsOf: subscriptAccessors(symbol.originalDefinition))
+
         for method in methods {
             var abstractMethod = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && method.containingSymbol is NamedTypeSymbol
             if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol, property.isAbstract {
@@ -1373,7 +1445,15 @@ extension SilGen {
                 continue
             }
 
-            if SilGen.isGeneric(method) {
+            if SilGen.isGeneric(method) && !method.opaqueTypeParameters.isEmpty && method.typeParameters.isEmpty {
+                // Generic over a 'some P' of its own: compiled once, as no
+                // caller through the base knows which override runs (#819).
+                guard let made = overridableGeneric(method) else {
+                    continue
+                }
+
+                name = made.name
+            } else if SilGen.isGeneric(method) {
                 guard method.typeParameters.isEmpty, !method.declarations.isEmpty, let made = instance(method, arguments, method.declarations[0]) else {
                     continue
                 }
@@ -1391,6 +1471,28 @@ extension SilGen {
                 type.vTable.append((method: slot, function: name))
             }
         }
+    }
+
+    /// The getters and setters of a type's own subscripts, which take slots
+    /// in its vtable as methods do (#818). A subscript written '=> e' is
+    /// its own getter, and already among the type's methods.
+    fn subscriptAccessors(_ definition: NamedTypeSymbol) -> FunctionSymbol[>..] {
+        var accessors: FunctionSymbol[>..] = []
+        for member in definition.members {
+            guard let indexer = member as? FunctionSymbol, indexer.functionKind == .Subscript else {
+                continue
+            }
+
+            if let getter = subscriptGetter(indexer), getter !== indexer {
+                accessors.append(getter)
+            }
+
+            if let setter = subscriptSetter(indexer) {
+                accessors.append(setter)
+            }
+        }
+
+        return accessors
     }
 
     /// An abstract method's slot: code that traps, never reached — the
@@ -1562,6 +1664,26 @@ extension SilGen {
         }
 
         return name
+    }
+
+    /// A subscript requirement's getter's or setter's key in a witness
+    /// table: its indices' types, its labels as a method's slot has them,
+    /// then the accessor. 'subscript(row: Int) { get set }' is
+    /// 'subscript$Int$$row$get' and 'subscript$Int$$row$set'; one with no
+    /// labels 'subscript$Int$get' (#818).
+    static fn subscriptKey(_ indexer: FunctionSymbol, _ accessor: String) -> String {
+        return SilGen.subscriptName(indexer) + SilGen.labelsKey(indexer) + "$" + accessor
+    }
+
+    /// The key of the requirement a call reaches in a witness table: a
+    /// subscript's getter or setter by its subscript's, anything else by
+    /// its slot.
+    static fn requirementKey(_ callee: FunctionSymbol) -> String {
+        if let indexer = SilGen.indexerOf(callee) {
+            return SilGen.subscriptKey(indexer, callee.functionKind == .Subscript ? "get" : callee.name)
+        }
+
+        return SilGen.slotName(callee)
     }
 
     /// The text with every UTF-16 unit that is not a letter, a digit, '_' or

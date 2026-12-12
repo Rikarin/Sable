@@ -1,0 +1,161 @@
+module Sable.Crypto
+
+import Sable.Serialize.Asn1
+
+// The identifiers NIST gave ML-KEM's, ML-DSA's and SLH-DSA's keys, and the
+// forms PKCS #8 and SubjectPublicKeyInfo hold them in: RFC 9881 for ML-DSA,
+// RFC 9935 for ML-KEM, RFC 9909 for SLH-DSA. The algorithm has no
+// parameters; the public key is its bytes; the private key of ML-KEM and
+// ML-DSA is its seed ([0] IMPLICIT OCTET STRING), its expanded form (OCTET
+// STRING) or both (SEQUENCE), and of SLH-DSA its bytes.
+extension KeyIdentifiers {
+    /// id-alg-ml-kem-512, -768 and -1024: 2.16.840.1.101.3.4.4.1 to .3.
+    static fn of(_ set: MlKemParameterSet) -> ObjectIdentifier {
+        let last: U128 = match set {
+            case .MlKem512  => 1
+            case .MlKem768  => 2
+            case .MlKem1024 => 3
+        }
+
+        return ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 4, last])
+    }
+
+    /// id-ml-dsa-44, -65 and -87: 2.16.840.1.101.3.4.3.17 to .19.
+    static fn of(_ set: MlDsaParameterSet) -> ObjectIdentifier {
+        let last: U128 = match set {
+            case .MlDsa44 => 17
+            case .MlDsa65 => 18
+            case .MlDsa87 => 19
+        }
+
+        return ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 3, last])
+    }
+
+    /// id-slh-dsa-sha2-128s to id-slh-dsa-shake-256f: 2.16.840.1.101.3.4.3.20
+    /// to .31.
+    static fn of(_ set: SlhDsaParameterSet) -> ObjectIdentifier {
+        let last: U128 = match set {
+            case .SlhDsaSha2_128s => 20
+            case .SlhDsaSha2_128f => 21
+            case .SlhDsaSha2_192s => 22
+            case .SlhDsaSha2_192f => 23
+            case .SlhDsaSha2_256s => 24
+            case .SlhDsaSha2_256f => 25
+            case .SlhDsaShake128s => 26
+            case .SlhDsaShake128f => 27
+            case .SlhDsaShake192s => 28
+            case .SlhDsaShake192f => 29
+            case .SlhDsaShake256s => 30
+            case .SlhDsaShake256f => 31
+        }
+
+        return ObjectIdentifier([2, 16, 840, 1, 101, 3, 4, 3, last])
+    }
+
+    /// The key of a SubjectPublicKeyInfo, in DER, of the algorithm named,
+    /// with no parameters.
+    static fn publicKey(spki: U8[:], _ identifier: ObjectIdentifier, _ name: String) throws(CryptoError) -> U8[:] {
+        let (found, bytes) = try KeyIdentifiers.der("a public key") { () throws(AsnError) in
+            var reader = AsnReader(spki, rules: .Der)
+            var info = try reader.readSequence()
+            try reader.finish()
+            let found = try KeyIdentifiers.algorithm(&info)
+            let bits = try info.readBitString()
+            if bits.unusedBits != 0 {
+                throw .Malformed(at: info.position, reason: "a key that is not whole bytes")
+            }
+
+            try info.finish()
+            return (found, bits.bytes)
+        }
+
+        if found != identifier {
+            throw .InvalidKey(reason: "a key of \(found), not of \(name)")
+        }
+
+        return bytes
+    }
+
+    /// The private key of a PKCS #8 PrivateKeyInfo or OneAsymmetricKey
+    /// (RFC 5958), in DER, of the algorithm named, with no parameters; and
+    /// its public key if it states it.
+    static fn privateKey(pkcs8: U8[:], _ identifier: ObjectIdentifier, _ name: String) throws(CryptoError) -> (U8[:], U8[:]?) {
+        let (found, content, stated) = try KeyIdentifiers.der("a private key") { () throws(AsnError) in
+            var reader = AsnReader(pkcs8, rules: .Der)
+            var info = try reader.readSequence()
+            try reader.finish()
+            let version = try info.readInt()
+            if version != 0 && version != 1 {
+                throw .OutOfRange(at: info.position, reason: "version \(version) of a private key")
+            }
+
+            let found = try KeyIdentifiers.algorithm(&info)
+            let content = try info.readOctetString()
+            if info.isNext(.context(0)) {
+                _ = try info.readEncoded()
+            }
+
+            var stated: U8[:]? = none
+            if version == 1 && info.isNext(.context(1)) {
+                stated = try info.readBitString(tag: .context(1)).bytes
+            }
+
+            try info.finish()
+            return (found, content, stated)
+        }
+
+        if found != identifier {
+            throw .InvalidKey(reason: "a key of \(found), not of \(name)")
+        }
+
+        return (content, stated)
+    }
+
+    /// An AlgorithmIdentifier whose parameters are absent: its algorithm.
+    static fn algorithm(_ info: inout AsnReader) throws(AsnError) -> ObjectIdentifier {
+        var algorithm = try info.readSequence()
+        let identifier = try algorithm.readObjectIdentifier()
+        if !algorithm.isAtEnd {
+            throw .Malformed(at: algorithm.position, reason: "parameters of an algorithm that has none")
+        }
+
+        return identifier
+    }
+
+    /// The seed and the expanded key of ML-KEM's or ML-DSA's private key:
+    /// one of them, or both.
+    static fn seedAndExpanded(_ content: U8[:]) throws(CryptoError) -> (U8[:]?, U8[:]?) {
+        return try KeyIdentifiers.der("a private key") { () throws(AsnError) -> (U8[:]?, U8[:]?) in
+            var reader = AsnReader(content, rules: .Der)
+            var seed: U8[:]? = none
+            var expanded: U8[:]? = none
+            if reader.isNext(.context(0)) {
+                seed = try reader.readOctetString(tag: .context(0))
+            } else if reader.isNext(.sequence) {
+                var both = try reader.readSequence()
+                seed = try both.readOctetString()
+                expanded = try both.readOctetString()
+                try both.finish()
+            } else {
+                expanded = try reader.readOctetString()
+            }
+
+            try reader.finish()
+            return (seed, expanded)
+        }
+    }
+
+    /// ML-KEM's or ML-DSA's private key as its seed, where it has one, or
+    /// else expanded.
+    static fn seedOrExpanded(_ seed: U8[>..]?, _ expanded: () -> U8[>..]) -> U8[>..] {
+        return writeDer { (writer) throws(AsnError) in
+            if let seed {
+                try writer.writeOctetString(seed, tag: .context(0))
+            } else {
+                var bytes = expanded()
+                try writer.writeOctetString(bytes)
+                bytes.zeroSecurely()
+            }
+        }
+    }
+}

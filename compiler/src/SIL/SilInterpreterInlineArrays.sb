@@ -60,6 +60,30 @@ extension SilInterpreter {
         return allocate(buffer, onStack: lent)
     }
 
+    /// A slice of an inline array ('slice_of', 'array_slice'): its elements
+    /// copied out into a buffer the slice is the whole of; lent
+    /// ('fixed_lend', 'fixed_lend_slice'), a buffer of the frame's.
+    fn viewOf(_ builtin: BuiltinInst, _ type: FixedArrayType, _ array: AnyValue[>..], _ operands: AnyValue[>..]) throws(SilTrap) -> SliceValue {
+        var from = 0
+        var count = SilInterpreter.inlineCount(type, array)
+        if builtin.name == "array_slice" || builtin.name == "fixed_lend_slice" {
+            from = SilInterpreter.integer(operands[1])
+            let to = SilInterpreter.integer(operands[2])
+            if from < 0 || to > count || from > to {
+                throw SilTrap("array slice out of range")
+            }
+
+            count = to - from
+        }
+
+        if count == 0 {
+            return .empty
+        }
+
+        let lent = builtin.name == "fixed_lend" || builtin.name == "fixed_lend_slice"
+        return SliceValue(try inlineBuffer(type, array, from, count, lent, borrowed: lent), 0, count)
+    }
+
     /// The builtins of an inline array; none for any other.
     fn inlineArrayBuiltin(_ builtin: BuiltinInst, _ operands: AnyValue[>..], _ depth: Int) throws(SilTrap) -> Answer? {
         if let made = builtin.type as? FixedArrayType {
@@ -124,6 +148,40 @@ extension SilInterpreter {
                     var changed = value
                     changed[count] = operands[1]
                     changed[placeType.count] = count + 1
+                    try address.set(changed)
+                    return Answer(none)
+                }
+
+                // A slice's elements, or so many copies of one, after the
+                // last: checked against the bound before anything is added.
+                case "array_append_all", "array_append_repeating" => {
+                    let value = try SilInterpreter.inlineAt(placeType, address)
+                    let count = SilInterpreter.inlineCount(placeType, value)
+                    let all = builtin.name == "array_append_all"
+                    var added = 0
+                    var run = ElementRun(buffer: none, start: 0, count: 0)
+                    if all {
+                        run = try SilInterpreter.elementsOf(operands[1])
+                        added = run.count
+                    } else {
+                        added = SilInterpreter.integer(operands[2])
+                        if added < 0 {
+                            throw SilTrap("cannot append a negative number of elements")
+                        }
+                    }
+
+                    if added > placeType.count - count {
+                        throw SilTrap("inline array is full")
+                    }
+
+                    var changed = value
+                    for i in 0..<added {
+                        let stored = all ? run.buffer!.elements[run.start + i] : operands[1]
+                        try retain(element, stored)
+                        changed[count + i] = stored
+                    }
+
+                    changed[placeType.count] = count + added
                     try address.set(changed)
                     return Answer(none)
                 }
@@ -231,6 +289,9 @@ extension SilInterpreter {
                     return Answer(SliceValue(try inlineBuffer(placeType, value, from, count, builtin.name == "fixed_lend_mut"), 0, count))
                 }
 
+                // Lent from a local slot nothing writes while the view lasts.
+                case "fixed_lend", "fixed_lend_slice" => return Answer(try viewOf(builtin, placeType, try SilInterpreter.inlineAt(placeType, address), operands))
+
                 case "fixed_restore" => {
                     let value = try SilInterpreter.inlineAt(placeType, address)
                     let back = operands.count - 1
@@ -276,33 +337,7 @@ extension SilInterpreter {
                 return Answer(element)
             }
 
-            // Its elements copied out into a buffer the slice is the whole
-            // of; lent, a buffer of the frame's.
-            case "slice_of", "slice_of_borrowed", "fixed_lend" => {
-                let count = SilInterpreter.inlineCount(type, array)
-                if count == 0 {
-                    return Answer(SliceValue.empty)
-                }
-
-                let lent = builtin.name == "fixed_lend"
-                return Answer(SliceValue(try inlineBuffer(type, array, 0, count, lent, borrowed: lent), 0, count))
-            }
-
-            case "array_slice", "fixed_lend_slice" => {
-                let from = SilInterpreter.integer(operands[1])
-                let to = SilInterpreter.integer(operands[2])
-                if from < 0 || to > SilInterpreter.inlineCount(type, array) || from > to {
-                    throw SilTrap("array slice out of range")
-                }
-
-                let count = to - from
-                if count == 0 {
-                    return Answer(SliceValue.empty)
-                }
-
-                let lent = builtin.name == "fixed_lend_slice"
-                return Answer(SliceValue(try inlineBuffer(type, array, from, count, lent, borrowed: lent), 0, count))
-            }
+            case "slice_of", "slice_of_borrowed", "fixed_lend", "array_slice", "fixed_lend_slice" => return Answer(try viewOf(builtin, type, array, operands))
 
             case "array_of_slice" => {
                 let count = SilInterpreter.inlineCount(type, array)

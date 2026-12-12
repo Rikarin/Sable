@@ -116,7 +116,10 @@ struct BlockState<Hash: BlockHash>: Sendable {
     }
 
     /// The state after the message's padding and its length, in memory of
-    /// its own.
+    /// its own. Inlined, so that the memory of a caller that only reads it
+    /// is its frame's: where Hmac.finalize was inlined and this was not
+    /// (Pbkdf2 of Sha512 beside TLS 1.2's Sha384), it was the heap's.
+    @inline(always)
     fn finish() -> SecretMemory {
         let end = box.memory.copy()
         BlockState<Hash>.end(end.address, buffered: buffered, length: length)
@@ -316,6 +319,38 @@ extension BlockState {
         }
 
         return Digest(taking: digest)
+    }
+
+    /// The digest of one run of bytes and then another, written into all of
+    /// 'digest' (no more than the state's bytes), in the thread's room:
+    /// nothing allocated.
+    static fn hash(_ words: U32[:], _ first: U8[:], _ second: U8[:], into digest: inout U8[:]) {
+        unsafe {
+            let room = BlockState<Hash>.room()
+            BlockState<Hash>.start(room + Hash.stateBytes, words)
+            BlockState<Hash>.digest(room, first, second, into: &digest)
+        }
+    }
+
+    /// The same of big-endian 64-bit words.
+    static fn hash(_ words: U64[:], _ first: U8[:], _ second: U8[:], into digest: inout U8[:]) {
+        unsafe {
+            let room = BlockState<Hash>.room()
+            BlockState<Hash>.start(room + Hash.stateBytes, words)
+            BlockState<Hash>.digest(room, first, second, into: &digest)
+        }
+    }
+
+    /// Two runs of bytes hashed, one after the other, from the state begun
+    /// after the room's first, their digest written into all of 'digest',
+    /// and the room released.
+    unsafe static fn digest(_ room: Int, _ first: U8[:], _ second: U8[:], into digest: inout U8[:]) {
+        let state = room + Hash.stateBytes
+        let buffered = BlockState<Hash>.absorb(state, second, buffered: BlockState<Hash>.absorb(state, first, buffered: 0))
+        BlockState<Hash>.end(state, buffered: buffered, length: (first.count + second.count) unchecked as U64)
+        BlockState<Hash>.storeDigest(state)
+        NativeMemory.copy(from: RawPtr<U8>(address: state + Hash.stateBytes), to: &digest, at: 0, byteCount: digest.count)
+        BlockState<Hash>.release(room)
     }
 
     /// The bytes hashed from the state begun after the room's first, their

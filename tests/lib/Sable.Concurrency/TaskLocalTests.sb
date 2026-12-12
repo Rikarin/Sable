@@ -175,3 +175,89 @@ async fn aTaskThatNeverEndsLetsGoOfItsValue() {
     await Task.settle()
     assertEqual(gone.load(), 0)
 }
+
+@test
+fn whatIsCapturedIsBoundAgainWhereItRuns() {
+    let a = TaskLocal(0)
+    let b = TaskLocal("none")
+    let unbound = TaskLocal(-1)
+    let kept = a.withValue(1) { b.withValue("b") { TaskLocals.capture() } }
+    expect(!kept.isEmpty)
+    let seen = a.withValue(7) {
+        kept.run { "\(a.value)\(b.value)\(unbound.value)" }
+    }
+
+    assertEqual(seen, "1b-1")
+    expect(!a.isBound && !b.isBound)
+}
+
+@test
+fn nothingBoundCapturesNothing() {
+    let local = TaskLocal(0)
+    let kept = TaskLocals.capture()
+    expect(kept.isEmpty)
+    assertEqual(local.withValue(3) { kept.run { local.value } }, 3)
+}
+
+@test
+async fn aDetachedTaskRunsWithWhatWasCaptured() {
+    let local = TaskLocal("none")
+    let kept = local.withValue("kept") { TaskLocals.capture() }
+    let seen = await Task.detached {
+        let inside = await kept.run {
+            await Task.yield()
+            return await Task.spawn { local.value }.value
+        }
+
+        return inside + "," + local.value
+    }.value
+
+    assertEqual(seen, "kept,none")
+}
+
+@test
+async fn whatTheBodyThrowsLeavesTheBindingsAsTheyWere() {
+    let local = TaskLocal(0)
+    let kept = local.withValue(2) { TaskLocals.capture() }
+    expectThrows(Broken.Down) {
+        try kept.run { () throws in
+            throw Broken.Down
+        }
+    }
+
+    assertEqual(local.value, 0)
+    do {
+        try await kept.run { () async throws in
+            await Task.yield()
+            throw Broken.Down
+        }
+
+        expect(false, "it threw")
+    } catch {
+        expect(error is Broken)
+    }
+
+    assertEqual(local.value, 0)
+}
+
+@test
+async fn aDataflowBlocksWorkHasTheTaskLocalsOfTheCodeThatMadeIt() {
+    let local = TaskLocal("none")
+    let seen = Mutex<String[>..]>([])
+    let block = local.withValue("maker") {
+        TransformBlock<Int, String>(parallelism: 2) { n in "\(n):\(local.value)" }
+    }
+    let sink = ActionBlock<String> { text in
+        seen.withLock { $0.append(text) }
+    }
+
+    block.link(to: sink, propagateCompletion: true)
+    await local.withValue("sender") {
+        _ = await block.send(1)
+        _ = await block.send(2)
+    }
+
+    block.complete()
+    try! await sink.completion()
+    assertEqual(seen.withLock { $0 }.sorted(), ["1:maker", "2:maker"])
+}

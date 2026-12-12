@@ -68,44 +68,102 @@ public final class GrpcWebTextReader: AsyncReader {
     var afterPadding: Bool = false
     var ended: Bool = false
 
+    // The bytes decoded and not yet read are decoded[at...]: the array is
+    // emptied, its room kept, before the next text is decoded into it.
+    var decoded: U8[>..] = []
+    var at: Int = 0
+
     public init(_ source: any AsyncReader) {
         self.source = source
     }
 
     public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
-        while !ended {
-            let chunk = try await source.read(upTo: count)
-            var decoded: U8[>..] = []
-            do {
-                if chunk.isEmpty {
-                    ended = true
-                    decoded = try decoder.finish()
-                } else {
-                    var start = 0
-                    for i in 0..<chunk.count {
-                        let isPadding = chunk[i] == 0x3D
-                        if afterPadding && !isPadding {
-                            decoded.append(contentsOf: try decoder.decode(bytes: chunk[start..<i]))
-                            decoded.append(contentsOf: try decoder.finish())
-                            decoder = Base64Decoder()
-                            start = i
-                        }
-
-                        afterPadding = isPadding
-                    }
-
-                    decoded.append(contentsOf: try decoder.decode(bytes: chunk[start...]))
-                }
-            } catch {
-                throw .InvalidData(what: "the stream is not base64: \(error.description())")
-            }
-
-            if !decoded.isEmpty {
-                return decoded
-            }
+        if count <= 0 {
+            return []
         }
 
-        return []
+        while at == decoded.count {
+            if ended {
+                return []
+            }
+
+            let text = try await source.read(upTo: count)
+            try self.decode(text)
+        }
+
+        let end = decoded.count - at < count ? decoded.count : at + count
+        let bytes = decoded[at..<end].toArray()
+        at = end
+        return bytes
+    }
+
+    /// The bytes decoded copied into the slice: how many, none at the
+    /// stream's end. The text is read into the slice itself, and decoded
+    /// from there into the reader's own room, which is kept.
+    ///
+    /// ```sable
+    /// let reader = GrpcWebTextReader(HttpBody(bytes: "AQ==AgM=".utf8Bytes()))
+    /// var room = U8[>..](repeating: 0, count: 8)
+    /// var all: U8[>..] = []
+    /// while true {
+    ///     let got = try! await reader.read(into: &room[0...])
+    ///     if got == 0 {
+    ///         break
+    ///     }
+    ///
+    ///     all.append(contentsOf: room[0..<got])
+    /// }
+    ///
+    /// assert(all == [1, 2, 3])
+    /// ```
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty {
+            return 0
+        }
+
+        while at == decoded.count {
+            if ended {
+                return 0
+            }
+
+            let got = try await source.read(into: &bytes)
+            try self.decode(bytes[0..<got])
+        }
+
+        let count = decoded.count - at < bytes.count ? decoded.count - at : bytes.count
+        bytes[0..<count] = decoded[at..<at + count]
+        at += count
+        return count
+    }
+
+    // The text's bytes decoded, in place of those read before; no text is
+    // the end. A padded group ends what was decoded before it.
+    fn decode(_ text: U8[:]) throws(IoError) {
+        decoded.removeAll(keepingCapacity: true)
+        at = 0
+        do {
+            if text.isEmpty {
+                ended = true
+                try decoder.finish(appendingTo: &decoded)
+                return
+            }
+
+            var start = 0
+            for i in 0..<text.count {
+                let isPadding = text[i] == 0x3D
+                if afterPadding && !isPadding {
+                    try decoder.decode(bytes: text[start..<i], appendingTo: &decoded)
+                    try decoder.finish(appendingTo: &decoded)
+                    start = i
+                }
+
+                afterPadding = isPadding
+            }
+
+            try decoder.decode(bytes: text[start...], appendingTo: &decoded)
+        } catch {
+            throw .InvalidData(what: "the stream is not base64: \(error.description())")
+        }
     }
 }
 

@@ -8,8 +8,8 @@ Installs or updates the Sable toolchain on Windows from a GitHub release.
 Run again to update. To install a given version, set SABLE_VERSION first, or
 run the script with -Version:
 
-    $env:SABLE_VERSION = "0.13.0"; irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
-    & ([scriptblock]::Create((irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1))) -Version 0.13.0
+    $env:SABLE_VERSION = "0.14.0"; irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1 | iex
+    & ([scriptblock]::Create((irm https://github.com/Rikarin/Sable/releases/latest/download/install.ps1))) -Version 0.14.0
 
 The Windows counterpart of install.sh. The toolchain goes into
 $SABLE_HOME\toolchains\<version> (SABLE_HOME is %USERPROFILE%\.sable by

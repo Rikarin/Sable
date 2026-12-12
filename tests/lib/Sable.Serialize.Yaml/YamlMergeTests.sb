@@ -1,0 +1,152 @@
+module YamlMergeTests
+
+// YAML 1.1 under YamlOptions: merge keys (https://yaml.org/type/merge.html)
+// and the types of https://yaml.org/type/ as the schema.
+
+import Sable.Serialize
+import Sable.Serialize.Yaml
+import Sable.Testing
+
+let merging = YamlOptions(mergeKeys: true)
+let old = YamlOptions(schema: .Yaml11)
+
+fn keys(_ node: YamlNode) -> String {
+    return node.entries.map { "\($0.key.value)=\($0.value.text ?? "…")" }.joined(separator: " ")
+}
+
+fn failure(_ text: String, _ options: YamlOptions) -> String {
+    do {
+        _ = try Yaml.parse(text, options)
+        return "parsed"
+    } catch {
+        return error.description()
+    }
+}
+
+// The merge type's own example: every map of the last four is the same.
+let example = """
+- &CENTER { x: 1, y: 2 }
+- &LEFT { x: 0, y: 2 }
+- &BIG { r: 10 }
+- &SMALL { r: 1 }
+- # Explicit keys
+  x: 1
+  y: 2
+  r: 10
+  label: center/big
+- # Merge one map
+  << : *CENTER
+  r: 10
+  label: center/big
+- # Merge multiple maps
+  << : [ *CENTER, *BIG ]
+  label: center/big
+- # Override
+  << : [ *BIG, *LEFT, *SMALL ]
+  x: 1
+  label: center/big
+"""
+
+@test
+fn theSpecificationsExampleMergesToTheSameMapFourTimes() throws {
+    let all = try Yaml.parse(example, merging)
+    let explicit = all.items[4]
+    for i in 5..<8 {
+        let merged = all.items[i]
+        expect(merged.count == 4, "\(i): \(keys(merged))")
+        for key in ["x", "y", "r", "label"] {
+            expect(merged[key]?.text == explicit[key]?.text, "\(i): \(key) in \(keys(merged))")
+        }
+    }
+}
+
+@test
+fn aKeyWrittenOrMergedFirstIsKept() throws {
+    let node = try Yaml.parse("a: &a {k: 1, m: 1}\nb: &b {k: 2, n: 2}\nc:\n  k: 0\n  <<: [*a, *b]\n", merging)
+    expect(keys(node["c"]!) == "k=0 m=1 n=2")
+}
+
+@test
+fn mergedMapsMergeTheirOwnMergesFirst() throws {
+    let node = try Yaml.parse("a: &a {x: 1}\nb: &b\n  <<: *a\n  y: 2\nc:\n  <<: *b\n  z: 3\n", merging)
+    expect(keys(node["c"]!) == "x=1 y=2 z=3")
+}
+
+@test
+fn aTypeDecodesTheMergedMap() throws {
+    @derive(Serializable)
+    struct Database {
+        var host: String
+        var port: Int
+    }
+
+    @derive(Serializable)
+    struct Settings {
+        var live: Database
+        var test: Database
+    }
+
+    let text = "defaults: &defaults\n  host: db\n  port: 5432\nlive:\n  <<: *defaults\n  host: live-db\ntest:\n  <<: *defaults\n"
+    expectThrows { _ = try Yaml.decode(Settings.self, from: text) }
+    let settings = try Yaml.decode(Settings.self, from: text, merging)
+    expect(settings.live.host == "live-db" && settings.live.port == 5432 && settings.test.host == "db")
+}
+
+@test(arguments: [
+    ("a: 1\nb:\n  <<: *x\n", "names no anchor"),
+    ("a: &a 1\nb:\n  <<: *a\n", "a merge key's value is a mapping or a sequence of mappings"),
+    ("a: &a [1]\nb:\n  <<: [*a]\n", "a merge key's value is a mapping or a sequence of mappings"),
+])
+fn aMergeOfWhatIsNoMappingIsAnError(_ text: String, _ wanted: String) {
+    expect(failure(text, merging).contains(wanted), failure(text, merging))
+}
+
+@test
+fn withoutTheOptionOrQuotedTheKeyIsAKey() throws {
+    let text = "a: &a {x: 1}\nb:\n  <<: *a\nc:\n  \"<<\": *a\n"
+    expect(keys(try Yaml.parse(text)["b"]!) == "<<=…")
+    expect(keys(try Yaml.parse(text, merging)["c"]!) == "<<=…")
+    expect(keys(try Yaml.parse("b: {!!merge <<: {x: 1}}", merging)["b"]!) == "x=1")
+}
+
+@test
+fn aStreamKeepsTheKeyAsWritten() throws {
+    let stream = try YamlStream("a: &a {x: 1}\nb:\n  <<: *a\n", merging)
+    expect(try stream.text() == "a: &a {x: 1}\nb:\n  <<: *a\n")
+}
+
+@test(arguments: [
+    ("y", "true"), ("Yes", "true"), ("ON", "true"), ("n", "false"), ("no", "false"), ("Off", "false"),
+    ("0755", "493"), ("-0755", "-493"), ("0b1010_0111", "167"), ("0x_0A_74_AE", "685230"), ("+685_230", "685230"),
+    ("190:20:30", "685230"), ("-1:30", "-90"), ("6.8523015e+5", "6.8523015e+5"), ("685.230_15e+03", "685.23015e+03"),
+    ("685_230.15", "685230.15"), ("190:20:30.15", "685230.15"), ("12345678901234567890123", "12345678901234567890123"),
+])
+fn yaml11ReadsItsTypesAsTheCoreSchemasTextOfTheSameValue(_ written: String, _ read: String) throws {
+    let node = try Yaml.parse(written, old)
+    expect(node.value == read, "\(written) as \(node.value)")
+    expect(node.style == .Plain)
+    expect(node.type == (try Yaml.parse(read)).type)
+}
+
+@test(arguments: ["1e3", "0o17", "1.5e3", "0x", "1:60", "1:2:3x", "yes please", "0b2", "08", "1.2.3"])
+fn whatYaml11HasAsTextIsText(_ written: String) throws {
+    let node = try Yaml.parse(written, old)
+    expect(node.type == .String, "\(written)")
+    expect(node.value == written)
+}
+
+@test(arguments: ["~", "null", "", "true", "1", "-1", "1.5", ".5", ".inf", "-.Inf", ".NaN", "text", "0"])
+fn whatBothSchemasReadAlikeIsAsWritten(_ written: String) throws {
+    let node = try Yaml.parse("a: \(written)", old)["a"]!
+    expect(node.value == written)
+    expect(node.type == (try Yaml.parse("a: \(written)"))["a"]!.type)
+}
+
+@test
+fn yaml11MergesAndLeavesQuotedAndTaggedScalarsAlone() throws {
+    // 'y' is a Bool, as a key too.
+    let node = try Yaml.parse("a: &a {x: yes}\nb:\n  <<: *a\n  w: \"yes\"\n  z: !!str no\n  y: 1\n", old)
+    expect(keys(node["b"]!) == "x=true w=yes z=no true=1")
+    expect(node["b"]!["w"]!.type == .String && node["b"]!["z"]!.type == .String)
+    expect(try Yaml.decode(Bool[>..].self, from: "[on, off]", old) == [true, false])
+}

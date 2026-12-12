@@ -1,0 +1,302 @@
+module TwoFactorTests
+
+// Totp and UserManager's second factors (Sable.Security), tested with
+// '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+//
+// The one-time passwords are RFC 4226's (Appendix D) and RFC 6238's
+// (Appendix B) test vectors. Time is a TestClock's.
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+fn manager(_ clock: TestClock<UtcDateTime>, options: IdentityOptions = IdentityOptions()) -> UserManager {
+    return UserManager(store: MemoryUserStore(), hasher: PasswordHasher.pbkdf2Sha256(iterations: 100), options: options, clock: clock)
+}
+
+fn seed(_ count: Int) -> SymmetricKey {
+    var bytes: U8[>..] = []
+    while bytes.count < count {
+        bytes.append(contentsOf: "1234567890".utf8Bytes())
+    }
+
+    return SymmetricKey(bytes[0..<count])
+}
+
+// ---- RFC 4226 and RFC 6238 --------------------------------------------------------------
+
+@test(arguments: [
+    (0, "755224"), (1, "287082"), (2, "359152"), (3, "969429"), (4, "338314"),
+    (5, "254676"), (6, "287922"), (7, "162583"), (8, "399871"), (9, "520489"),
+])
+fn hotpIsRfc4226s(_ counter: Int, _ code: String) {
+    assertEqual(Totp(key: seed(20)).code(counter: counter), code)
+}
+
+@test(arguments: [
+    (59, "94287082", "46119246", "90693936"),
+    (1111111109, "07081804", "68084774", "25091201"),
+    (1111111111, "14050471", "67062674", "99943326"),
+    (1234567890, "89005924", "91819424", "93441116"),
+    (2000000000, "69279037", "90698825", "38618901"),
+    (20000000000, "65353130", "77737706", "47863826"),
+])
+fn totpIsRfc6238s(_ seconds: Int, _ sha1: String, _ sha256: String, _ sha512: String) {
+    let time = UtcDateTime.fromUnix(seconds)
+    assertEqual(Totp(key: seed(20), digits: 8, algorithm: .Sha1).code(at: time), sha1)
+    assertEqual(Totp(key: seed(32), digits: 8, algorithm: .Sha256).code(at: time), sha256)
+    assertEqual(Totp(key: seed(64), digits: 8, algorithm: .Sha512).code(at: time), sha512)
+    expect(Totp(key: seed(20), digits: 8).verify(sha1, at: time, window: 0) != none)
+}
+
+// ---- Totp ----------------------------------------------------------------------------------
+
+@test
+fn aCodeIsGoodWithinTheWindowOnly() {
+    let totp = Totp.generate()
+    let now = UtcDateTime.fromUnix(1_700_000_010)
+    let step = totp.timeStep(at: now)
+    let code = totp.code(at: now)
+    assertEqual(totp.verify(code, at: now), step)
+    assertEqual(totp.verify(code, at: now.adding(Duration.seconds(30))), step)
+    assertEqual(totp.verify(code, at: now.adding(Duration.seconds(-30))), step)
+    assertEqual(totp.verify(code, at: now.adding(Duration.seconds(60))), none)
+    assertEqual(totp.verify(code, at: now.adding(Duration.seconds(60)), window: 2), step)
+    assertEqual(totp.verify(code, at: now.adding(Duration.seconds(30)), window: 0), none)
+    assertEqual(totp.verify("", at: now), none)
+    assertEqual(totp.verify(code + "0", at: now), none)
+}
+
+@test
+fn aSecretIsReadAsAppsWriteIt() throws {
+    let totp = try Totp(secret: "jbsw y3dp-ehpk 3pxp")
+    assertEqual(totp.secret, "JBSWY3DPEHPK3PXP")
+    assertEqual(totp.key.bytes(), try Base32.decode("JBSWY3DPEHPK3PXP"))
+    expectThrows(DecodeError.self) { _ = try Totp(secret: "not base32!") }
+    assertEqual(Totp.generate().key.byteCount, 20)
+    assertEqual(Totp.generate(digits: 8, period: Duration.seconds(60), algorithm: .Sha512).digits, 8)
+}
+
+@test
+fn aUriSaysWhatIsNotTheDefault() throws {
+    let totp = try Totp(secret: "JBSWY3DPEHPK3PXP")
+    assertEqual(totp.uri(issuer: "Example", account: "ada@example.com"), "otpauth://totp/Example:ada%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")
+    let other = try Totp(secret: "JBSWY3DPEHPK3PXP", digits: 7, period: Duration.seconds(60), algorithm: .Sha512)
+    assertEqual(other.uri(issuer: "A&B", account: "ada"), "otpauth://totp/A%26B:ada?secret=JBSWY3DPEHPK3PXP&issuer=A%26B&algorithm=SHA512&digits=7&period=60")
+}
+
+@test
+fn aTimeBeforeTheEpochIsOfANegativeStep() {
+    let totp = Totp(key: seed(20))
+    assertEqual(totp.timeStep(at: UtcDateTime.fromUnix(-1)), -1)
+    assertEqual(totp.timeStep(at: UtcDateTime.fromUnix(-30)), -1)
+    assertEqual(totp.timeStep(at: UtcDateTime.fromUnix(-31)), -2)
+    assertEqual(totp.code(at: UtcDateTime.fromUnix(-1)).count, 6)
+}
+
+// ---- Authenticators and signing in ---------------------------------------------------------
+
+// A user with the second factor on, the authenticator's TOTP, and the codes.
+fn enrolled(_ users: UserManager, _ name: String = "ada") async throws -> (User, Totp, String[>..]) {
+    let user = try await users.create(userName: name, email: "\(name)@example.com", password: "correct horse")
+    let setup = try await users.setUpAuthenticator(user, issuer: "Example")
+    let totp = try Totp(secret: setup.secret)
+    let issued = try await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
+    return (issued.user, totp, issued.codes)
+}
+
+// The challenge of a sign-in that asks for a second factor.
+fn challenge(_ result: SignInResult) -> String {
+    if case .RequiresTwoFactor(let challenge) = result {
+        return challenge
+    }
+
+    fail("no second factor asked for: \(result)")
+    return ""
+}
+
+@test
+async fn anAuthenticatorIsSetUpAndEnabledByACodeOfIt() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let setup = try await users.setUpAuthenticator(ada, issuer: "Example")
+    expect(!setup.user.twoFactorEnabled && setup.user.authenticatorKey == setup.secret)
+    expect(setup.user.securityStamp != ada.securityStamp)
+    assertEqual(setup.uri, "otpauth://totp/Example:ada?secret=\(setup.secret)&issuer=Example")
+    let totp = try Totp(secret: setup.secret)
+    await expectThrows(IdentityError.InvalidCode) { _ = try await users.enableTwoFactor(setup.user, code: "000000x") }
+    await expectThrows(IdentityError.InvalidCode) { _ = try await users.enableTwoFactor(ada, code: totp.code(at: start)) }
+    let issued = try await users.enableTwoFactor(setup.user, code: totp.code(at: start))
+    expect(issued.user.twoFactorEnabled)
+    assertEqual(issued.codes.count, 10)
+    assertEqual(issued.user.recoveryCodes.count, 10)
+    // The codes are kept as hashes alone.
+    for code in issued.codes {
+        expect(!issued.user.recoveryCodes.contains(code))
+    }
+}
+
+@test
+async fn aUserOfASecondFactorSignsInWithACodeOfTheirAuthenticator() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let (ada, totp, _) = try await enrolled(users)
+    let first = try await users.signIn("ada", password: "correct horse")
+    expect(!first.succeeded)
+    let pending = challenge(first)
+    assertEqual(try await users.twoFactorUser(challenge: pending)?.id, ada.id)
+    // The code that enabled it was taken: the next period's is wanted.
+    assertEqual(try await users.signIn(challenge: pending, code: totp.code(at: start)), .Failed)
+    await clock.advance(by: Duration.seconds(30))
+    let code = totp.code(at: users.now)
+    let result = try await users.signIn(challenge: pending, code: code)
+    expect(result.succeeded)
+    assertEqual(result.principal?.first(.subject)?.value, ada.id)
+    // Not twice.
+    assertEqual(try await users.signIn(challenge: pending, code: code), .Failed)
+}
+
+@test
+async fn aChallengeExpiresAndIsOfTheUserOnly() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(twoFactorLifetime: Duration.minutes(2)))
+    let (_, totp, _) = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    await clock.advance(by: Duration.minutes(3))
+    assertEqual(try await users.twoFactorUser(challenge: pending), none)
+    assertEqual(try await users.signIn(challenge: pending, code: totp.code(at: users.now)), .Failed)
+    // Nor is a challenge made up, or of another user, any good.
+    let (bob, _, _) = try await enrolled(users, "bob")
+    let parts = pending.split('.')
+    let forged = Base64.encode(bob.id.utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1]
+    assertEqual(try await users.twoFactorUser(challenge: forged), none)
+    assertEqual(try await users.twoFactorUser(challenge: "nonsense"), none)
+    assertEqual(try await users.twoFactorUser(challenge: "!!!.x"), none)
+    assertEqual(try await users.twoFactorUser(challenge: Base64.encode("nobody".utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1]), none)
+}
+
+@test
+async fn wrongCodesLockAUserOut() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(lockout: .after(3, for: Duration.minutes(10))))
+    let (ada, totp, _) = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    assertEqual(try await users.signIn(challenge: pending, code: "000000"), .Failed)
+    assertEqual(try await users.signIn(challenge: pending, code: "111111"), .Failed)
+    let end = start.adding(Duration.minutes(10))
+    assertEqual(try await users.signIn(challenge: pending, code: "222222"), .LockedOut(until: end))
+    await clock.advance(by: Duration.seconds(30))
+    // The right code is not checked while locked out.
+    assertEqual(try await users.signIn(challenge: pending, code: totp.code(at: users.now)), .LockedOut(until: end))
+    expect(users.isLockedOut(try await users.findById(ada.id)!))
+}
+
+@test
+async fn aRecoveryCodeSignsInOnce() throws {
+    let users = manager(TestClock(at: start))
+    let (ada, _, codes) = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    // In any case, without its dash.
+    let typed = codes[3].lowercased().replacing("-", with: "")
+    expect(try await users.signIn(challenge: pending, code: typed, method: .RecoveryCode).succeeded)
+    assertEqual(try await users.findById(ada.id)!.recoveryCodes.count, 9)
+    let again = challenge(try await users.signIn("ada", password: "correct horse"))
+    assertEqual(try await users.signIn(challenge: again, code: codes[3], method: .RecoveryCode), .Failed)
+    assertEqual(try await users.signIn(challenge: again, code: "AAAAA-AAAAA", method: .RecoveryCode), .Failed)
+    expect(try await users.signIn(challenge: again, code: codes[9], method: .RecoveryCode).succeeded)
+}
+
+@test
+async fn newRecoveryCodesEndTheOld() throws {
+    let users = manager(TestClock(at: start))
+    let (ada, _, codes) = try await enrolled(users)
+    let fresh = try await users.generateRecoveryCodes(ada, count: 3)
+    assertEqual(fresh.codes.count, 3)
+    assertEqual(try await users.redeemRecoveryCode(fresh.user, codes[0]), none)
+    expect(try await users.redeemRecoveryCode(fresh.user, fresh.codes[2]) != none)
+    for code in fresh.codes {
+        assertEqual(code.count, 11)
+        expect(code.split('-').count == 2)
+    }
+}
+
+@test
+async fn aSecondFactorTurnedOffIsAskedForNoMore() throws {
+    let users = manager(TestClock(at: start))
+    let (ada, totp, _) = try await enrolled(users)
+    let off = try await users.disableTwoFactor(ada)
+    expect(!off.twoFactorEnabled && off.authenticatorKey == none && off.recoveryCodes.isEmpty)
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    assertEqual(try await users.verifyAuthenticatorCode(off, totp.code(at: users.now)), none)
+    // A key that is not Base32, stored by hand, checks no code.
+    var broken = off
+    broken.authenticatorKey = "not base32!"
+    assertEqual(try await users.verifyAuthenticatorCode(broken, "123456"), none)
+}
+
+@test
+async fn aCodeSentToAConfirmedAddressOrPhoneSignsIn() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var (ada, _, _) = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    let user = try await users.twoFactorUser(challenge: pending)!
+    // The address is not confirmed yet: a code sent to it does not do.
+    let emailed = users.twoFactorCode(for: user, method: .Email)
+    assertEqual(try await users.signIn(challenge: pending, code: emailed, method: .Email), .Failed)
+    ada = try await users.findById(ada.id)!
+    ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    let again = challenge(try await users.signIn("ada", password: "correct horse"))
+    let code = users.twoFactorCode(for: try await users.twoFactorUser(challenge: again)!, method: .Email)
+    assertEqual(try await users.signIn(challenge: again, code: code, method: .Phone), .Failed)
+    expect(try await users.signIn(challenge: again, code: code, method: .Email).succeeded)
+    // By phone, once the number is confirmed.
+    ada = try await users.findById(ada.id)!
+    ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
+    let third = challenge(try await users.signIn("ada", password: "correct horse"))
+    let texted = users.twoFactorCode(for: try await users.twoFactorUser(challenge: third)!, method: .Phone)
+    expect(try await users.signIn(challenge: third, code: texted, method: .Phone).succeeded)
+}
+
+@test
+async fn aOneTimeCodeIsGoodForAboutNineMinutes() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    let code = users.oneTimeCode(for: ada, purpose: "Confirm")
+    await clock.advance(by: Duration.minutes(6))
+    expect(users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
+    await clock.advance(by: Duration.minutes(3))
+    expect(!users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
+    // Nor after the stamp changes.
+    let fresh = users.oneTimeCode(for: ada, purpose: "Confirm")
+    let stamped = try await users.updateSecurityStamp(ada)
+    expect(!users.verifyOneTimeCode(fresh, for: stamped, purpose: "Confirm"))
+}
+
+@test
+async fn aPhoneNumberIsChangedByACodeOfIt() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    let code = users.changePhoneNumberCode(for: ada, to: "+15555550100")
+    await expectThrows(IdentityError.InvalidCode) { _ = try await users.changePhoneNumber(ada, to: "+15555550199", code: code) }
+    let changed = try await users.changePhoneNumber(ada, to: "+15555550100", code: code)
+    expect(changed.phoneNumber == "+15555550100" && changed.phoneNumberConfirmed && changed.securityStamp != ada.securityStamp)
+}
+
+@test
+async fn aLockedOutUsersChallengeIsRefused() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let (ada, _, codes) = try await enrolled(users)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    let locked = try await users.setLockoutEnd(try await users.findById(ada.id)!, start.adding(Duration.hours(1)))
+    assertEqual(try await users.signIn(challenge: pending, code: codes[0], method: .RecoveryCode), .LockedOut(until: locked.lockoutEnd!))
+}

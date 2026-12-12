@@ -83,16 +83,29 @@ extension Binder {
     /// '#embed(directory: "dir", matching: "*.sb")', every file of a
     /// directory as an array of '(path: String, text: String)' by path:
     /// literals, read as the program is compiled. A path is relative to the
-    /// directory of the file that embeds it ('SourceFile.directory').
+    /// directory of the file that embeds it ('SourceFile.directory'). With
+    /// 'bytes: true' last, a file's bytes as they are, a 'U8[>..]', and a
+    /// directory's files as '(path: String, bytes: U8[>..])'.
     fn bindEmbed(_ syntax: BuiltinExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let node = syntax.node
+        let forms = "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")', and 'bytes: true' for their bytes"
         guard let list = syntax.argumentList else {
             return failEmbed(node, node.span, "'#embed' names what it embeds: '#embed(\"file\")' or '#embed(directory: \"dir\", matching: \"*.txt\")'")
         }
 
         var labels: String?[>..] = []
         var values: String[>..] = []
-        for argument in list.arguments {
+        var isBytes = false
+        for (i, argument) in list.arguments.enumerated() {
+            if argument.nameToken?.text == "bytes" && i == list.arguments.count - 1 && i > 0 {
+                guard let literal = LiteralExpressionSyntax.cast(argument.expression.node), let value = literal.token.green.value, case .Boolean(let given) = value else {
+                    return failEmbed(node, argument.node.span, "'bytes:' of '#embed' is 'true' or 'false'")
+                }
+
+                isBytes = given
+                continue
+            }
+
             guard let value = Compilation.stringLiteral(argument.expression.node) else {
                 return failEmbed(node, argument.node.span, "what '#embed' embeds is named by a string literal")
             }
@@ -104,11 +117,27 @@ extension Binder {
         let isFile = labels.count == 1 && labels[0] == none
         let isDirectory = !labels.isEmpty && labels.count <= 2 && labels[0] == "directory" && (labels.count == 1 || labels[1] == "matching")
         if !isFile && !isDirectory {
-            return failEmbed(node, list.node.span, "'#embed' takes a file, '#embed(\"file\")', or a directory and what of it, '#embed(directory: \"dir\", matching: \"*.txt\")'")
+            return failEmbed(node, list.node.span, forms)
         }
 
         guard let directory = (compilation.treeOf(node) ?? scope.tree).directory else {
             return failEmbed(node, node.span, "a file that is not on disk embeds nothing: there is no directory its paths are in")
+        }
+
+        if isFile && isBytes {
+            let (read, error) = EmbeddedFiles.bytes(directory, values[0])
+            guard let found = read else {
+                return failEmbed(node, list.node.span, error ?? "")
+            }
+
+            var kind = ArrayKind.Grow
+            if let expected = expectedType as? ArrayTypeSymbol {
+                kind = expected.arrayKind
+            }
+
+            let array = embeddedBytes(node, found, kind)
+            record(node, array)
+            return array
         }
 
         if isFile {
@@ -122,26 +151,52 @@ extension Binder {
             return literal
         }
 
-        let (files, problem) = EmbeddedFiles.directory(directory, values[0], values.count > 1 ? values[1] : none)
-        guard let embedded = files else {
-            return failEmbed(node, list.node.span, problem ?? "")
-        }
-
-        let names: String?[>..] = ["path", "text"]
-        let element = TupleTypeSymbol([core.string, core.string], names)
-        var elements: BoundExpression[>..] = []
-        for file in embedded {
-            elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), BoundLiteral(node, core.string, .Token(.Text(file.text)))]))
-        }
-
         var kind = ArrayKind.Fixed
         if let expected = expectedType as? ArrayTypeSymbol {
             kind = expected.arrayKind
         }
 
+        var elements: BoundExpression[>..] = []
+        var element: TupleTypeSymbol
+        if isBytes {
+            let (files, problem) = EmbeddedFiles.directoryBytes(directory, values[0], values.count > 1 ? values[1] : none)
+            guard let embedded = files else {
+                return failEmbed(node, list.node.span, problem ?? "")
+            }
+
+            let names: String?[>..] = ["path", "bytes"]
+            element = TupleTypeSymbol([core.string, ArrayTypeSymbol(core.u8, .Grow)], names)
+            for file in embedded {
+                elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), embeddedBytes(node, file.bytes, .Grow)]))
+            }
+        } else {
+            let (files, problem) = EmbeddedFiles.directory(directory, values[0], values.count > 1 ? values[1] : none)
+            guard let embedded = files else {
+                return failEmbed(node, list.node.span, problem ?? "")
+            }
+
+            let names: String?[>..] = ["path", "text"]
+            element = TupleTypeSymbol([core.string, core.string], names)
+            for file in embedded {
+                elements.append(BoundTuple(node, element, [BoundLiteral(node, core.string, .Token(.Text(file.path))), BoundLiteral(node, core.string, .Token(.Text(file.text)))]))
+            }
+        }
+
         let array = BoundArray(node, ArrayTypeSymbol(element, kind), elements)
         record(node, array)
         return array
+    }
+
+    /// Bytes as an array of 'U8' literals: a constant, which native code
+    /// keeps in read-only memory (#265).
+    fn embeddedBytes(_ node: SyntaxNode, _ bytes: U8[>..], _ kind: ArrayKind) -> BoundArray {
+        var elements: BoundExpression[>..] = []
+        elements.reserveCapacity(bytes.count)
+        for byte in bytes {
+            elements.append(BoundLiteral(node, core.u8, .Int64(Int(byte))))
+        }
+
+        return BoundArray(node, ArrayTypeSymbol(core.u8, kind), elements)
     }
 
     fn failEmbed(_ node: SyntaxNode, _ span: TextSpan, _ message: String) -> BoundExpression {

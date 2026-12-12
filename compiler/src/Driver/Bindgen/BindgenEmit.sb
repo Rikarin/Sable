@@ -614,6 +614,11 @@ extension Bindgen {
         let declarations = TextBuilder()
         var sorted = context.objcBoundOrder
         sorted.sort()
+        var objects = Set<String>()
+        for name in sorted {
+            objects.insert(Bindgen.identifier(name))
+        }
+
         for name in sorted {
             let isClass = context.objcClasses[name] != none
             let node = isClass ? context.objcClasses[name]! : context.objcProtocols[name]!
@@ -691,7 +696,10 @@ extension Bindgen {
                 }
 
                 var why = ClangJson.has(method, "variadic") ? "it takes variable arguments (...)" : none
+                // An object that may be null ('_Nullable') is optional, sent as null where it is none;
+                // one that may not, or of no qualifier, is the object.
                 var types: String[>..] = []
+                var optional: Bool[>..] = []
                 for parameter in parameters {
                     if why != none {
                         break
@@ -700,12 +708,14 @@ extension Bindgen {
                     let mapped = Bindgen.map(ClangJson.get(parameter, "type"), context, unbindable)
                     if let type = mapped.sable {
                         types.append(type)
+                        optional.append(objects.contains(type) && Bindgen.isNullable(ClangJson.string(ClangJson.get(parameter, "type"), "qualType") ?? ""))
                     } else {
                         why = "its parameter '\(ClangJson.string(parameter, "name") ?? "")' is \(mapped.reason ?? "")"
                     }
                 }
 
-                let returned = Bindgen.strip(ClangJson.string(ClangJson.get(method, "returnType"), "qualType") ?? "void")
+                let returnedSpelling = ClangJson.string(ClangJson.get(method, "returnType"), "qualType") ?? "void"
+                let returned = Bindgen.strip(returnedSpelling)
                 var result: String? = none
                 if why == none && returned == "instancetype" {
                     result = sable
@@ -775,16 +785,25 @@ extension Bindgen {
                 }
 
                 var declaration: String[>..] = []
-                for i in 0..<names.count {
-                    let label = i == 0 || i >= parts.count || parts[i].isEmpty ? "_" : Bindgen.identifier(parts[i])
-                    declaration.append("\(label) \(names[i]): \(types[i])")
-                }
-
                 let receiver = instance ? "raw" : "\(sable).objcClass"
                 var arguments: String[>..] = [receiver, selectorName]
-                arguments.append(contentsOf: names)
-                body.append("\n    /// Sends '\(place)'.\n    public unsafe \(instance ? "" : "static ")fn \(methodName)(\(declaration.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
-                body.append("        unsafe {\n            \(result == none ? "" : "return ")\(sender)(\(arguments.joined(separator: ", ")))\n        }\n    }\n")
+                for i in 0..<names.count {
+                    let label = i == 0 || i >= parts.count || parts[i].isEmpty ? "_" : Bindgen.identifier(parts[i])
+                    declaration.append("\(label) \(names[i]): \(types[i])\(optional[i] ? "?" : "")")
+                    arguments.append(optional[i] ? "\(names[i]) ?? \(types[i]).null" : names[i])
+                }
+
+                // A result that may be null is none where it is.
+                var declaredResult = result
+                let send = "\(sender)(\(arguments.joined(separator: ", ")))"
+                var sending = result == none ? send : "return \(send)"
+                if let type = result, objects.contains(type), Bindgen.isNullable(returnedSpelling) {
+                    declaredResult = type + "?"
+                    sending = "let sent = \(send)\n            return sent.isNull ? none : sent"
+                }
+
+                body.append("\n    /// Sends '\(place)'.\n    public unsafe \(instance ? "" : "static ")fn \(methodName)(\(declaration.joined(separator: ", ")))\(declaredResult.map { " -> \($0)" } ?? "") {\n")
+                body.append("        unsafe {\n            \(sending)\n        }\n    }\n")
             }
 
             body.append("}\n")

@@ -1,0 +1,163 @@
+module MlDsaTests
+
+// ML-DSA (Sable.Crypto): NIST's keys of a seed, Wycheproof's deterministic
+// signatures, the forms of what is signed, and what is refused. Run with
+// tools/stdlib-coverage.sh Sable.Crypto; NIST's ACVP vectors and
+// Wycheproof's are tools/conformance/pqc.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Testing
+import Sable.Text
+
+fn digest(_ bytes: U8[:]) -> String {
+    return Hex.encode(Sha3_256.hash(bytes).bytes)
+}
+
+fn checkSeed<P: MlDsaParameters>(_ parameters: P.Type, _ seed: String, publicKey: String, expanded: String) {
+    let key = try! MlDsaPrivateKey<P>(seed: hex(seed))
+    expect(digest(key.publicKey.bytes) == publicKey)
+    expect(digest(key.expanded()) == expanded)
+    expect(key.seed()! == hex(seed))
+}
+
+// The first keys of ACVP's ML-DSA-keyGen-FIPS204, by their SHA3-256 hashes.
+@test
+fn nistsKeysAreMadeOfTheirSeeds() {
+    checkSeed(MlDsa44.self, "0b12fa1c4d28bc2ee27d7973ae400991b26c7d97497b4f4eef66d2d945bdd22b",
+        publicKey: "4452b9fcddbaabd86e515527daab8fc61f328c61320c45f3d1d0f795c66b9ba9", expanded: "1322fccdcbfcf7492fdff6825d582de438baafd2baee1db16b2657f42d82bc48")
+    checkSeed(MlDsa65.self, "89fa68c4fb91ef4b99881feec9c101b9b58387d20ac49067fcd0948ee63abdf7",
+        publicKey: "d353e49a2d72452586aa17f6fb6d1679ba77baf1d8dd7664f619725674f97bb2", expanded: "01b0c5a73f46a76a7e0a606647804ed74d7a89c2f75b50c328a5b45a5c5136a1")
+    checkSeed(MlDsa87.self, "8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8",
+        publicKey: "f85fd04b0e65c0c21f8e4806e9c95580f28f9f4b8cf97b6a2ed8481dc391226f", expanded: "68d0d3619c8c91a8aac848cab071bcb102883da23a0af1900a9318646030ed25")
+}
+
+fn checkSignature<P: MlDsaParameters>(_ parameters: P.Type, publicKey: String, signature: String) {
+    let key = try! MlDsaPrivateKey<P>(seed: U8[>..](repeating: 0x2A, count: 32))
+    expect(digest(key.publicKey.bytes) == publicKey)
+    let signed = try! key.sign(text("Hello world"), randomness: U8[>..](repeating: 0, count: 32))
+    expect(digest(signed) == signature)
+    expect(key.publicKey.isValid(signed, for: text("Hello world")))
+}
+
+// Wycheproof's first deterministic signatures (mldsa_*_sign_seed_test.json),
+// by their SHA3-256 hashes.
+@test
+fn wycheproofsSignaturesAreMade() {
+    checkSignature(MlDsa44.self, publicKey: "7057f85874b86116b09efeba000ce1d8b0f10d2f2c1d44af94bde90f53faae0c", signature: "9f32d77c980e66114a452e6e8f3e1a41f0a8a2564bd3a786940e6a59c4e3aa2d")
+    checkSignature(MlDsa65.self, publicKey: "1d03e2a9e7c138287c5df09602562d02b94a8cc38a612d97a0922f554b0e2cee", signature: "77c944aaa59ead1318b9eeee229db108765f12000b49535756e2513d0e94de03")
+    checkSignature(MlDsa87.self, publicKey: "7088897cb91d5ff3855277bdf1d0a3f13ce7f215f14b557d268c8b6192ee604a", signature: "b617aa4d54db7c3e12ca751154ae3d4d50f5455db50b37b2736edbf8a648eecd")
+}
+
+fn roundTrip<P: MlDsaParameters>(_ parameters: P.Type) {
+    let key = MlDsaPrivateKey<P>.generate()
+    let message = message(100)
+    let signature = try! key.sign(message)
+    expect(signature.count == P.parameterSet.signatureByteCount)
+    expect(key.publicKey.isValid(signature, for: message))
+    expect(try! key.sign(message) != signature, "hedged")
+    let read = try! MlDsaPrivateKey<P>(expanded: key.expanded())
+    expect(read == key && read.seed() == none && read.publicKey == key.publicKey)
+    expect(key.publicKey.isValid(try! read.sign(message), for: message))
+    expect(try! MlDsaPublicKey<P>(key.publicKey.bytes) == key.publicKey)
+    expect(key != MlDsaPrivateKey<P>.generate())
+}
+
+@test
+fn eachParameterSetSignsAndChecks() {
+    roundTrip(MlDsa44.self)
+    roundTrip(MlDsa65.self)
+    roundTrip(MlDsa87.self)
+}
+
+@test
+fn anythingChangedIsNotValid() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    let message = text("a message")
+    let signature = try! key.sign(message, context: [1, 2])
+    var i = 0
+    while i < signature.count {
+        var other = signature
+        other[i] = other[i] ^ 1
+        expect(!key.publicKey.isValid(other, for: message, context: [1, 2]), "byte \(i)")
+        i += 101
+    }
+
+    var hints = signature
+    hints[2419] = 81
+    expect(!key.publicKey.isValid(hints, for: message, context: [1, 2]))
+    expect(!key.publicKey.isValid(signature, for: text("a massage"), context: [1, 2]))
+    expect(!key.publicKey.isValid(signature, for: message, context: [1]))
+    expect(!key.publicKey.isValid(signature, for: message))
+    expect(!key.publicKey.isValid(signature[..<2419], for: message, context: [1, 2]))
+    expect(!MlDsaPrivateKey<MlDsa44>.generate().publicKey.isValid(signature, for: message, context: [1, 2]))
+}
+
+@test(arguments: [HashAlgorithm.Sha256, .Sha384, .Sha512, .Sha3_256, .Sha3_384, .Sha3_512])
+fn aDigestIsSignedPreHashed(_ hash: HashAlgorithm) {
+    let key = MlDsaPrivateKey<MlDsa65>.generate()
+    let digest = hash.digest(of: [1, 2, 3]).bytes
+    let signature = try! key.sign(digest: digest, hash: hash, context: [7])
+    expect(key.publicKey.isValid(signature, digest: digest, hash: hash, context: [7]))
+    expect(!key.publicKey.isValid(signature, digest: digest, hash: hash))
+    expect(!key.publicKey.isValid(signature, for: digest, context: [7]))
+}
+
+@test
+fn whatIsNotSignedPreHashedIsRefused() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    expectThrows(saying: "a digest of Sha1, which is not signed pre-hashed") { _ = try key.sign(digest: message(20), hash: .Sha1) }
+    expectThrows(saying: "a digest of Sha256 of 31 bytes, not 32") { _ = try key.sign(digest: message(31), hash: .Sha256) }
+    expect(!key.publicKey.isValid(message(2420), digest: message(20), hash: .Sha1))
+}
+
+@test
+fn muIsSignedAsTheMessageIs() {
+    let key = MlDsaPrivateKey<MlDsa87>.generate()
+    let mu = try! key.publicKey.mu(for: [4, 5], context: [6])
+    let zeros = U8[>..](repeating: 0, count: 32)
+    let signature = try! key.sign(mu: mu, randomness: zeros)
+    expect(signature == (try! key.sign([4, 5], context: [6], randomness: zeros)))
+    expect(key.publicKey.isValid(signature, mu: mu))
+    expect(!key.publicKey.isValid(signature, mu: mu[..<63]))
+}
+
+@test
+fn wrongLengthsAreRefused() {
+    let key = MlDsaPrivateKey<MlDsa65>.generate()
+    expectThrows(saying: "an ML-DSA seed of 31 bytes, not 32") { _ = try MlDsaPrivateKey<MlDsa65>(seed: message(31)) }
+    expectThrows(saying: "an ML-DSA-65 private key of 10 bytes, not 4032") { _ = try MlDsaPrivateKey<MlDsa65>(expanded: message(10)) }
+    expectThrows(saying: "an ML-DSA-44 public key of 1952 bytes, not 1312") { _ = try MlDsaPublicKey<MlDsa44>(key.publicKey.bytes) }
+    expectThrows(saying: "a context of 256 bytes, more than 255") { _ = try key.sign([1], context: message(256)) }
+    expectThrows(saying: "ML-DSA's randomness is of 32 bytes, not 31") { _ = try key.sign([1], randomness: message(31)) }
+    expectThrows(saying: "ML-DSA's μ is of 64 bytes, not 63") { _ = try key.sign(mu: message(63)) }
+    expectThrows(saying: "a context of 256 bytes, more than 255") { _ = try key.publicKey.mu(for: [1], context: message(256)) }
+    expect(!key.publicKey.isValid(try! key.sign([1]), for: [1], context: message(256)))
+}
+
+// A coefficient of s₁ of η + 1, -3 for ML-DSA-44: its 3 bits are 5. And a
+// t₀ that is not the key's.
+@test
+fn aPrivateKeyMustBeOne() {
+    var expanded = MlDsaPrivateKey<MlDsa44>.generate().expanded()
+    var outOfRange = expanded
+    outOfRange[128] = (outOfRange[128] & 0xF8) | 5
+    expectThrows(saying: "an ML-DSA-44 private key whose parts do not agree, or whose secret is out of range") { _ = try MlDsaPrivateKey<MlDsa44>(expanded: outOfRange) }
+    expanded[2559] = expanded[2559] ^ 1
+    expectThrows(CryptoError.self) { _ = try MlDsaPrivateKey<MlDsa44>(expanded: expanded) }
+}
+
+@test
+fn theParameterSetsSayTheirSizes() {
+    expect(MlDsaParameterSet.MlDsa44.publicKeyByteCount == 1312 && MlDsaParameterSet.MlDsa44.expandedKeyByteCount == 2560)
+    expect(MlDsaParameterSet.MlDsa65.expandedKeyByteCount == 4032 && MlDsaParameterSet.MlDsa87.signatureByteCount == 4627)
+    expect(MlDsaParameterSet.MlDsa87.publicKeyByteCount == 2592 && MlDsa44.parameterSet.description() == "ML-DSA-44")
+    expect(MlDsa87.parameterSet.description() == "ML-DSA-87")
+}
+
+@test
+fn aKeyDoesNotSayItsSecret() {
+    let key = MlDsaPrivateKey<MlDsa44>.generate()
+    expect(key.debugDescription() == "MlDsaPrivateKey<ML-DSA-44>")
+    expect(key.publicKey.debugDescription().hasPrefix("MlDsaPublicKey<ML-DSA-44>("))
+}

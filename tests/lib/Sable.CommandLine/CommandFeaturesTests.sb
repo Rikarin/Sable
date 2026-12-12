@@ -1,0 +1,156 @@
+module CommandFeaturesTests
+
+// ArgumentParser (Sable.CommandLine): aliases of options and subcommands,
+// what is hidden, actions and `run`, and help in styles.
+
+import Sable.CommandLine
+import Sable.IO
+import Sable.Testing
+
+struct Failed: Error {
+    fn description() -> String {
+        return "it failed"
+    }
+}
+
+fn tool() -> ArgumentParser {
+    return ArgumentParser("tool", about: "Does things.")
+        .option("output", short: 'o', help: "Where to write", aliases: ["out", "destination"])
+        .option("secret", isHidden: true)
+        .flag("verbose", short: 'v', aliases: ["loud"])
+        .subcommand(ArgumentParser("build", about: "Builds").aliases(["b", "make"]).argument("files", isRequired: false, repeats: true))
+        .subcommand(ArgumentParser("internal").hidden())
+}
+
+@test(arguments: [
+    (["--out", "a", "build"], "a"),
+    (["--destination=b", "build"], "b"),
+    (["build", "-o", "c"], "c"),
+])
+fn anOptionIsGivenByItsAliases(_ arguments: String[>..], _ output: String) throws {
+    let parsed = try tool().parse(arguments)
+    expect(parsed.value("output") == output)
+    expect(!parsed.contains("out") && !parsed.contains("destination"))
+    expect(parsed.occurrences(["output"]).count == 1)
+}
+
+@test
+fn aFlagIsGivenByItsAliases() throws {
+    let parsed = try tool().parse(["--loud", "-v", "build"])
+    expect(parsed.count("verbose") == 2)
+}
+
+@test(arguments: [
+    (["b", "x"], ["tool", "build"]),
+    (["make"], ["tool", "build"]),
+    (["build"], ["tool", "build"]),
+    (["internal"], ["tool", "internal"]),
+])
+fn aSubcommandIsGivenByItsAliases(_ arguments: String[>..], _ command: String[>..]) throws {
+    expect(try tool().parse(arguments).command == command)
+}
+
+@test
+fn helpShowsAliasesAndLeavesOutWhatIsHidden() {
+    let help = tool().help()
+    expect(help.contains("  build                  Builds [aliases: b, make]\n"))
+    expect(help.contains("-o, --output <output>  Where to write [aliases: --out, --destination]\n"))
+    expect(help.contains("-v, --verbose          [aliases: --loud]\n"))
+    expect(!help.contains("secret") && !help.contains("internal"))
+    expect(!tool().switches().contains("--secret"))
+}
+
+@test
+fn whatIsHiddenIsStillTaken() throws {
+    let parsed = try tool().parse(["--secret", "s", "internal"])
+    expect(parsed.value("secret") == "s" && parsed.subcommand == "internal")
+}
+
+@test
+fn whatIsHiddenIsNotSuggested() {
+    expectThrows(ArgumentParseError.UnknownOption(option: "--secre", suggestion: none)) { _ = try tool().parse(["--secre"]) }
+    expectThrows(ArgumentParseError.UnknownCommand(command: "internl", suggestion: none)) { _ = try tool().parse(["internl"]) }
+    expectThrows(ArgumentParseError.UnknownCommand(command: "buld", suggestion: "build")) { _ = try tool().parse(["buld"]) }
+}
+
+@test
+fn completionsTakeAliasesAndOfferNeitherThemNorWhatIsHidden() {
+    let bash = tool().completionScript(for: .Bash)
+    expect(bash.contains("'tool:b') command='tool build' ;;"))
+    expect(bash.contains("'tool:make') command='tool build' ;;"))
+    expect(bash.contains("'tool:internal') command='tool internal' ;;"))
+    expect(bash.contains("'tool') words='build --output -o --verbose -v --help -h' ;;"))
+    // A hidden option's value is still a value.
+    expect(bash.contains("'tool:--output'|'tool:-o'|'tool:--secret') skip=1 ;;"))
+    let fish = tool().completionScript(for: .Fish)
+    expect(fish.contains("case 'tool:make'\n                set command 'tool build'\n"))
+    expect(!fish.contains("-a 'make'") && !fish.contains("-a 'internal'") && !fish.contains("-l 'secret'"))
+}
+
+fn adder() -> ArgumentParser {
+    return ArgumentParser("calc")
+        .flag("verbose", short: 'v')
+        .subcommand(ArgumentParser("add").argument("number", repeats: true).action { parsed in
+            var sum = 0
+            for text in parsed.values("number") {
+                sum += try Int.parse(text)
+            }
+
+            return sum
+        })
+        .subcommand(ArgumentParser("fail").action { _ in
+            throw Failed()
+        })
+        .subcommand(ArgumentParser("nested").subcommand(ArgumentParser("deep")))
+        .action { parsed in parsed.flag("verbose") ? 7 : 3 }
+}
+
+@test(arguments: [
+    (["add", "2", "3"], 5),
+    (["-v", "add", "4"], 4),
+    (["nested", "deep"], 3),
+    (["-v", "nested", "deep"], 7),
+    // What the action throws: 1.
+    (["add", "x"], 1),
+    (["fail"], 1),
+    // A mistake: 2; --help: 0.
+    (["sum"], 2),
+    (["add", "--help"], 0),
+])
+fn runDoesTheActionOfTheCommandGiven(_ arguments: String[>..], _ status: Int) async {
+    expect(await adder().run(arguments, environment: [:]) == status)
+}
+
+@test
+fn runWithNoActionGivesTheHelp() async {
+    let parser = ArgumentParser("idle").subcommand(ArgumentParser("x"))
+    expect(await parser.run(["x"], environment: [:]) == 0)
+}
+
+@test
+fn helpInStyles() {
+    let parser = ArgumentParser("ssg", about: "Builds a site.")
+        .option("output", short: 'o', help: "Where to write")
+        .flag("draft", help: "With drafts")
+        .subcommand(ArgumentParser("serve", about: "Serves it"))
+    expect(parser.help(for: .None) == parser.help())
+    let bold = "\u{1B}[1m"
+    let heading = "\u{1B}[1;4m"
+    let reset = "\u{1B}[0m"
+    assertEqual(parser.help(for: .Basic), """
+        Builds a site.
+
+        \(heading)Usage:\(reset) \(bold)ssg\(reset) [options] <command>
+
+        \(heading)Commands:\(reset)
+          \(bold)serve\(reset)                  Serves it
+
+        \(heading)Options:\(reset)
+          \(bold)-o, --output\(reset) <output>  Where to write
+              \(bold)--draft\(reset)            With drafts
+          \(bold)-h, --help\(reset)             Show this help
+
+        """)
+    // Bold and underline are not colour: NO_COLOR keeps them.
+    expect(parser.help(for: .Monochrome) == parser.help(for: .Basic))
+}

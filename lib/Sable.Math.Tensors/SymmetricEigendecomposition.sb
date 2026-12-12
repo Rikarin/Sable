@@ -1,0 +1,124 @@
+module Sable.Math.Tensors
+
+/// The eigenvalues and eigenvectors of a symmetric matrix, NumPy's
+/// `linalg.eigh`: A = V Λ Vᵀ, the values from the least up and V's columns the
+/// orthonormal vectors in their order. By cyclic Jacobi rotations, which give
+/// the values to nearly the float's precision; a vector's sign is the
+/// algorithm's, which need not be LAPACK's. Only the lower triangle of A is
+/// read, as NumPy reads it.
+///
+/// ```sable
+/// let a = Tensor<F64>(shape: [2, 2], elements: [2, 1, 1, 2])
+/// let e = SymmetricEigendecomposition.factor(a)
+/// assert((e.values[0] - 1).abs() < 1e-15 && (e.values[1] - 3).abs() < 1e-15)
+/// let v = e.vectors.toArray()
+/// assert((v[1].abs() - 0.5.squareRoot()).abs() < 1e-15)
+/// ```
+public struct SymmetricEigendecomposition<T: BinaryFloatingPoint> {
+    /// The eigenvalues, from the least up.
+    public let values: T[>..]
+
+    /// The eigenvectors, as the columns of an n x n matrix, in the order of
+    /// the values.
+    public let vectors: Tensor<T>
+
+    /// The decomposition of a symmetric matrix: traps unless it is square.
+    public static fn factor(_ matrix: Tensor<T>) -> SymmetricEigendecomposition<T> {
+        let (n, _, elements) = matrixElements(matrix, square: true, "the symmetric eigendecomposition")
+        var a = elements
+        // Symmetric, from the lower triangle.
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                a[i * n + j] = a[j * n + i]
+            }
+        }
+
+        var v = T[>..](repeating: T.zero, count: n * n)
+        for i in 0..<n {
+            v[i * n + i] = T.one
+        }
+
+        let two = constant(2.0) as T
+        let hundred = constant(100.0) as T
+        var sweep = 0
+        while sweep < 80 {
+            var off = T.zero
+            for p in 0..<n {
+                for q in (p + 1)..<n {
+                    off = hypotenuse(off, a[p * n + q])
+                }
+            }
+
+            if off == T.zero {
+                break
+            }
+
+            for p in 0..<n {
+                for q in (p + 1)..<n {
+                    let apq = a[p * n + q]
+                    if apq == T.zero {
+                        continue
+                    }
+
+                    // After a few sweeps, an element too small to change
+                    // either diagonal element is let go (Numerical Recipes').
+                    let (app, aqq) = (a[p * n + p].abs(), a[q * n + q].abs())
+                    let g = hundred * apq.abs()
+                    if sweep > 3 && app + g == app && aqq + g == aqq {
+                        a[p * n + q] = T.zero
+                        a[q * n + p] = T.zero
+                        continue
+                    }
+
+                    let theta = (a[q * n + q] - a[p * n + p]) / (two * apq)
+                    let t = (theta >= T.zero ? T.one : -T.one) / (theta.abs() + hypotenuse(T.one, theta))
+                    let c = T.one / hypotenuse(T.one, t)
+                    let s = t * c
+                    for k in 0..<n {
+                        let x = a[k * n + p]
+                        let y = a[k * n + q]
+                        a[k * n + p] = c * x - s * y
+                        a[k * n + q] = s * x + c * y
+                    }
+
+                    for k in 0..<n {
+                        let x = a[p * n + k]
+                        let y = a[q * n + k]
+                        a[p * n + k] = c * x - s * y
+                        a[q * n + k] = s * x + c * y
+                    }
+
+                    // What the rotation is for, exactly.
+                    a[p * n + q] = T.zero
+                    a[q * n + p] = T.zero
+                    for k in 0..<n {
+                        let x = v[k * n + p]
+                        let y = v[k * n + q]
+                        v[k * n + p] = c * x - s * y
+                        v[k * n + q] = s * x + c * y
+                    }
+                }
+            }
+
+            sweep += 1
+        }
+
+        var order = Int[>..](repeating: 0, count: n)
+        for i in 0..<n {
+            order[i] = i
+        }
+
+        order.sort(by: { a[$0 * n + $0] < a[$1 * n + $1] })
+        var values = T[>..](repeating: T.zero, count: n)
+        var vectors = T[>..](repeating: T.zero, count: n * n)
+        for k in 0..<n {
+            let j = order[k]
+            values[k] = a[j * n + j]
+            for i in 0..<n {
+                vectors[i * n + k] = v[i * n + j]
+            }
+        }
+
+        return SymmetricEigendecomposition(values: values, vectors: Tensor(shape: [n, n], elements: vectors))
+    }
+}

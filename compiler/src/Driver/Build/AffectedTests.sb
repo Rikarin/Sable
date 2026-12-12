@@ -45,8 +45,6 @@ struct PathPatterns {
     let directory: String
     let patterns: String[>..]
 
-    static var nothing: PathPatterns => PathPatterns(directory: "", patterns: [])
-
     /// Whether one of the patterns matches 'path', a file relative to the
     /// root with '/'.
     fn matches(_ path: String) -> Bool => !patterns.isEmpty && FileGlob.matchesAny(patterns, AffectedTests.relative(directory, path))
@@ -57,10 +55,11 @@ struct PathPatterns {
 /// (relative to the root with '/'), a directory every file under which is
 /// the unit's (a program's, a module's of a package of many) or none, what
 /// it declares, imports and names, whether it declares '@test' functions or
-/// '@suite's, whether its doc comments hold '```sable' examples, the
-/// files it reads as it runs ('[tests.data]'), and the attributes it writes
-/// (for a package's generators, those they answer to, and whether one of
-/// them runs for the package with no declaration for it).
+/// '@suite's, whether its doc comments hold '```sable' examples, and the
+/// attributes it writes (for a package's generators, those they answer to,
+/// and whether one of them runs for the package with no declaration for
+/// it); and, in a package whose '[[tests.reaches]]' name a source file,
+/// what each of its files declares and writes.
 final class AffectedUnit {
     let name: String
     let packageName: String
@@ -70,11 +69,11 @@ final class AffectedUnit {
     let facts: UnitFacts
     let hasTests: Bool
     let hasExamples: Bool
-    let data: PathPatterns
     var attributes: Set<String> = Set()
     var always: Bool = false
+    var declarations: FileDeclarations[>..] = []
 
-    init(_ name: String, _ packageName: String, _ kind: AffectedKind, _ files: String[>..], _ directory: String?, _ facts: UnitFacts, _ hasTests: Bool, _ hasExamples: Bool, _ data: PathPatterns) {
+    init(_ name: String, _ packageName: String, _ kind: AffectedKind, _ files: String[>..], _ directory: String?, _ facts: UnitFacts, _ hasTests: Bool, _ hasExamples: Bool) {
         self.name = name
         self.packageName = packageName
         self.kind = kind
@@ -83,32 +82,36 @@ final class AffectedUnit {
         self.facts = facts
         self.hasTests = hasTests
         self.hasExamples = hasExamples
-        self.data = data
     }
 }
 
-/// What the selection is made from: every unit of the packages; each
-/// package's global inputs (its manifest, the lock file, the toolchain's
-/// pin, and its '[tests] inputs'); each package's directory, relative to
-/// the root, under which a changed file that maps to nothing is unmapped;
-/// the packages each package depends on directly, whose generators run
-/// over it; and the files each package's manifest gives its generators
-/// ('generatorInputs').
+/// What the selection is made from: every unit of the packages; the global
+/// inputs (the manifests, the lock file, the toolchain's pin); each
+/// package's directory, relative to the root, under which a changed file
+/// that maps to nothing is unmapped; the packages each package depends on
+/// directly, whose generators run over it; the files each package's
+/// manifest gives its generators ('generatorInputs'); and each package's
+/// '[[tests.reaches]]'.
 struct AffectedScope {
     let units: AffectedUnit[>..]
     let inputs: PathPatterns[>..]
     let packages: String[>..]
     var dependencies: Dictionary<String, String[>..]> = [:]
     var generatorInputs: (packageName: String, patterns: PathPatterns)[>..] = []
+    var reaches: ReachScope[>..] = []
 }
 
 /// A file changed since the base, the systems it is built for (none: every
-/// one), and, for a source file now gone, the module it declared.
+/// one), and, for a source file now gone, the module it declared. For a
+/// lock file whose two versions were read, the packages it locks that
+/// changed, or that depend on one that did ('lockedChanges'): a change to
+/// one package's entry reaches what uses that package alone.
 struct AffectedChange {
     let path: String
     var platforms: String[>..] = []
     var goneModule: String? = none
     var gone: Bool = false
+    var lockedChanges: Set<String>? = none
 }
 
 /// A unit selected, the first changed file (in order) that reached it, and
@@ -119,14 +122,28 @@ struct AffectedEntry {
     let platforms: String[>..]
 }
 
+/// A '[[tests.reaches]]' a change reached, whose tests it names: its
+/// package, why, the tests named (patterns relative to the root), and those
+/// of them that name no unit of the scope ('apart'): tests 'sable test'
+/// does not build, which another tool runs (this repository's
+/// tests/compiler, by tools/compiler-tests.py).
+struct AffectedReach {
+    let packageName: String
+    let reason: String
+    let tests: String[>..]
+    let apart: String[>..]
+}
+
 /// What a change selects: the units it reaches, in the scope's order; the
-/// changed files under a package that map to no unit and no declared input,
-/// each with why; and why every unit is selected, when it is (a global
-/// input changed, there is no merge base).
+/// changed files under a package that map to no unit and no reach's code,
+/// each with why; why every unit is selected, when it is (a global input
+/// changed, there is no merge base); and the '[[tests.reaches]]' naming
+/// tests that a change reached (every one, when every unit is selected).
 struct AffectedSelection {
     let units: AffectedEntry[>..]
     let unmapped: String[>..]
     let everything: String?
+    var reached: AffectedReach[>..] = []
 
     /// The selected units that are tests to run: test modules, programs
     /// and generator snapshot cases, and library modules declaring tests;
@@ -146,15 +163,37 @@ struct AffectedTests {
         var everything = given
         if everything == none {
             for change in changes {
-                if scope.inputs.contains(where: { $0.matches(change.path) }) {
+                // A lock file read is diffed by package, below.
+                if change.lockedChanges == none && scope.inputs.contains(where: { $0.matches(change.path) }) {
                     everything = "\(change.path) is an input of every test"
                     break
                 }
             }
         }
 
+        // The reaches a change reached: one naming no tests names every one.
+        var reaching: (reach: ReachScope, path: String, why: String)[>..] = []
+        if everything == none {
+            for reach in scope.reaches {
+                if let (path, how) = TestReaches.reached(reach, changes) {
+                    let why = TestReaches.why(reach, path, how)
+                    if reach.named.isEmpty {
+                        everything = why
+                        break
+                    }
+
+                    reaching.append((reach: reach, path: path, why: why))
+                }
+            }
+        }
+
         if let why = everything {
-            return AffectedSelection(units: units.map { AffectedEntry(unit: $0, reason: why, platforms: []) }, unmapped: [], everything: why)
+            var reached: AffectedReach[>..] = []
+            for reach in scope.reaches where !reach.named.isEmpty {
+                reached.append(AffectedTests.reachOf(scope, reach, why))
+            }
+
+            return AffectedSelection(units: units.map { AffectedEntry(unit: $0, reason: why, platforms: []) }, unmapped: [], everything: why, reached: reached)
         }
 
         // Which units depend on which: a library module is seen by every
@@ -213,6 +252,7 @@ struct AffectedTests {
         }
 
         var unmapped: String[>..] = []
+        var touches: (units: Int[>..], path: String, platforms: String[>..])[>..] = []
         for change in changes {
             let (touched, why) = AffectedTests.touched(scope, change, byFile, generatorUsers)
             guard let reached = touched else {
@@ -226,6 +266,30 @@ struct AffectedTests {
 
                 continue
             }
+
+            touches.append((units: reached, path: change.path, platforms: change.platforms))
+        }
+
+        // A reach's tests: the units holding a file one of its patterns
+        // matches, on every system.
+        var reachedTests: AffectedReach[>..] = []
+        for (reach, path, why) in reaching {
+            var named: Int[>..] = []
+            for i in 0..<units.count {
+                if units[i].files.contains(where: { reach.tests.matches($0) }) {
+                    named.append(i)
+                }
+            }
+
+            if !named.isEmpty {
+                touches.append((units: named, path: path, platforms: []))
+            }
+
+            reachedTests.append(AffectedTests.reachOf(scope, reach, why))
+        }
+
+        for change in touches {
+            let reached = change.units
 
             // The units touched, and every unit depending on one of them.
             var seen = Set<Int>()
@@ -300,7 +364,39 @@ struct AffectedTests {
             }
         }
 
-        return AffectedSelection(units: selected, unmapped: unmapped, everything: none)
+        return AffectedSelection(units: selected, unmapped: unmapped, everything: none, reached: reachedTests)
+    }
+
+    /// A reach reached, for saying: its tests relative to the root, and
+    /// those of them no unit of the scope has a file of.
+    static fn reachOf(_ scope: AffectedScope, _ reach: ReachScope, _ why: String) -> AffectedReach {
+        var apart: String[>..] = []
+        for pattern in reach.tests.patterns {
+            let one = PathPatterns(directory: reach.tests.directory, patterns: [pattern])
+            if !scope.units.contains(where: { $0.files.contains(where: { one.matches($0) }) }) {
+                apart.append(AffectedTests.joined(reach.tests.directory, pattern))
+            }
+        }
+
+        return AffectedReach(packageName: reach.packageName, reason: why, tests: reach.named, apart: apart)
+    }
+
+    /// 'pattern', relative to 'directory', relative to the root instead:
+    /// '../tests/compiler/' of 'compiler' is 'tests/compiler/'.
+    static fn joined(_ directory: String, _ pattern: String) -> String {
+        var parts: String[>..] = directory.isEmpty ? [] : directory.split(separator: '/').map { String($0) }
+        var rest = pattern
+        while rest.hasPrefix("../") {
+            rest = String(rest.dropFirst(3))
+            if parts.isEmpty {
+                return pattern
+            }
+
+            parts.removeLast()
+        }
+
+        parts.append(rest)
+        return parts.joined(separator: "/")
     }
 
     /// The units a changed file belongs to; none, with why when it is under
@@ -312,6 +408,18 @@ struct AffectedTests {
         let all = scope.units
         let path = change.path
         var found = Set<Int>()
+        // A lock file: the units of the packages whose locked dependencies
+        // changed; none, and not unmapped, when only others' did.
+        if let locked = change.lockedChanges {
+            for i in 0..<all.count {
+                if locked.contains(all[i].packageName) {
+                    found.insert(i)
+                }
+            }
+
+            return (touched: AffectedTests.ordered(found), why: none)
+        }
+
         for unit in files[path] ?? [] {
             found.insert(unit)
         }
@@ -322,7 +430,7 @@ struct AffectedTests {
                 under = AffectedTests.under(path, directory)
             }
 
-            if under || all[i].data.matches(path) {
+            if under {
                 found.insert(i)
             }
         }
@@ -343,6 +451,12 @@ struct AffectedTests {
 
         if !found.isEmpty {
             return (touched: AffectedTests.ordered(found), why: none)
+        }
+
+        // Code a '[[tests.reaches]]' names, whose tests 'select' adds: not
+        // unmapped.
+        if scope.reaches.contains(where: { $0.code.matches(path) }) {
+            return (touched: [], why: none)
         }
 
         // The deepest package the file is under, the first of those as deep.
@@ -395,7 +509,7 @@ struct AffectedTests {
 
         // A file still there that no unit has (a bench, a script, a
         // document) is unmapped, a source file too.
-        return (touched: [], why: "\(path): no unit has it, and no [tests] inputs or data name it")
+        return (touched: [], why: "\(path): no unit has it, and no [[tests.reaches]] names it")
     }
 
     static fn ordered(_ found: Set<Int>) -> Int[>..] {

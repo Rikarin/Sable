@@ -15,6 +15,17 @@ import Sable.Text
 public struct EmbeddedFiles {
     /// A file's text; or why it cannot be read, or is not UTF-8.
     public static fn text(_ directory: String, _ path: String) -> (String?, String?) {
+        let (read, problem) = EmbeddedFiles.bytes(directory, path)
+        guard let bytes = read else {
+            return (none, problem)
+        }
+
+        return EmbeddedFiles.decode(bytes, path)
+    }
+
+    /// A file's bytes, as they are ('#embed("file", bytes: true)'); or why
+    /// it cannot be read.
+    public static fn bytes(_ directory: String, _ path: String) -> (U8[>..]?, String?) {
         let full = EmbeddedFiles.resolve(directory, path)
         if !File.exists(full) || Directory.exists(full) {
             return (none, "there is no file '\(path)' to embed")
@@ -24,7 +35,7 @@ public struct EmbeddedFiles {
             return (none, "there is no file '\(path)' to embed")
         }
 
-        return EmbeddedFiles.decode(bytes, path)
+        return (bytes, none)
     }
 
     /// Every file under a directory whose path in it 'matching' matches
@@ -35,12 +46,40 @@ public struct EmbeddedFiles {
     /// of characters but '/', '?' one of them, and '**/' any number of
     /// directories, none included.
     public static fn directory(_ directory: String, _ path: String, _ matching: String?) -> ((path: String, text: String)[>..]?, String?) {
+        let (read, problem) = EmbeddedFiles.directoryBytes(directory, path, matching)
+        guard let found = read else {
+            return (none, problem)
+        }
+
+        var trimmed = path
+        while trimmed.hasSuffix("/") {
+            trimmed = trimmed.slice(from: 0, to: trimmed.count - 1)
+        }
+
+        var files: (path: String, text: String)[>..] = []
+        for file in found {
+            let (text, error) = EmbeddedFiles.decode(file.bytes, trimmed + "/" + file.path)
+            guard let decoded = text else {
+                return (none, error)
+            }
+
+            files.append((path: file.path, text: decoded))
+        }
+
+        return (files, none)
+    }
+
+    /// Every file under a directory whose path in it 'matching' matches, as
+    /// 'directory' finds them, with its bytes as they are
+    /// ('#embed(directory: "dir", bytes: true)'); or why not, when the
+    /// directory is not there or a file cannot be read.
+    public static fn directoryBytes(_ directory: String, _ path: String, _ matching: String?) -> ((path: String, bytes: U8[>..])[>..]?, String?) {
         let full = EmbeddedFiles.resolve(directory, path)
         if !Directory.exists(full) {
             return (none, "there is no directory '\(path)' to embed")
         }
 
-        var files: (path: String, text: String)[>..] = []
+        var files: (path: String, bytes: U8[>..])[>..] = []
         var found: String[>..] = []
         do {
             for try entry in try Directory.walk(full) {
@@ -64,15 +103,10 @@ public struct EmbeddedFiles {
             }
 
             guard let bytes = try? File.readBytes(file) else {
-                return (none, "'\(trimmed)/\(relative)' is not UTF-8 text")
+                return (none, "'\(trimmed)/\(relative)' cannot be read")
             }
 
-            let (text, error) = EmbeddedFiles.decode(bytes, trimmed + "/" + relative)
-            guard let decoded = text else {
-                return (none, error)
-            }
-
-            files.append((path: relative, text: decoded))
+            files.append((path: relative, bytes: bytes))
         }
 
         files.sort(by: { a, b in EmbeddedFiles.ordinalLess(a.path, b.path) })
@@ -98,7 +132,20 @@ public struct EmbeddedFiles {
             }
 
             hashed.append(String.fromUtf8Lossy(bytes[at..<found.end]) + "\n")
-            if found.isDirectory {
+            if found.isBytes {
+                // Bytes are hashed as they are: they need be no text.
+                if found.isDirectory {
+                    let (files, _) = EmbeddedFiles.directoryBytes(base, found.path, found.matching)
+                    for file in files ?? [] {
+                        hashed.append("\(file.path)\n\(file.bytes.count)\n\(HashAlgorithm.Sha256.digest(of: file.bytes))\n")
+                    }
+                } else {
+                    let (contents, _) = EmbeddedFiles.bytes(base, found.path)
+                    if let read = contents {
+                        hashed.append("\(read.count)\n\(HashAlgorithm.Sha256.digest(of: read))\n")
+                    }
+                }
+            } else if found.isDirectory {
                 let (files, _) = EmbeddedFiles.directory(base, found.path, found.matching)
                 for file in files ?? [] {
                     hashed.append("\(file.path)\n\(EmbeddedFiles.utf16Count(file.text))\n\(file.text)\n")
@@ -127,9 +174,9 @@ public struct EmbeddedFiles {
     }
 
     /// The '#embed' at byte 'at', as the C#'s pattern
-    /// '#embed\(\s*(?:(?<directory>directory:)\s*)?"(?<path>[^"\\]*)"(?:\s*,\s*matching:\s*"(?<matching>[^"\\]*)")?\s*\)'
+    /// '#embed\(\s*(?:(?<directory>directory:)\s*)?"(?<path>[^"\\]*)"(?:\s*,\s*matching:\s*"(?<matching>[^"\\]*)")?(?:\s*,\s*bytes:\s*(?<bytes>true|false))?\s*\)'
     /// matches it: where it ends, and its parts; none where it does not.
-    static fn embedAt(_ bytes: U8[>..], _ start: Int) -> (end: Int, isDirectory: Bool, path: String, matching: String?)? {
+    static fn embedAt(_ bytes: U8[>..], _ start: Int) -> (end: Int, isDirectory: Bool, path: String, matching: String?, isBytes: Bool)? {
         var at = start
         if !EmbeddedFiles.literal(bytes, &at, "#embed(") {
             return none
@@ -163,12 +210,30 @@ public struct EmbeddedFiles {
             }
         }
 
+        // The optional ', bytes: true' (or false).
+        var isBytes = false
+        tried = at
+        EmbeddedFiles.skipSpace(bytes, &tried)
+        if EmbeddedFiles.literal(bytes, &tried, ",") {
+            EmbeddedFiles.skipSpace(bytes, &tried)
+            if EmbeddedFiles.literal(bytes, &tried, "bytes:") {
+                EmbeddedFiles.skipSpace(bytes, &tried)
+                var taken = tried
+                if EmbeddedFiles.literal(bytes, &taken, "true") {
+                    isBytes = true
+                    at = taken
+                } else if EmbeddedFiles.literal(bytes, &tried, "false") {
+                    at = tried
+                }
+            }
+        }
+
         EmbeddedFiles.skipSpace(bytes, &at)
         if !EmbeddedFiles.literal(bytes, &at, ")") {
             return none
         }
 
-        return (end: at, isDirectory: isDirectory, path: path, matching: matching)
+        return (end: at, isDirectory: isDirectory, path: path, matching: matching, isBytes: isBytes)
     }
 
     static fn literal(_ bytes: U8[>..], _ at: inout Int, _ text: String) -> Bool {

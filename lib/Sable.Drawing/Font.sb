@@ -72,8 +72,10 @@ public struct FontMetrics: Sendable {
 
 /// A TrueType or OpenType font (an sfnt), read from its bytes: its
 /// characters' glyphs (`cmap`), their advances (`hmtx`) and outlines
-/// (`glyf`), the kerning of pairs (`kern`), its metrics (`head`, `hhea`,
-/// `OS/2`, `post`) and names (`name`), and its colour glyphs (`COLR`,
+/// (`glyf`), their advances and origins in vertical text (`vhea`, `vmtx`
+/// and `VORG`, each optional), the kerning of pairs (`kern`), its metrics
+/// (`head`, `hhea`, `OS/2`, `post`) and names (`name`), and its colour
+/// glyphs (`COLR`,
 /// `CPAL`, `CBDT`/`CBLC`, `sbix`, `SVG `, in Font+Color.sb). A font of
 /// bitmaps alone (CBDT or sbix, no glyf) has no outlines. A font is
 /// untrusted: every read is
@@ -112,10 +114,21 @@ public struct Font: Sendable {
     public internal(set) var postScriptName: String?
     public internal(set) var fullName: String?
 
-    /// The fields of `head`, `hhea` and `OS/2` as the font stores them;
-    /// none for a font without `OS/2`.
+    /// The fields of `head`, `hhea`, `vhea` and `OS/2` as the font stores
+    /// them; none for a font without `vhea` or `OS/2`.
     public internal(set) var header: FontHeader
     public internal(set) var horizontalHeader: FontHorizontalHeader
+
+    public var verticalHeader: FontVerticalHeader? {
+        get {
+            if let v = vertical, v.vhea != 0 {
+                return FontVerticalHeader(bytes, v.vhea)
+            }
+
+            return none
+        }
+    }
+
     public internal(set) var os2: FontOS2?
 
     /// Whether it is a variable font (it has an `fvar` table): what is
@@ -153,6 +166,15 @@ public struct Font: Sendable {
     var longLoca: Bool
     var glyfOffset: Int
     var glyfLength: Int
+
+    // `vhea`, `vmtx`, `VORG` and `VVAR` (FontVerticalTables), none for a
+    // font without any of them: one word, as a font is passed by value and
+    // each of its fields copied for every call of its methods.
+    var vertical: FontVerticalTables?
+    var vmtxOffset: Int => vertical?.vmtx ?? 0
+    var verticalMetricCount: Int => vertical?.metricCount ?? 0
+    var verticalBearingCount: Int => vertical?.bearingCount ?? 0
+    var vorgOffset: Int => vertical?.vorg ?? 0
 
     // The CFF table's charstrings, subroutines and Private DICTs, in place
     // of loca and glyf.
@@ -256,6 +278,49 @@ public struct Font: Sendable {
             }
 
             hmtxOffset = m.offset
+        }
+
+        // Each of `vhea`, `vmtx` and `VORG` is optional, and read only as
+        // far as it is there (HarfBuzz's way): a short one is cut short,
+        // never thrown for.
+        var vhea = 0
+        var vmtx = 0
+        var verticalMetrics = 0
+        var verticalBearings = 0
+        if let v = directory.find("vhea"), v.length >= 36 {
+            vhea = v.offset
+            if let m = directory.find("vmtx") {
+                var length = m.length & ~1
+                var long = fontU16(bytes, v.offset + 34)
+                if long * 4 > length {
+                    long = length / 4
+                }
+
+                length -= long * 4
+                var bearings = glyphCount < long ? long : glyphCount
+                if (bearings - long) * 2 > length {
+                    bearings = long + length / 2
+                }
+
+                if long > 0 {
+                    vmtx = m.offset
+                    verticalMetrics = long
+                    verticalBearings = bearings
+                }
+            }
+        }
+
+        var vorg = 0
+        if let t = directory.find("VORG"), t.length >= 8 {
+            if fontU16(bytes, t.offset) == 1 && 8 + 4 * fontU16(bytes, t.offset + 6) <= t.length {
+                vorg = t.offset
+            }
+        }
+
+        let vvar = directory.find("VVAR")
+        vertical = none
+        if vhea != 0 || vorg != 0 || vvar != none {
+            vertical = FontVerticalTables(vhea: vhea, vmtx: vmtx, metricCount: verticalMetrics, bearingCount: verticalBearings, vorg: vorg, vvar: vvar?.offset ?? 0, vvarEnd: vvar == none ? 0 : vvar!.offset + vvar!.length)
         }
 
         locaOffset = 0
@@ -530,6 +595,118 @@ public struct Font: Sendable {
         }
 
         return advance + Int(advanceDelta(g).rounded())
+    }
+
+    /// How far the pen moves down after the glyph in vertical text, in font
+    /// units: `vmtx`'s advance (varied by `VVAR` in a variable font), or
+    /// for a font without `vmtx` the height of a line without its gap
+    /// (`metrics.ascender - metrics.descender`), as HarfBuzz falls back; 0
+    /// for a glyph past `glyphCount`.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/shaping/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf")
+    /// assert(font.verticalAdvance(of: GlyphID(1)) == 2048)
+    /// let sans = try! Font.load("tests/lib/Sable.Drawing/fonts/SableTestSans.ttf")
+    /// assert(sans.verticalAdvance(of: sans.glyph(for: 'A')!) == sans.metrics.ascender - sans.metrics.descender)
+    /// ```
+    public fn verticalAdvance(of glyph: GlyphID) -> Int {
+        let g = Int(glyph.value)
+        if verticalBearingCount == 0 {
+            return metrics.ascender - metrics.descender
+        }
+
+        if g >= glyphCount && g >= verticalBearingCount {
+            return 0
+        }
+
+        let advance = fontU16(bytes, vmtxOffset + 4 * (g < verticalMetricCount ? g : verticalMetricCount - 1))
+        if coordinates.isEmpty || g >= verticalBearingCount {
+            return advance
+        }
+
+        return advance + Int(verticalAdvanceDelta(g).rounded())
+    }
+
+    /// How far the glyph's top edge is below the vertical origin, in font
+    /// units (`vmtx`'s top side bearing): 0 for a font without `vmtx`.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/shaping/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf")
+    /// assert(font.topSideBearing(of: GlyphID(0)) == 612 && font.topSideBearing(of: GlyphID(1)) == 19)
+    /// ```
+    public fn topSideBearing(of glyph: GlyphID) -> Int {
+        let g = Int(glyph.value)
+        if g >= verticalBearingCount {
+            return 0
+        }
+
+        if g < verticalMetricCount {
+            return fontI16(bytes, vmtxOffset + 4 * g + 2)
+        }
+
+        return fontI16(bytes, vmtxOffset + 4 * verticalMetricCount + 2 * (g - verticalMetricCount))
+    }
+
+    /// Where the glyph hangs from the pen in vertical text, in font units
+    /// from its horizontal origin (y up): across, half its advance; up,
+    /// `VORG`'s origin where the font has that table, else the top of its
+    /// outline (glyf's) plus its top side bearing, else that top with the
+    /// outline centred in a line's height (where it has no `vmtx`), else
+    /// the ascender, as HarfBuzz finds it. A glyph is drawn upright below
+    /// the pen by moving it by the origin's opposite.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/lib/Sable.Drawing/shaping/2681c1c72d6484ed3410417f521b1b819b4e2392.ttf")
+    /// let origin = font.verticalOrigin(of: GlyphID(1))
+    /// assert(origin.x == font.advance(of: GlyphID(1)) / 2 && origin.y > font.metrics.ascender)
+    /// ```
+    public fn verticalOrigin(of glyph: GlyphID) -> (x: Int, y: Int) {
+        let o = verticalOrigin(Int(glyph.value), LayoutScale(size: 0, units: 1))
+        return (x: o.0, y: o.1)
+    }
+
+    /// The vertical origin of the glyph at the scale, as HarfBuzz rounds
+    /// each part of it.
+    fn verticalOrigin(_ g: Int, _ scale: LayoutScale) -> (Int, Int) {
+        let x = scale.scaled(advance(of: GlyphID(U16(g)))) / 2
+        if vorgOffset != 0 {
+            var y = F32(fontI16(bytes, vorgOffset + 4))
+            var low = 0
+            var high = fontU16(bytes, vorgOffset + 6)
+            while low < high {
+                let mid = (low + high) / 2
+                let at = vorgOffset + 8 + 4 * mid
+                let entry = fontU16(bytes, at)
+                if entry < g {
+                    low = mid + 1
+                } else if entry > g {
+                    high = mid
+                } else {
+                    y = F32(fontI16(bytes, at + 2))
+                    break
+                }
+            }
+
+            if !coordinates.isEmpty {
+                y += verticalOriginDelta(g)
+            }
+
+            return (x, Int((y * scale.multf).rounded()))
+        }
+
+        if cff == none && locaOffset != 0 {
+            if let unscaled = extents(of: g) {
+                let e = scale.extents(unscaled)
+                if g < verticalBearingCount {
+                    return (x, e.y + scale.scaled(topSideBearing(of: GlyphID(U16(g)))))
+                }
+
+                let line = Int((F32(metrics.ascender) * scale.multf).rounded()) - Int((F32(metrics.descender) * scale.multf).rounded())
+                return (x, e.y + ((line + e.height) >> 1))
+            }
+        }
+
+        return (x, Int((F32(metrics.ascender) * scale.multf).rounded()))
     }
 
     /// How far the glyph's left edge is from the pen, in font units.

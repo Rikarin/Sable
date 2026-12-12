@@ -4,7 +4,7 @@ import Sable.Concurrency
 import Sable.Crypto.X509
 import Sable.IO
 
-/// A TLS 1.3 connection over a stream, of a client (`connect`) or of a
+/// A TLS connection over a stream, of a client (`connect`) or of a
 /// server (`accept`): what is written is sealed before it goes, and what is
 /// read was opened as it came. The stream is any `AsyncReader &
 /// AsyncWriter`, a `TcpStream` most often. Read it from one task at a time,
@@ -97,6 +97,13 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// The suite the records are sealed with.
     public var cipherSuite: TlsCipherSuite => connection.withLock { _ in self.client != none ? self.client!.cipherSuite! : self.server!.cipherSuite! }
 
+    /// The version of TLS spoken.
+    public var version: TlsVersion => connection.withLock { _ in self.client != none ? self.client!.version! : self.server!.version! }
+
+    /// The group of the key exchange: X25519MLKEM768 where both ends take
+    /// it and the server prefers it.
+    public var group: TlsGroup => connection.withLock { _ in self.client != none ? self.client!.group! : self.server!.group! }
+
     /// The name the client asked the server for; on a client's stream, the
     /// host connected to.
     public var serverName: String? => connection.withLock { _ in self.client != none ? self.client!.host : self.server!.serverName }
@@ -109,18 +116,39 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// Whether the handshake resumed a session of a ticket.
     public var isResumed: Bool => connection.withLock { _ in self.client != none ? self.client!.isResumed : self.server!.isResumed }
 
+    /// Keying material both ends derive alike and no one else can, of the
+    /// label and the context (TLS 1.3's exporter, RFC 8446 §7.5, or TLS
+    /// 1.2's, RFC 5705): `tls-exporter` channel binding (RFC 9266) is 32
+    /// bytes of "EXPORTER-Channel-Binding" and no context.
+    public fn exportKeyingMaterial(label: String, context: U8[:]? = none, byteCount: Int) throws(TlsError) -> U8[>..] {
+        let client = connection.withLock { _ in self.client }
+        if let own = client {
+            return try own.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
+        }
+
+        let server = connection.withLock { _ in self.server! }
+        return try server.exportKeyingMaterial(label: label, context: context, byteCount: byteCount)
+    }
+
     var isHandshakeComplete: Bool => connection.withLock { _ in self.client != none ? self.client!.isHandshakeComplete : self.server!.isHandshakeComplete }
 
     var isPeerClosed: Bool => connection.withLock { _ in self.client != none ? self.client!.isPeerClosed : self.server!.isPeerClosed }
 
-    fn takeReceived() -> U8[>..] {
-        return connection.withLock { _ in
+    /// The application data opened taken as the pending, for the room of
+    /// the pending read (emptied by then), which the records are opened
+    /// into next.
+    fn takeReceived() {
+        let room = pending
+        pending = []
+        pending = connection.withLock { _ in
             if self.client != none {
-                return self.client!.records.takeReceivedRecord()
+                return self.client!.records.takeReceived(reusing: room)
             }
 
-            return self.server!.records.takeReceivedRecord()
+            return self.server!.records.takeReceived(reusing: room)
         }
+
+        pendingAt = 0
     }
 
     fn takeOutgoing() -> U8[>..] {
@@ -168,33 +196,54 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
     /// none once the other end has closed the connection. A fault of TLS is
     /// `InvalidData`.
     public fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
+        if !(try await self.received()) {
+            return []
+        }
+
+        // All of it handed over when it fits, and a copy of some when not.
+        if pendingAt == 0 && pending.count <= count {
+            let taken = pending
+            pending = []
+            return taken
+        }
+
+        let end = pending.count - pendingAt > count ? pendingAt + count : pending.count
+        let taken = pending[pendingAt..<end].toArray()
+        self.taken(end)
+        return taken
+    }
+
+    /// Up to as many bytes of application data as the slice has, copied
+    /// into its start as soon as any have come, with no array made for
+    /// them: the records are opened into room kept from one to the next
+    /// (.NET's SslStream opens them in its buffer), and copied from there.
+    /// How many. None once the other end has closed the connection,
+    /// or when the slice is empty.
+    public fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await self.received()) {
+            return 0
+        }
+
+        let n = pending.count - pendingAt < bytes.count ? pending.count - pendingAt : bytes.count
+        bytes[0..<n] = pending[pendingAt..<pendingAt + n]
+        self.taken(pendingAt + n)
+        return n
+    }
+
+    /// Whether application data is pending, waiting for some to come:
+    /// false once the other end has closed the connection.
+    fn received() async throws(IoError) -> Bool {
         while true {
             if pendingAt == pending.count {
-                pending = takeReceived()
-                pendingAt = 0
+                takeReceived()
             }
 
             if pendingAt < pending.count {
-                // All of it handed over when it fits, and a copy of some when not.
-                if pendingAt == 0 && pending.count <= count {
-                    let taken = pending
-                    pending = []
-                    return taken
-                }
-
-                let end = pending.count - pendingAt > count ? pendingAt + count : pending.count
-                let taken = pending[pendingAt..<end].toArray()
-                pendingAt = end
-                if pendingAt == pending.count {
-                    pending = []
-                    pendingAt = 0
-                }
-
-                return taken
+                return true
             }
 
             if isPeerClosed {
-                return []
+                return false
             }
 
             var more = false
@@ -208,6 +257,16 @@ public final class TlsStream<S: AsyncReader & AsyncWriter>: AsyncReader, AsyncWr
             if !more {
                 throw .UnexpectedEof
             }
+        }
+    }
+
+    // The pending data taken to 'end', and emptied once all of it is: its
+    // room is given back for the next records to be opened into.
+    fn taken(_ end: Int) {
+        pendingAt = end
+        if pendingAt == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            pendingAt = 0
         }
     }
 

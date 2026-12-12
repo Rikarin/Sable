@@ -1,7 +1,7 @@
 module Sable.Crypto
 
-/// An RSA key to check signatures with (RFC 8017): a modulus of 1024 to
-/// 16384 bits, and an exponent.
+/// An RSA key to check signatures with, and to encrypt to its private key
+/// (RFC 8017): a modulus of 1024 to 16384 bits, and an exponent.
 ///
 /// ```sable
 /// let key = RsaPrivateKey.generate(bits: 2048)
@@ -55,35 +55,98 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
 
     /// Whether it is this key's signature of the message.
     public fn isValid(_ signature: U8[:], for message: U8[:], padding: RsaSignaturePadding) -> Bool {
-        return self.isValid(signature, digest: padding.hash.digest(of: message).bytes, padding: padding)
+        var digest: U8[..64] = []
+        while digest.count < padding.hash.digestByteCount {
+            digest.append(0)
+        }
+
+        hashed(message, [], by: padding.hash, into: &digest)
+        return self.isValid(signature, digest: digest, padding: padding)
     }
 
     /// Whether it is this key's signature of a message's digest, by the
     /// padding's function.
     public fn isValid(_ signature: U8[:], digest value: U8[:], padding: RsaSignaturePadding) -> Bool {
-        guard let encoded = self.power(signature) else {
+        if !self.isUnder(signature) {
             return false
         }
 
+        // The number and what it should be, in the frame.
+        var encoded: U8[..2048] = []
+        var at = 0
+        while at < signature.count {
+            encoded.append(signature[at])
+            at += 1
+        }
+
+        self.power(&encoded)
         match padding {
             case .Pkcs1(let hash) => {
                 // Encoded and compared whole, so that nothing is parsed.
-                guard let expected = RsaEncoding.pkcs1(value, hash, count: modulus.count) else {
+                var expected: U8[..2048] = []
+                while expected.count < modulus.count {
+                    expected.append(0)
+                }
+
+                if !RsaEncoding.pkcs1(value, hash, into: &expected) {
                     return false
                 }
 
-                return encoded == expected
+                var i = 0
+                while i < modulus.count {
+                    if encoded[i] != expected[i] {
+                        return false
+                    }
+
+                    i += 1
+                }
+
+                return true
             }
             case .Pss(let hash) => {
-                return self.isPss(encoded, value, hash, hash, hash.digestByteCount)
+                return self.isPss(&encoded, value, hash, hash, hash.digestByteCount)
             }
             case .PssParameters(let hash, let maskHash, let saltByteCount) => {
-                return self.isPss(encoded, value, hash, maskHash, saltByteCount)
+                return self.isPss(&encoded, value, hash, maskHash, saltByteCount)
             }
         }
     }
 
-    fn isPss(_ encoded: U8[:], _ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int) -> Bool {
+    /// The message encrypted, as long as the modulus: by OAEP, the one to
+    /// choose, or PKCS #1 v1.5. Each time it is another, of random bytes.
+    /// An error if the message is longer than the padding leaves room for
+    /// (`RsaEncryptionPadding.maximumMessageByteCount`). .NET's
+    /// `RSA.Encrypt`.
+    ///
+    /// ```sable
+    /// let key = RsaPrivateKey.generate(bits: 2048)
+    /// let ciphertext = try! key.publicKey.encrypt([1, 2, 3], padding: .Oaep(.Sha256))
+    /// assert(ciphertext.count == 256)
+    /// assert(try! key.decrypt(ciphertext, padding: .Oaep(.Sha256)) == [1, 2, 3])
+    /// ```
+    public fn encrypt(_ message: U8[:], padding: RsaEncryptionPadding) throws(CryptoError) -> U8[>..] {
+        // Encoded in the ciphertext's own bytes, and raised to the exponent
+        // there.
+        let count = modulus.count
+        var made = U8[>..](repeating: 0, count: count)
+        var encoded = false
+        if let (hash, maskHash, label) = padding.parameters {
+            encoded = RsaEncoding.oaep(message, hash, maskHash: maskHash, label: label, into: &made)
+        } else {
+            encoded = RsaEncoding.pkcs1(message, into: &made)
+        }
+
+        if !encoded {
+            let most = padding.maximumMessageByteCount(modulusByteCount: count)
+            throw .InvalidParameter(reason: "a message of \(message.count) bytes, more than an RSA key of \(bitCount) bits takes with \(padding:?): \(most < 0 ? 0 : most)")
+        }
+
+        // The first byte is 0: the number is under the modulus.
+        self.power(&made)
+        return made
+    }
+
+    fn isPss(_ encoded: inout U8[:], _ digest: U8[:], _ hash: HashAlgorithm, _ maskHash: HashAlgorithm, _ saltByteCount: Int) -> Bool {
         let bits = bitCount - 1
         // Where the modulus has a bit more than whole bytes, a byte is over.
         let over = encoded.count - (bits + 7) / 8
@@ -91,41 +154,44 @@ public struct RsaPublicKey: Hashable, Debug, Sendable {
             return false
         }
 
-        return RsaEncoding.isPss(encoded[over...], digest, hash, maskHash: maskHash, saltByteCount: saltByteCount, bits: bits)
+        return RsaEncoding.isPss(&encoded[over...], digest, hash, maskHash: maskHash, saltByteCount: saltByteCount, bits: bits)
     }
 
-    /// The signature to the exponent, as bytes; none if it is not as long as
-    /// the modulus, or not under it.
-    fn power(_ signature: U8[:]) -> U8[>..]? {
-        if signature.count != modulus.count {
-            return none
-        }
-
-        // Nothing of it is secret: the work is the thread's, not memory of
-        // its own.
+    /// The number those bytes are, as many as the modulus has and under it,
+    /// to the exponent, written over them.
+    fn power(_ bytes: inout U8[:]) {
+        // The work is the thread's, not memory of its own, and zeroed as it
+        // is given back.
         let n = number.count
         let work = WorkMemory(count: 8 * n + number.publicPowerScratchBytes)
         defer {
             work.done()
         }
 
-        var made: U8[>..] = []
-        made.reserveCapacity(modulus.count)
         unsafe {
             let x = work.address
             let scratch = x + 8 * n
-            Wide.fromBigEndian(x, signature, n)
-            if Wide.less(x, number.address, n) == 0 {
-                return none
-            }
-
+            Wide.fromBigEndian(x, bytes, n)
             number.enter(x, x, scratch: scratch)
             number.power(x, x, publicExponent: exponent, scratch: scratch)
             number.leave(x, x, scratch: scratch)
-            Wide.appendBigEndian(to: &made, x, count: modulus.count)
+            Wide.storeBigEndian(x, into: &bytes)
+        }
+    }
+
+    /// Whether the bytes are a number under the modulus, and as long as it.
+    /// Neither is secret.
+    fn isUnder(_ bytes: U8[:]) -> Bool {
+        if bytes.count != modulus.count {
+            return false
         }
 
-        return made
+        var i = 0
+        while i < bytes.count && bytes[i] == modulus[i] {
+            i += 1
+        }
+
+        return i < bytes.count && bytes[i] < modulus[i]
     }
 
     public operator == (lhs: RsaPublicKey, rhs: RsaPublicKey) -> Bool {

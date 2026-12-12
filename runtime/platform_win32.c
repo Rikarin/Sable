@@ -1744,6 +1744,32 @@ static int host_resolve(const char *host, int family, PlatformAddress **addresse
     return n;
 }
 
+static int host_name_of(const PlatformAddress *address, char **name, int *code) {
+    *name = NULL;
+    *code = NET_ERROR_OTHER;
+    if (!sockets_start()) {
+        return -1;
+    }
+
+    struct sockaddr_storage to;
+    int length = address->family == NET_IPV4 || address->family == NET_IPV6 ? socket_address(address, &to) : 0;
+    if (length == 0) {
+        return -1;
+    }
+
+    wchar_t host[1025];
+    int error = GetNameInfoW((const struct sockaddr *)&to, length, host, 1025, NULL, 0, NI_NAMEREQD);
+    if (error != 0) {
+        error = WSAGetLastError();
+        *code = error == WSAHOST_NOT_FOUND || error == WSANO_DATA ? NET_ERROR_NOT_FOUND : error == WSATRY_AGAIN ? NET_ERROR_TRY_LATER : NET_ERROR_OTHER;
+        return -1;
+    }
+
+    *name = from_wide(host);
+    *code = 0;
+    return (int)strlen(*name);
+}
+
 static uint32_t interface_index(const char *name) {
     return if_nametoindex(name);
 }
@@ -2597,19 +2623,56 @@ static char *home_directory(void) {
     return environment_variable("USERPROFILE");
 }
 
-static char *temporary_directory(void) {
-    wchar_t path[MAX_PATH + 2];
-    DWORD length = GetTempPathW(MAX_PATH + 1, path);
-    if (length == 0 || length > MAX_PATH + 1) {
+// The variable's value made a whole path ('/' as '\\', '.' and '..' gone,
+// relative to the current directory); NULL where it is not set or empty.
+static wchar_t *whole_path_of(const wchar_t *name) {
+    DWORD size = GetEnvironmentVariableW(name, NULL, 0);
+    wchar_t *value = size <= 1 ? NULL : malloc((size_t)size * sizeof(wchar_t));
+    if (value == NULL || GetEnvironmentVariableW(name, value, size) >= size) {
+        free(value);
         return NULL;
     }
 
-    // It ends in '\\': the directory, without it.
+    DWORD room = GetFullPathNameW(value, 0, NULL, NULL);
+    wchar_t *whole = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
+    DWORD length = whole == NULL ? 0 : GetFullPathNameW(value, room, whole, NULL);
+    free(value);
+    if (length == 0 || length >= room) {
+        free(whole);
+        return NULL;
+    }
+
+    return whole;
+}
+
+// GetTempPathW's directory (TMP, else TEMP, else USERPROFILE, else Windows'),
+// but of any length: GetTempPathW passes over a variable longer than
+// MAX_PATH as if it were not set, and gives the user's home (#840).
+static char *temporary_directory(void) {
+    const wchar_t *names[] = { L"TMP", L"TEMP", L"USERPROFILE" };
+    wchar_t *path = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && path == NULL; i++) {
+        path = whole_path_of(names[i]);
+    }
+
+    if (path == NULL) {
+        UINT room = GetWindowsDirectoryW(NULL, 0);
+        path = room == 0 ? NULL : malloc((size_t)room * sizeof(wchar_t));
+        if (path == NULL || GetWindowsDirectoryW(path, room) == 0) {
+            free(path);
+            return NULL;
+        }
+    }
+
+    // The directory, without a separator it ends with, unless it is a root.
+    size_t length = wcslen(path);
     if (length > 3 && path[length - 1] == L'\\') {
         path[length - 1] = 0;
     }
 
-    return from_wide(path);
+    char *result = from_wide(path);
+    free(path);
+    return result;
 }
 
 typedef LONG(WINAPI *RtlGetVersionCall)(PRTL_OSVERSIONINFOW);

@@ -1,0 +1,132 @@
+module DataProtectorTests
+
+// DataProtector (Sable.Crypto.DataProtection): payloads, purposes and
+// tampering. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.DataProtection
+
+import DataProtectionSupport
+import Sable.Crypto
+import Sable.Crypto.DataProtection
+import Sable.Testing
+import Sable.Text
+
+@test(arguments: [0, 1, 15, 16, 17, 64, 1000])
+fn payloadsOfEveryLengthRoundTrip(_ count: Int) throws {
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: testClock()))
+    var plaintext: U8[>..] = []
+    for i in 0..<count {
+        plaintext.append(.truncating(i * 7 + 3))
+    }
+
+    let payload = try protector.protect(plaintext)
+    assertEqual(payload.count, count + 64)
+    expect(try protector.unprotect(payload) == plaintext)
+}
+
+@test
+fn aPayloadSaysItsFormatAndNamesTheDefaultKey() throws {
+    let ring = KeyRing(clock: testClock())
+    let payload = try DataProtector(purpose: "test", keyRing: ring).protect([1, 2, 3])
+    expect(payload[0..<4].toArray() == [0x53, 0x44, 0x50, 0x01])
+    assertEqual(keyId(payload), try ring.defaultKey().id)
+}
+
+@test
+fn theSamePlaintextIsNeverTheSamePayload() throws {
+    let protector = DataProtector(purpose: "test")
+    let a = try protector.protect([1, 2, 3])
+    let b = try protector.protect([1, 2, 3])
+    expect(a != b)
+    expect(a[20..<36].toArray() != b[20..<36].toArray(), "the salts differ")
+    expect(a[36..<48].toArray() != b[36..<48].toArray(), "the nonces differ")
+}
+
+@test
+fn textRoundTripsAsUrlSafeBase64() throws {
+    let protector = DataProtector(purpose: "test")
+    let payload = try protector.protect("ünïcödé + / = ?")
+    expect(!payload.contains("+") && !payload.contains("/") && !payload.contains("="))
+    assertEqual(try protector.unprotect(payload), "ünïcödé + / = ?")
+    assertEqual(try protector.unprotect(try protector.protect("")), "")
+}
+
+@test
+fn aPayloadIsOnlyItsPurposes() throws {
+    let ring = KeyRing(clock: testClock())
+    let app = DataProtector(purpose: "MyApp", keyRing: ring)
+    let cookies = app.protector(purpose: "Cookies")
+    let payload = try cookies.protect([7])
+    assertEqual(cookies.purposes, ["MyApp", "Cookies"])
+    // The same purposes, made again, unprotect it.
+    expect(try DataProtector(purpose: "MyApp", keyRing: ring).protector(purpose: "Cookies").unprotect(payload) == [7])
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try app.unprotect(payload) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try app.protector(purpose: "Tokens").unprotect(payload) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try cookies.protector(purpose: "More").unprotect(payload) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try DataProtector(purpose: "Cookies", keyRing: ring).unprotect(payload) }
+}
+
+@test
+fn purposesAreTakenOneByOneNotRunTogether() throws {
+    let ring = KeyRing(clock: testClock())
+    let payload = try DataProtector(purpose: "a", keyRing: ring).protector(purpose: "bc").protect([1])
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try DataProtector(purpose: "ab", keyRing: ring).protector(purpose: "c").unprotect(payload) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try DataProtector(purpose: "abc", keyRing: ring).unprotect(payload) }
+}
+
+@test
+fn anotherRingsPayloadNamesAKeyThisOneHasNot() throws {
+    let payload = try DataProtector(purpose: "test").protect([1])
+    expectThrows(DataProtectionError.KeyNotFound(keyId(payload))) { _ = try DataProtector(purpose: "test").unprotect(payload) }
+}
+
+@test
+fn everyByteChangedIsFound() throws {
+    let protector = DataProtector(purpose: "test", keyRing: KeyRing(clock: testClock()))
+    let payload = try protector.protect([1, 2, 3, 4, 5])
+    for i in 0..<payload.count {
+        var changed = payload
+        changed[i] ^= 0x01
+        guard let error = expectThrows(DataProtectionError.self, "byte \(i)", { _ = try protector.unprotect(changed) }) else {
+            continue
+        }
+
+        if i < 4 {
+            assertEqual(error, .InvalidPayload(reason: "the payload is not of this format, or of another version of it"))
+        } else if i < 20 {
+            assertEqual(error, .KeyNotFound(keyId(changed)))
+        } else {
+            assertEqual(error, .Crypto(.AuthenticationFailed))
+        }
+    }
+}
+
+@test
+fn cutAndLengthenedPayloadsAreRefused() throws {
+    let protector = DataProtector(purpose: "test")
+    let payload = try protector.protect([1, 2, 3])
+    expectThrows(DataProtectionError.InvalidPayload(reason: "a protected payload has at least 64 bytes, not 63")) { _ = try protector.unprotect(payload[0..<63]) }
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try protector.unprotect(payload[0..<66]) }
+    var longer = payload
+    longer.append(0)
+    expectThrows(DataProtectionError.Crypto(.AuthenticationFailed)) { _ = try protector.unprotect(longer) }
+}
+
+@test
+fn textThatIsNoPayloadIsRefused() throws {
+    let protector = DataProtector(purpose: "test")
+    expectThrows(DataProtectionError.InvalidPayload(reason: "the text is not URL-safe Base64")) { _ = try protector.unprotect("not base64!") }
+    let bytes = try protector.protect([0xFF, 0xFE])
+    let text = Base64.encode(bytes, alphabet: .UrlSafe, padding: false)
+    expectThrows(DataProtectionError.InvalidPayload(reason: "the payload is not of text")) { _ = try protector.unprotect(text) }
+}
+
+@test
+fn errorsSayWhatIsWrong() {
+    let id = try! UUID.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    assertEqual(DataProtectionError.InvalidPayload(reason: "why").description(), "why")
+    assertEqual(DataProtectionError.KeyNotFound(id).description(), "the key 6ba7b810-9dad-11d1-80b4-00c04fd430c8 is not in the key ring")
+    assertEqual(DataProtectionError.KeyRevoked(id).description(), "the key 6ba7b810-9dad-11d1-80b4-00c04fd430c8 was revoked")
+    assertEqual(DataProtectionError.Expired(start()).description(), "the payload expired at 2026-01-01T00:00:00Z")
+    assertEqual(DataProtectionError.Crypto(.AuthenticationFailed).description(), CryptoError.AuthenticationFailed.description())
+    assertEqual(DataProtectionError.KeyStorage(reason: "disk").description(), "disk")
+}

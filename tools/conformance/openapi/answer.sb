@@ -1,0 +1,252 @@
+module OpenApiConformance
+
+// Answers what run.py asks of Sable.Web's OpenAPI documents: first a line
+// of a JSON object of the schemas a schema may refer to, by URI; then a
+// line each of the URI of a schema and the name of a document to validate
+// against it, and for each "valid", or "invalid" and why. The documents
+// are those of the applications below, which between them say all that
+// Sable.Web says of operations, and a control that must be invalid.
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Validation
+import Sable.Web
+import Sable.Web.Server
+
+@derive(Serializable)
+struct Pet: Sendable {
+    var id: Int
+    var name: String
+    var tag: String?
+    var born: I32 = 0
+    var weight: F64? = none
+    var friends: Pet[>..] = []
+    var traits: [String: String] = [:]
+}
+
+@derive(Serializable)
+enum Kind {
+    Cat
+    Dog
+}
+
+@derive(Serializable)
+union Shape {
+    Point
+    Circle(radius: F64)
+    Pair(Int, Int)
+}
+
+@derive(Serializable, Validatable)
+struct NewPet {
+    @notEmpty
+    var name: String
+
+    var kind: Kind
+    var shape: Shape? = none
+}
+
+fn pet() -> Pet {
+    return Pet(id: 1, name: "Rex", tag: none)
+}
+
+/// Endpoints of every kind of minimal API.
+fn minimal() -> WebApplication {
+    let app = WebApplication()
+    let pets = app.group("/pets").withTags(["pets"]).withSecurity("key")
+    pets.get("") { () -> JsonBody<Pet[>..]> in JsonBody([pet()]) }.named("listPets").withSummary("Lists them").withDescription("All of them, *in order*.").withOpenApi { operation in
+        var limit = OpenApiParameter("limit", location: .Query, schema: operation.schema(of: Int.self))
+        limit.description = "At most so many"
+        limit.example = integer(10)
+        operation.add(limit)
+        operation.add("X-Trace", location: .Header, of: String.self, isRequired: true)
+        operation.add(OpenApiParameter("session", location: .Cookie))
+    }
+
+    pets.get("/{id:int:min(1)}") { (id: RouteValue<Int>) -> Results<JsonBody<Pet>, ProblemDetails> in .First(JsonBody(pet())) }.named("getPet").producesProblem(status: 404)
+    pets.post("") { (body: JsonBody<NewPet>) -> Results3<JsonBody<Pet>, ProblemDetails, HttpStatus> in .Third(.created) }.named("createPet").produces(Pet.self, status: 201).producesProblem(status: 400)
+    pets.delete("/{id:guid}") { (id: RouteValue<UUID>) in HttpStatus.noContent }.produces(status: 204).withOpenApi { operation in operation.isDeprecated = true }
+    pets.map([.put, .patch], "/{id:int}/name") { (body: Body) in "renamed" }.named("rename")
+    app.get("/files/{*path}") { (path: RouteValue<String>) in "file" }
+    app.get("/pages/{page:range(1,100)}/{size:length(1,3)}/{name:alpha:minlength(2):maxlength(9)}/{flag:bool}/{ratio:double}/{need:required}/{format?}") { () in "page" }
+    app.post("/upload") { (form: FormData) in HttpStatus.accepted }.withOpenApi { operation in
+        operation.produces(status: 202, description: "Taken")
+        operation.extensions.append(member("x-rate-limited", boolean(true)))
+    }
+
+    app.get("/kinds") { () -> JsonBody<Kind[>..]> in JsonBody([Kind.Cat]) }.withOpenApi { operation in
+        operation.produces(status: 200, contentType: "application/json", schema: operation.schema(of: Kind[>..].self))
+        operation.responses[0].content[0].example = array([text("Cat")])
+    }
+
+    app.map([], "/anything") { () in "any" }
+    app.get("/hidden") { () in "no" }.excludeFromDescription()
+    app.group("/internal").excludeFromDescription().get("/x") { () in "x" }
+    app.get("/events") { () in
+        let (events, feed) = AsyncStream<ServerSentEvent>.make()
+        feed.finish()
+        return TypedResults.serverSentEvents(events)
+    }
+
+    app.get("/shapes") { () in JsonBody(Shape.Point) }.withSecurity("oauth", scopes: ["read", "write"])
+    app.mapOpenApi()
+    app.mapApiExplorer()
+    return app
+}
+
+/// The options of every document: a server, a description, each kind of
+/// security scheme, and transformers.
+fn options() -> OpenApiOptions {
+    var options = OpenApiOptions(title: "Pets", version: "2.1.0")
+    options.description = "Pets, *all* of them"
+    options.servers = ["https://pets.example/v2", "/"]
+    options.addSecurityScheme("key", .ApiKey(name: "X-Key", location: .Header))
+    options.addSecurityScheme("bearer", .Http(scheme: "bearer", bearerFormat: "JWT"), isRequired: true)
+    options.addSecurityScheme("basic", .Http(scheme: "basic", bearerFormat: none))
+    options.addSecurityScheme("oidc", .OpenIdConnect(url: "https://id.example/.well-known/openid-configuration"))
+    options.addSecurityScheme("tls", .MutualTls)
+    options.transformOperations { operation in
+        if operation.summary == none {
+            operation.summary = "\(operation.method) \(operation.path)"
+        }
+    }
+
+    options.transformDocument { document in
+        var members = membersOf(document)
+        members.append(member("tags", array([object([member("name", text("pets")), member("description", text("The pets"))])])))
+        document = object(members)
+    }
+
+    return options
+}
+
+@controller("api/[controller]", versions: ["1.0", "2.0"])
+final class OrdersController {
+    init() { }
+
+    @get
+    fn list(page: Int = 1, tag: String[>..], @header("X-Region") area: String?) -> Pet[>..] {
+        return [pet()]
+    }
+
+    @get("{id:int}", name: "order")
+    fn get(id: Int) -> ActionResult<Pet> {
+        return .Value(pet())
+    }
+
+    @post
+    fn create(@body order: NewPet) -> ActionResult<Pet> {
+        return .Created("/api/orders/1", pet())
+    }
+
+    @put("{id:int}")
+    fn replace(id: Int, order: NewPet, validation: ValidationResult) -> HttpStatus {
+        return .noContent
+    }
+
+    @delete("{id:int}")
+    @apiVersion("2.0")
+    fn remove(id: Int) { }
+
+    @delete("{id:int}")
+    @apiVersion("1.0")
+    fn removeOld(id: Int, context: RequestContext) -> String {
+        return "gone"
+    }
+}
+
+/// The controllers' endpoints.
+fn controllers() -> WebApplication {
+    let app = WebApplication()
+    var controllerOptions = ControllerOptions()
+    controllerOptions.versioning.defaultVersion = ApiVersion(1)
+    try! app.mapControllers(controllerOptions)
+    return app
+}
+
+fn document(_ name: String) -> JsonValue? {
+    if name == "minimal" {
+        return try? minimal().openApiDocument(options())
+    }
+
+    if name == "controllers" {
+        return try? controllers().openApiDocument(options())
+    }
+
+    if name == "plain" {
+        return try? minimal().openApiDocument()
+    }
+
+    if name == "empty" {
+        return try? WebApplication().openApiDocument()
+    }
+
+    // A control, which must be invalid: a path's parameter not required.
+    if name == "broken" {
+        var options = OpenApiOptions()
+        options.transformDocument { document in
+            document = transform(document, { value in
+                if let named = field(value, "name").flatMap(asText) {
+                    if named == "id" {
+                        return object([member("name", text("id")), member("in", text("path")), member("schema", object([]))])
+                    }
+                }
+
+                return value
+            })
+        }
+
+        return try? minimal().openApiDocument(options)
+    }
+
+    return none
+}
+
+fn answer(_ line: String, _ documents: [String: JsonValue]) -> String {
+    let parts = line.split(' ')
+    if parts.count != 2 {
+        return "unreadable"
+    }
+
+    guard let schemaDocument = documents[parts[0].toString()] else {
+        return "error no schema \(parts[0])"
+    }
+
+    guard let instance = document(parts[1].toString()) else {
+        return "error no document \(parts[1])"
+    }
+
+    do {
+        let schema = try JsonSchema(schemaDocument, documents: documents)
+        let violations = schema.validate(instance)
+        if violations.isEmpty {
+            return "valid"
+        }
+
+        var why: String[>..] = []
+        for violation in violations {
+            why.append(violation.description())
+        }
+
+        return "invalid " + why.joined(separator: "; ")
+    } catch {
+        return "error \(error.description())"
+    }
+}
+
+@main
+fn main() {
+    var documents: [String: JsonValue] = [:]
+    if let first = Console.readLine() {
+        for m in membersOf((try? parse(first)) ?? JsonValue.Null) {
+            documents[m.key] = m.value
+        }
+    }
+
+    print("ready")
+    while let line = Console.readLine() {
+        print(answer(line, documents).replacing("\n", with: " "))
+    }
+}

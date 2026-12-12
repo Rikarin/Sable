@@ -307,6 +307,11 @@ public struct ConformanceChecker {
         return symbol.containingSymbol?.name ?? ""
     }
 
+    /// A method by its name; a subscript by its indices, 'subscript(row: Int)'.
+    static fn memberName(_ function: FunctionSymbol) -> String {
+        return function.functionKind == .Subscript ? Binder.signature(function) : function.name
+    }
+
     /// 'override' is required where a member replaces a base one, and
     /// forbidden where it replaces nothing. What it replaces must allow it,
     /// and the replacement must keep its signature: a call through the base
@@ -318,9 +323,13 @@ public struct ConformanceChecker {
                 continue
             }
 
-            guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary else {
+            guard let function = member as? FunctionSymbol, function.functionKind == .Ordinary || function.functionKind == .Subscript else {
                 continue
             }
+
+            // A subscript is named with its labels and types: a class may
+            // have several, each overriding its own (#818).
+            let name = ConformanceChecker.memberName(function)
 
             guard let found = ConformanceChecker.findOverridden(type, function) else {
                 if !function.isOverride {
@@ -345,7 +354,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_NothingToOverride,
                     function,
-                    "'\(type.name).\(function.name)' is marked 'override' but no base class "
+                    "'\(type.name).\(name)' is marked 'override' but no base class "
                     + "declares it"
                 )
                 continue
@@ -357,7 +366,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_MissingOverride,
                     function,
-                    "'\(type.name).\(function.name)' replaces a member of "
+                    "'\(type.name).\(name)' replaces a member of "
                     + "'\(ConformanceChecker.ownerName(overridden))', so it needs 'override'",
                     overridden.declaredHere("the member it replaces")
                 )
@@ -369,7 +378,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_NotOpen,
                     function,
-                    "'\(ConformanceChecker.ownerName(overridden)).\(overridden.name)' is 'final', so it cannot be overridden",
+                    "'\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))' is 'final', so it cannot be overridden",
                     overridden.declaredHere("declared 'final' here")
                 )
                 continue
@@ -380,7 +389,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_NotOpen,
                     function,
-                    "'\(ConformanceChecker.ownerName(overridden)).\(overridden.name)' is not 'open', "
+                    "'\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))' is not 'open', "
                     + "so it cannot be overridden outside the module that declares it"
                 )
                 continue
@@ -391,7 +400,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_OverrideSignatureMismatch,
                     function,
-                    "'\(type.name).\(function.name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)', "
+                    "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))', "
                     + mismatch,
                     overridden.declaredHere("the member it overrides")
                 )
@@ -401,7 +410,7 @@ public struct ConformanceChecker {
             ConformanceChecker.reportEscapingAdded(
                 function,
                 overridden,
-                "'\(type.name).\(function.name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)'",
+                "'\(type.name).\(name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(ConformanceChecker.memberName(overridden))'",
                 "a call through the base",
                 "the member it overrides",
                 diagnostics
@@ -447,6 +456,11 @@ public struct ConformanceChecker {
         if !function.returnType.equals(returned) && !function.returnType.isError && !returned.isError {
             return "which returns '\(returned.toDisplayString())', "
                 + "but returns '\(function.returnType.toDisplayString())'"
+        }
+
+        // A store through the base reaches the override, as a property's does.
+        if overridden.functionKind == .Subscript && overridden.hasSetter && !function.hasSetter {
+            return "which has a 'set', but has none"
         }
 
         if function.isAsync != overridden.isAsync {
@@ -641,7 +655,11 @@ public struct ConformanceChecker {
                 for i in 0..<other.parameters.count {
                     // In the base's terms as this class names it: 'GDer:
                     // GBase<Int>' overrides 'take(_ x: T)' with 'take(_ x: Int)'.
-                    if seen.apply(other.parameters[i].type).equals(function.parameters[i].type) {
+                    // Its labels too: 'move(to:)' does not override
+                    // 'move(by:)' (#812).
+                    let label = other.parameters[i].label ?? other.parameters[i].name
+                    if label == (function.parameters[i].label ?? function.parameters[i].name)
+                        && seen.apply(other.parameters[i].type).equals(function.parameters[i].type) {
                         continue
                     }
 

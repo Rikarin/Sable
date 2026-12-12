@@ -348,3 +348,219 @@ fn main() {
     print(sum([1, 2, 3, 4]))
     print(sum([]))
 }
+//=== what-an-arm-binds-ends-with-the-arm
+// A binding a 'match' arm or an 'if let' expression makes is destroyed as
+// the arm is done, not as the function is; one an arm gives as its value
+// is moved out (#841).
+module Test
+class Thing {
+    var name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("free \(name)") }
+}
+
+union Box {
+    Full(thing: Thing)
+    Pair(first: Thing, second: Int)
+    Empty
+}
+
+fn make(_ name: String) -> Thing? => Thing(name)
+fn nothing(_ name: String) -> Thing? => none
+
+fn statements() {
+    match make("a") {
+        case let t? => print(t.name)
+        default => print("-")
+    }
+    print("a end")
+    match Box.Pair(Thing("b"), 2) {
+        case .Pair(let t, 1) => print("one \(t.name)")
+        case .Pair(let t, let n) where n > 5 => print("big \(t.name)")
+        case .Pair(let t, _) => print("pair \(t.name)")
+        default => print("-")
+    }
+    print("b end")
+}
+
+fn expressions() {
+    let e = if let t = make("e") { t.name } else { "-" }
+    print("e end \(e)")
+    let f = if let t = make("f"), let u = nothing("f2") { t.name + u.name } else if let v = make("f3") { v.name } else { "-" }
+    print("f end \(f)")
+    let m = match make("m") {
+        case let t? => t.name
+        default => "-"
+    }
+    print("m end \(m)")
+    let g = match Box.Pair(Thing("g"), 9) {
+        case .Pair(let t, let n) where n < 5 => t.name
+        case .Pair(let t, _) => t.name + "!"
+        default => "-"
+    }
+    print("g end \(g)")
+}
+
+fn kept(_ b: Box) -> Thing? {
+    let t = match b {
+        case .Full(let t) => t
+        default => {
+            return none
+        }
+    }
+    print("kept \(t.name)")
+    return t
+}
+
+fn loop() {
+    for i in 0..<2 {
+        let n = match make("l\(i)") {
+            case let t? => t.name
+            default => "-"
+        }
+        print("turn \(n)")
+    }
+    print("loop end")
+}
+
+@main
+fn main() {
+    statements()
+    expressions()
+    if let t = kept(.Full(Thing("k"))) {
+        print("got \(t.name)")
+    }
+    print("k end")
+    loop()
+}
+//=== what-an-arm-binds-ends-with-the-arm-2
+//@ run: run -O2
+//@ agree: interpret -O2
+// The same, optimised.
+module Test
+class Thing {
+    var name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("free \(name)") }
+}
+
+union Box {
+    Full(thing: Thing)
+    Pair(first: Thing, second: Int)
+    Empty
+}
+
+fn make(_ name: String) -> Thing? => Thing(name)
+fn nothing(_ name: String) -> Thing? => none
+
+fn statements() {
+    match make("a") {
+        case let t? => print(t.name)
+        default => print("-")
+    }
+    print("a end")
+    match Box.Pair(Thing("b"), 2) {
+        case .Pair(let t, 1) => print("one \(t.name)")
+        case .Pair(let t, let n) where n > 5 => print("big \(t.name)")
+        case .Pair(let t, _) => print("pair \(t.name)")
+        default => print("-")
+    }
+    print("b end")
+}
+
+fn expressions() {
+    let e = if let t = make("e") { t.name } else { "-" }
+    print("e end \(e)")
+    let f = if let t = make("f"), let u = nothing("f2") { t.name + u.name } else if let v = make("f3") { v.name } else { "-" }
+    print("f end \(f)")
+    let m = match make("m") {
+        case let t? => t.name
+        default => "-"
+    }
+    print("m end \(m)")
+    let g = match Box.Pair(Thing("g"), 9) {
+        case .Pair(let t, let n) where n < 5 => t.name
+        case .Pair(let t, _) => t.name + "!"
+        default => "-"
+    }
+    print("g end \(g)")
+}
+
+fn kept(_ b: Box) -> Thing? {
+    let t = match b {
+        case .Full(let t) => t
+        default => {
+            return none
+        }
+    }
+    print("kept \(t.name)")
+    return t
+}
+
+fn loop() {
+    for i in 0..<2 {
+        let n = match make("l\(i)") {
+            case let t? => t.name
+            default => "-"
+        }
+        print("turn \(n)")
+    }
+    print("loop end")
+}
+
+@main
+fn main() {
+    statements()
+    expressions()
+    if let t = kept(.Full(Thing("k"))) {
+        print("got \(t.name)")
+    }
+    print("k end")
+    loop()
+}
+//=== an-arms-binding-given-as-its-value-retains-nothing
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep ^6000|allocations
+// The payload 'case .Array(let items) => items' gives is the one the
+// match's own binding holds, borrowed from the parameter: no retain, though
+// the arm's binding ends with the arm (#841). Counted natively.
+module Test
+union Value {
+    Array(items: Value[>..])
+    Number(value: Int)
+}
+
+@inline(never)
+fn total(_ v: Value) -> Int {
+    let items = match v {
+        case .Array(let items) => items
+        default => {
+            return 0
+        }
+    }
+    var sum = 0
+    for item in items {
+        sum += match item {
+            case .Number(let n) => n
+            default => 0
+        }
+    }
+    return sum
+}
+
+@main
+fn main() {
+    let v = Value.Array([.Number(1), .Number(2), .Number(3)])
+    var sum = 0
+    for _ in 0..<1000 {
+        sum += total(v)
+    }
+    print(sum)
+}
+//=== an-arms-binding-given-as-its-value-retains-nothing-2
+//@ source: an-arms-binding-given-as-its-value-retains-nothing
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ view: grep ^6000|allocations
+// The same, optimised.

@@ -1,0 +1,306 @@
+module Main
+
+// 'sable test --affected' (docs/05 §5.2.17, #629): what a package's
+// '[[tests.reaches]]' select. Each names code, and the tests a change to it
+// selects though nothing imports what changed: a fixture and the test that
+// reads it, a CI script and every test, a compiler's code generator and the
+// programs built with it. A source file named is followed to the files of
+// the package it depends on, so that a change to any of them selects the
+// tests too. Modules are too coarse for that: a compiler's lints sit in the
+// module of its binder, and its language server in that of its driver. So
+// the graph here is of files, from what each declares and writes.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// An extension a file declares: the type extended, the members it adds,
+/// and whether it adds what is used without its name being written (a
+/// conformance, an initialiser, a subscript, a deinitialiser, an operator).
+struct FileExtension {
+    let extended: String
+    var members: Set<String> = Set<String>()
+    var unnamed: Bool = false
+}
+
+/// What a source file of a package declares and writes, for the graph of
+/// files 'TestReaches' follows: its path (relative to the root, with '/'), its
+/// module and those it sees (its own and those it imports), the names it
+/// declares at the top level, every name it writes, its extensions, and
+/// whether it writes an attribute a generator of the standard library
+/// answers to on a type ('@syntax'), whose generated declarations no file
+/// declares.
+struct FileDeclarations {
+    let path: String
+    let moduleName: String
+    let visible: Set<String>
+    let declared: Set<String>
+    let names: Set<String>
+    let extensions: FileExtension[>..]
+    let generated: Bool
+
+    /// The attributes on a type that the standard library's generators
+    /// answer to ('@syntax'), whose output no file of the package declares.
+    static fn generatorAttributes() -> Set<String> {
+        var names = Set<String>()
+        for (_, types, _) in Compilation.libraryGeneratorAttributes() {
+            for name in types {
+                names.insert(name)
+            }
+        }
+
+        return names
+    }
+
+    /// The declarations and names of one parsed file; 'generating', the
+    /// attributes a generator answers to (generatorAttributes()).
+    static fn of(_ path: String, _ tree: SourceFile, _ generating: Set<String>) -> FileDeclarations {
+        let (moduleName, imports, _) = UnitFacts.of(tree)
+        var visible = Set<String>()
+        let ownModule = moduleName ?? "Main"
+        visible.insert(ownModule)
+        for name in imports {
+            visible.insert(name)
+        }
+
+        var tokens: SyntaxToken[>..] = []
+        for token in tree.root.descendantTokens() {
+            tokens.append(token)
+        }
+
+        let identifier = SableKind.IdentifierToken.raw
+        let declaring: Set<U16> = Set<U16>([
+            SableKind.FnKeyword.raw, SableKind.StructKeyword.raw, SableKind.ClassKeyword.raw, SableKind.EnumKeyword.raw,
+            SableKind.ProtocolKeyword.raw, SableKind.TypealiasKeyword.raw, SableKind.LetKeyword.raw, SableKind.VarKeyword.raw,
+            SableKind.ActorKeyword.raw, SableKind.UnionKeyword.raw,
+        ])
+        let unnamed: Set<U16> = Set<U16>([SableKind.InitKeyword.raw, SableKind.SubscriptKeyword.raw, SableKind.DeinitKeyword.raw])
+        var declared = Set<String>()
+        var names = Set<String>()
+        var extensions: FileExtension[>..] = []
+        var generated = false
+        var depth = 0
+        // The extension whose body is open at depth 1, by its index.
+        var opened = -1
+        for i in 0..<tokens.count {
+            let kind = tokens[i].kind
+            if kind == SableKind.OpenBraceToken.raw {
+                depth += 1
+                continue
+            }
+
+            if kind == SableKind.CloseBraceToken.raw {
+                depth -= 1
+                if depth == 0 {
+                    opened = -1
+                }
+
+                continue
+            }
+
+            let named = i + 1 < tokens.count && tokens[i + 1].kind == identifier
+            if kind == identifier {
+                names.insert(tokens[i].text)
+            }
+
+            if kind == SableKind.AtToken.raw && named && generating.contains(tokens[i + 1].text) {
+                generated = true
+            }
+
+            if depth == 0 && named && declaring.contains(kind) {
+                declared.insert(tokens[i + 1].text)
+            }
+
+            // 'extension A.B: P where ...': A, and whether a conformance
+            // follows its name.
+            if depth == 0 && named && kind == SableKind.ExtensionKeyword.raw {
+                var j = i + 2
+                while j + 1 < tokens.count && tokens[j].kind == SableKind.DotToken.raw {
+                    j += 2
+                }
+
+                var added = FileExtension(extended: tokens[i + 1].text)
+                added.unnamed = j < tokens.count && tokens[j].kind == SableKind.ColonToken.raw
+                extensions.append(added)
+                opened = extensions.count - 1
+            }
+
+            if depth == 1 && opened >= 0 {
+                if named && declaring.contains(kind) {
+                    extensions[opened].members.insert(tokens[i + 1].text)
+                } else if unnamed.contains(kind) || (kind == SableKind.FnKeyword.raw && !named) {
+                    extensions[opened].unnamed = true
+                }
+            }
+        }
+
+        return FileDeclarations(path: path, moduleName: ownModule, visible: visible, declared: declared, names: names, extensions: extensions, generated: generated)
+    }
+}
+
+/// One '[[tests.reaches]]' of a package, as the selection reads it: its
+/// code and its tests, patterns relative to the package's directory (as
+/// written, and relative to the root, for saying which); and, when a
+/// pattern of 'code' names one of the package's source files, what each of
+/// those declares and writes.
+struct ReachScope {
+    let packageName: String
+    let code: PathPatterns
+    let tests: PathPatterns
+    let named: String[>..]
+    var files: FileDeclarations[>..] = []
+}
+
+struct TestReaches {
+    /// The files of 'files' a reach's code is made of: those 'entries'
+    /// names, and every file they depend on, directly or through others,
+    /// each with the file and the name that reached it (none for an entry).
+    ///
+    /// A file depends on another of a module it sees that declares at the
+    /// top level a name it writes. An extension's members are written
+    /// through a value, whose type no name may show: a file extending a type
+    /// the closure declares (or one of another package) is reached when a
+    /// file of the closure writes one of its members, or at once when it
+    /// adds what is used unnamed; a file a generator writes code from, when
+    /// the closure sees its module. Only a module the closure sees is
+    /// reached. More is reached than is used, never less but by a name
+    /// written in no file (a generator's, of a module the closure does not
+    /// see).
+    static fn closure(_ files: FileDeclarations[>..], _ entries: Int[>..]) -> Dictionary<Int, String> {
+        var declaring: Dictionary<String, Int[>..]> = [:]
+        for i in 0..<files.count {
+            for name in files[i].declared {
+                declaring[name, default: []].append(i)
+            }
+        }
+
+        var reached: Dictionary<Int, String> = [:]
+        let pending = Deque<Int>()
+        for entry in entries {
+            if reached[entry] == none {
+                reached[entry] = ""
+                pending.append(entry)
+            }
+        }
+
+        var written = Set<String>()
+        var declaredHere = Set<String>()
+        var seen = Set<String>()
+        var changed = true
+        while changed {
+            changed = false
+            while let next = pending.removeFirst() {
+                let file = files[next]
+                for name in file.names {
+                    written.insert(name)
+                }
+
+                for name in file.declared {
+                    declaredHere.insert(name)
+                }
+
+                for name in file.visible {
+                    seen.insert(name)
+                }
+
+                for name in file.names {
+                    for other in declaring[name] ?? [] {
+                        if reached[other] == none && file.visible.contains(files[other].moduleName) {
+                            reached[other] = "\(file.path) names \(name)"
+                            pending.append(other)
+                        }
+                    }
+                }
+            }
+
+            for i in 0..<files.count {
+                if reached[i] != none || !seen.contains(files[i].moduleName) {
+                    continue
+                }
+
+                var why: String? = none
+                if files[i].generated {
+                    why = "a generator writes code from it"
+                }
+
+                for added in files[i].extensions {
+                    if why != none {
+                        break
+                    }
+
+                    if !declaredHere.contains(added.extended) && declaring[added.extended] != none {
+                        continue
+                    }
+
+                    if added.unnamed {
+                        why = "it extends \(added.extended) with what is used unnamed"
+                    } else if let member = added.members.first(where: { written.contains($0) }) {
+                        why = "it extends \(added.extended) with \(member)"
+                    }
+                }
+
+                if let found = why {
+                    reached[i] = found
+                    pending.append(i)
+                    changed = true
+                }
+            }
+        }
+
+        return reached
+    }
+
+    /// The first change (in order) that reaches 'reach''s code, and how,
+    /// when it is not named itself: a file the code depends on, or a source
+    /// file gone whose module the code is in. None when no change does.
+    static fn reached(_ reach: ReachScope, _ changes: AffectedChange[>..]) -> (path: String, how: String?)? {
+        for change in changes {
+            if reach.code.matches(change.path) {
+                return (path: change.path, how: none)
+            }
+        }
+
+        if reach.files.isEmpty {
+            return none
+        }
+
+        var index: Dictionary<String, Int> = [:]
+        var entries: Int[>..] = []
+        for i in 0..<reach.files.count {
+            index[reach.files[i].path] = i
+            if reach.code.matches(reach.files[i].path) {
+                entries.append(i)
+            }
+        }
+
+        let closure = TestReaches.closure(reach.files, entries)
+        var modules = Set<String>()
+        for (i, _) in closure {
+            modules.insert(reach.files[i].moduleName)
+        }
+
+        for change in changes {
+            if let i = index[change.path], let why = closure[i] {
+                return (path: change.path, how: why)
+            }
+
+            if let gone = change.goneModule, change.gone && modules.contains(gone) && AffectedTests.under(change.path, reach.code.directory) {
+                return (path: change.path, how: "it is gone from \(gone), which the code it names is in")
+            }
+        }
+
+        return none
+    }
+
+    /// Why 'reached' selects the reach's tests: every test, when it names
+    /// none.
+    static fn why(_ reach: ReachScope, _ path: String, _ how: String?) -> String {
+        let said = how == none ? "" : " (\(how!))"
+        if reach.named.isEmpty {
+            return "\(path) is an input of every test\(said)"
+        }
+
+        return "\(path) selects \(reach.named.joined(separator: ", "))\(said)"
+    }
+}

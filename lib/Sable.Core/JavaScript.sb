@@ -1,0 +1,150 @@
+module Sable.Core
+
+// The page's JavaScript, waited for by a program built for the browser
+// (docs/05 §5.2.16, docs/06 "Calling JavaScript"). A call of the page's is
+// opened in the runtime (runtime/page.c) with the wait list its task parks
+// in, and its handle given to the page, which settles it once, with text or
+// an error's message; the task goes on as the page next runs the program
+// (sable.mjs's 'run'). While a call is open, the executor goes back to the
+// page when no task can run, instead of waiting where the page could not
+// settle it.
+
+#if os(browser)
+
+/// What the page's JavaScript threw, or rejected a promise with, as
+/// `JavaScript.call` and `JavaScript.wait` give it: its message — an
+/// `Error`'s `message`, or the text of anything else.
+public struct JavaScriptError: Error {
+    /// The message.
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public fn description() -> String {
+        return message
+    }
+}
+
+/// The JavaScript of the page a program built for the browser runs in,
+/// waited for. An `@extern("js")` function is called and returns at once,
+/// with what C has; what the page finishes later, as a promise settles — a
+/// `fetch`, a timer, a user's answer — is waited for here, by a task that
+/// suspends while the others run, and, once no task can run, while the page
+/// does: the program's call returns to the page, and it goes on when the
+/// page has settled it (docs/06 "Calling JavaScript"). Text crosses both
+/// ways as itself, any of Unicode.
+public enum JavaScript {
+    /// Calls the page's function `function` with the texts, and waits for
+    /// the text of what it gives: what it returns, or what the promise it
+    /// returns resolves with. What it throws, or rejects the promise with,
+    /// is thrown. The function is named as `@extern("js")` names one: its
+    /// module and name, `"page.fetchText"`, or the name alone in `env`; the
+    /// loader looks for it in the imports the page gave (`load`'s
+    /// `imports`), and calls it with JavaScript strings.
+    ///
+    /// ```sable os(browser)
+    /// // The page: imports: { page: { greet: name => `hello, ${name}` } }
+    /// let greeting = try await JavaScript.call("page.greet", "Zoë")
+    /// assert(greeting == "hello, Zoë")
+    /// ```
+    public static async fn call(_ function: String, _ arguments: String...) throws(JavaScriptError) -> String {
+        var name: U8[>..] = []
+        name.append(utf8: function)
+        // Each argument, its byte count first (four bytes, the least first).
+        var packed: U8[>..] = []
+        for argument in arguments {
+            let count = argument.utf8Count
+            packed.append(U8.truncating(count))
+            packed.append(U8.truncating(count >> 8))
+            packed.append(U8.truncating(count >> 16))
+            packed.append(U8.truncating(count >> 24))
+            packed.append(utf8: argument)
+        }
+
+        return try await JavaScript.wait { handle in
+            name.withPointer { namePlace in
+                packed.withPointer { packedPlace in
+                    unsafe {
+                        callThePage(handle, namePlace, I32(name.count), packedPlace, I32(packed.count))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for the page to settle a call of its: `start` is given the
+    /// call's handle, an `I32`, to give the page with the work it starts —
+    /// through an `@extern("js")` function — and the page settles it once,
+    /// when the work is done, with `program.settle(handle, promise)` (or
+    /// `resolve` and `reject`). What it resolves with is the text this
+    /// gives; what it rejects with is thrown. The page may settle it before
+    /// `start` returns. A task waiting here is not woken by a cancellation:
+    /// the page's work is the page's to stop.
+    ///
+    /// ```sable os(browser)
+    /// // The page: imports: program => ({ page: {
+    /// //     later: handle => program.settle(handle, Promise.resolve("done")),
+    /// // } })
+    /// @extern("js", "page.later")
+    /// fn later(_ handle: I32)
+    ///
+    /// let text = try await JavaScript.wait { handle in later(handle) }
+    /// assert(text == "done")
+    /// ```
+    public static async fn wait(_ start: (I32) -> Void) throws(JavaScriptError) -> String {
+        let woken = WaitList()
+        let handle = openPageCall(woken.handle)
+        defer {
+            closePageCall(handle)
+        }
+
+        start(handle)
+        // Woken only by the page, between its calls into the program; the
+        // look first, for a call it settled before 'start' returned.
+        while pageCallState(handle) == JavaScript.waiting {
+            await woken.park()
+        }
+
+        let count = pageCallCount(handle)
+        var bytes: U8[>..] = []
+        if count > 0 {
+            unsafe {
+                bytes = pageCallText(handle).copied(count: Int(count))
+            }
+        }
+
+        let text = bytes.toString()
+        if pageCallState(handle) == JavaScript.rejected {
+            throw JavaScriptError(text)
+        }
+
+        return text
+    }
+
+    // A call's states, as the runtime's page.c numbers them.
+    static var waiting: I32 => 1
+    static var rejected: I32 => 3
+}
+
+// The runtime's (runtime/page.c), and the loader's (sable.mjs's 'sable.call').
+@extern("c", "sable_page_open")
+fn openPageCall(_ woken: Int) -> I32
+
+@extern("c", "sable_page_state")
+fn pageCallState(_ handle: I32) -> I32
+
+@extern("c", "sable_page_text")
+unsafe fn pageCallText(_ handle: I32) -> RawPtr<U8>
+
+@extern("c", "sable_page_count")
+fn pageCallCount(_ handle: I32) -> I32
+
+@extern("c", "sable_page_close")
+fn closePageCall(_ handle: I32)
+
+@extern("js", "sable.call")
+unsafe fn callThePage(_ handle: I32, _ name: RawPtr<U8>, _ nameCount: I32, _ arguments: RawPtr<U8>, _ argumentsCount: I32)
+
+#endif

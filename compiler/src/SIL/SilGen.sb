@@ -127,6 +127,10 @@ public final class SilGen {
     /// protocol serves every 'A | B' (SilGen.Templates.cs:259).
     public static let unionConformer: OpaqueType = OpaqueType("union")
 
+    /// What an existential's box holds, seen where only its metadata says
+    /// what it is: to be written out by its type's describer (#824).
+    public static let heldValue: OpaqueType = OpaqueType("held")
+
     let compilation: Compilation
     let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
     let silModule: SilModule = SilModule()
@@ -173,7 +177,7 @@ public final class SilGen {
     var onDemand: ((SourceFile) -> Bool)? = none
 
     /// The functions of 'onDemand''s files not reached yet, by name.
-    var deferred: Dictionary<String, (symbol: FunctionSymbol, syntax: SyntaxNode, model: SemanticModel, type: FunctionType)> = [:]
+    var deferred: Dictionary<String, (source: FunctionSource, type: FunctionType)> = [:]
 
     /// For compile-time evaluation's generator, the files the lowering that
     /// asked for it does not check ('bodyModel').
@@ -322,14 +326,17 @@ public final class SilGen {
     /// Whether each local function asked of 'captures' captures anything.
     var localCaptures: Dictionary<FunctionSymbol, Bool> = [:]
 
-    /// The bodies of the generic local functions declared so far, which
-    /// each call instantiates.
-    var localGenerics: Dictionary<FunctionSymbol, (body: BoundBlock, source: SourceLines, closure: ClosureInfo?)> = [:]
+    /// The generic local functions declared so far, each as the instance of
+    /// the function around it that declared it last has it: its name there,
+    /// its body, its context's captures, and that instance's type arguments,
+    /// which its instance compiled once has as they are.
+    var localGenerics: Dictionary<FunctionSymbol, LocalGeneric> = [:]
 
-    /// The context each instance of a generic local function that captures
-    /// is given, by the instance's name: what the instance of the function
-    /// around it that asked for it captured for it.
-    var localGenericClosures: Dictionary<String, ClosureInfo> = [:]
+    /// The generic local functions as they were where each instance of one
+    /// was asked for, by the instance's name: what its code calls, and the
+    /// context it is given, are those of the instance of the function around
+    /// it that asked for it, whichever was lowered since (#831).
+    var localGenericScopes: Dictionary<String, Dictionary<FunctionSymbol, LocalGeneric>> = [:]
 
     // ---- SilGen.NotLowered.cs ----------------------------------------------
 
@@ -404,6 +411,15 @@ public final class SilGen {
     /// type that conforms has a table for each.
     var castTargets: NamedTypeSymbol[>..] = []
 
+    /// Every type boxed in an existential so far, each once, in order: once
+    /// a value an existential holds is written out ('describesHeld'), each
+    /// has its describers, found by the metadata the box holds (#824).
+    var boxedToDescribe: (type: TypeSymbol, value: SilType, at: SyntaxNode)[>..] = []
+    var boxedToDescribeSeen: Set<SilType> = Set()
+
+    /// Whether a value an existential holds has been written out.
+    var describesHeld: Bool = false
+
     /// Whether code compiled once may write out a value of a type it made
     /// at run time (SilGen.partDescribers): the runtime then asks the
     /// registry for the type's Debug table (#719).
@@ -423,6 +439,10 @@ public final class SilGen {
 
     /// Each method's slot root, once asked (slotRoot).
     var slotRoots: Dictionary<FunctionSymbol, FunctionSymbol> = [:]
+
+    /// The methods generic over a 'some P' of their own whose slot cannot
+    /// hold them compiled once, said once each (S7006, overridableGeneric).
+    var refusedSlots: Set<FunctionSymbol> = Set()
 
     // ---- SilGen.Derive.cs --------------------------------------------------
 
@@ -490,6 +510,10 @@ public final class SilGen {
     /// The tables with an entry that traps ('trapWitness'), by their
     /// SilModule.witnessKey: the C#'s '_partial', keyed by reference.
     var partialTables: Set<String> = Set()
+
+    /// The tables a value was put in an existential with, by their
+    /// SilModule.witnessKey, whose witnesses that trap are reported (S7005).
+    var reportedTraps: Set<String> = Set()
 
     /// The conformances whose associated types' tables are made, and those
     /// whose associated types have describers and debug describers made.
@@ -1010,7 +1034,7 @@ public final class SilGen {
 
             for name in reached {
                 if let function = deferred.remove(name) {
-                    lowerBody(function.symbol, function.syntax, function.model, name, function.type, .empty)
+                    lowerBody(function.source.symbol, function.source.syntax, function.source.model, name, function.type, .empty)
                 }
             }
 
@@ -1031,8 +1055,11 @@ public final class SilGen {
             return uncheckedFiles?(tree) == true
         }
 
+        // A whole program's lowering lowers a library's file on demand
+        // (onDemand) only where it reaches its functions, whose bodies
+        // then read it (#703).
         guard let owner = unit else {
-            return false
+            return onDemand?(tree) == true
         }
 
         return !owner.owns(tree)
@@ -1477,16 +1504,21 @@ public final class SilGen {
                 continue
             }
 
-            let syntax = source.syntax
+            // One lowered when something reaches it, if ever: a library's
+            // declared from its interface has its file read only then (its
+            // syntax is only where a failure of its signature, which a
+            // library found to check has none of, would be reported).
+            let isEntry = entry.map({ $0 === symbol }) ?? false
+            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !SilGen.dispatchesFrom(symbol)
+            let syntax = later ? source.syntaxOr(compilation.syntaxTrees[0].root) : source.syntax
 
             guard let type = signatureOf(symbol, syntax, .empty) else {
                 continue
             }
 
-            var isEntry = false
-            if let start = entry, start === symbol {
-                isEntry = true
+            if isEntry {
                 silModule.entryPoint = name
+                silModule.outlivesMain = outlivesMain
             }
 
             // '@export': the name C calls it by.
@@ -1494,9 +1526,8 @@ public final class SilGen {
                 silModule.exports[name] = export
             }
 
-            // Lowered when something reaches it, if ever.
-            if let demanded = onDemand, demanded(model.tree), !isEntry, symbol.exportName == none, !SilGen.dispatchesFrom(symbol) {
-                deferred[name] = (symbol: symbol, syntax: syntax, model: model, type: type)
+            if later {
+                deferred[name] = (source: source, type: type)
                 continue
             }
 

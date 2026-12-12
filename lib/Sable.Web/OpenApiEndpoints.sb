@@ -1,0 +1,296 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Serialize.Yaml
+import Sable.Validation
+import Sable.Web.Server
+
+// What endpoints, groups and the types of handlers say of their operations
+// in OpenAPI documents (OpenApi.sb), and the endpoints that serve the
+// documents.
+
+extension FromRequest {
+    /// Nothing: a type that reads what a document has no word for (the
+    /// context, a service, the headers) says nothing of it.
+    public static fn describeRequest(_ operation: inout OpenApiOperation) { }
+}
+
+extension WebResult {
+    /// Nothing: the status and body are known only as it answers.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) { }
+}
+
+extension JsonBody {
+    /// A body of JSON of the type, required.
+    public static fn describeRequest(_ operation: inout OpenApiOperation) {
+        operation.accepts(T.self)
+    }
+
+    /// 200 with JSON of the type.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.produces(T.self)
+    }
+}
+
+extension Body {
+    /// A body of any bytes.
+    public static fn describeRequest(_ operation: inout OpenApiOperation) {
+        operation.accepts(contentType: "application/octet-stream", schema: none)
+    }
+}
+
+extension FormData {
+    /// A form, as multipart/form-data or application/x-www-form-urlencoded.
+    public static fn describeRequest(_ operation: inout OpenApiOperation) {
+        let form = object([member("type", text("object"))])
+        operation.accepts(contentType: "multipart/form-data", schema: form)
+        operation.accepts(contentType: "application/x-www-form-urlencoded", schema: form)
+    }
+}
+
+extension String {
+    /// 200 with text.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.produces(status: 200, contentType: "text/plain", schema: object([member("type", text("string"))]))
+    }
+}
+
+extension ProblemDetails {
+    /// A problem's details, of any status.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.producesProblem()
+    }
+}
+
+extension ActionResult {
+    /// 200 with the value.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.produces(T.self)
+    }
+}
+
+extension Results {
+    /// Each result's responses.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        A.describeResponses(&operation)
+        B.describeResponses(&operation)
+    }
+}
+
+extension Results3 {
+    /// Each result's responses.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        A.describeResponses(&operation)
+        B.describeResponses(&operation)
+        C.describeResponses(&operation)
+    }
+}
+
+extension ServerSentEvents {
+    /// 200 with a stream of events.
+    public static fn describeResponses(_ operation: inout OpenApiOperation) {
+        operation.produces(status: 200, contentType: "text/event-stream", schema: object([member("type", text("string"))]))
+    }
+}
+
+extension Endpoint {
+    /// With the closure, run over its operations as a document is made,
+    /// after what its handler's types say and those given before: ASP.NET
+    /// Core's `WithOpenApi`. It costs a request nothing.
+    @discardable
+    public fn withOpenApi(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) -> Endpoint {
+        settings.withLock { $0.openApi.append(OpenApiStep(body)) }
+        return self
+    }
+
+    /// Its operations summed up, in a document.
+    @discardable
+    public fn withSummary(_ summary: String) -> Endpoint {
+        return withOpenApi { operation in operation.summary = summary }
+    }
+
+    /// Its operations described, in a document.
+    @discardable
+    public fn withDescription(_ description: String) -> Endpoint {
+        return withOpenApi { operation in operation.description = description }
+    }
+
+    /// Its operations grouped under the tags, in a document.
+    @discardable
+    public fn withTags(_ tags: String[:]) -> Endpoint {
+        let all = tags.toArray()
+        return withOpenApi { operation in operation.tags.append(contentsOf: all) }
+    }
+
+    /// Its operations needing the security scheme of the name met, of the
+    /// scopes (`OpenApiOptions.addSecurityScheme`).
+    @discardable
+    public fn withSecurity(_ scheme: String, scopes: String[:] = []) -> Endpoint {
+        let requirement = OpenApiSecurityRequirement(scheme, scopes: scopes)
+        return withOpenApi { operation in operation.security.append(requirement) }
+    }
+
+    /// A response of the status, of JSON of the type.
+    @discardable
+    public fn produces<T: Serializable>(_ type: T.Type, status: Int = 200, contentType: String = "application/json") -> Endpoint {
+        return withOpenApi { operation in operation.produces(type, status: status, contentType: contentType) }
+    }
+
+    /// A response of the status and no body.
+    @discardable
+    public fn produces(status: Int) -> Endpoint {
+        return withOpenApi { operation in operation.produces(status: status) }
+    }
+
+    /// A problem's details as a response of the status; of any, without one.
+    @discardable
+    public fn producesProblem(status: Int? = none) -> Endpoint {
+        return withOpenApi { operation in operation.producesProblem(status: status) }
+    }
+
+    /// A body of the type read, in the media type.
+    @discardable
+    public fn accepts<T: Serializable>(_ type: T.Type, contentType: String = "application/json", isRequired: Bool = true) -> Endpoint {
+        return withOpenApi { operation in operation.accepts(type, contentType: contentType, isRequired: isRequired) }
+    }
+
+    /// Left out of documents.
+    @discardable
+    public fn excludeFromDescription() -> Endpoint {
+        return withOpenApi { operation in operation.isExcluded = true }
+    }
+
+    /// What its groups say of the operation, the outermost first, then
+    /// what it says.
+    fn describe(_ operation: inout OpenApiOperation) {
+        for group in groups.withLock({ $0 }) {
+            for step in group.withLock({ $0.openApi }) {
+                step.body(&operation)
+            }
+        }
+
+        for step in settings.withLock({ $0.openApi }) {
+            step.body(&operation)
+        }
+    }
+}
+
+extension RouteGroup {
+    /// With the closure, run over each of its endpoints' operations before
+    /// what they say.
+    @discardable
+    public fn withOpenApi(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) -> RouteGroup {
+        settings.withLock { $0.openApi.append(OpenApiStep(body)) }
+        return self
+    }
+
+    /// Its endpoints' operations grouped under the tags.
+    @discardable
+    public fn withTags(_ tags: String[:]) -> RouteGroup {
+        let all = tags.toArray()
+        return withOpenApi { operation in operation.tags.append(contentsOf: all) }
+    }
+
+    /// Its endpoints' operations needing the security scheme of the name met.
+    @discardable
+    public fn withSecurity(_ scheme: String, scopes: String[:] = []) -> RouteGroup {
+        let requirement = OpenApiSecurityRequirement(scheme, scopes: scopes)
+        return withOpenApi { operation in operation.security.append(requirement) }
+    }
+
+    /// Its endpoints left out of documents.
+    @discardable
+    public fn excludeFromDescription() -> RouteGroup {
+        return withOpenApi { operation in operation.isExcluded = true }
+    }
+}
+
+extension WebApplication {
+    /// The OpenAPI 3.1 document of its endpoints: `RouteError` if its
+    /// routes are not ones.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Order {
+    ///     var id: Int
+    ///     var note: String?
+    /// }
+    ///
+    /// let app = WebApplication()
+    /// app.get("/orders/{id:int}") { (id: RouteValue<Int>) in JsonBody(Order(id: id.value, note: none)) }.named("getOrder").produces(status: 404)
+    /// let document = try! app.openApiDocument()
+    /// assert(asText(field(document, "openapi")!) == "3.1.1")
+    /// let responses = field(field(field(field(document, "paths")!, "/orders/{id}")!, "get")!, "responses")!
+    /// assert(keysOf(responses) == ["200", "404"])
+    /// assert(keysOf(field(field(document, "components")!, "schemas")!) == ["Order"])
+    /// ```
+    public fn openApiDocument(_ options: OpenApiOptions = OpenApiOptions()) throws(RouteError) -> JsonValue {
+        return OpenApi.document(of: try routes().endpoints, options)
+    }
+
+    /// The endpoint of the pattern that answers GET with its OpenAPI
+    /// document: YAML if the pattern ends in ".yaml" or ".yml", else JSON.
+    /// It is left out of the document. ASP.NET Core's `MapOpenApi`.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.get("/ping") { () in "pong" }
+    /// app.mapOpenApi()
+    /// app.mapOpenApi("/openapi.yaml")
+    /// let json = await app.handle(HttpServerRequest(.get, "/openapi.json"))
+    /// assert(json.contentType == "application/json" && try! await json.body.text().hasPrefix(#"{"openapi":"3.1.1""#))
+    /// let yaml = await app.handle(HttpServerRequest(.get, "/openapi.yaml"))
+    /// assert(yaml.contentType == "application/yaml" && try! await yaml.body.text().hasPrefix("openapi: 3.1.1"))
+    /// ```
+    @discardable
+    public fn mapOpenApi(_ pattern: String = "/openapi.json", _ options: OpenApiOptions = OpenApiOptions()) -> Endpoint {
+        let yaml = pattern.hasSuffix(".yaml") || pattern.hasSuffix(".yml")
+        // The router of the request, not the application, whose endpoints
+        // would then hold it.
+        return get(pattern) { (context: RequestContext) in
+            let document = OpenApi.document(of: context.item("Sable.Web.Router", as: Router.self)!.endpoints, options)
+            if yaml {
+                return HttpResponse(.ok, body: HttpBody(text: try Yaml.print(OpenApi.yaml(document)), contentType: "application/yaml"))
+            }
+
+            return HttpResponse(.ok, body: HttpBody(bytes: render(document).utf8Bytes(), contentType: "application/json"))
+        }.excludeFromDescription()
+    }
+}
+
+extension OpenApi {
+    /// The JSON as YAML: a number that is an integer written as one.
+    static fn yaml(_ value: JsonValue) -> YamlNode {
+        return match value {
+            case .Null            => YamlNode.null()
+            case .Bool(let value) => YamlNode.bool(value)
+            case .Number(let value) => {
+                if value == value.rounded() && value < 9007199254740992.0 && value > -9007199254740992.0 {
+                    return YamlNode.int(Int(value))
+                }
+
+                return YamlNode.float(value)
+            }
+            case .Text(let value) => YamlNode.string(value)
+            case .Array(let items) => {
+                var all: YamlNode[>..] = []
+                for item in items {
+                    all.append(OpenApi.yaml(item))
+                }
+
+                return YamlNode.sequence(all)
+            }
+            case .Object(let members) => {
+                var entries: YamlEntry[>..] = []
+                for m in members {
+                    entries.append(YamlEntry(YamlNode.string(m.key), OpenApi.yaml(m.value)))
+                }
+
+                return YamlNode.mapping(entries)
+            }
+            default => YamlNode.null()
+        }
+    }
+}

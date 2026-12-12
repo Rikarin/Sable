@@ -1,0 +1,209 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A recipient of a COSE_Encrypt or a COSE_Mac (RFC 9052 §5.1): its own
+/// headers, and how it has the content key — it is the recipient's own
+/// secret key ("direct", -6), wrapped with it by AES key wrap (A128KW,
+/// A192KW, A256KW: -3, -4, -5), or encrypted with its RSA key by
+/// RSAES-OAEP (RFC 8230: -40, -41, -42). A recipient that has recipients
+/// of its own is not read, nor one that agrees on a key (ECDH, HKDF)
+/// used.
+///
+/// ```sable
+/// let key = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 16)), keyId: [7])
+/// let content = try! CoseEncrypt.encrypt([1, 2, 3], for: [(key, .A128Kw)], algorithm: .A256Gcm)
+/// let recipient = content.recipients[0]
+/// assert(recipient.unprotectedHeader.algorithm == .A128Kw && recipient.keyId! == [7])
+/// assert(recipient.encryptedKey.count == 40)
+/// ```
+public struct CoseRecipient {
+    /// The header that is authenticated.
+    public let protectedHeader: CoseHeader
+
+    /// The header that is not.
+    public let unprotectedHeader: CoseHeader
+
+    /// The content key wrapped; empty of "direct".
+    public let encryptedKey: U8[>..]
+
+    let encodedProtected: U8[>..]
+
+    /// 'kid' (4) of either header.
+    public var keyId: U8[>..]? => protectedHeader.keyId ?? unprotectedHeader.keyId
+
+    init(reading value: CborValue) throws(JoseError) {
+        let what = "a COSE recipient"
+        if case .Array(let items) = value {
+            if items.count == 4 {
+                throw .Unsupported(reason: "a COSE recipient of recipients")
+            }
+        }
+
+        let (encoded, protectedHeader, unprotectedHeader, rest) = try CoseMessage.layer(value, count: 3, what)
+        guard case .Bytes(let encryptedKey) = rest[0] else {
+            throw .Malformed(reason: "the encrypted key of a COSE recipient is not bytes")
+        }
+
+        self.encodedProtected = encoded
+        self.protectedHeader = protectedHeader
+        self.unprotectedHeader = unprotectedHeader
+        self.encryptedKey = encryptedKey
+    }
+
+    init(unprotectedHeader: CoseHeader, encryptedKey: U8[>..]) {
+        self.encodedProtected = []
+        self.protectedHeader = CoseHeader()
+        self.unprotectedHeader = unprotectedHeader
+        self.encryptedKey = encryptedKey
+    }
+
+    var value: CborValue => .Array(items: [.Bytes(value: encodedProtected), unprotectedHeader.value, .Bytes(value: encryptedKey)])
+
+    /// The content key, had with the key by an algorithm of those allowed,
+    /// for the content's algorithm.
+    fn contentKey(with key: CoseKey, algorithms: CoseAlgorithm[:], for content: CoseAlgorithm) throws(JoseError) -> SymmetricKey {
+        let algorithm = try CoseMessage.algorithm(protectedHeader, unprotectedHeader, "a COSE recipient")
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
+        }
+
+        if !algorithm.isRecipient {
+            throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) is not a recipient's")
+        }
+
+        try CoseMessage.check(key, algorithm, content: content)
+        if let padding = algorithm.rsaPadding {
+            guard case .Private(.Rsa(let mine)) = key.material else {
+                throw .UnsuitableKey(reason: "COSE algorithm \(algorithm.identifier) takes an RSA private key")
+            }
+
+            try CoseRecipient.checkRsa(mine.publicKey, algorithm)
+            guard let bytes = try? mine.decrypt(encryptedKey, padding: padding) else {
+                throw .DecryptionFailed
+            }
+
+            return SymmetricKey(bytes)
+        }
+
+        let secret = try CoseMessage.secret(key, algorithm)
+        if algorithm == .Direct {
+            if !encryptedKey.isEmpty {
+                throw .Malformed(reason: "a COSE recipient by 'direct' with an encrypted key")
+            }
+
+            return secret
+        }
+
+        try algorithm.checkKey(secret)
+        guard let unwrapped = try? AesKeyWrap(key: secret).unwrap(encryptedKey) else {
+            throw .DecryptionFailed
+        }
+
+        return unwrapped
+    }
+
+    /// A content key for the algorithm and the recipients that have it:
+    /// the key of the one recipient "direct", else a random key wrapped for
+    /// each.
+    static fn contentKey(for keys: (CoseKey, CoseAlgorithm)[:], _ content: CoseAlgorithm) throws(JoseError) -> (SymmetricKey, CoseRecipient[>..]) {
+        if keys.isEmpty {
+            throw .Malformed(reason: "a COSE message without recipients")
+        }
+
+        var recipients: CoseRecipient[>..] = []
+        var made: SymmetricKey? = none
+        for (key, algorithm) in keys {
+            if !algorithm.isRecipient {
+                throw .Unsupported(reason: "COSE algorithm \(algorithm.identifier) is not a recipient's")
+            }
+
+            try CoseMessage.check(key, algorithm, content: content)
+            let header = CoseHeader(algorithm: algorithm, keyId: key.keyId)
+            if made == none && algorithm != .Direct {
+                made = SymmetricKey.random(byteCount: content.keyByteCount)
+            }
+
+            if let padding = algorithm.rsaPadding {
+                var theirs: RsaPublicKey? = none
+                if case .Private(.Rsa(let own)) = key.material {
+                    theirs = own.publicKey
+                } else if case .Public(.Rsa(let own)) = key.material {
+                    theirs = own
+                }
+
+                guard let rsa = theirs else {
+                    throw .UnsuitableKey(reason: "COSE algorithm \(algorithm.identifier) takes an RSA key")
+                }
+
+                try CoseRecipient.checkRsa(rsa, algorithm)
+                do {
+                    recipients.append(CoseRecipient(unprotectedHeader: header, encryptedKey: try rsa.encrypt(made!.bytes(), padding: padding)))
+                } catch {
+                    throw .UnsuitableKey(reason: error.description())
+                }
+
+                continue
+            }
+
+            let secret = try CoseMessage.secret(key, algorithm)
+            if algorithm == .Direct {
+                if keys.count != 1 {
+                    throw .Malformed(reason: "a COSE recipient by 'direct' among others")
+                }
+
+                return (secret, [CoseRecipient(unprotectedHeader: header, encryptedKey: [])])
+            }
+
+            try algorithm.checkKey(secret)
+            do {
+                recipients.append(CoseRecipient(unprotectedHeader: header, encryptedKey: try AesKeyWrap(key: secret).wrap(made!)))
+            } catch {
+                throw .Unsupported(reason: error.description())
+            }
+        }
+
+        return (made!, recipients)
+    }
+
+    /// RFC 8230 §6.1: 2048 bits, at least.
+    static fn checkRsa(_ key: RsaPublicKey, _ algorithm: CoseAlgorithm) throws(JoseError) {
+        if key.bitCount < 2048 {
+            throw .UnsuitableKey(reason: "an RSA key of \(key.bitCount) bits for COSE algorithm \(algorithm.identifier), which takes 2048 at least")
+        }
+    }
+
+    /// The recipients of an array.
+    static fn all(_ value: CborValue, _ what: String) throws(JoseError) -> CoseRecipient[>..] {
+        var recipients: CoseRecipient[>..] = []
+        for item in try CoseMessage.items(value, "the recipients of \(what)") {
+            recipients.append(try CoseRecipient(reading: item))
+        }
+
+        return recipients
+    }
+
+    /// The content key of the first recipient the key is for: of its id,
+    /// if both say one, by an algorithm of those allowed.
+    static fn open<T>(_ recipients: CoseRecipient[:], with key: CoseKey, algorithms: CoseAlgorithm[:], for content: CoseAlgorithm, _ what: String, _ body: (SymmetricKey) throws(JoseError) -> T) throws(JoseError) -> T {
+        var refused: JoseError? = none
+        for recipient in recipients {
+            if let id = key.keyId, let theirs = recipient.keyId {
+                if id != theirs {
+                    continue
+                }
+            }
+
+            do {
+                return try body(try recipient.contentKey(with: key, algorithms: algorithms, for: content))
+            } catch {
+                if error == .DecryptionFailed || error == .InvalidSignature || refused == none {
+                    refused = error
+                }
+            }
+        }
+
+        throw refused ?? .UnsuitableKey(reason: "\(what) has no recipient of the key's id")
+    }
+}

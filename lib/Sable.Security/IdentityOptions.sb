@@ -1,0 +1,187 @@
+module Sable.Security
+
+import Sable.Time
+
+/// What a `UserManager` holds its users to: ASP.NET Core Identity's
+/// `IdentityOptions`.
+///
+/// ```sable
+/// let options = IdentityOptions(lockout: .after(3, for: Duration.minutes(15)), requireConfirmedEmail: true)
+/// assert(options.lockout.maximumFailedAttempts == 3 && options.passwords.minimumLength == 8)
+/// ```
+public struct IdentityOptions: Sendable {
+    /// What a password must be.
+    public var passwords: PasswordPolicy
+
+    /// When failing to sign in locks a user out, and for how long.
+    public var lockout: Lockout
+
+    /// Whether a user must have confirmed the address to sign in.
+    public var requireConfirmedEmail: Bool
+
+    /// The characters a user name may have; any, if none.
+    public var userNameCharacters: String?
+
+    /// How long a token (`UserManager.token(for:purpose:)`) is good for.
+    public var tokenLifetime: Duration
+
+    /// How long, after the password, a second factor may be given.
+    public var twoFactorLifetime: Duration
+
+    /// The site passkeys are registered with; none, for no passkeys.
+    public var relyingParty: RelyingParty?
+
+    /// The options, each the default unless told: passwords of 8 to 128
+    /// characters, a lockout of five minutes after five failures, .NET's
+    /// characters of a user name, tokens good for a day and five minutes
+    /// for a second factor; no passkeys.
+    public init(
+        passwords: PasswordPolicy = PasswordPolicy(),
+        lockout: Lockout = .after(5, for: Duration.minutes(5)),
+        requireConfirmedEmail: Bool = false,
+        userNameCharacters: String? = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._@+",
+        tokenLifetime: Duration = Duration.days(1),
+        twoFactorLifetime: Duration = Duration.minutes(5),
+        relyingParty: RelyingParty? = none
+    ) {
+        self.passwords = passwords
+        self.lockout = lockout
+        self.requireConfirmedEmail = requireConfirmedEmail
+        self.userNameCharacters = userNameCharacters
+        self.tokenLifetime = tokenLifetime
+        self.twoFactorLifetime = twoFactorLifetime
+        self.relyingParty = relyingParty
+    }
+}
+
+/// What a password must be, as NIST SP 800-63B has it: long enough, not
+/// too long to hash, and not one the policy's check refuses (one known to
+/// be breached, or common); no rules of what characters it must have.
+///
+/// ```sable
+/// let policy = PasswordPolicy(minimumLength: 12) { password in
+///     password == "correct horse battery staple" ? "the password is too well known" : none
+/// }
+/// assert(await policy.problem("short") == .PasswordTooShort(minimum: 12))
+/// assert(await policy.problem("correct horse battery staple") == .PasswordRejected(reason: "the password is too well known"))
+/// assert(await policy.problem("purple monkey dishwasher") == none)
+/// ```
+public struct PasswordPolicy: Sendable {
+    /// The fewest characters a password has.
+    public let minimumLength: Int
+
+    /// The most characters a password has: a bound on the work of hashing.
+    public let maximumLength: Int
+
+    let check: PasswordCheck?
+
+    /// A policy of the lengths alone.
+    public init(minimumLength: Int = 8, maximumLength: Int = 128) {
+        self.minimumLength = minimumLength
+        self.maximumLength = maximumLength
+        check = none
+    }
+
+    /// A policy of the lengths, and of the check, which says why it
+    /// refuses a password, or none: one that asks a list of breached
+    /// passwords, say.
+    public init(minimumLength: Int = 8, maximumLength: Int = 128, check: @escaping @Sendable async (String) -> String?) {
+        self.minimumLength = minimumLength
+        self.maximumLength = maximumLength
+        self.check = PasswordCheck(check)
+    }
+
+    /// What is wrong with the password, if anything.
+    public fn problem(_ password: String) async -> IdentityError? {
+        let length = password.count
+        if length < minimumLength {
+            return .PasswordTooShort(minimum: minimumLength)
+        }
+
+        if length > maximumLength {
+            return .PasswordTooLong(maximum: maximumLength)
+        }
+
+        if let check = check {
+            if let reason = await check.body(password) {
+                return .PasswordRejected(reason: reason)
+            }
+        }
+
+        return none
+    }
+}
+
+// A password policy's check, kept as an object's so that the policy is
+// Sendable.
+@immutable
+final class PasswordCheck: Sendable {
+    let body: async (String) -> String?
+
+    init(_ body: @escaping @Sendable async (String) -> String?) {
+        self.body = body
+    }
+}
+
+/// When failing to sign in locks a user out, and for how long: ASP.NET Core
+/// Identity's `LockoutOptions`. Each password or second factor that is
+/// wrong counts; the user is locked out at the last, and the count begins
+/// again. Signing in resets it.
+///
+/// ```sable
+/// let lockout = Lockout.after(5, for: Duration.minutes(15))
+/// assert(lockout.maximumFailedAttempts == 5 && lockout.duration == Duration.minutes(15))
+/// assert(!Lockout.disabled.enabledForNewUsers)
+/// ```
+public struct Lockout: Sendable {
+    /// How many failures in a row lock a user out.
+    public let maximumFailedAttempts: Int
+
+    /// For how long.
+    public let duration: Duration
+
+    /// Whether a new user can be locked out (`User.lockoutEnabled`).
+    public let enabledForNewUsers: Bool
+
+    /// A lockout of so long after so many failures.
+    public static fn after(_ attempts: Int, for duration: Duration) -> Lockout {
+        return Lockout { maximumFailedAttempts: attempts, duration: duration, enabledForNewUsers: true }
+    }
+
+    /// None: a new user is never locked out.
+    public static var disabled: Lockout => Lockout { maximumFailedAttempts: Int.max, duration: Duration.zero, enabledForNewUsers: false }
+}
+
+/// How signing in went: ASP.NET Core Identity's `SignInResult`.
+///
+/// ```sable
+/// let result = SignInResult.LockedOut(until: UtcDateTime.unixEpoch)
+/// assert(!result.succeeded && result.principal == none)
+/// ```
+@derive(Equatable, Debug)
+public union SignInResult: Sendable {
+    /// Signed in: the user, as it is now, and the principal made of them.
+    Success(user: User, principal: Principal)
+
+    /// The password was right; a second factor is to be given, with the
+    /// challenge, to `UserManager.signIn(challenge:code:)`.
+    RequiresTwoFactor(challenge: String)
+
+    /// The user is locked out until then.
+    LockedOut(until: UtcDateTime)
+
+    /// The user may not sign in yet: the text says why.
+    NotAllowed(reason: String)
+
+    /// No such user, or not the password or code.
+    Failed
+
+    /// Whether the user signed in.
+    public var succeeded: Bool => principal != none
+
+    /// The principal of the user who signed in.
+    public var principal: Principal? => match self {
+        case .Success(_, let principal) => principal
+        case _                          => none
+    }
+}

@@ -82,6 +82,7 @@ class Case:
         self.text = text              # for 'files:', the text it runs on
         self.repository_file = repository_file  # ...and the repository file that is, if one
         self.file_name = name         # for 'files:', the name without its case's
+        self.unreadable = None        # for 'files:', why the file could not be read
 
     @property
     def id(self):
@@ -229,13 +230,21 @@ def files_cases(test, case, prefix=""):
     matched = {p for p in matched if not any(fnmatch.fnmatchcase(p, x[1:]) for x in patterns if x.startswith("!"))}
     cases = []
     for path in sorted(matched):
+        try:
+            text = read_text(os.path.join(ROOT, path))
+        except (UnicodeDecodeError, OSError) as e:
+            # A file that is not UTF-8 fails its own case, not the whole run.
+            bad = Case(test, path, d, [], text="", repository_file=path)
+            bad.unreadable = f"{path} is not a UTF-8 text file: {e}"
+            cases.append(bad)
+            continue
         if path.endswith(".md"):
-            for n, block in enumerate(markdown_blocks(read_text(os.path.join(ROOT, path)))):
+            for n, block in enumerate(markdown_blocks(text)):
                 cases.append(Case(test, f"{path}#{n}", d, [], text=block))
         else:
-            cases.append(Case(test, path, d, [], text=read_text(os.path.join(ROOT, path)), repository_file=path))
+            cases.append(Case(test, path, d, [], text=text, repository_file=path))
     cuts = int(d.get("cuts") or 0)
-    for each in list(cases):
+    for each in [c for c in cases if c.unreadable is None]:
         # As an editor sees the file being typed: its text cut short.
         for k in range(1, cuts):
             at = len(each.text) * k // cuts
@@ -283,7 +292,7 @@ def units(cases):
     for case in cases:
         d = case.directives
         size = int(d.get("batch") or 0)
-        if size and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
+        if size and case.unreadable is None and (case.text is not None or len(case.files) == 1) and "stdin" not in d:
             alike = tuple(sorted((k, tuple(v) if isinstance(v, list) else v) for k, v in d.items()))
             group = batches.setdefault((case.test, alike), [[]])
             length = len(case_path(case)) + 3  # with its quotes and a space
@@ -302,6 +311,8 @@ def units(cases):
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
+    if first.unreadable is not None:
+        return [Result(first, failure=first.unreadable)]
     if "skip" in d:
         return [Result(c, skipped=d["skip"] or "skipped") for c in unit]
     lacking = missing(d.get("requires", []))
@@ -2091,8 +2102,13 @@ def write_expected(test, several, sections, order):
 
 def diff(expected, actual):
     import difflib
-    lines = difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2)
-    return "\n".join("    " + line for line in list(lines)[2:60])
+    lines = list(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "expected", "actual", lineterm="", n=2))[2:]
+    if len(lines) > 58:
+        # Its end too: a hunk's '+' lines follow all its '-' lines, so a
+        # run cut short ('fatal error: out of memory' where a dump was)
+        # would show only the dump it did not make.
+        lines = lines[:40] + [f"... {len(lines) - 58} lines left out ..."] + lines[-18:]
+    return "\n".join("    " + line for line in lines)
 
 
 # ---------------------------------------------------------------------------
@@ -2180,8 +2196,20 @@ def default_sable():
     return sable_executable.sable("Debug", missing_ok=True)
 
 
+def same_temporary_directory():
+    """The temporary directory the runner makes its cases' in, the one the
+    programs it runs use too: Python passes over a TMPDIR, TEMP or TMP that
+    names no directory, where a `sable` it runs would fail to make one
+    (#840)."""
+    temp = tempfile.gettempdir()
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        if name in os.environ and not os.path.isdir(os.environ[name]):
+            os.environ[name] = temp
+
+
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    same_temporary_directory()
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
     times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
     i = 0

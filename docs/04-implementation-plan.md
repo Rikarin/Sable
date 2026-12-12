@@ -811,17 +811,33 @@ but a local slot, put inside another value, captured, held weakly, or
 passed to a parameter that escapes or to a callee not known here; which
 parameters escape is a per-function summary computed for the module to a
 fixed point. An optional holding it is followed as it is, and so is an
-object made here that it is stored in, of a class with no deinit (#710):
-the object, and what is loaded from its fields, go where the value goes,
-and the object may not be handed to a call or a builtin, which could take
-the value out, nor be stored in another such object, so that none can come
-round to hold itself. `SABLE_PROMOTE_TRACE=1` writes each allocation left
-on the heap and the first reason it escapes. A class's allocating initialiser is made where it is called,
+object made here that it is stored in (#710): the object, and what is
+loaded from its fields, go where the value goes, and the object may not
+be handed to a call or a builtin, which could take the value out. It may
+be stored in another such object in turn, a chain followed link by link;
+one reached twice as a container, where the chain comes round or two of
+its links meet, escapes, so that none can hold itself. Its class has no
+deinit, or one, of a class with no superclass, that does nothing with
+`self` but read fields of a trivial type: a deinit that reads a reference
+could hand it on. A `Task`'s, whose object outlives the frame anyway, is
+not followed, and what it holds stays on the heap. The runtime's joining of strings and making of one
+from bytes read an array and keep it not. A slice made an array again
+(`toArray()`) is followed as a view only where the runtime reads it so and
+lets it go (`joined(separator:)`): one kept or changed would be, of the
+whole of an array in the frame, its header retained and released for as
+long as it is kept, more than the allocation saved. `SABLE_PROMOTE_TRACE=1` writes each allocation left
+on the heap and the first reason it escapes; one stored in a field of
+another object, why that object is not followed (not made here, a deinit,
+a second link of a chain). A class's allocating initialiser is made where it is called,
 so the caller owns the allocation; then `alloc_ref [stack]`,
 `inline_new_stack` and `array_literal_stack` put what does not escape in
 the frame. An empty array appended to or given room where it is kept is
 made there as a literal of no elements: its header in the frame, its
-elements on the heap once it grows past the room it was given. A number's
+elements on the heap once it grows past the room it was given. Not one
+joined or made a string of where nothing may have been appended yet (room
+given is not enough, as it may be none): an empty array of the heap is no buffer, which costs
+nothing to retain, and one of the frame a header retained, released and
+let go of for nothing. A number's
 text (`string_from_Int` and the like, an integer of up to 64 bits or any
 float) is written into the frame as `string_from_frame_Int`: a string's header
 and 32 bytes, more than any of them needs. Made in a loop, it is promoted when it is gone before the loop
@@ -1059,6 +1075,28 @@ after them (`ReuseMemory.isTakenApart`), the copies of the box's fields
 taken where it is unique. A depth-8 tree bumped 10 times (`reuse-tests`)
 allocates 255 objects rather than 2,805, and retains none rather than
 2,540.
+
+A release that ends its block, before a branch, is moved into each block
+the branch leads to where one of them makes an object of its size class
+(`ReuseAcrossBranches`): `held = none` before `if wide { return Point(x,
+x * 2) } return Point(x, x)` is then paired in each arm, and in an arm that
+makes nothing, or calls first, is a release as before. Only past what
+makes values (literals, arithmetic, comparisons, aggregates), into blocks
+reached from its own alone, up to four branches on, and where the move
+cannot be seen, as for the moves above; the memory is still kept from the
+release to the allocation with no call between, so peak memory is bounded
+as in a block.
+
+The open questions of #637: "same size" is decided as the program is
+compiled, from the object's layout (`ReuseMemory.sizeClass`, which mirrors
+memory.c's `small_class`), and a class whose size only its metadata knows
+is not paired; the runtime checks the class again as it releases.
+`PromoteToStack` runs first and wins: an object it puts in the frame is
+never paired as an allocation, and the release of one is a release, as
+`sable_release_reuse` keeps only a block whose flags are its size class's
+alone (not `SABLE_STACK`). binary-trees cannot use frame-limited reuse at
+all — its trees are made in `build` and let go of in `run`'s loop — so its
+allocations stay as they are; reuse across frames would be its own change.
 
 ### 3.8 Exit criteria
 
@@ -1560,7 +1598,11 @@ extension, generic over its parameters and holding the array it extends;
 inside, `self` is that array, and looking a member up on an array matches it
 against each extension's array and substitutes what it finds, constraints
 checked (`Compilation.ArrayExtensions.cs`). So a member is an ordinary
-generic, monomorphised per element type. `lib/Sable.Core/Array.sb` declares
+generic, monomorphised per element type. An extension of `T[..]` is generic
+over the capacity too, a value parameter no one writes (`$capacity`), which
+matching gives from the array (`Int[..8]`'s 8, or a generic type's `N` of
+`T[..N]`): its members are compiled for each capacity, `self` the inline
+array where it is, by pointer, copied nowhere (#822). `lib/Sable.Core/Array.sb` declares
 `count`, `slice`, `append`, `removeLast` and `clear` as `@builtin`s —
 `mutating` ones pass the array where it is, and an array builtin's
 declaration is checked as if its element were `Int`, as the array builtins

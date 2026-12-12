@@ -148,9 +148,11 @@ extension Binder {
 
     fn bindBraceClosure(_ syntax: BraceClosureExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         let header = syntax.header
+        // A list written after the '{', which S1015 reports, is bound as if
+        // where it goes, so that what it captures is not reported again.
         return bindClosure(
             ExpressionSyntax.cast(syntax.node)!,
-            syntax.captureList,
+            syntax.captureList ?? header?.captureList,
             header?.parameters ?? SeparatedSyntaxList(none),
             header?.asyncKeyword != none,
             header?.throwsSpec,
@@ -236,6 +238,13 @@ extension Binder {
             var parameterType: TypeSymbol = ErrorTypeSymbol.instance
             if let annotation = parameterSyntax.type {
                 parameterType = sub(compilation.typeBinder.bindType(annotation, symbol, scope))
+
+                // A closure is no generic function: nothing could choose
+                // what a 'some P' of its parameters stands for.
+                if let loose = TypeBinder.someParameterIn(parameterType) {
+                    error(.ERR_SomeNotAParameter, annotation.node.span, "a closure's parameter cannot be of '\(loose.toDisplayString())', a type no call can choose: write 'any \(loose.constraint.toDisplayString())', or make it a function with a type parameter '<T: \(loose.constraint.toDisplayString())>'")
+                    parameterType = ErrorTypeSymbol.instance
+                }
             } else if let wanted = expected, i < wanted.parameterTypes.count, !isOpen(wanted.parameterTypes[i]) {
                 parameterType = wanted.parameterTypes[i]
             } else {
@@ -274,7 +283,8 @@ extension Binder {
         symbol.returnTypeResolver = { provisional }
 
         let outerNarrowing = enterNestedBody()
-        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures)
+        let wrapsInferred = inferring && expected?.returnType is OptionalTypeSymbol
+        let bound = bindClosureBody(symbol, body, provisional, inferring: inferring, captures: captures, wrapsInferred: wrapsInferred)
         exitNestedBody(outerNarrowing)
 
         var types: TypeSymbol[>..] = []
@@ -315,10 +325,11 @@ extension Binder {
     }
 
     /// Binds a closure's body with its parameters in scope.
-    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[>..], tryAndAwait: Bool = false) -> BoundBlock {
+    fn bindClosureBody(_ symbol: FunctionSymbol, _ body: SyntaxNode, _ given: TypeSymbol, inferring: Bool, captures: BoundCapture[>..], tryAndAwait: Bool = false, wrapsInferred: Bool = false) -> BoundBlock {
         let savedSymbol = containingSymbol
         let savedReturn = returnType
         let savedInferring = inferringReturn
+        let savedOptional = inferringOptional
         let savedLoopDepth = loopDepth
         let savedSwitchCases = switchCases
         let savedOpen = openTypeParameters
@@ -330,6 +341,7 @@ extension Binder {
         containingSymbol = symbol
         returnType = given
         inferringReturn = inferring
+        inferringOptional = wrapsInferred
         let savedGenerator = (generator, notGenerator, deferDepth)
         generator = none
         notGenerator = none
@@ -390,9 +402,7 @@ extension Binder {
         if BraceClosureExpressionSyntax.cast(body) == none, let expression = ExpressionSyntax.cast(body) {
             var value = bindExpression(expression, expectedType: inferring ? none : returnType)
             if inferring {
-                value = asValue(value)
-                returnType = value.type.equals(core.never) ? core.void : value.type
-                inferringReturn = false
+                value = inferredResult(value, body)
             } else if !returnType.equals(core.void) {
                 value = convert(value, returnType, body)
             }
@@ -434,9 +444,31 @@ extension Binder {
         notGenerator = savedGenerator.1
         deferDepth = savedGenerator.2
         inferringReturn = savedInferring
+        inferringOptional = savedOptional
         returnType = savedReturn
         containingSymbol = savedSymbol
         return bound
+    }
+
+    /// The first value a closure whose result is not written gives: its type
+    /// is the result's, or, where the context wants an optional of a type it
+    /// leaves open ('inferringOptional'), that type's optional, the value
+    /// wrapped. A 'Never' that is the closure's whole body says it returns
+    /// nothing.
+    fn inferredResult(_ value: BoundExpression, _ syntax: SyntaxNode, neverIsVoid: Bool = true) -> BoundExpression {
+        inferringReturn = false
+        if neverIsVoid && value.type.equals(core.never) {
+            returnType = core.void
+            return value
+        }
+
+        returnType = value.type
+        if inferringOptional && !(value.type is OptionalTypeSymbol) && !value.type.equals(core.void) && !TypeSubstitution.containsError(value.type) {
+            returnType = OptionalTypeSymbol(value.type)
+            return convert(value, returnType, syntax)
+        }
+
+        return value
     }
 
     /// A brace closure's statements, in the closure's own scope.
@@ -450,9 +482,7 @@ extension Binder {
             MatchExpressionSyntax.cast(only.expression.node) == none && AssignmentExpressionSyntax.cast(only.expression.node) == none {
             var value = bindExpression(only.expression, expectedType: inferring ? none : returnType)
             if inferring {
-                value = asValue(value)
-                returnType = value.type.equals(core.never) ? core.void : value.type
-                inferringReturn = false
+                value = inferredResult(value, only.expression.node)
             } else if !returnType.equals(core.void) {
                 value = convert(value, returnType, only.expression.node)
             }
@@ -756,6 +786,37 @@ extension Binder {
         return true
     }
 
+    /// What to add to the error that a value cannot be used so, where the
+    /// value is a function named without being called: 'fallback + 1' most
+    /// likely means 'fallback(…) + 1' (#814).
+    static fn namedFunctionHint(_ operands: BoundExpression[>..]) -> String {
+        for operand in operands {
+            if let reference = operand as? BoundFunctionReference, !reference.function.name.isEmpty,
+                IdentifierNameSyntax.cast(reference.syntax) != none || MemberAccessExpressionSyntax.cast(reference.syntax) != none || GenericNameSyntax.cast(reference.syntax) != none,
+                !Binder.inKeyPath(reference.syntax) {
+                let name = reference.function.name
+                return "; '\(name)' is a function: call it, as '\(name)(…)', or give it where a closure of its type is wanted"
+            }
+        }
+
+        return ""
+    }
+
+    /// Whether a node is a component of a key path, '\.shout', which names
+    /// members and never calls one.
+    static fn inKeyPath(_ node: SyntaxNode) -> Bool {
+        var at = Compilation.syntaxParent(node)
+        while let parent = at, ArgumentSyntax.cast(parent) == none {
+            if KeyPathExpressionSyntax.cast(parent) != none {
+                return true
+            }
+
+            at = Compilation.syntaxParent(parent)
+        }
+
+        return false
+    }
+
     /// Turns a named function into a value of function type.
     ///
     /// A bare name that resolves to functions is a group until something
@@ -782,7 +843,7 @@ extension Binder {
                     continue
                 }
 
-                let type = Binder.apply(candidate.functionType, inferred)
+                let type = Binder.ownFunctionType(candidate, inferred)
                 guard let kind = conversions.classify(type, wanted, false), Conversions.cost(kind) < cheapest else {
                     continue
                 }
@@ -796,11 +857,11 @@ extension Binder {
             chosen = only
 
             // Nothing says what a generic function's own type parameters are.
-            if !only.typeParameters.isEmpty {
+            if let first = only.ownTypeParameters.first {
                 error(
                     .ERR_CannotInferTypeArgument,
                     group.syntax.span,
-                    "cannot infer '\(only.typeParameters[0].name)' of '\(only.name)' taken as a value; say which function type is wanted, as in 'let f: (Int) -> Int = ...'"
+                    "cannot infer '\(first.name)' of '\(only.name)' taken as a value; say which function type is wanted, as in 'let f: (Int) -> Int = ...'"
                 )
                 return BoundError(group.syntax)
             }
@@ -842,7 +903,7 @@ extension Binder {
             return called
         }
 
-        let reference = BoundFunctionReference(group.syntax, Binder.apply(function.functionType, substitution), group.receiver, function)
+        let reference = BoundFunctionReference(group.syntax, Binder.ownFunctionType(function, substitution), group.receiver, function)
         reference.substitution = substitution
         return reference
     }
@@ -1061,26 +1122,51 @@ extension Binder {
     /// value of the function type wanted, added to what the group already
     /// knows (its receiver's type arguments); none when the type cannot
     /// settle them all, or settles one to a type its constraints refuse.
+    /// A 'some P' parameter's is settled as a declared one is: 'let f: (S)
+    /// -> String = one' for 'fn one(_ x: some P)' as for '<T: P>(_ x: T)'.
     fn inferFromFunctionType(_ candidate: FunctionSymbol, _ known: TypeSubstitution, _ wanted: FunctionTypeSymbol) -> TypeSubstitution? {
-        if candidate.typeParameters.isEmpty {
+        let own = candidate.ownTypeParameters
+        if own.isEmpty {
             return known
         }
 
+        // Each 'some P' parameter's type as the type parameter standing
+        // for it, so unifying settles it.
+        var itself: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for standing in candidate.opaqueTypeParameters {
+            itself[standing] = standing
+        }
+
+        let type = Binder.ownFunctionType(candidate, TypeSubstitution(itself))
         var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
-        if !TypeSubstitution.unify(Binder.apply(candidate.functionType, known), wanted, candidate.typeParameters, &map)
-            || candidate.typeParameters.contains(where: { map[$0] == none }) {
+        if !TypeSubstitution.unify(Binder.apply(type, known), wanted, own, &map) || own.contains(where: { map[$0] == none }) {
             return none
         }
 
         let inferred = Binder.combine(known, TypeSubstitution(map))
-        for typeParameter in candidate.typeParameters {
+        for typeParameter in own {
             let settled = map[typeParameter]!
-            if typeParameter.constraints.contains(where: { !Conversions.satisfies(settled, inferred.apply($0), conversions.equivalence) }) {
+            var constraints = typeParameter.constraints
+            if let opaque = typeParameter.opaqueParameter {
+                constraints = [opaque.constraint]
+            }
+
+            if constraints.contains(where: { !Conversions.satisfies(settled, inferred.apply($0), conversions.equivalence) }) {
                 return none
             }
         }
 
         return inferred
+    }
+
+    /// A function's type with these type arguments, each 'some P'
+    /// parameter's among them (FunctionSymbol.applyOwn).
+    static fn ownFunctionType(_ function: FunctionSymbol, _ substitution: TypeSubstitution) -> FunctionTypeSymbol {
+        if function.opaqueTypeParameters.isEmpty {
+            return Binder.apply(function.functionType, substitution)
+        }
+
+        return function.applyOwn(function.functionType, substitution) as! FunctionTypeSymbol
     }
 
     // -----------------------------------------------------------------------

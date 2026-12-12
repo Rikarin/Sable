@@ -222,32 +222,34 @@ fn datagramsGoBothWays() async throws {
     var clientOptions = identity.clientOptions()
     clientOptions.connection.maxDatagramFrameSize = 1500
     let listener = listen(identity, serverOptions)
+    // The server echoes every datagram that comes, until the client closes.
     let server = Task.spawn {
         let connection = try! await listener.accept()
-        let datagram = try! await connection.receiveDatagram()
-        var answer = datagram
-        answer.append(0)
-        try! connection.sendDatagram(answer)
-        return connection
+        while let datagram = try? await connection.receiveDatagram() {
+            var answer = datagram
+            answer.append(0)
+            try? connection.sendDatagram(answer)
+        }
     }
 
     let connection = try await dial(identity, listener, clientOptions)
     expect((connection.maxDatagramPayload ?? 0) > 1000)
-    // Datagrams may be lost, even on loopback: one is sent until one comes
-    // back, a bounded number of times.
+    // Datagrams may be lost, even on loopback, either way: one is sent until
+    // one comes back, a bounded number of times. A wait that runs out is
+    // cancelled, and its receive throws unless it took one: that is one more
+    // turn, not an end.
     var echoed: U8[>..]? = none
     for _ in 0..<20 {
         try connection.sendDatagram([1, 2])
-        echoed = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds) { try! await connection.receiveDatagram() }
-        if echoed != none {
+        if let datagram = await Task.limited(nanoseconds: Duration.seconds(1).totalNanoseconds, { try? await connection.receiveDatagram() }) {
+            echoed = datagram
             break
         }
     }
 
     expect(echoed == [1, 2, 0])
-    let serverConnection = await server.value
-    await serverConnection.close(errorCode: 0)
     await connection.close(errorCode: 0)
+    await server.value
     listener.close()
 }
 

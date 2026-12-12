@@ -5,16 +5,32 @@
 # Android, and cross-built for arm64 Linux and for Windows on the machines
 # they are for, checks the library is formatted, and checks the VS Code
 # extension — on every push to the main branches and every pull request.
+#
+# A pull request runs what its change can reach (#629, docs/05 §5.2.17):
+# the select job reads the change with 'sable test --affected' and
+# tools/ci/select.py, and the test jobs, their shards and the platform jobs
+# are built from what it writes; one with nothing to run is skipped, not
+# started. A push, a dispatch and a pull request labelled 'ci:full' run
+# everything, and so does a change to CI's own workings; the select job's
+# summary says what was selected, why, and what was not run. The compiler's
+# build, the syntax's generated files and the bootstrap always run: on
+# every platform when the change reaches platform-sensitive code (#773:
+# the runtime, the native build, a file with '#if os(...)', the bootstrap,
+# CI), else on Linux alone, macOS's and Windows' jobs not started.
 name: CI
 
 on:
   push:
     branches: [master, main]
   pull_request:
+    # 'labeled': the 'ci:full' label added runs everything at once.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
+# Another label added starts a run of its own group, which runs nothing and
+# cancels nothing.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:full' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +41,86 @@ defaults:
     shell: bash
 
 jobs:
+  # What this run tests (tools/ci/select.py): on a pull request, the tests
+  # its change since the merge base with the base branch can reach, read by
+  # 'sable test --affected' of the pinned release (in lib/, the library's
+  # modules; in compiler/, the compiler's own tests and whether the change
+  # reaches its code generator, which needs the end-to-end set); otherwise,
+  # or when that cannot be had, everything. Its outputs are the matrices of
+  # selfhost-tests and library-tests (empty: the job does not start), the
+  # files and modules they run (empty: every one), a 'true' for each
+  # other job, or step, to run, and the systems ('oses', 'test-oses': JSON
+  # lists) the jobs of several run on; its summary says what and why.
+  select:
+    name: Select the tests
+    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci:full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+      compiler-matrix: ${{ steps.select.outputs.compiler-matrix }}
+      compiler-paths: ${{ steps.select.outputs.compiler-paths }}
+      library-matrix: ${{ steps.select.outputs.library-matrix }}
+      library-modules: ${{ steps.select.outputs.library-modules }}
+      test: ${{ steps.select.outputs.test }}
+      vectorised: ${{ steps.select.outputs.vectorised }}
+      symbols-interface: ${{ steps.select.outputs.symbols-interface }}
+      unit-tests: ${{ steps.select.outputs.unit-tests }}
+      browser: ${{ steps.select.outputs.browser }}
+      wasi: ${{ steps.select.outputs.wasi }}
+      ios: ${{ steps.select.outputs.ios }}
+      android: ${{ steps.select.outputs.android }}
+      cross: ${{ steps.select.outputs.cross }}
+      tsan: ${{ steps.select.outputs.tsan }}
+      numpy: ${{ steps.select.outputs.numpy }}
+      vscode: ${{ steps.select.outputs.vscode }}
+      oses: ${{ steps.select.outputs.oses }}
+      test-oses: ${{ steps.select.outputs.test-oses }}
+    env:
+      # Why everything runs, if it does: not a pull request, or one labelled so.
+      FULL: >-
+        ${{ github.event_name != 'pull_request' && format('a {0} run tests everything', github.event_name)
+        || contains(github.event.pull_request.labels.*.name, 'ci:full') && 'the pull request is labelled ci:full'
+        || '' }}
+    steps:
+      # The whole history, for the merge base of the pull request's head
+      # and its base.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/cache@v4
+        if: env.FULL == ''
+        with:
+          path: target/bootstrap
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/bootstrap/release.txt') }}
+
+      # The release selects: it reads lib/ and runtime/ from the checkout
+      # (SABLE_LIBRARY_SOURCE, which select.py sets). Without it, everything
+      # runs, and the summary says so.
+      - name: The pinned release
+        id: release
+        if: env.FULL == ''
+        continue-on-error: true
+        run: echo "sable=$(python -I tools/bootstrap/bootstrap.py fetch)" >> "$GITHUB_OUTPUT"
+
+      - name: Select
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SABLE: ${{ steps.release.outputs.sable }}
+        run: |
+          if [ -n "$FULL" ]; then
+            python -I tools/ci/select.py --full "$FULL" --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          else
+            python -I tools/ci/select.py --base "$BASE" --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          fi
+          cat "$GITHUB_STEP_SUMMARY"
+
   # The runtime compiled on its own, the library's vectorised code at each
   # width, and the formatting check, on the compiler the selfhost job built
   # for each platform. (The compiler's tests are selfhost-tests', the
@@ -32,12 +128,14 @@ jobs:
   # coverage.yml's.)
   test:
     name: Test (${{ matrix.os }})
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.test == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+        # ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025; Linux's alone
+        # for a change no system sees otherwise (#773).
+        os: ${{ fromJSON(needs.select.outputs.test-oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -82,7 +180,7 @@ jobs:
       # its source (docs/05 §5.4). Once, on Linux x64: what it compares is
       # the same everywhere.
       - name: Symbols against the library's interface
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-24.04' && needs.select.outputs.symbols-interface == 'true'
         env:
           SABLE_LIBRARY_SYMBOLS: interface
         run: python -I tools/compiler-tests.py --sable "$SABLE" --nightly skip tests/compiler/symbols
@@ -95,12 +193,13 @@ jobs:
       # which build each pass must run, and PlatformTests checks that it is
       # the one chosen. A runner without AVX-512 runs only that test in the
       # last pass, which is skipped and says so. On Linux arm64, NEON. The
-      # modules are those with #229's vectorised code. Without any vector
+      # modules are those with #229's and #607's vectorised code (the AVX2
+      # build has FMA and F16C: matmul's fused multiply-adds). Without any vector
       # unit, see the WASI job.
       - name: Vectorised library code at each width
-        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm'
+        if: (matrix.os == 'ubuntu-24.04' || matrix.os == 'ubuntu-24.04-arm') && needs.select.outputs.vectorised == 'true'
         run: |
-          modules="Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Text Sable.Serialize"
+          modules="Sable.Core Sable.Collections Sable.IO.Hashing Sable.Math Sable.Math.Tensors Sable.Text Sable.Serialize"
           if [ "${{ matrix.os }}" = ubuntu-24.04 ]; then
             widths="16 32 64"
           else
@@ -151,10 +250,12 @@ jobs:
   # test job's alone there.
   selfhost:
     name: The compiler in Sable (${{ matrix.os }})
+    needs: select
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+        # Every system, or Linux's alone (#773), as the select job says.
+        os: ${{ fromJSON(needs.select.outputs.test-oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -173,7 +274,9 @@ jobs:
 
   # tests/compiler (tools/compiler-tests.py, tests/compiler/README.md) run
   # on the compiler the selfhost job built and uploaded: the compiler's
-  # tests. In shards, each test file in one of them (--shard: the same
+  # tests, those the select job chose (every one, or the files it names,
+  # in as many shards as their weight needs). In shards, each test file in
+  # one of them (--shard: the same
   # split on every OS, balanced by the files' weights,
   # tools/ci/compiler-test-weights.txt), each runner's cores running its
   # cases side by side. The cases marked '//@ nightly' are
@@ -192,33 +295,29 @@ jobs:
   # needs is installed by Linux's second shard for that case alone.
   selfhost-tests:
     name: Compiler tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    # Evaluated before the matrix: none, when nothing is selected.
+    if: ${{ !cancelled() && needs.select.outputs.compiler-matrix != '' }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-        # Three shards on Linux and Windows, six on macOS, whose runner has
-        # three cores to their four: SHARDS below says the same. Each is
-        # sized to take about half an hour, at most 40 minutes; add shards
-        # when one takes longer. They were eight and ten with the port's dev
-        # build; its release build ran a slice of these cases 3.4 times as
-        # fast on Windows (#666), and the counts were cut by that. With four
-        # on macOS, two of them reached the hour (run 48104726512) while the
-        # other two took under 20 minutes: six, and 90 minutes, until a run's
-        # times say whether a case there hangs.
-        shard: [1, 2, 3, 4, 5, 6]
-        exclude:
-          - { os: ubuntu-24.04, shard: 4 }
-          - { os: ubuntu-24.04, shard: 5 }
-          - { os: ubuntu-24.04, shard: 6 }
-          - { os: windows-2025, shard: 4 }
-          - { os: windows-2025, shard: 5 }
-          - { os: windows-2025, shard: 6 }
+      # Each entry's os, shard and shards (tools/ci/select.py's
+      # COMPILER_SHARDS for a full run): three shards on Linux and Windows,
+      # six on macOS, whose runner has three cores to their four. Each is
+      # sized to take about half an hour, at most 40 minutes; add shards
+      # when one takes longer. They were eight and ten with the port's dev
+      # build; its release build ran a slice of these cases 3.4 times as
+      # fast on Windows (#666), and the counts were cut by that. With four
+      # on macOS, two of them reached the hour (run 48104726512) while the
+      # other two took under 20 minutes: six, and 90 minutes, until a run's
+      # times say whether a case there hangs. A selection has fewer, by its
+      # weight; the shard with the case needing clang 20 says 'clang20'.
+      matrix: ${{ fromJSON(needs.select.outputs.compiler-matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      SHARDS: ${{ startsWith(matrix.os, 'macos') && '6' || '3' }}
+      SHARDS: ${{ matrix.shards }}
+      # The files selected; empty, every one.
+      PATHS: ${{ needs.select.outputs.compiler-paths }}
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -258,17 +357,18 @@ jobs:
         run: >-
           python -I tools/compiler-tests.py --sable "$SABLE"
           --shard "${{ matrix.shard }}/$SHARDS" --nightly skip
-          --times --record "$RUNNER_TEMP/compiler-test-times.txt"
+          --times --record "$RUNNER_TEMP/compiler-test-times.txt" $PATHS
 
       # The case that needs a newer clang than the runners have: a lazy
       # filter's counted loop (vectorization-tests.sb), which LLVM 20 and
       # later count by its latch and clang 18 cannot ('requires: clang:20/18',
       # #668). Ubuntu 24.04's archive has clang 20 beside its default 18 (the
       # windows-cross job installs it too, in about two minutes), so one
-      # Linux shard runs the case with it; every other runner skips it and
-      # says why. The step fails if the case is skipped here too.
+      # Linux shard (the matrix's 'clang20', when its file is selected) runs
+      # the case with it; every other runner skips it and says why. The step
+      # fails if the case is skipped here too.
       - name: Compiler tests that need clang 20
-        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.shard == 2 }}
+        if: ${{ !cancelled() && matrix.clang20 }}
         env:
           CC: clang-20
         run: |
@@ -300,31 +400,31 @@ jobs:
   # cannot run is skipped and named with its reason (the script's SKIPS),
   # and a test that skips itself on a runner says so in the log. Each
   # shard uploads its units' times, from which
-  # 'tools/library-tests.py --weigh' rewrites the weights.
+  # 'tools/library-tests.py --weigh' rewrites the weights. The modules are
+  # those the select job chose: every one, or those it names.
   library-tests:
     name: Library tests on the compiler in Sable ${{ matrix.shard }} (${{ matrix.os }})
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.library-matrix != '' }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-        # Four shards on Linux and Windows, five on macOS, whose runner has
-        # three cores to their four: SHARDS below says the same. They were
-        # 28 and 35 with the port's dev build (about 4.4 times the C#
-        # driver's time, some 8 hours of a runner's time per OS); its
-        # release build ran Sable.Text, Collections and Serialize 4.7 times
-        # as fast on Windows (#666), and the counts were cut by that.
-        shard: [1, 2, 3, 4, 5]
-        exclude:
-          - { os: ubuntu-24.04, shard: 5 }
-          - { os: windows-2025, shard: 5 }
+      # Each entry's os, shard and shards (tools/ci/select.py's
+      # LIBRARY_SHARDS for a full run): four shards on Linux and Windows,
+      # five on macOS, whose runner has three cores to their four. They were
+      # 28 and 35 with the port's dev build (about 4.4 times the C#
+      # driver's time, some 8 hours of a runner's time per OS); its
+      # release build ran Sable.Text, Collections and Serialize 4.7 times
+      # as fast on Windows (#666), and the counts were cut by that. A
+      # selection has fewer, by its weight.
+      matrix: ${{ fromJSON(needs.select.outputs.library-matrix) }}
     runs-on: ${{ matrix.os }}
     # macOS's shards 2 and 3 reached the hour on run 48104726512: 90
     # minutes there, to tell slow from hung by the times they record.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 90 || 60 }}
     env:
-      SHARDS: ${{ startsWith(matrix.os, 'macos') && '5' || '4' }}
+      SHARDS: ${{ matrix.shards }}
+      # The modules selected; empty, every one.
+      MODULES: ${{ needs.select.outputs.library-modules }}
       SABLE: ${{ github.workspace }}/compiler/target/release/sable${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -353,7 +453,7 @@ jobs:
         run: >-
           python -I tools/library-tests.py --sable "$SABLE"
           --shard "${{ matrix.shard }}/$SHARDS"
-          --record "$RUNNER_TEMP/library-test-times.txt"
+          --record "$RUNNER_TEMP/library-test-times.txt" $MODULES
 
       - name: Upload the times
         if: ${{ !cancelled() }}
@@ -372,12 +472,12 @@ jobs:
   # minutes on a Windows desktop.
   compiler-unit-tests:
     name: The compiler's unit tests (${{ matrix.os }})
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.unit-tests == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: ${{ fromJSON(needs.select.outputs.oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -412,8 +512,8 @@ jobs:
   # Node runs it, which SABLE_WASI_TESTS says this runner has.
   selfhost-browser:
     name: Compiler tests on the compiler in Sable (wasm32-browser under Node)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.browser == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -459,10 +559,11 @@ jobs:
   # (tools/bootstrap/bootstrap.py compare: the same bytes).
   bootstrap:
     name: Bootstrap (${{ matrix.os }})
+    needs: select
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: ${{ fromJSON(needs.select.outputs.oses) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -537,8 +638,8 @@ jobs:
   # runtime's epochs (#302) are what it watches. Once, on Linux x64.
   tsan:
     name: ThreadSanitizer
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.tsan == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -575,8 +676,8 @@ jobs:
   # (runtime/browser/sable.mjs) and requestAnimationFrame played by a queue.
   wasi:
     name: WASI (wasm32-wasi, wasm32-wasip1-threads and wasm32-wasip2 under wasmtime; wasm32-browser under Node)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.wasi == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -698,8 +799,8 @@ jobs:
   # runtime; the compiler finds the SDK with xcrun.
   ios:
     name: iOS (arm64 simulator)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.ios == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -758,8 +859,8 @@ jobs:
   # sdkmanager, avdmanager, the emulator and adb.
   android:
     name: Android (x86_64 emulator)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.android == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -862,8 +963,8 @@ jobs:
   # arm64 runner (#396).
   linux-cross:
     name: Linux arm64 (cross-built on x86-64)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.cross == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -931,8 +1032,8 @@ jobs:
   # last part to take Microsoft's newer SDK.
   windows-cross:
     name: Windows x64 (cross-built on Linux)
-    needs: selfhost
-    if: ${{ !cancelled() }}
+    needs: [selfhost, select]
+    if: ${{ !cancelled() && needs.select.outputs.cross == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -1025,12 +1126,16 @@ jobs:
   # Sable.Math.Tensors' expected values are NumPy's: what the committed
   # tests/lib/Sable.Math.Tensors/NumpyTests.sb says must be what
   # tools/conformance/tensors/numpy_cases.py makes with the NumPy it was
-  # written by (its header names it; the pin below is the same). No
+  # written by (its header names it; the pin below is the same); and
+  # NumpyLinearAlgebraTests.sb what numpy_linalg_cases.py makes, its results
+  # rounded to 10 digits so that LAPACK builds agree on them. No
   # compiler: the job is a pip install and a script, well under a minute. It also
   # times NumPy's matmul of the benchmark's matrices — the OpenBLAS its
   # wheel brings — for the log; that fails nothing.
   numpy:
     name: NumPy conformance (Sable.Math.Tensors)
+    needs: select
+    if: ${{ needs.select.outputs.numpy == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1047,6 +1152,8 @@ jobs:
         run: |
           python -I tools/conformance/tensors/numpy_cases.py > "$RUNNER_TEMP/NumpyTests.sb"
           diff -u tests/lib/Sable.Math.Tensors/NumpyTests.sb "$RUNNER_TEMP/NumpyTests.sb"
+          python -I tools/conformance/tensors/numpy_linalg_cases.py > "$RUNNER_TEMP/NumpyLinearAlgebraTests.sb"
+          diff -u tests/lib/Sable.Math.Tensors/NumpyLinearAlgebraTests.sb "$RUNNER_TEMP/NumpyLinearAlgebraTests.sb"
 
       - name: NumPy's matmul, for the log
         run: |
@@ -1061,6 +1168,8 @@ jobs:
 
   vscode:
     name: VS Code extension
+    needs: select
+    if: ${{ needs.select.outputs.vscode == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:

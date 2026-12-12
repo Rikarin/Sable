@@ -1,0 +1,461 @@
+module Sable.CommandLine
+
+extension ArgumentParser {
+    /// A script that completes the command in the shell, as clap_complete's
+    /// and swift-argument-parser's `--generate-completion-script`: what the
+    /// program prints for a `completions <shell>` command, for the user to
+    /// keep where the shell reads completions. At each level of
+    /// subcommands it completes the subcommands with what they do, the
+    /// options and flags, theirs and their parents', with their help, an
+    /// option's choices after it (`--level <TAB>`, and `--level=<TAB>`), and
+    /// file names for an option's value without choices and for the
+    /// arguments by position.
+    ///
+    /// Where each script goes: bash's is read with `source` (or put in
+    /// bash-completion's directory); zsh's is a file named `_` and the
+    /// command, in a directory of `$fpath`; fish's, the command and `.fish`,
+    /// in `~/.config/fish/completions`; PowerShell's is dot-sourced from
+    /// `$PROFILE` (Windows PowerShell 5.1 does not ask it to complete `-`,
+    /// `--` or a short name, `-o`, as PowerShell 7 does; `--o` it does).
+    ///
+    /// ```sable
+    /// let git = ArgumentParser("git")
+    ///     .flag("quiet", short: 'q', help: "Say less")
+    ///     .subcommand(ArgumentParser("commit", about: "Records changes").option("message", short: 'm'))
+    /// let bash = git.completionScript(for: .Bash)
+    /// assert(bash.contains("'git:commit') command='git commit' ;;"))
+    /// assert(bash.contains("complete -F _git git"))
+    /// assert(git.completionScript(for: .Zsh).hasPrefix("#compdef git\n"))
+    /// assert(git.completionScript(for: .Fish).contains("complete -c git -n '__git_command_is git' -a 'commit' -d 'Records changes'"))
+    /// assert(git.completionScript(for: .PowerShell).contains("Register-ArgumentCompleter -Native -CommandName 'git'"))
+    /// ```
+    public fn completionScript(for shell: CompletionShell) -> String {
+        var levels: CompletionLevel[>..] = []
+        collectCompletions(path: [name], inherited: [], into: &levels)
+        let function = ArgumentParser.identifier(name)
+        match shell {
+            case .Bash       => return ArgumentParser.bashScript(name, function, levels)
+            case .Zsh        => return ArgumentParser.zshScript(name, function, levels)
+            case .Fish       => return ArgumentParser.fishScript(name, function, levels)
+            case .PowerShell => return ArgumentParser.powerShellScript(name, levels)
+        }
+    }
+
+    // This command's level, then its subcommands', depth first.
+    fn collectCompletions(path: String[>..], inherited: OptionSpec[>..], into levels: inout CompletionLevel[>..]) {
+        var taken = options
+        for option in inherited {
+            if !taken.contains(where: { $0.name == option.name }) {
+                taken.append(option)
+            }
+        }
+
+        var switches: CompletionSwitch[>..] = []
+        var shorts: Char[>..] = []
+        for option in taken {
+            // A parent's short name the command's own option has is the
+            // command's.
+            var short = option.short
+            if let letter = short {
+                if shorts.contains(letter) {
+                    short = none
+                } else {
+                    shorts.append(letter)
+                }
+            }
+
+            var joined: String[>..] = []
+            if let letter = short, option.implicitValue != none {
+                for choice in option.choices {
+                    joined.append("-\(letter)" + choice)
+                }
+            }
+
+            let takesValue = !option.isFlag && (option.implicitValue == none || option.takesFollowingValue)
+            switches.append(CompletionSwitch(long: option.name, short: short, help: option.help, takesValue: takesValue, choices: option.choices, joined: joined, isHidden: option.isHidden))
+        }
+
+        switches.append(CompletionSwitch(long: "help", short: 'h', help: "Show this help", takesValue: false, choices: [], joined: [], isHidden: false))
+        if versionText != none && path.count == 1 {
+            switches.append(CompletionSwitch(long: "version", short: versionShort, help: "Show the version", takesValue: false, choices: [], joined: [], isHidden: false))
+        }
+
+        var names: (name: String, about: String, target: String, offered: Bool)[>..] = []
+        for command in commands {
+            names.append((name: command.name, about: command.about, target: command.name, offered: !command.isHiddenCommand))
+            for other in command.aliasNames {
+                names.append((name: other, about: command.about, target: command.name, offered: false))
+            }
+        }
+
+        levels.append(CompletionLevel(
+            path: path.joined(separator: " "),
+            commands: names,
+            switches: switches,
+            takesArguments: !positionals.isEmpty || passedName != none || keptName != none
+        ))
+        for command in commands {
+            var below = path
+            below.append(command.name)
+            command.collectCompletions(path: below, inherited: taken, into: &levels)
+        }
+    }
+
+    // The name as a shell function's: what is not a letter, a digit or `_`
+    // is `_`.
+    static fn identifier(_ name: String) -> String {
+        return name.replacing(where: { !($0.isAsciiLetter || $0.isAsciiDigit || $0 == '_') }, with: "_")
+    }
+
+    // The text in single quotes, for a POSIX shell.
+    static fn quoted(_ text: String) -> String {
+        return "'" + text.replacing("'", with: "'\\''") + "'"
+    }
+
+    // A help text on one line.
+    static fn line(_ text: String) -> String {
+        return text.replacing(where: { $0 == '\n' || $0 == '\r' || $0 == '\t' }, with: " ")
+    }
+
+    static fn bashScript(_ name: String, _ function: String, _ levels: CompletionLevel[>..]) -> String {
+        var script = "# Completions of \(name) for bash: read with 'source', or put in bash-completion's directory.\n"
+        script += "_\(function)() {\n"
+        script += "    local cur=\"${COMP_WORDS[COMP_CWORD]}\" prev=\"\" command=\(quoted(name)) skip=0 i word\n"
+        script += "    (( COMP_CWORD > 0 )) && prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n"
+        script += "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
+        script += "        word=\"${COMP_WORDS[i]}\"\n"
+        script += "        if [[ $word == \"=\" ]]; then skip=1; continue; fi\n"
+        script += "        if (( skip )); then skip=0; continue; fi\n"
+        script += "        case \"$command:$word\" in\n"
+        for level in levels {
+            for command in level.commands {
+                script += "            \(quoted(level.path + ":" + command.name))) command=\(quoted(level.path + " " + command.target)) ;;\n"
+            }
+
+            let valued = level.valuedSwitches
+            if !valued.isEmpty {
+                script += "            " + valued.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") skip=1 ;;\n"
+            }
+        }
+
+        script += "        esac\n"
+        script += "    done\n"
+        script += "    if [[ $cur == \"=\" ]]; then cur=\"\"; elif [[ $prev == \"=\" ]] && (( COMP_CWORD > 1 )); then prev=\"${COMP_WORDS[COMP_CWORD-2]}\"; fi\n"
+        script += "    case \"$command:$prev\" in\n"
+        for level in levels {
+            for option in level.switches {
+                if option.takesValue {
+                    let reply = option.choices.isEmpty ? "compgen -f -- \"$cur\"" : "compgen -W \(quoted(option.choices.joined(separator: " "))) -- \"$cur\""
+                    script += "        " + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") COMPREPLY=($(\(reply))); return ;;\n"
+                }
+            }
+        }
+
+        script += "    esac\n"
+        script += "    local words=\"\"\n"
+        script += "    case \"$command\" in\n"
+        for level in levels {
+            script += "        \(quoted(level.path))) words=\(quoted(level.words.map({ $0.word }).joined(separator: " "))) ;;\n"
+        }
+
+        script += "    esac\n"
+        script += "    COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))\n"
+        let files = levels.filter({ $0.takesArguments }).map({ quoted($0.path) })
+        if !files.isEmpty {
+            script += "    case \"$command\" in\n"
+            script += "        " + files.joined(separator: "|") + ") [[ $cur == -* ]] || COMPREPLY+=($(compgen -f -- \"$cur\")) ;;\n"
+            script += "    esac\n"
+        }
+
+        script += "}\n"
+        script += "complete -F _\(function) \(name)\n"
+        return script
+    }
+
+    static fn zshScript(_ name: String, _ function: String, _ levels: CompletionLevel[>..]) -> String {
+        var script = "#compdef \(name)\n"
+        script += "# Completions of \(name) for zsh: put in a directory of $fpath, named _\(name).\n"
+        script += "_\(function)() {\n"
+        script += "    local command=\(quoted(name)) word cur=\"${words[CURRENT]}\" prev=\"${words[CURRENT-1]}\"\n"
+        script += "    local -i i skip=0\n"
+        script += "    for ((i = 2; i < CURRENT; i++)); do\n"
+        script += "        word=\"${words[i]}\"\n"
+        script += "        if (( skip )); then skip=0; continue; fi\n"
+        script += "        case \"$command:$word\" in\n"
+        for level in levels {
+            for command in level.commands {
+                script += "            (\(quoted(level.path + ":" + command.name))) command=\(quoted(level.path + " " + command.target)) ;;\n"
+            }
+
+            let valued = level.valuedSwitches
+            if !valued.isEmpty {
+                script += "            (" + valued.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") skip=1 ;;\n"
+            }
+        }
+
+        script += "        esac\n"
+        script += "    done\n"
+        script += "    if [[ $cur == --*=* ]]; then\n"
+        script += "        prev=\"${cur%%=*}\"\n"
+        script += "        compset -P '*='\n"
+        script += "    fi\n"
+        script += "    case \"$command:$prev\" in\n"
+        for level in levels {
+            for option in level.switches {
+                if option.takesValue {
+                    let reply = option.choices.isEmpty ? "_files" : "compadd -- " + option.choices.map({ quoted($0) }).joined(separator: " ")
+                    script += "        (" + option.written.map({ quoted(level.path + ":" + $0) }).joined(separator: "|") + ") \(reply); return ;;\n"
+                }
+            }
+        }
+
+        script += "    esac\n"
+        script += "    local -a items\n"
+        script += "    case \"$command\" in\n"
+        for level in levels {
+            let items = level.words.map({ quoted($0.word.replacing(":", with: "\\:") + ($0.help.isEmpty ? "" : ":" + line($0.help))) })
+            script += "        (\(quoted(level.path))) items=(\(items.joined(separator: " "))) ;;\n"
+        }
+
+        script += "    esac\n"
+        script += "    _describe 'command or option' items\n"
+        let files = levels.filter({ $0.takesArguments }).map({ quoted($0.path) })
+        if !files.isEmpty {
+            script += "    case \"$command\" in\n"
+            script += "        (" + files.joined(separator: "|") + ") [[ $cur == -* ]] || _files ;;\n"
+            script += "    esac\n"
+        }
+
+        script += "}\n"
+        script += "_\(function) \"$@\"\n"
+        return script
+    }
+
+    // fish's quotes: a backslash and a quote escaped.
+    static fn fishQuoted(_ text: String) -> String {
+        return "'" + text.replacing("\\", with: "\\\\").replacing("'", with: "\\'") + "'"
+    }
+
+    static fn fishScript(_ name: String, _ function: String, _ levels: CompletionLevel[>..]) -> String {
+        var script = "# Completions of \(name) for fish: put in ~/.config/fish/completions, named \(name).fish.\n"
+        script += "function __\(function)_command_is\n"
+        script += "    set -l words (commandline -opc)\n"
+        script += "    set -e words[1]\n"
+        script += "    set -l command \(fishQuoted(name))\n"
+        script += "    set -l skip 0\n"
+        script += "    for word in $words\n"
+        script += "        if test $skip = 1\n"
+        script += "            set skip 0\n"
+        script += "            continue\n"
+        script += "        end\n"
+        script += "        switch \"$command:$word\"\n"
+        for level in levels {
+            for command in level.commands {
+                script += "            case \(fishQuoted(level.path + ":" + command.name))\n"
+                script += "                set command \(fishQuoted(level.path + " " + command.target))\n"
+            }
+
+            let valued = level.valuedSwitches
+            if !valued.isEmpty {
+                script += "            case " + valued.map({ fishQuoted(level.path + ":" + $0) }).joined(separator: " ") + "\n"
+                script += "                set skip 1\n"
+            }
+        }
+
+        script += "        end\n"
+        script += "    end\n"
+        script += "    test \"$command\" = \"$argv[1]\"\n"
+        script += "end\n"
+        script += "complete -c \(name) -f\n"
+        for level in levels {
+            let condition = "-n " + fishQuoted("__\(function)_command_is " + (level.path.contains(" ") ? "\"\(level.path)\"" : level.path))
+            for command in level.commands where command.offered {
+                script += "complete -c \(name) \(condition) -a \(fishQuoted(command.name))" + (command.about.isEmpty ? "" : " -d \(fishQuoted(line(command.about)))") + "\n"
+            }
+
+            for option in level.switches where !option.isHidden {
+                var entry = "complete -c \(name) \(condition) -l \(fishQuoted(option.long))"
+                if let letter = option.short {
+                    entry += " -s \(fishQuoted("\(letter)"))"
+                }
+
+                for written in option.joined {
+                    entry += " -o \(fishQuoted(written.slice(from: 1, to: written.count)))"
+                }
+
+                if option.takesValue {
+                    entry += option.choices.isEmpty ? " -r -F" : " -x -a \(fishQuoted(option.choices.joined(separator: " ")))"
+                }
+
+                if !option.help.isEmpty {
+                    entry += " -d \(fishQuoted(line(option.help)))"
+                }
+
+                script += entry + "\n"
+            }
+
+            if level.takesArguments {
+                script += "complete -c \(name) \(condition) -F\n"
+            }
+        }
+
+        return script
+    }
+
+    // PowerShell's quotes: a quote doubled.
+    static fn powerShellQuoted(_ text: String) -> String {
+        return "'" + text.replacing("'", with: "''") + "'"
+    }
+
+    static fn powerShellScript(_ name: String, _ levels: CompletionLevel[>..]) -> String {
+        var script = "# Completions of \(name) for PowerShell: dot-source from $PROFILE.\n"
+        script += "Register-ArgumentCompleter -Native -CommandName \(powerShellQuoted(name)) -ScriptBlock {\n"
+        script += "    param($wordToComplete, $commandAst, $cursorPosition)\n"
+        script += "    $words = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -lt $cursorPosition } | ForEach-Object { $_.Extent.Text })\n"
+        script += "    $command = \(powerShellQuoted(name))\n"
+        script += "    $skip = $false\n"
+        script += "    for ($i = 1; $i -lt $words.Count; $i++) {\n"
+        script += "        if ($skip) { $skip = $false; continue }\n"
+        script += "        switch -CaseSensitive -Exact (\"${command}:$($words[$i])\") {\n"
+        for level in levels {
+            for command in level.commands {
+                script += "            \(powerShellQuoted(level.path + ":" + command.name)) { $command = \(powerShellQuoted(level.path + " " + command.target)) }\n"
+            }
+
+            for written in level.valuedSwitches {
+                script += "            \(powerShellQuoted(level.path + ":" + written)) { $skip = $true }\n"
+            }
+        }
+
+        script += "        }\n"
+        script += "    }\n"
+        script += "    $option = if ($words.Count -gt 1) { $words[-1] } else { '' }\n"
+        script += "    $prefix = ''\n"
+        script += "    if ($wordToComplete -match '^(--[^=]+)=(.*)$') { $option = $Matches[1]; $prefix = $option + '='; $wordToComplete = $Matches[2] }\n"
+        script += "    $values = $null\n"
+        script += "    switch -CaseSensitive -Exact (\"${command}:$option\") {\n"
+        for level in levels {
+            for option in level.switches {
+                if option.takesValue {
+                    let values = "@(" + option.choices.map({ powerShellQuoted($0) }).joined(separator: ", ") + ")"
+                    for written in option.written {
+                        script += "        \(powerShellQuoted(level.path + ":" + written)) { $values = \(values) }\n"
+                    }
+                }
+            }
+        }
+
+        script += "    }\n"
+        script += "    if ($null -ne $values) {\n"
+        script += "        foreach ($value in $values) {\n"
+        script += "            if ($value.StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {\n"
+        script += "                [System.Management.Automation.CompletionResult]::new($prefix + $value, $value, 'ParameterValue', $value)\n"
+        script += "            }\n"
+        script += "        }\n"
+        script += "        return\n"
+        script += "    }\n"
+        let files = levels.filter({ $0.takesArguments }).map({ powerShellQuoted($0.path) })
+        if !files.isEmpty {
+            script += "    if (-not $wordToComplete.StartsWith('-') -and @(\(files.joined(separator: ", "))) -ccontains $command) { return }\n"
+        }
+
+        script += "    $items = @(switch -CaseSensitive -Exact ($command) {\n"
+        for level in levels {
+            let items = level.words.map({ powerShellQuoted($0.word) + ", " + powerShellQuoted($0.help.isEmpty ? $0.word : line($0.help)) })
+            script += "        \(powerShellQuoted(level.path)) { \(items.joined(separator: ", ")) }\n"
+        }
+
+        script += "    })\n"
+        script += "    for ($i = 0; $i -lt $items.Count; $i += 2) {\n"
+        script += "        if ($items[$i].StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {\n"
+        script += "            $kind = if ($items[$i].StartsWith('-')) { 'ParameterName' } else { 'Command' }\n"
+        script += "            [System.Management.Automation.CompletionResult]::new($items[$i], $items[$i], $kind, $items[$i + 1])\n"
+        script += "        }\n"
+        script += "    }\n"
+        script += "}\n"
+        return script
+    }
+}
+
+// A command of the tree as a completion script sees it.
+struct CompletionLevel {
+    // The command and the subcommands to it, apart by spaces.
+    let path: String
+
+    // Its subcommands by each name they are given by, the subcommand's
+    // own name the target; those hidden, and the aliases, not offered.
+    let commands: (name: String, about: String, target: String, offered: Bool)[>..]
+
+    // Its options and flags and its parents', then --help and --version.
+    let switches: CompletionSwitch[>..]
+
+    // Whether it takes arguments by position, which are file names.
+    let takesArguments: Bool
+
+    // What may be typed at it: its subcommands, then each switch as it is
+    // written, with what it is for.
+    var words: (word: String, help: String)[>..] {
+        get {
+            var words: (word: String, help: String)[>..] = []
+            for command in commands where command.offered {
+                words.append((word: command.name, help: command.about))
+            }
+
+            for option in switches where !option.isHidden {
+                for written in option.written {
+                    words.append((word: written, help: option.help))
+                }
+
+                for written in option.joined {
+                    words.append((word: written, help: option.help))
+                }
+            }
+
+            return words
+        }
+    }
+
+    // The switches whose value is the word after them.
+    var valuedSwitches: String[>..] {
+        get {
+            var found: String[>..] = []
+            for option in switches {
+                if option.takesValue {
+                    found.append(contentsOf: option.written)
+                }
+            }
+
+            return found
+        }
+    }
+}
+
+// An option or a flag as a completion script offers it.
+struct CompletionSwitch {
+    let long: String
+    let short: Char?
+    let help: String
+
+    // Whether the word after it is its value.
+    let takesValue: Bool
+    let choices: String[>..]
+
+    // Its short name with each choice joined to it (`-O2`), for an option
+    // whose value is optional.
+    let joined: String[>..]
+
+    // Whether it is taken but not offered.
+    let isHidden: Bool
+
+    // `--long`, then `-s`.
+    var written: String[>..] {
+        get {
+            var written: String[>..] = ["--" + long]
+            if let letter = short {
+                written.append("-\(letter)")
+            }
+
+            return written
+        }
+    }
+}

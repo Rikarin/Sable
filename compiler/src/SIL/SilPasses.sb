@@ -52,7 +52,7 @@ public struct SilPassManager {
         get {
             return [
                 ReadElementReferences(), PromoteSlots(), InitFields(), ForwardCopies(), BorrowLoads(), ReadInPlace(), LendInlineArrays(), BorrowHeld(), BorrowViews(), ForwardCopies(), BorrowFields(), BorrowLocals(), BorrowLets(), BorrowWalks(),
-                PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(), ReuseMemory(),
+                PromoteToStack(), BorrowCaptures(), ReadInPlace(), HoistUniqueness(), TakePayloads(), OwnUpcasts(), ReuseAcrossBranches(), ReuseMemory(),
             ]
         }
     }
@@ -82,7 +82,7 @@ public struct SilPassManager {
         get {
             var passes: (any SilPass)[>..] = [Specialise(), Devirtualise(), SpeculativeDevirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify(), SpecialiseClosures(), SplitSlots(), BorrowParameters()]
             passes.append(contentsOf: SilPassManager.defaultPasses)
-            passes.append(contentsOf: [DropParameters(), ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify(), ReuseMemory()] as (any SilPass)[>..])
+            passes.append(contentsOf: [DropParameters(), ExplodeArguments(), CanonicalLoops(), VersionLoops(), ProveNoOverflow(), Simplify(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[>..])
             return passes
         }
     }
@@ -150,13 +150,13 @@ public struct SilPassManager {
             case "s" => {
                 var passes: (any SilPass)[>..] = [Specialise(forSize: true), ShareLayouts(inlining: true), Devirtualise(), BorrowLoads(), Inliner(), InlineClosures(), Simplify()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(contentsOf: [ProveNoOverflow(), Simplify(), ReuseMemory()] as (any SilPass)[>..])
+                passes.append(contentsOf: [ProveNoOverflow(), Simplify(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
             }
             case "z" => {
                 var passes: (any SilPass)[>..] = [ShareLayouts(), Devirtualise(), Simplify(), ExpandViews()]
                 passes.append(contentsOf: SilPassManager.defaultPasses)
-                passes.append(contentsOf: [Simplify(), ReuseMemory()] as (any SilPass)[>..])
+                passes.append(contentsOf: [Simplify(), ReuseAcrossBranches(), ReuseMemory()] as (any SilPass)[>..])
                 return passes
             }
             default => fatalError("an opt-level is 0, 1, 2, 3, s or z (Parameter 'optLevel')\nActual value was \(optLevel).")
@@ -487,7 +487,7 @@ public struct SilPassManager {
                             for (_, eraser) in silModule.errorErasers {
                                 pending.push(eraser.function)
                             }
-                        } else if builtin.name == "opaque_box" && !boxing {
+                        } else if (builtin.name == "opaque_box" || builtin.name == "opaque_box_unwrapped") && !boxing {
                             boxing = true
                             for (_, boxer) in silModule.boxers {
                                 pending.push(boxer.function)
@@ -630,6 +630,7 @@ public final class PromoteSlots: SilPass {
     public var name: String => "promote-slots"
 
     public fn run(_ function: SilFunction) {
+        PromoteSlots.promoteStoredOnce(function)
         var candidates = PromoteSlots.promotable(function)
         while !candidates.isEmpty {
             guard let refused = PromoteSlots.tryPromote(function, candidates) else {
@@ -642,6 +643,178 @@ public final class PromoteSlots: SilPass {
                 candidates.remove(at: at)
             }
         }
+    }
+
+    /// A temporary's slot of a copy, stored once and then only read,
+    /// copied, taken and destroyed, and taken on some path — the variable
+    /// of an inlined callee, 'let text = …; return text' of what it was
+    /// lent (#835) — is the copy: a read borrows it, a copy copies it,
+    /// taking it is the copy, and destroying the slot destroys it. Every
+    /// use is where the store has been, and after a take or a destroy,
+    /// nothing but its 'dealloc_stack' comes before the store again: the
+    /// slot holds the copy exactly while the copy lives. A copy taken out
+    /// to be passed on is then one the ARC passes see whole.
+    static fn promoteStoredOnce(_ function: SilFunction) {
+        if function.type.isAsync {
+            return
+        }
+
+        var slots: AllocStackInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let slot = instruction as? AllocStackInst, !slot.unmanaged, slot.variableName == none, !slot.elementType.isTrivial {
+                    slots.append(slot)
+                }
+            }
+        }
+
+        if slots.isEmpty {
+            return
+        }
+
+        var uses = Uses(function)
+        var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+        for slot in slots {
+            var store: StoreInst? = none
+            var fits = true
+            for user in uses.of(slot) {
+                if let stored = user as? StoreInst, stored.address === slot, store == none {
+                    store = stored
+                } else if let destroy = user as? DestroyAddrInst {
+                    fits = fits && !destroy.uncounted && !destroy.reuse && destroy.taking.isEmpty
+                } else if let load = user as? LoadInst {
+                    fits = fits && (load.kind == .Copy || load.kind == .Take)
+                } else if !(user is LoadBorrowInst || user is DeallocStackInst) {
+                    fits = false
+                }
+            }
+
+            // A copy, taken out again — or copied out and destroyed at once,
+            // as a take is lowered: what an inlined callee returns of what it
+            // was lent.
+            let taken = uses.of(slot).contains(where: { user in
+                guard let load = user as? LoadInst, let block = load.block else {
+                    return false
+                }
+
+                let at = SilEdit.indexOf(block.instructions, load)
+                return load.kind == .Take || at + 1 < block.instructions.count && (block.instructions[at + 1] as? DestroyAddrInst)?.address === slot
+            })
+
+            guard fits && taken, let stored = store, stored.value is CopyValueInst, let storeBlock = stored.block else {
+                continue
+            }
+
+            if dominators == none {
+                dominators = SilVerifier.dominators(function)
+            }
+
+            let dominating = dominators!
+            let storeAt = SilEdit.indexOf(storeBlock.instructions, stored)
+            let reached = uses.of(slot).allSatisfy({ user in
+                if user === stored || user is DeallocStackInst {
+                    return true
+                }
+
+                let block = user.block!
+                if block === storeBlock {
+                    return storeAt < SilEdit.indexOf(block.instructions, user)
+                }
+
+                return dominating[block]?.contains(storeBlock) ?? false
+            })
+
+            guard reached && PromoteSlots.emptiedOnce(slot, stored, uses) else {
+                continue
+            }
+
+            PromoteSlots.replaceStoredOnce(function, slot, stored, uses)
+            uses = Uses(function)
+        }
+    }
+
+    /// Whether nothing but the slot's 'dealloc_stack' follows a take or a
+    /// destroy of it on any path, before its store comes again.
+    static fn emptiedOnce(_ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) -> Bool {
+        var users = Set<SilInstruction>()
+        for user in uses.of(slot) {
+            users.insert(user)
+        }
+
+        for user in uses.of(slot) {
+            let empties = user is DestroyAddrInst || ((user as? LoadInst)?.kind == .Take)
+            if !empties {
+                continue
+            }
+
+            // The rest of the block, then every block after it.
+            var visited = Set<SilBlock>()
+            var pending: SilBlock[>..] = [user.block!]
+            var from = SilEdit.indexOf(user.block!.instructions, user) + 1
+            while !pending.isEmpty {
+                let block = pending.removeLast()
+                var stopped = false
+                var i = from
+                from = 0
+                while i < block.instructions.count {
+                    let instruction = block.instructions[i]
+                    if instruction === store {
+                        stopped = true
+                        break
+                    }
+
+                    if users.contains(instruction) && !(instruction is DeallocStackInst) {
+                        return false
+                    }
+
+                    i += 1
+                }
+
+                if stopped {
+                    continue
+                }
+
+                for successor in block.successors {
+                    if visited.insert(successor) {
+                        pending.append(successor)
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    static fn replaceStoredOnce(_ function: SilFunction, _ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) {
+        let value = store.value
+        for user in uses.of(slot) {
+            let block = user.block!
+            let at = SilEdit.indexOf(block.instructions, user)
+            if let borrow = user as? LoadBorrowInst {
+                for ending in uses.of(borrow) {
+                    if ending is EndBorrowInst {
+                        SilEdit.remove(ending.block!, ending)
+                    }
+                }
+
+                Uses.replace(function, borrow, value)
+                block.instructions.remove(at: at)
+            } else if let load = user as? LoadInst, load.kind == .Copy {
+                let copy = SilEdit.placed(CopyValueInst(value), block, load.location)
+                block.instructions[at] = copy
+                Uses.replace(function, load, copy)
+            } else if let load = user as? LoadInst {
+                Uses.replace(function, load, value)
+                block.instructions.remove(at: at)
+            } else if user is DestroyAddrInst {
+                block.instructions[at] = SilEdit.placed(DestroyValueInst(value), block, user.location)
+            } else {
+                // The store, and the slot's 'dealloc_stack'.
+                block.instructions.remove(at: at)
+            }
+        }
+
+        SilEdit.remove(slot.block!, slot)
     }
 
     static fn promotable(_ function: SilFunction) -> AllocStackInst[>..] {
@@ -931,7 +1104,7 @@ public final class PromoteSlots: SilPass {
         // Each branch into a block with new arguments passes the slots' values.
         for target in takingArguments {
             let passed = slots.filter({ argumentOf[BlockSlot(target, $0)] != none })
-            let branching = order.filter({ $0.successors.contains(target) })
+            let branching = order.filter({ $0.branchesTo(target) })
             for predecessor in branching {
                 let branch = predecessor.terminator as! BranchInst
                 var operands = branch.operands

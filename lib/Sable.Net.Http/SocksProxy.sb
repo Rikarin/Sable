@@ -1,0 +1,185 @@
+module Sable.Net.Http
+
+import Sable.IO
+import Sable.Net
+import Sable.Text
+
+// A tunnel through a SOCKS proxy: SOCKS5 (RFC 1928), with a user and
+// password (RFC 1929) where the proxy's URL has them, and SOCKS4 and its
+// 4a, which names the host for the proxy to resolve. socks5h and socks4a
+// send the host's name, the proxy resolving it; socks5 and socks4 resolve
+// it here, as curl does, socks4 to IPv4 alone.
+struct Socks {
+    /// A tunnel to the host's port opened through the proxy, on the
+    /// connection made to it.
+    static fn connect(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int) async throws(HttpError) {
+        let scheme = proxy.url.scheme.asciiLowercased()
+        do {
+            if scheme == "socks4" || scheme == "socks4a" {
+                try await Socks.connect4(tcp, proxy, host: host, port: port, remote: scheme == "socks4a")
+            } else {
+                try await Socks.connect5(tcp, proxy, host: host, port: port, remote: scheme != "socks5")
+            }
+        } catch {
+            tcp.close()
+            throw error
+        }
+    }
+
+    static fn connect5(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
+        let user = PercentEncoding.decodeText(proxy.url.username)
+        let password = PercentEncoding.decodeText(proxy.url.password)
+        let authenticates = !user.isEmpty
+        try await Socks.send(tcp, authenticates ? [5, 2, 0, 2] : [5, 1, 0])
+        let chosen = try await Socks.read(tcp, 2)
+        if chosen[0] != 5 {
+            throw .Proxy("it does not speak SOCKS5")
+        }
+
+        if chosen[1] == 2 && authenticates {
+            let name = user.utf8Bytes()
+            let secret = password.utf8Bytes()
+            if name.count > 255 || secret.count > 255 {
+                throw .InvalidRequest("a SOCKS user or password is longer than 255 bytes")
+            }
+
+            var bytes: U8[>..] = [1, U8(name.count)]
+            bytes.append(contentsOf: name)
+            bytes.append(U8(secret.count))
+            bytes.append(contentsOf: secret)
+            try await Socks.send(tcp, bytes)
+            let status = try await Socks.read(tcp, 2)
+            if status[1] != 0 {
+                throw .Proxy("it refused the user and password")
+            }
+        } else if chosen[1] != 0 {
+            throw .Proxy("it takes none of the ways offered to authenticate")
+        }
+
+        var request: U8[>..] = [5, 1, 0]
+        let address = remote ? (try? IpAddress.parse(host)) : try await Socks.resolve(host, family: none)
+        if let ip = address {
+            request.append(ip.isV4 ? 1 : 4)
+            request.append(contentsOf: ip.bytes)
+        } else {
+            let name = host.utf8Bytes()
+            if name.count > 255 {
+                throw .InvalidRequest("a host's name of more than 255 bytes cannot be sent a SOCKS proxy")
+            }
+
+            request.append(3)
+            request.append(U8(name.count))
+            request.append(contentsOf: name)
+        }
+
+        request.append(U8(port >> 8))
+        request.append(U8(port & 0xFF))
+        try await Socks.send(tcp, request)
+        let reply = try await Socks.read(tcp, 4)
+        if reply[0] != 5 {
+            throw .Proxy("it does not speak SOCKS5")
+        }
+
+        if reply[1] != 0 {
+            throw .Proxy("it could not connect: \(Socks.reason(reply[1])) (\(reply[1]))")
+        }
+
+        // The address the proxy bound, which nothing here needs.
+        let rest = match reply[3] {
+            case 1  => 4 + 2
+            case 4  => 16 + 2
+            case 3  => Int((try await Socks.read(tcp, 1))[0]) + 2
+            default => -1
+        }
+
+        if rest < 0 {
+            throw .Proxy("its reply has an address of type \(reply[3])")
+        }
+
+        _ = try await Socks.read(tcp, rest)
+    }
+
+    static fn connect4(_ tcp: TcpStream, _ proxy: HttpProxy, host: String, port: Int, remote: Bool) async throws(HttpError) {
+        var request: U8[>..] = [4, 1, U8(port >> 8), U8(port & 0xFF)]
+        var name: U8[>..]? = none
+        if let literal = try? IpAddress.parse(host) {
+            if !literal.isV4 {
+                throw .InvalidRequest("SOCKS4 reaches no IPv6 address")
+            }
+
+            request.append(contentsOf: literal.bytes)
+        } else if remote {
+            // 0.0.0.x, x not 0: the name follows the user (SOCKS4a).
+            request.append(contentsOf: [0, 0, 0, 1])
+            name = host.utf8Bytes()
+        } else {
+            request.append(contentsOf: (try await Socks.resolve(host, family: .V4))!.bytes)
+        }
+
+        request.append(contentsOf: PercentEncoding.decodeText(proxy.url.username).utf8Bytes())
+        request.append(0)
+        if let given = name {
+            request.append(contentsOf: given)
+            request.append(0)
+        }
+
+        try await Socks.send(tcp, request)
+        let reply = try await Socks.read(tcp, 8)
+        if reply[1] != 0x5A {
+            throw .Proxy("it refused the connection (\(reply[1]))")
+        }
+    }
+
+    /// What a SOCKS5 reply's code says (RFC 1928 §6).
+    static fn reason(_ code: U8) -> String {
+        return match code {
+            case 1  => "general failure"
+            case 2  => "not allowed by its rules"
+            case 3  => "network unreachable"
+            case 4  => "host unreachable"
+            case 5  => "connection refused"
+            case 6  => "TTL expired"
+            case 7  => "command not supported"
+            case 8  => "address type not supported"
+            default => "an unknown reply"
+        }
+    }
+
+    /// The host's first address, of the family if one is named.
+    static fn resolve(_ host: String, family: IpFamily?) async throws(HttpError) -> IpAddress? {
+        do {
+            return (try await Dns.resolve(host, family: family))[0]
+        } catch {
+            throw .of(error)
+        }
+    }
+
+    static fn send(_ tcp: TcpStream, _ bytes: U8[:]) async throws(HttpError) {
+        do {
+            try await tcp.write(bytes)
+        } catch {
+            throw .of(error)
+        }
+    }
+
+    /// Exactly so many bytes of the proxy's.
+    static fn read(_ tcp: TcpStream, _ count: Int) async throws(HttpError) -> U8[>..] {
+        var bytes: U8[>..] = []
+        while bytes.count < count {
+            var got: U8[>..] = []
+            do {
+                got = try await tcp.read(upTo: count - bytes.count)
+            } catch {
+                throw .of(error)
+            }
+
+            if got.isEmpty {
+                throw .Proxy("it closed the connection")
+            }
+
+            bytes.append(contentsOf: got)
+        }
+
+        return bytes
+    }
+}

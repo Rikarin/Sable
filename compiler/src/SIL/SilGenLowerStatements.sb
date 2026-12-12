@@ -96,6 +96,10 @@ extension FunctionLowering {
                 return
             }
 
+            if takesApart(declaration.pattern, value) {
+                return
+            }
+
             // Irrefutable, so the failing branch cannot be taken.
             let matched = function.addBlock()
             let failedBlock = function.addBlock()
@@ -121,6 +125,10 @@ extension FunctionLowering {
             var discarded: SilValue? = none
             if let assignment = expressionStatement.expression as? BoundAssignment {
                 discarded = onActorFor(assignment, { self.assignment(assignment) })
+            } else if let call = FunctionLowering.discardedCall(expressionStatement.expression), let yielding = throughYield(call) {
+                // 'd[k]!.append(x)', 'd[k]?.append(x)' through a 'modify'
+                // that yields (SilGenYieldingModify.sb).
+                discarded = assignThroughYield(expressionStatement.expression, yielding)
             } else {
                 discarded = self.expression(expressionStatement.expression)
             }
@@ -365,6 +373,57 @@ extension FunctionLowering {
     /// Stores an owned value: '[init]' for a trivial declaration, as its
     /// slot is fresh; '[assign]' otherwise, which destroys any value the
     /// storage held — the last iteration's, in a loop.
+    /// 'let (a, b) = f()': a tuple the declaration owns, bound by names and
+    /// '_' alone, is taken apart where it is put, each element moved into
+    /// its binding (a '_' one destroyed), as borrowing each and copying it
+    /// into the binding would cost a retain and a release an element that
+    /// is not trivial (#807: X25519's agree). False where the pattern or
+    /// the value is anything else, which the pattern then binds.
+    fn takesApart(_ node: BoundPattern, _ value: SilValue) -> Bool {
+        // Only a tuple made here, a call's or one written out: a copy of
+        // one held elsewhere (a loop's element, 'for (k, v) in d') is
+        // better borrowed element by element, which the passes do.
+        // A call that can throw gives its result as its normal block's argument.
+        var made = value is ApplyInst || value is TupleInst
+        if let result = value as? SilArgument, !isParameter(result) {
+            made = true
+        }
+
+        guard made, let tuple = node as? BoundTuplePattern, let tupleType = value.type as? TupleType, !tupleType.isTrivial, isOwned(value),
+            tuple.elements.count == tupleType.elements.count, !SilType.mentionsOpaque(tupleType), !SilType.isIndirect(tupleType), !SilType.isInMemory(tupleType) else {
+            return false
+        }
+
+        for (i, element) in tuple.elements.enumerated() {
+            if element is BoundWildcardPattern {
+                continue
+            }
+
+            // A function the binding holds in another convention is converted
+            // by the pattern.
+            guard let binding = element as? BoundBindingPattern, let here = lowerType(binding.local.type), here == tupleType.elements[i] else {
+                return false
+            }
+        }
+
+        // Every element is taken out of it, so nothing is left for the
+        // function's end to destroy: the slot is left out of that.
+        let spilled = newSlot(tupleType)
+        scoped.insert(spilled)
+        _ = emit(StoreInst(value, spilled, .Assign))
+        for (i, element) in tuple.elements.enumerated() {
+            let elementType = tupleType.elements[i]
+            let part = emit(LoadInst(emit(TupleElementAddrInst(spilled, i)), elementType.isTrivial ? .Trivial : .Take))
+            if let binding = element as? BoundBindingPattern {
+                bindLocal(binding.local, part, binding.syntax)
+            } else {
+                destroy(part)
+            }
+        }
+
+        return true
+    }
+
     fn store(_ value: SilValue, _ address: SilValue, declaration: Bool = false) {
         _ = emit(StoreInst(owned(value), address, declaration && value.type.isTrivial ? .Init : .Assign))
     }
@@ -875,8 +934,18 @@ extension FunctionLowering {
 
     /// True when the code moves the parameter's value out: 'move p'.
     static fn movesParameter(_ node: BoundNode, _ parameter: ParameterSymbol) -> Bool {
-        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move, let moved = unary.operand as? BoundParameterAccess, moved.parameter === parameter {
-            return true
+        // 'move p', 'match move p', or 'move p.field' ('p.inner.field'),
+        // which takes the field out of the slot (#836).
+        if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move {
+            var root = unary.operand
+            while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
+                receiver.type.typeKind == .Struct {
+                root = receiver
+            }
+
+            if let moved = root as? BoundParameterAccess, moved.parameter === parameter {
+                return true
+            }
         }
 
         return node.children.contains(where: { FunctionLowering.movesParameter($0, parameter) })

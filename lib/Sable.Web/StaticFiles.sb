@@ -110,16 +110,46 @@ public struct StaticFileOptions: Sendable {
     public init() { }
 }
 
-/// A file as it is answered: its bytes, media type, validators and
-/// coding.
+/// A file as it is answered: its bytes, or the file they are read from as
+/// they are sent; media type, validators and coding.
 struct FileRepresentation {
     var bytes: U8[>..]
     var contentType: String
-    var etag: String
+    var etag: String?
     var lastModified: UtcDateTime?
     var cacheControl: String?
     var encoding: String? = none
     var varies: Bool = false
+
+    /// The open file of `size` bytes sent in the bytes' place.
+    var file: FileHandle? = none
+    var size: Int = 0
+
+    /// Its `Content-Disposition`, if it has one.
+    var disposition: String? = none
+
+    /// Whether a range of it may be asked for.
+    var ranges: Bool = true
+
+    /// How many bytes it has.
+    var total: Int => file != none ? size : bytes.count
+
+    /// So many of its bytes from the offset; none for a HEAD.
+    fn body(_ offset: Int, _ count: Int, head: Bool) -> HttpBody {
+        if head {
+            return HttpBody(bytes: [], contentType: contentType)
+        }
+
+        if let handle = file {
+            return HttpBody(file: handle, offset: offset, count: count, contentType: contentType)
+        }
+
+        if offset == 0 && count == bytes.count {
+            return HttpBody(bytes: bytes, contentType: contentType)
+        }
+
+        return HttpBody(bytes: bytes[offset..<offset + count], contentType: contentType)
+    }
 }
 
 /// Conditional and range requests of a representation (RFC 9110 §13,
@@ -127,9 +157,12 @@ struct FileRepresentation {
 struct FileResponder {
     static fn respond(_ request: HttpServerRequest, _ file: FileRepresentation) -> HttpResponse {
         var headers = HttpHeaders()
-        headers.add("ETag", file.etag)
+        if let tag = file.etag {
+            headers.add("ETag", tag)
+        }
+
         if let modified = file.lastModified {
-            headers.add("Last-Modified", HttpServer.httpDate(modified))
+            headers.add("Last-Modified", HttpDate.format(modified))
         }
 
         if let cache = file.cacheControl {
@@ -144,7 +177,11 @@ struct FileResponder {
             headers.add("Vary", "Accept-Encoding")
         }
 
-        headers.add("Accept-Ranges", "bytes")
+        if let disposition = file.disposition {
+            headers.add("Content-Disposition", disposition)
+        }
+
+        headers.add("Accept-Ranges", file.ranges ? "bytes" : "none")
 
         // If-Match, then If-Unmodified-Since (§13.2.2).
         if let wanted = request.headers.combined(for: "If-Match") {
@@ -172,9 +209,10 @@ struct FileResponder {
             }
         }
 
-        let total = file.bytes.count
+        let total = file.total
+        let head = request.method == .head
         if let range = request.headers["Range"] {
-            if FileResponder.rangeStillApplies(request, file) {
+            if file.ranges && FileResponder.rangeStillApplies(request, file) {
                 guard let span = FileResponder.span(range, total) else {
                     headers.add("Content-Range", "bytes */\(total)")
                     return FileResponder.empty(HttpStatus(code: 416), headers)
@@ -183,14 +221,13 @@ struct FileResponder {
                 if span.0 >= 0 {
                     headers.add("Content-Range", "bytes \(span.0)-\(span.1)/\(total)")
                     headers.add("Content-Length", "\(span.1 - span.0 + 1)")
-                    let part = file.bytes[span.0...span.1].toArray()
-                    return HttpResponse(.partialContent, headers: headers, body: HttpBody(bytes: request.method == .head ? U8[>..]() : part, contentType: file.contentType))
+                    return HttpResponse(.partialContent, headers: headers, body: file.body(span.0, span.1 - span.0 + 1, head: head))
                 }
             }
         }
 
         headers.add("Content-Length", "\(total)")
-        return HttpResponse(.ok, headers: headers, body: HttpBody(bytes: request.method == .head ? U8[>..]() : file.bytes, contentType: file.contentType))
+        return HttpResponse(.ok, headers: headers, body: file.body(0, total, head: head))
     }
 
     static fn empty(_ status: HttpStatus, _ headers: HttpHeaders) -> HttpResponse {
@@ -204,38 +241,41 @@ struct FileResponder {
     }
 
     /// Whether an If-Match or If-None-Match list has the tag: "*" has
-    /// every one; a weak comparison takes "W/" tags, a strong one none.
-    static fn matches(_ list: String, _ etag: String, strongly: Bool) -> Bool {
-        let own = FileResponder.opaque(etag)
-        for part in list.split(',') {
-            let tag = part.trimmed().toString()
-            if tag == "*" {
+    /// every one, even none; a weak comparison takes "W/" tags, a strong
+    /// one none. A "*" among tags is taken as "*", and what is not a tag
+    /// left out.
+    static fn matches(_ list: String, _ given: String?, strongly: Bool) -> Bool {
+        let own = FileResponder.tag(given)
+        for element in HttpHeaders.listElements(list) {
+            if element == "*" {
                 return true
             }
 
-            if strongly && (tag.hasPrefix("W/") || etag.hasPrefix("W/")) {
-                continue
-            }
-
-            if FileResponder.opaque(tag) == own {
-                return true
+            if let tag = try? EntityTag.parse(element) {
+                if own != none && tag.matches(own!, strongly: strongly) {
+                    return true
+                }
             }
         }
 
         return false
     }
 
-    static fn opaque(_ tag: String) -> String {
-        return tag.hasPrefix("W/") ? .fromUtf8Lossy(tag.utf8Bytes()[2...]) : tag
+    static fn tag(_ text: String?) -> EntityTag? {
+        guard let given = text else {
+            return none
+        }
+
+        return try? EntityTag.parse(given)
     }
 
-    /// An HTTP date (IMF-fixdate); none for another form.
+    /// An HTTP date; none for other text.
     static fn date(_ text: String?) -> UtcDateTime? {
         guard let given = text else {
             return none
         }
 
-        return try? UtcDateTime.parse(given.trimmed().toString(), pattern: "ddd, dd MMM yyyy HH:mm:ss 'GMT'")
+        return HttpDate.parse(given)
     }
 
     /// Whether If-Range lets the range be served: none, or its validator
@@ -245,12 +285,15 @@ struct FileResponder {
             return true
         }
 
-        let text = condition.trimmed().toString()
-        if text.hasPrefix("\"") {
-            return !file.etag.hasPrefix("W/") && text == file.etag
+        if let wanted = try? EntityTag.parse(condition) {
+            guard let own = FileResponder.tag(file.etag) else {
+                return false
+            }
+
+            return wanted.matches(own, strongly: true)
         }
 
-        guard let at = FileResponder.date(text), let modified = file.lastModified else {
+        guard let at = FileResponder.date(condition), let modified = file.lastModified else {
             return false
         }
 
@@ -262,56 +305,15 @@ struct FileResponder {
     /// which is answered whole; none for a range of no byte of the file
     /// (416).
     static fn span(_ field: String, _ total: Int) -> (Int, Int)? {
-        let text = field.trimmed().toString()
-        if !text.hasPrefix("bytes=") || text.contains(",") {
+        guard let range = try? HttpRange.parse(field) else {
             return (-1, -1)
         }
 
-        let spec = String.fromUtf8Lossy(text.utf8Bytes()[6...]).trimmed().toString()
-        guard let dash = spec.firstIndex(of: '-') else {
+        if range.unit != "bytes" || range.ranges.count != 1 {
             return (-1, -1)
         }
 
-        let first = spec[..<dash].toString()
-        let last = spec[spec.index(after: dash)...].toString()
-        if first.isEmpty {
-            // The last n bytes.
-            guard let count = try? Int.parse(last) else {
-                return (-1, -1)
-            }
-
-            if count <= 0 || total == 0 {
-                return none
-            }
-
-            return (total - count > 0 ? total - count : 0, total - 1)
-        }
-
-        guard let start = try? Int.parse(first) else {
-            return (-1, -1)
-        }
-
-        if start < 0 {
-            return (-1, -1)
-        }
-
-        if start >= total {
-            return none
-        }
-
-        if last.isEmpty {
-            return (start, total - 1)
-        }
-
-        guard let end = try? Int.parse(last) else {
-            return (-1, -1)
-        }
-
-        if end < start {
-            return (-1, -1)
-        }
-
-        return (start, end < total - 1 ? end : total - 1)
+        return range.ranges[0].span(of: total)
     }
 }
 

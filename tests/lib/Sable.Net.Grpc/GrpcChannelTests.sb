@@ -157,6 +157,50 @@ fn gRPCWebTextIsDecodedAcrossChunksAndPadding() async throws {
     await expectThrows(IoError.self) { _ = try await readAll(GrpcWebTextReader(Chunks(["A!=="]))) }
 }
 
+fn readAll(_ reader: GrpcWebTextReader, into size: Int) async throws(IoError) -> U8[>..] {
+    var room = U8[>..](repeating: 0, count: size)
+    var all: U8[>..] = []
+    while true {
+        let got = try await reader.read(into: &room[0...])
+        if got == 0 {
+            return all
+        }
+
+        all.append(contentsOf: room[0..<got])
+    }
+}
+
+@test(arguments: [1, 2, 3, 5, 64])
+fn gRPCWebTextIsDecodedIntoTheCallersBytes(_ size: Int) async throws {
+    var bytes: U8[>..] = [1, 2, 3]
+    var tail: U8[>..] = []
+    for i in 0..<100 {
+        tail.append(U8(i * 7 % 256))
+    }
+
+    bytes.append(contentsOf: tail)
+    let text = "AQ==AgM=\(Base64.encode(tail))".utf8Bytes()
+    expect(try await readAll(GrpcWebTextReader(HttpBody(bytes: text)), into: size) == bytes, "into \(size)")
+    expect(try await readAll(GrpcWebTextReader(HttpBody(bytes: [])), into: size) == [])
+    await expectThrows(IoError.self) { _ = try await readAll(GrpcWebTextReader(HttpBody(bytes: "A!==".utf8Bytes())), into: size) }
+    // Read as arrays, no more than asked for, the rest kept for the next.
+    let reader = GrpcWebTextReader(HttpBody(bytes: text))
+    expect(try await reader.read(upTo: 0) == [])
+    expect(try await reader.read(upTo: 2) == [1])
+    var rest: U8[>..] = []
+    while true {
+        let chunk = try await reader.read(upTo: size)
+        expect(chunk.count <= size)
+        if chunk.isEmpty {
+            break
+        }
+
+        rest.append(contentsOf: chunk)
+    }
+
+    expect(rest == bytes[1...].toArray())
+}
+
 @test
 fn gRPCWebTrailersAreTheLastFrame() async throws {
     var fields = HttpHeaders()

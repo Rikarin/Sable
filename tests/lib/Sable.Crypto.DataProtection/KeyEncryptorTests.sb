@@ -1,0 +1,123 @@
+module KeyEncryptorTests
+
+// SecretKeyEncryptor and PasswordKeyEncryptor, and a ring's keys
+// encrypted at rest (Sable.Crypto.DataProtection). Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.DataProtection
+
+import DataProtectionSupport
+import Sable.Crypto
+import Sable.Crypto.DataProtection
+import Sable.IO
+import Sable.Testing
+
+/// Argon2id light enough for a test.
+fn quick() -> Argon2id {
+    return try! Argon2id(memoryKiB: 64, iterations: 1, parallelism: 1)
+}
+
+@test(arguments: [16, 24, 32])
+fn aSecretKeyEncryptsUnderEveryAesKeySize(_ size: Int) throws {
+    let encryptor = SecretKeyEncryptor(key: .random(byteCount: size))
+    let secret = SymmetricKey.random(byteCount: 32)
+    let encrypted = try encryptor.encrypt(secret, associatedData: [1, 2])
+    assertEqual(encrypted.count, 12 + 32 + 16)
+    expect(try encryptor.decrypt(encrypted, associatedData: [1, 2]) == secret)
+    assertEqual(encryptor.name, "aes-gcm")
+}
+
+@test
+fn aSecretKeyEncryptorFindsWhatIsWrong() throws {
+    let encryptor = SecretKeyEncryptor(key: .random(byteCount: 32))
+    let encrypted = try encryptor.encrypt(.random(byteCount: 32), associatedData: [1])
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try encryptor.decrypt(encrypted, associatedData: [2]) }
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try SecretKeyEncryptor(key: .random(byteCount: 32)).decrypt(encrypted, associatedData: [1]) }
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try encryptor.decrypt(encrypted[0..<27], associatedData: [1]) }
+    var changed = encrypted
+    changed[20] ^= 1
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try encryptor.decrypt(changed, associatedData: [1]) }
+}
+
+@test
+fn aPasswordEncryptsWithItsParametersStored() throws {
+    let encryptor = PasswordKeyEncryptor(password: "correct horse", argon2: quick())
+    let secret = SymmetricKey.random(byteCount: 32)
+    let encrypted = try encryptor.encrypt(secret, associatedData: [9])
+    assertEqual(encrypted.count, 12 + 16 + 12 + 32 + 16)
+    assertEqual(encryptor.name, "password-argon2id")
+    expect(try encryptor.decrypt(encrypted, associatedData: [9]) == secret)
+    // Another encryptor of the password, of other parameters, reads it.
+    let other = PasswordKeyEncryptor(password: "correct horse", argon2: try Argon2id(memoryKiB: 32, iterations: 2, parallelism: 1))
+    expect(try other.decrypt(encrypted, associatedData: [9]) == secret)
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try PasswordKeyEncryptor(password: "battery staple", argon2: quick()).decrypt(encrypted, associatedData: [9]) }
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try encryptor.decrypt(encrypted, associatedData: [8]) }
+    expectThrows(CryptoError.AuthenticationFailed) { _ = try encryptor.decrypt(encrypted[0..<27], associatedData: [9]) }
+}
+
+@test
+fn aPasswordEncryptorReadsNoParametersBeyondItsLimit() throws {
+    let encryptor = PasswordKeyEncryptor(password: "pw", argon2: quick())
+    var encrypted = try encryptor.encrypt(.random(byteCount: 32), associatedData: [])
+    encrypted.writeU32(0x0200_0000, at: 0, endian: .Big)
+    expectThrows(CryptoError.self) { _ = try encryptor.decrypt(encrypted, associatedData: []) }
+    encrypted.writeU32(0, at: 0, endian: .Big)
+    expectThrows(CryptoError.self) { _ = try encryptor.decrypt(encrypted, associatedData: []) }
+}
+
+@test
+fn theDefaultParametersAreRfc9106s() {
+    let argon2 = PasswordKeyEncryptor.defaultArgon2
+    expect(argon2.memoryKiB == 65536 && argon2.iterations == 3 && argon2.parallelism == 4)
+}
+
+@test
+fn aRingsKeysAreEncryptedAtRest() throws {
+    let files = InMemoryFileSystem()
+    let encryptor = SecretKeyEncryptor(key: .random(byteCount: 32))
+    var options = KeyRingOptions()
+    options.keyEncryptor = encryptor
+    let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: options, clock: testClock())
+    let protector = DataProtector(purpose: "test", keyRing: ring)
+    let payload = try protector.protect([1, 2, 3])
+    let stored = try files.read("keys/key-\(keyId(payload)).json")
+    expect(stored.contains("\"encryptedSecret\"") && stored.contains("\"encryptor\":\"aes-gcm\"") && !stored.contains("\"secret\""), stored)
+    // A ring of the same encryptor reads the key.
+    let again = KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: options, clock: testClock())
+    expect(try DataProtector(purpose: "test", keyRing: again).unprotect(payload) == [1, 2, 3])
+}
+
+@test
+fn aKeyNoEncryptorGivenOpensIsUnreadable() throws {
+    let files = InMemoryFileSystem()
+    var options = KeyRingOptions()
+    options.keyEncryptor = SecretKeyEncryptor(key: .random(byteCount: 32))
+    let payload = try DataProtector(purpose: "test", keyRing: KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: options, clock: testClock())).protect([1])
+    let id = keyId(payload)
+    let reason = "the key \(id) is encrypted with 'aes-gcm', and no key encryptor given decrypts it"
+    // Without an encryptor, and with another key's.
+    let plain = KeyRing(repository: DirectoryKeyRepository("keys", files: files), clock: testClock())
+    expectThrows(DataProtectionError.KeyStorage(reason: reason)) { _ = try DataProtector(purpose: "test", keyRing: plain).unprotect(payload) }
+    var wrong = KeyRingOptions()
+    wrong.keyEncryptor = SecretKeyEncryptor(key: .random(byteCount: 32))
+    wrong.keyDecryptors = [PasswordKeyEncryptor(password: "pw", argon2: quick())]
+    let other = KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: wrong, clock: testClock())
+    expectThrows(DataProtectionError.KeyStorage(reason: reason)) { _ = try DataProtector(purpose: "test", keyRing: other).unprotect(payload) }
+    // An unreadable key is never the default: a readable one is made.
+    let key = try other.defaultKey()
+    expect(key.id != id)
+    let keys = try other.keys()
+    assertEqual(keys.count, 2)
+}
+
+@test
+fn anOldEncryptorStillDecryptsAsANewOneEncrypts() throws {
+    let files = InMemoryFileSystem()
+    let old = PasswordKeyEncryptor(password: "old password", argon2: quick())
+    var before = KeyRingOptions()
+    before.keyEncryptor = old
+    let payload = try DataProtector(purpose: "test", keyRing: KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: before, clock: testClock())).protect([5])
+    var after = KeyRingOptions()
+    after.keyEncryptor = PasswordKeyEncryptor(password: "new password", argon2: quick())
+    after.keyDecryptors = [old]
+    let ring = KeyRing(repository: DirectoryKeyRepository("keys", files: files), options: after, clock: testClock())
+    expect(try DataProtector(purpose: "test", keyRing: ring).unprotect(payload) == [5])
+}

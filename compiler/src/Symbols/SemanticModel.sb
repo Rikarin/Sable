@@ -32,6 +32,13 @@ public final class SemanticModel {
     var diagnostics: SableDiagnostic[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
 
+    /// The local each name token declares, found from 'bound' once
+    /// (localDeclaredBy), and how many times 'bound' had been written then:
+    /// a write since makes it be found again.
+    var declaredLocals: Dictionary<SyntaxToken, LocalSymbol>? = none
+    var declaredLocalsAt: Int = -1
+    var boundWrites: Int = 0
+
     /// Whether the file's bodies have been bound, every one of them, by
     /// this model.
     public private(set) var bodiesBound: Bool = false
@@ -674,8 +681,8 @@ public final class SemanticModel {
             }
 
             let binder = newBinder(scope, function).forDeclaredDefault(parameter)
-            _ = binder.bindDefaultValue(clause.value, parameter, parameter.type)
-            collect(binder)
+            let value = binder.bindDefaultValue(clause.value, parameter, parameter.type)
+            collect(binder, value)
         }
     }
 
@@ -707,11 +714,13 @@ public final class SemanticModel {
         let binder = newBinder(scope, function)
         if let block = body.flatMap({ BlockSyntax.cast($0) }) {
             bound[declaration] = binder.bindFunctionBody(function, block)
+            boundWrites += 1
         } else if let expression = expressionBody.flatMap({ ExpressionSyntax.cast($0) }) {
             bound[declaration] = binder.bindExpressionBody(function, expression)
+            boundWrites += 1
         }
 
-        collect(binder)
+        collect(binder, bound[declaration])
 
         // What runs in the compiler: a const fn's body, a comptime block.
         if let made = bound[declaration] {
@@ -915,7 +924,7 @@ public final class SemanticModel {
         let at = declaration.declarator.node
         let binder = newBinder(scope, accessors.getter)
         let value = binder.bindInitializer(initializer, field.type)
-        collect(binder)
+        collect(binder, value)
 
         if initializers[backing] == none {
             initializerFields.append(backing)
@@ -1002,8 +1011,9 @@ public final class SemanticModel {
         let binder = newBinder(scope, function)
         let body = binder.bindFunctionBody(function, declaration.body)
         bound[declaration.node] = body
+        boundWrites += 1
         comptime[declaration.node] = (function: function, body: body)
-        collect(binder)
+        collect(binder, body)
         diagnostics.append(contentsOf: CompileTimeRules.checkComptime(body))
     }
 
@@ -1025,6 +1035,7 @@ public final class SemanticModel {
                 // are the plain ones, reading and writing it.
                 if SemanticModel.isPlainAccessor(accessor, owner), let property = owner as? FieldSymbol, let backing = property.backingField {
                     bound[accessor.node] = SemanticModel.plainAccessor(accessor, accessorFunction(accessor, owner, valueType), property, backing)
+                    boundWrites += 1
                 }
 
                 continue
@@ -1034,11 +1045,13 @@ public final class SemanticModel {
             let binder = newBinder(scope, function)
             if let body = accessor.body {
                 bound[accessor.node] = binder.bindFunctionBody(function, body)
+                boundWrites += 1
             } else if let expression = accessor.expressionBody {
                 bound[accessor.node] = binder.bindExpressionBody(function, expression)
+                boundWrites += 1
             }
 
-            collect(binder)
+            collect(binder, bound[accessor.node])
         }
     }
 
@@ -1211,17 +1224,44 @@ public final class SemanticModel {
             initializers[field] = value
         }
 
-        collect(binder)
+        collect(binder, value)
     }
 
-    fn collect(_ binder: Binder) {
+    fn collect(_ binder: Binder, _ made: BoundNode? = none) {
+        var untyped = false
         for (syntax, node) in binder.boundNodes {
             bound[syntax] = node
+            boundWrites += 1
+            untyped = untyped || node is BoundError
         }
 
         collectScope(binder)
 
         diagnostics.append(contentsOf: binder.diagnostics)
+
+        // An expression the binder could not type, where it said nothing of
+        // why, and nothing else is wrong that could have left it so (a
+        // parse error, a declaration's): reported here, not left for
+        // lowering to stumble on (#814).
+        if untyped, let root = made, !binder.diagnosticBag.hasErrors, let error = SemanticModel.firstError(root),
+            !compilation.getDiagnostics().contains(where: { $0.severity == .Error }) {
+            diagnostics.append(.error(.ERR_CannotInferType, error.syntax.span, "the compiler cannot work out the type of this expression"))
+        }
+    }
+
+    /// The outermost expression in 'node' that could not be bound.
+    static fn firstError(_ node: BoundNode) -> BoundError? {
+        if let error = node as? BoundError {
+            return error
+        }
+
+        for child in node.children {
+            if let error = SemanticModel.firstError(child) {
+                return error
+            }
+        }
+
+        return none
     }
 }
 

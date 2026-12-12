@@ -83,6 +83,22 @@ public final class Lexer {
     /// Whether a directive was seen.
     public var sawDirective: Bool = false
 
+    // Trivia that recurs, made once a file and shared by every token that
+    // has it (#703): green nodes are immutable and placed by their parents,
+    // so one may stand at many places, as Roslyn's whitespace does. A file
+    // of the standard library is mostly tokens with a space or a line break
+    // after them and an indentation before them; made each time, they and
+    // their lists were most of the objects of a compilation. 'spaces' are
+    // runs of that many spaces, 'lineFeed' and 'crlf' the two line breaks;
+    // 'lists' the lists of up to three of them, by 'Lexer.listKey'.
+    var spaces: GreenNode?[>..] = []
+    var lineFeed: GreenNode? = none
+    var crlf: GreenNode? = none
+    var lists: Dictionary<Int, GreenNode[>..]> = [:]
+
+    /// The longest run of spaces shared.
+    static let longestSharedRun: Int = 64
+
     /// A lexer of the text from the offset: mid-file for an incremental lex.
     public init(_ text: String, _ options: ParseOptions, start: Int = 0) {
         self.text = text
@@ -205,13 +221,39 @@ public final class Lexer {
         tokenStart = position
         let start = position
         let scanned = scanToken()
-        let tokenText = textBetween(start, position)
+        let tokenText = tokenText(scanned.kind, start)
         let trailing = lexTrivia(true)
         return .token(scanned.kind.raw, tokenText, leading: leading, trailing: trailing, value: scanned.value)
     }
 
+    /// The text of the token from 'start' to here: of a kind whose tokens
+    /// all have one text (a keyword's, a punctuator's), that text, which
+    /// is the kind's own and costs nothing, rather than a copy of it each
+    /// time (#703).
+    fn tokenText(_ kind: SableKind, _ start: Int) -> String {
+        if let fixed = kind.text, fixed.utf8Count == position - start && matchesAt(start, fixed) {
+            return fixed
+        }
+
+        return textBetween(start, position)
+    }
+
+    /// Whether the text at the offset is the literal.
+    fn matchesAt(_ start: Int, _ literal: String) -> Bool {
+        let saved = position
+        position = start
+        let same = matches(literal)
+        position = saved
+        return same
+    }
+
     fn lexTrivia(_ isTrailing: Bool) -> GreenNode[>..] {
         var builder: GreenNode[>..] = []
+        // The shared list it is, while there are at most three pieces
+        // (Lexer.listKey), -1 once not; and how many of the pieces are
+        // shared ones: the list is shared only if all of them are.
+        var key = 0
+        var sharedPieces = 0
         while !atEnd {
             let start = position
             if isDirectiveAhead() {
@@ -262,22 +304,39 @@ public final class Lexer {
             }
 
             if Lexer.isSpace(current) {
+                var plain = true
                 while Lexer.isSpace(current) {
+                    plain = plain && current == 0x20
                     position += 1
                 }
 
-                builder.append(trivia(.WhitespaceTrivia, start))
+                let count = position - start
+                if plain && count <= Lexer.longestSharedRun {
+                    builder.append(sharedSpaces(count, start))
+                    sharedPieces += 1
+                    key = Lexer.listKey(key, builder.count, count + 2)
+                } else {
+                    builder.append(trivia(.WhitespaceTrivia, start))
+                }
+
                 continue
             }
 
             if current == 0x0D || current == 0x0A {
                 if current == 0x0D && next == 0x0A {
                     position += 2
+                    builder.append(sharedLineBreak(true))
+                    sharedPieces += 1
+                    key = Lexer.listKey(key, builder.count, 2)
+                } else if current == 0x0A {
+                    position += 1
+                    builder.append(sharedLineBreak(false))
+                    sharedPieces += 1
+                    key = Lexer.listKey(key, builder.count, 1)
                 } else {
                     position += 1
+                    builder.append(trivia(.NewLineTrivia, start))
                 }
-
-                builder.append(trivia(.NewLineTrivia, start))
 
                 // Roslyn's rule: trailing trivia ends at the first line break.
                 if isTrailing {
@@ -313,7 +372,70 @@ public final class Lexer {
             break
         }
 
+        if key <= 0 || sharedPieces != builder.count {
+            return builder
+        }
+
+        if let shared = lists[key] {
+            return shared
+        }
+
+        lists[key] = builder
         return builder
+    }
+
+    /// The key of a list of shared trivia with the piece numbered 'piece'
+    /// (1 a line feed, 2 a CRLF, 2 + n a run of n spaces) as its 'count'th,
+    /// from the key of the pieces before it; -1 for a list that is not
+    /// shared: past three pieces, or after a piece that is not.
+    static fn listKey(_ before: Int, _ count: Int, _ piece: Int) -> Int {
+        if before < 0 || count > 3 {
+            return -1
+        }
+
+        var shift = 1
+        for _ in 1..<count {
+            shift *= 128
+        }
+
+        return before + piece * shift
+    }
+
+    /// The shared run of that many spaces (1 to 'longestSharedRun'), which
+    /// the text has from 'start' to here.
+    fn sharedSpaces(_ count: Int, _ start: Int) -> GreenNode {
+        while spaces.count <= count {
+            spaces.append(none)
+        }
+
+        if let made = spaces[count] {
+            return made
+        }
+
+        let made = trivia(.WhitespaceTrivia, start)
+        spaces[count] = made
+        return made
+    }
+
+    /// The shared line break, '\r\n' or '\n'.
+    fn sharedLineBreak(_ isCrlf: Bool) -> GreenNode {
+        if isCrlf {
+            if let made = crlf {
+                return made
+            }
+
+            let made = GreenNode.trivia(SableKind.NewLineTrivia.raw, "\r\n")
+            crlf = made
+            return made
+        }
+
+        if let made = lineFeed {
+            return made
+        }
+
+        let made = GreenNode.trivia(SableKind.NewLineTrivia.raw, "\n")
+        lineFeed = made
+        return made
     }
 
     fn trivia(_ kind: SableKind, _ start: Int) -> GreenNode {

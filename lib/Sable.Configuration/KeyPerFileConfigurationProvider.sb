@@ -1,0 +1,82 @@
+module Sable.Configuration
+
+import Sable.IO
+
+/// Configuration from a directory of files, each a value: its name the
+/// key, its every `__` a ':', and what it holds the value, one line break
+/// at its end taken off. Docker's secrets (`/run/secrets`) and the volumes
+/// Kubernetes mounts a secret or a config map as are such directories;
+/// .NET's KeyPerFileConfigurationProvider. A directory in it, and a file
+/// whose name starts with the prefix ignored ("ignore." unless told), give
+/// nothing; so does a directory that is optional and not there. Each value
+/// is a secret, never printed.
+///
+/// ```sable
+/// let directory = try! Temp.directory()
+/// try! File.write(directory.path.appending("Database__Password"), "hunter2\n")
+/// try! File.write(directory.path.appending("ignore.notes"), "-")
+/// let values = try! await KeyPerFileConfigurationProvider(directory.path).load()
+/// assert(values.value("Database:Password") == "hunter2" && values.count == 1)
+/// ```
+public struct KeyPerFileConfigurationProvider: ConfigurationProvider {
+    /// Where the files are.
+    public let directory: FilePath
+
+    /// Whether it may be missing.
+    public let optional: Bool
+
+    /// What the names of the files it ignores begin with; "" for none.
+    public let ignoring: String
+
+    /// Whether `Configuration.watch` reloads at its changes.
+    public let reloadOnChange: Bool
+
+    public init(_ directory: FilePath, optional: Bool = false, ignoring: String = "ignore.", reloadOnChange: Bool = false) {
+        self.directory = directory
+        self.optional = optional
+        self.ignoring = ignoring
+        self.reloadOnChange = reloadOnChange
+    }
+
+    /// Its path.
+    public var name: String => "\(directory)"
+
+    /// Its path, if it is reloaded at its changes.
+    public var files: FilePath[>..] => reloadOnChange ? [directory] : []
+
+    /// Its values are secrets, as Docker's and Kubernetes' files are.
+    public var isSecret: Bool => true
+
+    public fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        var values = ConfigurationValues()
+        if !Directory.exists(directory) {
+            if optional {
+                return values
+            }
+
+            throw .NotFound(source: name)
+        }
+
+        do {
+            for file in try Directory.list(directory) {
+                let path = directory.appending(file)
+                if !ignoring.isEmpty && file.hasPrefix(ignoring) || Directory.exists(path) {
+                    continue
+                }
+
+                var value = try File.read(path)
+                if value.hasSuffix("\r\n") {
+                    value = value.trimmingSuffix("\r\n")
+                } else {
+                    value = value.trimmingSuffix("\n")
+                }
+
+                values.set(file.replacing("__", with: ConfigurationPath.separator), value)
+            }
+        } catch {
+            throw .Unreadable(source: name, reason: error.description())
+        }
+
+        return values
+    }
+}

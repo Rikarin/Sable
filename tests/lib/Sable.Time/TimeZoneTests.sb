@@ -3,6 +3,7 @@ module TimeTimeZoneTests
 // Zones of every kind: UTC, fixed, POSIX rules (anywhere), TZif bytes made
 // here, and the system's database where there is one (not on Windows).
 
+import Sable.IO
 import Sable.Testing
 import Sable.Time
 import TimeSupport
@@ -192,6 +193,16 @@ let malformed: (String, U8[>..])[>..] = [
     ("a change to a type that is not there", tzif(version: 0, with: 7, at: 48)),
     ("an abbreviation past the characters", tzif(version: 0, with: 9, at: 54)),
     ("no types", tzif(version: 0, with: 0, at: 39)),
+    ("no characters", tzif(version: 0, with: 0, at: 43)),
+    ("a version before 1", tzif(version: 0x30, with: 0x30, at: 4)),
+    ("a negative count of changes", tzif(version: 0, with: 0xFF, at: 32)),
+    ("a negative count of leap seconds", tzif(version: 0, with: 0xFF, at: 28)),
+    ("a negative count of UT indicators", tzif(version: 0, with: 0xFF, at: 20)),
+    ("a negative count of standard indicators", tzif(version: 0, with: 0xFF, at: 24)),
+    ("version 1 data cut short", tzif(version: 0, at: 0, footer: "")[..<60].toArray()),
+    ("version 2 data cut short", whole[..<130].toArray()),
+    ("no line feed before its footer", tzif(version: 0x32, footer: "BBB-2", with: 0x41, at: 142)),
+    ("a footer that is not UTF-8", tzif(version: 0x32, footer: "BBB-2", with: 0xFF, at: whole.count - 3)),
 ]
 
 @test(arguments: malformed.map { $0.0 })
@@ -303,6 +314,23 @@ fn windowsGivesItsZoneByItsWindowsId() throws {
     let rule = try TimeZone.posix(Runtime.systemText(6))
     expect(zone.offset(at: moment(2026, 1, 15, 12)) == rule.offset(at: moment(2026, 1, 15, 12)))
     expect(zone.offset(at: moment(2026, 7, 15, 12)) == rule.offset(at: moment(2026, 7, 15, 12)))
+
+    // Its changes in 2026 are the rule's: when the clocks change, and to
+    // what; none where it keeps one offset, as UTC (CI's) does.
+    let end = moment(2027, 1, 1, 0)
+    var at = moment(2026, 1, 1, 0)
+    while true {
+        let next = zone.nextTransition(after: at)
+        guard let expected = rule.nextTransition(after: at), expected.instant < end else {
+            expect((next?.instant ?? end) >= end, zone.id)
+            break
+        }
+
+        require(next != none, zone.id)
+        assertEqual(next!.instant, expected.instant)
+        assertEqual(next!.offset, expected.offset)
+        at = expected.instant
+    }
 }
 
 @test
@@ -324,6 +352,86 @@ fn tzdirIsWhereTheDatabaseIs() {
     assertEqual(try! TimeZone.find("UTC").id, "UTC")
     unsafe {
         _ = Runtime.removeEnvironment("TZDIR")
+    }
+}
+
+/// A zoneinfo directory written here: two zones, and what is no zone of
+/// the list (the "posix" and "right" copies, a hidden folder, posixrules,
+/// localtime, Factory, a file that is not TZif, one too short to be).
+fn writeZoneinfo(_ directory: FilePath) throws(IoError) {
+    let zone = tzif(version: 0x32, at: 1800000000, footer: "BBB-2")
+    for folder in ["Test", "posix/Test", "right/Test", ".hidden"] {
+        try Directory.create(directory.appending(folder), recursive: true)
+    }
+
+    for name in ["Test/Zone", "Other", "posix/Test/Zone", "right/Test/Zone", ".hidden/Zone", "posixrules", "localtime", "Factory"] {
+        try File.writeBytes(directory.appending(name), zone)
+    }
+
+    try File.write(directory.appending("Test/README"), "not a zone")
+    try File.writeBytes(directory.appending("Test/Short"), [0x54, 0x5A])
+}
+
+@test
+fn aDirectoryTzdirNamesIsListedAndRead() throws {
+    let temp = try Temp.directory()
+    let zoneinfo = temp.path.appending("zoneinfo")
+    try writeZoneinfo(zoneinfo)
+    unsafe {
+        _ = Runtime.setEnvironment("TZDIR", zoneinfo.string!)
+    }
+
+    // Its zones are the list, in order, on every system.
+    assertEqual(TimeZone.identifiers(), ["Other", "Test/Zone"])
+    let zone = try TimeZone.find("Test/Zone")
+    assertEqual(zone.id, "Test/Zone")
+    assertEqual(zone.offset(at: .fromUnix(1800000000)).toString(), "+02:00")
+    expectThrows(TimeZoneError.Malformed(id: "Test/README")) { _ = try TimeZone.find("Test/README") }
+    unsafe {
+        _ = Runtime.removeEnvironment("TZDIR")
+    }
+
+    // TZ names a file by its absolute path, Windows' too: the zone's id is
+    // what follows "zoneinfo/", else the path.
+    unsafe {
+        _ = Runtime.setEnvironment("TZ", ":" + zoneinfo.appending("Test/Zone").string!)
+    }
+
+    assertEqual(TimeZone.system().id, "Test/Zone")
+    assertEqual(TimeZone.system().offset(at: .fromUnix(1800000000)).toString(), "+02:00")
+    unsafe {
+        _ = Runtime.setEnvironment("TZ", zoneinfo.appending("Other").string!)
+    }
+
+    assertEqual(TimeZone.system().id, "Other")
+    let outside = temp.path.appending("Elsewhere")
+    try File.writeBytes(outside, tzif(version: 0x32, at: 1800000000, footer: "BBB-2"))
+    unsafe {
+        _ = Runtime.setEnvironment("TZ", outside.string!)
+    }
+
+    assertEqual(TimeZone.system().id, outside.string!)
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
+    }
+}
+
+// A TZ that names nothing, or no TZif file, is UTC: empty, a directory, a
+// file that is not there or is no zone.
+@test
+fn aTZThatNamesNoZoneIsUtc() throws {
+    let temp = try Temp.directory()
+    try File.write(temp.path.appending("README"), "not a zone")
+    for tz in ["", ":", temp.path.string!, temp.path.appending("Missing").string!, temp.path.appending("README").string!] {
+        unsafe {
+            _ = Runtime.setEnvironment("TZ", tz)
+        }
+
+        expect(TimeZone.system() == TimeZone.utc, tz)
+    }
+
+    unsafe {
+        _ = Runtime.removeEnvironment("TZ")
     }
 }
 

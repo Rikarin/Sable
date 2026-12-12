@@ -1,0 +1,212 @@
+module TimestampTests
+
+// RFC 3161 timestamps (Sable.Crypto.X509): OpenSSL's requests and answers
+// (tools/conformance/pkcs12/make.py made the files of timestamp/, of an
+// authority of their own) read and verified, the library's issued and
+// verified, and OpenSSL answering the library's requests and verifying its
+// answers where it is there. Run with tools/stdlib-coverage.sh
+// Sable.Crypto.X509.
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Process
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Time
+
+let directory: String = "tests/lib/Sable.Crypto.X509/timestamp"
+
+fn bytes(_ name: String) -> U8[>..] {
+    return try! File.readBytes("\(directory)/\(name)")
+}
+
+let content: U8[>..] = try! File.readBytes("tests/lib/Sable.Crypto.X509/cms/content.txt")
+let root: Certificate = try! .parse(pem: try! File.read("\(directory)/root.crt"))
+let authority: Certificate = try! .parse(pem: try! File.read("\(directory)/tsa.crt"))
+let authorityKey: PrivateKey = try! .parse(pem: try! File.read("\(directory)/tsa.key"))
+
+@test
+fn openSslsRequestsAreRead() throws {
+    let request = try TimestampRequest.parse(der: bytes("request.tsq"))
+    expect(request.hashAlgorithm == .Sha256 && request.digest == HashAlgorithm.Sha256.digest(of: content).bytes)
+    expect(request.nonce != none && request.wantsCertificates && request.policy == none)
+    expect(request.der == bytes("request.tsq"))
+    let short = try TimestampRequest.parse(der: bytes("request-short.tsq"))
+    expect(short.hashAlgorithm == .Sha512 && short.digest == HashAlgorithm.Sha512.digest(of: content).bytes)
+    expect(short.nonce == none && !short.wantsCertificates && short.policy == ObjectIdentifier([1, 2, 3, 4, 5]))
+    expect(short.der == bytes("request-short.tsq"))
+    expect(try TimestampRequest.parse(der: bytes("request-sha384.tsq")).hashAlgorithm == .Sha384)
+}
+
+@test
+fn openSslsAnswerIsVerified() throws {
+    let request = try TimestampRequest.parse(der: bytes("request.tsq"))
+    let token = try TimestampToken.parse(response: bytes("reply.tsr"))
+    expect(token.policy == ObjectIdentifier([1, 2, 3, 4, 1]) && token.serialNumber == [2])
+    expect(token.hashAlgorithm == .Sha256 && token.nonce == request.nonce && token.isOrdered)
+    expect(token.accuracy == Duration.nanoseconds(1_500_100_000))
+    expect(token.authorityName == .Directory(authority.subject))
+    expect(token.signedData.certificates.contains(authority) && token.signedData.certificates.contains(root))
+    expect(try token.verify(request) == authority)
+    expect(try token.verify(message: content) == authority)
+    expect(try TimestampToken.parse(der: token.der).der == token.der)
+    _ = try CertificateVerifier(roots: TrustStore([root])).verify(authority, intermediates: token.signedData.certificates, purpose: .timeStamping, at: token.time)
+
+    expectThrows(CertificateError.Invalid(reason: "a timestamp of another message")) { _ = try token.verify(message: []) }
+    let other = try TimestampRequest(digest: request.digest, hash: .Sha256)
+    expectThrows(CertificateError.Invalid(reason: "a timestamp of another nonce than the request's")) { _ = try token.verify(other) }
+    let short = try TimestampRequest.parse(der: bytes("request-short.tsq"))
+    expectThrows(CertificateError.Invalid(reason: "a timestamp of another digest than the request's")) { _ = try token.verify(short) }
+}
+
+@test
+fn aTokenWithoutCertificatesIsVerifiedWithTheAuthoritys() throws {
+    let request = try TimestampRequest.parse(der: bytes("request-short.tsq"))
+    let token = try TimestampToken.parse(der: bytes("token-short.der"))
+    expect(token.signedData.certificates.isEmpty && token.signedData.signers[0].digestAlgorithm == .Sha384)
+    expect(token.policy == ObjectIdentifier([1, 2, 3, 4, 5]) && token.accuracy == none && !token.isOrdered)
+    expect(token.nonce == none && token.authorityName == none)
+    expectThrows(CertificateError.UnknownIssuer(issuer: "CN=Sable Test Root")) { _ = try token.verify(request) }
+    // Its ESS attribute is of SHA-1, RFC 2634's.
+    expect(try token.verify(request, certificates: [root, authority]) == authority)
+}
+
+@test
+fn aRefusalIsAnError() {
+    expectThrows(
+        CertificateError.Invalid(reason: "the timestamping authority refused (status 2: Message digest algorithm is not supported., failure 1)")
+    ) {
+        _ = try TimestampToken.parse(response: bytes("reply-refused.tsr"))
+    }
+
+    expectThrows { _ = try TimestampToken.parse(response: [0x30, 0x00]) }
+    expectThrows { _ = try TimestampToken.parse(der: bytes("request.tsq")) }
+    expectThrows { _ = try TimestampToken.parse(der: try! File.readBytes("tests/lib/Sable.Crypto.X509/cms/signed-ec.der")) }
+    expectThrows { _ = try TimestampRequest.parse(der: [0x30, 0x03, 0x02, 0x01, 0x02]) }
+}
+
+@test
+fn requestsOfWhatIsNotADigestAreRefused() {
+    expectThrows(CertificateError.Unsupported(reason: "a timestamp of a digest by Sha3_256")) { _ = try TimestampRequest(hashing: content, hash: .Sha3_256) }
+    expectThrows(CertificateError.Invalid(reason: "a digest of 3 bytes, not Sha256's 32")) { _ = try TimestampRequest(digest: [1, 2, 3], hash: .Sha256) }
+    let digest = HashAlgorithm.Sha1.digest(of: content).bytes
+    expectThrows(CertificateError.Invalid(reason: "a nonce that is not an INTEGER's fewest bytes")) {
+        _ = try TimestampRequest(digest: digest, hash: .Sha1, nonce: [0, 1])
+    }
+
+    expectThrows { _ = try TimestampRequest(digest: digest, hash: .Sha1, nonce: []) }
+    expect((try? TimestampRequest(digest: digest, hash: .Sha1, nonce: [0xFF])) != none)
+}
+
+@test(arguments: [true, false])
+fn theLibrarysTokensAreVerified(_ wantsCertificates: Bool) throws {
+    let request = try TimestampRequest(hashing: content, hash: .Sha384, policy: ObjectIdentifier([1, 2, 3, 4, 5]), wantsCertificates: wantsCertificates)
+    let time = UtcDateTime { secondsSinceEpoch: 1_900_000_000, nanosecond: 250_000_000 }
+    let issued = try TimestampToken.issue(
+        for: request,
+        key: authorityKey,
+        certificate: authority,
+        chain: [root],
+        serialNumber: [0x80, 0x01],
+        time: time,
+        policy: ObjectIdentifier([1, 2, 3, 4, 1]),
+        accuracy: Duration.microseconds(2_003_004),
+        isOrdered: true
+    )
+    let token = try TimestampToken.parse(response: issued.response)
+    expect(token.der == issued.der && token.time == time && token.serialNumber == [0, 0x80, 0x01])
+    expect(token.policy == ObjectIdentifier([1, 2, 3, 4, 5]) && token.accuracy == Duration.microseconds(2_003_004) && token.isOrdered)
+    expect(token.signedData.certificates.count == (wantsCertificates ? 2 : 0))
+    expect(try token.verify(request, certificates: [authority]) == authority)
+    expect(try token.verify(message: content, certificates: [authority]) == authority)
+
+    // Of whole seconds, and no accuracy.
+    let plain = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], time: .fromUnix(1_900_000_000), policy: ObjectIdentifier([1, 2, 3]))
+    expect(plain.accuracy == none && !plain.isOrdered && plain.time == .fromUnix(1_900_000_000))
+}
+
+@test
+fn whatIsNoAuthoritysIsRefused() throws {
+    let request = try TimestampRequest(hashing: content)
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let plain = try CertificateBuilder(subject: DistinguishedName(commonName: "Plain")).selfSigned(with: key)
+    let token = try TimestampToken.issue(for: request, key: key, certificate: plain, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    expectThrows(CertificateError.NotForPurpose(reason: "the certificate of CN=Plain is not one for timestamping alone, critically")) { _ = try token.verify(request) }
+
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "Two"))
+    builder.purposes = [.timeStamping, .codeSigning]
+    let two = try builder.selfSigned(with: key)
+    let twoToken = try TimestampToken.issue(for: request, key: key, certificate: two, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    expectThrows { _ = try twoToken.verify(request) }
+
+    expectThrows(CertificateError.Invalid(reason: "a key that is not the certificate's")) {
+        _ = try TimestampToken.issue(for: request, key: key, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2]))
+    }
+
+    expectThrows(CertificateError.Invalid(reason: "a timestamp of no serial number")) {
+        _ = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [], policy: ObjectIdentifier([1, 2]))
+    }
+
+    expectThrows(CertificateError.Invalid(reason: "an accuracy of less than a microsecond")) {
+        _ = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, serialNumber: [1], policy: ObjectIdentifier([1, 2]), accuracy: .nanoseconds(10))
+    }
+}
+
+/// OpenSSL's ts, with a configuration of an authority of the fixtures' key.
+fn openSsl(_ arguments: String[:], _ scratch: String) throws -> Completed {
+    let configuration = "\(scratch)/ts.cnf"
+    if !File.exists(configuration) {
+        let forward = scratch.replacing("\\", with: "/")
+        try File.write("\(scratch)/serial.txt", "2A\n")
+        try File.write(
+            configuration,
+            "[tsa]\ndefault_tsa = authority\n[authority]\nserial = \(forward)/serial.txt\nsigner_cert = \(directory)/tsa.crt\nsigner_key = \(directory)/tsa.key\n"
+            + "certs = \(directory)/root.crt\nsigner_digest = sha256\ndefault_policy = 1.2.3.4.1\ndigests = sha256, sha384, sha512\n"
+            + "ess_cert_id_alg = sha256\n"
+        )
+    }
+
+    var all: String[>..] = ["ts"]
+    all.append(contentsOf: arguments)
+    all.append(contentsOf: ["-config", configuration])
+    return try Process.run("openssl", all)
+}
+
+@test
+fn openSslAnswersAndVerifiesTheLibrarys() throws {
+    let found = (try? Process.run("openssl", ["version"]))?.succeeded ?? false
+    try skip(if: !found, "no openssl to run")
+    let made = try Temp.directory()
+    let scratch = "\(made.path)"
+    let requestFile = "\(scratch)/request.tsq"
+    let replyFile = "\(scratch)/reply.tsr"
+    let ownFile = "\(scratch)/own.tsr"
+    let dataFile = "\(scratch)/content.txt"
+    let request = try TimestampRequest(hashing: content, hash: .Sha512)
+    try File.writeBytes(requestFile, request.der)
+    try File.writeBytes(dataFile, content)
+
+    // OpenSSL reads the request and answers it; the answer is verified here.
+    let text = try openSsl(["-query", "-in", requestFile, "-text"], scratch)
+    expect(text.succeeded && text.output.contains("sha512") && text.output.contains("Certificate required: yes"))
+    let answered = try openSsl(["-reply", "-queryfile", requestFile, "-out", replyFile], scratch)
+    expect(answered.succeeded)
+    let token = try TimestampToken.parse(response: try File.readBytes(replyFile))
+    expect(try token.verify(request) == authority)
+    // OpenSSL counts on from the serial file's number.
+    expect(token.serialNumber == [0x2B])
+
+    // The library answers it; OpenSSL verifies the answer, of the request
+    // and of the content.
+    let issued = try TimestampToken.issue(for: request, key: authorityKey, certificate: authority, chain: [root], serialNumber: [9], policy: ObjectIdentifier([1, 2, 3, 4, 1]))
+    try File.writeBytes(ownFile, issued.response)
+    let roots = "\(directory)/root.crt"
+    let ofRequest = try openSsl(["-verify", "-queryfile", requestFile, "-in", ownFile, "-CAfile", roots], scratch)
+    expect(ofRequest.succeeded, ofRequest.errors)
+    let ofData = try openSsl(["-verify", "-data", dataFile, "-in", ownFile, "-CAfile", roots], scratch)
+    expect(ofData.succeeded, ofData.errors)
+    let other = try TimestampRequest(hashing: [1, 2, 3], hash: .Sha512)
+    try File.writeBytes(requestFile, other.der)
+    expect(!(try openSsl(["-verify", "-queryfile", requestFile, "-in", ownFile, "-CAfile", roots], scratch)).succeeded)
+}

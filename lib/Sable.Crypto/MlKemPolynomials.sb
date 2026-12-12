@@ -1,0 +1,394 @@
+module Sable.Crypto
+
+// ML-KEM's arithmetic (FIPS 203 §4.3): polynomials of 256 coefficients modulo
+// q = 3329, each an I32 at an address, 1024 bytes a polynomial. Products are
+// in Montgomery's form, R = 2^16, and reduced as the reference implementation
+// of CRYSTALS-Kyber does; nothing branches on, or is indexed by, a
+// coefficient.
+
+/// The modulus.
+let mlKemQ: I32 = 3329
+
+/// The bytes of a polynomial.
+let mlKemPolynomialBytes = 1024
+
+/// ζ^BitRev7(i) · R mod q for i below 128, ζ = 17, centred: the NTT's factors.
+let mlKemZetas: I32[>..] = mlKemMakeZetas()
+
+fn mlKemMakeZetas() -> I32[>..] {
+    var zetas: I32[>..] = []
+    var i = 0
+    while i < 128 {
+        var reversed = 0
+        var bit = 0
+        while bit < 7 {
+            reversed = reversed | (((i >> bit) & 1) << (6 - bit))
+            bit += 1
+        }
+
+        var power = 2285
+        var exponent = 0
+        while exponent < reversed {
+            power = power * 17 % 3329
+            exponent += 1
+        }
+
+        zetas.append(I32(power > 1664 ? power - 3329 : power))
+        i += 1
+    }
+
+    return zetas
+}
+
+/// a·R⁻¹ mod q, between -q and q, for a between -q·2^15 and q·2^15.
+@inline(always)
+fn mlKemMontgomery(_ a: I32) -> I32 {
+    let t = I32((a &* -3327) unchecked as I16)
+    return (a &- t &* 3329) >> 16
+}
+
+/// a mod q, centred, for a of 16 bits.
+@inline(always)
+fn mlKemBarrett(_ a: I32) -> I32 {
+    let t = ((20159 &* a) &+ (1 << 25)) >> 26
+    return a &- t &* 3329
+}
+
+/// a mod q from 0 to q, for a between -q and q.
+@inline(always)
+fn mlKemPositive(_ a: I32) -> I32 {
+    return a &+ ((a >> 31) & 3329)
+}
+
+@inline(always)
+unsafe fn mlKemLoad(_ poly: Int, _ i: Int) -> I32 {
+    return RawPtr<I32>(address: poly).load(at: i)
+}
+
+@inline(always)
+unsafe fn mlKemStore(_ poly: Int, _ i: Int, _ value: I32) {
+    RawPtr<I32>(address: poly).store(value, at: i)
+}
+
+/// Each coefficient mod q, centred.
+unsafe fn mlKemReduce(_ poly: Int) {
+    var i = 0
+    while i < 256 {
+        mlKemStore(poly, i, mlKemBarrett(mlKemLoad(poly, i)))
+        i += 1
+    }
+}
+
+/// Each coefficient times R (FIPS 203's products leave R⁻¹).
+unsafe fn mlKemToMontgomery(_ poly: Int) {
+    var i = 0
+    while i < 256 {
+        mlKemStore(poly, i, mlKemMontgomery(mlKemLoad(poly, i) &* 1353))
+        i += 1
+    }
+}
+
+/// r = a + b.
+unsafe fn mlKemAdd(_ r: Int, _ a: Int, _ b: Int) {
+    var i = 0
+    while i < 256 {
+        mlKemStore(r, i, mlKemLoad(a, i) &+ mlKemLoad(b, i))
+        i += 1
+    }
+}
+
+/// r = a - b.
+unsafe fn mlKemSubtract(_ r: Int, _ a: Int, _ b: Int) {
+    var i = 0
+    while i < 256 {
+        mlKemStore(r, i, mlKemLoad(a, i) &- mlKemLoad(b, i))
+        i += 1
+    }
+}
+
+/// The number-theoretic transform in place (Algorithm 9), its output in
+/// bit-reversed order and reduced.
+unsafe fn mlKemNtt(_ poly: Int) {
+    var k = 1
+    var length = 128
+    while length >= 2 {
+        var start = 0
+        while start < 256 {
+            let zeta = mlKemZetas[k]
+            k += 1
+            var j = start
+            while j < start + length {
+                let t = mlKemMontgomery(zeta &* mlKemLoad(poly, j + length))
+                let a = mlKemLoad(poly, j)
+                mlKemStore(poly, j + length, a &- t)
+                mlKemStore(poly, j, a &+ t)
+                j += 1
+            }
+
+            start += 2 * length
+        }
+
+        length >>= 1
+    }
+
+    mlKemReduce(poly)
+}
+
+/// The inverse transform in place (Algorithm 10), times R: of a product of
+/// two transforms, the product itself.
+unsafe fn mlKemInverseNtt(_ poly: Int) {
+    var k = 127
+    var length = 2
+    while length <= 128 {
+        var start = 0
+        while start < 256 {
+            let zeta = mlKemZetas[k]
+            k -= 1
+            var j = start
+            while j < start + length {
+                let t = mlKemLoad(poly, j)
+                let u = mlKemLoad(poly, j + length)
+                mlKemStore(poly, j, mlKemBarrett(t &+ u))
+                mlKemStore(poly, j + length, mlKemMontgomery(zeta &* (u &- t)))
+                j += 1
+            }
+
+            start += 2 * length
+        }
+
+        length <<= 1
+    }
+
+    var i = 0
+    while i < 256 {
+        mlKemStore(poly, i, mlKemMontgomery(mlKemLoad(poly, i) &* 1441))
+        i += 1
+    }
+}
+
+/// r += a·b, of transforms (Algorithm 11), times R⁻¹.
+unsafe fn mlKemMultiplyAdd(_ r: Int, _ a: Int, _ b: Int) {
+    var i = 0
+    while i < 64 {
+        let zeta = mlKemZetas[64 + i]
+        mlKemBaseMultiplyAdd(r, a, b, 4 * i, zeta)
+        mlKemBaseMultiplyAdd(r, a, b, 4 * i + 2, 0 &- zeta)
+        i += 1
+    }
+}
+
+/// (a0 + a1·X)(b0 + b1·X) mod X² - ζ, added to the pair of r at an index.
+@inline(always)
+unsafe fn mlKemBaseMultiplyAdd(_ r: Int, _ a: Int, _ b: Int, _ at: Int, _ zeta: I32) {
+    let a0 = mlKemLoad(a, at)
+    let a1 = mlKemLoad(a, at + 1)
+    let b0 = mlKemLoad(b, at)
+    let b1 = mlKemLoad(b, at + 1)
+    let low = mlKemMontgomery(mlKemMontgomery(a1 &* b1) &* zeta) &+ mlKemMontgomery(a0 &* b0)
+    let high = mlKemMontgomery(a0 &* b1) &+ mlKemMontgomery(a1 &* b0)
+    mlKemStore(r, at, mlKemLoad(r, at) &+ low)
+    mlKemStore(r, at + 1, mlKemLoad(r, at + 1) &+ high)
+}
+
+/// The vector a times the vector b, both transforms of 'rank' polynomials:
+/// r = Σ a[i]·b[i], times R⁻¹ and reduced.
+unsafe fn mlKemDot(_ r: Int, _ a: Int, _ b: Int, rank: Int) {
+    Native.zero(r, mlKemPolynomialBytes)
+    var i = 0
+    while i < rank {
+        mlKemMultiplyAdd(r, a + i * mlKemPolynomialBytes, b + i * mlKemPolynomialBytes)
+        i += 1
+    }
+
+    mlKemReduce(r)
+}
+
+/// A transform sampled from SHAKE128(ρ ‖ x ‖ y) (Algorithm 7), whose
+/// coefficients are below q: what is read and refused is of ρ, public.
+unsafe fn mlKemSampleNtt(_ poly: Int, _ rho: U8[:], _ x: Int, _ y: Int) {
+    var shake = Shake128()
+    shake.update(rho)
+    shake.update([x unchecked as U8, y unchecked as U8])
+    var reader = shake.reader()
+    var count = 0
+    while count < 256 {
+        let block = reader.read(count: 168)
+        var i = 0
+        while i < 168 && count < 256 {
+            let b0 = I32(block[i])
+            let b1 = I32(block[i + 1])
+            let b2 = I32(block[i + 2])
+            let d1 = b0 | ((b1 & 15) << 8)
+            let d2 = (b1 >> 4) | (b2 << 4)
+            if d1 < mlKemQ {
+                mlKemStore(poly, count, d1)
+                count += 1
+            }
+
+            if d2 < mlKemQ && count < 256 {
+                mlKemStore(poly, count, d2)
+                count += 1
+            }
+
+            i += 3
+        }
+    }
+}
+
+/// A polynomial of the centred binomial distribution of η, 2 or 3, from
+/// PRF(σ, n) = SHAKE256(σ ‖ n) (Algorithms 8 and 2).
+unsafe fn mlKemSampleNoise(_ poly: Int, _ sigma: U8[:], _ n: Int, eta: Int) {
+    var shake = Shake256()
+    shake.update(sigma)
+    shake.update([n unchecked as U8])
+    var bytes = shake.finalize(count: 64 * eta)
+    if eta == 2 {
+        var i = 0
+        while i < 32 {
+            let t = bytes.readU32(at: 4 * i, endian: .Little)
+            let d = (t & 0x55555555) &+ ((t >> 1) & 0x55555555)
+            var j = 0
+            while j < 8 {
+                let a = (d >> U32(4 * j)) & 3
+                let b = (d >> U32(4 * j + 2)) & 3
+                mlKemStore(poly, 8 * i + j, I32(a) &- I32(b))
+                j += 1
+            }
+
+            i += 1
+        }
+    } else {
+        var i = 0
+        while i < 64 {
+            let t = U32(bytes[3 * i]) | (U32(bytes[3 * i + 1]) << 8) | (U32(bytes[3 * i + 2]) << 16)
+            let d = (t & 0x00249249) &+ ((t >> 1) & 0x00249249) &+ ((t >> 2) & 0x00249249)
+            var j = 0
+            while j < 4 {
+                let a = (d >> U32(6 * j)) & 7
+                let b = (d >> U32(6 * j + 3)) & 7
+                mlKemStore(poly, 4 * i + j, I32(a) &- I32(b))
+                j += 1
+            }
+
+            i += 1
+        }
+    }
+
+    bytes.zeroSecurely()
+}
+
+/// The polynomial's coefficients, reduced, as 12 bits each (ByteEncode₁₂).
+unsafe fn mlKemEncode12(_ poly: Int, into bytes: inout U8[>..]) {
+    var i = 0
+    while i < 128 {
+        let a = mlKemPositive(mlKemLoad(poly, 2 * i))
+        let b = mlKemPositive(mlKemLoad(poly, 2 * i + 1))
+        bytes.append(a unchecked as U8)
+        bytes.append(((a >> 8) | (b << 4)) unchecked as U8)
+        bytes.append((b >> 4) unchecked as U8)
+        i += 1
+    }
+}
+
+/// The polynomial of 384 bytes of 12-bit coefficients (ByteDecode₁₂); a
+/// mask of all ones if one is q or more. The mask is no branch: of a
+/// private key, the coefficients are secret.
+unsafe fn mlKemDecode12(_ poly: Int, _ bytes: U8[:], at start: Int) -> I32 {
+    var over: I32 = 0
+    var i = 0
+    while i < 128 {
+        let b0 = I32(bytes[start + 3 * i])
+        let b1 = I32(bytes[start + 3 * i + 1])
+        let b2 = I32(bytes[start + 3 * i + 2])
+        let a = b0 | ((b1 & 15) << 8)
+        let b = (b1 >> 4) | (b2 << 4)
+        over = over | ((mlKemQ &- 1 &- a) >> 31) | ((mlKemQ &- 1 &- b) >> 31)
+        mlKemStore(poly, 2 * i, a)
+        mlKemStore(poly, 2 * i + 1, b)
+        i += 1
+    }
+
+    return over
+}
+
+/// Compress_d of a coefficient from 0 to q: round(2^d/q · x) mod 2^d,
+/// by a multiplication for the division.
+@inline(always)
+fn mlKemCompress(_ x: I32, _ d: Int) -> U64 {
+    let y = (U64(x) << U64(d)) &+ 1664
+    return ((y &* 2580335) >> 33) & ((1 << U64(d)) &- 1)
+}
+
+/// The polynomial's coefficients, reduced, compressed to d bits each and
+/// packed, the lowest first (ByteEncode_d ∘ Compress_d).
+unsafe fn mlKemCompressInto(_ poly: Int, _ d: Int, _ bytes: inout U8[>..]) {
+    var buffer: U64 = 0
+    var bits: U64 = 0
+    var i = 0
+    while i < 256 {
+        buffer = buffer | (mlKemCompress(mlKemPositive(mlKemLoad(poly, i)), d) << bits)
+        bits += U64(d)
+        while bits >= 8 {
+            bytes.append(buffer unchecked as U8)
+            buffer >>= 8
+            bits -= 8
+        }
+
+        i += 1
+    }
+}
+
+/// The polynomial of d-bit values packed at an offset, decompressed
+/// (Decompress_d ∘ ByteDecode_d): round(q/2^d · y).
+unsafe fn mlKemDecompress(_ poly: Int, _ bytes: U8[:], at start: Int, _ d: Int) {
+    var buffer: U64 = 0
+    var bits: U64 = 0
+    var at = start
+    let mask: U64 = (1 << U64(d)) &- 1
+    var i = 0
+    while i < 256 {
+        while bits < U64(d) {
+            buffer = buffer | (U64(bytes[at]) << bits)
+            at += 1
+            bits += 8
+        }
+
+        let y = buffer & mask
+        buffer >>= U64(d)
+        bits -= U64(d)
+        mlKemStore(poly, i, I32(((y &* 3329) &+ (1 << U64(d - 1))) >> U64(d)))
+        i += 1
+    }
+}
+
+/// The 32 bytes of a message as a polynomial: each bit 0, or round(q/2).
+unsafe fn mlKemFromMessage(_ poly: Int, _ message: Int) {
+    var i = 0
+    while i < 32 {
+        let byte = I32(RawPtr<U8>(address: message).load(at: i))
+        var j = 0
+        while j < 8 {
+            let mask = 0 &- ((byte >> I32(j)) & 1)
+            mlKemStore(poly, 8 * i + j, mask & 1665)
+            j += 1
+        }
+
+        i += 1
+    }
+}
+
+/// The polynomial, reduced, compressed to a bit each: 32 bytes at an address.
+unsafe fn mlKemToMessage(_ message: Int, _ poly: Int) {
+    var i = 0
+    while i < 32 {
+        var byte: U64 = 0
+        var j = 0
+        while j < 8 {
+            byte = byte | (mlKemCompress(mlKemPositive(mlKemLoad(poly, 8 * i + j)), 1) << U64(j))
+            j += 1
+        }
+
+        store8(byte unchecked as U8, message &+ i)
+        i += 1
+    }
+}

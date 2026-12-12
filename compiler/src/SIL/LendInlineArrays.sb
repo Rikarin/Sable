@@ -30,7 +30,11 @@ import Sable.Collections
 /// A read ('fixed_lend', 'fixed_lend_slice', a guaranteed value, never
 /// destroyed) also needs what it views to live, unchanged, through every
 /// use of every holder: a parameter, a borrow that ends after them, a value
-/// that is consumed after them (BorrowHeld's keepers). Its header's count
+/// that is consumed after them (BorrowHeld's keepers) — or, for a local
+/// 'var' read through a borrow that ends as the view is made ('for x in
+/// xs[a..<b]', '_ = xs[a..<b]', 'let s = xs[a..<b]'), the local's slot,
+/// written by nothing on the way from the view to the last of those uses:
+/// the view is then of the slot itself. Its header's count
 /// starts at two, so that a write through any holder copies the run first,
 /// as a write to a shared buffer does: the array lent is never changed.
 ///
@@ -87,7 +91,14 @@ public final class LendInlineArrays: SilPass {
                     continue
                 }
 
-                guard let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers) else {
+                if let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers) {
+                    // Lent from what keeps it.
+                } else if let slot = LendInlineArrays.lentSlot(view, uses), LendInlineArrays.unwritten(view, used, slot, uses) {
+                    // Lent from the slot itself, past the borrow it was read through.
+                    let borrow = view.operands[0]
+                    view.setOperand(0, slot)
+                    LendInlineArrays.dropUnused(borrow, view, uses)
+                } else {
                     i += 1
                     continue
                 }
@@ -304,6 +315,19 @@ public final class LendInlineArrays: SilPass {
                     continue
                 }
 
+                // A range of a place's view lent on for a call, as a callee
+                // lent the view lends one ('f(&bytes[1...])', #816): a view
+                // of the same elements, which holds it; given back, the view
+                // again, or its elements copied over the range and let go.
+                if change && builtin.name == "slice_lend_range" && holder is AllocStackInst && builtin.operands[0] === holder && LendInlineArrays.onlyFirst(builtin, holder) {
+                    hold(builtin)
+                    continue
+                }
+
+                if change && builtin.name == "slice_return_range" && PromoteToStack.givesBackOnly(builtin, holder) {
+                    continue
+                }
+
                 // A slot's slice changed where it is (a place's view alone may be).
                 if holder is AllocStackInst && builtin.operands[0] === holder && LendInlineArrays.onlyFirst(builtin, holder) && LendInlineArrays.inPlace(builtin.name, change) {
                     if builtin.name == "array_get_borrowed" && !builtin.type.isTrivial {
@@ -342,6 +366,179 @@ public final class LendInlineArrays: SilPass {
         }
 
         return true
+    }
+
+    /// The function's own slot a read views through a borrow of it — 'xs[a..<b]'
+    /// of a local 'var xs: Int[..8]', whose borrow ends as the view is made
+    /// — when its address goes only where this pass sees what it does:
+    /// loaded, stored to, destroyed, given to a call for the call, to an
+    /// array builtin, or projected to an address that goes only there too.
+    static fn lentSlot(_ view: BuiltinInst, _ uses: Uses) -> AllocStackInst? {
+        guard let borrow = view.operands[0] as? LoadBorrowInst, let slot = borrow.address as? AllocStackInst, !slot.unmanaged else {
+            return none
+        }
+
+        var pending: SilValue[>..] = [slot]
+        var seen = Set<SilValue>()
+        seen.insert(slot)
+        while !pending.isEmpty {
+            let address = pending.removeLast()
+            for user in uses.of(address) {
+                if user is LoadBorrowInst || user is LoadInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                }
+
+                if let store = user as? StoreInst {
+                    if store.value === address {
+                        return none
+                    }
+
+                    continue
+                }
+
+                if let apply = user as? ApplyInst {
+                    if apply.callee === address {
+                        return none
+                    }
+
+                    continue
+                }
+
+                if let apply = user as? TryApplyInst {
+                    if apply.callee === address {
+                        return none
+                    }
+
+                    continue
+                }
+
+                // A view lent to change it, which a call may write through while this one is read: never.
+                if let builtin = user as? BuiltinInst, !SilBuiltins.arrayOperations.contains(builtin.name) || builtin.name.hasPrefix("fixed_lend_mut") {
+                    return none
+                }
+
+                if user.hasResult && user.type is AddressType {
+                    if seen.insert(user) {
+                        pending.append(user)
+                    }
+
+                    continue
+                }
+
+                if !(user is BuiltinInst) {
+                    return none
+                }
+            }
+        }
+
+        return slot
+    }
+
+    /// Whether nothing writes the slot — or so much as gives its address to
+    /// anything but a load — on any path from the view to a use of what
+    /// holds it, a destroy aside: until then the view reads the slot's
+    /// elements as they were.
+    static fn unwritten(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        var addresses = Set<SilValue>()
+        var pending: SilValue[>..] = [slot]
+        addresses.insert(slot)
+        while !pending.isEmpty {
+            let address = pending.removeLast()
+            for user in uses.of(address) {
+                if user.hasResult && user.type is AddressType && addresses.insert(user) {
+                    pending.append(user)
+                }
+            }
+        }
+
+        fn writes(_ instruction: SilInstruction) -> Bool {
+            if instruction is LoadBorrowInst {
+                return false
+            }
+
+            if let load = instruction as? LoadInst, load.kind != .Take {
+                return false
+            }
+
+            return instruction.operands.contains(where: { operand in addresses.contains(operand) })
+        }
+
+        fn reads(_ instruction: SilInstruction) -> Bool {
+            if instruction is DestroyValueInst || instruction is DestroyAddrInst || instruction is DeallocStackInst || instruction is EndBorrowInst {
+                return false
+            }
+
+            return used.contains(instruction)
+        }
+
+        var seenLive = Set<SilBlock>()
+        var seenWritten = Set<SilBlock>()
+        let viewBlock = view.block!
+        var pendingBlocks: (block: SilBlock, start: Int, written: Bool)[>..] = [(block: viewBlock, start: SilEdit.indexOf(viewBlock.instructions, view) + 1, written: false)]
+        while !pendingBlocks.isEmpty {
+            let next = pendingBlocks.removeLast()
+            var written = next.written
+            var through = true
+            var i = next.start
+            while i < next.block.instructions.count {
+                let instruction = next.block.instructions[i]
+                if instruction === view {
+                    through = false
+                    break
+                }
+
+                if written && reads(instruction) {
+                    return false
+                }
+
+                if writes(instruction) {
+                    // A write that is itself a read of the view — the slot assigned
+                    // what holds it, or given to a call with it — changes what it reads.
+                    if reads(instruction) {
+                        return false
+                    }
+
+                    written = true
+                }
+
+                i += 1
+            }
+
+            if !through {
+                continue
+            }
+
+            for successor in next.block.successors {
+                let added = written ? seenWritten.insert(successor) : seenLive.insert(successor)
+                if added {
+                    pendingBlocks.append((block: successor, start: 0, written: written))
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// A borrow nothing reads now that the view does not but its ends, gone with them.
+    static fn dropUnused(_ borrow: SilValue, _ view: BuiltinInst, _ uses: Uses) {
+        guard let read = borrow as? LoadBorrowInst else {
+            return
+        }
+
+        var ends: SilInstruction[>..] = []
+        for user in uses.of(read) {
+            if user is EndBorrowInst {
+                ends.append(user)
+            } else if !(user === view) {
+                return
+            }
+        }
+
+        for end in ends {
+            SilEdit.remove(end.block!, end)
+        }
+
+        SilEdit.remove(read.block!, read)
     }
 
     /// Whether what the view is of lives through every use of what holds

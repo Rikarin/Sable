@@ -1,5 +1,6 @@
 module Sable.Web
 
+import Sable.Concurrency
 import Sable.Net.Http
 import Sable.Validation
 import Sable.Web.Server
@@ -133,6 +134,12 @@ public struct ControllerAction: Sendable {
         self.invoke = ActionBody(invoke)
     }
 
+    /// With the closure, run over its operation as an OpenAPI document is
+    /// made (`Endpoint.withOpenApi`).
+    public mutating fn withOpenApi(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) {
+        invoke.openApi.withLock { $0.append(OpenApiStep(body)) }
+    }
+
     /// Its whole route: the controller's and its own, `[controller]` and
     /// `[action]` replaced.
     ///
@@ -198,10 +205,14 @@ public final class ClosureConvention: ControllerConvention {
     }
 }
 
-/// What runs an action, held.
+/// What runs an action, held; and what it says of its operation in
+/// OpenAPI documents, as `@controller` wrote it from its parameters and
+/// result, then what was added (`ControllerAction.withOpenApi`), which a
+/// request never reads.
 @immutable
 final class ActionBody {
     let body: ActionDelegate
+    let openApi: Mutex<OpenApiStep[>..]> = Mutex([])
 
     init(_ body: @escaping @Sendable ActionDelegate) {
         self.body = body
@@ -300,6 +311,7 @@ extension RouteBuilder {
             }
 
             endpoint.with("controller", group[0].action.controller).with("action", group[0].action.name)
+            ControllerDispatch.describe(endpoint, group)
             endpoints.append(endpoint)
         }
 
@@ -420,6 +432,34 @@ struct ControllerDispatch {
         }
 
         return try await chosen.action.invoke.body(&action)
+    }
+
+    /// What the actions say of the endpoint's operation, tagged by their
+    /// controller and named by it and the first action unless they name
+    /// it.
+    static fn describe(_ endpoint: Endpoint, _ group: MappedAction[>..]) {
+        let first = group[0].action
+        let id = "\(first.controller)_\(first.name)"
+        let tag = first.controller
+        var collected: OpenApiStep[>..] = []
+        for mapped in group {
+            collected.append(contentsOf: mapped.action.invoke.openApi.withLock { $0 })
+        }
+
+        let steps = collected
+        endpoint.withOpenApi { operation in
+            if operation.operationId == none {
+                operation.operationId = id
+            }
+
+            if operation.tags.isEmpty {
+                operation.tags = [tag]
+            }
+
+            for step in steps {
+                step.body(&operation)
+            }
+        }
     }
 
     static fn list(_ versions: ApiVersion[>..]) -> String {

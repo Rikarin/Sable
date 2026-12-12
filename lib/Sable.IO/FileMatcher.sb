@@ -1,0 +1,139 @@
+module Sable.IO
+
+/// Which files are taken, by globs that include them and globs that
+/// exclude them: a path is taken when some include matches it and no
+/// exclude matches it or a directory it is in (`bin` leaves out all in
+/// it). .NET's `FileSystemGlobbing.Matcher`; each glob is a
+/// `Glob`, its paths relative, parts separated by '/'.
+///
+/// `files(in:_:)` walks any `FileSystem`, going into no directory that no
+/// include could reach or that an exclude leaves out.
+///
+/// ```sable
+/// let matcher = try! FileMatcher(include: ["**/*.sb"], exclude: ["tests/**"])
+/// assert(matcher.matches("src/main.sb") && !matcher.matches("tests/a.sb"))
+///
+/// let files = InMemoryFileSystem(["app/src/main.sb": "", "app/src/notes.md": "", "app/tests/a.sb": ""])
+/// assert(try! matcher.files(in: files, "app") == ["src/main.sb"])
+/// ```
+public struct FileMatcher {
+    /// The globs that take a path.
+    public var includes: Glob[>..]
+
+    /// The globs that leave out a path one took.
+    public var excludes: Glob[>..]
+
+    /// The globs, read as `Glob` reads them; an error for one it would
+    /// refuse.
+    public init(include: String[>..], exclude: String[>..] = [], caseSensitive: Bool = true) throws(IoError) {
+        var taken: Glob[>..] = []
+        for pattern in include {
+            taken.append(try Glob(pattern, caseSensitive: caseSensitive))
+        }
+
+        var left: Glob[>..] = []
+        for pattern in exclude {
+            left.append(try Glob(pattern, caseSensitive: caseSensitive))
+        }
+
+        includes = taken
+        excludes = left
+    }
+
+    /// One that takes nothing, until globs are added.
+    public init() {
+        includes = []
+        excludes = []
+    }
+
+    /// Another glob that takes paths.
+    ///
+    /// ```sable
+    /// var matcher = FileMatcher()
+    /// try! matcher.include("*.md")
+    /// assert(matcher.matches("README.md"))
+    /// ```
+    public mutating fn include(_ pattern: String, caseSensitive: Bool = true) throws(IoError) {
+        includes.append(try Glob(pattern, caseSensitive: caseSensitive))
+    }
+
+    /// Another glob that leaves paths out.
+    ///
+    /// ```sable
+    /// var matcher = try! FileMatcher(include: ["*"])
+    /// try! matcher.exclude("*.tmp")
+    /// assert(matcher.matches("a.txt") && !matcher.matches("a.tmp"))
+    /// ```
+    public mutating fn exclude(_ pattern: String, caseSensitive: Bool = true) throws(IoError) {
+        excludes.append(try Glob(pattern, caseSensitive: caseSensitive))
+    }
+
+    /// Whether the relative path is taken: by its text alone, whatever is
+    /// there.
+    public fn matches(_ path: some PathLike) -> Bool {
+        var names: String[>..] = []
+        for part in path.filePath.components {
+            match part.kind {
+                case .Normal          => names.append(.fromUtf8Lossy(part.bytes))
+                case .ParentDirectory => names.append("..")
+                case _                => { }
+            }
+        }
+
+        var directory: String[>..] = []
+        for name in names.dropLast(1) {
+            directory.append(name)
+            if left(directory) {
+                return false
+            }
+        }
+
+        return taken(names)
+    }
+
+    /// The files under the directory of the file system that are taken, by
+    /// their paths from it, parts separated by '/': each directory's names
+    /// in the order the file system lists them, a directory's files where
+    /// its name comes.
+    public fn files(in system: any FileSystem, _ directory: some PathLike) throws(IoError) -> String[>..] {
+        var found: String[>..] = []
+        try walk(system, directory.filePath, [], &found)
+        return found
+    }
+
+    // The files under the names, into what was found.
+    fn walk(_ system: any FileSystem, _ root: FilePath, _ names: String[>..], _ found: inout String[>..]) throws(IoError) {
+        var directory = root
+        for name in names {
+            directory = directory.appending(name)
+        }
+
+        for name in try system.list(directory) {
+            var path = names
+            path.append(name)
+            let metadata = try system.metadata(directory.appending(name))
+            if metadata.isDirectory {
+                if entered(path) {
+                    try walk(system, root, path, &found)
+                }
+            } else if taken(path) {
+                found.append(path.joined(separator: "/"))
+            }
+        }
+    }
+
+    // Whether the file of those names is taken.
+    fn taken(_ names: String[>..]) -> Bool {
+        return includes.contains { $0.matches(names: names) } && !left(names)
+    }
+
+    // Whether an exclude matches the names.
+    fn left(_ names: String[>..]) -> Bool {
+        return excludes.contains { $0.matches(names: names) }
+    }
+
+    // Whether the directory of those names is gone into.
+    fn entered(_ names: String[>..]) -> Bool {
+        return includes.contains { $0.mayMatch(inside: names) } && !left(names)
+    }
+}

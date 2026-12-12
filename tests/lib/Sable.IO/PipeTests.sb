@@ -340,6 +340,46 @@ fn committedBuffersAndAsyncReadsAndWrites() async throws {
     expect(require(await pipe.reader.tryRead()).isCompleted)
 }
 
+// A pipe of so many bytes counting up, its writer completed.
+fn written(_ count: Int) async throws -> (Pipe, U8[>..]) {
+    let pipe = Pipe(segmentSize: 256)
+    var bytes: U8[>..] = []
+    for i in 0..<count {
+        bytes.append(U8(i % 251))
+    }
+
+    try await pipe.writer.write(bytes)
+    await pipe.writer.complete()
+    return (pipe, bytes)
+}
+
+@test
+fn readIntoCopiesAcrossSegmentsAndMakesNoArray() async throws {
+    let (pipe, bytes) = try await written(1000)
+    var room = U8[>..](repeating: 0, count: 600)
+    expect(try await pipe.reader.read(into: &room[0..<0]) == 0, "an empty slice reads none")
+    var all: U8[>..] = []
+    while true {
+        let got = try await pipe.reader.read(into: &room[0...])
+        if got == 0 {
+            break
+        }
+
+        all.append(contentsOf: room[0..<got])
+    }
+
+    expect(all == bytes)
+    // The same read as an array allocates it besides.
+    let (other, _) = try await written(1000)
+    var before = Runtime.allocationCount()
+    expect(try await other.reader.read(into: &room[0...]) == 600)
+    let into = Runtime.allocationCount() - before
+    before = Runtime.allocationCount()
+    expect(try await other.reader.read(upTo: 600).count == 400)
+    let upTo = Runtime.allocationCount() - before
+    expect(into < upTo, "read(into:) allocated \(into) time(s), read(upTo:) \(upTo)")
+}
+
 @test
 fn readsAndFlushesAreCanceledAndEndsComplete() async {
     let pipe = Pipe(pauseWriterThreshold: 4, resumeWriterThreshold: 2, segmentSize: 8)

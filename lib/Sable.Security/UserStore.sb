@@ -1,0 +1,166 @@
+module Sable.Security
+
+import Sable.Concurrency
+
+/// Where a `UserManager` keeps its users: ASP.NET Core Identity's
+/// `IUserStore` and the stores beside it, one protocol. A database's is a
+/// package of its own; `MemoryUserStore` keeps them in the process, for
+/// tests and for a program that runs alone.
+///
+/// Names and addresses are looked up as `User.normalizedUserName` and
+/// `normalizedEmail` have them. `update` saves a copy only over the one it
+/// was made from: the stored user's `concurrencyStamp` must be the one the
+/// manager read.
+///
+/// ```sable
+/// let store: any UserStore = MemoryUserStore()
+/// try! await store.create(User(id: "u1", userName: "ada"))
+/// assert(try! await store.findByName("ADA")?.id == "u1")
+/// assert(try! await store.findById("u2") == none)
+/// ```
+public protocol UserStore: Sendable {
+    /// Adds the user. Throws if a user of its id, name, or address where
+    /// addresses are unique, is there.
+    async fn create(_ user: User) throws(IdentityError)
+
+    /// Saves the user over the one of its id, if that one's concurrency
+    /// stamp is the stamp; throws `ConcurrencyFailure` if not, or if it is
+    /// not there. Throws as `create` does for a name or address taken.
+    async fn update(_ user: User, expectedStamp: String) throws(IdentityError)
+
+    /// Takes the user of the id out, if one is there.
+    async fn delete(id: String) throws(IdentityError)
+
+    /// The user of the id.
+    async fn findById(_ id: String) throws(IdentityError) -> User?
+
+    /// The user of the normalized name.
+    async fn findByName(_ normalized: String) throws(IdentityError) -> User?
+
+    /// The first user of the normalized address.
+    async fn findByEmail(_ normalized: String) throws(IdentityError) -> User?
+
+    /// The user one of whose passkeys has the credential id.
+    async fn findByPasskey(_ credentialId: U8[>..]) throws(IdentityError) -> User?
+}
+
+/// A `UserStore` in the process's memory: what a test gives a
+/// `UserManager`, and what one process alone uses. Addresses unique, unless
+/// told.
+///
+/// ```sable
+/// let store = MemoryUserStore()
+/// try! await store.create(User(id: "u1", userName: "ada", email: "ada@example.com"))
+/// assert(store.count == 1)
+/// assert(try! await store.findByEmail("ADA@EXAMPLE.COM")?.userName == "ada")
+/// ```
+@immutable
+public final class MemoryUserStore: UserStore {
+    let users: Mutex<User[>..]>
+
+    /// Whether two users may not have one address.
+    public let uniqueEmails: Bool
+
+    /// An empty store.
+    public init(uniqueEmails: Bool = true) {
+        users = Mutex([])
+        self.uniqueEmails = uniqueEmails
+    }
+
+    /// How many users it has.
+    public var count: Int => users.withLock { $0.count }
+
+    /// Its users, in the order they were made.
+    public var all: User[>..] => users.withLock { $0 }
+
+    public async fn create(_ user: User) throws(IdentityError) {
+        try users.withLock { (all: inout User[>..]) throws(IdentityError) in
+            for other in all {
+                if other.id == user.id {
+                    throw .ConcurrencyFailure
+                }
+            }
+
+            try check(user, among: all)
+            all.append(user)
+        }
+    }
+
+    public async fn update(_ user: User, expectedStamp: String) throws(IdentityError) {
+        try users.withLock { (all: inout User[>..]) throws(IdentityError) in
+            var at = -1
+            for i in 0..<all.count {
+                if all[i].id == user.id {
+                    at = i
+                }
+            }
+
+            if at < 0 || all[at].concurrencyStamp != expectedStamp {
+                throw .ConcurrencyFailure
+            }
+
+            try check(user, among: all)
+            all[at] = user
+        }
+    }
+
+    public async fn delete(id: String) throws(IdentityError) {
+        users.withLock { (all: inout User[>..]) in
+            var kept: User[>..] = []
+            for user in all {
+                if user.id != id {
+                    kept.append(user)
+                }
+            }
+
+            all = kept
+        }
+    }
+
+    public async fn findById(_ id: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[>..]) in
+            all.first { $0.id == id }
+        }
+    }
+
+    public async fn findByName(_ normalized: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[>..]) in
+            all.first { $0.normalizedUserName == normalized }
+        }
+    }
+
+    public async fn findByEmail(_ normalized: String) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[>..]) in
+            all.first { $0.normalizedEmail == normalized }
+        }
+    }
+
+    public async fn findByPasskey(_ credentialId: U8[>..]) throws(IdentityError) -> User? {
+        return users.withLock { (all: inout User[>..]) in
+            all.first { $0.passkey(credentialId) != none }
+        }
+    }
+
+    // Throws if another user has the user's name, address, or a passkey.
+    fn check(_ user: User, among all: User[:]) throws(IdentityError) {
+        for other in all {
+            if other.id != user.id {
+                if other.normalizedUserName == user.normalizedUserName {
+                    throw .DuplicateUserName(userName: user.userName)
+                }
+
+                for passkey in user.passkeys {
+                    if other.passkey(passkey.credentialId) != none {
+                        throw .DuplicatePasskey
+                    }
+                }
+
+                if let email = user.email {
+                    if uniqueEmails && other.normalizedEmail == user.normalizedEmail {
+                        throw .DuplicateEmail(email: email)
+                    }
+                }
+            }
+        }
+    }
+}

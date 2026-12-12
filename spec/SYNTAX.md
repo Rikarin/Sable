@@ -190,6 +190,8 @@ async (A) -> C      // async function type
 (inout A) -> ()     // takes the caller's A, to change in place; '()' is Void
 A | B | C           // structural union
 some P              // opaque type conforming to P
+                    // (a parameter's: a type parameter of its own, each
+                    // 'some' parameter another; docs/03 §3.2)
 any P               // existential box conforming to P
 any Any             // a value of any type; 'any Any.Type' is a 'Type'
 any P.Type          // a type that conforms to P
@@ -835,6 +837,18 @@ conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
 keep a field.
 
+A closure a payload carries may be `@Sendable`, as a parameter's may (§19):
+the closure given is checked where the union is made, as one passed to such
+a parameter is, so the union may be Sendable, and a `let` the case's pattern
+binds it to may be captured by a task or passed on as `@Sendable`.
+
+```sable
+public union Trust: Sendable {
+    Any
+    Validated(check: @Sendable (String) -> Bool)
+}
+```
+
 ---
 
 ## 10. Enums
@@ -1261,10 +1275,16 @@ subscript with the same indices, each read again giving what it gave — a
 literal, a local or a parameter: `d[k] = (d[k] ?? 0) + 1` is one access, the
 reads of `d[k]` being the value yielded. What else that right side reads is
 read first: only literals, locals and parameters, and its calls only where
-the receiver is a local or an `inout` parameter, which they cannot reach.
-Anything else, and a mutating member or an `inout` argument, reads with `get`
-and stores with `set`. A call through it is a call given a closure; inlined,
-as `Dictionary`'s is, nothing of the closure is left.
+the receiver is a local or an `inout` parameter, which they cannot reach. A
+mutating member whose value is not used goes through it as well
+(`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
+value changed where the `modify` keeps it: its arguments, read first, call
+nothing and read only literals, locals, parameters and their stored fields
+(`append(-i)`), and it neither throws nor waits; one the program declares,
+rather than the standard library's builtin, only where the receiver is a
+local or an `inout` parameter. Anything else, and an `inout` argument, reads
+with `get` and stores with `set`. A call through it is a call given a
+closure; inlined, as `Dictionary`'s is, nothing of the closure is left.
 
 ### Operators
 
@@ -1740,7 +1760,12 @@ B)` opens both — when it is constrained to protocols that are not generic,
 exactly one parameter names it, as exactly `T`, taken by value or `inout`
 (the value is changed in the existential's box, first made its own), and the
 result, if it names it at all, is `T`, which is erased to the existential
-again. Not opened (the callee's copy for the existential runs, so a
+again. A `some P` parameter is a type parameter of its own (docs/03 §3.2),
+opened as one: `twice(shape)` for `fn twice(_ x: some Shape)` too. So is a
+requirement's, called through another existential or on a type parameter:
+`v.visit(shape)` for `v: any Visitor` and `fn visit(_ x: some Shape)` (or
+`<T: Shape>`) gives the witness the value's own type. Not
+opened (the callee's copy for the existential runs, so a
 requirement that takes `Self` is unreachable in it): a type parameter two
 parameters name, since the two existentials may hold different types; one
 a parameter names inside another type (`T?`, `T[]`, `(T) -> Int`); one a result or an error names inside another type (`T?`, `T[]`,
@@ -2072,6 +2097,12 @@ let c = [weak self, count = localCount] (x: Int) => {
     return self.total + count + x
 }
 ```
+
+The list goes before the closure, before its parameters or its `{`:
+`[n = n] { n + 1 }`. A trailing closure has nowhere to write one, so a
+closure that needs it is passed in the parentheses:
+`Task.spawn([n = n] { n })`. Swift's place for it, after the `{`
+(`{ [n = n] in n }`), is an error (S1015).
 
 `[weak x]` and `[unowned x]` capture a class instance without keeping it
 alive, under a name of the closure's own — `self` included. A weak capture is
@@ -2461,16 +2492,22 @@ let templates = #embed(directory: "templates", matching: "**/*.html")
 for page in templates {                           // [(path: String, text: String)]
     print("\(page.path): \(page.text.count) bytes")
 }
+let logo = #embed("logo.png", bytes: true)       // U8[>..]
+let site = #embed(directory: "wwwroot", bytes: true)  // [(path: String, bytes: U8[>..])]
 ```
 
 `#embed` puts files into the program as it is compiled: a file's text is a
 `String` literal, and a directory's files, those whose path in it the
 `matching:` glob takes (every file without one), are an array of
 `(path: String, text: String)` literals in the ordinal order of their paths,
-each path relative to the directory and written with `/`. In the glob, `*` is
+each path relative to the directory and written with `/`. With `bytes: true`
+last, a file is its bytes as they are, a `U8[>..]` of literals (a constant,
+in read-only memory), and a directory's files are `(path: String, bytes:
+U8[>..])`: what is not text, images and fonts, is embedded so. In the glob, `*` is
 any run of characters but `/`, `?` one of them, and `**/` any number of
 directories. Paths are relative to the directory of the file that embeds them,
-and named by string literals. A file that is not there or is not UTF-8, and a
+and named by string literals. A file that is not there or is not UTF-8 (where
+its text is embedded), and a
 file that is not on disk itself (one made in memory, or the standard library's,
 which comes inside the compiler), are S3690. An embedded file is part of the
 build: changing it builds the files that embed it again. A global's type may be
@@ -2496,7 +2533,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type | Closure runs as a task: its captures are Sendable (§19) |
+| `@Sendable` | type of a param of function type, or of a union case's closure payload | Closure runs as a task: its captures are Sendable (§9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |

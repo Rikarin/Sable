@@ -165,6 +165,10 @@ A name, or part of one, selects tests (`--exact` all of it; a function's name
 is then all its cases). `--filter` takes an expression: `tag:`, `name:` and
 `file:` terms — a bare word is a name's — put together with `&`, `|`, `!` and
 parentheses, `*` standing for any text: `--filter 'tag:fast & !name:*Slow*'`.
+Given more than once, `--filter` selects the tests any of its expressions
+selects, as `|` between them would (`--filter tag:fast --filter parse` is
+`--filter '(tag:fast) | (parse)'`), as several names do; a test the
+expressions select must still have one of the names given, if any.
 
 `--junit <path>` and `--trx <path>` write the results as JUnit's XML and as
 Visual Studio's TRX, for a CI to show; `--json <path>` as JSON, an object a line
@@ -275,7 +279,15 @@ a row for each to a tab-separated file: the date, the commit (with `+` for
 uncommitted changes), the benchmark, its median in milliseconds an operation,
 and its allocations, retains and releases. `--emit sil` and `--emit asm` print what the
 benchmarks were compiled to, each and its closures as functions of their own
-(what is inlined into them with them), in place of a run.
+(what is inlined into them with them), in place of a run. The assembly is the
+program's as its link made it, where the link is lld's and optimises the
+whole program (Linux, Windows): the module split into parts as the build
+splits it, and the link's inlining, with it. Elsewhere it is the IR compiled
+whole. `--function <name>` prints a library's function too, by its SIL name
+(`Anbu.Element.invalidate`, with its closures and specialisations; `Anbu.Layout.*`
+for each whose name starts so), so that a program can see what a library's
+code became and compare it between compilers (#783); a name of no function
+is an error, and in the assembly may be one inlined into each of its callers.
 
 *Profile-guided builds.* `sable build --profile-generate <file.sb>` builds a program that
 counts, before each call through a vtable, a witness table or a closure, the
@@ -406,7 +418,14 @@ a program that sends nothing builds and runs where there is none. With
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
 `-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a class
-not bound is a `RawPtr<Opaque>` where a message takes or returns one. A `#define` is a constant: of an
+not bound is a `RawPtr<Opaque>` where a message takes or returns one. An
+object that may be null (`_Nullable`, `nullable`, `__nullable`) is optional,
+`NSColor?`, sent as null where it is `none` and `none` where null comes back;
+one that may not (`_Nonnull`, and every pointer under `NS_ASSUME_NONNULL` or
+`#pragma clang assume_nonnull` that says nothing else) is the object, and so is
+one of no qualifier or `_Null_unspecified`, which Swift unwraps implicitly
+(its `isNull` asks). A pointer that is no bound object (`id`, `const char *`, a
+pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
@@ -687,7 +706,8 @@ let manifest = Package {
 - `lints:` sets each lint's level by its name, as `sable lint --list` names
   them: `"allow"`, `"warn"`, `"error"` or `"deny"` (the same as `"error"`),
   over the lint's default and the workspace's shared levels (§5.2.3), with
-  `@allow(...)` and `@warn(...)` over it in the code (§5.7). `sable check`,
+  `@allow(...)`, `@warn(...)` and `@deny(...)` over it in the code, on a
+  declaration or a local (§5.7). `sable check`,
   `lint`, `fix`, `build` and the language server read them. A name the
   compiler has no lint by, or a level there is not, is an error at its line,
   as S3399 is for `@allow`; the editor completes the names and the levels.
@@ -762,6 +782,14 @@ instead:
   they say which there are. `sable bench -p <member>` names one; `sable fuzz`
   is run in the member's directory.
 
+`-p` may be given more than once to the commands that go over members:
+`sable build`, `check`, `fix`, `lint`, `test` (`--affected` too) and `tree`
+take each member named, in the order named, as they take every member at
+the root (`sable test -p core -p cli` tests both, in turn). The commands of
+one member (`run`, `debug`, `repl`, `bench`, `doc`, `add`, `remove`,
+`publish`, `tool`) take `-p` once: a second is an error that says so, never
+the last one alone.
+
 `sable new` and `init` inside a workspace add the new package to its
 `members`, unless a glob already covers it or `exclude` names it; where
 `members` is computed rather than a literal list, they say what to add
@@ -793,24 +821,30 @@ top-level functions, closures, string interpolation, the collections.
 
 ### 5.2.5 Errors
 
-A manifest's errors are compiler diagnostics with the file and line, shown by
-every command and by the editor as it is typed:
+A manifest's errors are compiler diagnostics with the file, line and column,
+shown by every command and by the editor as it is typed:
 
 ```
-error: package.sb:2: import: a manifest cannot import 'Sable.IO': it imports
+error: package.sb:2:1: import: a manifest cannot import 'Sable.IO': it imports
        only Sable.Build, and may not read or write anything (docs/05 §5.2.4)
-error: package.sb:3: #if: a manifest has no conditional compilation: what
+error: package.sb:3:1: #if: a manifest has no conditional compilation: what
        depends on the platform is data the build applies, such as
        `when: .os(.Linux)` on a dependency (docs/05 §5.2.4)
-error: package.sb:2: effect: a manifest cannot use 'Runtime': it may not read,
+error: package.sb:2:5: effect: a manifest cannot use 'Runtime': it may not read,
        write or wait, so that it means the same on every machine
-error: package.sb:11: manifest: evaluating it took more than 20,000,000 steps:
+error: package.sb:11:1: manifest: evaluating it took more than 20,000,000 steps:
        a manifest is data, and should be quick to compute
 ```
 
-Type errors are the compiler's own, at their line; a value the package model
-refuses (a version that is not semver, a feature naming nothing) is reported
-against the manifest with the setting's path (`package.version`).
+Type errors are the compiler's own, at their place; a value the package
+model refuses (a version that is not semver, a feature naming nothing, a
+setting no target has) is reported with the setting's path
+(`package.version`) at the expression that wrote it: the field
+(`version: "1.x"`), the argument (`branch: "main"` of a `.git(...)`), the
+element of a list (`.path("utils", "util")`). A value the manifest computes
+is placed at the nearest expression it writes: the field that holds it, else
+`let manifest`. An error of the file as a whole has no line:
+`error: package.sb: manifest: ...`.
 
 ### 5.2.6 Evaluation, caching and what other tools read
 
@@ -1282,9 +1316,36 @@ its memory, `_initialize`, `main` — which reads the arguments the page
 gives, runs the program's `main`, and returns its status — and each
 `@export` function. After `main` the instance stays, with its globals:
 `main` gives them their values and, unlike a command's, does not destroy
-them, since the page's calls after it use them. The tasks `main` started
-run to their end before it returns, as everywhere. One thread: no
+them, since the page's calls after it use them. One thread: no
 `Thread`, and the executor runs everything on it.
+
+*Waiting for the page* (#797). The page does nothing while the program
+runs, so a task cannot wait in the program for what the page finishes
+later — a promise settled, a timer. A call of the page's that a task waits
+for (`JavaScript.call` and `JavaScript.wait`, Sable.Core, docs/06 "Calling
+JavaScript") is opened in the runtime (`runtime/page.c`, the browser's
+runtime alone, `SABLE_BROWSER`) with the wait list the task parks in. When
+no task can run until such a call is settled or a sleeper is due, the
+executor goes back to the page (`main_away` in `tasks.c`) instead of
+waiting, and the page's call into the program returns: `main`, an export,
+or `sable_run`. The tasks stay where they suspended. The page settles a
+call once, by its handle (`sable_page_room` and `sable_page_settle`, which
+the loader calls), which queues its task, and calls `sable_run`, which runs
+what can run: the loader does both as the page's promise settles, in the
+order the page settles them, and calls `sable_run` again by `setTimeout`
+when `sable_next_wake` says the earliest sleeper is due — a sleep is not
+spun through while a call is open, or while main has returned. A `main`
+that is not async returns as before, its status the program's, and the
+tasks it leaves waiting run on in the page's later calls. An async `main`
+is polled by the runtime (`sable_task_main_browser`, from the entry
+AsyncLowering makes for a module that outlives `main`): when it waits for
+the page, the `main` export returns before it has finished
+(`sable_main_waiting` says so), and the rest of the entry — its status read,
+its frame given back, the tasks drained — is its finish (`main$finish`),
+which the runtime calls in whichever `sable_run` it finishes in
+(`sable_main_status`). The tasks are dropped as a program's end drops them
+only once none waits for the page or a sleep. `Thread.blockOn` cannot go
+back to the page — its caller is on the stack — and waits as before.
 
 *The language* (SYNTAX.md §24, "JavaScript"): `@extern("js",
 "env.requestFrame") fn requestFrame()` declares a function the page gives,
@@ -1307,15 +1368,24 @@ writes beside the module and the compiler carries: no package, and nothing
 of npm's. `load(source, options)` fetches and instantiates the module with
 the page's imports (`options.imports`, or a function given the program, for
 imports that read its memory), answers its WASI imports as a page can, and
-calls `_initialize`; `program.main()` runs `main` and gives its status;
+calls `_initialize`; `program.main()` runs `main` and gives its status, or
+`undefined` when an async `main` waits for the page, and `program.ended`
+is a promise of the status once `main` has finished (or the program
+exited); `program.settle(handle, value)`, `resolve` and `reject` settle a
+call the program waits for, with a value's text (a promise's once it
+resolves) or an error's message, and `program.run()`, which they ask for
+as the page's microtasks run, runs the program on — a page calls it itself
+after an export of the program that left tasks to run;
 `program.exports` are the module's exports, and `program.bytes(address,
 count)`, `floats`, `ints` and `string` read what the program gives by
 address, a view made afresh each time, as the memory's buffer is replaced
 when it grows. What WASI asks it answers so: the standard output and error
 to the console a line at a time (or to `options.stdout` and `stderr`), the
 clocks from `Date` and `performance`, random bytes from `crypto`, the
-arguments and variables the page gives, a sleep spun through (a page has
-nothing to block on), and no files, directories, sockets or processes,
+arguments and variables the page gives, a sleep the executor cannot go
+back to the page for (a thread's, or a task's in `Thread.blockOn`) spun
+through, as a page has nothing to block on, and no
+files, directories, sockets or processes,
 which the program sees as unsupported, as WASI reports what it has not.
 
 ```js
@@ -1339,7 +1409,11 @@ its memory, gives the page where they are, and asks for the next frame.
 run the module under Node (`NODE`, or on the path), which stands in for
 the page: `run.mjs`, carried beside the loader, loads it with the loader,
 gives it the arguments and `--env` variables, and exits with what `main`
-returns; the harness runs its tests in the one process, as for WASI. The
+returns, once it has finished (`program.ended`): an async `main` waiting for
+the page is run on as the page settles its calls, and one waiting for a
+call the page never settles leaves Node nothing to run, which ends saying
+so, with 1. The harness runs its tests in the one process, as for WASI,
+from its async `main`, so a test may wait for the page. The
 page's imports are what the modules `--imports <module.mjs>` names give,
 to `sable run` and `sable test` alike (#619), and to a package's tests
 also its `tests/**/*.imports.mjs`, in the order of their paths, before
@@ -1360,8 +1434,10 @@ a page's storage; a binding of the DOM, WebGPU or Web Audio, which are
 libraries of `@extern("js")` functions and a loader's imports, not the
 compiler's (SableLang/Platform#13, #14, #16); a `wasm32-unknown-unknown`
 module without wasi-libc, whose runtime would need a C library of its own;
-and a JavaScript string or object crossing, which would need the
-component model or a loader that copies.
+and a JavaScript object crossing, or a string as an `@extern("js")`
+function's parameter or result, which would need the component model or a
+loader that knows the function's signature: a string crosses as text through
+`JavaScript.call`, or as an address and a count of bytes.
 
 ### 5.2.17 Tests a change reaches: `sable test --affected`
 
@@ -1421,63 +1497,159 @@ affected, and the library modules affected that declare `@test`s; with
 `--doc`, the doc examples of the library modules affected too. A package's
 snapshot cases run first, as `sable test` runs them, those selected alone,
 and without its harness when nothing else of it is selected. A package's are run in its harness, under a
-`--filter` of their files' names (put together with one given); a program,
+`--filter` of their files' names (put together with those given); a program,
 or a module of a package of many, by its directory. Nothing else is built.
 A harness all of whose tests are selected runs with no filter of files;
 otherwise the filter names the files selected or, shorter, excludes those
 not, and one still too long for a command line (Windows takes 32,767
 characters) gives way to running the whole harness.
 
-*What imports do not show* is declared in the manifest:
+*What imports do not show* is declared in the manifest: the test programs,
+and what a change selects beyond imports, each a `TestReach` of `code` and
+the `tests` a change to it selects.
 
 ```sable
 let manifest = Package {
     name: "parser",
     version: "0.1.0",
     tests: TestSelection {
-        // A change to these selects every test.
-        inputs: [".github/workflows/", "../shared/schema.json"],
         // Each a test program of its own.
         programs: ["examples/*"],
-        // What a test module reads as it runs: a change selects it alone.
-        data: ["GrammarTests": ["tests/grammars/"]],
+        reaches: [
+            // With no tests named: every test.
+            TestReach { code: ["ci/", "../shared/schema.json"] },
+            // What a test module reads as it runs selects it alone.
+            TestReach { code: ["tests/grammars/"], tests: ["tests/GrammarTests.sb"] },
+        ],
     },
 }
 ```
 
 Each is a pattern as `include` takes, relative to the package, which may go
-up out of it first (`../`). The global inputs are, besides those declared,
-the package's manifest, the workspace's, the lock file and the toolchain's
-pin (`sable-toolchain`): the toolchain, the standard library with it, is one
-input of a user's package. A file under a package that maps to no unit and
-no declared input is listed as *unmapped*: never selected, never passed over
-in silence.
+up out of it first (`../`). A pattern of `tests` names tests by their files:
+the test modules, programs and library modules holding a file it matches,
+which are selected (with what depends on them, as for any change) and run.
+One that names no test `sable test` builds is *run apart*: `--list` says so,
+and `--list --json` lists it in `apart`, for the tool that runs those tests
+(this repository's `tests/compiler`, run by `tools/compiler-tests.py`) to
+take from there; `sable test` runs nothing for it. Tests are named by their
+files rather than by module because a test of another tool has no module,
+and because one spelling then serves both. The global inputs, a change to
+which selects every test, are the package's manifest, the workspace's, the
+lock file and the toolchain's pin (`sable-toolchain`): the toolchain, the
+standard library with it, is one input of a user's package. A file under a
+package that maps to no unit and that no reach's code names is listed as
+*unmapped*: never selected, never passed over in silence.
+
+There is no other spelling of "a change here selects these tests": what were
+`inputs` (every test) and `data` (a test module's fixtures) are reaches, with
+no tests named and with the module's file named. The canonical TOML has them
+as `[[tests.reaches]]` tables of `code` and `tests`.
+
+*The lock file* is compared by package: its version at the merge base with
+its version now, entry by entry. A package added, gone, or locked otherwise
+(its version, source, checksum or dependencies) has changed, and so has every
+package that depends on one that has, directly or through others, in either
+version; the units of the workspace's members among them are touched, and
+nothing else. A lock file that cannot be read in one of its versions is a
+global input as a whole.
+
+*Code followed through its dependencies.* A reach's code may name the
+package's own sources: a compiler's code generator, whose tests are the
+programs the compiler builds, which need running only when a change reaches
+the code that makes them.
+
+```sable
+tests: TestSelection {
+    reaches: [TestReach { code: ["src/CodeGen/", "src/Lowering/", "../runtime/"], tests: ["../tests/e2e/"] }],
+}
+```
+
+A change to a file it names, or to a source file of the package those depend
+on, selects the reach's tests; `--list` says which change and how
+(`reached:`), and `--list --json` lists each reach reached in `reached`.
+Modules are too coarse for this, as a compiler's lints may share a module
+with its binder and its language server one with its driver, so the graph is
+of files, built only for a package whose reaches name a source file of its
+own. A file depends on another, of a module it sees (its own and those it
+imports), that declares at the top level a name it writes; on a file
+extending a type the closure declares (or one of another package) when a
+file of the closure writes one of the extension's members, or at once when
+the extension adds what is used unnamed (a conformance, an initialiser, a
+subscript, an operator); and on a file that puts on a type an attribute a
+generator of the standard library answers to (`@syntax`), whose
+declarations no file has, when it sees its module. That reaches more than
+is used, never less but by a name no file writes (one a package's own
+generator writes, which is not followed). A file gone, whose module the
+code is in, reaches it too; and every reach naming tests is reached when
+every test is selected.
 
 *Systems.* A file whose whole body, after its module and imports, is one
 `#if os(a) || os(b)` without an `#else` is built for those systems alone, and
 what it reaches is selected on them alone.
 
 *Output.* With `--list`, the selection and, for each test, the changed file
-that reached it; with `--list --json`, one object for CI: `count`, the
-`platforms` the whole needs (`["all"]`, or the systems named), the `tests`
-(each `name`, `package`, `kind` — `tests`, `program`, `generator` (a
-snapshot case, named `generators/tests/<case>`) or `library` —
-`directory`, `reason` and `platforms`), the `changed` files, the `unmapped`
-ones, and `everything`, why every test was selected, or null. An empty
-selection succeeds and says so.
+that reached it, each reach reached and its tests run apart; with `--list
+--json`, one object for CI: `count`, the `platforms` the whole needs
+(`["all"]`, or the systems named), the `tests` (each `name`, `package`,
+`kind` — `tests`, `program`, `generator` (a snapshot case, named
+`generators/tests/<case>`) or `library` — `directory`, `reason` and
+`platforms`), the `changed` files, the `unmapped` ones, `everything`, why
+every test was selected, or null, and `reached`: each reach naming tests that
+a change reached, its `package`, `reason`, `tests` and `apart` (patterns
+relative to the repository's root). An empty selection succeeds and says so.
 
 *In this repository* `lib/package.sb` declares the standard library's
 selection, run in `lib/`: each directory of `tests/lib/` is a program, and
-the compiler and the runtime (`../src/`, `../runtime/`) are inputs of every
-test, until the compiler is written in Sable and is units of the graph
-(#496). `tools/affected-tests.py` takes the library's part of its plan from
-`sable test --affected --list --json`.
+the runtime (`../runtime/`) reaches every test. `compiler/package.sb`
+declares the compiler's, run in `compiler/`: its unit tests (`tests/`)
+through the graph of its modules, the fuzz seeds (`fuzz/`) and the syntax's
+sources reaching the tests that read them, and its code generator: the
+lowering and its passes (`src/SIL/`), the emitter and the native build
+(`src/CodeGen/`), the choice of the library's files a program is built with
+(`src/Library.sb`), and the runtime, which reach the programs built with the
+compiler, `../tests/compiler/`, `../tests/lib/` and `../lib/` (the library's
+tests and doc examples), all run apart. A change to the formatter, a lint,
+the language server or the driver's commands does not reach them.
+`tools/affected-tests.py` takes the library's part of its plan from the
+selection in `lib/`, and from the one in `compiler/` whether to add the test
+files that build the library and the examples.
 
-*Not done yet* (#629): CI's selfhost-tests and library-tests jobs, whose
-shards are not yet built from the selection; the lock file diffed by package
-rather than as a whole;
-the self-hosted compiler's units (#496), with the end-to-end set run only
-for a change code generation depends on.
+*In CI.* A pull request runs what its change reaches. `ci.yml`'s first job,
+`select`, fetches the pinned release and runs `tools/ci/select.py`, which
+makes both selections against the pull request's base (the checkout has the
+whole history, for the merge base) and writes the jobs' matrices: with the
+end-to-end set, every file of `tests/compiler`, every module's tests and doc
+examples, and every platform's job; otherwise the files of `tests/compiler`
+`tools/affected-tests.py` maps the change to, the modules the selection in
+`lib/` reaches, the compiler's unit tests when the selection in `compiler/`
+has one (or the change reaches a module the compiler imports), and each
+platform's job (WASI, iOS, Android, the cross-builds, ThreadSanitizer,
+NumPy, the editors) when what it runs is reached. The shards are the full
+run's, cut in proportion to the weight of what is selected; a job with
+nothing to run is skipped, not started. The compiler's build, the syntax's
+generated files and the bootstrap always run. macOS and Windows run only for
+a change that reaches platform-sensitive code (#773): a file of
+`select.py`'s `PLATFORM_PATHS`, the one list of them (the runtime, the
+compiler's native build and link and its discovery of toolchains and
+sysroots, the debuggers' scripts, the bootstrap, CI), a source file with an
+`#if os(...)` or named for a system (`TimeZone+Windows.sb`, `_posix`), or a
+test the selection says is for some systems alone; any other change runs
+Linux's jobs alone, and the build, the bootstrap, the tests, iOS and the
+cross-build run on Windows are not started on the others. A push
+to master, the nightly workflows, a dispatch, and a pull request labelled
+`ci:full` run everything on every platform, and so does a change to CI's own workings
+(`.github/`, the test scripts, the bootstrap), a missing merge base, or a
+selection that fails; the job's summary says what was selected, why, and
+what was not run. `select.py` takes the end-to-end set from the reach
+of `compiler/` that is reached and whose tests run apart under
+`tests/compiler/`, `tests/lib/` or `lib/`. A release before `reached` says
+nothing of reaches, and `select.py` then takes any change to `compiler/src/`
+to reach the code generator, until the pin is a release that has it.
+
+*Not done yet* (#629): CI's time on three pull requests (one of the library
+alone, one of the front end, one of code generation), with the selection
+against a full run, which only CI's runs of them can measure.
 
 ### Deliberate departures from Cargo
 
@@ -1791,8 +1963,9 @@ program's `Point` reads neither `CodePoint` nor `FloatingPoint` (#479).
 The library is declared from its source, as before, whenever that could differ
 or is not worth it: a program that brings a file of the library or declares
 in one of its modules, or extends one of its types (whose members then come in
-another order); a first build, which compiles the library; an optimised
-build of a single file and a fallback to compiling whole; `sable check`,
+another order); a first build, which compiles the library; a compile of a
+single file (an optimised build, `sable dump sil`, a fallback to compiling
+whole) until a compile of it has checked the library whole (below); `sable check`,
 `sable test`'s harness, the documentation, and the language server, whose
 hovers and navigation read the library's files all the time. A library with
 something the symbols do not hold — a generator function (one that
@@ -1801,6 +1974,28 @@ an attribute of its own — has none; `LibrarySymbolsTests`
 (`compiler/tests/Driver`) fails when the standard library gains one. What a
 source generator wrote is not among these: it is source like any other, and
 its declarations are in the symbols of the library it was written for.
+
+**A single file's compile** (#703) has no build cache entry of the library
+to take symbols from. The compile that first checks the library whole with
+a program (Pipeline, LibraryCheck) keeps them instead, written from the
+library declared alone with the constants that compile computed, beside the
+record that the library checks: `$SABLE_HOME/cache/library-symbols/<identity>/`,
+named as that record is, by the library's files, the target and the profile
+(`Library.keepSymbols`). The compile made again after it, and every later
+compile of a program whose library is those files, which reaches into none
+of it (`Compilation.reachesIntoLibrary`) and brings none of its files, takes
+the library's declarations from them (`Library.keptSymbols`), as do the
+generators' describer (`GeneratorRequests`) and a program that reaches into
+the library only until it does (its compilation is then declared from
+source, and checks the library whole, as before). Lowering on demand lists
+the functions of a file lowered on demand from the symbols too
+(`SilGen.takesInterface`), and reads the file only when it lowers one of
+them: a program sorting and joining an array reads 25 of Sable.Core's files
+rather than 277, and `examples/09-todo-api.sb` 960 of its library's 1,605.
+`--timings` says how many it read (`library files parsed`), of the compile
+not made again. What it compiles is the same, to the byte
+(`build-cache-tests.sb`, `cli-tests.sb`'s
+`a-build-is-the-same-whatever-the-cache-held`).
 
 **A dependency's declarations from its interface** (#471). A registry, git
 or path dependency's entry has its symbols too, `<package>.symbols` beside its

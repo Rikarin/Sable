@@ -1473,22 +1473,20 @@ struct VorbisMapping {
 // ---- The inverse MDCT ---------------------------------------------------------------
 
 // y[i] = Σ X[k] cos(2π/n (i + ½ + n/4)(k + ½)), unscaled, of n from 64 to
-// 8192: by a DCT-IV of n/2, itself a complex FFT of n/4 between two
-// rotations.
+// 8192: by a DCT-IV of n/2, itself a complex FFT of n/4 (Sable.Math's
+// FourierTransform) between two rotations.
 struct VorbisMdct {
     let n: Int
 
     // The rotations' cosines and sines: e^(-iπ(j + ¼)/(n/2)), then
-    // e^(-iπ p/(n/2)); and the FFT's, e^(-2πi t/(n/4)).
+    // e^(-iπ p/(n/2)).
     var preCos: F32[>..]
     var preSin: F32[>..]
     var postCos: F32[>..]
     var postSin: F32[>..]
-    var fftCos: F32[>..]
-    var fftSin: F32[>..]
-    var bitReverse: Int[>..]
-    var re: F32[>..]
-    var im: F32[>..]
+    let plan: FourierTransform<F32>
+    var rotated: Complex<F32>[>..]
+    var spectrum: Complex<F32>[>..]
 
     init(_ n: Int) {
         self.n = n
@@ -1498,8 +1496,6 @@ struct VorbisMdct {
         preSin = F32[>..](repeating: 0, count: q)
         postCos = F32[>..](repeating: 0, count: q)
         postSin = F32[>..](repeating: 0, count: q)
-        fftCos = F32[>..](repeating: 0, count: q / 2 + 1)
-        fftSin = F32[>..](repeating: 0, count: q / 2 + 1)
         for j in 0..<q {
             let a = F64.pi * (F64(j) + 0.25) / F64(m)
             preCos[j] = F32(F64.cos(a))
@@ -1509,27 +1505,9 @@ struct VorbisMdct {
             postSin[j] = F32(-F64.sin(b))
         }
 
-        for t in 0...(q / 2) {
-            let a = 2 * F64.pi * F64(t) / F64(q)
-            fftCos[t] = F32(F64.cos(a))
-            fftSin[t] = F32(-F64.sin(a))
-        }
-
-        bitReverse = Int[>..](repeating: 0, count: q)
-        let bits = ilog(q) - 1
-        for i in 0..<q {
-            var r = 0
-            for b in 0..<bits {
-                if ((i >> b) & 1) != 0 {
-                    r |= 1 << (bits - 1 - b)
-                }
-            }
-
-            bitReverse[i] = r
-        }
-
-        re = F32[>..](repeating: 0, count: q)
-        im = F32[>..](repeating: 0, count: q)
+        plan = FourierTransform(count: q)
+        rotated = Complex<F32>[>..](repeating: .zero, count: q)
+        spectrum = Complex<F32>[>..](repeating: .zero, count: q)
     }
 
     // The n/2 coefficients from `at` to n samples in `output`.
@@ -1539,42 +1517,17 @@ struct VorbisMdct {
         for j in 0..<q {
             let a = x[at + 2 * j]
             let b = x[at + m - 1 - 2 * j]
-            let k = bitReverse[j]
-            re[k] = a * preCos[j] - b * preSin[j]
-            im[k] = a * preSin[j] + b * preCos[j]
+            rotated[j] = Complex(a * preCos[j] - b * preSin[j], a * preSin[j] + b * preCos[j])
         }
 
-        // Radix 2, in place, from bit-reversed order.
-        var size = 2
-        while size <= q {
-            let halfSize = size / 2
-            let step = q / size
-            var start = 0
-            while start < q {
-                for k in 0..<halfSize {
-                    let wr = fftCos[k * step]
-                    let wi = fftSin[k * step]
-                    let p = start + k
-                    let s = p + halfSize
-                    let tr = re[s] * wr - im[s] * wi
-                    let ti = re[s] * wi + im[s] * wr
-                    re[s] = re[p] - tr
-                    im[s] = im[p] - ti
-                    re[p] = re[p] + tr
-                    im[p] = im[p] + ti
-                }
-
-                start += size
-            }
-
-            size *= 2
-        }
+        plan.forward(rotated, into: &spectrum)
 
         // u[2p] = Re(d[p]), u[m-1-2p] = -Im(d[p]); then the DCT-IV
         // unfolded to the MDCT's n.
         for p in 0..<q {
-            let dr = re[p] * postCos[p] - im[p] * postSin[p]
-            let di = re[p] * postSin[p] + im[p] * postCos[p]
+            let (re, im) = (spectrum[p].real, spectrum[p].imaginary)
+            let dr = re * postCos[p] - im * postSin[p]
+            let di = re * postSin[p] + im * postCos[p]
             let even = 2 * p
             let odd = m - 1 - 2 * p
             VorbisMdct.place(&output, n, even, dr)

@@ -181,39 +181,211 @@ fn appendUnescapedJson(_ bytes: U8[:], _ start: Int, _ end: Int, to written: ino
 
 // The number the bytes write, as JSON does, rounded to the nearest F64.
 fn jsonFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64 {
+    if let value = jsonShortFloat(bytes, start, end) {
+        return value
+    }
+
+    return jsonLongFloat(bytes, start, end)
+}
+
+// The number the bytes write as the F64 whose shortest form is that number,
+// or none where there is none: an integer past 2^53 that an F64 does not
+// keep, more digits than an F64's, or past its range.
+fn jsonExactFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64? {
+    if let value = jsonShortFloat(bytes, start, end) {
+        return value
+    }
+
+    let value = jsonLongFloat(bytes, start, end)
+    if !value.isFinite {
+        return none
+    }
+
+    let shortest = "\(value)".utf8Bytes()
+    return JsonDecimal(bytes, start, end) == JsonDecimal(shortest, 0, shortest.count) ? value : none
+}
+
+// Fifteen digits or fewer, with no exponent, are an F64, as the power of ten
+// the places are is, and dividing one by the other rounds once; and that
+// F64's shortest form is the number written, as no two numbers of fifteen
+// digits are as close as two F64s. None for the rest.
+@inline(always)
+fn jsonShortFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64? {
     var i = start
     let negative = bytes[i] == 0x2D
     if negative {
         i += 1
     }
 
-    // Fifteen digits or fewer are an F64, as the power of ten the places
-    // are is, and dividing one by the other rounds once.
-    if end - i <= 16 {
-        var value = 0
-        var point = end
-        while i < end {
-            let digit = Int(bytes[i]) - 0x30
-            if digit >= 0 && digit <= 9 {
-                value = value &* 10 &+ digit
-            } else if digit == -2 {
-                point = i + 1
+    if end - i > 16 {
+        return none
+    }
+
+    var value = 0
+    var point = end
+    while i < end {
+        let digit = Int(bytes[i]) - 0x30
+        if digit >= 0 && digit <= 9 {
+            value = value &* 10 &+ digit
+        } else if digit == -2 {
+            point = i + 1
+        } else {
+            return none
+        }
+
+        i += 1
+    }
+
+    if value >= 1000000000000000 {
+        return none
+    }
+
+    let magnitude = point == end ? F64(value) : F64(value) / powersOfTen[end - point]
+    return negative ? -magnitude : magnitude
+}
+
+// The rest, rounded by the text's own reading.
+fn jsonLongFloat(_ bytes: U8[:], _ start: Int, _ end: Int) -> F64 {
+    unsafe {
+        return Runtime.stringFromValidUtf8(bytes[start..<end]).toF64() ?? (bytes[start] == 0x2D ? -F64.infinity : .infinity)
+    }
+}
+
+const powersOfTen: F64[16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+// A number as its significant digits, with no zero first or last, and the
+// power of ten that the first is a tenth of: 0.d1d2… × 10^exponent. Zero
+// has no digits and no sign. Equal numbers are equal JsonDecimals however
+// they are written; an exponent of more than twelve digits is held at a
+// trillion, past any F64's, and is huge.
+@derive(Equatable)
+struct JsonDecimal {
+    var negative: Bool
+    var digits: U8[>..]
+    var exponent: Int
+    var isHuge: Bool = false
+
+    // The decimal of a number in JSON's grammar, or in Sable's, whose
+    // exponent may have '+'.
+    init(_ bytes: U8[:], _ start: Int, _ end: Int) {
+        var i = start
+        self.negative = bytes[i] == 0x2D
+        if self.negative {
+            i += 1
+        }
+
+        self.digits = []
+        self.exponent = 0
+        var places = 0
+        var afterPoint = false
+        var zeros = 0
+        while i < end && bytes[i] != 0x65 && bytes[i] != 0x45 {
+            let byte = bytes[i]
+            if byte == 0x2E {
+                afterPoint = true
+            } else if byte == 0x30 && self.digits.isEmpty {
+                // A zero before the first significant digit.
+                if afterPoint {
+                    places -= 1
+                }
             } else {
-                break
+                if byte == 0x30 {
+                    zeros += 1
+                } else {
+                    for _ in 0..<zeros {
+                        self.digits.append(0x30)
+                    }
+
+                    zeros = 0
+                    self.digits.append(byte)
+                }
+
+                if !afterPoint {
+                    places += 1
+                }
             }
 
             i += 1
         }
 
-        if i == end && value < 1000000000000000 {
-            let magnitude = point == end ? F64(value) : F64(value) / powersOfTen[end - point]
-            return negative ? -magnitude : magnitude
+        if self.digits.isEmpty {
+            // Zero, which has no sign.
+            self.negative = false
+            return
+        }
+
+        var power = 0
+        if i < end {
+            i += 1
+            let minus = bytes[i] == 0x2D
+            if minus || bytes[i] == 0x2B {
+                i += 1
+            }
+
+            while i < end {
+                if power < 1000000000000 {
+                    power = power * 10 + Int(bytes[i]) - 0x30
+                } else {
+                    self.isHuge = true
+                }
+
+                i += 1
+            }
+
+            if minus {
+                power = -power
+            }
+        }
+
+        self.exponent = places + power
+    }
+
+    // The number as JSON writes it, every digit: with a point, where that
+    // needs no more than 20 zeros after the last digit nor five before the
+    // first, and otherwise with an exponent, as ECMAScript writes an F64.
+    fn text() -> String {
+        var written: U8[>..] = []
+        if negative {
+            written.append(0x2D)
+        }
+
+        let count = digits.count
+        if count == 0 {
+            written.append(0x30)
+        } else if exponent > -6 && exponent <= count + 20 {
+            if exponent <= 0 {
+                written.append(0x30)
+                written.append(0x2E)
+                for _ in 0..<(0 - exponent) {
+                    written.append(0x30)
+                }
+
+                written.append(contentsOf: digits)
+            } else if exponent >= count {
+                written.append(contentsOf: digits)
+                for _ in 0..<(exponent - count) {
+                    written.append(0x30)
+                }
+            } else {
+                written.append(contentsOf: digits[0..<exponent])
+                written.append(0x2E)
+                written.append(contentsOf: digits[exponent..<count])
+            }
+        } else {
+            written.append(digits[0])
+            if count > 1 {
+                written.append(0x2E)
+                written.append(contentsOf: digits[1..<count])
+            }
+
+            written.append(0x65)
+            written.append(exponent > 0 ? 0x2B : 0x2D)
+            let power = exponent > 0 ? exponent - 1 : 1 - exponent
+            written.append(contentsOf: "\(power)".utf8Bytes())
+        }
+
+        unsafe {
+            return Runtime.stringFromValidUtf8(written)
         }
     }
-
-    unsafe {
-        return Runtime.stringFromValidUtf8(bytes[start..<end]).toF64() ?? (negative ? -F64.infinity : .infinity)
-    }
 }
-
-const powersOfTen: F64[16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]

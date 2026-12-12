@@ -6,11 +6,13 @@ import Sable.Validation
 
 extension ServiceCollection {
     /// Options of the type, bound from the section at the path of the
-    /// `Configuration` the container has: an `OptionsMonitor<T>` and its
-    /// `Options<T>`, singletons registered under the name (with no key for
-    /// ""). The monitor is made as the provider is built (`buildAsync`,
-    /// which a host's build is), so options that do not bind stop it there:
-    /// .NET's `Configure<T>` with `ValidateOnStart`.
+    /// `Configuration` the container has, then set by the `OptionsStep`s
+    /// registered for them (`configure(_:named:_:)`, `postConfigure`): an
+    /// `OptionsMonitor<T>` and its `Options<T>`, singletons registered
+    /// under the name (with no key for ""), and an `OptionsSnapshot<T>` of
+    /// each scope. The monitor is made as the provider is built
+    /// (`buildAsync`, which a host's build is), so options that do not bind
+    /// stop it there: .NET's `Configure<T>` with `ValidateOnStart`.
     ///
     /// ```sable
     /// @derive(Serializable)
@@ -48,13 +50,94 @@ extension ServiceCollection {
     /// change.
     public mutating fn configure<T: Serializable & Sendable>(_ type: T.Type, section path: String, named name: String = "", validate: @escaping @Sendable async (T) throws -> Void) {
         let key = name.isEmpty ? none : name
-        add(.waiting(OptionsMonitor<T>.self, key, from: [ServiceDependency(Configuration.self)]) { services in
+        add(.waiting(OptionsMonitor<T>.self, key, from: [ServiceDependency(Configuration.self), ServiceDependency(OptionsStep<T>.self, kind: .All)]) { services in
             let configuration = try services.resolve(Configuration.self)
-            return try await OptionsMonitor.bind(type, from: configuration.section(path), named: name, validate: validate)
+            let steps = try services.resolveAll(OptionsStep<T>.self)
+            return try await OptionsMonitor.bind(type, from: configuration.section(path), named: name, steps: steps, validate: validate)
         })
 
         add(.of(Options<T>.self, .Singleton, key, from: [ServiceDependency(OptionsMonitor<T>.self, key: key)]) { services in
             return (try services.resolve(OptionsMonitor<T>.self, key: key)).options
         })
+
+        add(.of(OptionsSnapshot<T>.self, .Scoped, key, from: [ServiceDependency(OptionsMonitor<T>.self, key: key)]) { services in
+            let monitor = try services.resolve(OptionsMonitor<T>.self, key: key)
+            return OptionsSnapshot(monitor.value, name: name)
+        })
+    }
+
+    /// Options of the type set in code: the value, then set by the
+    /// `OptionsStep`s registered for them, an `Options<T>` registered under
+    /// the name (with no key for "") and an `OptionsSnapshot<T>` of each
+    /// scope; what the closure throws for them, or a step, stops the
+    /// provider as it is built. For options that no configuration gives.
+    ///
+    /// ```sable
+    /// struct Retry: Sendable {
+    ///     var attempts: Int
+    ///     var delay: Int
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.configure(Retry.self, value: Retry(attempts: 3, delay: 100))
+    /// services.configure(Retry.self) { $0.attempts = 5 }
+    /// services.postConfigureAll(Retry.self) { $0.delay *= $0.attempts }
+    /// let provider = try! await services.buildAsync()
+    /// let retry = try! provider.resolve(Options<Retry>.self).value
+    /// assert(retry.attempts == 5 && retry.delay == 500)
+    /// ```
+    public mutating fn configure<T: Sendable>(_ type: T.Type, value: T, named name: String = "", validate: @escaping @Sendable async (T) throws -> Void = { _options in }) {
+        let key = name.isEmpty ? none : name
+        add(.waiting(Options<T>.self, key, from: [ServiceDependency(OptionsStep<T>.self, kind: .All)]) { services in
+            let options = try OptionsStep.apply(try services.resolveAll(OptionsStep<T>.self), to: value, named: name)
+            try await validate(options)
+            return Options(options, name: name)
+        })
+
+        add(.of(OptionsSnapshot<T>.self, .Scoped, key, from: [ServiceDependency(Options<T>.self, key: key)]) { services in
+            let options = try services.resolve(Options<T>.self, key: key)
+            return OptionsSnapshot(options.value, name: name)
+        })
+    }
+
+    /// A step that sets the options of the type and the name in code, after
+    /// they are bound and in the order the steps were registered: .NET's
+    /// `Configure<T>(name, action)`.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Cache: Sendable {
+    ///     var size: Int
+    /// }
+    ///
+    /// var configuration = ConfigurationBuilder()
+    /// configuration.addValues(["Cache:Size": "64"])
+    /// var services = ServiceCollection()
+    /// services.addSingleton(Configuration.self, value: try! await configuration.build())
+    /// services.configure(Cache.self, section: "Cache")
+    /// services.configure(Cache.self) { $0.size *= 2 }
+    /// let provider = try! await services.buildAsync()
+    /// assert(try! provider.resolve(Options<Cache>.self).value.size == 128)
+    /// ```
+    public mutating fn configure<T: Sendable>(_ type: T.Type, named name: String = "", _ body: @escaping @Sendable (inout T) throws -> Void) {
+        addSingleton(OptionsStep<T>.self, value: OptionsStep(named: name, body))
+    }
+
+    /// A step that sets the options of the type, of every name, in code:
+    /// .NET's `ConfigureAll<T>`.
+    public mutating fn configureAll<T: Sendable>(_ type: T.Type, _ body: @escaping @Sendable (inout T) throws -> Void) {
+        addSingleton(OptionsStep<T>.self, value: OptionsStep(named: none, body))
+    }
+
+    /// A step that sets the options of the type and the name in code after
+    /// every step that `configure` registers: .NET's `PostConfigure<T>`.
+    public mutating fn postConfigure<T: Sendable>(_ type: T.Type, named name: String = "", _ body: @escaping @Sendable (inout T) throws -> Void) {
+        addSingleton(OptionsStep<T>.self, value: OptionsStep(named: name, post: true, body))
+    }
+
+    /// A step that sets the options of the type, of every name, after
+    /// every step that `configure` registers: .NET's `PostConfigureAll<T>`.
+    public mutating fn postConfigureAll<T: Sendable>(_ type: T.Type, _ body: @escaping @Sendable (inout T) throws -> Void) {
+        addSingleton(OptionsStep<T>.self, value: OptionsStep(named: none, post: true, body))
     }
 }

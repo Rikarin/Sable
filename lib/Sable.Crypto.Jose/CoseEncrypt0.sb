@@ -1,0 +1,68 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// A COSE_Encrypt0 (RFC 9052 §5.2): content encrypted under a secret key
+/// both sides have, by AES-GCM, AES-CCM or ChaCha20-Poly1305, in CBOR; its
+/// IV is in the unprotected header, or a Partial IV joined to the key's
+/// Base IV. It is read tagged (16) or not, and written tagged; `decrypt`
+/// opens it.
+///
+/// ```sable
+/// let key = CoseKey(.Symmetric(SymmetricKey.random(byteCount: 16)))
+/// let content = try! CoseEncrypt0.encrypt([1, 2, 3], with: key, algorithm: .A128Gcm)
+/// let read = try! CoseEncrypt0.parse(content.bytes)
+/// assert(try! read.decrypt(with: key, algorithms: [.A128Gcm]) == [1, 2, 3])
+/// ```
+public struct CoseEncrypt0 {
+    /// The header that is authenticated.
+    public let protectedHeader: CoseHeader
+
+    /// The header that is not, with the IV.
+    public let unprotectedHeader: CoseHeader
+
+    /// The content encrypted, and its tag after it.
+    public let ciphertext: U8[>..]
+
+    let message: CoseMessage
+
+    /// The COSE_Encrypt0 of the CBOR.
+    public static fn parse(_ bytes: U8[>..]) throws(JoseError) -> CoseEncrypt0 {
+        let message = try CoseMessage(bytes, tag: 16, count: 3, "a COSE_Encrypt0")
+        guard case .Bytes(let ciphertext) = message.rest[0] else {
+            throw .Malformed(reason: "the ciphertext of a COSE_Encrypt0 is not bytes, or is detached")
+        }
+
+        return CoseEncrypt0(protectedHeader: message.protectedHeader, unprotectedHeader: message.unprotectedHeader, ciphertext: ciphertext, message: message)
+    }
+
+    /// The plaintext encrypted with the key by the algorithm, which goes in
+    /// the protected header, the rest of which is given; with a random IV
+    /// unless the unprotected header has one, or a Partial IV for the key's
+    /// Base IV; with external data authenticated too if given.
+    public static fn encrypt(_ plaintext: U8[:], with key: CoseKey, algorithm: CoseAlgorithm, protectedHeader: CoseHeader = CoseHeader(), unprotectedHeader: CoseHeader = CoseHeader(), externalData: U8[:] = []) throws(JoseError) -> CoseEncrypt0 {
+        try CoseMessage.check(key, algorithm)
+        let secret = try CoseMessage.secret(key, algorithm)
+        var header = protectedHeader
+        header[1] = .integer(algorithm.identifier)
+        let (unprotected, content) = try CoseMessage.encrypt(plaintext, secret, baseIv: key.baseIv, algorithm, header, unprotectedHeader, CoseMessage.structure("Encrypt0", header.encoded, externalData, []), "a COSE_Encrypt0")
+        return try parse(CoseMessage.write(tag: 16, header.encoded, unprotected, [.Bytes(value: content)]))
+    }
+
+    /// The message's CBOR, tagged.
+    public var bytes: U8[>..] => CoseMessage.write(tag: 16, message.encodedProtected, unprotectedHeader, [.Bytes(value: ciphertext)])
+
+    /// The plaintext, decrypted with the key by an algorithm of those
+    /// allowed, with the external data it was encrypted with.
+    public fn decrypt(with key: CoseKey, algorithms: CoseAlgorithm[:], externalData: U8[:] = []) throws(JoseError) -> U8[>..] {
+        let algorithm = try message.algorithm("a COSE_Encrypt0")
+        if !algorithms.contains(algorithm) {
+            throw .AlgorithmNotAllowed(algorithm: "\(algorithm.identifier)")
+        }
+
+        try CoseMessage.check(key, algorithm)
+        let secret = try CoseMessage.secret(key, algorithm)
+        return try message.decrypt(ciphertext, secret, baseIv: key.baseIv, algorithm, CoseMessage.structure("Encrypt0", message.signedProtected, externalData, []), "a COSE_Encrypt0")
+    }
+}

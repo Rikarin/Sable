@@ -268,18 +268,46 @@ public final class BorrowFields: SilPass {
         return through.isEmpty ? first : BorrowFields.summarise(silModule, FieldWrites(through))
     }
 
+    ///
+    /// A function's answer reads only those of the functions it names (its
+    /// calls' callees, its closures' code), and only ever turns from false to
+    /// true as theirs do: so a function is looked at again only once one it
+    /// names has turned, not on every turn over the module (#703). What it
+    /// comes to is the same: the least summary every function agrees with.
     static fn summarise(_ silModule: SilModule, _ writes: FieldWrites) -> FieldWrites {
-        for function in silModule.functions {
-            writes.set(function.name, false)
+        let functions = silModule.functions
+        var namedBy: Dictionary<String, Int[>..]> = [:]
+        for index in 0..<functions.count {
+            writes.set(functions[index].name, false)
+            for block in functions[index].blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        namedBy[reference.function, default: []].append(index)
+                    }
+                }
+            }
         }
 
-        var changed = true
-        while changed {
-            changed = false
-            for function in silModule.functions {
-                if !writes.valueOrDefault(function.name, false) && BorrowFields.mayWrite(function, writes, ignoring: none) {
-                    writes.set(function.name, true)
-                    changed = true
+        var pending: Int[>..] = []
+        var queued: Bool[>..] = []
+        for index in 0..<functions.count {
+            pending.append(functions.count - 1 - index)
+            queued.append(true)
+        }
+
+        while !pending.isEmpty {
+            let index = pending.removeLast()
+            queued[index] = false
+            let function = functions[index]
+            if writes.valueOrDefault(function.name, false) || !BorrowFields.mayWrite(function, writes, ignoring: none) {
+                continue
+            }
+
+            writes.set(function.name, true)
+            for naming in namedBy[function.name] ?? [] {
+                if !queued[naming] && !writes.valueOrDefault(functions[naming].name, false) {
+                    queued[naming] = true
+                    pending.append(naming)
                 }
             }
         }

@@ -4,10 +4,12 @@ import Sable.Crypto
 import Sable.Crypto.X509
 import Sable.Time
 
-/// The server's end of a TLS 1.3 connection (RFC 8446), with no I/O of its
-/// own: bytes that came from the client go in through `receive`, and what
-/// is to be sent back comes out of `takeOutgoing`. `TlsStream.accept` drives
-/// one over a stream; a test, or another transport, may drive it by hand.
+/// The server's end of a TLS connection, of TLS 1.3 (RFC 8446) or 1.2
+/// (RFC 5246): the highest the client and the options both take. It has no
+/// I/O of its own: bytes that came from the client go in through `receive`,
+/// and what is to be sent back comes out of `takeOutgoing`.
+/// `TlsStream.accept` drives one over a stream; a test, or another
+/// transport, may drive it by hand.
 ///
 /// The handshake has an ephemeral key exchange of X25519 or P-256, the
 /// first of the options' groups the client takes; a client whose share is
@@ -19,6 +21,12 @@ import Sable.Time
 /// sent. If the options say so the client is asked for a certificate, which
 /// is verified, and its signature of the handshake checked. Every fault
 /// found sends the client its alert and throws.
+///
+/// A client of TLS 1.2 has the first suite of the options' of TLS 1.2 that
+/// it offers and the certificate's key signs, an ECDHE key exchange of the
+/// first of the options' groups it takes, signed by that key, and must take
+/// the extended master secret (RFC 7627). No session of TLS 1.2 is resumed
+/// nor ticket issued, and a renegotiation is refused (RFC 5746).
 ///
 /// ```sable
 /// let key = EcdsaPrivateKey<P256>.generate().anyKey
@@ -42,6 +50,12 @@ public struct TlsServerConnection: Sendable {
     var transcript: U8[>..] = []
     var records = TlsRecords()
     var clientApplicationSecret: SymmetricKey? = none
+
+    /// What keying material is exported of, once the handshake is over:
+    /// TLS 1.3's exporter master secret, or TLS 1.2's master secret and
+    /// both randoms.
+    var exporterSecret: SymmetricKey? = none
+    var exporterRandoms: U8[>..] = []
 
     /// The key schedule at its master secret, once the server's flight is
     /// sent.
@@ -67,6 +81,16 @@ public struct TlsServerConnection: Sendable {
     /// The suite chosen; none before the client's ClientHello.
     public private(set) var cipherSuite: TlsCipherSuite? = none
 
+    /// The version chosen; none before the client's ClientHello.
+    public private(set) var version: TlsVersion? = none
+
+    /// The group of the key exchange chosen; none before the client's
+    /// ClientHello.
+    public private(set) var group: TlsGroup? = none
+
+    /// What TLS 1.2's handshake keeps till its Finished.
+    var tls12: Tls12Handshake? = none
+
     /// The application protocol chosen; none if there was none to choose.
     public private(set) var applicationProtocol: String? = none
 
@@ -86,7 +110,8 @@ public struct TlsServerConnection: Sendable {
 
     /// A server that answers with the random and with the ephemeral key of
     /// the group it chooses given, as a recorded handshake is replayed; a
-    /// key of a group not given is made afresh.
+    /// key of a group not given is made afresh, as X25519MLKEM768's
+    /// ciphertext always is.
     public init(options: TlsServerOptions, random: U8[:], keyShares: TlsKeyShare[:]) {
         self.options = options
         chain = options.certificateChain
@@ -175,6 +200,21 @@ public struct TlsServerConnection: Sendable {
     /// Whether the client has finished writing.
     public var isPeerClosed: Bool => records.isPeerClosed
 
+    /// Keying material both ends derive alike, as the client's
+    /// `exportKeyingMaterial` does. Closed before the handshake is over.
+    ///
+    /// ```sable
+    /// let server = TlsServerConnection(options: TlsServerOptions(certificateChain: [], privateKey: .Ed25519(Ed25519PrivateKey.generate())))
+    /// assert((try? server.exportKeyingMaterial(label: "EXPORTER-Channel-Binding", byteCount: 32)) == none)
+    /// ```
+    public fn exportKeyingMaterial(label: String, context: U8[:]? = none, byteCount: Int) throws(TlsError) -> U8[>..] {
+        if !records.isConnected {
+            throw .Closed
+        }
+
+        return try TlsKeySchedule.exported(cipherSuite, secret: exporterSecret, randoms: exporterRandoms, label: label, context: context, byteCount: byteCount)
+    }
+
     /// Whether this end has finished writing.
     public var isClosedForWriting: Bool => records.isClosedForWriting
 
@@ -227,6 +267,11 @@ public struct TlsServerConnection: Sendable {
     }
 
     fn keysChange(from before: ServerState) -> Bool {
+        // TLS 1.2's keys change with change_cipher_spec, its own record.
+        if version == .Tls12 {
+            return false
+        }
+
         return match before {
             case .WaitClientHello => true
             case .WaitFinished    => true
@@ -235,7 +280,7 @@ public struct TlsServerConnection: Sendable {
     }
 
     mutating fn readMessage(_ type: Int, _ message: U8[>..]) throws(TlsError) {
-        var body = TlsReader(message[4..<message.count], "a handshake message")
+        var body = TlsReader(sharing: message, from: 4, to: message.count, "a handshake message")
         match state {
             case .WaitClientHello => {
                 if type != 1 {
@@ -244,7 +289,10 @@ public struct TlsServerConnection: Sendable {
 
                 let earlier = transcript
                 transcript.append(contentsOf: message)
-                if try answer(try ClientHello.read(&body), message, earlier) {
+                let hello = try ClientHello.read(&body)
+                if try chosenVersion(hello) == .Tls12 {
+                    try answerTls12(hello)
+                } else if try answer(hello, message, earlier) {
                     state = !isResumed && options.clientAuthentication.verifier != none ? .WaitCertificate : .WaitFinished
                 }
             }
@@ -300,7 +348,43 @@ public struct TlsServerConnection: Sendable {
                 try sendTicket()
             }
             case .Connected => try records.readPostHandshake(type, &body)
+            default         => try readTls12Message(type, message, &body)
         }
+    }
+
+    /// Whether the options speak the version: it is in their range, they
+    /// have a suite of it, and it is TLS 1.3 where QUIC carries the
+    /// handshake.
+    fn speaks(_ version: TlsVersion) -> Bool {
+        if version < options.minimumVersion || version > options.maximumVersion || (records.quic != none && version != .Tls13) {
+            return false
+        }
+
+        for suite in options.cipherSuites {
+            if suite.version == version {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The highest version the client and the options both speak; TLS 1.3
+    /// again after a HelloRetryRequest.
+    fn chosenVersion(_ hello: ClientHello) throws(TlsError) -> TlsVersion {
+        if speaks(.Tls13) && hello.versions.contains(0x0304) {
+            return .Tls13
+        }
+
+        if speaks(.Tls12) && hello.versions.contains(0x0303) && retriedGroup == 0 {
+            return .Tls12
+        }
+
+        if !speaks(.Tls12) {
+            throw .Failed(.protocolVersion, reason: "a client that does not speak TLS 1.3")
+        }
+
+        throw .Failed(.protocolVersion, reason: "a client of no version the server speaks")
     }
 
     /// The time tickets are issued and checked at.
@@ -453,13 +537,14 @@ public struct TlsServerConnection: Sendable {
     /// message, after the transcript before it. False if a
     /// HelloRetryRequest was sent instead.
     mutating fn answer(_ hello: ClientHello, _ message: U8[:], _ earlier: U8[:]) throws(TlsError) -> Bool {
-        if !hello.versions.contains(0x0304) {
-            throw .Failed(.protocolVersion, reason: "a client that does not speak TLS 1.3")
+        if !hello.hasSignatureAlgorithms || !hello.hasKeyShare {
+            throw .Failed(.missingExtension, reason: "a ClientHello without \(hello.hasSignatureAlgorithms ? "key_share" : "signature_algorithms")")
         }
 
+        version = .Tls13
         var chosenSuite: TlsCipherSuite? = none
         for suite in options.cipherSuites {
-            if chosenSuite == none && hello.cipherSuites.contains(suite.code) {
+            if chosenSuite == none && suite.version == .Tls13 && hello.cipherSuites.contains(suite.code) {
                 chosenSuite = suite
             }
         }
@@ -536,18 +621,7 @@ public struct TlsServerConnection: Sendable {
             records.quic!.peerParameters = hello.quicParameters
         }
 
-        if !options.applicationProtocols.isEmpty && !hello.applicationProtocols.isEmpty {
-            for name in options.applicationProtocols {
-                if applicationProtocol == none && hello.applicationProtocols.contains(name) {
-                    applicationProtocol = name
-                }
-            }
-
-            if applicationProtocol == none {
-                throw .Failed(.noApplicationProtocol, reason: "no application protocol the client offers is taken")
-            }
-        }
-
+        try chooseApplicationProtocol(hello)
         serverName = hello.serverName
         takesTickets = hello.pskModes.contains(1)
         var share: TlsKeyShare? = none
@@ -557,8 +631,8 @@ public struct TlsServerConnection: Sendable {
             }
         }
 
-        let own = share ?? TlsKeyShare.generate(group)
-        let shared = try own.sharedSecret(with: clientKey)
+        let (shared, publicBytes) = try TlsKeyShare.answer(group, to: clientKey, own: share)
+        self.group = group
         let resumed = try resumption(hello, message, earlier, suite: suite)
         isResumed = resumed != none
         cipherSuite = suite
@@ -572,7 +646,6 @@ public struct TlsServerConnection: Sendable {
         }
 
         // Written where it is sent from, each length filled in after.
-        let publicBytes = own.publicBytes
         var serverHello: U8[>..] = []
         serverHello.reserveCapacity(64 + random.count + hello.sessionId.count + publicBytes.count)
         serverHello.append(2)
@@ -714,9 +787,26 @@ public struct TlsServerConnection: Sendable {
         let finishedHash = transcriptHash()
         schedule.advance()
         clientApplicationSecret = schedule.deriveSecret("c ap traffic", transcriptHash: finishedHash)
+        exporterSecret = schedule.deriveSecret("exp master", transcriptHash: finishedHash)
         records.useOwnKey(schedule.deriveSecret("s ap traffic", transcriptHash: finishedHash))
         self.schedule = schedule
         return true
+    }
+
+    /// The first application protocol of the options' that the client
+    /// offers, if both name any: no_application_protocol if none is.
+    mutating fn chooseApplicationProtocol(_ hello: ClientHello) throws(TlsError) {
+        if !options.applicationProtocols.isEmpty && !hello.applicationProtocols.isEmpty {
+            for name in options.applicationProtocols {
+                if applicationProtocol == none && hello.applicationProtocols.contains(name) {
+                    applicationProtocol = name
+                }
+            }
+
+            if applicationProtocol == none {
+                throw .Failed(.noApplicationProtocol, reason: "no application protocol the client offers is taken")
+            }
+        }
     }
 
     /// The most the flight after ServerHello can come to for the hello:
@@ -761,13 +851,15 @@ public struct TlsServerConnection: Sendable {
     }
 
     /// The scheme the key signs with that the client takes (RFC 8446
-    /// §4.2.3); none if there is none.
-    static fn signatureScheme(for key: PrivateKey, offered: Int[>..]) -> Int? {
+    /// §4.2.3); none if there is none. In TLS 1.2 an ECDSA key may sign
+    /// with the other curve's hash, and an RSA key with PKCS #1 v1.5 where
+    /// the client takes no PSS (RFC 5246 §7.4.1.4.1).
+    static fn signatureScheme(for key: PrivateKey, offered: Int[>..], tls12: Bool = false) -> Int? {
         let schemes: Int[>..] = match key {
-            case .P256(_)    => [0x0403]
-            case .P384(_)    => [0x0503]
+            case .P256(_)    => tls12 ? [0x0403, 0x0503] : [0x0403]
+            case .P384(_)    => tls12 ? [0x0503, 0x0403] : [0x0503]
             case .Ed25519(_) => [0x0807]
-            case .Rsa(_)     => [0x0804, 0x0805, 0x0806]
+            case .Rsa(_)     => tls12 ? [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] : [0x0804, 0x0805, 0x0806]
             default          => []
         }
 
@@ -783,17 +875,31 @@ public struct TlsServerConnection: Sendable {
     /// The key's signature of the content by the scheme.
     static fn sign(_ content: U8[:], scheme: Int, key: PrivateKey) -> U8[>..] {
         return match key {
-            case .P256(let own)    => own.sign(content, hash: .Sha256).der
-            case .P384(let own)    => own.sign(content, hash: .Sha384).der
+            case .P256(let own)    => own.sign(content, hash: scheme == 0x0503 ? .Sha384 : .Sha256).der
+            case .P384(let own)    => own.sign(content, hash: scheme == 0x0403 ? .Sha256 : .Sha384).der
             case .Ed25519(let own) => own.sign(content)
-            case .Rsa(let own)     => own.sign(content, padding: .Pss(scheme == 0x0806 ? .Sha512 : scheme == 0x0805 ? .Sha384 : .Sha256))
+            case .Rsa(let own)     => own.sign(content, padding: TlsServerConnection.rsaPadding(scheme))
             default                => []
+        }
+    }
+
+    /// The padding and hash of a scheme of RSA's.
+    static fn rsaPadding(_ scheme: Int) -> RsaSignaturePadding {
+        return match scheme {
+            case 0x0805 => .Pss(.Sha384)
+            case 0x0806 => .Pss(.Sha512)
+            case 0x0401 => .Pkcs1(.Sha256)
+            case 0x0501 => .Pkcs1(.Sha384)
+            case 0x0601 => .Pkcs1(.Sha512)
+            default     => .Pss(.Sha256)
         }
     }
 }
 
 /// What a server reads of a ClientHello (RFC 8446 §4.1.2).
 struct ClientHello {
+    /// legacy_version.
+    var legacyVersion = 0
     var sessionId: U8[>..] = []
     var cipherSuites: Int[>..] = []
     var versions: Int[>..] = []
@@ -811,6 +917,18 @@ struct ClientHello {
     /// Whether it offers early data (early_data, RFC 8446 §4.2.10).
     var offersEarlyData = false
 
+    /// Whether it has signature_algorithms, and key_share.
+    var hasSignatureAlgorithms = false
+    var hasKeyShare = false
+
+    /// Whether it takes the extended master secret (RFC 7627).
+    var extendedMasterSecret = false
+
+    /// Its renegotiation_info's renegotiated_connection (RFC 5746 §3.2):
+    /// empty for a first handshake, as it is for
+    /// TLS_EMPTY_RENEGOTIATION_INFO_SCSV; none if it has neither.
+    var renegotiationInfo: U8[>..]? = none
+
     /// How many bytes the binders take at the end of the hello, their
     /// length's two among them.
     var bindersByteCount = 0
@@ -819,7 +937,8 @@ struct ClientHello {
 
     static fn read(_ body: inout TlsReader) throws(TlsError) -> ClientHello {
         var hello = ClientHello()
-        try body.skip(34)
+        hello.legacyVersion = try body.number(2)
+        try body.skip(32)
         hello.sessionId = try body.vector(1)
         if hello.sessionId.count > 32 {
             throw .Failed(.illegalParameter, reason: "a session id of \(hello.sessionId.count) bytes")
@@ -828,6 +947,10 @@ struct ClientHello {
         var suites = try body.reader(2, "the cipher suites")
         while !suites.isAtEnd {
             hello.cipherSuites.append(try suites.number(2))
+        }
+
+        if hello.cipherSuites.contains(0x00FF) {
+            hello.renegotiationInfo = []
         }
 
         let compressions = try body.number(1)
@@ -844,8 +967,6 @@ struct ClientHello {
         try body.finish()
         var seen: Int[>..] = []
         var sawVersions = false
-        var sawSchemes = false
-        var sawShares = false
         while !extensions.isAtEnd {
             let type = try extensions.number(2)
             if seen.contains(type) {
@@ -870,7 +991,7 @@ struct ClientHello {
                     }
                 }
                 case 13 => {
-                    sawSchemes = true
+                    hello.hasSignatureAlgorithms = true
                     var schemes = try data.reader(2, "signature_algorithms")
                     while !schemes.isAtEnd {
                         hello.signatureSchemes.append(try schemes.number(2))
@@ -932,8 +1053,14 @@ struct ClientHello {
                         throw .Failed(.illegalParameter, reason: "a pre_shared_key of \(hello.identities.count) identities and \(hello.binders.count) binders")
                     }
                 }
+                case 23 => {
+                    hello.extendedMasterSecret = true
+                }
+                case 0xFF01 => {
+                    hello.renegotiationInfo = try data.vector(1)
+                }
                 case 51 => {
-                    sawShares = true
+                    hello.hasKeyShare = true
                     var shares = try data.reader(2, "key_share")
                     while !shares.isAtEnd {
                         let group = try shares.number(2)
@@ -946,12 +1073,10 @@ struct ClientHello {
             try data.finish()
         }
 
-        if !sawVersions {
-            throw .Failed(.protocolVersion, reason: "a client that does not speak TLS 1.3")
-        }
-
-        if !sawSchemes || !sawShares {
-            throw .Failed(.missingExtension, reason: "a ClientHello without \(sawSchemes ? "key_share" : "signature_algorithms")")
+        // A client of TLS 1.2 or older says its most in legacy_version
+        // (RFC 8446 §4.2.1); none older than TLS 1.2 is spoken.
+        if !sawVersions && hello.legacyVersion >= 0x0303 {
+            hello.versions = [0x0303]
         }
 
         return hello
@@ -1038,4 +1163,10 @@ enum ServerState: Sendable {
     WaitCertificateVerify
     WaitFinished
     Connected
+
+    // TLS 1.2's.
+    Tls12Certificate
+    Tls12KeyExchange
+    Tls12CertificateVerify
+    Tls12Finished
 }

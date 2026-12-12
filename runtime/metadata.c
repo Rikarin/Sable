@@ -306,7 +306,38 @@ void sable_register_describer(const SableTypeMetadata *type, SableDescriber desc
 // compiled once made at run time (below).
 static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug);
 
+// How many values are being written out, one inside another, on this
+// thread: past as many levels as Reflect.describe follows objects, a value
+// is written '...', so a cycle through existentials ends (#824).
+static _Thread_local int64_t describing_depth;
+#define SABLE_DESCRIBING_DEPTH 8
+
+static SableString *registered_describe(void *value, const SableTypeMetadata *type);
+static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type);
+
 SableString *sable_opaque_describe(void *value, const SableTypeMetadata *type) {
+    if (describing_depth >= SABLE_DESCRIBING_DEPTH) {
+        return make_cstring("...");
+    }
+
+    describing_depth++;
+    SableString *text = registered_describe(value, type);
+    describing_depth--;
+    return text;
+}
+
+SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *type) {
+    if (describing_depth >= SABLE_DESCRIBING_DEPTH) {
+        return make_cstring("...");
+    }
+
+    describing_depth++;
+    SableString *text = registered_debug_describe(value, type);
+    describing_depth--;
+    return text;
+}
+
+static SableString *registered_describe(void *value, const SableTypeMetadata *type) {
     for (int64_t i = 0; i < describer_count; i++) {
         if (describers[i].type == type) {
             return describers[i].describe(value, type);
@@ -350,7 +381,7 @@ void sable_register_debug_describer(const SableTypeMetadata *type, SableDescribe
     debug_describer_count++;
 }
 
-SableString *sable_opaque_debug_describe(void *value, const SableTypeMetadata *type) {
+static SableString *registered_debug_describe(void *value, const SableTypeMetadata *type) {
     for (int64_t i = 0; i < debug_describer_count; i++) {
         if (debug_describers[i].type == type) {
             return debug_describers[i].describe(value, type);
@@ -738,6 +769,34 @@ void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
     type->witnesses->destroy(buffer, type);
     free(buffer);
     return boxed;
+}
+
+// 'value as? P' of a type parameter's value that is an optional, at any
+// depth: what it holds, boxed as sable_opaque_box boxes it, as a specialised
+// build casts what an optional holds; null where it holds none. The buffer is
+// taken, as sable_opaque_box takes it. An optional '()' is boxed as it is.
+void *sable_opaque_box_unwrapped(void *buffer, const SableTypeMetadata *type) {
+    while (type->kind == SABLE_KIND_OPTIONAL && type->argument_count == 1) {
+        const SableTypeMetadata *wrapped = type_argument(type, 0);
+        if (is_never(wrapped)) {
+            break;
+        }
+
+        int64_t some;
+        const SableTypeMetadata *optional = optional_made(wrapped, &some);
+        if (sable_enum_tag(buffer, optional) != some) {
+            free(buffer);
+            return NULL;
+        }
+
+        void *held = sable_opaque_alloc(wrapped);
+        wrapped->witnesses->initialize_with_take(held, sable_enum_payload(buffer, optional), wrapped);
+        free(buffer);
+        buffer = held;
+        type = wrapped;
+    }
+
+    return sable_opaque_box(buffer, type);
 }
 
 // 'e as? T' in code that knows T only by its metadata (#297): an existential

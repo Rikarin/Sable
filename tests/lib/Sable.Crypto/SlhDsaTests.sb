@@ -1,0 +1,138 @@
+module SlhDsaTests
+
+// SLH-DSA (Sable.Crypto): NIST's keys of their seeds and deterministic
+// signatures, the forms of what is signed, and what is refused. Run with
+// tools/stdlib-coverage.sh Sable.Crypto; NIST's ACVP vectors are
+// tools/conformance/pqc.
+
+import CryptoSupport
+import Sable.Crypto
+import Sable.Testing
+import Sable.Text
+
+fn checkSeeds<P: SlhDsaParameters>(_ parameters: P.Type, _ secretSeed: String, _ prfSeed: String, _ publicSeed: String, publicKey: String) {
+    let key = try! SlhDsaPrivateKey<P>(secretSeed: hex(secretSeed), prfSeed: hex(prfSeed), publicSeed: hex(publicSeed))
+    expect(Hex.encode(key.publicKey.bytes) == publicKey)
+    expect(key.bytes()[..<32] == hex(secretSeed + prfSeed))
+    expect(key.bytes()[32...] == hex(publicKey))
+}
+
+// The first keys of ACVP's SLH-DSA-keyGen-FIPS205 of n = 16.
+@test
+fn nistsKeysAreMadeOfTheirSeeds() {
+    checkSeeds(SlhDsaSha2_128f.self, "e5a7e79dc46b94bde6cbffc93ecad53c", "2598a43798e5e2b37ce6554ee2e0b94a", "0fe9f62e3bfe273ba8e205bf8b4d8e24",
+        publicKey: "0fe9f62e3bfe273ba8e205bf8b4d8e2487bdf348ee063567c9e4f05fbd7bd7a6")
+    checkSeeds(SlhDsaShake128f.self, "f90d489f34b126b49fa16c118464c33a", "59bb92c38104a17ec8a779a284f1c881", "4da13165d75c1ab54de5ef827cd52e57",
+        publicKey: "4da13165d75c1ab54de5ef827cd52e57e638b304afe165140d9fd0934b110563")
+    checkSeeds(SlhDsaSha2_128s.self, "1010a04fbdbbe331ef54e52b4e58bcb0", "0a7334ac5998af386cd155d989d6246c", "50db57e8f03f02b7c670e4611f07c8cf",
+        publicKey: "50db57e8f03f02b7c670e4611f07c8cf3c91e93cd3e8586312337465d64b2056")
+    checkSeeds(SlhDsaShake128s.self, "c13b555bad20c172b8702e3089583b24", "be3132e870df144768c86f9cf7c03005", "54196874e067b61054299203378df038",
+        publicKey: "54196874e067b61054299203378df038c4745d9ca27f6a09ca30b1e66f77c406")
+}
+
+fn checkSignature<P: SlhDsaParameters>(_ parameters: P.Type, key: String, message: String, context: String, signature: String) {
+    let key = try! SlhDsaPrivateKey<P>(hex(key))
+    let n = P.parameterSet.publicKeyByteCount / 2
+    let signed = try! key.sign(hex(message), context: hex(context), randomness: key.publicKey.bytes[..<n])
+    expect(Hex.encode(Sha3_256.hash(signed).bytes) == signature)
+    expect(key.publicKey.isValid(signed, for: hex(message), context: hex(context)))
+}
+
+// Deterministic signatures of ACVP's SLH-DSA-sigGen-FIPS205 (tcId 25, 42
+// and 97), by their SHA3-256 hashes: of SHA-512 for n of 24 and 32, and of
+// SHAKE.
+@test
+fn nistsSignaturesAreMade() {
+    checkSignature(SlhDsaSha2_192f.self,
+        key: "8b6a01dba43d620d320522d0489f771a402c250a14056ce15e9f33d90a44b2d6c5961cc92e365bdb9415010c93e61ce7f068d6ec756d0a621934983eed2c7a01e099c696faf40c3da60b8f1c0702d0da5809c04170de5ea15017835515345b22",
+        message: "cb", context: "", signature: "42357ff2e9e5a9c811c8ac24d343ecaaf6764c82606ab2b96cef6b1e96dbd919")
+    checkSignature(SlhDsaSha2_256f.self,
+        key: "7ab0d9cd2b74030c6989b1986d28d55dd0aab6318924e6ca9e96d2aeec6b4b65f1d16b5dabdf01c1b3e6f07714ca9cd94556ffc7ee94103b5074c5b106a1e192cff2c8e5af44eefba2029c0f31512fad0da29b1c8832d861971fa41550f6aa352b2cc7608e20a4fd31545e4805aed730fdd8ff1015d36928f95f8bd91066f06e",
+        message: "3e", context: "", signature: "e983c2a0c78790d4edf57aaa0be3d53b96366676f270095a488115632a61f1e4")
+    checkSignature(SlhDsaShake256f.self,
+        key: "311a007bc49d284dd62b2b0f43ec14709f3f8734362aaa6b45d8b997b2aa0ed46aca141c6e64d4e3a9c986ed92704d0705969012e98e0da93f94dd9bffc3e5c294222579c71c1a1c3b4387902ebd9792bdc3429c019aac7f92043fc34e74f9909013945fbe83632a9595b07d874d6fbbd9f64a62a21b637205b3f78d10709f51",
+        message: "43", context: "42481b195923", signature: "45d312859c92b5e2e52b7d431f90d29a0292deb6a91ffe1426f06b87c8f900e0")
+}
+
+fn roundTrip<P: SlhDsaParameters>(_ parameters: P.Type) {
+    let key = SlhDsaPrivateKey<P>.generate()
+    let message = message(100)
+    let signature = try! key.sign(message)
+    expect(signature.count == P.parameterSet.signatureByteCount)
+    expect(key.publicKey.isValid(signature, for: message))
+    expect(try! key.sign(message) != signature, "hedged")
+    let read = try! SlhDsaPrivateKey<P>(key.bytes())
+    expect(read == key && read.publicKey == key.publicKey)
+    expect(try! SlhDsaPublicKey<P>(key.publicKey.bytes) == key.publicKey)
+    expect(key != SlhDsaPrivateKey<P>.generate())
+}
+
+@test
+fn theFastSetsSignAndCheck() {
+    roundTrip(SlhDsaSha2_128f.self)
+    roundTrip(SlhDsaShake192f.self)
+}
+
+@test
+fn anythingChangedIsNotValid() {
+    let key = SlhDsaPrivateKey<SlhDsaShake128f>.generate()
+    let message = text("a message")
+    let signature = try! key.sign(message, context: [1, 2])
+    var i = 0
+    while i < signature.count {
+        var other = signature
+        other[i] = other[i] ^ 1
+        expect(!key.publicKey.isValid(other, for: message, context: [1, 2]), "byte \(i)")
+        i += 1009
+    }
+
+    expect(!key.publicKey.isValid(signature, for: text("a massage"), context: [1, 2]))
+    expect(!key.publicKey.isValid(signature, for: message, context: [1]))
+    expect(!key.publicKey.isValid(signature[..<17087], for: message, context: [1, 2]))
+    expect(!SlhDsaPrivateKey<SlhDsaShake128f>.generate().publicKey.isValid(signature, for: message, context: [1, 2]))
+}
+
+@test(arguments: [HashAlgorithm.Sha256, .Sha512, .Sha3_384])
+fn aDigestIsSignedPreHashed(_ hash: HashAlgorithm) {
+    let key = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    let digest = hash.digest(of: [1, 2, 3]).bytes
+    let signature = try! key.sign(digest: digest, hash: hash, context: [7])
+    expect(key.publicKey.isValid(signature, digest: digest, hash: hash, context: [7]))
+    expect(!key.publicKey.isValid(signature, digest: digest, hash: hash))
+    expect(!key.publicKey.isValid(signature, for: digest, context: [7]))
+    expect(!key.publicKey.isValid(signature, digest: message(20), hash: .Sha1))
+}
+
+@test
+fn wrongLengthsAreRefused() {
+    let key = SlhDsaPrivateKey<SlhDsaSha2_128f>.generate()
+    expectThrows(saying: "an SLH-DSA-SHA2-128f private key of 10 bytes, not 64") { _ = try SlhDsaPrivateKey<SlhDsaSha2_128f>(message(10)) }
+    expectThrows(saying: "SLH-DSA-SHAKE-192s's seeds are of 24 bytes each, not 24, 24 and 16") {
+        _ = try SlhDsaPrivateKey<SlhDsaShake192s>(secretSeed: message(24), prfSeed: message(24), publicSeed: message(16))
+    }
+    expectThrows(saying: "an SLH-DSA-SHA2-256s public key of 32 bytes, not 64") { _ = try SlhDsaPublicKey<SlhDsaSha2_256s>(key.publicKey.bytes) }
+    expectThrows(saying: "a context of 256 bytes, more than 255") { _ = try key.sign([1], context: message(256)) }
+    expectThrows(saying: "SLH-DSA-SHA2-128f's randomness is of 16 bytes, not 15") { _ = try key.sign([1], randomness: message(15)) }
+    expect(!key.publicKey.isValid(try! key.sign([1]), for: [1], context: message(256)))
+}
+
+@test
+fn theParameterSetsSayTheirSizes() {
+    let sizes: (SlhDsaParameterSet, Int)[>..] = [
+        (.SlhDsaSha2_128s, 7856), (.SlhDsaSha2_128f, 17088), (.SlhDsaSha2_192s, 16224), (.SlhDsaSha2_192f, 35664), (.SlhDsaSha2_256s, 29792), (.SlhDsaSha2_256f, 49856),
+        (.SlhDsaShake128s, 7856), (.SlhDsaShake128f, 17088), (.SlhDsaShake192s, 16224), (.SlhDsaShake192f, 35664), (.SlhDsaShake256s, 29792), (.SlhDsaShake256f, 49856),
+    ]
+    for (set, size) in sizes {
+        expect(set.signatureByteCount == size, set.description())
+    }
+
+    expect(SlhDsaParameterSet.SlhDsaShake192f.publicKeyByteCount == 48 && SlhDsaParameterSet.SlhDsaSha2_256f.privateKeyByteCount == 128)
+    expect(SlhDsaSha2_192s.parameterSet.description() == "SLH-DSA-SHA2-192s" && SlhDsaShake256s.parameterSet.description() == "SLH-DSA-SHAKE-256s")
+}
+
+@test
+fn aKeyDoesNotSayItsSecret() {
+    let key = SlhDsaPrivateKey<SlhDsaShake128f>.generate()
+    expect(key.debugDescription() == "SlhDsaPrivateKey<SLH-DSA-SHAKE-128f>")
+    expect(key.publicKey.debugDescription().hasPrefix("SlhDsaPublicKey<SLH-DSA-SHAKE-128f>("))
+}

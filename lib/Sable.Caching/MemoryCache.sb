@@ -24,6 +24,12 @@ import Sable.Time
 /// a new key out unless it is asked for more often than what it would
 /// crowd out, as .NET's keeps out what does not fit (`CacheEviction`).
 ///
+/// An entry set with tokens (`CacheEntryOptions.expiresWhen`) goes as one
+/// of them is cancelled. With `linksEntries`, what `getOrCreate` makes
+/// takes the expirations of the entries set while it is made, in this
+/// cache or another, as .NET's linked entries do: its tokens are theirs
+/// too, and it lasts no longer than the shortest `expiresAfter` of them.
+///
 /// ```sable
 /// let cache = MemoryCache<String, Int>(capacity: 2, eviction: .Lru)
 /// cache.set("a", 1)
@@ -63,6 +69,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     // Whether any entry has had an expiration: until then, no clock is read.
     let timed: Atomic<Bool>
 
+    /// Whether what `getOrCreate` makes takes the expirations of the entries
+    /// set while it is made.
+    public let linksEntries: Bool
+
     // How long after it was made it is now, on its clock.
     let now: () -> Duration
     let onEvicted: (Key, Value, EvictionReason) -> Void
@@ -81,9 +91,11 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         clock: C,
         name: String = "",
         meter: Meter? = none,
+        linksEntries: Bool = false,
         onEvicted: ((Key, Value, EvictionReason) -> Void)? = none
     ) {
         precondition((capacity ?? 1) > 0, "a cache's capacity is more than 0")
+        self.linksEntries = linksEntries
         self.capacity = capacity
         self.eviction = eviction
         self.entryOptions = entryOptions
@@ -130,9 +142,10 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         entryOptions: CacheEntryOptions = CacheEntryOptions(),
         name: String = "",
         meter: Meter? = none,
+        linksEntries: Bool = false,
         onEvicted: ((Key, Value, EvictionReason) -> Void)? = none
     ) {
-        self.init(capacity: capacity, eviction: eviction, entryOptions: entryOptions, clock: MonotonicClock(), name: name, meter: meter, onEvicted: onEvicted)
+        self.init(capacity: capacity, eviction: eviction, entryOptions: entryOptions, clock: MonotonicClock(), name: name, meter: meter, linksEntries: linksEntries, onEvicted: onEvicted)
     }
 
     deinit {
@@ -215,22 +228,68 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         let time = self.time()
         Runtime.share(key)
         Runtime.share(value)
-        let gone = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+        let tokens = entry.expiresWhen
+        let (gone, undone, stamp) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
             held.set(key, value, entry, time)
+            let undone = held.untrigger(key)
+            let stamp = tokens.isEmpty ? 0 : held.trigger(key)
+
+            return (held.taken(), undone, stamp)
+        }
+
+        CacheLink.note(entry)
+        MemoryCache.undo(undone)
+        if stamp != 0 {
+            trigger(key, stamp, tokens)
+        }
+
+        tell(gone)
+    }
+
+    // The tokens told to expire the setting of the key: each one's handler
+    // kept with the setting, while it is the key's.
+    fn trigger(_ key: Key, _ stamp: Int, _ tokens: CancellationToken[>..]) {
+        var registrations: CancellationRegistration[>..] = []
+        for token in tokens {
+            registrations.append(token.register([weak self] () => {
+                if let cache = self {
+                    cache.expire(key, stamp)
+                }
+            }))
+        }
+
+        let kept = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in held.keep(registrations, of: key, stamp: stamp) }
+
+        if !kept {
+            MemoryCache.undo(registrations)
+        }
+    }
+
+    // The setting of the key goes, if it is still the key's.
+    fn expire(_ key: Key, _ stamp: Int) {
+        let gone = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+            held.expire(key, stamp: stamp)
             return held.taken()
         }
 
         tell(gone)
     }
 
+    static fn undo(_ registrations: CancellationRegistration[>..]) {
+        for registration in registrations {
+            registration.unregister()
+        }
+    }
+
     /// Takes the key's entry out: its value, if it had one.
     @discardable
     public fn remove(_ key: Key) -> Value? {
-        let (value, gone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
+        let (value, gone, undone) = withShard(shard(key)) { (held: inout CacheStore<Key, Value>) in
             let value = held.remove(key)
-            return (value, held.taken())
+            return (value, held.taken(), held.untrigger(key))
         }
 
+        MemoryCache.undo(undone)
         tell(gone)
         return value
     }
@@ -305,11 +364,21 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
         }
 
         do {
-            let made = try await make()
-            set(key, made, options: options)
+            var entry = options ?? entryOptions
+            var made: Value? = none
+            if linksEntries {
+                let link = CacheLink()
+                let started = now()
+                made = try await CacheLink.current.withValue(link) { try await make() }
+                link.extend(&entry, after: now() - started)
+            } else {
+                made = try await make()
+            }
+
+            set(key, made!, options: entry)
             landed(key)
-            flight.succeed(made)
-            return made
+            flight.succeed(made!)
+            return made!
         } catch {
             landed(key)
             flight.fail(error)
@@ -371,10 +440,12 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
     /// Lets go of every entry.
     public fn clear() {
         for i in 0...mask {
-            let gone = withShard(i) { (held: inout CacheStore<Key, Value>) in
+            let (gone, undone) = withShard(i) { (held: inout CacheStore<Key, Value>) in
                 held.clear()
-                return held.taken()
+                return (held.taken(), held.untriggerAll())
             }
+
+            MemoryCache.undo(undone)
 
             tell(gone)
         }
@@ -434,6 +505,54 @@ public final class MemoryCache<Key: Hashable & Sendable, Value: Sendable> {
             }
 
             onEvicted(each.key, each.value, each.reason)
+        }
+    }
+}
+
+// The expirations of the entries set while what `getOrCreate` makes is
+// made, for it to take: their tokens, and the shortest time any of them
+// lasts. Bound to the task making it, and seen by every cache it sets.
+@immutable
+final class CacheLink {
+    static let current: TaskLocal<CacheLink?> = TaskLocal(none)
+
+    let held: Mutex<(CancellationToken[>..], Duration?)>
+
+    init() {
+        let nothing: (CancellationToken[>..], Duration?) = ([], none)
+        held = Mutex(nothing)
+    }
+
+    // An entry set: its expirations, to the link of the making it is set in.
+    static fn note(_ entry: CacheEntryOptions) {
+        if entry.expiresWhen.isEmpty && entry.expiresAfter == none {
+            return
+        }
+
+        guard let link = CacheLink.current.value else {
+            return
+        }
+
+        link.held.withLock { (held: inout (CancellationToken[>..], Duration?)) in
+            held.0.append(contentsOf: entry.expiresWhen)
+            if let after = entry.expiresAfter {
+                if held.1 == none || after < held.1! {
+                    held.1 = after
+                }
+            }
+        }
+    }
+
+    // The entry made with the expirations noted, the time they last counted
+    // from when the making began, `elapsed` ago.
+    fn extend(_ entry: inout CacheEntryOptions, after elapsed: Duration) {
+        let (tokens, shortest) = held.withLock { (held: inout (CancellationToken[>..], Duration?)) in held }
+        entry.expiresWhen.append(contentsOf: tokens)
+        if let after = shortest {
+            let left = after > elapsed ? after - elapsed : Duration.zero
+            if entry.expiresAfter == none || left < entry.expiresAfter! {
+                entry.expiresAfter = left
+            }
         }
     }
 }

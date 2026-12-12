@@ -1,0 +1,128 @@
+module Sable.IO
+
+/// File systems laid one over another: a path is read from the first
+/// that has it, a directory lists what each holds there, and everything
+/// written goes to the first. .NET's `CompositeFileProvider`, which reads
+/// a build's own files over those embedded in it, or a site's over a
+/// theme's.
+///
+/// ```sable
+/// let site = InMemoryFileSystem(["www/index.html": "mine"])
+/// let theme = InMemoryFileSystem(["www/index.html": "theme's", "www/site.css": "body {}"])
+/// let files = CompositeFileSystem([site, theme])
+/// assert(try! files.read("www/index.html") == "mine" && try! files.read("www/site.css") == "body {}")
+/// assert(try! files.list("www") == ["index.html", "site.css"])
+/// try! files.write("www/site.css", "p {}")
+/// assert(try! site.read("www/site.css") == "p {}" && try! theme.read("www/site.css") == "body {}")
+/// ```
+@immutable
+public final class CompositeFileSystem: FileSystem {
+    /// The file systems, the first over the others.
+    public let layers: (any FileSystem)[>..]
+
+    /// The layers, the first over the others; it must have one.
+    public init(_ layers: (any FileSystem)[>..]) {
+        precondition(!layers.isEmpty, "a CompositeFileSystem needs a layer")
+        self.layers = layers
+    }
+
+    public fn readBytes(_ path: some PathLike) throws(IoError) -> U8[>..] {
+        return try (holder(path) ?? layers[0]).readBytes(path)
+    }
+
+    public fn writeBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try layers[0].writeBytes(path, bytes)
+    }
+
+    /// The bytes added at the end of the file, in the first layer: a file
+    /// only another has is copied there first.
+    public fn appendBytes(_ path: some PathLike, _ bytes: U8[:]) throws(IoError) {
+        try lift(path)
+        try layers[0].appendBytes(path, bytes)
+    }
+
+    public fn metadata(_ path: some PathLike) throws(IoError) -> FileMetadata {
+        return try (holder(path) ?? layers[0]).metadata(path)
+    }
+
+    public fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try layers[0].createDirectory(path, recursive: recursive)
+    }
+
+    /// What every layer that has the directory holds there, each name once.
+    public fn list(_ path: some PathLike) throws(IoError) -> String[>..] {
+        var names: String[>..] = []
+        var found = false
+        var failure: IoError? = none
+        for layer in layers {
+            do {
+                for name in try layer.list(path) where !names.contains(name) {
+                    names.append(name)
+                }
+
+                found = true
+            } catch {
+                failure = failure ?? error
+            }
+        }
+
+        if !found {
+            throw failure!
+        }
+
+        names.sort()
+        return names
+    }
+
+    /// Removes the file from the first layer, the only one written.
+    public fn removeFile(_ path: some PathLike) throws(IoError) {
+        try layers[0].removeFile(path)
+    }
+
+    /// Removes the directory from the first layer, the only one written.
+    public fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
+        try layers[0].removeDirectory(path, recursive: recursive)
+    }
+
+    /// Renames in the first layer: a file only another has is copied
+    /// there first.
+    public fn rename<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        try lift(source)
+        try layers[0].rename(from: source, to: target, overwrite: overwrite)
+    }
+
+    /// Copies into the first layer, from whichever has the file.
+    public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
+        if !overwrite && (try? metadata(target)) != none {
+            throw IoError.AlreadyExists(path: target.filePath.string ?? "")
+        }
+
+        try layers[0].writeBytes(target, try readBytes(source))
+    }
+
+    // The first layer that has something at the path.
+    fn holder(_ path: some PathLike) -> (any FileSystem)? {
+        for layer in layers {
+            if (try? layer.metadata(path)) != none {
+                return layer
+            }
+        }
+
+        return none
+    }
+
+    // The file copied into the first layer, if only another has it.
+    fn lift(_ path: some PathLike) throws(IoError) {
+        if layers.count == 1 || (try? layers[0].metadata(path)) != none {
+            return
+        }
+
+        guard let holder = holder(path) else {
+            return
+        }
+
+        if !(try holder.metadata(path)).isDirectory {
+            try layers[0].writeBytes(path, try holder.readBytes(path))
+        }
+    }
+}

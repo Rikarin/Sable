@@ -265,10 +265,57 @@ public final class Http3FrameReader {
 
         let available = buffer.count - at
         let taken = wanted < available ? wanted : available
+        remaining -= taken
+        if at == 0 && taken == available {
+            // What was read is the part whole: given as it is.
+            let part = buffer
+            buffer = []
+            return part
+        }
+
         let part = buffer[at..<at + taken].toArray()
         at += taken
-        remaining -= taken
         return part
+    }
+
+    /// Up to as many bytes of the current frame's payload as the slice has,
+    /// copied in from those read, or read into it from the stream where
+    /// none are: how many, none once it is all read, or the stream ends.
+    ///
+    /// ```sable
+    /// var bytes: U8[>..] = []
+    /// Http3Frame.appendHead(&bytes, Http3Frame.data, 3)
+    /// bytes.append(contentsOf: [1, 2, 3])
+    /// let reader = Http3FrameReader(HttpBody(bytes: bytes))
+    /// _ = try! await reader.nextHead()
+    /// var room = U8[>..](repeating: 0, count: 2)
+    /// assert(try! await reader.readPayload(into: &room[0...]) == 2 && room == [1, 2])
+    /// assert(try! await reader.readPayload(into: &room[0...]) == 1 && room[0] == 3)
+    /// assert(try! await reader.readPayload(into: &room[0...]) == 0)
+    /// ```
+    public fn readPayload(into bytes: inout U8[:]) async throws(HttpError) -> Int {
+        let wanted = bytes.count < remaining ? bytes.count : remaining
+        if wanted <= 0 {
+            return 0
+        }
+
+        var taken = 0
+        if at == buffer.count {
+            // None read ahead: the stream read into the slice itself, no
+            // further than the payload goes.
+            do {
+                taken = try await source.read(into: &bytes[0..<wanted])
+            } catch {
+                throw .of(error)
+            }
+        } else {
+            taken = buffer.count - at < wanted ? buffer.count - at : wanted
+            bytes[0..<taken] = buffer[at..<at + taken]
+            at += taken
+        }
+
+        remaining -= taken
+        return taken
     }
 
     /// The stream's next bytes as they come, of no frame: what is left of

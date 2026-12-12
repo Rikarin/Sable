@@ -1,0 +1,351 @@
+module PrincipalTests
+
+// Identity and Principal (Sable.Security), and the current principal's
+// flow, tested with '@test': run with
+//     tools/stdlib-coverage.sh Sable.Security
+//
+// No test waits for a time: a task the test spawns is awaited, and a
+// dataflow block's work is waited for by its completion.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Serialize
+import Sable.Testing
+
+fn ada() -> Identity {
+    return Identity(scheme: "Bearer", claims: [
+        Claim(.subject, "u_123"), Claim(.name, "Ada"), Claim(.role, "admin"), Claim(.role, "writer"),
+        Claim("tenant", "acme", issuer: "https://login.example.com"), Claim(.scope, "orders:read"), Claim(.scope, "orders:write")])
+}
+
+@test
+fn anIdentityIsAuthenticatedByAScheme() {
+    expect(ada().isAuthenticated)
+    expect(!Identity(claims: [Claim(.name, "guest")]).isAuthenticated)
+    expect(!Identity(scheme: "", claims: [Claim(.name, "guest")]).isAuthenticated)
+    expect(Identity(scheme: "Cookies").isAuthenticated)
+}
+
+@test
+fn anIdentitysNameAndRolesAreItsClaimsOfTheirTypes() {
+    let identity = ada()
+    assertEqual(identity.name, "Ada")
+    assertEqual(identity.roles, ["admin", "writer"])
+    expect(identity.isInRole("admin") && !identity.isInRole("Admin"))
+    let keycloak = Identity(scheme: "Bearer", claims: [Claim(.name, "Ada Lovelace"), Claim(.preferredUsername, "ada"), Claim("realm_role", "user")], nameType: .preferredUsername, roleType: ClaimType("realm_role"))
+    assertEqual(keycloak.name, "ada")
+    expect(keycloak.isInRole("user") && !keycloak.isInRole("admin"))
+    expect(Identity(scheme: "Bearer").name == none)
+}
+
+@test
+fn anIdentitysClaimsAreFoundByTypeValueAndPredicate() {
+    let identity = ada()
+    assertEqual(identity.first(.subject)?.value, "u_123")
+    assertEqual(identity.first("tenant")?.issuer, "https://login.example.com")
+    expect(identity.first(.email) == none)
+    assertEqual(identity.first(where: { $0.value.hasPrefix("orders:") })?.value, "orders:read")
+    expect(identity.first(where: { $0.value == "nothing" }) == none)
+    assertEqual(identity.all(.scope).count, 2)
+    assertEqual(identity.all("scope").map { $0.value }, ["orders:read", "orders:write"])
+    assertEqual(identity.values(.role), ["admin", "writer"])
+    expect(identity.hasClaim(.subject) && !identity.hasClaim(.email))
+    expect(identity.hasClaim(.scope, "orders:write") && !identity.hasClaim(.scope, "orders:delete"))
+    expect(identity.hasClaim("tenant", "acme") && !identity.hasClaim("tenant", "other"))
+}
+
+@test
+fn anIdentityIsChangedIntoAnother() {
+    let identity = ada()
+    let added = identity.adding(Claim(.email, "ada@example.com"))
+    assertEqual(added.first(.email)?.value, "ada@example.com")
+    expect(identity.first(.email) == none)
+    let removed = identity.removing(.role)
+    expect(removed.roles.isEmpty && removed.name == "Ada")
+    assertEqual(removed.claims.count, identity.claims.count - 2)
+}
+
+@test
+fn anIdentityKeepsTheOneActingForIt() {
+    let service = Identity(scheme: "Bearer", claims: [Claim(.subject, "billing-service")])
+    let user = Identity(scheme: "Bearer", claims: [Claim(.subject, "u_123")], actingParty: service)
+    assertEqual(user.actingParty?.first(.subject)?.value, "billing-service")
+    expect(service.actingParty == none)
+    expect(user != Identity(scheme: "Bearer", claims: [Claim(.subject, "u_123")]))
+}
+
+@test
+fn anIdentityRoundTripsThroughJson() throws {
+    let service = Identity(scheme: "Bearer", claims: [Claim(.subject, "billing-service")])
+    let user = Identity(scheme: "Bearer", claims: [Claim(.subject, "u_123"), Claim(.preferredUsername, "ada")], nameType: .preferredUsername, roleType: ClaimType("realm_role"), actingParty: service)
+    let text = try Json.encode(user)
+    assertEqual(text, "{\"scheme\":\"Bearer\",\"nameType\":\"preferred_username\",\"roleType\":\"realm_role\",\"claims\":[{\"type\":\"sub\",\"value\":\"u_123\"},{\"type\":\"preferred_username\",\"value\":\"ada\"}],\"actingParty\":{\"scheme\":\"Bearer\",\"claims\":[{\"type\":\"sub\",\"value\":\"billing-service\"}]}}")
+    assertEqual(try Json.decode(Identity.self, from: text), user)
+    let anonymous = try Json.decode(Identity.self, from: "{}")
+    expect(!anonymous.isAuthenticated && anonymous.claims.isEmpty && anonymous.nameType == .name && anonymous.roleType == .role)
+    assertEqual(try Json.encode(anonymous), "{\"claims\":[]}")
+}
+
+@test
+fn aPrincipalsPrimaryIdentityIsTheFirstAuthenticated() {
+    let guest = Identity(claims: [Claim(.name, "guest")])
+    let principal = Principal(identities: [guest, ada()])
+    assertEqual(principal.identity?.name, "Ada")
+    expect(principal.isAuthenticated)
+    assertEqual(principal.name, "Ada")
+    let unauthenticated = Principal(guest)
+    assertEqual(unauthenticated.identity?.name, "guest")
+    expect(!unauthenticated.isAuthenticated)
+    let anonymous = Principal()
+    expect(anonymous.identity == none && !anonymous.isAuthenticated && anonymous.name == none)
+}
+
+@test
+fn aPrincipalAsksEveryIdentity() {
+    let certificate = Identity(scheme: "Certificate", claims: [Claim("thumbprint", "AB12"), Claim(.role, "device")])
+    let principal = Principal(ada()).adding(certificate)
+    assertEqual(principal.identities.count, 2)
+    expect(principal.isInRole("admin") && principal.isInRole("device") && !principal.isInRole("auditor"))
+    assertEqual(principal.first("thumbprint")?.value, "AB12")
+    assertEqual(principal.first(.subject)?.value, "u_123")
+    expect(principal.first(.email) == none)
+    assertEqual(principal.first(where: { $0.value == "AB12" })?.type, ClaimType("thumbprint"))
+    expect(principal.first(where: { $0.value == "nothing" }) == none)
+    assertEqual(principal.all(.role).map { $0.value }, ["admin", "writer", "device"])
+    assertEqual(principal.all("thumbprint").count, 1)
+    assertEqual(principal.claims.count, ada().claims.count + 2)
+    expect(principal.hasClaim(.subject) && principal.hasClaim("thumbprint", "AB12") && !principal.hasClaim("thumbprint", "CD34"))
+    expect(principal.hasClaim(.role, "device") && !principal.hasClaim(.email))
+}
+
+@test
+fn aTestPrincipalIsAuthenticatedByTheTestScheme() {
+    let principal = Principal.authenticated("ada", roles: ["admin"], claims: [Claim(.email, "ada@example.com")])
+    expect(principal.isAuthenticated && principal.isInRole("admin"))
+    assertEqual(principal.identity?.scheme, "Test")
+    assertEqual(principal.first(.subject)?.value, "ada")
+    assertEqual(principal.name, "ada")
+    assertEqual(principal.first(.email)?.value, "ada@example.com")
+    assertEqual(Principal.authenticated("svc", scheme: "Certificate").identity?.scheme, "Certificate")
+}
+
+@test
+fn aPrincipalRoundTripsThroughJson() throws {
+    let principal = Principal(identities: [ada(), Identity(scheme: "Certificate", claims: [Claim("thumbprint", "AB12")])])
+    assertEqual(try Json.decode(Principal.self, from: try Json.encode(principal)), principal)
+    assertEqual(try Json.decode(Principal.self, from: "{}"), Principal())
+}
+
+// ---- The current principal ------------------------------------------------
+
+@test
+fn noneIsCurrentUntilOneIsBound() {
+    expect(!Principal.isBound && !Principal.current.isAuthenticated)
+    let principal = Principal(ada())
+    let name = principal.with {
+        expect(Principal.isBound)
+        return Principal.current.name
+    }
+
+    assertEqual(name, "Ada")
+    expect(!Principal.isBound)
+    let inner = Principal.with(principal) {
+        Principal.authenticated("bob").with { Principal.current.name }
+    }
+
+    assertEqual(inner, "bob")
+}
+
+@test
+fn whatTheBodyThrowsLeavesNoneCurrent() {
+    expectThrows(Denied.Always) {
+        try Principal.authenticated("ada").with { () throws in
+            throw Denied.Always
+        }
+    }
+
+    expect(!Principal.isBound)
+}
+
+@derive(Equatable)
+enum Denied: Error {
+    Always
+}
+
+@test
+async fn theCurrentPrincipalFlowsAcrossAwaits() {
+    let names = await Principal.with(Principal.authenticated("ada")) {
+        var seen: String[>..] = []
+        for _ in 0..<10 {
+            await Task.yield()
+            seen.append(Principal.current.name ?? "-")
+        }
+
+        seen.append(await Task.blocking { Principal.current.name ?? "-" })
+        return seen
+    }
+
+    assertEqual(names.count, 11)
+    expect(names.allSatisfy { $0 == "ada" })
+    expect(!Principal.isBound)
+}
+
+@test
+async fn theCurrentPrincipalFlowsIntoChildTasksAndTaskGroups() {
+    let seen = await Principal.authenticated("ada").with {
+        async let first = Principal.current.name ?? "-"
+        let second = Task.spawn {
+            await Task.yield()
+            return await Task.spawn { Principal.current.name ?? "-" }.value
+        }
+
+        let group = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<4 {
+                group.spawn { Principal.current.name ?? "-" }
+            }
+
+            var names: String[>..] = []
+            for await name in group {
+                names.append(name)
+            }
+
+            return names
+        }
+
+        var all: String[>..] = [await first, await second.value]
+        all.append(contentsOf: group)
+        return all
+    }
+
+    assertEqual(seen, ["ada", "ada", "ada", "ada", "ada", "ada"])
+}
+
+@test
+async fn eachTaskHasItsOwnPrincipal() {
+    // Two requests at once, each its caller's, opened one after the other.
+    let gate = AsyncSemaphore(permits: 0)
+    let first = Task.spawn {
+        await Principal.authenticated("ada").with {
+            await gate.acquire()
+            return Principal.current.name ?? "-"
+        }
+    }
+
+    let second = Task.spawn {
+        Principal.authenticated("bob").with {
+            gate.release()
+            return Principal.current.name ?? "-"
+        }
+    }
+
+    assertEqual(await second.value, "bob")
+    assertEqual(await first.value, "ada")
+}
+
+@test
+async fn aDetachedTaskBeginsAnonymous() {
+    let seen = await Principal.authenticated("ada").with {
+        await Task.detached { Principal.current.isAuthenticated }.value
+    }
+
+    expect(!seen)
+}
+
+@test
+async fn theCurrentPrincipalFlowsThroughADataflowPipeline() {
+    let seen = Mutex<String[>..]>([])
+    let (parse, sink) = Principal.authenticated("ada").with {
+        let parse = TransformBlock<String, Int>(parallelism: 2) { line in
+            return (try? Int.parse(line)) ?? 0
+        }
+
+        let label = TransformBlock<Int, String> { n in "\(n) by \(Principal.current.name ?? "-")" }
+        let sink = ActionBlock<String> { text in
+            seen.withLock { $0.append(text) }
+        }
+
+        parse.link(to: label, propagateCompletion: true)
+        label.link(to: sink, propagateCompletion: true)
+        return (parse, sink)
+    }
+
+    for line in ["1", "2", "3"] {
+        _ = await parse.send(line)
+    }
+
+    parse.complete()
+    try! await sink.completion()
+    assertEqual(seen.withLock { $0 }, ["1 by ada", "2 by ada", "3 by ada"])
+    // One made where none is current works as no one.
+    let anonymous = TransformBlock<Int, Bool> { _ in Principal.current.isAuthenticated }
+    _ = await Principal.authenticated("ada").with { await anonymous.send(1) }
+    anonymous.complete()
+    expect(try! await anonymous.receive() == false)
+}
+
+@test
+async fn eachPipelineAuthorizesAsTheCallerThatMadeIt() {
+    // Two callers each make a pipeline, at once: lines split into orders,
+    // each checked as the caller, put in batches, and given to a log and a
+    // counter. Every block, however parallel, works as the principal of
+    // the code that made it.
+    let authorizer = Authorizer()
+    let mayWrite = Policy.authenticated.requireRole("writer")
+    let logs = await withTaskGroup(of: String[>..].self) { group in
+        for (name, role) in [("ada", "writer"), ("bob", "reader")] {
+            group.spawn {
+                let log = Mutex<String[>..]>([])
+                let strangers = Mutex<Int>(0)
+                let (split, sink, count) = Principal.authenticated(name, roles: [role]).with {
+                    let split = TransformManyBlock<String, String>(parallelism: 2) { line in line.split(separator: ' ') }
+                    let check = TransformBlock<String, String>(parallelism: 2) { order in
+                        let allowed = authorizer.evaluate(mayWrite).allowed
+                        return "\(order) \(allowed ? "written" : "refused") by \(Principal.current.name ?? "-")"
+                    }
+
+                    let batch = BatchBlock<String>(size: 2)
+                    let fanOut = BroadcastBlock<String[>..]>()
+                    let sink = ActionBlock<String[>..]> { lines in
+                        log.withLock { $0.append(contentsOf: lines) }
+                    }
+
+                    let count = ActionBlock<String[>..]> { _ in
+                        if Principal.current.name != name {
+                            strangers.withLock { $0 += 1 }
+                        }
+                    }
+
+                    split.link(to: check, propagateCompletion: true)
+                    check.link(to: batch, propagateCompletion: true)
+                    batch.link(to: fanOut, propagateCompletion: true)
+                    fanOut.link(to: sink, propagateCompletion: true)
+                    fanOut.link(to: count, propagateCompletion: true)
+                    return (split, sink, count)
+                }
+
+                for line in ["o1 o2", "o3"] {
+                    _ = await split.send(line)
+                }
+
+                split.complete()
+                try! await sink.completion()
+                try! await count.completion()
+                var lines = log.withLock { $0 }
+                lines.append("\(name): \(strangers.withLock { $0 }) strangers")
+                return lines
+            }
+        }
+
+        var all: String[>..] = []
+        for await lines in group {
+            all.append(contentsOf: lines)
+        }
+
+        return all
+    }
+
+    assertEqual(logs.sorted(), [
+        "ada: 0 strangers", "bob: 0 strangers",
+        "o1 refused by bob", "o1 written by ada", "o2 refused by bob", "o2 written by ada",
+        "o3 refused by bob", "o3 written by ada"])
+}

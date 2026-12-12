@@ -1061,20 +1061,55 @@ final class Http3BodyStream: AsyncReader {
     }
 
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
-        if count <= 0 || ended {
+        if count <= 0 || !(try await self.more()) {
             return []
+        }
+
+        do {
+            let part = try await reader.readPayload(upTo: count)
+            if part.isEmpty {
+                throw HttpError.Http3(.frameError, "a DATA frame is cut short")
+            }
+
+            return part
+        } catch {
+            ended = true
+            throw connection.failed(stream, error).asIoError
+        }
+    }
+
+    /// Up to as many bytes as the slice has of the DATA frame being read,
+    /// read into it.
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await self.more()) {
+            return 0
+        }
+
+        do {
+            let got = try await reader.readPayload(into: &bytes)
+            if got == 0 {
+                throw HttpError.Http3(.frameError, "a DATA frame is cut short")
+            }
+
+            return got
+        } catch {
+            ended = true
+            throw connection.failed(stream, error).asIoError
+        }
+    }
+
+    /// Whether a DATA frame has bytes left to read, the frames before the
+    /// next one read if not: false at the body's end.
+    fn more() async throws(IoError) -> Bool {
+        if ended {
+            return false
         }
 
         do {
             while true {
                 if inData {
-                    let part = try await reader.readPayload(upTo: count)
-                    if !part.isEmpty {
-                        return part
-                    }
-
                     if reader.remaining > 0 {
-                        throw HttpError.Http3(.frameError, "a DATA frame is cut short")
+                        return true
                     }
 
                     inData = false
@@ -1082,7 +1117,7 @@ final class Http3BodyStream: AsyncReader {
 
                 guard let (type, length) = try await reader.nextHead() else {
                     ended = true
-                    return []
+                    return false
                 }
 
                 if type == Http3Frame.data {
@@ -1112,7 +1147,7 @@ final class Http3BodyStream: AsyncReader {
 
                     trailers.headers = try await connection.decode(section, stream)
                     ended = true
-                    return []
+                    return false
                 }
 
                 if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.pushPromise {
@@ -1138,6 +1173,10 @@ final class Http3Tunnel: AsyncReader, AsyncWriter {
 
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
         return try await body.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        return try await body.read(into: &bytes)
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {

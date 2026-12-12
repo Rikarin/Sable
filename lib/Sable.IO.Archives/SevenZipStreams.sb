@@ -108,20 +108,27 @@ final class SevenZipSized: Reader {
     }
 }
 
-/// x86's, ARM's or ARM64's branches, or delta, undone as xz's filters do.
+/// x86's, ARM's or ARM64's branches, or delta, undone as xz's filters do,
+/// in one buffer that is read into and filtered where the bytes lie.
 final class SevenZipFilter: Reader {
     let input: ArchiveInput
     let state: XzFilterState
-    var held: U8[>..]
-    var ready: U8[>..]
+
+    // The bytes read are buffer[0..<filled]: those before 'ready' filtered,
+    // and of them those from 'readyAt' not given out yet. Those after
+    // 'ready', a few at most, wait for what follows them.
+    var buffer: U8[>..]
+    var filled: Int
+    var ready: Int
     var readyAt: Int
     var ended: Bool
 
     init(_ input: ArchiveInput, _ filter: XzFilter) {
         self.input = input
         state = XzFilterState(filter, encoding: false)
-        held = []
-        ready = []
+        buffer = []
+        filled = 0
+        ready = 0
         readyAt = 0
         ended = false
     }
@@ -131,29 +138,38 @@ final class SevenZipFilter: Reader {
             return 0
         }
 
-        while readyAt >= ready.count {
+        while readyAt >= ready {
             if ended {
                 return 0
             }
 
-            let more = try input.read(upTo: 65536)
-            if more.isEmpty {
-                // What was held for what follows is as it is.
-                ended = true
-                ready = held
-                held = []
-            } else {
-                held.append(contentsOf: more)
-                let (done, count) = state.run(held)
-                ready = done[..<count].toArray()
-                held = done[count...].toArray()
+            if buffer.isEmpty {
+                buffer = U8[>..](repeating: 0, count: 65536)
             }
 
+            // What waits moved to the start, and read after.
+            var i = 0
+            while ready + i < filled {
+                buffer[i] = buffer[ready + i]
+                i += 1
+            }
+
+            filled -= ready
+            ready = 0
             readyAt = 0
+            let got = try input.read(into: &buffer[filled...])
+            if got == 0 {
+                // What was held for what follows is as it is.
+                ended = true
+                ready = filled
+            } else {
+                filled += got
+                ready = state.run(&buffer[0..<filled])
+            }
         }
 
-        let n = ready.count - readyAt < bytes.count ? ready.count - readyAt : bytes.count
-        bytes[0..<n] = ready[readyAt..<readyAt + n]
+        let n = ready - readyAt < bytes.count ? ready - readyAt : bytes.count
+        bytes[0..<n] = buffer[readyAt..<readyAt + n]
         readyAt += n
         return n
     }

@@ -1,0 +1,278 @@
+module CommandLineGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@commandLine' on a struct: its conformance to ParsableCommand, each
+// stored field an option, a flag or an argument of the parser it writes,
+// and the initialiser that reads them back. swift-argument-parser's
+// '@Option', '@Flag' and '@Argument' are '@option', '@flag' and
+// '@argument' here, whose arguments are ArgumentParser's own.
+@generator("commandLine", members: ["option", "flag", "argument"])
+fn commandLine(_ declaration: Declaration, into output: inout Output) {
+    let name = declaration.qualifiedName
+    if declaration.keyword != "struct" {
+        output.error("'@commandLine' reads a command line into a struct; '\(name)' is a \(declaration.keyword)", at: declaration.location)
+        return
+    }
+
+    if !declaration.typeParameters.isEmpty {
+        output.error("'@commandLine' reads a command line into a struct with no generic parameters; '\(name)' has them", at: declaration.location)
+        return
+    }
+
+    let trigger = declaration.attribute(named: "commandLine") ?? declaration.trigger
+    for argument in trigger.arguments {
+        if argument.label != "name" && argument.label != "about" && argument.label != "version" && argument.label != "subcommands" {
+            output.error("'@commandLine' takes 'name:', 'about:', 'version:' and 'subcommands:'; not '\(argument.label)'", at: declaration.location)
+            return
+        }
+    }
+
+    var parser = "ArgumentParser(\(trigger.argument(named: "name") ?? quoted(kebab(declaration.name)))"
+    if let about = trigger.argument(named: "about") {
+        parser += ", about: \(about)"
+    }
+
+    parser += ")"
+    if let version = trigger.argument(named: "version") {
+        parser += "\n            .version(\(version))"
+    }
+
+    var reads: String[>..] = []
+    var wrong = false
+    for field in declaration.fields {
+        let made = member(field)
+        if let why = made.problem {
+            output.error("'\(name).\(field.name)' cannot be read from the command line: \(why)", at: field.location)
+            wrong = true
+        } else {
+            parser += "\n            \(made.call)"
+            reads.append(made.read)
+        }
+    }
+
+    if let written = trigger.argument(named: "subcommands") {
+        for type in listed(written) {
+            parser += "\n            .subcommand(\(type).parser())"
+        }
+    }
+
+    if wrong {
+        return
+    }
+
+    let access = declaration.isPublic ? "public " : ""
+    let body = TextBuilder()
+    body.appendLine("import Sable.CommandLine")
+    body.appendLine()
+    body.appendLine("/// What '@commandLine' wrote: each field of '\(name)' read from the command line.")
+    body.appendLine("extension \(name): ParsableCommand {")
+    body.appendLine("    /// The parser of the command's line, a field each.")
+    body.appendLine("    \(access)static fn parser() -> ArgumentParser {")
+    body.appendLine("        return \(parser)")
+    body.appendLine("    }")
+    body.appendLine()
+    body.appendLine("    /// The command, each field read from what its parser parsed.")
+    body.appendLine("    \(access)init(parsed: ParsedArguments) throws(ArgumentParseError) {")
+    for read in reads {
+        body.appendLine("        \(read)")
+    }
+
+    body.appendLine("    }")
+    body.appendLine("}")
+    let file = declaration.moduleName.replacing(".", with: "_") + "_" + name.replacing(".", with: "_")
+    output.add(file: "\(file).commandLine.sb", body.build())
+}
+
+// What a field is on the command line: the parser's call that adds it,
+// and the statement that reads it back; or why it cannot be one.
+struct Made {
+    var call: String = ""
+    var read: String = ""
+    var problem: String? = none
+}
+
+fn member(_ field: Field) -> Made {
+    let option = field.attribute(named: "option")
+    let flag = field.attribute(named: "flag")
+    let argument = field.attribute(named: "argument")
+    var marks = 0
+    for given in [option != none, flag != none, argument != none] {
+        if given {
+            marks += 1
+        }
+    }
+
+    if marks > 1 {
+        return Made { problem: "it is one of an option, a flag and an argument" }
+    }
+
+    let type = field.resolved
+    let isOptional = type.kind == "optional"
+    let isArray = type.kind == "array"
+    let element = isOptional ? (type.arguments.isEmpty ? type : type.arguments[0]) : isArray ? (type.arguments.isEmpty ? type : type.arguments[0]) : type
+    let elementName = written(element, field.type, isOptional: isOptional, isArray: isArray)
+    let isBool = !isOptional && !isArray && type.name == "Bool" && type.moduleName == "Sable.Core"
+    let isInt = !isOptional && !isArray && type.name == "Int" && type.moduleName == "Sable.Core"
+    if !field.isMutable && field.hasDefault {
+        return Made { problem: "it is a 'let' with a value, which nothing read can change; make it a 'var'" }
+    }
+
+    let used = option ?? flag ?? argument
+    let given = used?.arguments ?? []
+    var name = kebab(field.name)
+    var passed: [String: String] = [:]
+    for each in given {
+        if each.label == "name" {
+            name = each.string ?? each.text
+        } else if each.label.isEmpty {
+            return Made { problem: "what '@\(used!.name)' is given is labelled, as ArgumentParser's are" }
+        } else {
+            passed[each.label] = each.text
+        }
+    }
+
+    let key = quoted(name)
+    if flag != none || option == none && argument == none && isBool {
+        if !isBool && !isInt {
+            return Made { problem: "a flag is a 'Bool', or an 'Int' for how many times it is given; it is a '\(field.type)'" }
+        }
+
+        guard let call = call("flag", key, passed, ["short", "help", "environment", "aliases", "isHidden"]) else {
+            return Made { problem: "'@flag' takes 'name:' and ArgumentParser.flag's 'short:', 'help:', 'environment:', 'aliases:' and 'isHidden:', in that order" }
+        }
+
+        return Made { call: call, read: "\(field.name) = parsed.\(isBool ? "flag" : "count")(\(key))" }
+    }
+
+    if !element.conforms(to: "Parsable") {
+        return Made { problem: "a '\(elementName)' is not Parsable, which reads its text" }
+    }
+
+    let isRequired = !isOptional && !isArray && !field.hasDefault
+    var read = "\(field.name) = try parsed.value(\(key), as: \(elementName).self)"
+    if isArray {
+        read = "\(field.name) = try parsed.values(\(key), as: \(elementName).self)"
+    } else if field.hasDefault {
+        read = "if let given = try parsed.value(\(key), as: \(elementName).self) {\n            \(field.name) = given\n        }"
+    } else if isRequired {
+        read += "!"
+    }
+
+    if argument != none {
+        if passed["isRequired"] != none || passed["repeats"] != none {
+            return Made { problem: "whether an argument is required, or repeats, is said by its type: optional, an array, or with a value" }
+        }
+
+        passed["isRequired"] = isRequired ? "true" : "false"
+        if isArray {
+            passed["repeats"] = "true"
+        }
+
+        guard let call = call("argument", key, passed, ["help", "defaultValue", "isRequired", "repeats", "trailing"]) else {
+            return Made { problem: "'@argument' takes 'name:' and ArgumentParser.argument's 'help:', 'defaultValue:' and 'trailing:', in that order" }
+        }
+
+        return Made { call: call, read: read }
+    }
+
+    if passed["isRequired"] != none || passed["repeats"] != none {
+        return Made { problem: "whether an option is required, or repeats, is said by its type: optional, an array, or with a value" }
+    }
+
+    if isRequired {
+        passed["isRequired"] = "true"
+    }
+
+    if isArray {
+        passed["repeats"] = "true"
+    }
+
+    let order: String[>..] = ["short", "help", "valueName", "choices", "environment", "defaultValue", "isRequired", "repeats", "takesSeveral", "implicitValue", "takesFollowingValue", "delimiters", "aliases", "isHidden"]
+    guard let call = call("option", key, passed, order) else {
+        return Made { problem: "'@option' takes 'name:' and ArgumentParser.option's arguments, in its order" }
+    }
+
+    return Made { call: call, read: read }
+}
+
+// '.method("name", label: text, …)' with the labels in the order the
+// method declares them; none when one given is not among them.
+fn call(_ method: String, _ key: String, _ passed: [String: String], _ order: String[>..]) -> String? {
+    var parts: String[>..] = [key]
+    var used = 0
+    for label in order {
+        if let text = passed[label] {
+            parts.append("\(label): \(text)")
+            used += 1
+        }
+    }
+
+    if used != passed.count {
+        return none
+    }
+
+    return ".\(method)(\(parts.joined(separator: ", ")))"
+}
+
+// The element's type as the field's declaration writes it: its text without
+// the '?' or the array's brackets.
+fn written(_ element: TypeRef, _ type: String, isOptional: Bool, isArray: Bool) -> String {
+    var text = type.trimmed()
+    if isOptional && text.hasSuffix("?") {
+        text = text.slice(from: 0, to: text.count - 1)
+    } else if isArray, let (before, _) = text.splitLastOnce("[") {
+        text = before
+    }
+
+    return text.isEmpty ? element.qualifiedName : text
+}
+
+// 'outputDir' as 'output-dir', 'Serve' as 'serve'.
+fn kebab(_ name: String) -> String {
+    var made = ""
+    var first = true
+    for c in name {
+        if c.isUppercase {
+            if !first {
+                made += "-"
+            }
+
+            made += c.lowercased()
+        } else {
+            made += "\(c)"
+        }
+
+        first = false
+    }
+
+    return made
+}
+
+// '[A.self, B.self]' as its types' names.
+fn listed(_ text: String) -> String[>..] {
+    var names: String[>..] = []
+    var inside = text.trimmed()
+    if inside.hasPrefix("[") && inside.hasSuffix("]") {
+        inside = inside.slice(from: 1, to: inside.count - 1)
+    }
+
+    for part in inside.split(separator: ',') {
+        var each = "\(part)".trimmed()
+        if each.hasSuffix(".self") {
+            each = each.slice(from: 0, to: each.count - 5)
+        }
+
+        if !each.isEmpty {
+            names.append(each)
+        }
+    }
+
+    return names
+}
+
+// Text as a string literal that holds it.
+fn quoted(_ text: String) -> String {
+    return "\"" + text.replacing("\\", with: "\\\\").replacing("\"", with: "\\\"") + "\""
+}

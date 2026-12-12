@@ -380,18 +380,19 @@ public struct SilBuiltins {
         // nothing can keep the slice longer: what 'slice_of' and
         // 'array_slice' of one become where LendInlineArrays proves it
         // (docs/02 §2.5). 'fixed_lend' views a value, borrowed for the
-        // slice's life; 'fixed_lend_slice' the range [from, to) of one.
+        // slice's life, or a local slot's that nothing writes while the
+        // slice lasts; 'fixed_lend_slice' the range [from, to) of one.
         if name == "fixed_lend" {
-            if count == 1, let lent = operands[0] as? FixedArrayType {
-                return Signature([lent], SliceType(lent.element))
+            if count == 1, let lent = SilBuiltins.fixedOrAt(operands[0]) {
+                return Signature([operands[0]], SliceType(lent.element))
             }
 
             return none
         }
 
         if name == "fixed_lend_slice" {
-            if count == 3, let lentRange = operands[0] as? FixedArrayType, SilBuiltins.isInt(operands[1]), SilBuiltins.isInt(operands[2]) {
-                return Signature([lentRange, .int, .int], SliceType(lentRange.element))
+            if count == 3, let lentRange = SilBuiltins.fixedOrAt(operands[0]), SilBuiltins.isInt(operands[1]), SilBuiltins.isInt(operands[2]) {
+                return Signature([operands[0], .int, .int], SliceType(lentRange.element))
             }
 
             return none
@@ -748,6 +749,15 @@ public struct SilBuiltins {
         return none
     }
 
+    /// An inline array, its value's type or its place's.
+    static fn fixedOrAt(_ operand: SilType) -> FixedArrayType? {
+        if let address = operand as? AddressType {
+            return address.pointee as? FixedArrayType
+        }
+
+        return operand as? FixedArrayType
+    }
+
     /// An array's or a slice's element; with 'arrayOnly', an array's.
     static fn element(_ operands: SilType[>..], _ index: Int, _ address: Bool, arrayOnly: Bool = false) -> SilType? {
         if index >= operands.count {
@@ -896,9 +906,10 @@ public struct SilBuiltins {
             }
 
             // So many copies of the element, borrowed, added at the end at
-            // once: a negative count traps.
+            // once: a negative count traps, as does one past an inline
+            // array's bound.
             case "array_append_repeating" => {
-                if let repeated = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                if let repeated = SilBuiltins.growing(operands, true) {
                     return Signature([operands[0], repeated, .int], .unit)
                 }
             }
@@ -920,9 +931,10 @@ public struct SilBuiltins {
                 }
             }
 
-            // A slice's elements copied to the end at once.
+            // A slice's elements copied to the end at once; past an inline
+            // array's bound traps.
             case "array_append_all" => {
-                if let appended = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                if let appended = SilBuiltins.growing(operands, true) {
                     return Signature([operands[0], SliceType(appended)], .unit)
                 }
             }
@@ -1477,6 +1489,13 @@ public struct SilBuiltins {
             case "opaque_box" => {
                 if count == 2 && operands[0] is AddressType && isMetadata(1), let box = result as? ClassType {
                     return Signature([operands[0], metadata], box)
+                }
+            }
+            // What an optional holds, at any depth, boxed; none where it
+            // holds none ('value as? P' of a type parameter's value).
+            case "opaque_box_unwrapped" => {
+                if count == 2 && operands[0] is AddressType && isMetadata(1), let given = result, let optional = FunctionLowering.optionalOf(given), optional.payload is ClassType {
+                    return Signature([operands[0], metadata], given)
                 }
             }
             // 'e as? T' of a type only its metadata knows: what the box holds

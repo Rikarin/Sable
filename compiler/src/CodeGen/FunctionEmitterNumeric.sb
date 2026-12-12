@@ -358,34 +358,9 @@ extension FunctionEmitter {
         fatalError("no LLVM lowering for builtin \"\(name)\"")
     }
 
-    /// 'result = fcmp predicate t a, b'. On wasm32 a 'half' is compared as
-    /// the floats it widens to, exactly, through 'llvm.convert.from.fp16'
-    /// (#625): LLVM 19's and 20's WebAssembly backend promotes a half to a
-    /// float, and cannot promote a FREEZE of one, which it makes of an
-    /// fcmp's operands when the comparison is the second of an '&&' or '||'
-    /// ('select i1 c, i1 (fcmp half), i1 false' becomes 'and c, (freeze
-    /// (fcmp))', and the freeze is pushed to the halves). An 'fpext' would
-    /// do, but InstCombine folds 'fcmp (fpext a), (fpext b)' back into the
-    /// halves' fcmp; it leaves the intrinsic, and the backend makes it the
-    /// same widening. Every other target, and every other type, is compared
-    /// as it is.
+    /// 'result = fcmp predicate t a, b'.
     fn floatCompare(_ result: String, _ predicate: String, _ t: String, _ a: String, _ b: String) {
-        if t != "half" || emitter.arch != "wasm32" {
-            line("\(result) = fcmp \(predicate) \(t) \(a), \(b)")
-            return
-        }
-
-        let widen = intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"])
-        var wide: String[>..] = []
-        for operand in [a, b] {
-            let bits = fresh()
-            let widened = fresh()
-            line("\(bits) = bitcast half \(operand) to i16")
-            line("\(widened) = call float \(widen)(i16 \(bits))")
-            wide.append(widened)
-        }
-
-        line("\(result) = fcmp \(predicate) float \(wide[0]), \(wide[1])")
+        line("\(result) = fcmp \(predicate) \(t) \(a), \(b)")
     }
 
     /// A float's or a double's IEEE 754-2019 minimum or maximum on x86-64,
@@ -462,8 +437,8 @@ extension FunctionEmitter {
         let type = SilType.numbers.first(where: { $0.description == typeName })!
         let t = LlvmEmitter.type(type)
 
-        if type == .bf16 {
-            return bf16Intrinsic(op, builtin, operands)
+        if type == .bf16 || type == .f16 && LlvmEmitter.halfBits {
+            return bitsFloatIntrinsic(op, type, builtin, operands)
         }
 
         if let floatBits = SilType.floatBits(type) {
@@ -776,33 +751,51 @@ extension FunctionEmitter {
 
         // A BF16 is computed as the float it widens to exactly and
         // narrowed back, as the interpreter computes it: a float has room
-        // enough that the two roundings never disagree.
-        if type == .bf16 {
+        // enough that the two roundings never disagree. So is an F16 on
+        // wasm32, which is its bits too (LlvmEmitter.halfBits), but for
+        // its sign, which is a bit of them.
+        let half = type == .f16 && LlvmEmitter.halfBits
+        if type == .bf16 || half {
+            let widened = { (value: String) in half ? self.halfToFloat(value) : self.bf16ToFloat(value) }
+            let narrowed = { (value: String) in
+                if half {
+                    self.floatToHalf(value, result)
+                } else {
+                    self.floatToBf16(value, result)
+                }
+            }
+
             match op {
                 case "add", "sub", "mul", "div", "rem", "min", "max" => {
-                    let a = bf16ToFloat(operands[0])
-                    let b = bf16ToFloat(operands[1])
+                    let a = widened(operands[0])
+                    let b = widened(operands[1])
                     let computed = fresh()
                     line(op == "min" || op == "max"
                         ? "\(computed) = call float @llvm.\(op == "min" ? "minnum" : "maxnum").f32(float \(a), float \(b))"
                         : "\(computed) = f\(op) float \(a), \(b)")
-                    floatToBf16(computed, result)
+                    narrowed(computed)
                     return true
                 }
 
                 case "neg", "abs" => {
-                    let a = bf16ToFloat(operands[0])
+                    if half {
+                        line(op == "neg" ? "\(result) = xor i16 \(operands[0]), -32768" : "\(result) = and i16 \(operands[0]), 32767")
+                        return true
+                    }
+
+                    let a = widened(operands[0])
                     let computed = fresh()
                     line(op == "neg" ? "\(computed) = fneg float \(a)" : "\(computed) = call float @llvm.fabs.f32(float \(a))")
-                    floatToBf16(computed, result)
+                    narrowed(computed)
                     return true
                 }
 
                 case "print", "string_from" => {
-                    let a = bf16ToFloat(operands[0])
+                    let a = widened(operands[0])
+                    let suffix = type.description.lowercased()
                     line(op == "print"
-                        ? "call void @sable_print_bf16(float \(a))"
-                        : "\(result) = call ptr @sable_string_from_bf16(float \(a))")
+                        ? "call void @sable_print_\(suffix)(float \(a))"
+                        : "\(result) = call ptr @sable_string_from_\(suffix)(float \(a))")
                     return true
                 }
 
@@ -810,8 +803,8 @@ extension FunctionEmitter {
             }
 
             if op.hasPrefix("cmp_") {
-                let a = bf16ToFloat(operands[0])
-                let b = bf16ToFloat(operands[1])
+                let a = widened(operands[0])
+                let b = widened(operands[1])
                 let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
                 line("\(result) = fcmp \(predicate) float \(a), \(b)")
                 return true
@@ -1016,7 +1009,9 @@ extension FunctionEmitter {
 
         if SilType.isFloat(type) {
             var widened = value
-            if type == .f16 {
+            if type == .f16 && LlvmEmitter.halfBits {
+                widened = halfToFloat(value)
+            } else if type == .f16 {
                 widened = fresh()
                 line("\(widened) = fpext half \(value) to float")
             } else if type == .bf16 {
@@ -1095,6 +1090,41 @@ extension FunctionEmitter {
             return
         }
 
+        // An F16 on wasm32, its bits (LlvmEmitter.halfBits), is converted
+        // as the float it widens to exactly, and to one from a float or a
+        // double, rounded once: an integer through a float, exact up to
+        // 2^24, past which any is past the F16's greatest value either way.
+        if LlvmEmitter.halfBits && from == .f16 && to != .f16 {
+            if to == .f64 {
+                line("\(result) = call double \(intrinsic("llvm.convert.from.fp16.f64", "double", ["i16"]))(i16 \(value))")
+                return
+            }
+
+            if to == .f32 {
+                line("\(result) = call float \(intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"]))(i16 \(value))")
+                return
+            }
+
+            convertFloat(.f32, shown: from, to, halfToFloat(value), result)
+            return
+        }
+
+        if LlvmEmitter.halfBits && to == .f16 && from != .f16 && (fromInteger?.bits ?? 0) != 128 {
+            if from == .f64 {
+                doubleToHalf(value, result)
+                return
+            }
+
+            var single = value
+            if from != .f32 {
+                single = fresh()
+                convert(from, .f32, value, single)
+            }
+
+            floatToHalf(single, result)
+            return
+        }
+
         if let source = fromInteger, let target = toInteger {
             // Through i129, which holds every value of every type here,
             // a U128's as well as an I128's.
@@ -1135,8 +1165,15 @@ extension FunctionEmitter {
 
             line("\(narrow) = trunc i128 \(value) to i32")
             line("\(asFloat) = \(signedWide ? "sitofp" : "uitofp") i32 \(narrow) to float")
-            line("\(rounded) = fptrunc float \(asFloat) to half")
             line("\(negative) = icmp slt i128 \(value), 0")
+            if LlvmEmitter.halfBits {
+                floatToHalf(asFloat, rounded)
+                line("\(infinite) = select i1 \(signedWide ? negative : "false"), i16 -1024, i16 31744")
+                line("\(result) = select i1 \(small), i16 \(rounded), i16 \(infinite)")
+                return
+            }
+
+            line("\(rounded) = fptrunc float \(asFloat) to half")
             line("\(infinite) = select i1 \(signedWide ? negative : "false"), half 0xHFC00, half 0xH7C00")
             line("\(result) = select i1 \(small), half \(rounded), half \(infinite)")
             return
@@ -1147,25 +1184,35 @@ extension FunctionEmitter {
             return
         }
 
-        if fromInteger == none, let target = toInteger {
-            // Out of range, or NaN, has no integer; fptosi would give poison.
-            let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
-            let lowFloat = FunctionEmitter.floatBound(low, from)
-            let highFloat = FunctionEmitter.floatBound(high + BigInt(1), from)
-            let aboveLow = fresh()
-            let belowHigh = fresh()
-            let inside = fresh()
-            let outside = fresh()
-            floatCompare(aboveLow, "oge", fromType, value, lowFloat)
-            floatCompare(belowHigh, "olt", fromType, value, highFloat)
-            line("\(inside) = and i1 \(aboveLow), \(belowHigh)")
-            line("\(outside) = xor i1 \(inside), true")
-            trapIf(outside, "\(from.description) does not fit in \(to.description)")
-            line("\(result) = \(target.signed ? "fptosi" : "fptoui") \(fromType) \(value) to \(toType)")
+        if fromInteger == none, toInteger != none {
+            convertFloat(from, shown: from, to, value, result)
             return
         }
 
         line("\(result) = \(SilType.floatBits(from)! < SilType.floatBits(to)! ? "fpext" : "fptrunc") \(fromType) \(value) to \(toType)")
+    }
+
+    /// A float to an integer, trapping where it does not fit: 'shown' is
+    /// the type the trap names, the F16 a float on wasm32 widened from.
+    fn convertFloat(_ from: SilType, shown: SilType, _ to: SilType, _ value: String, _ result: String) {
+        let fromType = LlvmEmitter.type(from)
+        let toType = LlvmEmitter.type(to)
+        let target = SilType.integerInfo(to)!
+
+        // Out of range, or NaN, has no integer; fptosi would give poison.
+        let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
+        let lowFloat = FunctionEmitter.floatBound(low, shown)
+        let highFloat = FunctionEmitter.floatBound(high + BigInt(1), shown)
+        let aboveLow = fresh()
+        let belowHigh = fresh()
+        let inside = fresh()
+        let outside = fresh()
+        floatCompare(aboveLow, "oge", fromType, value, lowFloat)
+        floatCompare(belowHigh, "olt", fromType, value, highFloat)
+        line("\(inside) = and i1 \(aboveLow), \(belowHigh)")
+        line("\(outside) = xor i1 \(inside), true")
+        trapIf(outside, "\(shown.description) does not fit in \(to.description)")
+        line("\(result) = \(target.signed ? "fptosi" : "fptoui") \(fromType) \(value) to \(toType)")
     }
 
     /// 'unchecked as': an integer keeps its low bits, extended by its own
@@ -1219,9 +1266,13 @@ extension FunctionEmitter {
             var source = from
             if from == .f16 {
                 source = .f32
-                let widened = fresh()
-                line("\(widened) = fpext half \(value) to float")
-                value = widened
+                if LlvmEmitter.halfBits {
+                    value = halfToFloat(value)
+                } else {
+                    let widened = fresh()
+                    line("\(widened) = fpext half \(value) to float")
+                    value = widened
+                }
             }
 
             let sourceType = LlvmEmitter.type(source)

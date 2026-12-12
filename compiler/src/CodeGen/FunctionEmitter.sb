@@ -1242,23 +1242,60 @@ extension FunctionEmitter {
         line("\(result) = select i1 \(isNaN), i16 32704, i16 \(narrowed)")
     }
 
+    /// An F16 on wasm32 is its bits, an i16 (LlvmEmitter.halfBits), and
+    /// these are its conversions: 'llvm.convert.from.fp16' and
+    /// 'llvm.convert.to.fp16', which LLVM 19's and 20's WebAssembly backend
+    /// makes calls of compiler-rt's, and which nothing folds back into an
+    /// operation on a half. (LLVM 21 and later upgrade them to an 'fpext'
+    /// and an 'fptrunc', and build what they fold into.) The float a half
+    /// widens to exactly.
+    fn halfToFloat(_ value: String) -> String {
+        let result = fresh()
+        line("\(result) = call float \(intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"]))(i16 \(value))")
+        return result
+    }
+
+    /// The double a half widens to exactly.
+    fn halfToDouble(_ value: String) -> String {
+        let result = fresh()
+        line("\(result) = call double \(intrinsic("llvm.convert.from.fp16.f64", "double", ["i16"]))(i16 \(value))")
+        return result
+    }
+
+    /// The float rounded once to the nearest half, ties to even.
+    fn floatToHalf(_ value: String, _ result: String) {
+        line("\(result) = call i16 \(intrinsic("llvm.convert.to.fp16.f32", "i16", ["float"]))(float \(value))")
+    }
+
+    /// The double rounded once to the nearest half, ties to even.
+    fn doubleToHalf(_ value: String, _ result: String) {
+        line("\(result) = call i16 \(intrinsic("llvm.convert.to.fp16.f64", "i16", ["double"]))(double \(value))")
+    }
+
     /// A BF16's intrinsic: on the double it widens to exactly, then narrowed
     /// once — as the interpreter computes it, and with nothing asked of the
     /// machine's bfloat support but the two conversions. Its next value up,
-    /// and its exponent, from its bits and the float it widens to.
-    fn bf16Intrinsic(_ op: String, _ builtin: BuiltinInst, _ operands: String[>..]) -> Bool {
+    /// and its exponent, from its bits and the float it widens to. An F16's
+    /// on wasm32, which is its bits too (LlvmEmitter.halfBits), the same
+    /// way: the double rounds once to the half, as a half's own would.
+    fn bitsFloatIntrinsic(_ op: String, _ type: SilType, _ builtin: BuiltinInst, _ operands: String[>..]) -> Bool {
         let widened = { (index: Int) in
-            if builtin.operands[index].type != .bf16 {
+            if builtin.operands[index].type != type {
                 return operands[index]
             }
 
-            return self.bf16ToDouble(operands[index])
+            return type == .f16 ? self.halfToDouble(operands[index]) : self.bf16ToDouble(operands[index])
         }
 
         let narrowed = { (wide: String) in
             let name = self.fresh()
             self.names[builtin] = name
-            self.doubleToBf16(wide, name)
+            if type == .f16 {
+                self.doubleToHalf(wide, name)
+            } else {
+                self.doubleToBf16(wide, name)
+            }
+
             return name
         }
 
@@ -1736,7 +1773,7 @@ extension FunctionEmitter {
 
         text.append("define ")
         text.append(linkage)
-        text.append(LlvmEmitter.resultAttributes(function.type))
+        text.append(LlvmEmitter.definedResultAttributes(function.type))
         text.append(LlvmEmitter.returnType(function.type))
         text.append(" @")
         text.append(symbol)

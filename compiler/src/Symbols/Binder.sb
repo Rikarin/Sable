@@ -45,6 +45,12 @@ public final class Binder {
     var locals: NameScope[>..] = []
     var bound: Dictionary<SyntaxNode, BoundNode> = [:]
 
+    /// The expressions bound since the statement began, against the
+    /// compilation's step budget (docs/03 §3.5), and whether the statement
+    /// has said it ran out (S3038, once per statement).
+    var steps: Int = 0
+    var budgetSpent: Bool = false
+
     /// The declaration whose body is being bound (set through 'enter', which
     /// brings its same-type requirements into force).
     var containingSymbol: Symbol
@@ -234,6 +240,12 @@ public final class Binder {
     /// could not be read off the context: the first 'return' with a value
     /// fixes it, and the rest are checked against that.
     var inferringReturn: Bool = false
+
+    /// True while 'inferringReturn' where the context wants an optional of
+    /// a type it leaves open, '() -> T?': a first value that is not an
+    /// optional makes the result its optional, as Swift has it, so
+    /// '{ 42 }' there is an '() -> Int?' and T is Int (#847).
+    var inferringOptional: Bool = false
 
     /// A position to record the names in scope at, for the language
     /// server's completion; negative for none. See 'scopeAtCapture'.
@@ -471,6 +483,8 @@ public final class Binder {
 
     /// Binds an expression-bodied function, as if it returned its value.
     public fn bindExpressionBody(_ function: FunctionSymbol, _ expression: ExpressionSyntax) -> BoundBlock {
+        steps = 0
+        budgetSpent = false
         let savedSymbol = containingSymbol
         let savedReturn = returnType
         let savedEffects = saveEffects()
@@ -510,6 +524,8 @@ public final class Binder {
 
     /// Binds a stored member's initialiser against its declared type.
     public fn bindInitializer(_ value: ExpressionSyntax, _ expected: TypeSymbol) -> BoundExpression {
+        steps = 0
+        budgetSpent = false
         pushScope()
         var result = bindExpression(value, expectedType: expected.isError ? none : expected)
         if !expected.isError {
@@ -643,6 +659,8 @@ public final class Binder {
     /// An attribute of the program's own, bound as a call to its type's
     /// initialiser (Binder.BindAttribute).
     public fn bindAttribute(_ attribute: AttributeSyntax, _ type: NamedTypeSymbol) -> BoundExpression {
+        steps = 0
+        budgetSpent = false
         pushScope()
         var syntaxes: ExpressionSyntax[>..] = []
         var labels: String?[>..] = []
@@ -776,6 +794,43 @@ public final class Binder {
         }
     }
 
+    /// What a test before a loop established about a binding the loop
+    /// writes, 'x = …' or '&x', no longer holds once a turn has written it
+    /// and the next reads it: forgotten before the loop is bound. By name,
+    /// so a shadowing binding's write forgets it too.
+    fn dropNarrowingsWrittenIn(_ loop: SyntaxNode) {
+        if narrowed.isEmpty {
+            return
+        }
+
+        var names: String[>..] = []
+        for node in loop.descendantNodes() {
+            var target: SyntaxNode? = none
+            if let assignment = AssignmentExpressionSyntax.cast(node) {
+                target = assignment.left.node
+            } else if let unary = PrefixUnaryExpressionSyntax.cast(node), unary.operatorToken.kind == SableKind.AmpersandToken.raw {
+                target = unary.operand.node
+            }
+
+            if let written = target, let name = IdentifierNameSyntax.cast(written) {
+                names.append(name.identifier.text)
+            }
+        }
+
+        var stale: Symbol[>..] = []
+        for frame in narrowed {
+            for (symbol, _) in frame {
+                if names.contains(symbol.name) {
+                    stale.append(symbol)
+                }
+            }
+        }
+
+        for symbol in stale {
+            dropNarrowing(symbol)
+        }
+    }
+
     /// A call may run a nested body that writes these, so forget them.
     fn afterCall(_ call: BoundExpression) -> BoundExpression {
         for symbol in writtenByNestedBodies {
@@ -839,6 +894,15 @@ public final class Binder {
 
     public fn bindStatement(_ statement: StatementSyntax) -> BoundStatement {
         captureScope(statement.node)
+
+        // The budget is per statement, so a long body costs nothing extra and
+        // the diagnostic points at the one expression that ran out.
+        steps = 0
+        budgetSpent = false
+        return bindStatementCore(statement)
+    }
+
+    fn bindStatementCore(_ statement: StatementSyntax) -> BoundStatement {
         let node = statement.node
         if let block = BlockSyntax.cast(node) {
             return bindBlock(block)
@@ -1004,13 +1068,6 @@ public final class Binder {
             }
         }
 
-        // 'let f = someFunction' names the function rather than calling it.
-        if let group = initializer as? BoundFunctionGroup, let initSyntax = declarator.initializer {
-            let named = materialize(group, none)
-            bound[initSyntax.value.node] = named
-            initializer = named
-        }
-
         var type: TypeSymbol = ErrorTypeSymbol.instance
         if let declared = declaredType {
             type = declared
@@ -1166,9 +1223,7 @@ public final class Binder {
         // A closure whose result is not written: the first value returned
         // says what it is.
         if inferringReturn {
-            let inferred = asValue(bindExpression(returned))
-            returnType = inferred.type
-            inferringReturn = false
+            let inferred = inferredResult(bindExpression(returned), returned.node, neverIsVoid: false)
             let result = BoundReturn(node, inferred)
             record(node, result)
             return result
@@ -1264,6 +1319,19 @@ public final class Binder {
     public fn bindExpression(_ expression: ExpressionSyntax, expectedType: TypeSymbol? = none) -> BoundExpression {
         captureScope(expression.node)
 
+        // Past the budget the rest of the statement is an error, said once
+        // where it is not suppressed: an argument bound as a question is
+        // bound again where it belongs, and reports there.
+        steps += 1
+        if steps > compilation.stepBudget {
+            if !budgetSpent && !diagnosticBag.isSuppressed {
+                budgetSpent = true
+                error(.ERR_ExpressionTooComplex, expression.node.span, "this expression is too complex to type-check in one piece: split it up, or annotate a binding inside it")
+            }
+
+            return BoundError(expression.node)
+        }
+
         // An argument marked '&' or 'out' is written by the call: a
         // subscript chosen for it, or for what it is a part of, must store.
         var written: SyntaxNode[>..]? = none
@@ -1289,8 +1357,34 @@ public final class Binder {
             result = BoundError(expression.node)
         }
 
+        // A function named as a value is a group until something says which
+        // function and what type. A call says it by its arguments, and the
+        // parameter an argument is for by its type; anywhere else it is a
+        // value where it is written, of the type the place wants, if it
+        // wants one ('fallback + 1', '[inc, dec]', 'over as (Int) -> Int').
+        // An operator, a member or a test of it then finds a function value
+        // and says what is wrong with one there (#814).
+        if let group = result as? BoundFunctionGroup, !Binder.choosesLater(expression) {
+            result = materialize(group, expectedType)
+        }
+
         bound[expression.node] = result
         return result
+    }
+
+    /// Whether a function named here is chosen by what it is part of rather
+    /// than where it is written: the callee of a call, an argument (by its
+    /// parameter), what parentheses or labels, 'f(_:with:)', enclose.
+    static fn choosesLater(_ expression: ExpressionSyntax) -> Bool {
+        guard let parent = Compilation.syntaxParent(expression.node) else {
+            return false
+        }
+
+        if ArgumentSyntax.cast(parent) != none || ParenthesizedExpressionSyntax.cast(parent) != none || LabeledReferenceExpressionSyntax.cast(parent) != none {
+            return true
+        }
+
+        return Binder.isCallee(expression)
     }
 
     fn bindExpressionCore(_ expression: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
@@ -1531,25 +1625,13 @@ public final class Binder {
         var formats: BoundFormatSpec?[>..] = []
         for content in syntax.contents {
             if let hole = InterpolationSyntax.cast(content.node) {
-                let part = asValue(bindExpression(hole.expression))
+                let part = bindExpression(hole.expression)
                 parts.append(part)
                 formats.append(hole.formatToken == none ? none : bindFormatSpec(hole, part))
             }
         }
 
         return BoundInterpolatedString(syntax.node, core.string, parts, formats)
-    }
-
-    /// An expression used where nothing says what type it should be: a
-    /// named function is materialised as a value.
-    fn asValue(_ expression: BoundExpression) -> BoundExpression {
-        guard let group = expression as? BoundFunctionGroup else {
-            return expression
-        }
-
-        let value = materialize(group, none)
-        record(group.syntax, value)
-        return value
     }
 
     // -----------------------------------------------------------------------
@@ -1690,7 +1772,8 @@ public final class Binder {
 
         guard let kind = conversion else {
             if !expression.hasError && !target.isError {
-                error(.ERR_TypeMismatch, syntax.span, Binder.describeMismatch(target, expression.type))
+                let hint = Binder.expand(target) is FunctionTypeSymbol ? "" : Binder.namedFunctionHint([expression])
+                error(.ERR_TypeMismatch, syntax.span, Binder.describeMismatch(target, expression.type) + hint)
             }
 
             return BoundError(syntax, [expression])

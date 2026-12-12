@@ -1,0 +1,757 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Validation
+
+// OpenAPI 3.1 documents of an application's endpoints: ASP.NET Core's
+// Microsoft.AspNetCore.OpenApi, Rust's utoipa and aide. What an endpoint
+// reads and answers is said as it is mapped, by its handler's types: each
+// parameter's type describes what it reads of the request
+// (`FromRequest.describeRequest`), the result's type its responses
+// (`WebResult.describeResponses`), and the route's parameters are the
+// path's, of the schemas their constraints say. Endpoints and groups add
+// what their types cannot say (`withSummary`, `produces`, `withOpenApi`).
+// What is said is kept as steps on the endpoint, run only as a document is
+// made: answering a request costs nothing for it.
+
+/// Where an operation's parameter is read from.
+@derive(Equatable, Debug)
+public enum OpenApiParameterLocation {
+    Path
+    Query
+    Header
+    Cookie
+
+    /// Its name in a document: "path", "query", "header" or "cookie".
+    public var name: String => match self {
+        case .Path   => "path"
+        case .Query  => "query"
+        case .Header => "header"
+        case .Cookie => "cookie"
+    }
+}
+
+/// A parameter of an operation: its name, where it is, and the schema of
+/// its value.
+///
+/// ```sable
+/// var page = OpenApiParameter("page", location: .Query, schema: object([member("type", text("integer"))]))
+/// page.description = "The page, from 1"
+/// assert(render(page.json()) == #"{"name":"page","in":"query","description":"The page, from 1","schema":{"type":"integer"}}"#)
+/// ```
+public struct OpenApiParameter {
+    public var name: String
+    public var location: OpenApiParameterLocation
+    public var schema: JsonValue
+
+    /// Whether a request must have it: a path's always does.
+    public var isRequired: Bool = false
+    public var description: String? = none
+    public var isDeprecated: Bool = false
+    public var example: JsonValue? = none
+
+    public init(_ name: String, location: OpenApiParameterLocation, schema: JsonValue = object([member("type", text("string"))]), isRequired: Bool = false) {
+        self.name = name
+        self.location = location
+        self.schema = schema
+        self.isRequired = isRequired || location == .Path
+    }
+
+    /// The parameter object.
+    public fn json() -> JsonValue {
+        var members: Member[>..] = [member("name", text(name)), member("in", text(location.name))]
+        if let said = description {
+            members.append(member("description", text(said)))
+        }
+
+        if isRequired || location == .Path {
+            members.append(member("required", boolean(true)))
+        }
+
+        if isDeprecated {
+            members.append(member("deprecated", boolean(true)))
+        }
+
+        members.append(member("schema", schema))
+        if let given = example {
+            members.append(member("example", given))
+        }
+
+        return object(members)
+    }
+}
+
+/// A body of one media type: its schema, none for any bytes, and an
+/// example.
+public struct OpenApiContent {
+    public var mediaType: String
+    public var schema: JsonValue? = none
+    public var example: JsonValue? = none
+
+    public init(_ mediaType: String, schema: JsonValue? = none) {
+        self.mediaType = mediaType
+        self.schema = schema
+    }
+
+    /// The media type object, under its media type.
+    fn json() -> Member {
+        var members: Member[>..] = []
+        if let given = schema {
+            members.append(member("schema", given))
+        }
+
+        if let given = example {
+            members.append(member("example", given))
+        }
+
+        return member(mediaType, object(members))
+    }
+
+    static fn json(_ contents: OpenApiContent[>..]) -> JsonValue {
+        var members: Member[>..] = []
+        for content in contents {
+            members.append(content.json())
+        }
+
+        return object(members)
+    }
+}
+
+/// What an operation reads as its request's body: one content for each
+/// media type it takes.
+public struct OpenApiRequestBody {
+    public var content: OpenApiContent[>..] = []
+    public var isRequired: Bool = true
+    public var description: String? = none
+
+    public init(_ content: OpenApiContent[:] = [], isRequired: Bool = true) {
+        self.content = content.toArray()
+        self.isRequired = isRequired
+    }
+
+    /// The request body object.
+    public fn json() -> JsonValue {
+        var members: Member[>..] = []
+        if let said = description {
+            members.append(member("description", text(said)))
+        }
+
+        members.append(member("content", OpenApiContent.json(content)))
+        if isRequired {
+            members.append(member("required", boolean(true)))
+        }
+
+        return object(members)
+    }
+}
+
+/// A response of an operation: its status ("200", "4XX", "default"), what
+/// it is, and its body in each media type, if it has one.
+public struct OpenApiResponse {
+    public var status: String
+    public var description: String
+    public var content: OpenApiContent[>..] = []
+
+    public init(_ status: String, description: String, content: OpenApiContent[:] = []) {
+        self.status = status
+        self.description = description
+        self.content = content.toArray()
+    }
+
+    /// The response object.
+    public fn json() -> JsonValue {
+        var members: Member[>..] = [member("description", text(description))]
+        if !content.isEmpty {
+            members.append(member("content", OpenApiContent.json(content)))
+        }
+
+        return object(members)
+    }
+}
+
+/// A security scheme an operation may need: OpenAPI's, under a name of the
+/// document's components (`OpenApiOptions.addSecurityScheme`).
+public union OpenApiSecurityScheme: Sendable {
+    /// HTTP authentication (RFC 9110 §11) of the scheme, "basic" or
+    /// "bearer", and the bearer token's format ("JWT").
+    Http(scheme: String, bearerFormat: String?)
+
+    /// A key of the name in a header, the query or a cookie.
+    ApiKey(name: String, location: OpenApiParameterLocation)
+
+    /// OpenID Connect, its configuration discovered at the URL.
+    OpenIdConnect(url: String)
+
+    /// TLS client certificates.
+    MutualTls
+
+    /// The security scheme object.
+    public fn json() -> JsonValue {
+        return match self {
+            case .Http(let scheme, let format) => {
+                var members: Member[>..] = [member("type", text("http")), member("scheme", text(scheme))]
+                if let given = format {
+                    members.append(member("bearerFormat", text(given)))
+                }
+
+                return object(members)
+            }
+            case .ApiKey(let name, let location) => object([member("type", text("apiKey")), member("name", text(name)), member("in", text(location.name))])
+            case .OpenIdConnect(let url)         => object([member("type", text("openIdConnect")), member("openIdConnectUrl", text(url))])
+            case .MutualTls                      => object([member("type", text("mutualTLS"))])
+        }
+    }
+}
+
+/// What an operation needs met to be called: the security scheme of the
+/// name, and the scopes of it.
+public struct OpenApiSecurityRequirement: Sendable {
+    public var scheme: String
+    public var scopes: String[>..] = []
+
+    public init(_ scheme: String, scopes: String[:] = []) {
+        self.scheme = scheme
+        self.scopes = scopes.toArray()
+    }
+
+    fn json() -> JsonValue {
+        var scopes: JsonValue[>..] = []
+        for scope in self.scopes {
+            scopes.append(text(scope))
+        }
+
+        return object([member(scheme, array(scopes))])
+    }
+
+    static fn json(_ requirements: OpenApiSecurityRequirement[>..]) -> JsonValue {
+        var all: JsonValue[>..] = []
+        for requirement in requirements {
+            all.append(requirement.json())
+        }
+
+        return array(all)
+    }
+}
+
+/// One method of one path, as a document says it: what it reads, what it
+/// answers, and what is said of it. Each endpoint's is made as a document
+/// is, by its route, its handler's types and the steps it was given
+/// (`Endpoint.withOpenApi`), then by the options' (`OpenApiOptions.transformOperations`).
+///
+/// ```sable
+/// @derive(Serializable)
+/// struct Order {
+///     var id: Int
+/// }
+///
+/// var operation = OpenApiOperation(.post, path: "/orders")
+/// operation.accepts(Order.self)
+/// operation.produces(Order.self, status: 201)
+/// operation.produces(status: 409)
+/// assert(operation.responses.map((r) => r.status) == ["201", "409"])
+/// assert(render(operation.json()) == ##"{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Order"}}},"required":true},"responses":{"201":{"description":"Created","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Order"}}}},"409":{"description":"Conflict"}}}"##)
+/// ```
+public struct OpenApiOperation {
+    public let method: HttpMethod
+
+    /// Its path as OpenAPI writes it: "/orders/{id}".
+    public let path: String
+
+    /// Its name, unique in the document: the endpoint's (`Endpoint.named`).
+    public var operationId: String? = none
+    public var summary: String? = none
+    public var description: String? = none
+    public var tags: String[>..] = []
+    public var isDeprecated: Bool = false
+
+    /// Whether it is left out of the document.
+    public var isExcluded: Bool = false
+    public var parameters: OpenApiParameter[>..] = []
+    public var requestBody: OpenApiRequestBody? = none
+    public var responses: OpenApiResponse[>..] = []
+
+    /// What a request must meet, any one of them; none, what the
+    /// document's options say.
+    public var security: OpenApiSecurityRequirement[>..] = []
+
+    /// More of the operation object, under their keys: "x-" extensions,
+    /// "callbacks", "externalDocs".
+    public var extensions: Member[>..] = []
+
+    /// The schemas of its types: definitions of the document's components.
+    let schemas: JsonSchemaSet
+
+    /// An operation of nothing said yet, its types' schemas made in a set
+    /// of its own.
+    public init(_ method: HttpMethod, path: String) {
+        self.method = method
+        self.path = path
+        schemas = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
+    }
+
+    init(_ method: HttpMethod, path: String, schemas: JsonSchemaSet) {
+        self.method = method
+        self.path = path
+        self.schemas = schemas
+    }
+
+    /// The schema of what the type writes as JSON, its named types
+    /// definitions of the document's components.
+    public fn schema<T: Serializable>(of type: T.Type) -> JsonValue {
+        return schemas.schema(of: type)
+    }
+
+    /// The parameter added, in place of one of its name and location.
+    public mutating fn add(_ parameter: OpenApiParameter) {
+        for i in 0..<parameters.count {
+            if parameters[i].name == parameter.name && parameters[i].location == parameter.location {
+                parameters[i] = parameter
+                return
+            }
+        }
+
+        parameters.append(parameter)
+    }
+
+    /// The parameter of the name and location, of the type's schema.
+    public mutating fn add<T: Serializable>(_ name: String, location: OpenApiParameterLocation, of type: T.Type, isRequired: Bool = false) {
+        add(OpenApiParameter(name, location: location, schema: schema(of: type), isRequired: isRequired))
+    }
+
+    /// A body of the media type read, of the schema, in place of what it
+    /// read in that media type.
+    public mutating fn accepts(contentType: String, schema: JsonValue?, isRequired: Bool = true) {
+        var body = requestBody ?? OpenApiRequestBody(isRequired: isRequired)
+        body.isRequired = isRequired
+        OpenApiOperation.put(OpenApiContent(contentType, schema: schema), into: &body.content)
+        requestBody = body
+    }
+
+    /// A body of the type read, in the media type.
+    public mutating fn accepts<T: Serializable>(_ type: T.Type, contentType: String = "application/json", isRequired: Bool = true) {
+        accepts(contentType: contentType, schema: schema(of: type), isRequired: isRequired)
+    }
+
+    /// A response of the status, and of a body of the media type and
+    /// schema if it is given one: added to what the status answers.
+    public mutating fn produces(status: Int, contentType: String? = none, schema: JsonValue? = none, description: String? = none) {
+        produces(statusKey: "\(status)", description: description ?? HttpStatus(code: status).reasonPhrase, contentType: contentType, schema: schema)
+    }
+
+    /// A response of the status, of a body of the type in the media type.
+    public mutating fn produces<T: Serializable>(_ type: T.Type, status: Int = 200, contentType: String = "application/json") {
+        produces(status: status, contentType: contentType, schema: schema(of: type))
+    }
+
+    /// A response of the status ("default" for any other), with a body
+    /// if it is given a media type.
+    mutating fn produces(statusKey: String, description: String, contentType: String?, schema: JsonValue?) {
+        var index = responses.count
+        for i in 0..<responses.count {
+            if responses[i].status == statusKey {
+                index = i
+            }
+        }
+
+        if index == responses.count {
+            responses.append(OpenApiResponse(statusKey, description: description))
+        }
+
+        if let media = contentType {
+            OpenApiOperation.put(OpenApiContent(media, schema: schema), into: &responses[index].content)
+        }
+    }
+
+    /// The problem details (RFC 9457) a response of the status may be:
+    /// "default", any status not said otherwise, without one.
+    public mutating fn producesProblem(status: Int? = none) {
+        let key = status.map((code) => "\(code)") ?? "default"
+        let description = status.map((code) => HttpStatus(code: code).reasonPhrase) ?? "A problem"
+        produces(statusKey: key, description: description, contentType: ProblemDetails.mediaType, schema: schema(of: ProblemDetails.self))
+    }
+
+    /// The content of the media type, in place of one of it.
+    static fn put(_ content: OpenApiContent, into contents: inout OpenApiContent[>..]) {
+        for i in 0..<contents.count {
+            if contents[i].mediaType == content.mediaType {
+                contents[i] = content
+                return
+            }
+        }
+
+        contents.append(content)
+    }
+
+    /// The operation object.
+    public fn json() -> JsonValue {
+        var members: Member[>..] = []
+        if !tags.isEmpty {
+            var all: JsonValue[>..] = []
+            for tag in tags {
+                all.append(text(tag))
+            }
+
+            members.append(member("tags", array(all)))
+        }
+
+        if let said = summary {
+            members.append(member("summary", text(said)))
+        }
+
+        if let said = description {
+            members.append(member("description", text(said)))
+        }
+
+        if let id = operationId {
+            members.append(member("operationId", text(id)))
+        }
+
+        if !parameters.isEmpty {
+            var all: JsonValue[>..] = []
+            for parameter in parameters {
+                all.append(parameter.json())
+            }
+
+            members.append(member("parameters", array(all)))
+        }
+
+        if let body = requestBody {
+            members.append(member("requestBody", body.json()))
+        }
+
+        if !responses.isEmpty {
+            var all: Member[>..] = []
+            for response in responses {
+                all.append(member(response.status, response.json()))
+            }
+
+            members.append(member("responses", object(all)))
+        }
+
+        if isDeprecated {
+            members.append(member("deprecated", boolean(true)))
+        }
+
+        if !security.isEmpty {
+            members.append(member("security", OpenApiSecurityRequirement.json(security)))
+        }
+
+        for extra in extensions {
+            members.append(extra)
+        }
+
+        return object(members)
+    }
+}
+
+/// A step that says something of an operation, kept until a document is
+/// made.
+@immutable
+final class OpenApiStep {
+    let body: (inout OpenApiOperation) -> Void
+
+    init(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) {
+        self.body = body
+    }
+}
+
+/// A step that changes a whole document once it is made.
+@immutable
+final class OpenApiDocumentStep {
+    let body: (inout JsonValue) -> Void
+
+    init(_ body: @escaping @Sendable (inout JsonValue) -> Void) {
+        self.body = body
+    }
+}
+
+/// What a document says of the API as a whole, and what changes its
+/// operations and itself once they are made: ASP.NET Core's
+/// `OpenApiOptions` and its transformers.
+///
+/// ```sable
+/// var options = OpenApiOptions(title: "Orders", version: "2.0.0")
+/// options.servers = ["https://orders.example"]
+/// options.addSecurityScheme("bearer", .Http(scheme: "bearer", bearerFormat: "JWT"), isRequired: true)
+/// options.transformOperations { operation in operation.tags.append("all") }
+/// options.transformDocument { document in
+///     var members = membersOf(document)
+///     members.append(member("x-generated", boolean(true)))
+///     document = object(members)
+/// }
+/// let document = OpenApi.document(of: [], options)
+/// assert(render(field(document, "info")!) == #"{"title":"Orders","version":"2.0.0"}"#)
+/// assert(render(field(document, "security")!) == #"[{"bearer":[]}]"#)
+/// assert(field(document, "x-generated") != none)
+/// ```
+public struct OpenApiOptions: Sendable {
+    /// The API's title and version, in the document's `info`.
+    public var title: String = "API"
+    public var version: String = "1.0.0"
+    public var description: String? = none
+
+    /// The URLs it is served at; none, the document's own origin.
+    public var servers: String[>..] = []
+
+    /// What every operation needs met, unless it says otherwise.
+    public var security: OpenApiSecurityRequirement[>..] = []
+
+    var schemes: (String, OpenApiSecurityScheme)[>..] = []
+    var operationSteps: OpenApiStep[>..] = []
+    var documentSteps: OpenApiDocumentStep[>..] = []
+
+    public init(title: String = "API", version: String = "1.0.0") {
+        self.title = title
+        self.version = version
+    }
+
+    /// The security scheme under the name, which operations name; with
+    /// `isRequired`, one every operation needs met.
+    public mutating fn addSecurityScheme(_ name: String, _ scheme: OpenApiSecurityScheme, isRequired: Bool = false) {
+        schemes.append((name, scheme))
+        if isRequired {
+            security.append(OpenApiSecurityRequirement(name))
+        }
+    }
+
+    /// The closure run over each operation once its endpoint has said what
+    /// it says, in the order they were added: ASP.NET Core's operation
+    /// transformers.
+    public mutating fn transformOperations(_ body: @escaping @Sendable (inout OpenApiOperation) -> Void) {
+        operationSteps.append(OpenApiStep(body))
+    }
+
+    /// The closure run over the whole document once it is made, in the
+    /// order they were added: ASP.NET Core's document transformers.
+    public mutating fn transformDocument(_ body: @escaping @Sendable (inout JsonValue) -> Void) {
+        documentSteps.append(OpenApiDocumentStep(body))
+    }
+}
+
+/// OpenAPI 3.1 documents of endpoints (`WebApplication.openApiDocument`,
+/// `mapOpenApi`). Each endpoint of known methods is an operation for each
+/// of them, under its route's path; one excluded (`excludeFromDescription`)
+/// is not.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.get("/hello/{name:alpha}") { (name: RouteValue<String>) in "hello \(name.value)" }.named("hello").withSummary("Greets")
+/// let document = try! app.openApiDocument(OpenApiOptions(title: "Greeter"))
+/// let operation = field(field(field(document, "paths")!, "/hello/{name}")!, "get")!
+/// assert(render(operation) == #"{"summary":"Greets","operationId":"hello","parameters":[{"name":"name","in":"path","required":true,"schema":{"type":"string","pattern":"^[A-Za-z]+$"}}],"responses":{"200":{"description":"OK","content":{"text/plain":{"schema":{"type":"string"}}}}}}"#)
+/// ```
+public struct OpenApi {
+    /// The version of OpenAPI the documents are of.
+    public static let version = "3.1.1"
+
+    /// Where a document's schemas are: `$ref`s are this and their names.
+    public static let schemaPrefix = "#/components/schemas/"
+
+    /// The document of the endpoints.
+    public static fn document(of endpoints: Endpoint[:], _ options: OpenApiOptions = OpenApiOptions()) -> JsonValue {
+        let schemas = JsonSchemaSet(referencePrefix: OpenApi.schemaPrefix)
+        var paths: Member[>..] = []
+        for endpoint in endpoints {
+            let path = OpenApi.path(of: endpoint.template)
+            for method in endpoint.methods {
+                guard let key = OpenApi.key(of: method) else {
+                    continue
+                }
+
+                var operation = OpenApiOperation(method, path: path, schemas: schemas)
+                if let name = endpoint.name {
+                    operation.operationId = endpoint.methods.count > 1 ? "\(name)_\(key)" : name
+                }
+
+                let routeParameters = OpenApi.parameters(of: endpoint.template)
+                operation.parameters = routeParameters
+                endpoint.describe(&operation)
+                for step in options.operationSteps {
+                    step.body(&operation)
+                }
+
+                if operation.isExcluded {
+                    continue
+                }
+
+                // A path's parameters are each required, and none is left out.
+                for parameter in routeParameters {
+                    if !operation.parameters.contains(where: { $0.name == parameter.name && $0.location == .Path }) {
+                        operation.parameters.append(parameter)
+                    }
+                }
+
+                for i in 0..<operation.parameters.count {
+                    if operation.parameters[i].location == .Path {
+                        operation.parameters[i].isRequired = true
+                    }
+                }
+
+                if operation.responses.isEmpty {
+                    operation.produces(status: 200)
+                }
+
+                OpenApi.add(member(key, operation.json()), at: path, &paths)
+            }
+        }
+
+        var members: Member[>..] = [member("openapi", text(OpenApi.version))]
+        var info: Member[>..] = [member("title", text(options.title)), member("version", text(options.version))]
+        if let said = options.description {
+            info.append(member("description", text(said)))
+        }
+
+        members.append(member("info", object(info)))
+        if !options.servers.isEmpty {
+            var servers: JsonValue[>..] = []
+            for url in options.servers {
+                servers.append(object([member("url", text(url))]))
+            }
+
+            members.append(member("servers", array(servers)))
+        }
+
+        members.append(member("paths", object(paths)))
+        var components: Member[>..] = []
+        if !schemas.names.isEmpty {
+            components.append(member("schemas", schemas.definitions))
+        }
+
+        if !options.schemes.isEmpty {
+            var schemes: Member[>..] = []
+            for (name, scheme) in options.schemes {
+                schemes.append(member(name, scheme.json()))
+            }
+
+            components.append(member("securitySchemes", object(schemes)))
+        }
+
+        if !components.isEmpty {
+            members.append(member("components", object(components)))
+        }
+
+        if !options.security.isEmpty {
+            members.append(member("security", OpenApiSecurityRequirement.json(options.security)))
+        }
+
+        var document = object(members)
+        for step in options.documentSteps {
+            step.body(&document)
+        }
+
+        return document
+    }
+
+    /// The method's key in a path item; none for one OpenAPI has no key of.
+    static fn key(of method: HttpMethod) -> String? {
+        let name = method.name.asciiLowercased()
+        let known = ["get", "put", "post", "delete", "options", "head", "patch", "trace"]
+        return known.contains(name) ? name : none
+    }
+
+    /// The operation added to the path's item, the item made if it is not
+    /// there yet.
+    static fn add(_ operation: Member, at path: String, _ paths: inout Member[>..]) {
+        for i in 0..<paths.count {
+            if paths[i].key == path {
+                var item = membersOf(paths[i].value)
+                item.append(operation)
+                paths[i].value = object(item)
+                return
+            }
+        }
+
+        paths.append(member(path, object([operation])))
+    }
+
+    /// The template's path as OpenAPI writes it: each parameter, and the
+    /// catch-all, as "{name}".
+    ///
+    /// ```sable
+    /// assert(OpenApi.path(of: try! RouteTemplate.parse("/files/{id:int}/{*rest}")) == "/files/{id}/{rest}")
+    /// assert(OpenApi.path(of: try! RouteTemplate.parse("/")) == "/")
+    /// ```
+    public static fn path(of template: RouteTemplate) -> String {
+        var parts: String[>..] = []
+        for segment in template.segments {
+            match segment {
+                case .Literal(let text)        => parts.append(text)
+                case .Parameter(let parameter) => parts.append("{\(parameter.name)}")
+                case .CatchAll(let name)       => parts.append("{\(name)}")
+            }
+        }
+
+        return "/" + parts.joined(separator: "/")
+    }
+
+    /// The template's parameters, as an operation's path parameters.
+    static fn parameters(of template: RouteTemplate) -> OpenApiParameter[>..] {
+        var all: OpenApiParameter[>..] = []
+        for segment in template.segments {
+            match segment {
+                case .Literal(_)               => { }
+                case .Parameter(let parameter) => all.append(OpenApiParameter(parameter.name, location: .Path, schema: OpenApi.schema(of: parameter.constraints), isRequired: true))
+                case .CatchAll(let name)       => all.append(OpenApiParameter(name, location: .Path, isRequired: true))
+            }
+        }
+
+        return all
+    }
+
+    /// The schema of a route parameter's value, as its constraints say it.
+    ///
+    /// ```sable
+    /// assert(render(OpenApi.schema(of: [.Integer, .Range(1, 10)])) == #"{"type":"integer","minimum":1,"maximum":10}"#)
+    /// assert(render(OpenApi.schema(of: [.Uuid])) == #"{"type":"string","format":"uuid"}"#)
+    /// assert(render(OpenApi.schema(of: [])) == #"{"type":"string"}"#)
+    /// ```
+    public static fn schema(of constraints: RouteConstraint[:]) -> JsonValue {
+        var type = "string"
+        var more: Member[>..] = [member("type", text("string"))]
+        for constraint in constraints {
+            match constraint {
+                case .Integer  => type = "integer"
+                case .Boolean  => type = "boolean"
+                case .Number   => type = "number"
+                case .Uuid     => OpenApi.set("format", text("uuid"), in: &more)
+                case .Alpha    => OpenApi.set("pattern", text("^[A-Za-z]+$"), in: &more)
+                case .Required => OpenApi.set("minLength", integer(1), in: &more)
+                case .Min(let least) => {
+                    type = "integer"
+                    OpenApi.set("minimum", integer(least), in: &more)
+                }
+                case .Max(let most) => {
+                    type = "integer"
+                    OpenApi.set("maximum", integer(most), in: &more)
+                }
+                case .Range(let least, let most) => {
+                    type = "integer"
+                    OpenApi.set("minimum", integer(least), in: &more)
+                    OpenApi.set("maximum", integer(most), in: &more)
+                }
+                case .MinLength(let least) => OpenApi.set("minLength", integer(least), in: &more)
+                case .MaxLength(let most)  => OpenApi.set("maxLength", integer(most), in: &more)
+                case .Length(let least, let most) => {
+                    OpenApi.set("minLength", integer(least), in: &more)
+                    OpenApi.set("maxLength", integer(most), in: &more)
+                }
+            }
+        }
+
+        more[0] = member("type", text(type))
+        return object(more)
+    }
+
+    /// The member of the key, in place of one there is.
+    static fn set(_ key: String, _ value: JsonValue, in members: inout Member[>..]) {
+        for i in 0..<members.count {
+            if members[i].key == key {
+                members[i].value = value
+                return
+            }
+        }
+
+        members.append(member(key, value))
+    }
+}

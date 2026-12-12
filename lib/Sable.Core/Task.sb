@@ -106,11 +106,29 @@ public class Task<Success> {
         try Task.checkCancellation()
     }
 
-    /// The body run as a child that is given so long: what it gave, or
-    /// none if it had not ended by then, and was cancelled and waited for;
-    /// but as long as it likes once this task is cancelled, and it with it.
-    /// One timer and one child: withTimeout's.
-    public static fn limited<T>(nanoseconds: Int, _ body: @Sendable async () -> T) async -> T? {
+    /// The body run as a child that is given so long, and what it gave.
+    /// Once the time is up the child is cancelled and waited for, and what
+    /// it gives then is given too: a body that has taken something as the
+    /// limit fires (a value received, a line read) hands it over, and one
+    /// that has nothing to give gives none. Once this task is cancelled the
+    /// child is, with it, and has as long as it likes. One timer and one
+    /// child: withTimeout's.
+    ///
+    /// ```sable
+    /// // Busy until it is cancelled, then it has something: it is kept.
+    /// let late = await Task.limited(nanoseconds: 1) { () -> Int? in
+    ///     while !Task.isCancelled {
+    ///         await Task.yield()
+    ///     }
+    ///
+    ///     return 7
+    /// }
+    ///
+    /// assert(late == 7)
+    /// let quick = await Task.limited(nanoseconds: 1_000_000_000) { () -> Int? in 6 * 7 }
+    /// assert(quick == 42)
+    /// ```
+    public static fn limited<T>(nanoseconds: Int, _ body: @Sendable async () -> T?) async -> T? {
         Task.beginTimed()
         let child = Task.spawn {
             let value = await body()
@@ -120,13 +138,11 @@ public class Task<Success> {
 
         // At least one: under 0 is a sleep that the child's end ends.
         await Task.sleepUncancelled(nanoseconds: nanoseconds < 1 ? -1 : -nanoseconds)
-        if Task.wokenTimed() || Task.isCancelled {
-            return await child.value
+        if !Task.wokenTimed() && !Task.isCancelled {
+            child.cancel()
         }
 
-        child.cancel()
-        _ = await child.value
-        return none
+        return await child.value
     }
 
     @builtin("task_timed_begin")

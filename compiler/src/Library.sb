@@ -8,11 +8,14 @@ module Main
 // (docs/selfhost.md), every file named 'lib/...' as the resources are, so
 // the compiler finds its library wherever it runs.
 
+import Compiler.CodeGen
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Concurrency
+import Sable.Crypto
 import Sable.IO
+import Sable.Process
 import Sable.Syntax
 
 struct Library {
@@ -86,6 +89,98 @@ struct Library {
 
     /// The modules loaded, by module, target and profile.
     static let loaded: Mutex<Dictionary<String, SourceFile[>..]>> = Mutex([:])
+
+    /// Whether the process compiles one program and then has no more use
+    /// for the library's trees once it is lowered (a single file's 'sable
+    /// build' and 'run', 'sable dump sil' and 'ir'): set by such a command
+    /// before it compiles, so that Pipeline lets them go before the passes
+    /// and the code generator, which read the module alone (#703). Parsed,
+    /// they are most of a compile's memory.
+    static var releasesAfterLowering: Bool = false
+
+    /// The modules loaded forgotten: what asks for one again loads and
+    /// parses it again. The trees go once no compilation holds them.
+    static fn release() {
+        Library.loaded.withLock({ $0.removeAll() })
+    }
+
+    /// The bytes of the library's symbols read in this process, by where
+    /// they are kept: a generator's describer and the compile after it read
+    /// them once.
+    static let symbolBytes: Mutex<Dictionary<String, U8[>..]>> = Mutex([:])
+
+    /// Where the symbols (LibrarySymbols) of the standard library's files
+    /// 'library' are kept for a compile of one program (Pipeline, the
+    /// generators' describer): '$SABLE_HOME/cache/library-symbols/<identity>/',
+    /// named as the record that they check cleanly is (LibraryCheck), by
+    /// their names, the target and the profile: 'library' is what
+    /// forProgram gives, the files the compiler carries. None where the
+    /// program declares in one of the library's modules (bringing a file
+    /// of its own), or the symbols are not to be used (LibrarySymbols.mode:
+    /// a library read from a checkout, or SABLE_LIBRARY_SYMBOLS).
+    static fn symbolsPath(_ program: SourceFile[>..], _ library: SourceFile[>..], _ options: ParseOptions) -> String? {
+        if library.isEmpty || LibrarySymbols.mode != .Given {
+            return none
+        }
+
+        for tree in program {
+            if let name = tree.moduleName, CoreLibrary.isStandardLibrary(name) {
+                return none
+            }
+        }
+
+        let directory = Path.join(Path.join(Path.join(NativeBuild.sableHome, "cache"), "library-symbols"), CompilerIdentity.current)
+        return Path.join(directory, LibraryCheck.lastingKey(library, [], options))
+    }
+
+    /// The standard library's symbols for a compile of 'program' with its
+    /// files 'library' (forProgram), where a compile that checked them
+    /// whole kept them (keepSymbols): what the compilation declares the
+    /// library from, parsing only the files whose bodies it binds or
+    /// lowers (#703). None where none are kept, or symbolsPath says none.
+    static fn keptSymbols(_ program: SourceFile[>..], _ library: SourceFile[>..], _ options: ParseOptions) -> LibrarySymbols? {
+        guard let path = Library.symbolsPath(program, library, options) else {
+            return none
+        }
+
+        if let known = Library.symbolBytes.withLock({ $0[path] }) {
+            return LibrarySymbols.read(known, library)
+        }
+
+        guard let bytes = try? File.readBytes(path) else {
+            return none
+        }
+
+        Library.symbolBytes.withLock({ $0[path] = bytes })
+        return LibrarySymbols.read(bytes, library)
+    }
+
+    /// Keeps the symbols of the standard library's files 'library',
+    /// declared alone, as a package build's standard library unit keeps
+    /// them: after a compile of 'program' checked them whole and they
+    /// checked cleanly. 'constants': the values of their computed
+    /// constants, as that compile computed them. Written whole or not at
+    /// all; not again where they are kept.
+    static fn keepSymbols(_ program: SourceFile[>..], _ library: SourceFile[>..], _ options: ParseOptions, _ constants: Dictionary<String, U8[>..]>) {
+        guard let path = Library.symbolsPath(program, library, options), !File.exists(path) else {
+            return
+        }
+
+        guard let symbols = LibrarySymbols.of(library, options, constants: constants) else {
+            return
+        }
+
+        _ = try? Directory.create(Path.directory(path), recursive: true)
+        let unique = "\(UUID.random())".replacing("-", with: "")
+        let temporary = path + ".\(Process.id()).\(unique).tmp"
+        do {
+            try File.writeBytes(temporary, symbols.write())
+            try File.rename(from: temporary, to: path)
+        } catch {
+            // Not kept: a compile declares the library from its source.
+            _ = try? File.remove(temporary)
+        }
+    }
 
     static fn load(_ name: String, _ plain: ParseOptions, _ profile: String, _ shared: SourceFile[>..]?) -> SourceFile[>..] {
         let directory = name + "/"

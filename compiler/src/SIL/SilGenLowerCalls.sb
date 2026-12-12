@@ -63,7 +63,7 @@ extension FunctionLowering {
         }
 
         // A generic one is called as a generic function is, given its context.
-        if SilGen.isLocalFunction(callee) && generator.captures(callee) && callee.typeParameters.isEmpty {
+        if SilGen.isLocalFunction(callee) && generator.captures(callee) && callee.ownTypeParameters.isEmpty {
             return localFunctionCall(call)
         }
 
@@ -312,11 +312,13 @@ extension FunctionLowering {
         // A protocol's requirement, called on an existential: through its
         // table; a member of an extension of the protocol, on the value
         // opened as a type known by its metadata.
+        // A subscript's setter, 't[row: 1] = v', is keyed by its subscript.
         if let calleeOwner = SilGen.ownerOf(callee), calleeOwner.typeKind == .Protocol, let existentialReceiver = call.receiver,
-            sub(existentialReceiver.type) is ExistentialTypeSymbol, !isMemberOfInstance(existentialReceiver, callee, SilGen.slotName(callee)) {
-            if isRequirementOf(existentialReceiver, SilGen.slotName(callee)) && !FunctionLowering.opensForResult(callee, callee.returnType, callee.thrownType)
+            sub(existentialReceiver.type) is ExistentialTypeSymbol, !isMemberOfInstance(existentialReceiver, callee, SilGen.requirementKey(callee)) {
+            let key = SilGen.requirementKey(callee)
+            if isRequirementOf(existentialReceiver, key) && !FunctionLowering.opensForResult(callee, callee.returnType, callee.thrownType)
                 && generator.ownShape(callee) == none {
-                return existentialCall(existentialReceiver, SilGen.slotName(callee), call.arguments, call, callee)
+                return existentialCall(existentialReceiver, key, call.arguments, call, callee)
             }
 
             let original = call
@@ -389,7 +391,17 @@ extension FunctionLowering {
             generator.noteOpening()
         }
 
-        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion) {
+        // A method generic over a 'some P' of its own that a subclass may
+        // override: its slot holds it compiled once (#819), whatever types
+        // the call knows.
+        let throughSlot = SilGen.isGeneric(callee) && !callee.opaqueTypeParameters.isEmpty && SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess)
+            && generator.isDynamic(callee)
+        if throughSlot && generator.overridableGeneric(callee) == none {
+            failed = true
+            return none
+        }
+
+        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion, always: throughSlot) {
             // One instance for every type (#297): boxes, metadata and witness tables.
             genericShape = shape
             unspecialised = true
@@ -400,8 +412,18 @@ extension FunctionLowering {
 
             name = generic.name
             resolvedType = generic.type
+        } else if throughSlot {
+            return missing(call, "'\(callee.name)' called through its class's vtable, which holds it compiled once, with these types")
         } else if SilGen.isGeneric(callee) && mentionsMetadata {
-            return missing(call, "'\(callee.name)' with a type parameter of unspecialised code")
+            // Its body is not compiled once, and it is not chosen among the
+            // conformers' instances: the error says why of each.
+            let dispatched = conformerDispatch(call, callee, bound)
+            guard let refused = dispatched.refused else {
+                return dispatched.value
+            }
+
+            let why = generator.refusals[callee] ?? "it is not compiled once for every type"
+            return missing(call, "'\(callee.name)' with a type parameter of unspecialised code: its body is copied for each type (\(why)), and \(refused)")
         } else if SilGen.isGeneric(callee) {
             guard let instance = generator.instance(callee, callSubstitution(call, callee), call.syntax, polymorphic: true) else {
                 failed = true
@@ -786,7 +808,7 @@ extension FunctionLowering {
         }
 
         // A generic local function that captures: its context, last.
-        if SilGen.isLocalFunction(callee) && !callee.typeParameters.isEmpty && generator.captures(callee) {
+        if SilGen.isLocalFunction(callee) && !callee.ownTypeParameters.isEmpty && generator.captures(callee) {
             guard let localContext = localFunctionValue(callee, call) else {
                 return none
             }
@@ -1149,7 +1171,7 @@ extension FunctionLowering {
         }
 
         // A 'some P' parameter stands for the type of what is passed to it.
-        for opaque in SilGen.opaqueParametersOf(callee) {
+        for opaque in callee.opaqueTypeParameters {
             guard let standsFor = opaque.opaqueParameter else {
                 continue
             }

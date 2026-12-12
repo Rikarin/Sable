@@ -11,12 +11,21 @@ compiler's command).
 python3 -I tools/conformance/crypto/run.py data/
 python3 -I tools/conformance/ciphers/run.py data/
 python3 -I tools/conformance/publickey/run.py data/wycheproof
+python3 -I tools/conformance/pqc/fetch.py data/pqc
+python3 -I tools/conformance/pqc/run.py data/pqc
+sable build tools/conformance/pqc/timing.sb -o timing && ./timing
 python3 -I tools/conformance/x509/run.py data/limbo.json
+python3 -I tools/conformance/jose/run.py fetch data/jose
+python3 -I tools/conformance/jose/run.py write data/jose [--check]
+python3 -I tools/conformance/pkcs12/make.py path/to/openssl data/pkcs12
 python3 -I tools/conformance/toml/run.py data/toml-test
 python3 -I tools/conformance/csv/run.py data/csv-spectrum
 python3 -I tools/conformance/protobuf/run.py data/protobuf
 python3 -I tools/conformance/yaml/run.py data/yaml-test-suite
 python3 -I tools/conformance/xml/run.py data/xmlconf
+python3 -I tools/conformance/xml/xslt-fetch.py data/xslt
+python3 -I tools/conformance/xml/xslt-run.py data/xslt [--only id-prefix] [--show N]
+python3 -I tools/conformance/json/fetch.py data/JSONTestSuite
 python3 -I tools/conformance/json/run.py data/JSONTestSuite
 python3 -I tools/conformance/jsonpath/run.py data/jsonpath-compliance-test-suite
 python3 -I -X utf8 tools/conformance/jsonschema/run.py data/JSON-Schema-Test-Suite [--optional]
@@ -35,6 +44,7 @@ python3 -I tools/conformance/http/run.py h2spec path/to/h2spec | redbot path/to/
 python3 -I tools/conformance/random/run.py data/practrand/RNG_test --size 8GB
 python3 -I tools/conformance/text/run.py data/bidi
 python3 -I tools/conformance/text/scripts.py data/ucd
+python3 -I tools/conformance/text/vertical.py data/ucd
 python3 -I tools/conformance/text/codepages.py fetch data/whatwg-encoding
 python3 -I tools/conformance/text/codepages.py run data/whatwg-encoding
 python3 -I tools/conformance/text/html.py fetch data/whatwg-html
@@ -49,6 +59,7 @@ python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 python3 -I tools/conformance/sparse/fetch.py data/suitesparse
 python3 -I tools/conformance/sparse/run.py data/suitesparse
+python3 -I tools/conformance/webauthn/vectors.py data/webauthn-3.html
 ```
 
 A script builds the Sable program beside it (`answer.sb`, `stream.sb`), which
@@ -71,6 +82,16 @@ workflow runs both every night.
 No data to download: `geometry/reference.cs` prints what .NET's System.Numerics
 makes of some inputs, as the table that `tests/lib/Sable.Math.Geometry/DotNetTests.sb`
 compares with, which is in the repository. Its head says how to make it again.
+
+## webauthn: Web Authentication's test vectors
+
+`data/webauthn-3.html`: W3C's Web Authentication Level 3,
+https://www.w3.org/TR/webauthn-3/, whose §16 has a registration and an
+authentication of each example (none, packed of each algorithm, self, cross
+origin, a long credential id, TPM, Android Key, Apple and FIDO U2F).
+`webauthn/vectors.py` writes them to `tests/lib/Sable.Security/WebAuthnVectors.sb`,
+which is in the repository, and which `WebAuthnTests` checks: no program here
+answers. The FIDO Alliance's conformance tool is not run.
 
 ## crypto: NIST's CAVP and ACVP, and Wycheproof
 
@@ -117,10 +138,54 @@ array and in place, and what does not open must leave nothing but zeros. With
 ## publickey: Wycheproof
 
 The same `data/wycheproof/`: ECDSA and ECDH on P-256, P-384 and P-521, Ed25519,
-X25519, RSA signatures (PSS and PKCS #1 v1.5) and the keys of each in PEM, DER
-and JWK. What is valid must be taken and what is invalid refused; what is
-"acceptable" may be either. What the library has nothing for is counted as
-skipped, with what it is.
+X25519, RSA signatures (PSS and PKCS #1 v1.5), RSA's encryption (OAEP and
+PKCS #1 v1.5: each ciphertext decrypted, and each valid message encrypted and
+decrypted back) and the keys of each in PEM, DER and JWK. What is valid must be
+taken and what is invalid refused; what is "acceptable" may be either. What the
+library has nothing for is counted as skipped, with what it is: of OAEP, those
+of SHA-224 and SHA-512/t.
+
+## pqc: NIST's ACVP and Wycheproof, post-quantum
+
+`fetch.py` downloads what `run.py` reads, each file checked against its
+SHA-256: `data/pqc/acvp/<name>.json`, the `internalProjection.json` of
+ML-KEM-keyGen-FIPS203, ML-KEM-encapDecap-FIPS203, ML-DSA-keyGen-FIPS204,
+ML-DSA-sigGen-FIPS204, ML-DSA-sigVer-FIPS204, SLH-DSA-keyGen-FIPS205,
+SLH-DSA-sigGen-FIPS205 and SLH-DSA-sigVer-FIPS205 of
+https://github.com/usnistgov/ACVP-Server at
+`c719d09ba78c58c8a2083f0967c23fafb2e088bc` (public domain in the United
+States), and `data/pqc/wycheproof/mlkem_*.json` and `mldsa_*.json`, the
+ML-KEM and ML-DSA files of https://github.com/C2SP/wycheproof's
+`testvectors_v1` at `c0cfeee0654850a5f407628a00381e6e685227cd` (Apache-2.0).
+
+ML-KEM's keys are made of their seeds and of their expanded form, secrets
+encapsulated with the randomness given and decapsulated, and keys that fail
+FIPS 203's checks (§7.2, §7.3) refused. ML-DSA's keys are made of their seeds,
+and signatures made and checked of messages in a context, of digests
+(HashML-DSA), of μ given, and of M′ given (the internal interface, μ made by
+the script's program); deterministically or with the randomness given.
+SLH-DSA's keys of every parameter set are made of their seeds, and
+signatures made and checked of messages in a context and of digests
+(HashSLH-DSA), deterministically or with the randomness given. Skipped are
+the digests of hashes the library has not: SHA-224, SHA-512/224,
+SHA-512/256, SHA3-224 and SHAKE; and SLH-DSA's internal interface, M′ given,
+which the library does not offer. `--only mlkem,mldsa,slhdsa` runs some of
+the three; SLH-DSA's "s" sets are slow to sign, minutes of the run.
+
+`timing.sb` is a dudect-style check of their timing (Reparaz, Balasch and
+Verbauwhede, 2017), downloading nothing: Welch's t of two classes of inputs
+that differ in a secret alone, timed interleaved in a random order, of all
+the times and of those under the 90th and 50th percentiles. ML-KEM-768's
+decapsulation of ciphertexts as made and of the same with a byte changed
+(implicit rejection), and ML-DSA-65's and SLH-DSA-SHAKE-128f's signing with
+two keys of random messages. |t| over 10 is a leak; a check over 10 is
+measured again, up to three times, so that a burst of a loaded machine's
+noise is not one, and a leak is a check over 10 every time. Its last line
+is the result, "no leak" with status 0, or "leak:" and the checks with
+status 1. A decapsulation that hashed 200 bytes more when it rejected, 2% of
+its time, came to |t| of 30 in 4000 samples. Of 20000 samples (1000 of
+SLH-DSA's), on Windows 11 x64 in December 2026, the greatest |t| was 1.98
+(ML-KEM-768), 2.58 (ML-DSA-65) and 1.51 (SLH-DSA-SHAKE-128f): no leak.
 
 ## x509: x509-limbo
 
@@ -130,6 +195,28 @@ profile it is of: `rfc5280`, `crl`, `pathlen` and `pathological` by
 `CertificateProfile.Rfc5280`, `webpki` by `.WebPki`, and `bettertls`, `cve` and
 `online`, whose certificates are made by neither's rules, by `.Compatible`;
 `--profile` runs all by one.
+
+## jose: RFC 7520's cookbook and the COSE Working Group's examples
+
+`jose/run.py fetch` downloads the JSON files of https://github.com/ietf-jose/cookbook
+(RFC 7520's examples and RFC 8037's) and https://github.com/cose-wg/Examples at
+the commits it names; `write` makes of every case the library can run
+`tests/lib/Sable.Crypto.Jose/Cookbook.sb` and `CoseExamples.sb`, which are in the
+repository and which `sable test tests/lib/Sable.Crypto.Jose` checks, and prints
+what it left out and why (Ed448, ES512 of a P-256 key, COSE recipients that
+agree on a key or have recipients of their own, a critical header label).
+`--check` writes nothing and fails if
+either file is not what it would write.
+
+## pkcs12: OpenSSL's PKCS #12, encrypted PKCS #8, CMS and timestamp files
+
+Not a suite but the maker of the small files of `tests/lib/Sable.Crypto/pkcs8/`,
+`tests/lib/Sable.Crypto.X509/pkcs12/`, `tests/lib/Sable.Crypto.X509/cms/` and
+`tests/lib/Sable.Crypto.X509/timestamp/`: OpenSSL 3.4 or later (for PBMAC1,
+and `-legacy`'s provider for RC2) makes new keys, certificates and files of
+each kind into the directory, which are copied over those. The tests know only
+the password the script uses; `pkcs12/ec-bundle.pem` and `timestamp/` carry
+their own certificates, so either may be copied alone.
 
 ## compression: brotli's, zstd's, xz's, bzip2's and snappy's own, zlib, 7-Zip and snzip
 
@@ -431,15 +518,21 @@ without a shell, asks `shapeanswer.sb` to shape the case with
 from the script, and writes its glyphs as hb-shape does (names from `post`,
 clusters as code point indices, offsets and advances at the font size) to
 compare. What the shaper does not do is skipped with its reason: scripts of
-no tier (Hangul's jamo, Ethiopic...), vertical directions, variations, AAT,
+no tier (Hangul's jamo, Ethiopic...), variations, AAT,
 cluster levels 1 to 3, context before or after the text, ranges of
 features, CFF glyph names, and the tests HarfBuzz's `DISABLED` files list. A CFF font's case is shaped from a TrueType-flavoured copy, its
-outlines left out (shaping reads none). Where hb-shape is given
+outlines left out (shaping reads none), but down the page (`--direction`
+`ttb` or `btt`, `OpenTypeShaper.vertical`), where a glyph hangs from glyf's
+outline or a CFF font's `VORG`, from the font itself. Where hb-shape is given
 `--remove-default-ignorables`, the default ignorables the shaper draws as the
 space without an advance are deleted from its answer as HarfBuzz deletes
 them (CMAP-1's unmapped variation selector, #649).
 
-Of 5,923 cases, 1,290 pass, none fails and 4,633 are skipped. A case
+Of 5,923 cases, 1,314 pass, none fails and 4,609 are skipped; the 23 cases
+down the page are among those that pass (all but macos.tests', whose font is
+the Mac's own): `vert` found under any script, the vertical forms of a font
+without it, advances and origins from `vmtx` and `VORG` or HarfBuzz's
+fallbacks, spaces the font lacks. A case
 of hb-shape's `--font-size` is shaped at that size (`OpenTypeShaper.size`),
 each of the font's values scaled by itself as HarfBuzz scales it, and
 `--disabled` runs the tests HarfBuzz's `DISABLED` files list too: Unicode's
@@ -449,8 +542,9 @@ names past the glyph count, as HarfBuzz does (FreeType drops it), reads a
 Mac cmap as Mac Roman or, where its language is Turkish, Mac Turkish, and
 reads `kern` tables of Apple's version and format 2. `shape.py --pick`
 wrote `tests/lib/Sable.Drawing/shaping/cases.txt`, 213 of the AOTS and
-text-rendering-tests cases that pass and 538 of the in-house cases that
-pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; Thai and
+text-rendering-tests cases that pass and 561 of the in-house cases that
+pass (Arabic, Hebrew, Mongolian, Phags-pa, cursive and fractions; vertical
+text, its rotations and spaces; Thai and
 Lao, Indic, Khmer, Myanmar and the Universal Shaping Engine's, but for those
 of fonts over 90 KB), with their fonts
 (`LICENSE-aots`, `LICENSE-text-rendering-tests`, `LICENSE-harfbuzz`), which
@@ -616,6 +710,28 @@ the fifth, the optional `error` cases and cases that need an external
 entity or subset read are skipped, by their reason. At this writing 1727
 pass, none fail and 858 are skipped.
 
+## xml: the OASIS XSLT 1.0 conformance suite
+
+https://www.oasis-open.org/committees/download.php/12171/XSLT-testsuite-04.ZIP
+(SHA-256 `66750e63…c7d736bd7bd5`), the OASIS XSLT/XPath Conformance TC's
+suite of 2004, which `xslt-fetch.py` downloads, checks and unpacks (its
+`TESTS`: the catalog and the Lotus/Xalan and Microsoft cases). `xslt-run.py`
+runs each case of the catalog with `XslTransform`: a `standard` one must give
+the reference output and an `execution-error` one must be an error. Outputs
+are compared as XML where the reference is XML (more than one element or
+text at the top let): names, attributes in any order, text with white space
+at its ends and between elements left out (an indenting processor adds it),
+comments and processing instructions, namespace declarations not compared;
+otherwise as text with white space runs made one. Cases compared by hand
+are skipped, and those `KNOWN` lists, each by why it is not claimed: errors
+XSLT 1.0 lets a processor recover from that the Microsoft cases want
+raised, encodings the reader does not read, external DTDs and URIs
+outside the suite, numbering and sorting by a language's rules, and
+serialization details (HTML entities, encodings, indentation) the
+references have otherwise. At this writing 2724 pass, none fail and 449
+are skipped (Lotus 1626 of 1669, Microsoft 846 standard of 1073 and 252
+execution-error of 431).
+
 ## xpath: System.Xml.XPath
 
 No data to download: `xpath/reference.cs` evaluates 281 XPath 1.0
@@ -627,7 +743,8 @@ written as `string()` writes them). Its head says how to make it again.
 What XPath 1.0 leaves to the implementation is asked only as both must
 agree on it: the namespace axis by count or by name, not by order, and
 `id()`, which with no DTD finds nothing in .NET, not at all (Sable's
-finds elements by `xml:id`). There is no official XPath 1.0 test suite
+finds elements by `xml:id` and by the attributes a DTD declares of type
+ID). There is no official XPath 1.0 test suite
 apart from XSLT's.
 
 ## xmlserializer: System.Xml.Serialization
@@ -651,13 +768,17 @@ two map them differently: a union with a tag (`xsi:type` in .NET), and
 ## json: JSONTestSuite
 
 https://github.com/nst/JSONTestSuite at
-`1ef36fa01286573e846ac449e8683f8833c5b26a`, MIT; `test_parsing` of it. Each
-document is read whole, in pieces of some sizes, as a tree and as a decoder,
-which must agree, and what is accepted is written, printed and read again.
-`run.py` lists under `DECISIONS` what is made of the `i_` documents, which RFC
-8259 leaves open: any number of its grammar is a token, though an F64 is not
-made of one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16
-and a byte order mark are refused; arrays and objects nest 512 deep.
+`1ef36fa01286573e846ac449e8683f8833c5b26a`, MIT; `test_parsing` of it, which
+`json/fetch.py` takes out of the commit's archive (SHA-256 `32ab2fb3…7680dcdcc`).
+Each document is read whole, in pieces of some sizes, as a tree and as a
+decoder, which must agree, and what is accepted is written, printed and read
+again; every number of the tree must be the number written, exactly. `run.py`
+lists under `DECISIONS` what is made of the `i_` documents, which RFC 8259
+leaves open: any number of its grammar is taken, and kept exactly by the tree
+(a `BigNumber` where an F64 does not hold it), though an F64 is not made of
+one past them all; a lone surrogate's escape, ill-formed UTF-8, UTF-16 and a
+byte order mark are refused; arrays and objects nest 512 deep. All 318
+pass.
 
 ## jsonpath: the JSONPath Compliance Test Suite
 
@@ -747,6 +868,14 @@ it reads in the files itself (not as `tools/unicode-tables.py` reads them):
 all 1,112,064 scalars agree on both. Script runs have no such data: ICU's
 TestUScriptRunAPI case and others of the kinds Chromium's ScriptRunIterator
 tests are in `tests/lib/Sable.Text/ScriptTests.sb`.
+
+## text: the Vertical_Orientation property
+
+`data/ucd/VerticalOrientation.txt` of Unicode 16.0.0, from the same place
+(SHA-256 `24ac1474…214339bbe`, which `vertical.py` checks). `vertical.py`
+asks `vertical.sb` for every code point's `Char.verticalOrientation` and
+compares it with what it reads in the file itself (R where it lists none):
+all 1,112,064 scalars agree.
 
 ## text: HTML's named character references
 

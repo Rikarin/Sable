@@ -2,13 +2,74 @@ module Compiler.CodeGen
 
 // src/Sable.CodeGen/NativeBuild.cs's CompileToAssembly and FunctionsOf: a
 // program's IR as assembly, and the functions of an assembly file, for
-// 'sable bench --emit asm'.
+// 'sable bench --emit asm'. Where the link is lld's and optimises the whole
+// program, the assembly is the link's (linkedAssembly): the program's code
+// as it runs, the split module's parts (NativeSplit) and the link's
+// inlining with it, so that what a build changes there shows (#783).
 
 import Sable.Collections
 import Sable.IO
 import Sable.Text
 
 extension NativeBuild {
+    /// The program's assembly as a build with these options makes it: the
+    /// link's, where it is lld's and optimises the whole program, the build
+    /// done as 'build' does it, its module split as it is, with the flag
+    /// that has the link write the assembly of what it optimised in place
+    /// of the program; elsewhere (Apple's linker, ThinLTO, no link-time
+    /// optimisation), the IR compiled whole ('compileToAssembly'). In what
+    /// is given back where it succeeded.
+    public static fn linkedAssembly(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {
+        let target = options.targetOrHost
+        let lto = NativeBuild.ltoFlags(options, target.family, NativeBuild.linksBitcodeFor(target))
+        let flags = NativeBuild.lldAssemblyFlags(target.family)
+        if lto.isEmpty || options.lto != .Fat || flags.isEmpty {
+            return NativeBuild.compileToAssembly(llvmIr, options)
+        }
+
+        guard let made = try? Temp.directory(startingWith: "sable-assembly-") else {
+            return NativeBuildResult(false, "cannot make a temporary directory")
+        }
+
+        defer {
+            _ = try? made.remove()
+        }
+
+        let directory = "\(made.path)"
+        let built = NativeBuild.build(llvmIr, Path.join(directory, "program.s"), options, none, [], assembly: flags)
+        if !built.succeeded {
+            return built
+        }
+
+        // ld.lld writes the output named, lld-link 'program.s.lto.s'; each
+        // a partition of its own after the first, its number added.
+        guard var names = try? Directory.list(directory) else {
+            return NativeBuildResult(false, "cannot read \(directory)")
+        }
+
+        names.sort()
+        let text = TextBuilder()
+        for name in names {
+            if name.hasPrefix("program.s"), let read = try? File.read(Path.join(directory, name)) {
+                text.append(read.replacing("\r\n", with: "\n"))
+                text.append("\n")
+            }
+        }
+
+        return NativeBuildResult(true, text.build())
+    }
+
+    /// The flags that have lld, linking with link-time optimisation, write
+    /// the assembly of the program it optimised in place of linking it;
+    /// none for a link that is not lld's.
+    static fn lldAssemblyFlags(_ family: NativePlatform) -> String[>..] {
+        return match family {
+            case .Windows => ["-Wl,/lldemit:asm"]
+            case .Linux   => ["-Wl,--lto-emit-asm"]
+            default       => []
+        }
+    }
+
     /// The program's IR as assembly, optimised as the options say; in what
     /// is given back where it succeeded. NativeBuild.CompileToAssembly.
     public static fn compileToAssembly(_ llvmIr: String, _ options: NativeOptions) -> NativeBuildResult {

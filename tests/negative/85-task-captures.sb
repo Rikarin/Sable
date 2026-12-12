@@ -33,6 +33,14 @@ fn spawnAll(_ counter: Counter, _ settings: Settings, _ tally: Tally) async {
     let c = Task.spawn { await tally.add() } // an actor: Sendable
     var n = 0
     let d = Task.detached { n + 1 }        //! S3236 'n' is a 'var'
+    // Where its capture list goes: a trailing closure is passed in the
+    // parentheses, since it cannot have one.
+    let d1 = Task.detached { n }           //! S3236 a trailing closure cannot have: pass it in the parentheses, 'Task.detached([n = n] { ... })'
+    let d2 = Task.spawn(priority: .high) { n }   //! S3236 'Task.spawn(..., [n = n] { ... })'
+    let d3 = Task.spawn(() => n)           //! S3236 a capture list before the closure, '[n = n] () => ...'
+    let d4 = Task.spawn([k = 1] { n + k }) //! S3236 the closure's capture list, '[k = 1, n = n]'
+    let d5 = Task.spawn([n = n] { n })     // by its value
+    _ = await (d1.value, d2.value, d3.value, d4.value, d5.value)
     let m = n
     let e = Task.spawn { m + 1 }           // a 'let': by value
     n = 2
@@ -67,3 +75,74 @@ fn forward(_ body: @Sendable async () -> Int) -> Task<Int> {
 }
 
 fn notAClosure(_ n: @Sendable Int) { }     //! S3093 '@Sendable' applies to a closure parameter
+
+// #817: a union case's '@Sendable' payload is a closure a task may run: it
+// is checked where the union is made, and a 'let' bound to it may be
+// captured, or passed on as '@Sendable'.
+union Trust {
+    Any
+    Validated(@Sendable (Int) -> Bool)
+    Checked(check: @Sendable (Int) -> Bool)
+}
+
+union Loose {
+    Plain((Int) -> Bool)
+}
+
+// 'none' is no closure, and captures nothing.
+union Maybe {
+    Check(@Sendable ((Int) -> Bool)?)
+}
+
+fn optionally(_ check: @Sendable ((Int) -> Bool)?) { }
+
+fn noChecks() -> Maybe {
+    optionally(none)
+    return .Check(none)
+}
+
+union Misplaced {
+    Kept(@escaping () -> Int)              //! S3093 '@escaping' applies to a closure parameter, not to a union case's payload
+    Counted(@Sendable Int)                 //! S3093 '@Sendable' applies to a closure, and this payload of 'Counted' is of type 'Int'
+}
+
+fn isPositive(_ n: Int) -> Bool {
+    return n > 0
+}
+
+fn runCheck(_ check: @Sendable (Int) -> Bool) -> Bool {
+    return check(1)
+}
+
+fn trusts(_ counter: Counter, _ limit: Int) async {
+    let a = Trust.Validated({ $0 > limit })                 // a parameter's value: Sendable
+    let b = Trust.Validated({ $0 > counter.count })         //! S3236 'counter' is captured by the task 'Validated' makes
+    let c: Trust = .Checked(check: isPositive)             // a named function captures nothing
+    let body = { (n: Int) -> Bool in n > 0 }
+    let d = Trust.Validated(body)                           //! S3236 must be written here
+    let e = Loose.Plain({ $0 > counter.count })             // not '@Sendable': not checked
+    let task = Task.spawn {
+        if case .Validated(let check) = a {
+            return check(2)
+        }
+
+        return false
+    }
+
+    if case .Checked(let check) = c {
+        _ = runCheck(check)                                 // a '@Sendable' payload
+        _ = await Task.spawn { check(3) }.value             // and a task may capture it
+    }
+
+    if case .Plain(let check) = e {
+        _ = runCheck(check)                                 //! S3236 must be written here
+        _ = await Task.spawn { check(3) }.value             //! S3236 'check' is captured by the task 'spawn' makes
+    }
+
+    if case .Validated(var check) = a {
+        check = body
+        _ = runCheck(check)                                 //! S3236 must be written here
+    }
+
+    _ = (b, d, await task.value)
+}

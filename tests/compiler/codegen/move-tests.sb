@@ -112,6 +112,324 @@ fn main() {
     print(f())
     print(f())
 }
+//=== a-field-moved-out-of-a-local-is-taken-and-the-rest-stays
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'move p.a' takes the field out where the local holds it: the local's
+// other fields stay, are read, and go with it, once each (#832).
+module Test
+final class Node {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+    deinit {
+        print("free \(name)")
+    }
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+    var n: Int
+}
+
+struct Outer {
+    var pair: Pair
+    var c: Node
+}
+
+fn takeOne() {
+    let p = Pair(a: Node("a1"), b: Node("b1"), n: 1)
+    let a = move p.a
+    print("took \(a.name), kept \(p.b.name) \(p.n)")
+}
+
+fn takeBoth() -> String {
+    let p = Pair(a: Node("a2"), b: Node("b2"), n: 2)
+    let a = move p.a
+    let b = move p.b
+    return "\(a.name) \(b.name) \(p.n)"
+}
+
+fn takeNested() {
+    let o = Outer(pair: Pair(a: Node("a3"), b: Node("b3"), n: 3), c: Node("c3"))
+    let a = move o.pair.a
+    print("took \(a.name), kept \(o.pair.b.name) \(o.c.name)")
+}
+
+fn takeAndRefill() {
+    var p = Pair(a: Node("a4"), b: Node("b4"), n: 4)
+    let a = move p.a
+    p = Pair(a: Node("a5"), b: Node("b5"), n: 5)
+    print("\(a.name) \(p.a.name) \(p.b.name)")
+}
+
+fn takeOnOnePath(_ flag: Bool) {
+    let p = Pair(a: Node("a6"), b: Node("b6"), n: 6)
+    if flag {
+        let a = move p.a
+        print("took \(a.name)")
+    }
+    print("kept \(p.b.name)")
+}
+
+union Shape {
+    Circle(Node)
+    Square(Node)
+    Empty
+}
+
+fn describe(_ shape: Shape) -> String {
+    let held = shape
+    match move held {
+        case .Circle(let n) where n.name == "c0" => {
+            return "skipped \(n.name)"
+        }
+        case .Circle(let n) => {
+            return "circle \(n.name)"
+        }
+        case .Square(let n) => {
+            return "square \(n.name)"
+        }
+        case .Empty => {
+            return "empty"
+        }
+    }
+}
+
+fn unwrapped(_ name: String?) -> String {
+    let node: Node? = name.map({ Node($0) })
+    return match move node {
+        case .Some(let n) => "some \(n.name)"
+        case .None => "none"
+    }
+}
+
+fn takeFromParameter(_ p: consuming Pair) -> Node {
+    print("kept \(p.b.name)")
+    return move p.a
+}
+@main
+fn main() {
+    takeOne()
+    print(takeBoth())
+    takeNested()
+    takeAndRefill()
+    takeOnOnePath(true)
+    takeOnOnePath(false)
+    let a = takeFromParameter(Pair(a: Node("a7"), b: Node("b7"), n: 7))
+    print("got \(a.name)")
+    print(describe(Shape.Circle(Node("c0"))))
+    print(describe(Shape.Circle(Node("c1"))))
+    print(describe(Shape.Square(Node("s1"))))
+    print(describe(Shape.Empty))
+    print(unwrapped("u1"))
+    print(unwrapped(none))
+}
+//=== a-field-moved-out-of-a-local-retains-nothing
+//@ env: SABLE_STATS=1
+//@ view: grep ^9900|allocations
+// The field is moved, and what the local still holds goes with it: no
+// retain on the way (#832). Counted natively.
+module Test
+final class Node {
+    let value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+}
+
+@inline(never)
+fn take(_ i: Int) -> Node {
+    let p = Pair(a: Node(i), b: Node(1))
+    return move p.a
+}
+
+@inline(never)
+fn first(_ i: Int) -> Int {
+    let o: Node? = Node(i)
+    match move o {
+        case .Some(let n) => {
+            return n.value
+        }
+        case .None => {
+            return 0
+        }
+    }
+}
+@main
+fn main() {
+    var total = 0
+    let before = MemoryStatistics.current().retains
+    for i in 0..<100 {
+        total += take(i).value
+        total += first(i)
+    }
+    print("\(total) \(MemoryStatistics.current().retains - before)")
+}
+//=== a-field-moved-out-of-a-local-retains-nothing-sil
+//@ source: a-field-moved-out-of-a-local-retains-nothing
+//@ run: dump sil -O0 --function Test.take --function Test.first
+//@ view: grep ^sil @|copy_value|load|enum_take_payload|destroy|switch_enum
+// As lowered: Test.take takes 'a' out of the slot ('load [take]' of the
+// field) and destroys the slot, 'b' alone left in it; Test.first gives its
+// match's arm the payload of the moved optional ('enum_take_payload'):
+// neither copies (#832).
+//=== a-consuming-parameter-is-taken-whole-by-field-or-by-match
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A 'consuming' parameter is the callee's: 'move p', 'move p.a',
+// 'move p.inner.a', 'match move p' and 'match move p.field' take it, on
+// the path that moves it, and the rest goes at the end, once each (#836).
+module Test
+final class Node {
+    let name: String
+    init(_ name: String) {
+        self.name = name
+    }
+    deinit {
+        print("free \(name)")
+    }
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+}
+
+struct Outer {
+    var pair: Pair
+    var c: Node
+}
+
+struct Holder {
+    var maybe: Node?
+    var other: Node
+}
+
+fn whole(_ p: consuming Node) -> Node {
+    return move p
+}
+
+fn field(_ p: consuming Pair) -> Node {
+    print("kept \(p.b.name)")
+    return move p.a
+}
+
+fn nested(_ o: consuming Outer) -> Node {
+    let a = move o.pair.a
+    print("took \(a.name), kept \(o.pair.b.name) \(o.c.name)")
+    return a
+}
+
+fn onePath(_ p: consuming Pair, _ flag: Bool) -> Node? {
+    if flag {
+        return move p.a
+    }
+    print("kept \(p.a.name)")
+    return none
+}
+
+fn matched(_ o: consuming Node?) -> String {
+    match move o {
+        case .Some(let n) => {
+            return "some \(n.name)"
+        }
+        case .None => {
+            return "none"
+        }
+    }
+}
+
+fn matchedField(_ h: consuming Holder) -> String {
+    return match move h.maybe {
+        case .Some(let n) => "some \(n.name), kept \(h.other.name)"
+        case .None => "none, kept \(h.other.name)"
+    }
+}
+@main
+fn main() {
+    print("got \(whole(Node("w1")).name)")
+    print("got \(field(Pair(a: Node("a1"), b: Node("b1"))).name)")
+    print("got \(nested(Outer(pair: Pair(a: Node("a2"), b: Node("b2")), c: Node("c2"))).name)")
+    print("got \(onePath(Pair(a: Node("a3"), b: Node("b3")), true)?.name ?? "-")")
+    print("got \(onePath(Pair(a: Node("a4"), b: Node("b4")), false)?.name ?? "-")")
+    print(matched(Node("m1")))
+    print(matched(none))
+    print(matchedField(Holder(maybe: Node("h1"), other: Node("o1"))))
+    print(matchedField(Holder(maybe: none, other: Node("o2"))))
+}
+//=== a-consuming-parameter-moved-retains-nothing
+//@ env: SABLE_STATS=1
+//@ view: grep ^17300|allocations
+// Each move hands on what the caller gave: no retain (#836). Counted
+// natively.
+module Test
+final class Node {
+    let value: Int
+    init(_ value: Int) {
+        self.value = value
+    }
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+}
+
+@inline(never)
+fn whole(_ p: consuming Node) -> Node {
+    return move p
+}
+
+@inline(never)
+fn field(_ p: consuming Pair) -> Node {
+    return move p.a
+}
+
+@inline(never)
+fn matched(_ o: consuming Node?) -> Int {
+    match move o {
+        case .Some(let n) => {
+            return n.value
+        }
+        case .None => {
+            return 0
+        }
+    }
+}
+
+@inline(never)
+fn onePath(_ p: consuming Node, _ flag: Bool) -> Node? {
+    if flag {
+        return move p
+    }
+    return none
+}
+@main
+fn main() {
+    var total = 0
+    let before = MemoryStatistics.current().retains
+    for i in 0..<100 {
+        total += whole(Node(i)).value
+        total += field(Pair(a: Node(i), b: Node(1))).value
+        total += matched(Node(i))
+        total += onePath(Node(i), i % 2 == 0)?.value ?? 0
+    }
+    print("\(total) \(MemoryStatistics.current().retains - before)")
+}
+//=== a-consuming-parameter-moved-retains-nothing-sil
+//@ source: a-consuming-parameter-moved-retains-nothing
+//@ run: dump sil -O0 --function Test.field --function Test.matched --function Test.onePath
+//@ view: grep ^sil @|copy_value|load|enum_take_payload|destroy|switch_enum
+// As lowered: the parameter is stored to a slot, and 'move p.a', 'match
+// move o' and 'move p' on one path take out of it: no copy_value (#836).
 //=== a-generic-types-deinit-runs-for-each-instance
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -342,6 +660,168 @@ fn main() {
     print(a.id)
     let b = hold(acquire(2))
     print(b.item.id)
+}
+//=== a-narrowed-binding-is-moved-out-as-what-it-holds
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+// 'move kept' after 'kept != none' is of the narrowed type, taken out of
+// the optional the variable holds (#809).
+final class Box {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("box \(n) gone")
+    }
+}
+
+struct Pair {
+    var name: String
+    var box: Box
+}
+
+fn take() -> Box? {
+    var kept: Box? = Box(3)
+    if kept != none {
+        let s = move kept
+        return s
+    }
+    return none
+}
+
+fn takeLet(_ given: Box?) -> Box {
+    let kept = given
+    if kept != none {
+        let stream = move kept
+        stream.n += 10
+        return stream
+    }
+    return Box(0)
+}
+
+fn takePair() -> String {
+    var kept: Pair? = Pair { name: "pair", box: Box(4) }
+    if kept != none {
+        let p = move kept
+        return "\(p.name) \(p.box.n)"
+    }
+    return "none"
+}
+
+fn drain(_ count: Int) -> Int {
+    var sum = 0
+    var next: Box? = Box(10)
+    var left = count
+    while next != none {
+        sum += next!.n
+        let b = move next
+        sum += b.n
+        left -= 1
+        next = left > 0 ? Box(b.n + 1) : none
+    }
+    print(next == none)
+    return sum
+}
+
+fn guarded(_ given: Box?) -> Int {
+    var kept = given
+    guard kept != none else {
+        return -1
+    }
+    let b = move kept
+    return b.n
+}
+
+class Base {
+    let id: Int
+
+    init(_ id: Int) {
+        self.id = id
+    }
+}
+
+final class Derived: Base {
+    fn tag() -> String {
+        return "derived \(id)"
+    }
+}
+
+fn subclass(_ given: Base) -> String {
+    var item = given
+    if item is Derived {
+        let d = move item
+        return d.tag()
+    }
+    return "base"
+}
+
+protocol Shape {
+    fn area() -> Int
+}
+
+struct Square: Shape {
+    var side: Int
+    var label: String
+
+    fn area() -> Int {
+        return side * side
+    }
+}
+
+fn held(_ given: any Shape) -> String {
+    var shape = given
+    if shape is Square {
+        let s = move shape
+        return "\(s.label) \(s.area())"
+    }
+    return "other"
+}
+
+fn ofUnion(_ given: Int | String) -> String {
+    var v = given
+    if v is String {
+        let s = move v
+        return s + "!"
+    }
+    return "int"
+}
+
+// A loop that writes a binding reads it as declared: on its second turn
+// 'kept' is none, whatever the 'if' around the loop found.
+fn rewritten() -> Int {
+    var kept: Box? = Box(20)
+    var total = 0
+    if kept != none {
+        var turn = 0
+        while turn < 2 {
+            total += kept?.n ?? 100
+            kept = none
+            turn += 1
+        }
+    }
+    return total
+}
+
+@main
+fn main() {
+    print(rewritten())
+    print(take()!.n)
+    print(takeLet(Box(1)).n)
+    print(takeLet(none).n)
+    print(takePair())
+    print(drain(3))
+    print(guarded(Box(7)))
+    print(guarded(none))
+    print(subclass(Derived(2)))
+    print(subclass(Base(3)))
+    print(held(Square { side: 4, label: "square" }))
+    print(ofUnion("text"))
+    print(ofUnion(5))
 }
 //=== a-noncopy-parameter-is-borrowed
 //@ agree: interpret
@@ -859,6 +1339,103 @@ fn main() {
     let h = acquire(1)
     let p = two(h)
 }
+//=== a-field-used-after-it-was-moved-out-is-an-error
+//@ run: check
+// Once 'move p.a' has taken the field, the field, and the whole that holds
+// it, are not used until written again; the other fields are (#832).
+module Test
+final class Node {
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+}
+
+fn keep(_ p: Pair) {
+}
+
+fn wholeAfterPart() {
+    let p = Pair(a: Node(), b: Node())
+    let a = move p.a
+    print(a === p.b)
+    keep(p)
+}
+
+fn partAfterPart() {
+    var p = Pair(a: Node(), b: Node())
+    let a = move p.a
+    p.b = a
+    print(p.a === a)
+}
+
+fn partAfterRefill() {
+    var p = Pair(a: Node(), b: Node())
+    let a = move p.a
+    p.a = a
+    keep(p)
+    p = Pair(a: Node(), b: Node())
+    let b = move p.a
+    keep(Pair(a: b, b: p.b))
+}
+@main
+fn main() {
+    wholeAfterPart()
+    partAfterPart()
+    partAfterRefill()
+}
+//=== a-consuming-parameter-used-after-it-was-moved-is-an-error
+//@ run: check
+// A 'consuming' parameter moved, whole, by a field or by 'match move', is
+// not used again, as a local is not (#836).
+module Test
+final class Node {
+}
+
+struct Pair {
+    var a: Node
+    var b: Node
+}
+
+fn keep(_ p: Pair) {
+}
+
+fn wholeAfterPart(_ p: consuming Pair) {
+    let a = move p.a
+    print(a === p.b)
+    keep(p)
+}
+
+fn partAfterPart(_ p: consuming Pair) {
+    let a = move p.a
+    print(p.a === a)
+}
+
+fn afterMatch(_ o: consuming Node?) {
+    match move o {
+        case .Some(let n) => {
+            print(n === n)
+        }
+        case .None => {
+        }
+    }
+    print(o == none)
+}
+
+fn afterOnePath(_ n: consuming Node, _ flag: Bool) {
+    if flag {
+        let m = move n
+        print(m === m)
+    }
+    print(n === n)
+}
+@main
+fn main() {
+    wholeAfterPart(Pair(a: Node(), b: Node()))
+    partAfterPart(Pair(a: Node(), b: Node()))
+    afterMatch(Node())
+    afterOnePath(Node(), true)
+}
 //=== a-move-in-a-loop-is-a-move-twice
 //@ run: check
 module Test
@@ -999,6 +1576,28 @@ fn main() {
     let f = () => h.id
     print(f())
     close(h)
+}
+//=== a-narrowed-optional-moved-out-is-not-read-before-it-is-written
+//@ run: check
+module Test
+
+// A moved-from variable is dead until written (docs/02 §2.3), narrowed or not.
+final class Box {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+@main
+fn main() {
+    var kept: Box? = Box(3)
+    if kept != none {
+        let s = move kept
+        print(s.n)
+    }
+    print(kept == none)
 }
 //=== a-reference-parameter-cannot-be-moved-out-of
 //@ run: check

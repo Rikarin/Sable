@@ -11,7 +11,9 @@ fn valueSize(_ format: Int) -> Int => 2 * (format & 0xFF).popCount
 
 extension LayoutEngine {
     /// The value record of the format at `at` added to the glyph's
-    /// position.
+    /// position: its advance across in a run across, its advance down in
+    /// one down the page (the font's up, made the pen's down), as HarfBuzz
+    /// takes them.
     mutating fn adjust(_ i: Int, _ format: Int, _ at: Int) {
         var p = at
         if (format & 0x1) != 0 {
@@ -25,12 +27,15 @@ extension LayoutEngine {
         }
 
         if (format & 0x4) != 0 {
-            positions[i].xAdvance += scale.scaled(data.i16(p))
+            if !vertical {
+                positions[i].xAdvance += scale.scaled(data.i16(p))
+            }
+
             p += 2
         }
 
-        if (format & 0x8) != 0 {
-            positions[i].yAdvance += scale.scaled(data.i16(p))
+        if (format & 0x8) != 0 && vertical {
+            positions[i].yAdvance -= scale.scaled(data.i16(p))
         }
     }
 
@@ -139,10 +144,10 @@ extension LayoutEngine {
     }
 
     /// A cursive attachment of the glyph's entry to the exit of the one
-    /// before it, as HarfBuzz makes it: in a run left to right the one
-    /// before ends at its exit and the glyph is drawn back to its entry, in
-    /// one right to left the glyph ends at its entry and the one before is
-    /// drawn back to its exit.
+    /// before it, as HarfBuzz makes it: in a run left to right (or down
+    /// the page) the one before ends at its exit and the glyph is drawn
+    /// back to its entry, in one right to left the glyph ends at its entry
+    /// and the one before is drawn back to its exit.
     mutating fn cursive(_ s: Int, _ j: Int, _ flag: Int, _ markSet: Int) -> Int {
         if data.u16(s) != 1 {
             return -1
@@ -177,7 +182,12 @@ extension LayoutEngine {
 
         let (exitX, exitY) = anchor(s + exit)
         let (entryX, entryY) = anchor(s + entry)
-        if rightToLeft {
+        if vertical {
+            positions[i].yAdvance = Int(exitY.rounded()) + positions[i].yOffset
+            let d = Int(entryY.rounded()) + positions[j].yOffset
+            positions[j].yAdvance -= d
+            positions[j].yOffset -= d
+        } else if rightToLeft {
             let d = Int(exitX.rounded()) + positions[i].xOffset
             positions[i].xAdvance -= d
             positions[i].xOffset -= d
@@ -189,19 +199,25 @@ extension LayoutEngine {
             positions[j].xOffset -= d
         }
 
+        // Across the line, the child is moved to its parent's anchor.
         var child = i
         var parent = j
-        var yOffset = Int((entryY - exitY).rounded())
+        var across = vertical ? Int((entryX - exitX).rounded()) : Int((entryY - exitY).rounded())
         if (flag & 0x1) == 0 {
             child = j
             parent = i
-            yOffset = -yOffset
+            across = -across
         }
 
         reverseCursive(child, parent, 0)
         positions[child].attachment = 2
         positions[child].chain = parent - child
-        positions[child].yOffset = yOffset
+        if vertical {
+            positions[child].xOffset = across
+        } else {
+            positions[child].yOffset = across
+        }
+
         if positions[parent].chain == -positions[child].chain {
             positions[parent].chain = 0
         }
@@ -225,7 +241,12 @@ extension LayoutEngine {
         }
 
         reverseCursive(j, parent, depth + 1)
-        positions[j].yOffset = -positions[i].yOffset
+        if vertical {
+            positions[j].xOffset = -positions[i].xOffset
+        } else {
+            positions[j].yOffset = -positions[i].yOffset
+        }
+
         positions[j].chain = -chain
         positions[j].attachment = type
     }
@@ -403,7 +424,11 @@ extension LayoutEngine {
 
         propagate(j, depth + 1)
         if type == 2 {
-            positions[i].yOffset += positions[j].yOffset
+            if vertical {
+                positions[i].xOffset += positions[j].xOffset
+            } else {
+                positions[i].yOffset += positions[j].yOffset
+            }
         } else if j < i {
             positions[i].xOffset += positions[j].xOffset
             positions[i].yOffset += positions[j].yOffset

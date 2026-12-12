@@ -46,6 +46,13 @@ struct Http2State {
     /// The last stream the server will answer, once it sent GOAWAY.
     var goawayLastStream: Int? = none
 
+    /// Whether the pool let go of it, its lifetime over: it starts no
+    /// stream, and closes once its last has ended.
+    var retired: Bool = false
+
+    /// Whether no stream is left of a connection that is ending.
+    var isSpent: Bool => (goawayLastStream != none || retired) && streams.isEmpty
+
     /// Why the connection ended, once it has.
     var failure: HttpError? = none
 
@@ -116,7 +123,18 @@ final class Http2ClientConnection {
     }
 
     /// Whether a new stream may be started on it.
-    var isUsable: Bool => state.withLock { $0.failure == none && $0.goawayLastStream == none && $0.nextStreamId < 0x7FFFFFFF }
+    var isUsable: Bool => state.withLock { $0.failure == none && $0.goawayLastStream == none && !$0.retired && $0.nextStreamId < 0x7FFFFFFF }
+
+    /// No stream started on it from now on, and the connection closed once
+    /// those it has end: its pooled lifetime is over.
+    fn retire() {
+        if state.withLock({ all in
+            all.retired = true
+            return all.streams.isEmpty
+        }) {
+            close()
+        }
+    }
 
     /// The connection ended: every stream fails, and the transport closes.
     fn close() {
@@ -170,6 +188,9 @@ final class Http2ClientConnection {
 
         if had {
             try? await write(Http2Frame.rstStream(streamId, code).encoded())
+            if state.withLock({ $0.retired && $0.streams.isEmpty }) {
+                close()
+            }
         }
     }
 
@@ -622,9 +643,9 @@ final class Http2ClientConnection {
                     default => { }
                 }
 
-                // A connection the server is ending is closed once its last
-                // stream has.
-                if state.withLock({ $0.goawayLastStream != none && $0.streams.isEmpty }) {
+                // A connection the server is ending, or the pool let go of,
+                // is closed once its last stream has.
+                if state.withLock({ $0.isSpent }) {
                     fail(.Protocol(.noError, "the server ended the connection"))
                     return
                 }
@@ -835,14 +856,43 @@ final class Http2BodyStream: AsyncReader {
         self.ended = ended
     }
 
+    /// Up to so many bytes: a DATA frame's whole, as it came, where that is
+    /// all it has left and no more are asked for.
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
-        if count <= 0 {
+        if count <= 0 || !(try await self.more()) {
             return []
         }
 
+        if at == 0 && count >= pending.count {
+            let all = pending
+            pending = []
+            return all
+        }
+
+        let end = at + count < pending.count ? at + count : pending.count
+        let taken = pending[at..<end].toArray()
+        at = end
+        return taken
+    }
+
+    /// Up to as many bytes as the slice has, copied from the DATA come.
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        if bytes.isEmpty || !(try await self.more()) {
+            return 0
+        }
+
+        let count = pending.count - at < bytes.count ? pending.count - at : bytes.count
+        bytes[0..<count] = pending[at..<at + count]
+        at += count
+        return count
+    }
+
+    /// Whether there are bytes to read, waiting for the next DATA if none
+    /// are left: false at the body's end.
+    fn more() async throws(IoError) -> Bool {
         while at == pending.count {
             if ended {
-                return []
+                return false
             }
 
             var event: StreamEvent? = none
@@ -855,7 +905,7 @@ final class Http2BodyStream: AsyncReader {
 
             guard let got = event else {
                 ended = true
-                return []
+                return false
             }
 
             match got {
@@ -877,10 +927,7 @@ final class Http2BodyStream: AsyncReader {
             }
         }
 
-        let end = at + count < pending.count ? at + count : pending.count
-        let taken = pending[at..<end].toArray()
-        at = end
-        return taken
+        return true
     }
 }
 
@@ -899,6 +946,10 @@ final class Http2Tunnel: AsyncReader, AsyncWriter {
 
     fn read(upTo count: Int) async throws(IoError) -> U8[>..] {
         return try await body.read(upTo: count)
+    }
+
+    fn read(into bytes: inout U8[:]) async throws(IoError) -> Int {
+        return try await body.read(into: &bytes)
     }
 
     fn write(_ bytes: U8[:]) async throws(IoError) {

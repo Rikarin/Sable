@@ -12,9 +12,10 @@ module Compiler.SIL
 // cannot do for a 'Value?' whose 'none' is a key's absence.
 //
 // The caller's part is that closure, made here: a compound assignment
-// ('d[k]! += 1'), or an assignment whose right side reads the same
-// subscript with the same indices ('d[k] = (d[k] ?? 0) + 1'). Its code is
-// the assignment itself, lowered with the subscript's access standing for
+// ('d[k]! += 1'), an assignment whose right side reads the same subscript
+// with the same indices ('d[k] = (d[k] ?? 0) + 1'), or a mutating call on
+// its own ('d[k]!.append(x)', 'd[k]?.append(x)', #826). Its code is the
+// assignment or the call itself, lowered with the subscript's access standing for
 // its parameter ('standIns', a field of FunctionLowering) and each operand
 // evaluated first standing for what the context captured of it. Inlined,
 // the closure is no closure at all (InlineClosures): one probe, the change,
@@ -32,8 +33,13 @@ import Sable.Syntax
 
 extension SilGen {
     /// A subscript's 'modify' that yields, which compound assignments go
-    /// through; none when it has none.
+    /// through; none when it has none, or for a class's subscript a
+    /// subclass may override (SubscriptModify).
     fn subscriptYield(_ subscriptSymbol: FunctionSymbol) -> FunctionSymbol? {
+        if let getter = subscriptGetter(subscriptSymbol), subscriptSetter(subscriptSymbol) != none, isDynamic(getter) {
+            return none
+        }
+
         if let modify = subscriptModifies[subscriptSymbol], SemanticModel.isYieldingModify(modify) {
             return modify
         }
@@ -42,14 +48,14 @@ extension SilGen {
     }
 }
 
-/// The closure a yielding 'modify' is given: the assignment it does, and
-/// what it is made of.
+/// The closure a yielding 'modify' is given: the assignment or the call it
+/// does, and what it is made of.
 final class BoundYieldBody: BoundExpression {
-    let assignment: BoundAssignment
+    let change: BoundExpression
     let parts: YieldingAssignment
 
-    init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ assignment: BoundAssignment, _ parts: YieldingAssignment) {
-        self.assignment = assignment
+    init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ change: BoundExpression, _ parts: YieldingAssignment) {
+        self.change = change
         self.parts = parts
         super.init(syntax, type)
     }
@@ -67,8 +73,9 @@ final class BoundYieldBody: BoundExpression {
     }
 }
 
-/// An assignment through a yielding 'modify': the subscript's access, its
-/// reads in the right side, and the operands evaluated before the call.
+/// An assignment or a mutating call through a yielding 'modify': the
+/// subscript's access, its reads in the right side, and the operands
+/// evaluated before the call.
 final class YieldingAssignment {
     let subscripted: BoundIndexAccess
     let modify: FunctionSymbol
@@ -141,6 +148,103 @@ extension FunctionLowering {
 
         let own = ownRoot(subscripted.receiver)
         return FunctionLowering.callsAlone(assignment.value, operands, reads, own) ? YieldingAssignment(subscripted, modify, reads, operands) : none
+    }
+
+    /// Whether a mutating call on its own, its value not used, goes through
+    /// a yielding 'modify': its receiver is the subscript's access, or a
+    /// stored part or the unwrapped value of it ('d[k]!.append(x)',
+    /// 'd[k]?.append(x)'). The value is changed where the 'modify' keeps it
+    /// rather than read by 'get' and stored back by 'set', which leaves the
+    /// value shared while the call changes it, and so copied (#826). Its
+    /// arguments are evaluated first: only what reads and calls nothing
+    /// (`settled`), which the order cannot change. The call runs while the
+    /// receiver is held, so it neither throws, waits nor is given a place;
+    /// one the program declares, and not the standard library's builtin,
+    /// only where nothing it could reach is the receiver.
+    fn throughYield(_ call: BoundCall) -> YieldingAssignment? {
+        // Unspecialised code (#297), as for an assignment; and an async
+        // closure, which may hop onto an actor whose state it changes
+        // (onActorFor), as a call on its own is not.
+        if !genericMetadata.isEmpty || function.type.isAsync && inClosure {
+            return none
+        }
+
+        let callee = call.function
+        guard callee.isMutating, let receiver = call.receiver, let found = yieldedFrom(receiver) else {
+            return none
+        }
+
+        if callee.thrownType != none || callee.isAsync || callee.parameters.contains(where: { $0.modifier == .InOut || $0.modifier == .Out }) {
+            return none
+        }
+
+        var operands: BoundExpression[>..] = []
+        for argument in call.arguments {
+            if FunctionLowering.isConstant(argument) {
+                continue
+            }
+
+            if !settled(argument) || lowerType(sub(argument.type)) == none {
+                return none
+            }
+
+            operands.append(argument)
+        }
+
+        if callee.builtin == none && !ownRoot(found.subscripted.receiver) {
+            return none
+        }
+
+        return YieldingAssignment(found.subscripted, found.modify, [], operands)
+    }
+
+    /// An argument that can be evaluated before the access rather than
+    /// after it: literals, locals and parameters, and the stored fields,
+    /// tuples and built-in operators of them ('append(-i)',
+    /// 'append((key, node.position))'), which call nothing and change
+    /// nothing.
+    fn settled(_ expression: BoundExpression) -> Bool {
+        if FunctionLowering.isConstant(expression) || isPlainRead(expression) {
+            return true
+        }
+
+        if let conversion = expression as? BoundConversion {
+            let kind = conversion.conversionKind
+            return (kind == .Identity || kind == .LiteralTyping || kind == .OptionalWrap || conversion.isForceUnwrap) && settled(conversion.operand)
+        }
+
+        if let unary = expression as? BoundUnaryOperator {
+            let kind = unary.operatorKind
+            return unary.method == none && (kind == .Negate || kind == .Plus || kind == .Not || kind == .Complement) && settled(unary.operand)
+        }
+
+        if let binary = expression as? BoundBinaryOperator {
+            return binary.method == none && binary.structural == none && settled(binary.left) && settled(binary.right)
+        }
+
+        if let tuple = expression as? BoundTuple {
+            return tuple.elements.allSatisfy({ self.settled($0) })
+        }
+
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver {
+            return !access.field.isComputed && !access.field.isStatic && settled(receiver)
+        }
+
+        return false
+    }
+
+    /// The call a statement is: itself, or wrapped as the optional a call
+    /// through '?.' gives ('d[k]?.append(x)').
+    static fn discardedCall(_ expression: BoundExpression) -> BoundCall? {
+        if let call = expression as? BoundCall {
+            return call
+        }
+
+        if let wrapped = expression as? BoundConversion, wrapped.conversionKind == .OptionalWrap {
+            return wrapped.operand as? BoundCall
+        }
+
+        return none
     }
 
     /// ThroughYield's Fuses: whether the right side's node can be evaluated
@@ -460,8 +564,8 @@ extension FunctionLowering {
     }
 
     /// The call through the 'modify': the receiver where it is, the
-    /// indices, and the closure that does the assignment.
-    fn assignThroughYield(_ assignment: BoundAssignment, _ parts: YieldingAssignment) -> SilValue? {
+    /// indices, and the closure that does the assignment or the call.
+    fn assignThroughYield(_ assignment: BoundExpression, _ parts: YieldingAssignment) -> SilValue? {
         let subscripted = parts.subscripted
         let closureType = FunctionTypeSymbol([subscripted.type], core.void)
         closureType.inOutParameters = [true]
@@ -510,7 +614,7 @@ extension FunctionLowering {
             given[operand] = BoundLocalAccess(operand.syntax, captured)
         }
 
-        let statements = BoundBlock(body.syntax, [], [BoundExpressionStatement(body.syntax, body.assignment)])
+        let statements = BoundBlock(body.syntax, [], [BoundExpressionStatement(body.syntax, body.change)])
         return closureOf(body, code, statements, thick, captures, generator.closureName(function.name), given)
     }
 }

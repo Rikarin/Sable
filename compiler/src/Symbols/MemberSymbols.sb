@@ -410,12 +410,12 @@ public final class FunctionSymbol: Symbol {
     }
 
     /// A parameter of type 'some P' is an anonymous generic parameter
-    /// (docs/03 §3.1): the type parameter standing for each distinct one,
-    /// which a call binds to its argument's type, so the function is
-    /// monomorphised — and a generator's sequence made generic — as a
-    /// generic one is. Two 'some P' of the same P are one type, so they
-    /// share one parameter. Each says what it stands for in
-    /// 'TypeParameterSymbol.opaqueParameter'.
+    /// (docs/03 §3.2): the type parameter standing for each one, which a
+    /// call binds to its argument's type, so the function is monomorphised
+    /// — and a generator's sequence made generic — as a generic one is.
+    /// Two 'some P' of the same P are two parameters, as '<A: P, B: P>'
+    /// are: each parameter's type has its own 'OpaqueTypeSymbol.position'.
+    /// Each says what it stands for in 'TypeParameterSymbol.opaqueParameter'.
     public var opaqueTypeParameters: TypeParameterSymbol[>..] {
         get {
             if let known = opaqueTypeParametersKnown {
@@ -425,17 +425,7 @@ public final class FunctionSymbol: Symbol {
             var opaques: OpaqueTypeSymbol[>..] = []
             for parameter in parameters {
                 if let opaque = parameter.type as? OpaqueTypeSymbol, opaque.origin == none {
-                    var seen = false
-                    for other in opaques {
-                        if other.equals(opaque) {
-                            seen = true
-                            break
-                        }
-                    }
-
-                    if !seen {
-                        opaques.append(opaque)
-                    }
+                    opaques.append(opaque)
                 }
             }
 
@@ -449,6 +439,49 @@ public final class FunctionSymbol: Symbol {
             opaqueTypeParametersKnown = made
             return made
         }
+    }
+
+    /// The type parameters a function has of its own, those of a type
+    /// around it aside: the ones it declares, then one for each 'some P'
+    /// parameter (opaqueTypeParameters). Empty for one that is not generic
+    /// itself; what says whether a call chooses types for it.
+    public var ownTypeParameters: TypeParameterSymbol[>..] {
+        get {
+            let opaques = opaqueTypeParameters
+            if opaques.isEmpty {
+                return typeParameters
+            }
+
+            var all = typeParameters
+            all.append(contentsOf: opaques)
+            return all
+        }
+    }
+
+    /// The type parameter a 'some P' parameter's type stands for
+    /// (opaqueTypeParameters); none for any other type.
+    public fn standing(for opaque: OpaqueTypeSymbol) -> TypeParameterSymbol? {
+        if opaque.origin != none {
+            return none
+        }
+
+        return opaqueTypeParameters.first(where: { $0.opaqueParameter.map({ opaque.equals($0) }) ?? false })
+    }
+
+    /// A type of this function's, its type or its result's hidden type,
+    /// with each 'some P' parameter's type as what 'substitution' gives the
+    /// type parameter standing for it, where it gives one: '(some P) ->
+    /// String' as '(T) -> String' would be.
+    public fn applyOwn(_ type: TypeSymbol, _ substitution: TypeSubstitution) -> TypeSymbol {
+        if opaqueTypeParameters.isEmpty {
+            return substitution.apply(type)
+        }
+
+        let replaced = TypeSubstitution.replacingParameters(type, { opaque in
+            self.standing(for: opaque).flatMap({ substitution.lookup($0) == none ? none : $0 })
+        })
+
+        return substitution.apply(replaced)
     }
 }
 
@@ -767,6 +800,11 @@ public final class LocalSymbol: TypedSymbol {
 
     /// The concrete type a 'let s: some P = …' hides.
     public var hiddenType: TypeSymbol? = none
+
+    /// A 'let' bound to a union case's '@Sendable' payload, '.Validated(let
+    /// check)': a closure checked where the union was made, which a task
+    /// may capture or be given.
+    public var isSendable: Bool = false
 
     public init(_ name: String, _ container: Symbol, _ declaration: SyntaxNode?, _ isMutable: Bool) {
         localName = name

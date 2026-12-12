@@ -1,0 +1,207 @@
+module Sable.Math.Tensors
+
+// Dense linear algebra on matrices (rank-2 tensors) of floats: LAPACK's and
+// NumPy's linalg, written over the elements in row-major order, generic over
+// the float (F32 or F64 are what it is for). Each factorization is a value
+// made by a static 'factor', as Sable.Math.Sparse's are; Tensor+LinearAlgebra.sb
+// has the determinant, inverse, solve and eigenvalues on the tensor.
+// tools/conformance/tensors/numpy_linalg_cases.py holds them to NumPy's.
+
+/// The LU factorization of a square matrix with partial pivoting, LAPACK's
+/// getrf: P A = L U, L lower triangular with ones on its diagonal, U upper
+/// triangular, P the rows' order. Every square matrix has one; a singular
+/// matrix has a zero on U's diagonal, and solves nothing.
+///
+/// ```sable
+/// let a = Tensor<F64>(shape: [2, 2], elements: [1, 2, 3, 4])
+/// let lu = LUFactorization.factor(a)
+/// assert(lu.rowOrder == [1, 0])
+/// assert(lu.lower.toArray() == [1, 0, 1.0 / 3.0, 1])
+/// assert((lu.determinant + 2).abs() < 1e-15)
+/// let x = lu.solve(Tensor<F64>(shape: [2], elements: [5, 6]))!
+/// assert((x[0] + 4).abs() < 1e-14 && (x[1] - 4.5).abs() < 1e-14)
+/// ```
+public struct LUFactorization<T: BinaryFloatingPoint> {
+    /// The size of the matrix: its rows, and its columns.
+    public let size: Int
+
+    // L below the diagonal and U on and above it, row-major.
+    let factors: T[>..]
+
+    /// The rows of the matrix in the order the factorization took them: row
+    /// i of P A is row 'rowOrder[i]' of A.
+    public let rowOrder: Int[>..]
+
+    // Whether the rows were swapped an odd number of times.
+    let odd: Bool
+
+    /// The factorization of a square matrix: traps unless it is one.
+    public static fn factor(_ matrix: Tensor<T>) -> LUFactorization<T> {
+        let (n, _, elements) = matrixElements(matrix, square: true, "the LU factorization")
+        var a = elements
+        var order = Int[>..](repeating: 0, count: n)
+        for i in 0..<n {
+            order[i] = i
+        }
+
+        var odd = false
+        for k in 0..<n {
+            var pivot = k
+            var largest = a[k * n + k].abs()
+            for i in (k + 1)..<n {
+                let candidate = a[i * n + k].abs()
+                if candidate > largest {
+                    largest = candidate
+                    pivot = i
+                }
+            }
+
+            if pivot != k {
+                for j in 0..<n {
+                    a.swapAt(k * n + j, pivot * n + j)
+                }
+
+                order.swapAt(k, pivot)
+                odd = !odd
+            }
+
+            let diagonal = a[k * n + k]
+            if diagonal == T.zero {
+                continue
+            }
+
+            for i in (k + 1)..<n {
+                let factor = a[i * n + k] / diagonal
+                a[i * n + k] = factor
+                if factor != T.zero {
+                    for j in (k + 1)..<n {
+                        a[i * n + j] = a[i * n + j] - factor * a[k * n + j]
+                    }
+                }
+            }
+        }
+
+        return LUFactorization(size: n, factors: a, rowOrder: order, odd: odd)
+    }
+
+    /// L: the multipliers below the diagonal, ones on it.
+    public var lower: Tensor<T> {
+        get {
+            let n = size
+            return Tensor(shape: [n, n], layout: .RowMajor) { (at: Int[:]) -> T in at[0] == at[1] ? T.one : at[0] > at[1] ? factors[at[0] * n + at[1]] : T.zero }
+        }
+    }
+
+    /// U: upper triangular.
+    public var upper: Tensor<T> {
+        get {
+            let n = size
+            return Tensor(shape: [n, n], layout: .RowMajor) { (at: Int[:]) -> T in at[0] <= at[1] ? factors[at[0] * n + at[1]] : T.zero }
+        }
+    }
+
+    /// Whether U has a zero on its diagonal: then the matrix has no inverse.
+    public var isSingular: Bool {
+        get {
+            for i in 0..<size {
+                if factors[i * size + i] == T.zero {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// The determinant of the matrix: the product of U's diagonal, negated
+    /// if the rows were swapped an odd number of times. 1 of a 0 x 0 matrix.
+    public var determinant: T {
+        get {
+            var product = T.one
+            for i in 0..<size {
+                product = product * factors[i * size + i]
+            }
+
+            return odd ? -product : product
+        }
+    }
+
+    /// The x of A x = b, b a vector of the matrix's size or a matrix of as
+    /// many rows, a column a right-hand side; none if the matrix is singular.
+    /// Traps unless b has as many rows.
+    public fn solve(_ b: Tensor<T>) -> Tensor<T>? {
+        if self.isSingular {
+            return none
+        }
+
+        let (rows, columns, right) = rightHandSide(b, size, "solve")
+        let n = size
+        var x = T[>..](repeating: T.zero, count: rows * columns)
+        for i in 0..<n {
+            for c in 0..<columns {
+                x[i * columns + c] = right[rowOrder[i] * columns + c]
+            }
+        }
+
+        // L y = P b, then U x = y, each column of b alike.
+        for i in 0..<n {
+            for k in 0..<i {
+                let l = factors[i * n + k]
+                if l != T.zero {
+                    for c in 0..<columns {
+                        x[i * columns + c] = x[i * columns + c] - l * x[k * columns + c]
+                    }
+                }
+            }
+        }
+
+        var i = n - 1
+        while i >= 0 {
+            for k in (i + 1)..<n {
+                let u = factors[i * n + k]
+                if u != T.zero {
+                    for c in 0..<columns {
+                        x[i * columns + c] = x[i * columns + c] - u * x[k * columns + c]
+                    }
+                }
+            }
+
+            let diagonal = factors[i * n + i]
+            for c in 0..<columns {
+                x[i * columns + c] = x[i * columns + c] / diagonal
+            }
+
+            i -= 1
+        }
+
+        return b.rank == 1 ? Tensor(shape: [rows], elements: x) : Tensor(shape: [rows, columns], elements: x)
+    }
+}
+
+/// The rows, columns and row-major elements of a matrix; traps unless the
+/// tensor is one (and square, if asked), saying what was asked of it.
+fn matrixElements<T>(_ matrix: Tensor<T>, square: Bool, _ what: String) -> (Int, Int, T[>..]) {
+    if matrix.rank != 2 {
+        preconditionFailure("\(what) of a tensor of shape \(matrix.shape), which is not a matrix")
+    }
+
+    if square && matrix.shape[0] != matrix.shape[1] {
+        preconditionFailure("\(what) of a matrix of shape \(matrix.shape), which is not square")
+    }
+
+    return (matrix.shape[0], matrix.shape[1], matrix.toArray())
+}
+
+/// A right-hand side's rows, columns (1 for a vector) and row-major elements:
+/// traps unless it is a vector or a matrix of so many rows.
+fn rightHandSide<T>(_ b: Tensor<T>, _ rows: Int, _ what: String) -> (Int, Int, T[>..]) {
+    if (b.rank != 1 && b.rank != 2) || b.shape[0] != rows {
+        preconditionFailure("\(what) with a right-hand side of shape \(b.shape) for \(rows) rows")
+    }
+
+    return (rows, b.rank == 1 ? 1 : b.shape[1], b.toArray())
+}
+
+/// A float of the F64: the constants of the algorithms, at the float's precision.
+@inline(always)
+fn constant<T: BinaryFloatingPoint>(_ value: F64) -> T => T.rounding(wideValue: value)

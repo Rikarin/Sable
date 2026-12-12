@@ -1,0 +1,85 @@
+module Sable.Crypto
+
+import Sable.Serialize.Asn1
+
+extension PrivateKey {
+    /// The key of a PKCS #8 EncryptedPrivateKeyInfo (RFC 5958), in DER,
+    /// under a password: AuthenticationFailed if it is not the password,
+    /// LimitExceeded if the file asks for more iterations than the limit,
+    /// which keeps a file from making the reading last for ever.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let encrypted = key.pkcs8(password: "correct horse")
+    /// assert((try! PrivateKey.parse(pkcs8: encrypted, password: "correct horse")) == key)
+    /// do {
+    ///     _ = try PrivateKey.parse(pkcs8: encrypted, password: "battery staple")
+    ///     assertionFailure("another password")
+    /// } catch {
+    ///     assert(error == .AuthenticationFailed)
+    /// }
+    /// ```
+    public static fn parse(pkcs8: U8[:], password: String, iterationLimit: Int = 1_000_000) throws(CryptoError) -> PrivateKey {
+        let (algorithm, ciphertext) = try KeyIdentifiers.der("an encrypted private key") { () throws(AsnError) in try PrivateKey.encryptedParts(pkcs8) }
+        var plain = try PasswordEncryption.open(algorithm: algorithm, ciphertext: ciphertext, password: password, iterationLimit: iterationLimit)
+        defer {
+            plain.zeroSecurely()
+        }
+
+        do {
+            return try .parse(pkcs8: plain)
+        } catch {
+            // What a wrong password deciphers to may end as padding does.
+            throw .AuthenticationFailed
+        }
+    }
+
+    static fn encryptedParts(_ der: U8[:]) throws(AsnError) -> (U8[:], U8[:]) {
+        var reader = AsnReader(der, rules: .Ber)
+        var info = try reader.readSequence()
+        try reader.finish()
+        let algorithm = try info.readEncoded()
+        let ciphertext = try info.readOctetString()
+        try info.finish()
+        return (algorithm, ciphertext)
+    }
+
+    /// The key of the text's first PEM block of one: an encrypted PKCS #8
+    /// one ("ENCRYPTED PRIVATE KEY") under the password, or one of those
+    /// `parse(pem:)` reads, which is not encrypted.
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let pem = key.pem(password: "secret")
+    /// assert(pem.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+    /// assert((try! PrivateKey.parse(pem: pem, password: "secret")) == key)
+    /// assert((try! PrivateKey.parse(pem: key.pem(), password: "secret")) == key)
+    /// ```
+    public static fn parse(pem: String, password: String, iterationLimit: Int = 1_000_000) throws(CryptoError) -> PrivateKey {
+        let block = try PemBlock.first(pem, ["ENCRYPTED PRIVATE KEY", "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])
+        if block.label == "ENCRYPTED PRIVATE KEY" {
+            return try .parse(pkcs8: block.bytes, password: password, iterationLimit: iterationLimit)
+        }
+
+        return try .parse(pem: block.text)
+    }
+
+    /// The key as a PKCS #8 EncryptedPrivateKeyInfo under the password, in
+    /// DER: PBES2 of the encryption's.
+    public fn pkcs8(password: String, encryption: PasswordEncryption = PasswordEncryption()) -> U8[>..] {
+        var plain = self.pkcs8()
+        let (algorithm, ciphertext) = encryption.seal(plain, password: password)
+        plain.zeroSecurely()
+        return writeDer { (writer) throws(AsnError) in
+            try writer.beginSequence()
+            try writer.writeEncoded(algorithm)
+            try writer.writeOctetString(ciphertext)
+            try writer.endSequence()
+        }
+    }
+
+    /// The same in PEM.
+    public fn pem(password: String, encryption: PasswordEncryption = PasswordEncryption()) -> String {
+        return PemBlock(label: "ENCRYPTED PRIVATE KEY", bytes: self.pkcs8(password: password, encryption: encryption)).text
+    }
+}

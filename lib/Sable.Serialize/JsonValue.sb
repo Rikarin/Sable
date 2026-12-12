@@ -9,11 +9,38 @@ module Sable.Serialize
 // own suite runs against this module too. Its text helpers stay internal, so
 // that importing it alongside Sable.Text or Sable.Collections clashes with
 // neither.
+//
+// A number is exact: what an F64 is in its shortest form is a Number, and
+// the rest — an integer past 2^53, more digits than an F64 keeps, past its
+// range — a BigNumber, its text with every digit, as .NET's JsonElement
+// keeps a number's text. The F64 is all most numbers need, and is what keeps
+// a tree of them small and quick to parse.
 
+import Sable.Math
+
+/// A JSON document as a tree.
+///
+/// A number an F64 holds in its shortest form is a `Number`; any other —
+/// an integer past 2^53, more digits than an F64 keeps, past its range — is
+/// a `BigNumber`, with every digit, so that nothing is lost reading and
+/// writing it. `asNumber`, `asInteger` and `asDecimal` read either.
+///
+/// ```sable
+/// let value = try! parse("[9007199254740993, 0.1, 1e400]")
+/// assert(render(value) == "[9007199254740993,0.1,1e+400]")
+/// assert(asInteger(element(value, 0)!, as: Int.self) == 9007199254740993)
+/// assert(asNumber(element(value, 1)!) == 0.1)
+/// assert(asNumber(element(value, 2)!) == none)
+/// ```
 public union JsonValue {
     Null
     Bool(value: Bool)
     Number(value: F64)
+
+    /// A number no F64 is in its shortest form, as JSON writes it with all
+    /// its digits; made by `parse`, `integer` and `decimal`, never for a
+    /// number a `Number` is.
+    BigNumber(text: String)
     Text(value: String)
     Array(items: JsonValue[>..])
     Object(members: Member[>..])
@@ -28,12 +55,13 @@ public struct Member {
 
 public fn kindOf(_ value: JsonValue) -> String {
     return match value {
-        case .Null      => "null"
-        case .Bool(_)   => "boolean"
-        case .Number(_) => "number"
-        case .Text(_)   => "string"
-        case .Array(_)  => "array"
-        case .Object(_) => "object"
+        case .Null         => "null"
+        case .Bool(_)      => "boolean"
+        case .Number(_)    => "number"
+        case .BigNumber(_) => "number"
+        case .Text(_)      => "string"
+        case .Array(_)     => "array"
+        case .Object(_)    => "object"
     }
 }
 
@@ -49,8 +77,47 @@ public fn number(_ value: F64) -> JsonValue {
     return .Number(value: value)
 }
 
+/// The integer, exactly: one past 2^53 is a BigNumber.
+///
+/// ```sable
+/// assert(render(integer(Int.max)) == "9223372036854775807")
+/// ```
 public fn integer(_ value: Int) -> JsonValue {
-    return .Number(value: value as F64)
+    if value >= -9007199254740992 && value <= 9007199254740992 {
+        return .Number(value: value as F64)
+    }
+
+    return .BigNumber(text: "\(value)")
+}
+
+/// The decimal, exactly: one an F64 is not is a BigNumber.
+///
+/// ```sable
+/// let price = decimal(try! Decimal.parse("19.990000000000000001"))
+/// assert(render(price) == "19.990000000000000001")
+/// assert(render(decimal(Decimal(125, scale: 2))) == "1.25")
+/// ```
+public fn decimal(_ value: Decimal) -> JsonValue {
+    let text = "\(value)".utf8Bytes()
+    return exactNumber(text, 0, text.count)
+}
+
+// The number the bytes write, in JSON's grammar: a Number where an F64 is
+// it, and otherwise a BigNumber.
+fn exactNumber(_ bytes: U8[:], _ start: Int, _ end: Int) -> JsonValue {
+    if let value = jsonExactFloat(bytes, start, end) {
+        return .Number(value: value)
+    }
+
+    // One whose exponent no Int holds is kept as it is written.
+    let number = JsonDecimal(bytes, start, end)
+    if number.isHuge {
+        unsafe {
+            return .BigNumber(text: Runtime.stringFromValidUtf8(bytes[start..<end]))
+        }
+    }
+
+    return .BigNumber(text: number.text())
 }
 
 public fn text(_ value: String) -> JsonValue {
@@ -76,11 +143,101 @@ public fn asBool(_ value: JsonValue) -> Bool? {
     }
 }
 
+/// The number, as the nearest F64: none for one past an F64's range, or
+/// for a value that is not a number.
 public fn asNumber(_ value: JsonValue) -> F64? {
     return match value {
         case .Number(let n) => n
-        default             => none
+        case .BigNumber(let text) => {
+            if let n = text.toF64() {
+                return n.isFinite ? n : none
+            }
+
+            return none
+        }
+        default => none
     }
+}
+
+/// The number, exactly, as an integer of the type: none for one with a
+/// fraction or that does not fit, as .NET's `JsonElement.TryGetInt64` has
+/// it.
+///
+/// ```sable
+/// let value = try! parse("[18446744073709551615, 2.5, 1e3]")
+/// assert(asInteger(element(value, 0)!, as: U64.self) == U64.max)
+/// assert(asInteger(element(value, 0)!, as: Int.self) == none)
+/// assert(asInteger(element(value, 1)!, as: Int.self) == none)
+/// assert(asInteger(element(value, 2)!, as: I16.self) == 1000)
+/// ```
+public fn asInteger<T: FixedWidthInteger>(_ value: JsonValue, as type: T.Type) -> T? {
+    var text = ""
+    match value {
+        case .Number(let n) => {
+            // Within 2^53 an integral F64 is the integer; past it, the
+            // number is its shortest form's.
+            if n.abs() <= 9007199254740992.0 {
+                return T.exactly(n)
+            }
+
+            text = formatNumber(n)
+        }
+        case .BigNumber(let written) => {
+            text = written
+        }
+        default => {
+            return none
+        }
+    }
+
+    // Its digits, with as many zeros after them as the exponent says, where
+    // it has no fraction and no integer type is too short for it.
+    let bytes = text.utf8Bytes()
+    let number = JsonDecimal(bytes, 0, bytes.count)
+    if number.exponent < number.digits.count || number.exponent > 40 {
+        return none
+    }
+
+    var digits: U8[>..] = []
+    if number.negative {
+        digits.append(0x2D)
+    }
+
+    digits.append(contentsOf: number.digits)
+    for _ in number.digits.count..<number.exponent {
+        digits.append(0x30)
+    }
+
+    return try? T.parse(utf8: digits, radix: 10)
+}
+
+/// The number, exactly, as a Decimal: none for one with more digits than a
+/// Decimal keeps, or past its range, as .NET's `JsonElement.TryGetDecimal`
+/// has it.
+///
+/// ```sable
+/// let value = try! parse("[0.1, 79228162514264337593543950335, 1e-40]")
+/// assert(asDecimal(element(value, 0)!) == Decimal(1, scale: 1))
+/// assert(asDecimal(element(value, 1)!) == Decimal.max)
+/// assert(asDecimal(element(value, 2)!) == none)
+/// ```
+public fn asDecimal(_ value: JsonValue) -> Decimal? {
+    let text = match value {
+        case .Number(let n)       => formatNumber(n)
+        case .BigNumber(let text) => text
+        default => {
+            return none
+        }
+    }
+
+    guard let parsed = try? Decimal.parse(text) else {
+        return none
+    }
+
+    // Exact only where nothing was rounded away.
+    let written = text.utf8Bytes()
+    let read = "\(parsed)".utf8Bytes()
+    return JsonDecimal(written, 0, written.count) == JsonDecimal(read, 0, read.count) ? parsed : none
 }
 
 public fn asText(_ value: JsonValue) -> String? {

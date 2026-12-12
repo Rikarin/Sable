@@ -1,0 +1,428 @@
+module Main
+
+// Where a 'package.sb' or 'workspace.sb' wrote each place of the canonical
+// TOML it evaluated to (#806): what an error the manifest reader finds in
+// that TOML, or a dependency it reads from it, is placed at. The TOML is
+// walked beside the file's syntax: '[package]' keys to the fields of
+// `Package { ... }`, a dependency's key to the element of `dependencies:`
+// that names it, a dependency's 'version' to its `version:` argument or
+// the version `.registry` takes second, and so on. A value the file
+// computes rather than writes is placed at the nearest expression that
+// does: the field, else the declaration of the value.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// A place in a manifest file: its line and column, from 1.
+struct ManifestPlace {
+    let file: String
+    let line: Int
+    let column: Int
+}
+
+/// The places of the canonical TOML of one manifest, which may be a
+/// package.sb's and a workspace.sb's one after the other.
+final class ManifestPlaces {
+    /// Each TOML position a key or value is at, by 'ManifestPlaces.key'.
+    var exact: Dictionary<Int, ManifestPlace> = [:]
+
+    /// Each TOML line an entry is written on: what a position on it that
+    /// was not marked is placed at.
+    var lines: Dictionary<Int, ManifestPlace> = [:]
+
+    /// Each file's first TOML line, and where its value is declared.
+    var parts: (first: Int, whole: ManifestPlace)[>..] = []
+
+    /// The file being walked, its lines, and how far its TOML is moved down.
+    var file: String = ""
+    var source: SourceLines = SourceLines("")
+    var shift: Int = 0
+
+    init() { }
+
+    /// Marks the places of 'toml', which the manifest at 'path' evaluated
+    /// to and which starts at line 'first' of the TOML read.
+    fn add(_ path: String, _ toml: String, from first: Int) {
+        let text = Library.source(path)
+        let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set(["DEBUG"]))
+        let tree = SourceFile(path.replacing("\\", with: "/"), .parse(text, options))
+        file = path
+        source = SourceLines(text)
+        shift = first - 1
+        let (value, _) = ManifestEvaluator.declared(path)
+        parts.append((first: first, whole: placeOf(ManifestEvaluator.declarationOf(tree, value))))
+        guard let root = try? Toml.parse(toml, path), let record = ManifestPlaces.record(tree, value) else {
+            return
+        }
+
+        if value == "workspace" {
+            walkWorkspace(root, record)
+        } else {
+            walkPackage(root, record)
+        }
+    }
+
+    /// Where the TOML's line and column were written; none for no line.
+    fn place(_ line: Int, _ column: Int) -> ManifestPlace? {
+        if line <= 0 {
+            return none
+        }
+
+        if let found = exact[ManifestPlaces.key(line, column)] {
+            return found
+        }
+
+        if let found = lines[line] {
+            return found
+        }
+
+        var whole: ManifestPlace? = none
+        for part in parts {
+            if part.first <= line {
+                whole = part.whole
+            }
+        }
+
+        return whole
+    }
+
+    /// The error, placed in the file that wrote what it is about.
+    fn relocate(_ error: ManifestError) -> ManifestError {
+        guard let at = place(error.line, error.column) else {
+            return error
+        }
+
+        return ManifestError(file: at.file, line: at.line, column: at.column, key: error.key, message: error.message)
+    }
+
+    /// The dependency, placed where the file wrote it.
+    fn relocate(_ spec: DependencySpec) -> DependencySpec {
+        guard let at = place(spec.line, spec.column) else {
+            return spec
+        }
+
+        var moved = spec
+        moved.line = at.line
+        moved.column = at.column
+        return moved
+    }
+
+    static fn key(_ line: Int, _ column: Int) -> Int => line * 1_000_000 + column
+
+    fn placeOf(_ offset: Int) -> ManifestPlace {
+        let (line, column) = source.linePosition(offset)
+        return ManifestPlace(file: file, line: line, column: column)
+    }
+
+    /// That the TOML position was written by 'node'; with 'wholeLine', so
+    /// was the rest of its line.
+    fn mark(_ at: TomlPosition, _ node: SyntaxNode, wholeLine: Bool) {
+        let place = placeOf(node.span.start)
+        let line = at.line + shift
+        exact[ManifestPlaces.key(line, at.column)] = place
+        if wholeLine {
+            lines[line] = place
+        }
+    }
+
+    /// That a value was written by 'node', and each item of a list by the
+    /// element of the list written there.
+    fn markValue(_ value: TomlValue, _ node: SyntaxNode) {
+        mark(value.position, node, wholeLine: false)
+        var written = node
+        if let pair = KeyValuePairSyntax.cast(node) {
+            written = pair.value.node
+        }
+
+        if value.isArray && !value.isArrayOfTables, let array = ArrayExpressionSyntax.cast(written), array.elements.count == value.items.count {
+            for (i, item) in value.items.enumerated() {
+                markValue(item, array.elements[i].node)
+            }
+        }
+    }
+
+    /// A table's keys and values, written within 'node'.
+    fn walk(_ table: TomlValue, _ node: SyntaxNode, wholeLine: Bool) {
+        for key in table.keys {
+            guard let value = table.get(key) else {
+                continue
+            }
+
+            let child = ManifestPlaces.member(node, key) ?? ManifestPlaces.argument(node, key) ?? node
+            mark(table.keyPosition(key), child, wholeLine: wholeLine)
+            if value.isTable {
+                walk(value, child, wholeLine: wholeLine && !value.isInline)
+            } else {
+                markValue(value, child)
+            }
+        }
+    }
+
+    fn walkPackage(_ root: TomlValue, _ record: RecordExpressionSyntax) {
+        for key in root.keys {
+            guard let table = root.get(key) else {
+                continue
+            }
+
+            let at = root.keyPosition(key)
+            if key == "package" {
+                mark(at, record.node, wholeLine: true)
+                walkFields(table, record)
+                continue
+            }
+
+            let field = ManifestPlaces.field(record, ManifestPlaces.fieldOf(key))
+            var node = field ?? record.node
+            if key == "bin" {
+                mark(at, node, wholeLine: true)
+                let executables = ManifestPlaces.elements(field).filter { ManifestPlaces.calleeOf($0) == "executable" }
+                for (i, item) in table.items.enumerated() {
+                    let executable = i < executables.count ? executables[i] : node
+                    mark(item.position, executable, wholeLine: true)
+                    walk(item, executable, wholeLine: true)
+                }
+
+                continue
+            }
+
+            if key == "lib", let library = ManifestPlaces.elements(field).first(where: { ManifestPlaces.calleeOf($0) == "library" }) {
+                node = library
+            }
+
+            mark(at, node, wholeLine: true)
+            if table.isTable {
+                walk(table, node, wholeLine: true)
+            }
+        }
+    }
+
+    fn walkWorkspace(_ root: TomlValue, _ record: RecordExpressionSyntax) {
+        guard let table = root.get("workspace") else {
+            return
+        }
+
+        mark(root.keyPosition("workspace"), record.node, wholeLine: true)
+        for key in table.keys {
+            guard let value = table.get(key) else {
+                continue
+            }
+
+            if key == "lints" && value.isTable {
+                let shared = ManifestPlaces.field(record, "shared")
+                let node = shared.flatMap({ ManifestPlaces.argument($0, "lints") }) ?? shared ?? record.node
+                mark(table.keyPosition(key), node, wholeLine: true)
+                walk(value, node, wholeLine: true)
+            } else {
+                let node = ManifestPlaces.field(record, ManifestPlaces.camel(key)) ?? record.node
+                mark(table.keyPosition(key), node, wholeLine: true)
+                markValue(value, node)
+            }
+        }
+    }
+
+    /// '[package]': each key a field of the record.
+    fn walkFields(_ table: TomlValue, _ record: RecordExpressionSyntax) {
+        for key in table.keys {
+            guard let value = table.get(key) else {
+                continue
+            }
+
+            let node = ManifestPlaces.field(record, ManifestPlaces.camel(key)) ?? record.node
+            mark(table.keyPosition(key), node, wholeLine: true)
+            markValue(value, node)
+        }
+    }
+
+    /// The `Package { ... }` or `Workspace { ... }` the file declares its
+    /// value as; none where it computes it.
+    static fn record(_ tree: SourceFile, _ value: String) -> RecordExpressionSyntax? {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return none
+        }
+
+        for member in unit.members {
+            if let declaration = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(declaration.declarator.pattern.node), binding.identifier.text == value {
+                if let initializer = declaration.declarator.initializer {
+                    return RecordExpressionSyntax.cast(initializer.value.node)
+                }
+
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// The value of the record's field 'name', or the field where it is
+    /// the shorthand `name`.
+    static fn field(_ record: RecordExpressionSyntax, _ name: String) -> SyntaxNode? {
+        for field in record.fields {
+            if field.nameToken.text == name {
+                return field.expression?.node ?? field.node
+            }
+        }
+
+        return none
+    }
+
+    /// The field of `Package` a root table of the TOML renders.
+    static fn fieldOf(_ key: String) -> String {
+        return match key {
+            case "lib", "bin" => "targets"
+            case "targets"    => "targetSettings"
+            case "profile"    => "profiles"
+            case "generators" => "generatorInputs"
+            default           => ManifestPlaces.camel(key)
+        }
+    }
+
+    /// 'default-features' as Sable names it: 'defaultFeatures'.
+    static fn camel(_ key: String) -> String {
+        var made = ""
+        var upper = false
+        for c in key {
+            if c == '-' {
+                upper = true
+            } else if upper {
+                made += c.uppercased()
+                upper = false
+            } else {
+                made += "\(c)"
+            }
+        }
+
+        return made
+    }
+
+    /// The labels a key of the TOML is written with.
+    static fn labelsOf(_ key: String) -> String[>..] {
+        return match key {
+            case "min-os"    => ["minimumOs"]
+            case "kind"      => ["native"]
+            case "opt-level" => ["optLevel", "optSize"]
+            default          => [ManifestPlaces.camel(key)]
+        }
+    }
+
+    /// Which unlabelled argument of a call to 'callee' a key is written as.
+    static fn positionOf(_ key: String, _ callee: String?) -> Int? {
+        guard let called = callee else {
+            return none
+        }
+
+        if (key == "version" && called == "registry") || (key == "path" && called == "path") || (key == "git" && called == "git") {
+            return 1
+        }
+
+        if (key == "name" && called == "executable") || (key == "script" && called == "script") {
+            return 0
+        }
+
+        return none
+    }
+
+    /// The elements of a list; none where it is not written as one.
+    static fn elements(_ node: SyntaxNode?) -> SyntaxNode[>..] {
+        var found: SyntaxNode[>..] = []
+        if let given = node, let array = ArrayExpressionSyntax.cast(given) {
+            for element in array.elements {
+                found.append(element.node)
+            }
+        }
+
+        return found
+    }
+
+    /// What a list's element or a dictionary's entry within 'node' is
+    /// called 'key': the element naming it first (`.registry("key", ...)`),
+    /// or called it (`.macos("14")`, `.dev(...)`); the entry `"key": ...`.
+    static fn member(_ node: SyntaxNode, _ key: String) -> SyntaxNode? {
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            for entry in dictionary.entries {
+                if ManifestEvaluator.textOf(entry.key) == key {
+                    return entry.node
+                }
+            }
+
+            return none
+        }
+
+        for element in ManifestPlaces.elements(node) {
+            if ManifestPlaces.nameIn(element) == key || ManifestPlaces.calleeOf(element) == key {
+                return element
+            }
+        }
+
+        return none
+    }
+
+    /// The expression a key is written as within 'node': its labelled
+    /// argument or field, else the argument it is by its position.
+    static fn argument(_ node: SyntaxNode, _ key: String) -> SyntaxNode? {
+        let labels = ManifestPlaces.labelsOf(key)
+        for each in node.descendantNodesAndSelf() {
+            if let argument = ArgumentSyntax.cast(each), let label = argument.nameToken, labels.contains(label.text) {
+                return argument.expression.node
+            }
+
+            if let field = FieldInitializerSyntax.cast(each), labels.contains(field.nameToken.text) {
+                return field.expression?.node ?? field.node
+            }
+        }
+
+        for each in node.descendantNodesAndSelf() {
+            guard let call = InvocationExpressionSyntax.cast(each), let index = ManifestPlaces.positionOf(key, ManifestPlaces.calleeOf(each)), let list = call.argumentList else {
+                continue
+            }
+
+            if index < list.arguments.count && (list.arguments[index].nameToken?.text ?? "").isEmpty {
+                return list.arguments[index].expression.node
+            }
+        }
+
+        return none
+    }
+
+    /// The first text a call within 'node' takes first and unlabelled: the
+    /// name `.registry("name", ...)` and `.package(.path("name", ...))` give.
+    static fn nameIn(_ node: SyntaxNode) -> String? {
+        for each in node.descendantNodesAndSelf() {
+            guard let call = InvocationExpressionSyntax.cast(each), let list = call.argumentList, !list.arguments.isEmpty else {
+                continue
+            }
+
+            let first = list.arguments[0]
+            if (first.nameToken?.text ?? "").isEmpty, let text = ManifestEvaluator.textOf(first.expression) {
+                return text
+            }
+        }
+
+        return none
+    }
+
+    /// The name a call or a member is called by: 'registry' of
+    /// `.registry(...)`, 'dev' of `.dev`.
+    static fn calleeOf(_ node: SyntaxNode) -> String? {
+        var callee = node
+        if let call = InvocationExpressionSyntax.cast(node) {
+            callee = call.expression.node
+        }
+
+        if let member = ImplicitMemberAccessExpressionSyntax.cast(callee) {
+            return member.name.node.text
+        }
+
+        if let member = MemberAccessExpressionSyntax.cast(callee) {
+            return member.name.node.text
+        }
+
+        if let name = IdentifierNameSyntax.cast(callee) {
+            return name.identifier.text
+        }
+
+        return none
+    }
+}

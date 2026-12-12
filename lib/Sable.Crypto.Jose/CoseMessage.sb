@@ -1,0 +1,220 @@
+module Sable.Crypto.Jose
+
+import Sable.Crypto
+import Sable.Serialize
+
+/// What COSE's messages share (RFC 9052 §4, §5, §6): an array, tagged or
+/// not, of the protected header's bytes, the unprotected header and what
+/// follows.
+struct CoseMessage {
+    let encodedProtected: U8[>..]
+    let protectedHeader: CoseHeader
+    let unprotectedHeader: CoseHeader
+    let rest: CborValue[>..]
+
+    /// The message of the bytes: of so many items, tagged by that tag or
+    /// not at all.
+    init(_ bytes: U8[>..], tag: U64, count: Int, _ what: String) throws(JoseError) {
+        guard var value = try? CborValue.parse(bytes) else {
+            throw .Malformed(reason: "\(what) is not CBOR")
+        }
+
+        if case .Tagged(let own, let inner) = value {
+            if own != tag {
+                throw .Malformed(reason: "\(what) tagged \(own), not \(tag)")
+            }
+
+            value = inner
+        }
+
+        guard case .Array(let items) = value, items.count == count else {
+            throw .Malformed(reason: "\(what) is not an array of \(count)")
+        }
+
+        guard case .Bytes(let encoded) = items[0] else {
+            throw .Malformed(reason: "the protected header of \(what) is not bytes")
+        }
+
+        encodedProtected = encoded
+        protectedHeader = try .protected(encoded, what)
+        unprotectedHeader = try CoseHeader(reading: items[1], "the unprotected header of \(what)")
+        try CoseHeader.check(protectedHeader, unprotectedHeader, what)
+        rest = items[2...].toArray()
+    }
+
+    /// The protected header's bytes in a structure that is signed: none if
+    /// it is an empty map (RFC 9052 §3).
+    var signedProtected: U8[>..] => protectedHeader.entries.isEmpty ? [] : encodedProtected
+
+    /// The algorithm the headers name, which must be one the library has.
+    fn algorithm(_ what: String) throws(JoseError) -> CoseAlgorithm {
+        return try CoseMessage.algorithm(protectedHeader, unprotectedHeader, what)
+    }
+
+    /// The algorithm the headers name, which must be one the library has.
+    static fn algorithm(_ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, _ what: String) throws(JoseError) -> CoseAlgorithm {
+        guard let value = protectedHeader[1] ?? unprotectedHeader[1] else {
+            throw .Malformed(reason: "\(what) without 'alg'")
+        }
+
+        guard let number = value.int, let algorithm = CoseAlgorithm.numbered(number) else {
+            throw .Unsupported(reason: "a COSE algorithm the library does not have: \(value.diagnostic())")
+        }
+
+        return algorithm
+    }
+
+    /// The bytes of an item that is bytes, or none if it is nil.
+    static fn optionalBytes(_ value: CborValue, _ what: String) throws(JoseError) -> U8[>..]? {
+        return match value {
+            case .Bytes(let bytes) => bytes
+            case .Null             => none
+            default                => throw .Malformed(reason: "\(what) is neither bytes nor nil")
+        }
+    }
+
+    /// A message's bytes, tagged: the protected header's as they were read
+    /// or written.
+    static fn write(tag: U64, _ encodedProtected: U8[>..], _ unprotectedHeader: CoseHeader, _ rest: CborValue[>..]) -> U8[>..] {
+        var items: CborValue[>..] = [.Bytes(value: encodedProtected), unprotectedHeader.value]
+        items.append(contentsOf: rest)
+        return try! CborValue.Tagged(tag: tag, value: .Array(items: items)).bytes()
+    }
+
+    /// A structure's bytes: its context, the protected header's bytes, the
+    /// external data and what else it has.
+    static fn structure(_ context: String, _ encodedProtected: U8[>..], _ external: U8[:], _ rest: U8[>..][>..]) -> U8[>..] {
+        var items: CborValue[>..] = [.Text(value: context), .Bytes(value: encodedProtected), .Bytes(value: external.toArray())]
+        for one in rest {
+            items.append(.Bytes(value: one))
+        }
+
+        return try! CborValue.Array(items: items).bytes()
+    }
+
+    /// Throws unless the key says nothing against the algorithm: of a key
+    /// used "direct", the content's will do.
+    static fn check(_ key: CoseKey, _ algorithm: CoseAlgorithm, content: CoseAlgorithm? = none) throws(JoseError) {
+        if let own = key.algorithm {
+            if own != algorithm && !(algorithm == .Direct && own == content) {
+                throw .UnsuitableKey(reason: "a key for COSE algorithm \(own.identifier), not \(algorithm.identifier)")
+            }
+        }
+    }
+
+    /// The IV of the headers: the one given, or the Partial IV given,
+    /// padded with zeros before to the length of the Base IV and the two
+    /// joined by exclusive or (RFC 9052 §3.1).
+    static fn nonce(_ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, baseIv: U8[>..]?, _ what: String) throws(JoseError) -> U8[>..]? {
+        let iv = protectedHeader.iv ?? unprotectedHeader.iv
+        guard let partial = protectedHeader.bytes(6) ?? unprotectedHeader.bytes(6) else {
+            if protectedHeader[6] != none || unprotectedHeader[6] != none {
+                throw .Malformed(reason: "the Partial IV of \(what) is not bytes")
+            }
+
+            return iv
+        }
+
+        if iv != none {
+            throw .Malformed(reason: "\(what) has both an IV and a Partial IV")
+        }
+
+        guard let base = baseIv else {
+            throw .UnsuitableKey(reason: "\(what) of a Partial IV, and a key without a Base IV")
+        }
+
+        if partial.count > base.count {
+            throw .Malformed(reason: "the Partial IV of \(what) is longer than the Base IV")
+        }
+
+        var joined = base
+        let offset = base.count - partial.count
+        var i = 0
+        while i < partial.count {
+            joined[offset + i] = joined[offset + i] ^ partial[i]
+            i += 1
+        }
+
+        return joined
+    }
+
+    /// The plaintext encrypted under the secret by the algorithm, with the
+    /// additional data: the unprotected header, with the IV if it is not
+    /// given, and the ciphertext with its tag after it.
+    static fn encrypt(_ plaintext: U8[:], _ secret: SymmetricKey, baseIv: U8[>..]?, _ algorithm: CoseAlgorithm, _ protectedHeader: CoseHeader, _ unprotectedHeader: CoseHeader, _ additional: U8[>..], _ what: String) throws(JoseError) -> (CoseHeader, U8[>..]) {
+        let cipher = try algorithm.cipher(secret)
+        var unprotected = unprotectedHeader
+        var nonce = try CoseMessage.nonce(protectedHeader, unprotected, baseIv: baseIv, what)
+        if nonce == none {
+            let iv = SecureRandom.bytes(cipher.nonceByteCount)
+            unprotected[5] = .Bytes(value: iv)
+            nonce = iv
+        }
+
+        do {
+            let box = try cipher.seal(plaintext, nonce: nonce!, associatedData: additional)
+            var content = box.ciphertext
+            content.append(contentsOf: box.tag)
+            return (unprotected, content)
+        } catch {
+            throw .Unsupported(reason: error.description())
+        }
+    }
+
+    /// The ciphertext, its tag after it, decrypted under the secret by the
+    /// algorithm with the additional data and the message's IV.
+    fn decrypt(_ ciphertext: U8[>..], _ secret: SymmetricKey, baseIv: U8[>..]?, _ algorithm: CoseAlgorithm, _ additional: U8[>..], _ what: String) throws(JoseError) -> U8[>..] {
+        let cipher = try algorithm.cipher(secret)
+        guard let iv = try CoseMessage.nonce(protectedHeader, unprotectedHeader, baseIv: baseIv, what), iv.count == cipher.nonceByteCount, ciphertext.count >= cipher.tagByteCount else {
+            throw .DecryptionFailed
+        }
+
+        let split = ciphertext.count - cipher.tagByteCount
+        guard let plaintext = try? cipher.open(SealedBox(nonce: iv, ciphertext: ciphertext[..<split].toArray(), tag: ciphertext[split...].toArray()), associatedData: additional) else {
+            throw .DecryptionFailed
+        }
+
+        return plaintext
+    }
+
+    /// The protected header's bytes as a structure has them: none if it is
+    /// an empty map (RFC 9052 §3).
+    static fn signed(_ encoded: U8[>..], _ header: CoseHeader) -> U8[>..] {
+        return header.entries.isEmpty ? [] : encoded
+    }
+
+    /// The protected header of bytes, the unprotected one and the rest of
+    /// an array within a message: a signer's or a recipient's.
+    static fn layer(_ value: CborValue, count: Int, _ what: String) throws(JoseError) -> (U8[>..], CoseHeader, CoseHeader, CborValue[>..]) {
+        guard case .Array(let items) = value, items.count == count else {
+            throw .Malformed(reason: "\(what) is not an array of \(count)")
+        }
+
+        guard case .Bytes(let encoded) = items[0] else {
+            throw .Malformed(reason: "the protected header of \(what) is not bytes")
+        }
+
+        let protectedHeader = try CoseHeader.protected(encoded, what)
+        let unprotectedHeader = try CoseHeader(reading: items[1], "the unprotected header of \(what)")
+        try CoseHeader.check(protectedHeader, unprotectedHeader, what)
+        return (encoded, protectedHeader, unprotectedHeader, items[2...].toArray())
+    }
+
+    /// The items of an array of a message.
+    static fn items(_ value: CborValue, _ what: String) throws(JoseError) -> CborValue[>..] {
+        guard case .Array(let items) = value, !items.isEmpty else {
+            throw .Malformed(reason: "\(what) is not an array of one or more")
+        }
+
+        return items
+    }
+
+    /// The secret of a key that must be one.
+    static fn secret(_ key: CoseKey, _ algorithm: CoseAlgorithm) throws(JoseError) -> SymmetricKey {
+        guard case .Symmetric(let secret) = key.material else {
+            throw .UnsuitableKey(reason: "COSE algorithm \(algorithm.identifier) takes a secret key")
+        }
+
+        return secret
+    }
+}

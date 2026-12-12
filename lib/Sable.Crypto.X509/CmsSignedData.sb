@@ -1,0 +1,539 @@
+module Sable.Crypto.X509
+
+import Sable.Crypto
+import Sable.Serialize.Asn1
+import Sable.Time
+
+/// A CMS SignedData (RFC 5652), PKCS #7's signed message: S/MIME's,
+/// signed code's and timestamps'. The content is in it, or kept apart
+/// (detached) and given again to check. Reading takes what OpenSSL, .NET and
+/// Windows write, of RSA (PKCS #1 v1.5 and PSS), ECDSA and Ed25519 keys;
+/// signing writes one signer, with signed attributes.
+///
+/// `verify` checks each signature against its signer's certificate, which
+/// the message carries or is given; whether the certificate is to be
+/// believed is a `CertificateVerifier`'s to say, from the message's
+/// certificates.
+///
+/// ```sable
+/// let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+/// let root = try! CertificateBuilder(subject: DistinguishedName(commonName: "Root"), isAuthority: true).selfSigned(with: rootKey)
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).issued(to: key.publicKey, by: root, signingKey: rootKey)
+/// let message = try! CmsSignedData.sign("Hello".utf8Bytes(), key: key, certificate: certificate)
+/// let read = try! CmsSignedData.parse(der: message.der)
+/// assert(read.content == "Hello".utf8Bytes())
+/// let signers = try! read.verify()
+/// assert(signers == [certificate])
+/// _ = try! CertificateVerifier(roots: TrustStore([root])).verify(signers[0], intermediates: read.certificates, purpose: none)
+/// ```
+public struct CmsSignedData: Sendable {
+    /// The message in DER, or BER as it was read.
+    public let der: U8[>..]
+
+    /// What kind of content is signed: PKCS #7's data, unless it is a
+    /// timestamp's or another's.
+    public let contentType: ObjectIdentifier
+
+    /// The content, if the message has it: none where it was signed
+    /// detached.
+    public let content: U8[>..]?
+
+    /// The certificates the message carries: the signers' and others, which
+    /// may be the way to a trusted one.
+    public let certificates: Certificate[>..]
+
+    /// Who signed it.
+    public let signers: CmsSigner[>..]
+
+    /// The message encoded in DER or BER.
+    public static fn parse(der: U8[:]) throws(CertificateError) -> CmsSignedData {
+        do {
+            return try .read(der)
+        } catch {
+            throw .Malformed(reason: "not a CMS SignedData: \(error.description())")
+        }
+    }
+
+    /// The text's first message in PEM ("CMS", or "PKCS7" as OpenSSL
+    /// writes).
+    public static fn parse(pem: String) throws(CertificateError) -> CmsSignedData {
+        for block in try PemText.blocks(pem) {
+            if block.label == "CMS" || block.label == "PKCS7" {
+                return try .parse(der: block.bytes)
+            }
+        }
+
+        throw .Malformed(reason: "no CMS in the PEM")
+    }
+
+    /// The message in PEM.
+    public var pem: String => PemBlock(label: "CMS", bytes: der).text
+
+    static fn read(_ der: U8[:]) throws(AsnError) -> CmsSignedData {
+        var reader = AsnReader(der, rules: .Ber)
+        var info = try reader.readSequence()
+        try reader.finish()
+        if try info.readObjectIdentifier() != CmsIdentifiers.signedData {
+            throw .Malformed(at: 0, reason: "a ContentInfo of another kind than SignedData")
+        }
+
+        var explicit = try info.readExplicit(.context(0))
+        var signed = try explicit.readSequence()
+        _ = try signed.readInt()
+        _ = try signed.readSetOf()
+        var encapsulated = try signed.readSequence()
+        let contentType = try encapsulated.readObjectIdentifier()
+        var content: U8[>..]? = none
+        if encapsulated.isNext(.context(0)) {
+            var inner = try encapsulated.readExplicit(.context(0))
+            content = (try inner.readOctetString()).toArray()
+        }
+
+        var certificates: Certificate[>..] = []
+        if signed.isNext(.context(0)) {
+            var set = try signed.readSequence(tag: .context(0))
+            while !set.isAtEnd {
+                let isCertificate = set.isNext(.sequence)
+                let bytes = try set.readEncoded()
+                if isCertificate {
+                    if let certificate = try? Certificate.parse(der: bytes) {
+                        certificates.append(certificate)
+                    }
+                }
+            }
+        }
+
+        if signed.isNext(.context(1)) {
+            _ = try signed.readEncoded()
+        }
+
+        var signers: CmsSigner[>..] = []
+        var infos = try signed.readSetOf()
+        while !infos.isAtEnd {
+            signers.append(try CmsSigner(reading: &infos, certificates))
+        }
+
+        return CmsSignedData(der: der.toArray(), contentType: contentType, content: content, certificates: certificates, signers: signers)
+    }
+
+    /// The content signed by the key, whose certificate it is: a message of
+    /// the content, unless it is detached, the certificate and the chain,
+    /// and the signing time if one is given. The algorithm is the key's
+    /// usual one unless another is given; the content's digest is by its
+    /// hash, and SHA-512 for Ed25519 (RFC 8419).
+    ///
+    /// ```sable
+    /// let key = Ed25519PrivateKey.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
+    /// let message = try! CmsSignedData.sign([1, 2, 3], key: key, certificate: certificate, detached: true, signingTime: none)
+    /// assert(message.content == none && message.signers[0].signingTime == none)
+    /// assert((try! message.verify(content: [1, 2, 3])) == [certificate])
+    /// do {
+    ///     _ = try message.verify(content: [1, 2, 4])
+    ///     assertionFailure("other content")
+    /// } catch {
+    ///     assert(error == .InvalidSignature(subject: "CN=Signer"))
+    /// }
+    /// ```
+    public static fn sign(
+        _ content: U8[:],
+        key: PrivateKey,
+        certificate: Certificate,
+        chain: Certificate[:] = [],
+        detached: Bool = false,
+        algorithm: SignatureAlgorithm? = none,
+        signingTime: UtcDateTime? = UtcDateTime.now()
+    ) throws(CertificateError) -> CmsSignedData {
+        return try .signed(content, key, certificate, chain, detached, algorithm, signingTime, CmsIdentifiers.data, true) { (_) throws(AsnError) in [] }
+    }
+
+    /// The content of a type signed, with more attributes, each an
+    /// Attribute in DER made knowing the content's hash; the certificates
+    /// written unless they are not wanted.
+    static fn signed(
+        _ content: U8[:],
+        _ key: PrivateKey,
+        _ certificate: Certificate,
+        _ chain: Certificate[:],
+        _ detached: Bool,
+        _ algorithm: SignatureAlgorithm?,
+        _ signingTime: UtcDateTime?,
+        _ contentType: ObjectIdentifier,
+        _ withCertificates: Bool,
+        _ more: (HashAlgorithm) throws(AsnError) -> U8[>..][>..]
+    ) throws(CertificateError) -> CmsSignedData {
+        if try certificate.publicKey() != key.publicKey {
+            throw .Invalid(reason: "a key that is not the certificate's")
+        }
+
+        let chosen = try SignatureAlgorithm.chosen(algorithm, for: key)
+        let hash = CmsSignedData.digestHash(chosen)
+        if hash != .Sha256 && hash != .Sha384 && hash != .Sha512 {
+            throw .Unsupported(reason: "a signature of \(chosen)")
+        }
+
+        // What is written is of the library's own making, which no value
+        // makes fail.
+        let attributes = try! CmsSignedData.attributes(hash.digest(of: content).bytes, signingTime, contentType, try! more(hash))
+        let signature = try chosen.sign(attributes, with: key)
+        let written = try! CmsSignedData.write(content, detached, hash, contentType, certificate, withCertificates, chain, attributes, chosen, signature)
+        return try! .read(written)
+    }
+
+    /// The hash of a signature's digest: SHA-1 for one the library has not,
+    /// which it does not sign with.
+    static fn digestHash(_ algorithm: SignatureAlgorithm) -> HashAlgorithm {
+        return match algorithm {
+            case .Ecdsa(let hash)        => hash
+            case .RsaPkcs1(let hash)     => hash
+            case .RsaPss(let hash, _, _) => hash
+            case .Ed25519                => .Sha512
+            case .Unknown(_)             => .Sha1
+        }
+    }
+
+    /// The signed attributes, as a SET, which is what is signed: the
+    /// content's type, the time and the digest.
+    static fn attributes(_ digest: U8[:], _ signingTime: UtcDateTime?, _ contentType: ObjectIdentifier, _ more: U8[>..][:]) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSetOf()
+        for each in more {
+            try writer.writeEncoded(each)
+        }
+
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.contentTypeAttribute)
+        try writer.beginSetOf()
+        try writer.writeObjectIdentifier(contentType)
+        try writer.endSetOf()
+        try writer.endSequence()
+        if let signingTime {
+            try writer.beginSequence()
+            try writer.writeObjectIdentifier(CmsIdentifiers.signingTime)
+            try writer.beginSetOf()
+            try CertificateBuilder.writeTime(writer, signingTime)
+            try writer.endSetOf()
+            try writer.endSequence()
+        }
+
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.messageDigest)
+        try writer.beginSetOf()
+        try writer.writeOctetString(digest)
+        try writer.endSetOf()
+        try writer.endSequence()
+        try writer.endSetOf()
+        return try writer.bytes()
+    }
+
+    static fn write(
+        _ content: U8[:],
+        _ detached: Bool,
+        _ hash: HashAlgorithm,
+        _ contentType: ObjectIdentifier,
+        _ certificate: Certificate,
+        _ withCertificates: Bool,
+        _ chain: Certificate[:],
+        _ attributes: U8[:],
+        _ algorithm: SignatureAlgorithm,
+        _ signature: U8[:]
+    ) throws(AsnError) -> U8[>..] {
+        let writer = AsnWriter(rules: .Der)
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(CmsIdentifiers.signedData)
+        try writer.beginExplicit(.context(0))
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try writer.beginSetOf()
+        try SignatureAlgorithm.writeHash(writer, hash)
+        try writer.endSetOf()
+        try writer.beginSequence()
+        try writer.writeObjectIdentifier(contentType)
+        if !detached {
+            try writer.beginExplicit(.context(0))
+            try writer.writeOctetString(content)
+            try writer.endExplicit()
+        }
+
+        try writer.endSequence()
+        if withCertificates {
+            try writer.beginSetOf(tag: .context(0))
+            try writer.writeEncoded(certificate.der)
+            for each in chain {
+                try writer.writeEncoded(each.der)
+            }
+
+            try writer.endSetOf()
+        }
+
+        try writer.beginSetOf()
+        try writer.beginSequence()
+        try writer.writeInt(1)
+        try CmsIdentifiers.writeIssuerAndSerial(writer, certificate)
+        try SignatureAlgorithm.writeHash(writer, hash)
+        // The attributes as signed, but for their tag: [0] IMPLICIT.
+        var tagged = attributes.toArray()
+        tagged[0] = 0xA0
+        try writer.writeEncoded(tagged)
+        try algorithm.write(writer)
+        try writer.writeOctetString(signature)
+        try writer.endSequence()
+        try writer.endSetOf()
+        try writer.endSequence()
+        try writer.endExplicit()
+        try writer.endSequence()
+        return try writer.bytes()
+    }
+
+    /// Whether each signer's signature is of the content: the one given,
+    /// or else the message's own. The signers' certificates, in
+    /// order, are found among the message's and those given; a signer
+    /// without one, or whose signature is not right, is an error.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P384>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
+    /// let message = try! CmsSignedData.sign([1, 2, 3], key: key, certificate: certificate)
+    /// assert(message.signers[0].digestAlgorithm == .Sha384 && message.signers[0].signatureAlgorithm == .Ecdsa(.Sha384))
+    /// assert((try! message.verify()) == [certificate])
+    /// ```
+    public fn verify(content given: U8[>..]? = none, certificates extra: Certificate[:] = []) throws(CertificateError) -> Certificate[>..] {
+        guard let content = given ?? content else {
+            throw .Invalid(reason: "a detached signature, and no content to check it with")
+        }
+
+        if signers.isEmpty {
+            throw .Invalid(reason: "a CMS SignedData of no signer")
+        }
+
+        var all = certificates
+        all.append(contentsOf: extra)
+        var found: Certificate[>..] = []
+        for signer in signers {
+            guard let certificate = signer.identifier.find(all) else {
+                throw .UnknownIssuer(issuer: signer.identifier.description)
+            }
+
+            try signer.check(content, contentType, certificate)
+            found.append(certificate)
+        }
+
+        return found
+    }
+}
+
+/// Who signed a CMS SignedData, and how.
+///
+/// ```sable
+/// let key = EcdsaPrivateKey<P256>.generate().anyKey
+/// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Signer")).selfSigned(with: key)
+/// let time = UtcDateTime.fromUnix(1_800_000_000)
+/// let signer = (try! CmsSignedData.sign([1], key: key, certificate: certificate, signingTime: time)).signers[0]
+/// assert(signer.certificate == certificate && signer.signingTime == time)
+/// ```
+public struct CmsSigner: Sendable {
+    /// The signer's certificate, if the message carries it.
+    public let certificate: Certificate?
+
+    /// What the content's digest is by.
+    public let digestAlgorithm: HashAlgorithm
+
+    /// How it is signed.
+    public let signatureAlgorithm: SignatureAlgorithm
+
+    /// When the signer says it signed, if it does.
+    public let signingTime: UtcDateTime?
+
+    let identifier: CmsIdentifier
+    let signedAttributes: U8[>..]?
+    let signature: U8[>..]
+
+    init(reading reader: inout AsnReader, _ certificates: Certificate[:]) throws(AsnError) {
+        var info = try reader.readSequence()
+        _ = try info.readInt()
+        identifier = try CmsIdentifier(reading: &info)
+        digestAlgorithm = try CmsIdentifiers.readHash(&info)
+        var signingTime: UtcDateTime? = none
+        var attributes: U8[>..]? = none
+        if info.isNext(.context(0)) {
+            // What is signed is the attributes with the tag of a SET.
+            var bytes = (try info.readEncoded()).toArray()
+            bytes[0] = 0x31
+            var outer = AsnReader(bytes, rules: .Ber)
+            var set = try outer.readSet()
+            while !set.isAtEnd {
+                var attribute = try set.readSequence()
+                if try attribute.readObjectIdentifier() == CmsIdentifiers.signingTime {
+                    var values = try attribute.readSetOf()
+                    signingTime = try CertificateContents.readTime(&values)
+                }
+            }
+
+            attributes = bytes
+        }
+
+        var algorithm = try SignatureAlgorithm(reading: &info)
+        // RSA's and EC's key identifiers, which some write, with the
+        // digest's hash.
+        if algorithm == .Unknown(CmsIdentifiers.rsaEncryption) {
+            algorithm = .RsaPkcs1(digestAlgorithm)
+        } else if algorithm == .Unknown(CmsIdentifiers.ecPublicKey) {
+            algorithm = .Ecdsa(digestAlgorithm)
+        }
+
+        signatureAlgorithm = algorithm
+        signature = (try info.readOctetString()).toArray()
+        if info.isNext(.context(1)) {
+            _ = try info.readEncoded()
+        }
+
+        try info.finish()
+        self.signingTime = signingTime
+        self.signedAttributes = attributes
+        self.certificate = identifier.find(certificates)
+    }
+
+    /// Whether the signature is the certificate's key's of the content.
+    fn check(_ content: U8[:], _ contentType: ObjectIdentifier, _ certificate: Certificate) throws(CertificateError) {
+        let key = try certificate.publicKey()
+        var signed = content.toArray()
+        if let attributes = signedAttributes {
+            var digest: U8[>..]? = none
+            var type: ObjectIdentifier? = none
+            do {
+                var outer = AsnReader(attributes, rules: .Ber)
+                var set = try outer.readSet()
+                while !set.isAtEnd {
+                    var attribute = try set.readSequence()
+                    let identifier = try attribute.readObjectIdentifier()
+                    var values = try attribute.readSetOf()
+                    if identifier == CmsIdentifiers.messageDigest {
+                        digest = (try values.readOctetString()).toArray()
+                    } else if identifier == CmsIdentifiers.contentTypeAttribute {
+                        type = try values.readObjectIdentifier()
+                    }
+                }
+            } catch {
+                throw .Malformed(reason: "a signer's attributes: \(error.description())")
+            }
+
+            if type != contentType {
+                throw .Invalid(reason: "a signer that says the content is of another type")
+            }
+
+            if digest != digestAlgorithm.digest(of: content).bytes {
+                throw .InvalidSignature(subject: "\(certificate.subject)")
+            }
+
+            signed = attributes
+        }
+
+        match signatureAlgorithm {
+            case .Unknown(let identifier) => throw .Unsupported(reason: "a signature of \(identifier)")
+            default                       => { }
+        }
+
+        if !signatureAlgorithm.isValid(signature, for: signed, key: key) {
+            throw .InvalidSignature(subject: "\(certificate.subject)")
+        }
+    }
+}
+
+/// How CMS names a certificate: by its issuer and serial number, or by its
+/// key's identifier.
+union CmsIdentifier: Sendable {
+    IssuerAndSerial(U8[>..], U8[>..])
+    KeyIdentifier(U8[>..])
+
+    init(reading reader: inout AsnReader) throws(AsnError) {
+        if reader.isNext(.sequence) {
+            var sequence = try reader.readSequence()
+            let issuer = try sequence.readEncoded()
+            let serial = try sequence.readIntegerBytes()
+            try sequence.finish()
+            self = .IssuerAndSerial(issuer.toArray(), serial.toArray())
+        } else {
+            self = .KeyIdentifier((try reader.readOctetString(tag: .context(0))).toArray())
+        }
+    }
+
+    fn find(_ certificates: Certificate[:]) -> Certificate? {
+        for each in certificates {
+            if self.names(each) {
+                return each
+            }
+        }
+
+        return none
+    }
+
+    fn names(_ certificate: Certificate) -> Bool {
+        return match self {
+            case .IssuerAndSerial(let issuer, let serial) => certificate.issuer.der == issuer && certificate.serialNumber.toArray() == serial
+            case .KeyIdentifier(let identifier)           => certificate.subjectKeyIdentifier == identifier
+        }
+    }
+
+    static fn name(_ der: U8[:]) -> String {
+        guard let name = try? DistinguishedName(read: der) else {
+            return "an unreadable name"
+        }
+
+        return "\(name)"
+    }
+
+    var description: String {
+        get {
+            return match self {
+                case .IssuerAndSerial(let issuer, _) => CmsIdentifier.name(issuer)
+                case .KeyIdentifier(_)               => "a key identifier"
+            }
+        }
+    }
+}
+
+/// The object identifiers of CMS, and what its parts are alike in.
+struct CmsIdentifiers {
+    static let data: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 1])
+    static let signedData: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 2])
+    static let envelopedData: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 7, 3])
+    static let contentTypeAttribute: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 3])
+    static let messageDigest: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 4])
+    static let signingTime: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 9, 5])
+    static let rsaEncryption: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 113549, 1, 1, 1])
+    static let ecPublicKey: ObjectIdentifier = ObjectIdentifier([1, 2, 840, 10045, 2, 1])
+    static let sha1: ObjectIdentifier = ObjectIdentifier([1, 3, 14, 3, 2, 26])
+
+    /// A hash's AlgorithmIdentifier.
+    static fn readHash(_ reader: inout AsnReader) throws(AsnError) -> HashAlgorithm {
+        var sequence = try reader.readSequence()
+        let identifier = try sequence.readObjectIdentifier()
+        if !sequence.isAtEnd {
+            try sequence.readNull()
+        }
+
+        try sequence.finish()
+        if identifier == sha1 {
+            return .Sha1
+        }
+
+        var i = 0
+        while i < 3 {
+            if identifier == SignatureIdentifiers.hashes[i] {
+                return i == 0 ? .Sha256 : i == 1 ? .Sha384 : .Sha512
+            }
+
+            i += 1
+        }
+
+        throw .Malformed(at: 0, reason: "a hash function of \(identifier)")
+    }
+
+    static fn writeIssuerAndSerial(_ writer: AsnWriter, _ certificate: Certificate) throws(AsnError) {
+        try writer.beginSequence()
+        try writer.writeEncoded(certificate.issuer.der)
+        try writer.writeIntegerBytes(certificate.serialNumber)
+        try writer.endSequence()
+    }
+}

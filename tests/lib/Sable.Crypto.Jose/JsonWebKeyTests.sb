@@ -1,0 +1,86 @@
+module JsonWebKeyTests
+
+// JsonWebKey (Sable.Crypto.Jose): RFC 7520 §3's keys,
+// RFC 7638's thumbprint, and what is not a key. Run with
+//     tools/stdlib-coverage.sh Sable.Crypto.Jose
+
+import Cookbook
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Testing
+
+@test(arguments: [ecPublicKey, ecPrivateKey, rsaPublicKey, rsaPrivateKey, macKey, encryptionKey])
+fn theCookbooksKeysAreReadAndWrittenAgain(_ json: String) throws {
+    let key = try JsonWebKey.parse(json)
+    expect(key.keyId != none && key.use != none)
+    let again = try JsonWebKey.parse(key.json)
+    expect(again == key)
+    expect(again.thumbprint() == key.thumbprint())
+}
+
+@test
+fn whatTheCookbooksKeysAreIsKnown() throws {
+    let ec = try JsonWebKey.parse(ecPrivateKey)
+    expect(ec.keyId == "bilbo.baggins@hobbiton.example" && ec.use == "sig" && ec.algorithm == none)
+    guard case .Private(.P521(_)) = ec.material else {
+        fatalError("not a P-521 private key")
+    }
+
+    expect(ec.publicJwk! == (try JsonWebKey.parse(ecPublicKey)))
+    expect(ec.publicKey! == (try JsonWebKey.parse(ecPublicKey)).publicKey!)
+    let rsa = try JsonWebKey.parse(rsaPrivateKey)
+    expect(rsa.publicJwk! == (try JsonWebKey.parse(rsaPublicKey)))
+    let mac = try JsonWebKey.parse(macKey)
+    expect(mac.algorithm == "HS256" && mac.publicJwk == none && mac.publicKey == none)
+    guard case .Symmetric(let secret) = mac.material else {
+        fatalError("not a secret key")
+    }
+
+    expect(secret.byteCount == 32)
+}
+
+// RFC 7638 §3.1.
+@test
+fn theThumbprintIsRfc7638s() throws {
+    let key = try JsonWebKey.parse(#"{"kty":"RSA","n":"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw","e":"AQAB","alg":"RS256","kid":"2011-04-29"}"#)
+    expect(key.thumbprint() == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+    expect(key.thumbprint(hash: .Sha384) != key.thumbprint())
+}
+
+@test
+fn aPrivateKeysThumbprintIsItsPublicKeys() throws {
+    for json in [ecPrivateKey, rsaPrivateKey] {
+        let key = try JsonWebKey.parse(json)
+        expect(key.thumbprint() == key.publicJwk!.thumbprint())
+    }
+
+    let x25519 = JsonWebKey(X25519PrivateKey.generate().anyKey)
+    expect(x25519.thumbprint() == x25519.publicJwk!.thumbprint())
+    let secret = JsonWebKey(SymmetricKey([1, 2, 3]))
+    expect(secret.json == #"{"kty":"oct","k":"AQID"}"#)
+}
+
+@test
+fn whatIsSaidOfAKeyIsWritten() throws {
+    var key = JsonWebKey(SymmetricKey([1, 2, 3]), keyId: "a", algorithm: "A128KW", use: "enc")
+    key.operations = ["wrapKey", "unwrapKey"]
+    expect(key.json == #"{"kty":"oct","k":"AQID","kid":"a","alg":"A128KW","use":"enc","key_ops":["wrapKey","unwrapKey"]}"#)
+    expect(try JsonWebKey.parse(key.json) == key)
+    let pair = Ed25519PrivateKey.generate()
+    expect(JsonWebKey(pair.publicKey.anyKey, keyId: "p").publicKey! == pair.publicKey.anyKey)
+}
+
+@test(arguments: [
+    (#"{"kty":"XYZ"}"#, "a JWK of a kind the library does not have: 'XYZ'"),
+    (#"{"kid":"a"}"#, "a JWK without 'kty'"),
+    (#"{"kty":1}"#, "'kty' of a JWK is not text"),
+    (#"{"kty":"oct"}"#, "a JWK of a secret key without 'k'"),
+    (#"{"kty":"oct","k":"A+B"}"#, "'k' of a JWK is not Base64url"),
+    (#"{"kty":"oct","k":"AQID","key_ops":[1]}"#, "'key_ops' of a JWK is not a list of names"),
+    (#"{"kty":"EC","crv":"P-192","x":"AA","y":"AA"}"#, "a JWK of a curve the library does not have: 'P-192'"),
+    (#"[1]"#, "a JWK is not a JSON object"),
+    (#"{"kty":"oct","k":"AQID","k":"AQID"}"#, "a JWK is not JSON"),
+])
+fn whatIsNoKeyIsRefused(_ json: String, _ reason: String) {
+    expectThrows(saying: reason) { _ = try JsonWebKey.parse(json) }
+}

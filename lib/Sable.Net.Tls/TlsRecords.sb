@@ -3,24 +3,27 @@ module Sable.Net.Tls
 import Sable.Crypto
 import Sable.Crypto.X509
 
-/// What both ends of a TLS 1.3 connection do alike (RFC 8446 §5): records
-/// read from the bytes that came and opened, the handshake's messages
-/// gathered from them, application data kept, alerts read and sent, and
-/// records sealed to send. The handshake of each end, client or server, is
-/// the connection's own.
+/// What both ends of a TLS connection do alike (RFC 8446 §5, RFC 5246
+/// §6): records read from the bytes that came and opened, the handshake's
+/// messages gathered from them, application data kept, alerts read and
+/// sent, and records sealed to send. The handshake of each end, client or
+/// server, is the connection's own.
 struct TlsRecords: Sendable {
     /// The start of a record the bytes that came ended in the middle of.
     var incoming: U8[>..] = []
     var handshakeBytes: U8[>..] = []
     var outgoing: U8[>..] = []
-    var received: U8[>..] = []
 
-    /// The records' application data come after 'received' while it was
-    /// not taken, from 'receivedNext' on: each its own array, as opened.
-    var receivedAfter: U8[>..][>..] = []
-    var receivedNext = 0
+    /// The application data come and not taken, each record's opened after
+    /// the one before, in room a reader gives back (takeReceived(reusing:)).
+    var received: U8[>..] = []
     var reader: TlsRecordCipher? = none
     var writer: TlsRecordCipher? = none
+
+    /// Whether TLS 1.2 is spoken: a change_cipher_spec is then what makes
+    /// the records read from then on opened by 'pendingReader'.
+    var isTls12 = false
+    var pendingReader: TlsRecordCipher? = none
 
     /// The suite and the traffic secrets of each direction, once chosen.
     var suite: TlsCipherSuite? = none
@@ -59,46 +62,12 @@ struct TlsRecords: Sendable {
         }
     }
 
-    /// All the application data come, in one array.
-    mutating fn takeReceived() -> U8[>..] {
-        if receivedNext == receivedAfter.count {
-            return takeReceivedRecord()
-        }
-
-        var count = received.count
-        for i in receivedNext..<receivedAfter.count {
-            count += receivedAfter[i].count
-        }
-
-        var all: U8[>..] = []
-        all.reserveCapacity(count)
-        all.append(contentsOf: received)
-        for i in receivedNext..<receivedAfter.count {
-            all.append(contentsOf: receivedAfter[i])
-        }
-
-        received = []
-        receivedAfter.removeAll(keepingCapacity: true)
-        receivedNext = 0
-        return all
-    }
-
-    /// The application data of the first record come that is not taken:
-    /// each record's array as it was opened, none copied to join them.
-    mutating fn takeReceivedRecord() -> U8[>..] {
+    /// All the application data come, in one array; the room given, empty,
+    /// kept for the records opened next, so that a reader that gives back
+    /// what it has read opens them with no array made a record.
+    mutating fn takeReceived(reusing room: U8[>..] = []) -> U8[>..] {
         let taken = received
-        if receivedNext < receivedAfter.count {
-            received = receivedAfter[receivedNext]
-            receivedAfter[receivedNext] = []
-            receivedNext += 1
-            if receivedNext == receivedAfter.count {
-                receivedAfter.removeAll(keepingCapacity: true)
-                receivedNext = 0
-            }
-        } else {
-            received = []
-        }
-
+        received = room
         return taken
     }
 
@@ -251,6 +220,11 @@ struct TlsRecords: Sendable {
 
     mutating fn readRecord(_ record: U8[:]) throws(TlsError) {
         let outer = Int(record[0])
+        if outer == 20 && isTls12 {
+            try changeCipherSpec(record)
+            return
+        }
+
         if outer == 20 && !isConnected {
             if record.count != 6 || record[5] != 1 {
                 throw .Failed(.unexpectedMessage, reason: "a change_cipher_spec that is not one")
@@ -276,27 +250,62 @@ struct TlsRecords: Sendable {
             return
         }
 
-        let (type, content) = try reader!.open(record)
-        if type == .Handshake && handshakeBytes.isEmpty && !content.isEmpty {
-            // The record's messages read where it was opened, not copied.
-            handshakeBytes = content
-            return
-        }
+        if !isConnected {
+            let (type, content) = try reader!.open(record)
+            if type == .Handshake && handshakeBytes.isEmpty && !content.isEmpty {
+                // The record's messages read where it was opened, not copied.
+                handshakeBytes = content
+                return
+            }
 
-        if type != .ApplicationData {
+            if type == .ApplicationData {
+                throw .Failed(.unexpectedMessage, reason: "application data before the handshake is over")
+            }
+
             try readContent(type, content)
             return
         }
 
-        if !isConnected {
-            throw .Failed(.unexpectedMessage, reason: "application data before the handshake is over")
+        // Application data opened where it is kept till it is read, after
+        // what came before it; anything else taken out of there.
+        // The data taken out while it is written, so that it is no other's
+        // to copy.
+        var data = received
+        received = []
+        let start = data.count
+        var type = TlsContentType.ApplicationData
+        do {
+            type = try reader!.open(record, appendingTo: &data)
+        } catch {
+            received = data
+            throw error
         }
 
-        if received.isEmpty {
-            received = content
-        } else if !content.isEmpty {
-            receivedAfter.append(content)
+        if type == .ApplicationData {
+            received = data
+            return
         }
+
+        let content = data[start...].toArray()
+        data.removeLast(data.count - start)
+        received = data
+        try readContent(type, content)
+    }
+
+    /// TLS 1.2's change_cipher_spec (RFC 5246 §7.1): the records read from
+    /// now on opened with the keys made ready for them, at the end of a
+    /// handshake message, and once.
+    mutating fn changeCipherSpec(_ record: U8[:]) throws(TlsError) {
+        if record.count != 6 || record[5] != 1 {
+            throw .Failed(.unexpectedMessage, reason: "a change_cipher_spec that is not one")
+        }
+
+        guard let next = pendingReader, handshakeBytes.isEmpty else {
+            throw .Failed(.unexpectedMessage, reason: "a change_cipher_spec out of its place")
+        }
+
+        reader = next
+        pendingReader = none
     }
 
     /// The content of a record other than application data read.
@@ -329,8 +338,20 @@ struct TlsRecords: Sendable {
         throw .PeerAlert(alert)
     }
 
-    /// A KeyUpdate after the handshake; any other message is unexpected.
+    /// A KeyUpdate after the handshake; any other message is unexpected. In
+    /// TLS 1.2, a HelloRequest or a ClientHello, which would renegotiate,
+    /// is refused with a warning of no_renegotiation (RFC 5746 §4.2, §4.4),
+    /// and the connection goes on as it was.
     mutating fn readPostHandshake(_ type: Int, _ body: inout TlsReader) throws(TlsError) {
+        if isTls12 {
+            if type != 0 && type != 1 {
+                throw .Failed(.unexpectedMessage, reason: "a handshake message of type \(type) after the handshake")
+            }
+
+            sendAlert(.noRenegotiation, warning: true)
+            return
+        }
+
         // QUIC has keys updated by its own packets (RFC 9001 §6).
         if type != 24 || quic != none {
             throw .Failed(.unexpectedMessage, reason: "a handshake message of type \(type) after the handshake")
@@ -406,8 +427,9 @@ struct TlsRecords: Sendable {
         isFailed = true
     }
 
-    mutating fn sendAlert(_ alert: TlsAlert) {
-        let body: U8[>..] = [alert.isClosure ? 1 : 2, U8(alert.code)]
+    /// The alert queued, fatal unless it is a closure's or a warning.
+    mutating fn sendAlert(_ alert: TlsAlert, warning: Bool = false) {
+        let body: U8[>..] = [alert.isClosure || warning ? 1 : 2, U8(alert.code)]
         if writer != none {
             do {
                 try writer!.seal(body, type: .Alert, appendingTo: &outgoing)
@@ -452,8 +474,13 @@ fn certificateVerifyContent(server: Bool, transcriptHash: U8[:]) -> U8[>..] {
 }
 
 /// signature_algorithms of the schemes both ends sign and check with
-/// (RFC 8446 §4.2.3): ECDSA of P-256 and P-384, RSA-PSS, Ed25519.
-fn signatureAlgorithms() -> U8[>..] {
+/// (RFC 8446 §4.2.3): ECDSA of P-256 and P-384, RSA-PSS, Ed25519; and
+/// where TLS 1.2 is spoken, RSA's PKCS #1 v1.5 as well (RFC 5246 §7.4.1.4.1).
+fn signatureAlgorithms(tls12: Bool = false) -> U8[>..] {
+    if tls12 {
+        return [0, 18, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7, 4, 1, 5, 1, 6, 1]
+    }
+
     return [0, 12, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7]
 }
 

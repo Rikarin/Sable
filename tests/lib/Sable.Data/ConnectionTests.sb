@@ -1,0 +1,236 @@
+module ConnectionTests
+
+// Connection, RowStream and PreparedStatement (Sable.Data), against the
+// TestDriver: statements, rows as they come, rows let go of, prepared
+// statements, batches, and connections closed and lost. Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Data
+import Sable.Serialize
+import Sable.Testing
+
+@derive(Serializable, Equatable, Debug)
+struct Part {
+    var id: Int
+    var name: String
+}
+
+fn parts() -> TestDriver {
+    let driver = TestDriver(version: "16.4")
+    driver.on("SELECT id, name FROM parts", columns: ["id", "name"], rows: [[.Int(1), .Text("bolt")], [.Int(2), .Text("nut")], [.Int(3), .Text("washer")]], affected: 3)
+    driver.on("UPDATE parts SET name = $1 WHERE id = $2", affected: 1)
+    return driver
+}
+
+@test
+fn statementsRunWithTheirParameters() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    expect(connection.isOpen && !connection.isBroken && !connection.inTransaction)
+    expect(connection.driverName == "test" && connection.serverVersion == "16.4")
+    expect(try await connection.execute("UPDATE parts SET name = $1 WHERE id = $2", [.Text("bolt"), .Int(1)]) == 1)
+    expect(try await connection.execute(Statement("DELETE FROM parts WHERE id = @id", named: [Parameter("id", .Int(9))])) == 0)
+    expect(driver.statements[0].parameters == [Parameter(.Text("bolt")), Parameter(.Int(1))])
+    expect(driver.statements[1].parameters == [Parameter("id", .Int(9))])
+    expect(driver.log == ["connect", "UPDATE parts SET name = $1 WHERE id = $2", "DELETE FROM parts WHERE id = @id"])
+}
+
+@test
+fn rowsAreReadAsTheyComeAndAsTypes() async throws {
+    let connection = try await connect(parts())
+    let all = try await connection.query(Part.self, "SELECT id, name FROM parts")
+    expect(all == [Part { id: 1, name: "bolt" }, Part { id: 2, name: "nut" }, Part { id: 3, name: "washer" }])
+    expect(try await connection.queryFirst(Part.self, Statement("SELECT id, name FROM parts")) == Part { id: 1, name: "bolt" })
+    expect(try await connection.query(Part.self, Statement("SELECT id, name FROM parts")).count == 3)
+
+    let rows = try await connection.query(Statement("SELECT id, name FROM parts"))
+    expect(rows.columns == [Column("id"), Column("name")] && rows.connection === connection)
+    var names: String[>..] = []
+    for try await row in rows {
+        names.append(try row.get(String.self, "name"))
+    }
+
+    expect(names == ["bolt", "nut", "washer"])
+    expect(rows.isClosed && rows.rowsAffected == 3 && !connection.isReading)
+    expect(try await rows.next() == none)
+
+    let again = try await connection.query("SELECT id, name FROM parts")
+    _ = try await again.next()
+    let rest = try await again.all()
+    expect(rest.count == 2 && rest[1]["name"] == .Text("washer"))
+}
+
+@test
+fn aStatementWaitsForTheRowsBeforeIt() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT id, name FROM parts")
+    expect(connection.isReading)
+    let error = await expectThrows(DataError.self) { _ = try await connection.execute("DELETE FROM parts") }
+    expect(error?.kind == .Usage)
+    expect(await connection.ping())
+    try await rows.close()
+    try await rows.close()
+    expect(!connection.isReading)
+    expect(try await connection.execute("DELETE FROM parts") == 0)
+}
+
+@test
+fn rowsLetGoOfAreClosedBeforeTheNextStatement() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    var rows: RowStream? = try await connection.query("SELECT id, name FROM parts")
+    _ = try await rows!.next()
+    rows = none
+    expect(!connection.isReading)
+    expect(try await connection.queryFirst(Int.self, "SELECT 1") == none)
+    expect(driver.log == ["connect", "SELECT id, name FROM parts", "SELECT 1"])
+}
+
+@test
+fn aFailureIsThrownAsTheDatabaseSaidIt() async throws {
+    let driver = parts()
+    driver.fail("INSERT INTO parts VALUES (1)", DataError(sqlState: .uniqueViolation, message: "duplicate key"))
+    let connection = try await connect(driver)
+    let error = await expectThrows(DataError.self) { _ = try await connection.execute("INSERT INTO parts VALUES (1)") }
+    expect(error?.kind == .Constraint && error?.sqlState == .uniqueViolation)
+    expect(connection.isOpen)
+    driver.succeed("INSERT INTO parts VALUES (1)")
+    expect(try await connection.execute("INSERT INTO parts VALUES (1)") == 0)
+}
+
+@test
+fn aFailureAfterSomeRowsClosesThem() async throws {
+    let driver = parts()
+    driver.fail("SELECT id, name FROM parts", DataError(sqlState: .divisionByZero, message: "division by zero"), afterRows: 2)
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT id, name FROM parts")
+    expect(try await rows.next() != none)
+    expect(try await rows.next() != none)
+    let error = await expectThrows(DataError.self) { _ = try await rows.next() }
+    expect(error?.kind == .Data && rows.isClosed && !connection.isReading)
+    expect(try await rows.next() == none)
+    expect(try await connection.execute("DELETE FROM parts") == 0)
+}
+
+@test
+fn aLostConnectionIsBroken() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT id, name FROM parts")
+    driver.breakConnections()
+    let lost = await expectThrows(DataError.self) { _ = try await rows.next() }
+    expect(lost?.kind == .Connection && lost!.isTransient)
+    expect(connection.isBroken && !connection.isOpen)
+    let error = await expectThrows(DataError.self) { _ = try await connection.execute("SELECT 1") }
+    expect(error?.message == "the connection is broken")
+    expect(!(await connection.ping()))
+    await connection.close()
+    expect(driver.openCount == 0)
+}
+
+@test
+fn aConnectionThatStopsAnsweringIsBroken() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    driver.breakConnections()
+    expect(!(await connection.ping()))
+    expect(connection.isBroken)
+}
+
+@test
+fn aClosedConnectionRunsNothing() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    let rows = try await connection.query("SELECT id, name FROM parts")
+    await connection.close()
+    await connection.close()
+    expect(!connection.isOpen && !connection.isReading)
+    let error = await expectThrows(DataError.self) { _ = try await connection.query("SELECT 1") }
+    expect(error?.kind == .Closed)
+    expect(await expectThrows(DataError.self) { _ = try await rows.next() }?.kind == .Closed)
+    expect(await expectThrows(DataError.self) { _ = try await connection.begin() }?.kind == .Closed)
+    expect(!(await connection.ping()))
+    expect(driver.log.last == "close" && driver.openCount == 0)
+}
+
+@test
+fn aConnectionLetGoOfIsClosedByItsDriver() async throws {
+    let driver = parts()
+    var connection: Connection? = try await connect(driver)
+    expect(driver.openCount == 1 && driver.connectCount == 1)
+    connection = none
+    expect(driver.openCount == 0)
+}
+
+@test
+fn connectingCanFail() async throws {
+    let driver = TestDriver()
+    driver.failConnecting(DataError(sqlState: .invalidAuthorization, message: "password authentication failed"))
+    let error = await expectThrows(DataError.self) { _ = try await connect(driver) }
+    expect(error?.kind == .Connection && driver.connectCount == 0)
+    driver.failConnecting(none)
+    expect(try await connect(driver).isOpen)
+}
+
+@test
+fn aPreparedStatementRunsAgainWithOtherValues() async throws {
+    let driver = parts()
+    driver.on("SELECT id, name FROM parts WHERE id = $1", columns: ["id", "name"], rows: [[.Int(1), .Text("bolt")]])
+    let connection = try await connect(driver)
+    let update = try await connection.prepare("UPDATE parts SET name = $1 WHERE id = $2")
+    expect(update.sql == "UPDATE parts SET name = $1 WHERE id = $2" && update.connection === connection && update.isOpen)
+    expect(try await update.execute([.Text("a"), .Int(1)]) == 1)
+    expect(try await update.execute(named: [Parameter("name", .Text("b"))]) == 1)
+    let select = try await connection.prepare("SELECT id, name FROM parts WHERE id = $1")
+    let rows = try await select.query([.Int(1)])
+    expect(try await rows.decode(Part.self) == [Part { id: 1, name: "bolt" }])
+    let empty = try await select.query()
+    try await empty.close()
+    await update.close()
+    await update.close()
+    expect(!update.isOpen)
+    expect(await expectThrows(DataError.self) { _ = try await update.execute() }?.kind == .Closed)
+    expect(driver.statements[1].parameters == [Parameter("name", .Text("b"))])
+    expect(driver.log.last == "unprepare UPDATE parts SET name = $1 WHERE id = $2")
+    await connection.close()
+    await select.close()
+    expect(driver.log.last == "close")
+}
+
+@test
+fn aBatchRunsEachStatementInTurn() async throws {
+    let driver = parts()
+    let connection = try await connect(driver)
+    let counts = try await connection.executeBatch([
+        Statement("UPDATE parts SET name = $1 WHERE id = $2", [.Text("a"), .Int(1)]),
+        Statement("SELECT id, name FROM parts"),
+        Statement("DELETE FROM parts"),
+    ])
+    expect(counts == [1, 3, 0])
+    expect(driver.log == ["connect", "UPDATE parts SET name = $1 WHERE id = $2", "SELECT id, name FROM parts", "DELETE FROM parts"])
+}
+
+@test
+fn aDriverOfStandardSqlGetsSavepointsAndBatchesFromTheDefaults() async throws {
+    let driver = PlainDriver()
+    let connection = try await Connection.open(driver, ConnectionString())
+    expect(connection.driverName == "plain" && connection.serverVersion == "plain 1")
+    try await connection.transaction { transaction in
+        try await transaction.savepoint("a")
+        try await transaction.rollback(toSavepoint: "a")
+        try await transaction.release(savepoint: "a")
+        expect(try await connection.executeBatch([Statement("ONE"), Statement("TWO")]) == [1, 1])
+    }
+
+    expect(driver.written == ["BEGIN", "SAVEPOINT a", "ROLLBACK TO SAVEPOINT a", "RELEASE SAVEPOINT a", "ONE", "TWO", "COMMIT"])
+    expect(await expectThrows(DataError.self) { _ = try await connection.prepare("SELECT 1") }?.kind == .Other)
+    expect(await expectThrows(DataError.self) { _ = try await connection.execute("FAIL") }?.kind == .Syntax)
+    expect(await connection.ping())
+
+    let link = try await driver.connect(ConnectionString())
+    expect(await expectThrows(DataError.self) { try await link.prepareTransaction("x") }?.kind == .Usage)
+    expect(await expectThrows(DataError.self) { try await link.commitPrepared("x") }?.kind == .Usage)
+    expect(await expectThrows(DataError.self) { try await link.rollbackPrepared("x") }?.kind == .Usage)
+}

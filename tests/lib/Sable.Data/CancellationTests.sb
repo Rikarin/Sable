@@ -1,0 +1,145 @@
+module CancellationTests
+
+// Cancellation (Sable.Data): a task cancelled before its statement runs,
+// while it runs (the driver asked to stop it), while it waits for a pooled
+// connection, and in a transaction, which rolls back. A held statement
+// tells the test it is waiting (TestDriver.reached), so no test sleeps for
+// an order.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+
+let slow = "SELECT pg_sleep(10)"
+
+// What the work came to: "ok", "cancelled", or the error it threw.
+fn outcome(_ body: async () throws -> Void) async -> String {
+    do {
+        try await body()
+        return "ok"
+    } catch is CancellationError {
+        return "cancelled"
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn aStatementRunningIsStoppedByTheDatabase() async throws {
+    let driver = TestDriver()
+    driver.hold(slow)
+    let pool = DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
+    let running = Task.spawn { await outcome { _ = try await pool.execute(slow) } }
+    await driver.reached(slow)
+    running.cancel()
+    expect(await running.value == "cancelled")
+    expect(driver.cancelCount == 1 && driver.log == ["connect", slow, "cancel"])
+
+    // The connection goes on, and is lent again.
+    expect(pool.idleCount == 1)
+    driver.release(slow)
+    expect(try await pool.execute(slow) == 0)
+    expect(driver.connectCount == 1)
+}
+
+@test
+fn aStatementReleasedRunsToItsEnd() async throws {
+    let driver = TestDriver()
+    driver.hold(slow)
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let running = Task.spawn { await outcome { _ = try await pool.execute(slow) } }
+    await driver.reached(slow)
+    driver.release(slow)
+    expect(await running.value == "ok" && driver.cancelCount == 0)
+}
+
+@test
+fn aTaskCancelledBeforeItsStatementRunsNothing() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        await outcome {
+            _ = await gate.value()
+            _ = try await Connection.open(driver, ConnectionString()).execute("DELETE FROM parts")
+        }
+    }
+
+    task.cancel()
+    _ = gate.succeed(true)
+    expect(await task.value == "cancelled")
+    expect(!driver.log.contains("DELETE FROM parts"))
+    expect(connection.isOpen)
+}
+
+@test
+fn aCancelledTransactionRollsBack() async throws {
+    let driver = TestDriver()
+    driver.hold(slow)
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let running = Task.spawn {
+        await outcome {
+            _ = try await pool.transaction { transaction in try await transaction.connection.execute(slow) }
+        }
+    }
+    await driver.reached(slow)
+    running.cancel()
+    expect(await running.value == "cancelled")
+    expect(driver.log == ["connect", "begin", slow, "cancel", "rollback"])
+    expect(pool.idleCount == 1)
+}
+
+@test
+fn aWaitForAConnectionIsCancelled() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
+    let held = try await pool.open()
+    let waiting = Task.spawn { await outcome { _ = try await pool.execute("SELECT 1") } }
+    await Task.settle()
+    expect(pool.waitingCount == 1)
+    waiting.cancel()
+    expect(await waiting.value == "cancelled")
+    expect(pool.waitingCount == 0 && !driver.log.contains("SELECT 1"))
+    _ = held.value
+}
+
+@test
+fn readingRowsIsCancelled() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let gate = Promise<Bool, Never>()
+    let task = Task.spawn {
+        await outcome {
+            let connection = try await Connection.open(driver, ConnectionString())
+            let rows = try await connection.query("SELECT n FROM numbers")
+            _ = try await rows.next()
+            _ = await gate.value()
+            defer {
+                expect(rows.isClosed && !connection.isReading)
+            }
+
+            _ = try await rows.next()
+        }
+    }
+
+    await Task.settle()
+    task.cancel()
+    _ = gate.succeed(true)
+    expect(await task.value == "cancelled")
+}
+
+@test
+fn aDrainIsCancelled() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: ConnectionString())
+    let held = try await pool.open()
+    let draining = Task.spawn { await outcome { try await pool.drain() } }
+    await Task.settle()
+    draining.cancel()
+    expect(await draining.value == "cancelled")
+    expect(pool.isClosed)
+    _ = held.value
+}

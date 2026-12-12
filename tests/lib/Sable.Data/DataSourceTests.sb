@@ -1,0 +1,185 @@
+module DataSourceTests
+
+// DataSource and PoolOptions (Sable.Data), against the TestDriver: the
+// pool's limit, idle timeout, lifetime, validation and drain, and what comes
+// back that it lets go of. Time is a TestClock's, and what tasks do is
+// waited for with Task.settle(), so nothing depends on the machine's speed.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import Sable.Concurrency
+import Sable.Data
+import Sable.Testing
+import Sable.Time
+
+fn source(_ driver: TestDriver, _ options: PoolOptions, clock: TestClock<Instant> = TestClock()) -> DataSource {
+    return DataSource(driver: driver, connectionString: ConnectionString(), options: options, clock: clock)
+}
+
+@test
+fn atMostSoManyConnectionsAreLentAndTheRestWait() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions(maximumCount: 2))
+    expect(pool.options.maximumCount == 2 && pool.driver.name == "test" && pool.connectionString.count == 0)
+    var first: AsyncLease<Connection>? = try await pool.open()
+    let second = try await pool.open()
+    expect(pool.count == 2 && pool.idleCount == 0)
+    let waiting = Task.spawn { try! await pool.execute("SELECT 1") }
+    await Task.settle()
+    expect(pool.waitingCount == 1)
+    first = none
+    expect(await waiting.value == 0)
+    expect(pool.waitingCount == 0 && driver.connectCount == 2 && pool.idleCount == 1)
+    _ = second.value
+}
+
+@test
+fn aConnectionIdleTooLongIsClosed() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let pool = source(driver, PoolOptions(maximumCount: 4, idleTimeout: Duration.minutes(5)), clock: clock)
+    _ = try await pool.execute("SELECT 1")
+    await clock.advance(by: Duration.minutes(4))
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.connectCount == 1)
+    await clock.advance(by: Duration.minutes(6))
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.connectCount == 2 && driver.openCount == 1)
+}
+
+@test
+fn aConnectionOlderThanItsLifetimeIsClosed() async throws {
+    let driver = TestDriver()
+    let clock = TestClock()
+    let pool = source(driver, PoolOptions(maximumCount: 4, idleTimeout: none, maximumLifetime: Duration.seconds(60)), clock: clock)
+    var lease: AsyncLease<Connection>? = try await pool.open()
+    await clock.advance(by: Duration.seconds(61))
+    lease = none
+    expect(pool.count == 0 && driver.openCount == 0)
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.connectCount == 2)
+}
+
+@test
+fn drainingWaitsForEveryConnectionToComeBack() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions(maximumCount: 2))
+    _ = try await pool.execute("SELECT 1")
+    var lease: AsyncLease<Connection>? = try await pool.open()
+    _ = try await pool.execute("SELECT 2")
+    let draining = Task.spawn { try! await pool.drain() }
+    await Task.settle()
+    expect(pool.isClosed && pool.count == 1 && driver.openCount == 1)
+    lease = none
+    await draining.value
+    expect(pool.count == 0 && driver.openCount == 0)
+    await expectThrows(PoolClosedError()) { _ = try await pool.open() }
+}
+
+@test
+fn closingLetsTheIdleGo() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    _ = try await pool.execute("SELECT 1")
+    pool.close()
+    expect(pool.isClosed && pool.count == 0 && driver.openCount == 0)
+}
+
+@test
+fn clearingClosesTheIdle() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    _ = try await pool.execute("SELECT 1")
+    pool.clear()
+    expect(pool.count == 0 && driver.openCount == 0 && !pool.isClosed)
+    _ = try await pool.execute("SELECT 1")
+    expect(driver.connectCount == 2)
+}
+
+@test
+fn aBrokenConnectionIsNotLentAgain() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    let error = await expectThrows(DataError.self) {
+        _ = try await pool.withConnection { connection in
+            driver.breakConnections()
+            return try await connection.execute("SELECT 1")
+        }
+    }
+
+    expect(error?.kind == .Connection && pool.count == 0)
+    expect(try await pool.execute("SELECT 1") == 0)
+    expect(driver.connectCount == 2)
+}
+
+@test
+fn aConnectionThatComesBackInATransactionIsNotLentAgain() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    var kept: DataTransaction? = none
+    try await pool.withConnection { connection in
+        kept = try await connection.begin()
+    }
+
+    expect(pool.count == 0 && kept!.isActive)
+    try await kept!.rollback()
+    kept = none
+    expect(driver.openCount == 0)
+}
+
+@test
+fn rowsLetGoOfAreClosedBeforeTheConnectionIsLentAgain() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    let pool = source(driver, PoolOptions(maximumCount: 1))
+    try await pool.withConnection { connection in
+        let rows = try await connection.query("SELECT n FROM numbers")
+        _ = try await rows.next()
+    }
+
+    expect(pool.idleCount == 1)
+    expect(try await pool.query(Int.self, "SELECT n FROM numbers") == [1, 2])
+    expect(driver.connectCount == 1)
+}
+
+@test
+fn aConnectionIsPingedBeforeItIsLentWhereAskedTo() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions(validatesOnRent: true))
+    _ = try await pool.execute("SELECT 1")
+    _ = try await pool.execute("SELECT 2")
+    driver.breakConnections()
+    _ = try await pool.execute("SELECT 3")
+    expect(driver.log == ["connect", "SELECT 1", "ping", "SELECT 2", "ping", "connect", "SELECT 3"])
+}
+
+@test
+fn aConnectionThatCannotBeOpenedGivesItsRoomBack() async throws {
+    let driver = TestDriver()
+    driver.failConnecting(DataError(sqlState: .connectionException, message: "refused"))
+    let pool = source(driver, PoolOptions(maximumCount: 1))
+    let error = await expectThrows(DataError.self) { _ = try await pool.execute("SELECT 1") }
+    expect(error?.kind == .Connection && pool.count == 0)
+    driver.failConnecting(none)
+    expect(try await pool.execute("SELECT 1") == 0)
+}
+
+@test
+fn aTransactionIsRunOnAConnectionLentForIt() async throws {
+    let driver = TestDriver()
+    let pool = source(driver, PoolOptions())
+    let made = try await pool.transaction(TransactionOptions(isolation: .Serializable)) { transaction in
+        try await transaction.connection.execute("UPDATE stock SET count = 0")
+    }
+
+    expect(made == 0 && pool.idleCount == 1)
+    expect(driver.log == ["connect", "begin serializable", "UPDATE stock SET count = 0", "commit"])
+}
+
+@test
+fn aDataSourceOnTheMonotonicClock() async throws {
+    let driver = TestDriver()
+    let pool = DataSource(driver: driver, connectionString: try ConnectionString.parse("Host=db"))
+    expect(try await pool.execute("SELECT 1") == 0)
+    expect(pool.connectionString["host"] == "db" && pool.options == PoolOptions())
+}

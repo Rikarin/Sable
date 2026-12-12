@@ -1,0 +1,96 @@
+module Sable.Data
+
+import Sable.Time
+
+/// How a `DataSource` pools its connections: at most so many, each let go
+/// of once idle too long or older than its lifetime, and asked whether it
+/// still works before it is lent, where that is asked for. Npgsql's and
+/// SqlClient's defaults: a hundred, idle for five minutes, no lifetime.
+///
+/// ```sable
+/// let settings = try! ConnectionString.parse("Host=db;Max Pool Size=10;Connection Lifetime=60")
+/// let options = try! PoolOptions(settings)
+/// assert(options.maximumCount == 10)
+/// assert(options.maximumLifetime == Duration.seconds(60))
+/// assert(options.idleTimeout == Duration.minutes(5))
+/// ```
+@derive(Equatable, Debug)
+public struct PoolOptions: Sendable {
+    /// The most connections at once, lent, idle and being opened.
+    public var maximumCount: Int
+
+    /// How long a connection may stay idle before it is closed; none for
+    /// ever.
+    public var idleTimeout: Duration?
+
+    /// How long after it was opened a connection is closed, as it comes
+    /// back or is found idle; none for ever. What lets a pool follow a
+    /// database's failover or a load balancer's changes.
+    public var maximumLifetime: Duration?
+
+    /// Whether a connection is pinged before it is lent, and another
+    /// opened in its place if it does not answer.
+    public var validatesOnRent: Bool
+
+    public init(maximumCount: Int = 100, idleTimeout: Duration? = Duration.minutes(5), maximumLifetime: Duration? = none, validatesOnRent: Bool = false) {
+        self.maximumCount = maximumCount
+        self.idleTimeout = idleTimeout
+        self.maximumLifetime = maximumLifetime
+        self.validatesOnRent = validatesOnRent
+    }
+
+    /// The options a connection string's ADO.NET keys give, the rest the
+    /// defaults: `Maximum Pool Size` (or `Max Pool Size`),
+    /// `Connection Idle Lifetime` and `Connection Lifetime` (or
+    /// `Load Balance Timeout`) in seconds, 0 for none, and
+    /// `Validate Connection`. A value that is not a number, or a Bool, is a
+    /// `DataError` of kind `.Usage`.
+    public init(_ settings: ConnectionString) throws {
+        self.init()
+        if let text = settings.first(of: ["Maximum Pool Size", "Max Pool Size"]) {
+            let count = try whole(text, "Maximum Pool Size")
+            if count < 1 {
+                throw DataError(.Usage, "a pool of at most \(count) connections")
+            }
+
+            maximumCount = count
+        }
+
+        if let text = settings["Connection Idle Lifetime"] {
+            idleTimeout = try seconds(text, "Connection Idle Lifetime")
+        }
+
+        if let text = settings.first(of: ["Connection Lifetime", "Load Balance Timeout"]) {
+            maximumLifetime = try seconds(text, "Connection Lifetime")
+        }
+
+        if let text = settings["Validate Connection"] {
+            let lower = text.lowercased()
+            if lower == "true" || lower == "yes" {
+                validatesOnRent = true
+            } else if lower == "false" || lower == "no" {
+                validatesOnRent = false
+            } else {
+                throw DataError(.Usage, "Validate Connection is true or false, not '\(text)'")
+            }
+        }
+    }
+}
+
+fn whole(_ text: String, _ key: String) throws -> Int {
+    guard let value = try? Int.parse(text.trimmed()) else {
+        throw DataError(.Usage, "\(key) is a whole number, not '\(text)'")
+    }
+
+    return value
+}
+
+// Seconds, or none for 0.
+fn seconds(_ text: String, _ key: String) throws -> Duration? {
+    let count = try whole(text, key)
+    if count < 0 {
+        throw DataError(.Usage, "\(key) of \(count) seconds")
+    }
+
+    return count == 0 ? none : Duration.seconds(count)
+}

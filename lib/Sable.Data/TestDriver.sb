@@ -1,0 +1,544 @@
+module Sable.Data
+
+import Sable.Concurrency
+
+/// A driver in memory, for tests: what code written against `Sable.Data`
+/// is tested with, with no database. It is scripted, not a database: a
+/// statement whose SQL `on` was given answers with those columns, rows and
+/// count; one `fail` was given throws that error (at once, or after so
+/// many rows); one `hold` was given waits until `release`, or until it is
+/// cancelled, which throws as a database does (57014); one with no script
+/// changes nothing and gives no rows. Everything its connections do is
+/// written to `log`, in order — `connect`, each statement's SQL, `begin`
+/// with its isolation level and `read only`, `commit`, `rollback`,
+/// `savepoint name`, `rollback to name`, `release name`,
+/// `prepare transaction id`, `commit prepared id`, `rollback prepared id`,
+/// `prepare SQL`, `run SQL`, `unprepare SQL`, `cancel`, `ping`, `close` —
+/// and the statements run, with their parameters, to `statements`.
+/// `failConnecting` makes connecting fail, `fail("PREPARE TRANSACTION", …)`
+/// makes phase one of a two-phase commit fail, and `breakConnections`
+/// loses every connection open, as a database that went away.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// driver.on("SELECT name FROM parts WHERE id = $1", columns: ["name"], rows: [[.Text("bolt")]])
+/// driver.fail("DELETE FROM parts", DataError(sqlState: .foreignKeyViolation, message: "still named"))
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// assert(try! await connection.queryFirst(String.self, "SELECT name FROM parts WHERE id = $1", [.Int(7)]) == "bolt")
+/// do {
+///     _ = try await connection.execute("DELETE FROM parts")
+/// } catch let error as DataError {
+///     assert(error.kind == .Constraint)
+/// } catch {
+///     assert(false)
+/// }
+/// assert(driver.statements[0].parameters[0].value == .Int(7))
+/// ```
+@immutable
+public final class TestDriver: DataDriver {
+    /// What it is registered as.
+    public let name: String
+
+    /// What its connections say the database's version is.
+    public let version: String
+
+    let state: Mutex<TestDriverState>
+
+    public init(name: String = "test", version: String = "1.0") {
+        self.name = name
+        self.version = version
+        state = Mutex(TestDriverState())
+    }
+
+    // ---- The script ----------------------------------------------------------
+
+    /// Statements of the SQL give these rows of these columns, and say they
+    /// changed so many rows; in place of what it was given before.
+    public fn on(_ sql: String, columns: String[>..] = [], rows: DataValue[>..][>..] = [], affected: Int = 0) {
+        var shape: Column[>..] = []
+        for column in columns {
+            shape.append(Column(column))
+        }
+
+        for row in rows {
+            precondition(row.count == shape.count, "a row of \(row.count) values for \(shape.count) columns")
+        }
+
+        let script = TestScript { sql: sql, columns: shape, rows: rows, affected: affected }
+        state.withLock { (state: inout TestDriverState) in
+            state.scripts = state.scripts.filter { $0.sql != sql }
+            state.scripts.append(script)
+        }
+    }
+
+    /// Statements of the SQL throw the error: at once, or, where it gives
+    /// rows, after so many of them are read.
+    public fn fail(_ sql: String, _ error: DataError, afterRows: Int = 0) {
+        let failure = TestFailure { sql: sql, error: error, afterRows: afterRows }
+        state.withLock { (state: inout TestDriverState) in
+            state.failures = state.failures.filter { $0.sql != sql }
+            state.failures.append(failure)
+        }
+    }
+
+    /// Statements of the SQL no longer fail.
+    public fn succeed(_ sql: String) {
+        state.withLock { (state: inout TestDriverState) in
+            state.failures = state.failures.filter { $0.sql != sql }
+        }
+    }
+
+    /// Statements of the SQL wait, once they are run, until `release`
+    /// lets them go on, or they are cancelled.
+    public fn hold(_ sql: String) {
+        let hold = TestHold(sql)
+        state.withLock { (state: inout TestDriverState) in
+            state.holds.append(hold)
+        }
+    }
+
+    /// Waits until a statement of the SQL `hold` was given waits: what a
+    /// test cancels it, or releases it, after.
+    public fn reached(_ sql: String) async {
+        let found = state.withLock { (state: inout TestDriverState) -> TestHold? in
+            for hold in state.holds {
+                if hold.sql == sql {
+                    return hold
+                }
+            }
+
+            return none
+        }
+
+        precondition(found != none, "no statement '\(sql)' is held")
+        _ = await found!.reached.value()
+    }
+
+    /// Statements of the SQL waiting go on, and those to come do not wait.
+    public fn release(_ sql: String) {
+        let released = state.withLock { (state: inout TestDriverState) -> TestHold[>..] in
+            let held = state.holds.filter { $0.sql == sql }
+            state.holds = state.holds.filter { $0.sql != sql }
+            return held
+        }
+
+        for hold in released {
+            hold.open(true)
+        }
+    }
+
+    /// Connecting throws the error, until it is set to none.
+    public fn failConnecting(_ error: DataError?) {
+        state.withLock { (state: inout TestDriverState) in
+            state.connectError = error
+        }
+    }
+
+    /// Every connection open now is lost: what it is asked next throws a
+    /// `DataError` of kind `.Connection`, and its ping is false.
+    public fn breakConnections() {
+        state.withLock { (state: inout TestDriverState) in
+            state.lostThrough = state.connects
+        }
+    }
+
+    // ---- What happened -------------------------------------------------------
+
+    /// What its connections did, in order.
+    public var log: String[>..] => state.withLock { $0.log }
+
+    /// The statements its connections ran, with their parameters, in order.
+    public var statements: Statement[>..] => state.withLock { $0.statements }
+
+    /// How many connections it opened.
+    public var connectCount: Int => state.withLock { $0.connects }
+
+    /// How many of them are open: neither closed nor let go of.
+    public var openCount: Int => state.withLock { $0.openNow }
+
+    /// How many times a connection was asked to cancel its statement.
+    public var cancelCount: Int => state.withLock { $0.cancels }
+
+    /// The log and the statements forgotten.
+    public fn clearLog() {
+        state.withLock { (state: inout TestDriverState) in
+            state.log = []
+            state.statements = []
+        }
+    }
+
+    // ---- The driver ----------------------------------------------------------
+
+    public async fn connect(_ settings: ConnectionString) throws -> any DriverConnection {
+        let id = try state.withLock { (state: inout TestDriverState) throws -> Int in
+            state.log.append("connect")
+            if let error = state.connectError {
+                throw error
+            }
+
+            state.connects += 1
+            state.openNow += 1
+            return state.connects
+        }
+
+        return TestConnection(self, id)
+    }
+
+    fn write(_ entry: String) {
+        state.withLock { (state: inout TestDriverState) in
+            state.log.append(entry)
+        }
+    }
+
+    // The error `fail` gave the SQL, if any.
+    fn failure(of sql: String) -> DataError? {
+        return state.withLock { (state: inout TestDriverState) -> DataError? in
+            for each in state.failures {
+                if each.sql == sql {
+                    return each.error
+                }
+            }
+
+            return none
+        }
+    }
+
+    fn isLost(_ id: Int) -> Bool {
+        return state.withLock { $0.lostThrough >= id }
+    }
+
+    fn closed() {
+        state.withLock { (state: inout TestDriverState) in
+            state.openNow -= 1
+        }
+    }
+
+    // A statement of the SQL run: written down, held where it is to be,
+    // then its failure or its script.
+    fn run(_ connection: TestConnection, _ sql: String, _ parameters: Parameter[>..], logged entry: String) async throws -> any DriverResult {
+        let hold = state.withLock { (state: inout TestDriverState) -> TestHold? in
+            state.log.append(entry)
+            state.statements.append(Statement(sql, named: parameters))
+            for hold in state.holds {
+                if hold.sql == sql {
+                    return hold
+                }
+            }
+
+            return none
+        }
+
+        if let hold = hold {
+            let gate = Promise<Bool, Never>()
+            connection.pending.withLock { $0 = gate }
+            hold.wait(gate)
+            if Task.isCancelled {
+                _ = gate.succeed(false)
+            }
+
+            let goOn = await gate.value()
+            connection.pending.withLock { $0 = none }
+            if !goOn {
+                throw DataError(sqlState: .queryCanceled, message: "canceling statement due to user request")
+            }
+        }
+
+        let (script, failure) = state.withLock { (state: inout TestDriverState) -> (TestScript?, TestFailure?) in
+            var script: TestScript? = none
+            var failure: TestFailure? = none
+            for each in state.scripts {
+                if each.sql == sql {
+                    script = each
+                }
+            }
+
+            for each in state.failures {
+                if each.sql == sql {
+                    failure = each
+                }
+            }
+
+            return (script, failure)
+        }
+
+        if let failure = failure {
+            if failure.afterRows == 0 || script == none {
+                throw failure.error
+            }
+        }
+
+        if let script = script {
+            return TestResult(connection, script, failure)
+        }
+
+        return TestResult(connection, TestScript { sql: sql, columns: [], rows: [], affected: 0 }, none)
+    }
+}
+
+struct TestScript {
+    let sql: String
+    let columns: Column[>..]
+    let rows: DataValue[>..][>..]
+    let affected: Int
+}
+
+struct TestFailure {
+    let sql: String
+    let error: DataError
+    let afterRows: Int
+}
+
+// A statement to hold: the gates of those waiting, and whether one has.
+@immutable
+final class TestHold {
+    let sql: String
+    let reached: Promise<Bool, Never>
+    let gates: Mutex<Promise<Bool, Never>[>..]>
+
+    init(_ sql: String) {
+        self.sql = sql
+        reached = Promise()
+        gates = Mutex([])
+    }
+
+    fn wait(_ gate: Promise<Bool, Never>) {
+        gates.withLock { $0.append(gate) }
+        _ = reached.succeed(true)
+    }
+
+    fn open(_ goOn: Bool) {
+        let all = gates.withLock { (gates: inout Promise<Bool, Never>[>..]) in
+            let all = gates
+            gates = []
+            return all
+        }
+
+        for gate in all {
+            _ = gate.succeed(goOn)
+        }
+    }
+}
+
+struct TestDriverState {
+    var scripts: TestScript[>..] = []
+    var failures: TestFailure[>..] = []
+    var holds: TestHold[>..] = []
+    var connectError: DataError? = none
+    var log: String[>..] = []
+    var statements: Statement[>..] = []
+    var connects: Int = 0
+    var openNow: Int = 0
+    var cancels: Int = 0
+    var lostThrough: Int = 0
+
+    init() { }
+}
+
+// A connection of a TestDriver: what it does written to the driver's log.
+@immutable
+final class TestConnection: DriverConnection {
+    let driver: TestDriver
+    let id: Int
+    let isClosed: Atomic<Bool>
+    let inTransaction: Atomic<Bool>
+
+    // The gate of the statement waiting, which cancel() shuts.
+    let pending: Mutex<Promise<Bool, Never>?>
+
+    init(_ driver: TestDriver, _ id: Int) {
+        self.driver = driver
+        self.id = id
+        isClosed = Atomic(false)
+        inTransaction = Atomic(false)
+        pending = Mutex(none)
+    }
+
+    deinit {
+        if !isClosed.load() {
+            driver.closed()
+        }
+    }
+
+    var serverVersion: String => driver.version
+
+    // Throws unless it can be asked anything.
+    fn check() throws {
+        if isClosed.load() {
+            throw DataError(.Closed, "the connection is closed")
+        }
+
+        if driver.isLost(id) {
+            throw DataError(sqlState: .connectionFailure, message: "the connection was lost")
+        }
+    }
+
+    fn checkTransaction(_ open: Bool) throws {
+        try check()
+        if inTransaction.load() != open {
+            let reason = open ? "there is no transaction in progress" : "there is already a transaction in progress"
+            throw DataError(sqlState: SqlState("25000"), message: reason)
+        }
+    }
+
+    async fn execute(_ statement: Statement) throws -> any DriverResult {
+        try check()
+        return try await driver.run(self, statement.sql, statement.parameters, logged: statement.sql)
+    }
+
+    async fn prepare(_ sql: String) throws -> any DriverStatement {
+        try check()
+        driver.write("prepare " + sql)
+        return TestPrepared(self, sql)
+    }
+
+    async fn begin(_ options: TransactionOptions) throws {
+        try checkTransaction(false)
+        var entry = "begin"
+        if let level = options.isolation {
+            entry = entry + " " + level.description()
+        }
+
+        if options.readOnly {
+            entry = entry + " read only"
+        }
+
+        driver.write(entry)
+        inTransaction.store(true)
+    }
+
+    async fn prepareTransaction(_ id: String) throws {
+        try checkTransaction(true)
+        if let error = driver.failure(of: "PREPARE TRANSACTION") {
+            throw error
+        }
+
+        driver.write("prepare transaction " + id)
+        inTransaction.store(false)
+    }
+
+    async fn commitPrepared(_ id: String) throws {
+        try check()
+        driver.write("commit prepared " + id)
+    }
+
+    async fn rollbackPrepared(_ id: String) throws {
+        try check()
+        driver.write("rollback prepared " + id)
+    }
+
+    async fn commit() throws {
+        try checkTransaction(true)
+        driver.write("commit")
+        inTransaction.store(false)
+    }
+
+    async fn rollback() throws {
+        try checkTransaction(true)
+        driver.write("rollback")
+        inTransaction.store(false)
+    }
+
+    async fn savepoint(_ name: String) throws {
+        try checkTransaction(true)
+        driver.write("savepoint " + name)
+    }
+
+    async fn rollback(toSavepoint name: String) throws {
+        try checkTransaction(true)
+        driver.write("rollback to " + name)
+    }
+
+    async fn release(savepoint name: String) throws {
+        try checkTransaction(true)
+        driver.write("release " + name)
+    }
+
+    fn cancel() {
+        let gate = pending.withLock { $0 }
+        driver.state.withLock { (state: inout TestDriverState) in
+            state.log.append("cancel")
+            state.cancels += 1
+        }
+
+        if let gate = gate {
+            _ = gate.succeed(false)
+        }
+    }
+
+    async fn ping() -> Bool {
+        driver.write("ping")
+        return !isClosed.load() && !driver.isLost(id)
+    }
+
+    async fn close() {
+        if isClosed.load() {
+            return
+        }
+
+        isClosed.store(true)
+        inTransaction.store(false)
+        driver.write("close")
+        driver.closed()
+    }
+}
+
+// A statement a TestConnection prepared: run as the driver's script says.
+@immutable
+final class TestPrepared: DriverStatement {
+    let connection: TestConnection
+    let sql: String
+
+    init(_ connection: TestConnection, _ sql: String) {
+        self.connection = connection
+        self.sql = sql
+    }
+
+    async fn execute(_ parameters: Parameter[>..]) throws -> any DriverResult {
+        try connection.check()
+        return try await connection.driver.run(connection, sql, parameters, logged: "run " + sql)
+    }
+
+    async fn close() {
+        connection.driver.write("unprepare " + sql)
+    }
+}
+
+// The rows of a script, given one at a time; the failure's error after so
+// many, where it has one.
+final class TestResult: DriverResult {
+    let connection: TestConnection
+    let script: TestScript
+    let failure: TestFailure?
+    var read: Int = 0
+
+    init(_ connection: TestConnection, _ script: TestScript, _ failure: TestFailure?) {
+        self.connection = connection
+        self.script = script
+        self.failure = failure
+    }
+
+    var columns: Column[>..] => script.columns
+
+    var rowsAffected: Int => script.affected
+
+    async fn next() throws -> DataValue[>..]? {
+        try connection.check()
+        if let failure = failure {
+            if read == failure.afterRows {
+                throw failure.error
+            }
+        }
+
+        if read == script.rows.count {
+            return none
+        }
+
+        read += 1
+        return script.rows[read - 1]
+    }
+
+    async fn close() throws {
+        try connection.check()
+        read = script.rows.count
+    }
+}

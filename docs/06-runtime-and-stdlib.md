@@ -1503,7 +1503,8 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     by hand with a clock of its own. Not yet: GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
-                    dictionaries, Duration, UtcDateTime and JsonValue;
+                    dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
+                    LocalDateTime, Decimal and JsonValue;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
@@ -1698,6 +1699,20 @@ Sable.Transactions  Transaction (the ambient one a task-local, scope with
                     commit: prepare, commit, rollback, inDoubt,
                     commitSinglePhase; Volatile and Durable), UnitOfWork
                     (below)
+Sable.Data          the database provider interface (ADO.NET's
+                    System.Data.Common, Go's database/sql): DataDriver and
+                    DriverConnection, DriverResult, DriverStatement (what a
+                    driver implements); DataDrivers (by name); Connection
+                    (execute, query as a RowStream or as Serializable
+                    types, queryFirst, executeBatch, prepare,
+                    begin/transaction, cancellation), DataTransaction
+                    (savepoints, withSavepoint; enlisted in an ambient
+                    Transaction, one phase or two), PreparedStatement,
+                    Statement and Parameter (by place or by name),
+                    DataValue, Row and RowDecoder, Column, DataError with
+                    SqlState and DataErrorKind, ConnectionString,
+                    TransactionOptions; DataSource (pooled on AsyncPool,
+                    PoolOptions); TestDriver, scripted, in memory (below)
 Sable.Process       Command (arguments, environment, directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity; spawn, output, status), Child (piped
@@ -3917,6 +3932,125 @@ that commits across every resource enlisted in it, or across none.
   the outcome recovers on its own. Where several services must agree, the
   outbox pattern stands in: the message is written in the database's
   transaction, to a table that a relay sends from after it commits.
+
+### Data
+
+`Sable.Data` (#117) is the interface every database driver is written
+against, as `System.Data.Common` is .NET's and `database/sql` Go's; the
+drivers themselves (SQLite, PostgreSQL, MySQL, SQL Server: #610) and the
+query layer (#118) are `sable-db`'s, outside the standard library.
+
+- **Two sides, as Go splits them.** A driver implements four small
+  protocols: `DataDriver` (opens connections from a `ConnectionString`),
+  `DriverConnection` (runs a `Statement`, prepares, begins, commits and
+  rolls back, savepoints, two-phase commit, `cancel()`, `ping()`,
+  `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
+  time, then the count changed) and `DriverStatement` (a prepared one).
+  A program uses the library's classes over them, `Connection`,
+  `DataTransaction`, `PreparedStatement`, `RowStream` and `DataSource`,
+  which keep the state each driver would otherwise keep again: whether
+  rows or a transaction are open, savepoints, what was let go of,
+  cancellation, enlistment and pooling. ADO.NET's abstract classes put
+  that state in every provider, and its rules (one open reader, a
+  transaction passed to each command) are each provider's to enforce; here
+  they are enforced once. Savepoints and batches have defaults in
+  standard SQL that a driver may replace; two-phase commit has none.
+- **Values are a union,** `DataValue`: NULL, Bool, Int, Float, Decimal,
+  Text, Bytes, Uuid, Date, Time, DateTime (no zone), Timestamp (a
+  `UtcDateTime`) and Interval, the library's own types for SQL's. A
+  parameter is bound by place or by name (`Parameter`); the SQL and its
+  placeholders are the driver's dialect, never rewritten here.
+- **Rows are read as `Serializable` types** through `RowDecoder`, a
+  `Decoder` over a `Row`: `row.get(T.self, "name")` is ADO.NET's
+  `GetFieldValue<T>`, `row.decode(T.self)` and `connection.query(T.self,
+  sql, values)` Dapper's mapping — a struct's fields from the columns of
+  their names, matched as written, then whatever their case, then without
+  underscores (`createdAt` from `created_at`) — and a row of one column is
+  that column, so `queryFirst(Int.self, "SELECT count(*) …")` is
+  `ExecuteScalar`. No reflection, no attributes of the module's own: what
+  `@derive(Serializable)` writes is what reads a row. Date, TimeOfDay,
+  LocalDateTime and Decimal became `Serializable` for it (Sable.Serialize).
+- **Rows stream.** `query` gives a `RowStream`, an `AsyncSequence` of
+  rows read off the wire as they come; while one is open the connection
+  runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
+  let go of before their end are closed, and a transaction let go of while
+  open rolled back, before the connection's next statement; a pool drops a
+  connection that comes back with either still open.
+- **Errors are typed.** `DataError` carries the database's `SqlState` and
+  a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
+  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014
+  `Cancelled`), and `isTransient` for what Sable.Resilience retries; one of
+  kind `Connection` leaves the connection broken. Cancelling a task throws
+  `CancellationError` and a closed `DataSource` `PoolClosedError`, as the
+  rest of Sable.Concurrency's do.
+- **Cancellation is the task's.** A statement checks for it before it
+  starts; cancelling the task while it runs calls the driver's `cancel()`
+  from the cancelling task (Npgsql's cancel request, SQLite's
+  `sqlite3_interrupt`), and the statement throws `CancellationError`. A
+  rollback runs in a cancelled task too. A command timeout is
+  `withTimeout` around the work, not a property of each command.
+- **Transactions** are begun on a connection (`begin`, or `transaction {
+  }`, which commits as its closure returns and rolls back as it throws),
+  one at a time; savepoints nest within one (`withSavepoint { }` is a
+  nested transaction). The isolation level is Sable.Transactions'
+  `IsolationLevel`, one type for both layers.
+- **Ambient transactions** (Sable.Transactions, #248): a connection that
+  runs a statement inside `Transaction.scope` begins its own transaction at
+  the scope's isolation level and enlists it, durable, once. Alone, it
+  commits in a single phase (its COMMIT; a connection lost in the commit is
+  `TransactionError.InDoubt`); with others, each prepares
+  (`prepareTransaction`, PostgreSQL's `PREPARE TRANSACTION`, MySQL's `XA
+  PREPARE`) and is then told to commit or roll back what it prepared. A
+  connection enlisted in a transaction refuses statements outside it
+  (`RequiresNew`, `Suppress`) until it ends. A `DataSource` lends the
+  connection that came back enlisted again within the same transaction, so
+  pooled work in one scope stays one connection and one phase, as .NET's
+  pools keep a transaction's connection aside.
+- **Pooling** is `DataSource` over `AsyncPool`: at most so many
+  connections, the rest waiting in turn; an idle timeout and a lifetime on
+  any clock; a ping before lending where asked (`PoolOptions`, which reads
+  ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
+  Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+- **A test driver is in the module.** `TestDriver` is scripted, in memory:
+  rows and counts for SQL, failures (at once or after so many rows, of
+  connecting, of a prepare), statements held until released or cancelled,
+  connections lost; it logs what its connections did. Code written against
+  `Sable.Data` is tested with it, with no database.
+- **The tier is core.** The library itself reaches a database without
+  naming a driver (a SQL-backed `DistributedCache`, Hosting's health
+  checks), and every driver, first-party or not, implements one interface.
+  It imports Sable.Concurrency, Sable.Serialize, Sable.Math, Sable.Time
+  and Sable.Transactions, all core.
+
+What a driver maps to each member, for the four .NET providers the
+clients repository's drivers follow:
+
+| Capability | Npgsql | Microsoft.Data.Sqlite | MySqlConnector | Microsoft.Data.SqlClient | `Sable.Data` |
+|---|---|---|---|---|---|
+| Open from a connection string | `NpgsqlConnection.Open` | `SqliteConnection.Open` | `MySqlConnection.Open` | `SqlConnection.Open` | `DataDriver.connect(_:)` |
+| Provider factory, by name | `NpgsqlFactory` | `SqliteFactory` | `MySqlConnectorFactory` | `SqlClientFactory` | `DataDrivers.register`, `named` |
+| Server version | `PostgresVersion` | `ServerVersion` | `ServerVersion` | `ServerVersion` | `serverVersion` |
+| Non-query, rows affected | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `execute(_:)` → `DriverResult.rowsAffected` |
+| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()` |
+| Column names and types | `GetName`, `GetDataTypeName` | the same | the same | the same | `DriverResult.columns` (`Column`) |
+| Positional parameters | `$1` | `?`, `?1` | `?` | (none) | `Parameter(_:)` |
+| Named parameters | `@p` (rewritten) | `@p`, `:p`, `$p` | `@p` | `@p` | `Parameter(_:_:)` |
+| Prepared statement | `Prepare` | `Prepare` (`sqlite3_prepare_v2`) | `Prepare` | `Prepare` (`sp_prepare`) | `prepare(_:)` → `DriverStatement` |
+| Batch | `NpgsqlBatch` (pipelined) | statements in turn | `MySqlBatch` | `SqlBatch` | `executeBatch(_:)` |
+| Begin, isolation, read only | `BeginTransaction(level)` | `BeginTransaction(deferred)` | `BeginTransaction(level)`, `START TRANSACTION READ ONLY` | `BeginTransaction(level)` | `begin(_:)` (`TransactionOptions`) |
+| Commit, rollback | `Commit`, `Rollback` | the same | the same | the same | `commit()`, `rollback()` |
+| Savepoints | `Save`, `Rollback(name)`, `Release` | `SAVEPOINT` | `SAVEPOINT` | `Save`, `Rollback(name)` (`SAVE TRANSACTION`) | `savepoint`, `rollback(toSavepoint:)`, `release(savepoint:)` |
+| Two-phase commit | `PREPARE TRANSACTION` | (none) | `XA PREPARE` | MSDTC (none here) | `prepareTransaction`, `commitPrepared`, `rollbackPrepared` |
+| Ambient enlistment | `Enlist=true` | (none) | `AutoEnlist` | `Enlist=true` | `Connection` enlists in `Transaction.current` |
+| Cancel a running command | `Cancel` (a cancel request) | `sqlite3_interrupt` | `KILL QUERY` | `Cancel` (attention) | `cancel()`, from the task cancelled |
+| Connection alive | `NpgsqlConnection.State` | (always) | `Ping` | (a query) | `ping()` |
+| Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
+| Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
+
+Not here, by design: a SQL dialect, a query builder or migrations (#118),
+schema metadata (`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's
+own API), notifications (`LISTEN`), and multiple result sets from one
+statement (a driver gives the first; batches are statements of their own).
 
 ### Dependency injection
 

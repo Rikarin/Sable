@@ -1,0 +1,86 @@
+module Sable.Data
+
+/// What the library and its drivers throw: ADO.NET's `DbException`,
+/// JDBC's `SQLException`. It carries the database's SQLSTATE where there
+/// was one, and a kind read from it, so code is written against the kind
+/// and not a driver's codes. A driver throws a DataError for whatever the
+/// database reports; cancelling a task throws `CancellationError`, and a
+/// closed `DataSource` throws `PoolClosedError`, as Sable.Concurrency's do.
+///
+/// ```sable
+/// let error = DataError(sqlState: .serializationFailure, message: "could not serialize access")
+/// assert(error.kind == .Conflict && error.isTransient)
+/// assert(error.description() == "40001: could not serialize access")
+/// assert(!DataError(.Usage, "a transaction is open").isTransient)
+/// ```
+@derive(Equatable, Debug)
+public struct DataError: Error {
+    /// What went wrong.
+    public var kind: DataErrorKind
+
+    /// What the database or the driver said.
+    public var message: String
+
+    /// The database's SQLSTATE, where it gave one.
+    public var sqlState: SqlState?
+
+    /// An error of the kind, with no SQLSTATE: the library's own, or a
+    /// driver's that the database did not give one for.
+    public init(_ kind: DataErrorKind, _ message: String) {
+        self.kind = kind
+        self.message = message
+        sqlState = none
+    }
+
+    /// An error the database reported with the SQLSTATE, of the kind its
+    /// class says.
+    public init(sqlState: SqlState, message: String) {
+        kind = kindOf(sqlState)
+        self.message = message
+        self.sqlState = sqlState
+    }
+
+    /// Whether the same work may succeed if done again, on a new
+    /// connection or in a new transaction: a lost connection, a
+    /// serialization failure, a deadlock.
+    public var isTransient: Bool => kind == .Connection || kind == .Conflict
+
+    public fn description() -> String {
+        if let state = sqlState {
+            return "\(state.code): \(message)"
+        }
+
+        return message
+    }
+}
+
+// The kind a SQLSTATE's class says.
+fn kindOf(_ state: SqlState) -> DataErrorKind {
+    let code = state.code
+    if code == "57014" {
+        return .Cancelled
+    }
+
+    let kind = state.classCode
+    if kind == "08" || kind == "28" {
+        return .Connection
+    }
+
+    if kind == "22" {
+        return .Data
+    }
+
+    if kind == "23" {
+        return .Constraint
+    }
+
+    if kind == "40" {
+        return .Conflict
+    }
+
+    if kind == "42" {
+        return .Syntax
+    }
+
+    return .Other
+}

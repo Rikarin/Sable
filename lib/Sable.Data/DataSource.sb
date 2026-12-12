@@ -1,0 +1,244 @@
+module Sable.Data
+
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Time
+import Sable.Transactions
+
+/// A database to reach through a driver, with a pool of connections to it:
+/// .NET's `DbDataSource` and its providers' pools, Go's `sql.DB`. `open()`
+/// lends a connection, an `AsyncLease` that gives it back as it goes;
+/// `withConnection`, `transaction`, `execute` and `query` lend one for
+/// what they do. The pool is an `AsyncPool` (Sable.Concurrency): at most
+/// `maximumCount` connections, a rent past it waiting its turn; one idle
+/// too long, or older than its lifetime, closed as the pool comes upon it;
+/// one that comes back broken, closed, or with a transaction or rows still
+/// open, dropped; `drain()` closes it and waits for every connection to
+/// come back. Time is the clock's, so a test passes a `TestClock`.
+///
+/// In a scope of an ambient transaction (Sable.Transactions), a connection
+/// lent enlists in it as it runs a statement. Coming back with that
+/// transaction open, it leaves the pool, and `withConnection` lends it
+/// again in that transaction until it ends, after which it is closed: one
+/// connection, committed in one phase. A lease from `open()` held through
+/// another is a second connection, enlisted too, and the two commit in two
+/// phases, where their driver can.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// driver.on("SELECT count(*) FROM parts", columns: ["count"], rows: [[.Int(42)]])
+/// let source = DataSource(driver: driver, connectionString: ConnectionString(), options: PoolOptions(maximumCount: 2))
+/// assert(try! await source.query(Int.self, "SELECT count(*) FROM parts") == [42])
+/// assert(try! await source.execute("DELETE FROM parts") == 0)
+/// assert(driver.connectCount == 1 && source.idleCount == 1)
+/// try! await source.drain()
+/// assert(source.count == 0)
+/// ```
+@immutable
+public final class DataSource {
+    /// The driver that opens its connections.
+    public let driver: any DataDriver
+
+    /// What the driver opens each connection with.
+    public let connectionString: ConnectionString
+
+    /// How it pools them.
+    public let options: PoolOptions
+
+    let pool: AsyncPool<Connection>
+
+    // The connections lent in an ambient transaction's scope that came back
+    // enlisted in it, by its id: lent again in it, until it ends.
+    let enlisted: Mutex<EnlistedConnection[>..]>
+
+    /// A data source of the driver's connections, opened as the
+    /// connection string says and pooled as the options say, on the clock.
+    public init<C: Clock>(
+        driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions = PoolOptions(), clock: C
+    ) {
+        self.driver = driver
+        self.connectionString = connectionString
+        self.options = options
+        let validates = options.validatesOnRent
+        enlisted = Mutex([])
+        pool = AsyncPool<Connection>(
+            maximumCount: options.maximumCount, idleTimeout: options.idleTimeout, maximumLifetime: options.maximumLifetime, clock: clock,
+            create: { try await Connection.open(driver, connectionString) },
+            recycle: { (connection: inout Connection) in connection.isReusable },
+            validate: { (connection: inout Connection) in await connection.lendable(ping: validates) }
+        )
+    }
+
+    /// As `init(driver:connectionString:options:clock:)`, on the
+    /// monotonic clock.
+    public convenience init(
+        driver: any DataDriver, connectionString: ConnectionString, options: PoolOptions = PoolOptions()
+    ) {
+        self.init(driver: driver, connectionString: connectionString, options: options, clock: MonotonicClock())
+    }
+
+    /// A connection for the caller alone until the lease goes, when it
+    /// comes back: an idle one, or one opened now if there is room, or
+    /// else the first to come back. Throws what opening one throws,
+    /// `CancellationError` if the task is cancelled while it waits, and
+    /// `PoolClosedError` once the data source is closed.
+    ///
+    /// ```sable
+    /// let source = DataSource(driver: TestDriver(), connectionString: ConnectionString(), options: PoolOptions(maximumCount: 1))
+    /// var lease: AsyncLease<Connection>? = try! await source.open()
+    /// assert(source.idleCount == 0)
+    /// lease = none
+    /// assert(source.idleCount == 1)
+    /// ```
+    public fn open() async throws -> AsyncLease<Connection> {
+        return try await pool.rent()
+    }
+
+    /// What the closure makes of a connection lent for it, which comes back
+    /// as the closure returns or throws. In an ambient transaction's scope,
+    /// the connection a closure before it was lent in that transaction, if
+    /// one was: one connection, one phase.
+    public fn withConnection<R>(_ body: async (Connection) throws -> R) async throws -> R {
+        if let current = Transaction.current {
+            if let kept = keptFor(current.id) {
+                return try await body(kept)
+            }
+        } else {
+            _ = keptFor(0)
+        }
+
+        let enlisted = self.enlisted
+        return try await pool.with { (connection: inout Connection) in
+            do {
+                let result = try await body(connection)
+                keep(connection, enlisted)
+                return result
+            } catch {
+                keep(connection, enlisted)
+                throw error
+            }
+        }
+    }
+
+    // The connection kept for the transaction, if one is; those whose
+    // transaction has ended let go of.
+    fn keptFor(_ id: Int) -> Connection? {
+        return enlisted.withLock { (all: inout EnlistedConnection[>..]) -> Connection? in
+            var found: Connection? = none
+            var live: EnlistedConnection[>..] = []
+            for entry in all {
+                if entry.connection.enlistedIn == entry.id && entry.connection.isOpen {
+                    live.append(entry)
+                    if entry.id == id {
+                        found = entry.connection
+                    }
+                }
+            }
+
+            all = live
+            return found
+        }
+    }
+
+    /// What the closure makes in a transaction on a connection lent for it:
+    /// `Connection.transaction`'s.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// let source = DataSource(driver: driver, connectionString: ConnectionString())
+    /// try! await source.transaction { transaction in
+    ///     _ = try await transaction.connection.execute("UPDATE stock SET count = count - 1")
+    /// }
+    /// assert(driver.log == ["connect", "begin", "UPDATE stock SET count = count - 1", "commit"])
+    /// ```
+    public fn transaction<R>(_ options: TransactionOptions = TransactionOptions(), _ body: async (DataTransaction) throws -> R) async throws -> R {
+        return try await withConnection { connection in try await connection.transaction(options, body) }
+    }
+
+    /// Runs the SQL with the values bound on a connection lent for it: how
+    /// many rows it changed.
+    public fn execute(_ sql: String, _ values: DataValue[>..] = []) async throws -> Int {
+        return try await withConnection { connection in try await connection.execute(sql, values) }
+    }
+
+    /// Runs the SQL with the values bound on a connection lent for it:
+    /// every row read as the type.
+    public fn query<T: Serializable>(_ type: T.Type, _ sql: String, _ values: DataValue[>..] = []) async throws -> T[>..] {
+        return try await withConnection { connection in try await connection.query(type, sql, values) }
+    }
+
+    /// No more connections lent: the idle ones closed now, and the lent
+    /// ones as they come back.
+    public fn close() {
+        enlisted.withLock { $0 = [] }
+        pool.close()
+    }
+
+    /// Closed, and then waited on until every connection has come back
+    /// and gone. Throws `CancellationError` if the task is cancelled first.
+    public fn drain() async throws {
+        try await pool.drain()
+    }
+
+    /// The idle connections closed: .NET's `ClearPool`, after a failover.
+    public fn clear() {
+        _ = keptFor(0)
+        pool.trim()
+    }
+
+    /// How many connections there are: lent, idle and being opened.
+    public var count: Int => pool.count
+
+    /// How many are idle.
+    public var idleCount: Int => pool.idleCount
+
+    /// How many wait for one to be lent.
+    public var waitingCount: Int => pool.waitingCount
+
+    /// Whether it has been closed.
+    public var isClosed: Bool => pool.isClosed
+}
+
+extension Connection {
+    // Whether a pool may lend it: what was let go of on it settled, and,
+    // where asked, a ping answered.
+    fn lendable(ping: Bool) async -> Bool {
+        await settle()
+        if !isReusable {
+            return false
+        }
+
+        if ping {
+            return await self.ping()
+        }
+
+        return true
+    }
+}
+
+// A connection enlisted in the ambient transaction of the id.
+struct EnlistedConnection {
+    let id: Int
+    let connection: Connection
+}
+
+// The connection kept, if it came back enlisted.
+fn keep(_ connection: Connection, _ enlisted: Mutex<EnlistedConnection[>..]>) {
+    if connection.enlistedIn != 0 {
+        connection.keeper = enlisted
+        enlisted.withLock { $0.append(EnlistedConnection { id: connection.enlistedIn, connection: connection }) }
+    }
+}
+
+extension Connection {
+    // Its transaction in an ambient one ended: let go of by the data source
+    // that kept it for that transaction, if one did.
+    fn forget() {
+        if let keeper = keeper {
+            self.keeper = none
+            keeper.withLock { (all: inout EnlistedConnection[>..]) in
+                all = all.filter { $0.connection !== self }
+            }
+        }
+    }
+}

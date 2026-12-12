@@ -1466,10 +1466,37 @@ case let s as String           // type test with binding
 case is Drawable               // type test
 case .Some(.Ok(let v))         // nested
 case let v?                    // an optional holding a value: .Some(let v)
-case [first, _, last]          // array pattern, fixed length
+case [let first, _, let last]  // array pattern, fixed length
 case [let head, ...let tail]   // array pattern with rest
 case "a" | "b" | "c"           // string alternatives
+case crc32Kind                 // a value in scope, compared with '=='
+case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+### Names in a case
+
+In a case's pattern (a `match` arm, `if case`, `guard case`, `while case`,
+a `catch`), only `let` and `var` bind a new name: `case let x`, `.Some(let
+v)`, `...let tail`. A bare name is an expression: the constant, static,
+local or parameter it names in scope, and the case matches a value `==` to
+it, as Swift's expression pattern does.
+
+```sable
+let crc32Kind = 1
+let crc64Kind = 2
+match kind {
+    case crc32Kind => "32"         // kind == crc32Kind
+    case crc64Kind => "64"
+    case let other => "\(other)"   // binds
+}
+```
+
+A bare name that names nothing in scope is an error ("no symbol named 'x' is
+in scope"), not a new binding; one that names a type is an error too (test it
+with `is T`). The value's type needs an `==` with the subject's. A record
+pattern's `{ name }` still binds its field, which it names. Outside a case —
+`let (a, b) = pair`, `for (key, value) in d`, `if let (a, _) = e` — a pattern
+only takes a value apart, and its bare names bind.
 
 ### `=>` in a `where` clause
 

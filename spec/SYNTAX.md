@@ -1317,7 +1317,13 @@ Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 
 A compound assignment evaluates what its target is made of once, before the
 right side: `xs[next()] += f()` calls `next` once, then reads the element,
-calls `f`, and stores where it read.
+calls `f`, and stores where it read. A target that is part of a place with
+accessors — a computed property, a subscript's `get` and `set`, a property
+an existential requires — is changed where that place is opened, once,
+after the right side, as an `inout` argument's access begins:
+`p.box.label += f()` calls `f`, then `box`'s getter, then its setter with
+the changed value. A whole one, `p.count += f()`, calls the getter, `f`,
+then the setter.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not

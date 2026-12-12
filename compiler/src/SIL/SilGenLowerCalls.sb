@@ -710,6 +710,22 @@ extension FunctionLowering {
                 // To unspecialised code, a type parameter's: the same storage, seen as the callee's.
                 let changed = type.parameters[arguments.count - 1]
                 if unspecialised && changed != inoutAddress.type && SilType.mentionsOpaque(changed) {
+                    // A struct with closures of type parameters here, which
+                    // the callee changes as its type parameter's value, in
+                    // its types' convention: converted there for the call,
+                    // and back after (#894).
+                    let given = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
+                    if (changed as? AddressType)?.pointee is OpaqueType && holdsClosuresHere(given) {
+                        if !reconveneHere(inoutAddress, given, none, toKnown: true) {
+                            endAll(borrows)
+                            return none
+                        }
+
+                        borrows.append(WriteBack({
+                            _ = self.reconveneHere(inoutAddress, given, none, toKnown: false)
+                        }))
+                    }
+
                     arguments[arguments.count - 1] = emit(BuiltinInst("opaque_cast", changed, [inoutAddress]))
                 }
 
@@ -757,8 +773,17 @@ extension FunctionLowering {
             // To unspecialised code, gathered as the type they are here, and seen as the callee's.
             let taken = type.parameters[arguments.count]
             var gatheredAs: SilType? = taken
+            var reconvening: TypeSymbol? = none
             if unspecialised && SilType.mentionsOpaque(taken) {
-                gatheredAs = lowerType(SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type))
+                let list = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type)
+                gatheredAs = lowerType(list)
+
+                // Each a struct with closures of type parameters here, which
+                // the callee holds as its type parameter's values (#894).
+                if let elements = list as? ArrayTypeSymbol, (callee.parameters[callee.parameters.count - 1].type as? ArrayTypeSymbol)?.elementType is TypeParameterSymbol,
+                    holdsClosuresHere(elements.elementType) {
+                    reconvening = elements.elementType
+                }
             }
 
             var rest: BoundExpression[>..] = []
@@ -768,7 +793,7 @@ extension FunctionLowering {
                 j += 1
             }
 
-            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest) else {
+            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest, reconvening: reconvening) else {
                 return missing(call, "the variadic arguments of this call")
             }
 

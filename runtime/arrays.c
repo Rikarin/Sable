@@ -124,20 +124,30 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
         }
     }
 
+    // Named as Sable writes it, as the compiler names one it knows
+    // (TypeMetadata.displayName, #894): 'Int[]', 'Int[:]'; a function, a
+    // union or an existential in parentheses, '(() -> Int)[]'.
     SableArrayInstance *made = calloc(1, sizeof *made);
-    size_t length = type_name_of(element) == NULL ? 0 : strlen(type_name_of(element));
-    char *name = malloc(length + 3);
-    char *slice_name = malloc(length + 4);
+    const char *element_name = type_name_of(element) == NULL ? "" : type_name_of(element);
+    size_t length = strlen(element_name);
+    bool wrapped = element->kind == SABLE_KIND_FUNCTION || (element->flags & SABLE_TYPE_STRUCTURAL) != 0 || strncmp(element_name, "any ", 4) == 0;
+    size_t start = wrapped ? 1 : 0;
+    size_t end = start + length + (wrapped ? 1 : 0);
+    char *name = malloc(end + 3);
+    char *slice_name = malloc(end + 4);
     if (made == NULL || name == NULL || slice_name == NULL) {
         sable_trap("out of memory");
     }
 
-    name[0] = '[';
-    memcpy(name + 1, type_name_of(element) == NULL ? "" : type_name_of(element), length);
-    name[length + 1] = ']';
-    name[length + 2] = 0;
-    memcpy(slice_name, name, length + 1);
-    memcpy(slice_name + length + 1, ":]", 3);
+    if (wrapped) {
+        name[0] = '(';
+        name[end - 1] = ')';
+    }
+
+    memcpy(name + start, element_name, length);
+    memcpy(slice_name, name, end);
+    memcpy(name + end, "[]", 3);
+    memcpy(slice_name + end, "[:]", 4);
 
     bool trivial = (element->flags & SABLE_TYPE_TRIVIAL) != 0;
     made->element = element;

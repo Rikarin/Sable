@@ -18,8 +18,8 @@ names it, over a type whose name ends in a suffix saying what kind of thing
 it is:
 
     String          -> SableString *          header, length, count, bytes
-    [T]             -> [T]$list               $buffer -> header, count, capacity, elements (null when empty)
-    [T:]            -> [T:]$slice             $array (a [T], the buffer viewed), start, count
+    T[]             -> T[]$list               $buffer -> header, count, capacity, elements (null when empty)
+    T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
@@ -559,7 +559,7 @@ class TypePrinter(_Printer):
 
 
 # ---------------------------------------------------------------------------
-# Lists: [T], and the arrays and dictionaries built on it
+# Lists: T[], and the arrays and dictionaries built on it
 # ---------------------------------------------------------------------------
 
 class Elements(object):

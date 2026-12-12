@@ -1800,6 +1800,133 @@ const SableTypeMetadata *sable_tuple_type(void **cache, int64_t count, const Sab
     return aggregate_instance(cache, NULL, count, elements);
 }
 
+// A closure's type made at run time from its parameters', its result's and
+// its error's (#894): a field of a struct laid out at run time, 'run: () ->
+// T', named by its real signature as the compiler names one it knows,
+// '() -> Int[]', so a struct no image knows is written with it. Held as any
+// closure is, as 'like' (the compiler's '() -> ()') is.
+typedef struct SableFunctionInstance {
+    struct SableFunctionInstance *next;
+    SableTypeMetadata type;
+    const SableTypeMetadata *like;
+    int64_t count;
+    const SableTypeMetadata **parts; // the parameters, the result, then the error, if it throws
+    int64_t thrown;
+    int64_t inouts; // bit i: parameter i is inout
+} SableFunctionInstance;
+
+static SableFunctionInstance *function_instances;
+
+static bool function_matches(const SableFunctionInstance *at, const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown,
+                             int64_t inouts) {
+    if (at->like != like || at->count != count || at->thrown != thrown || at->inouts != inouts) {
+        return false;
+    }
+
+    for (int64_t i = 0; i < count + 1 + thrown; i++) {
+        if (at->parts[i] != parts[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// '(A, inout B) throws(E) -> R', as TypeMetadata.functionName writes one.
+static char *function_name(int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts) {
+    const char *result = name_of(parts[count]);
+    const char *error = thrown != 0 ? name_of(parts[count + 1]) : "";
+    size_t length = strlen(result) + strlen(error) + 24;
+    for (int64_t i = 0; i < count; i++) {
+        length += name_length(parts[i]) + 8;
+    }
+
+    char *name = malloc(length);
+    if (name == NULL) {
+        sable_trap("out of memory");
+    }
+
+    strcpy(name, "(");
+    for (int64_t i = 0; i < count; i++) {
+        if (i > 0) {
+            strcat(name, ", ");
+        }
+
+        if (i < 64 && (inouts & ((int64_t)1 << i)) != 0) {
+            strcat(name, "inout ");
+        }
+
+        strcat(name, name_of(parts[i]));
+    }
+
+    strcat(name, ")");
+    if (thrown != 0) {
+        strcat(name, " throws(");
+        strcat(name, error);
+        strcat(name, ")");
+    }
+
+    strcat(name, " -> ");
+    strcat(name, result);
+    return name;
+}
+
+static SableFunctionInstance *function_make(const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown, int64_t inouts) {
+    SableFunctionInstance *made = calloc(1, sizeof *made);
+    const SableTypeMetadata **kept = calloc((size_t)(count + 1 + thrown), sizeof *kept);
+    if (made == NULL || kept == NULL) {
+        sable_trap("out of memory");
+    }
+
+    memcpy(kept, parts, (size_t)(count + 1 + thrown) * sizeof *kept);
+    made->like = like;
+    made->count = count;
+    made->parts = kept;
+    made->thrown = thrown;
+    made->inouts = inouts;
+    made->type.kind = like->kind;
+    sable_set_ref(&made->type.name, function_name(count, parts, thrown, inouts));
+    made->type.size = like->size;
+    made->type.alignment = like->alignment;
+    made->type.stride = like->stride;
+    made->type.flags = like->flags;
+    made->type.witnesses = like->witnesses;
+    made->type.argument_count = count + 1;
+    sable_set_ref(&made->type.arguments, sable_ref_array((const void *const *)kept, count + 1));
+    return made;
+}
+
+const SableTypeMetadata *sable_function_type(void **cache, const SableTypeMetadata *like, int64_t count, const SableTypeMetadata *const *parts, int64_t thrown,
+                                             int64_t inouts) {
+    SableFunctionInstance *known = __atomic_load_n((SableFunctionInstance **)cache, __ATOMIC_ACQUIRE);
+    if (known != NULL && function_matches(known, like, count, parts, thrown, inouts)) {
+        return &known->type;
+    }
+
+    SableFunctionInstance *found = NULL;
+    for (SableFunctionInstance *at = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE); at != NULL; at = at->next) {
+        if (function_matches(at, like, count, parts, thrown, inouts)) {
+            found = at;
+            break;
+        }
+    }
+
+    if (found == NULL) {
+        found = function_make(like, count, parts, thrown, inouts);
+
+        // Another thread may have made one meanwhile: either serves, and both are kept.
+        found->next = __atomic_load_n(&function_instances, __ATOMIC_ACQUIRE);
+        while (!__atomic_compare_exchange_n(&function_instances, &found->next, found, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        }
+    }
+
+    if (known == NULL) {
+        __atomic_store_n((SableFunctionInstance **)cache, found, __ATOMIC_RELEASE);
+    }
+
+    return &found->type;
+}
+
 // ---- Writing out a value of a type made at run time -------------------------
 
 // A type generic code compiled once makes at run time — '[T]' of a T it was
@@ -1932,7 +2059,8 @@ static SableString *struct_described(void *value, const SableTypeMetadata *type)
 
 static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug) {
     // A closure, a field of a struct made here (#883): its type, as
-    // Reflect.describe writes one, '<() -> Int[]>'.
+    // Reflect.describe writes one, '<() -> Int[]>', named by its real
+    // signature (sable_function_type, #894).
     if (type->kind == SABLE_KIND_FUNCTION) {
         const char *name = name_of(type);
         size_t length = strlen(name);

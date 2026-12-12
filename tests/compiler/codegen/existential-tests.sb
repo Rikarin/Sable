@@ -2020,27 +2020,86 @@ fn main() {
     let unknown = viaCast(Next(run: { 1 }) as any Any, 9, 1)
     print(unknown is Next<Int[][]>)
 }
-//=== a-generic-struct-with-closures-made-in-code-compiled-once-reaches-no-existential-of-a-protocol-nor-comes-back-from-a-type-parameter
-//@ run: dump sil
-//@ view: claims
-// A Next<T> of code compiled once is erased only to 'any Any': the template
-// of its conformance to Runs would read its closure in the generic
-// convention. Nor is it given to a type parameter it would come back as,
-// held then in its types' convention (#883).
+//=== a-generic-struct-with-closures-made-in-code-compiled-once-reaches-an-existential-of-a-protocol-and-comes-back-from-a-type-parameter
+// A Next<T> or a Pair<T> of code compiled once (each function recurses with
+// a larger type) is erased to 'any Runs': the template's witnesses convert
+// Self, a parameter and a result of Self, and a self they change, from the
+// convention of its types (#894). Given to a callee that gives it back,
+// changes it inout, takes a variadic list of it or asks Runs of it, it is
+// converted for the call and back; 'case let n as Next<T>' converts as
+// 'as?' does. A type no code that knows it made is written with its
+// closure's real signature, and named as one known is.
 module Test
+
+final class Counter {
+    var count = 0
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
 
 protocol Runs {
     fn go() -> String
+    fn again() -> Self
+    fn same(as other: Self) -> String
+    mutating fn twice()
 }
 
 struct Next<T>: Runs {
-    let run: () -> T
+    var run: () -> T
 
-    fn go() -> String { return "went" }
+    fn go() -> String { return "went \(run())" }
+
+    fn again() -> Self {
+        return Next(run: { self.run() })
+    }
+
+    fn same(as other: Self) -> String { return "\(run()) \(other.run())" }
+
+    mutating fn twice() {
+        let first = run
+        run = {
+            _ = first()
+            return first()
+        }
+    }
+}
+
+// One held indirectly where T is opaque, a value beside its closure.
+struct Pair<T>: Runs {
+    let value: T
+    let step: (T) -> T
+
+    fn go() -> String { return "stepped \(step(value))" }
+
+    fn again() -> Self { return Pair(value: step(value), step: step) }
+
+    fn same(as other: Self) -> String { return "\(value) \(other.value)" }
+
+    mutating fn twice() { }
 }
 
 fn same<U>(_ value: U) -> U {
     return value
+}
+
+fn replace<U>(_ value: inout U, with other: U) {
+    value = other
+}
+
+fn last<U>(_ values: U...) -> U {
+    return values[values.count - 1]
+}
+
+fn went<U: Runs>(_ value: U) -> String {
+    var changed = value.again()
+    changed.twice()
+    return "\(value.go()); \(changed.go()); \(value.same(as: changed))"
 }
 
 fn viaRuns<T>(_ next: Next<T>, _ depth: Int) -> any Runs {
@@ -2048,22 +2107,127 @@ fn viaRuns<T>(_ next: Next<T>, _ depth: Int) -> any Runs {
         return next
     }
 
-    return viaRuns(Next(run: { [next.run()] }), depth - 1)   //! S7003 larger type
+    return viaRuns(Next(run: { [next.run()] }), depth - 1)
 }
 
-fn viaSame<T>(_ next: Next<T>, _ depth: Int) -> Int {
+fn viaPair<T>(_ pair: Pair<T>, _ depth: Int) -> any Runs {
     if depth == 0 {
-        _ = same(next)
-        return 0
+        return pair
     }
 
-    return viaSame(Next(run: { [next.run()] }), depth - 1)   //! S7003 'same(next)' in its body
+    return viaPair(Pair(value: [pair.value], step: { [pair.step($0[0])] }), depth - 1)
+}
+
+fn viaSame<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let back = same(next)
+        print("same \(back.run())")
+        return back
+    }
+
+    return viaSame(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaInout<T>(_ next: Next<T>, _ seed: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        var changed = next
+        print("before \(changed.run())")
+        replace(&changed, with: Next(run: { seed }))
+        print("inout \(changed.run())")
+        return changed
+    }
+
+    return viaInout(Next(run: { [next.run()] }), [seed], depth - 1)
+}
+
+fn viaVariadic<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let chosen = last(Next(run: { next.run() }), next)
+        print("variadic \(chosen.run())")
+        return chosen
+    }
+
+    return viaVariadic(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaProtocol<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return went(next)
+    }
+
+    return viaProtocol(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaMatch<T>(_ value: any Any, _ seed: T, _ depth: Int) -> String {
+    if depth == 0 {
+        match value {
+            case let n as Next<T> => return "matched \(n.run())"
+            default               => return "no match"
+        }
+    }
+
+    return viaMatch(value, [seed], depth - 1)
+}
+
+fn viaText<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return "\(next)"
+    }
+
+    return viaText(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn boxOf<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return Next(run: { value })
+    }
+
+    return boxOf([value], depth - 1)
 }
 
 @main
 fn main() {
-    print(viaRuns(Next(run: { 1 }), 1).go())
-    print(viaSame(Next(run: { 1 }), 1))
+    let note = Note("held")
+    let counter = Counter()
+    var runs = viaRuns(Next(run: {
+        counter.count += 1
+        return note.text
+    }), 1)
+    print(runs.go())
+    print(runs.again().go())
+    runs.twice()
+    print(runs.go())
+    print(counter.count)
+    if let n = runs as? Next<String[]> {
+        print(n.run())
+    }
+
+    print(viaRuns(Next(run: { 1 }), 2).go())
+    print(viaPair(Pair(value: 2, step: { $0 * 3 }), 1).go())
+
+    if let n = viaSame(Next(run: { note.text }), 1) as? Next<String[]> {
+        print(n.run())
+    }
+
+    if let n = viaInout(Next(run: { 1 }), 2, 1) as? Next<Int[]> {
+        print(n.run())
+    }
+
+    if let n = viaVariadic(Next(run: { note.text }), 1) as? Next<String[]> {
+        print(n.run())
+    }
+
+    print(viaProtocol(Next(run: { 3 }), 1))
+    print(viaProtocol(Next(run: { note.text }), 2))
+    print(viaMatch(Next(run: { [4] }) as any Any, 5, 1))
+    print(viaMatch(Next(run: { 4 }) as any Any, 5, 1))
+
+    // A type no code that knows it made: written by its metadata, its
+    // closure by its signature.
+    print(viaText(Next(run: { 6 }), 3))
+    print("\(type(of: boxOf(7, 2)))")
+    print("\(Next<Int[][]>.self)")
+    print("\(type(of: boxOf(7, 2)))" == "\(Next<Int[][]>.self)")
 }
 //=== a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once-in-sil
 //@ source: a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once

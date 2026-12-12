@@ -1155,9 +1155,57 @@ extension FunctionEmitter {
             return made
         }
 
-        // A function, of any type: two words, the second counted.
-        if part is ThickFunctionType {
-            return emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit)))
+        // A function: two words, the second counted, as any closure is,
+        // named by its signature made from its parts' (#894).
+        // In the generic convention, a result or an error of a type
+        // parameter's is written where the last parameters say: named as
+        // the result and the error they are.
+        if let thick = part as? ThickFunctionType {
+            let signature = thick.signature
+            var parameters = signature.parameters
+            var thrown = signature.thrown
+            if let error = thrown as? AddressType, !parameters.isEmpty {
+                parameters.removeLast()
+                thrown = error.pointee
+            }
+
+            var result = signature.result
+            if thick.writesResult, let written = parameters.last as? AddressType {
+                parameters.removeLast()
+                result = written.pointee
+            }
+
+            var parts: String[>..] = []
+            var inouts = 0
+            for (i, parameter) in parameters.enumerated() {
+                var seen = parameter
+                if let changed = parameter as? AddressType {
+                    seen = changed.pointee
+                    if i < 63 {
+                        inouts |= 1 << i
+                    }
+                }
+
+                parts.append(partMetadata(seen))
+            }
+
+            parts.append(partMetadata(result))
+            if let error = thrown {
+                parts.append(partMetadata(error))
+            }
+
+            let list = fresh()
+            entryAllocas.append("  \(list) = alloca [\(parts.count) x ptr], align 8\n")
+            for i in 0..<parts.count {
+                let at = fresh()
+                entryAllocas.append("  \(at) = getelementptr inbounds [\(parts.count) x ptr], ptr \(list), i32 0, i32 \(i)\n")
+                entryAllocas.append("  store ptr \(parts[i]), ptr \(at)\n")
+            }
+
+            let like = emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit)))
+            let made = fresh()
+            entryAllocas.append("  \(made) = call ptr @sable_function_type(ptr \(emitter.runtimeCache()), ptr \(like), i64 \(parameters.count), ptr \(list), i64 \(thrown == none ? 0 : 1), i64 \(inouts))\n")
+            return made
         }
 
         return opaqueMetadata(part)

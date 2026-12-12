@@ -13,7 +13,7 @@ tools/gdb/sable_gdb.py, which a Linux program carries.
 
 From a PDB (Windows), where CodeView keeps no typedef of a variable's type,
 it names a value's type as Sable writes it by the type less its suffix
-below ('[Int]$list' is '[Int]'), and a function without the 'sable.' of the
+below ('Int[]$list' is 'Int[]'), and a function without the 'sable.' of the
 public symbol lldb names it by; a scalar, which a PDB names by C's type,
 by Sable's (SCALAR_NAMES: Int and I64 are one type there, as are UInt and
 U64).
@@ -24,8 +24,8 @@ read well is a typedef named as Sable names it, over a type whose name ends
 in a suffix saying what kind of thing it is:
 
     String          -> SableString *          header, length, count, bytes
-    [T]             -> [T]$list               $buffer -> header, count, capacity, elements (null when empty)
-    [T:]            -> [T:]$slice             $array (a [T], the buffer viewed), start, count
+    T[]             -> T[]$list               $buffer -> header, count, capacity, elements (null when empty)
+    T[:]            -> T[:]$slice             $array (a T[], the buffer viewed), start, count
     class C         -> C$ref                  $object -> header, then the fields
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
@@ -476,7 +476,7 @@ def _type_arguments(frame):
 
 
 def _substitute(text, arguments):
-    """A name with each type parameter in it the type it is: '[T]' is '[Int]'."""
+    """A name with each type parameter in it the type it is: 'T[]' is 'Int[]'."""
     if not arguments:
         return text
     names = "|".join(re.escape(n) for n in sorted(arguments, key=len, reverse=True))
@@ -489,7 +489,7 @@ KIND_SUFFIX = re.compile(r"\$(list|slice|bounded|ref|union|optional|some|closure
 
 
 def _sable_name(name):
-    """A type's name as Sable writes it: '[Int]' for '[Int]$list'."""
+    """A type's name as Sable writes it: 'Int[]' for 'Int[]$list'."""
     return KIND_SUFFIX.sub("", name)
 
 
@@ -500,7 +500,7 @@ def _type_name(valobj):
 
 
 def _shown_type_name(valobj):
-    """A value's type's name as Sable writes it: from a PDB, which keeps no typedef of a variable's type, '[Int]', not '[Int]$list'."""
+    """A value's type's name as Sable writes it: from a PDB, which keeps no typedef of a variable's type, 'Int[]', not 'Int[]$list'."""
     return _sable_name(_raw(valobj).GetTypeName() or "")
 
 
@@ -740,7 +740,7 @@ class StringProvider(object):
 
 
 # ---------------------------------------------------------------------------
-# Lists: [T], and the arrays and dictionaries built on it
+# Lists: T[], and the arrays and dictionaries built on it
 # ---------------------------------------------------------------------------
 
 class Elements(object):

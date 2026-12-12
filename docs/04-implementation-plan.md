@@ -3490,7 +3490,7 @@ and lets the plugin find a dynamic type by the name in its metadata.
 
 ```
 (String) greeting = "hello, world"
-([Int]) numbers = count = 3 { [0] = 10  [1] = 20  [2] = 30 }
+(Int[]) numbers = count = 3 { [0] = 10  [1] = 20  [2] = 30 }
 (Values.Shape) rect = Rect(width: 2, height: 3)
 (Int?) absent = none
 (any Values.Named) bird = Values.Bird { [value] = Values.Bird { legs = 2  [strong] = 1 } }
@@ -3588,7 +3588,7 @@ of a variable's type, the Sable name: lldb names a scalar by C (`Int` is
 `long long`, `Char` `char32_t`), an optional class is the class, and it names
 a function by its public symbol (`sable.Steps.triple`). The plugin names the
 rest as Sable writes them — a list, a union, an optional, a class, a closure
-by its type less its suffix (`[Int]$list` is `[Int]`), `SableString *` as
+by its type less its suffix (`Int[]$list` is `Int[]`), `SableString *` as
 `String` — and a function without the `sable.`, and its `b` allows it; an
 enum's enumeration is named as the enum in CodeView. lldb does not find
 `sable.debug.types` in a PDB (its `S_LDATA32` is there), so an existential

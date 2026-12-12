@@ -609,7 +609,7 @@ metadata (`sable_array_metadata`), once per element type, and the
 runtime's array code copies and destroys such elements through the
 element's value witnesses. Such an array can be made, indexed, walked with
 `for`, appended to, popped, and passed to and returned from code that knows
-the type, which sees it as the array it is. Its type's own metadata, `[T]`,
+the type, which sees it as the array it is. Its type's own metadata, `T[]`,
 is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
 is one function. A specialised build makes the copies the program's calls
@@ -617,7 +617,7 @@ ask for, until one would ask for a copy that is one of an endless series
 (`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
 its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
-says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
+says `Int[][][]`, and a parameter that holds the type parameter (`T[]`), or
 a generic type's method that calls itself on `Nest<Nest<T>>`, is served
 too, as is a local function (its `<T>` or its `some P` parameters), whose
 code compiled once has the types around it as the instance of the function
@@ -798,9 +798,16 @@ are (`reconvene_known`, `reconvene_generic`, `sable_reconvene`; #883). A type
 no image knows has none, and stays as it is both ways, where only code
 compiled once can read it. The conversion is placed where the struct's type
 is known statically to hold such closures, so no other erasure or cast asks
-anything more. Such a struct is not erased to `any P`, whose template's
-witnesses would read the generic convention, nor given to a callee that
-gives the type parameter back or asks a protocol of it. Until #651 an unspecialised build kept one in
+anything more. Erased to `any P`, the table is the template's, whose
+witnesses convert Self (and a parameter or a result of Self) to the generic
+convention as they begin and back as they leave; given to a callee that
+changes it inout, takes a variadic list of it or gives it back, each is
+converted for the call and back after; `case let n as Next<T>` converts as
+`as?` does (#894). A closure inside a struct laid out at run time has
+metadata of its own, made from its parts' (`sable_function_type`), so a
+type no image knows is written with its real signature. A type made at
+run time is named as Sable writes it, as one known is: `Box<Int[]>`,
+`Int[:]`. Until #651 an unspecialised build kept one in
 the generic convention of the type's own parameters, converting it at each read and
 write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 

@@ -2134,6 +2134,42 @@ each token it was asked about. The places are now appended with
 token once per file. After: `unused_internal` 26.3 s, the lints 44.8 s,
 the diagnostics the same bytes. `redundant_types` is 10–11 s of it.
 
+A third profile (12 Dec 2026, the sampler again, on a debug build of
+8257184d) still had `unused_internal` at 17% of the samples, most of it
+in `NameUses.of`. `index.places[name, default: []].append(NamePlace(…))`
+copies the list each time as well: an argument with a call in it may reach
+the table, so the subscript's `modify` is not used and the list is read out
+and set back (FunctionLowering.modifies). With the place made first and
+passed as a local, the list is appended where it is. `sil checks` now also
+times its parts: `sil: moves` (the move checker, each function as it is
+lowered), `sil: root summaries` (the root checker's four fixed points) and
+`sil: roots` (its checks of each function). The last reads only the module
+and the summaries, so it runs on `-j` threads, each function's diagnostics
+into a bag of its own, added in the module's order: the same diagnostics, in
+the same order, for any `-j` (`tests/compiler/packages/check-jobs-tests.sb`).
+Warm checks of `compiler/` at 8257184d, the machine at full load, release
+builds of 8257184d ("before") and of the change ("after"), interleaved;
+seconds:
+
+| Phase | before (2 runs) | after (3 runs) | after, `-j 1` |
+|---|---:|---:|---:|
+| bind: bodies | 32.2 / 33.7 | 35.9 / 26.6 / 24.1 | 26.8 |
+| sil: moves | | 2.4 / 1.8 / 1.7 | 2.0 |
+| sil: root summaries | | 3.8 / 2.7 / 2.5 | 2.7 |
+| sil: roots (wall) | | 4.7 / 4.1 / 3.9 | 16.4 |
+| sil: roots (processor) | | 47.1 / 47.5 / 49.0 | 16.3 |
+| sil checks (wall) | 66.4 / 61.1 | 55.9 / 41.1 / 38.2 | 55.6 |
+| lint: unused_internal | 39.2 / 17.5 | 2.7 / 2.0 / 1.7 | 1.9 |
+| lints | 68.3 / 31.5 | 20.0 / 13.6 / 12.1 | 13.1 |
+| peak memory (MB) | 3594 / 3986 | 3973 / 3995 / 3994 | 3986 |
+| **the process** (wall) | 191 / 142 | 131 / 96 / 89 | 110 |
+
+The diagnostics (85 warnings) were the same bytes in every run. The roots'
+threads take three times the processor time one thread does: once the
+module is shared, every count of its objects is atomic, and the types the
+threads all reach are counted from all of them at once. Their wall time is a
+quarter of one thread's.
+
 So a check of `compiler/` takes about two thirds of the processor time it
 did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
 C# now deleted, so not measured again here): at the 0.69 of the cold
@@ -2153,7 +2189,7 @@ What would make it faster still, and was not done:
   the bodies (signatures, members, derived and inherited bodies), the rest
   locked or kept per thread, and each file's diagnostics gathered in the
   files' order, as now. Lowering for the checks has the same obstacle in
-  SilGen's tables.
+  SilGen's tables; only the root checks that follow it run on threads.
 - **The generators of a cold check** (20–31 s): compiled anew in each
   `SABLE_HOME`, as a build's are.
 

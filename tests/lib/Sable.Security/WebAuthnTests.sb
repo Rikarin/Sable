@@ -5,8 +5,8 @@ module WebAuthnTests
 //     tools/stdlib-coverage.sh Sable.Security
 //
 // The registrations and assertions are W3C's test vectors (WebAuthnVectors.sb,
-// written by tools/conformance/webauthn/vectors.py), of every format but
-// "tpm"; what each format is refused for is of attestations made here; the
+// written by tools/conformance/webauthn/vectors.py), of every format; what
+// each format is refused for is of attestations made here; the
 // manager's ceremonies are of a P-256 key made here, signing as an
 // authenticator would.
 
@@ -72,6 +72,7 @@ fn rejection(_ body: () throws(IdentityError) -> Void) -> String {
     ("fido-u2f-es256", -7, "fido-u2f"),
     ("apple-es256", -7, "apple"),
     ("android-key-es256", -7, "android-key"),
+    ("tpm-es256", -7, "tpm"),
 ])
 fn aVectorRegistersAndSignsIn(_ name: String, _ algorithm: Int, _ format: String) throws {
     let v = vector(name)
@@ -97,7 +98,7 @@ fn anAttestationChainsToTheRootsWhereTheyAreGiven() throws {
     var party = site()
     party.attestationRoots = TrustStore([root])
     party.algorithms = [-7, -35, -36, -257, -8]
-    for name in ["packed-es256", "packed-es384", "packed-es512", "packed-rs256", "packed-eddsa", "fido-u2f-es256", "apple-es256", "android-key-es256"] {
+    for name in ["packed-es256", "packed-es384", "packed-es512", "packed-rs256", "packed-eddsa", "fido-u2f-es256", "apple-es256", "android-key-es256", "tpm-es256"] {
         let v = vector(name)
         expect(rejection { _ = try party.verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) } == "accepted", "\(name)")
     }
@@ -115,8 +116,15 @@ fn anAttestationChainsToTheRootsWhereTheyAreGiven() throws {
 
 @test
 fn anAttestationOfAnotherFormatIsRefused() {
-    let v = vector("tpm-es256")
-    assertEqual(rejection { _ = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start) }, "the attestation format 'tpm' is not one checked")
+    let v = vector("none-es256")
+    let data = try! CborValue.parse(hex(v.attestationObject))["authData"]!
+    guard case .Bytes(let bytes) = data else {
+        fail("no authenticator data")
+        return
+    }
+
+    let registration = PasskeyRegistration(clientDataJson: hex(v.registrationClientData), attestationObject: attestationObject("android-safetynet", bytes))
+    assertEqual(rejection { _ = try site().verifyRegistration(registration, challenge: hex(v.registrationChallenge), at: start) }, "the attestation format 'android-safetynet' is not one checked")
 }
 
 // ---- Attestations made here ----------------------------------------------------------------
@@ -278,6 +286,323 @@ fn anAndroidKeyAttestationIsCheckedAsItsFormatSays() {
     // To encrypt (KM_PURPOSE_ENCRYPT), or imported (KM_ORIGIN_IMPORTED).
     assertEqual(check(keyDescription(challenge, purpose: 0)), "the android-key attestation is not of a key the Keystore made to sign")
     assertEqual(check(keyDescription(challenge, origin: 2)), "the android-key attestation is not of a key the Keystore made to sign")
+}
+
+// The value's count bytes, most significant first.
+fn bigEndian(_ value: Int, _ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    for k in 0..<count {
+        bytes.append(U8((value >> (8 * (count - 1 - k))) & 0xFF))
+    }
+
+    return bytes
+}
+
+// A TPM2B: a 16-bit count and the bytes.
+fn sized(_ bytes: U8[:]) -> U8[>..] {
+    var made = bigEndian(bytes.count, 2)
+    made.append(contentsOf: bytes)
+    return made
+}
+
+// A TPMT_PUBLIC of an ECC key of the point (04, x and y), of no policy,
+// symmetric algorithm, scheme or KDF.
+fn eccPublicArea(_ point: U8[:], type: Int = 0x0023, nameAlgorithm: Int = 0x000B, curve: Int = 3) -> U8[>..] {
+    var area = bigEndian(type, 2)
+    area.append(contentsOf: bigEndian(nameAlgorithm, 2))
+    area.append(contentsOf: bigEndian(0x00060472, 4))
+    area.append(contentsOf: sized([]))
+    area.append(contentsOf: bigEndian(0x0010, 2))
+    area.append(contentsOf: bigEndian(0x0010, 2))
+    area.append(contentsOf: bigEndian(curve, 2))
+    area.append(contentsOf: bigEndian(0x0010, 2))
+    area.append(contentsOf: sized(point[1..<33]))
+    area.append(contentsOf: sized(point[33...]))
+    return area
+}
+
+// A TPMT_PUBLIC of an RSA key of 2048 bits, of the modulus and exponent (0
+// for 2^16 + 1), whose symmetric algorithm is AES-128-CFB and scheme
+// RSASSA of SHA-256, which are passed over.
+fn rsaPublicArea(_ modulus: U8[:], exponent: Int = 0) -> U8[>..] {
+    var area = bigEndian(0x0001, 2)
+    area.append(contentsOf: bigEndian(0x000B, 2))
+    area.append(contentsOf: bigEndian(0x00060472, 4))
+    area.append(contentsOf: sized([1, 2, 3]))
+    area.append(contentsOf: bigEndian(0x0006, 2))
+    area.append(contentsOf: bigEndian(128, 2))
+    area.append(contentsOf: bigEndian(0x0043, 2))
+    area.append(contentsOf: bigEndian(0x0014, 2))
+    area.append(contentsOf: bigEndian(0x000B, 2))
+    area.append(contentsOf: bigEndian(2048, 2))
+    area.append(contentsOf: bigEndian(exponent, 4))
+    area.append(contentsOf: sized(modulus))
+    return area
+}
+
+// A public area's name: its name algorithm (SHA-256) and the hash of it.
+fn tpmName(_ area: U8[:]) -> U8[>..] {
+    var name = bigEndian(0x000B, 2)
+    name.append(contentsOf: Sha256.hash(area).bytes)
+    return name
+}
+
+// A TPMS_ATTEST of the data and the key's name, of a clock and firmware of
+// nothing.
+fn certInfo(_ extraData: U8[:], _ name: U8[:], magic: Int = 0xFF544347, type: Int = 0x8017) -> U8[>..] {
+    var info = bigEndian(magic, 4)
+    info.append(contentsOf: bigEndian(type, 2))
+    info.append(contentsOf: sized([]))
+    info.append(contentsOf: sized(extraData))
+    info.append(contentsOf: U8[>..](repeating: 0, count: 17 + 8))
+    info.append(contentsOf: sized(name))
+    info.append(contentsOf: sized([]))
+    return info
+}
+
+let aikPurpose: KeyPurpose = KeyPurpose(ObjectIdentifier([2, 23, 133, 8, 3]))
+
+// The directory name of a TPM's maker, model and version.
+fn tpmDirectory(model: Bool = true) -> GeneralName {
+    var parts: NameAttribute[>..] = [NameAttribute(ObjectIdentifier([2, 23, 133, 2, 1]), "id:FFFFF1D0")]
+    if model {
+        parts.append(NameAttribute(ObjectIdentifier([2, 23, 133, 2, 2]), "FIDO Fake TPM"))
+    }
+
+    parts.append(NameAttribute(ObjectIdentifier([2, 23, 133, 2, 3]), "id:00020065"))
+    return .Directory(DistinguishedName(parts))
+}
+
+// A TPM's attestation key certificate as §8.3.1 has it, but for what is
+// asked otherwise: of no subject, naming the TPM, an AIK's and no
+// authority's; its own, or issued by the authority.
+fn aikCertificate(_ key: PrivateKey, subject: DistinguishedName = DistinguishedName([]), names: GeneralName[>..] = [tpmDirectory()], purposes: KeyPurpose[>..] = [aikPurpose], isAuthority: Bool = false, extensions: CertificateExtension[>..] = [], by issuer: (Certificate, PrivateKey)? = none) -> CborValue {
+    var builder = CertificateBuilder(subject: subject)
+    builder.notBefore = start.adding(Duration.hours(-1))
+    builder.notAfter = start.adding(Duration.days(1))
+    builder.alternativeNames = names
+    builder.purposes = purposes
+    builder.basicConstraints = BasicConstraints(isAuthority: isAuthority)
+    builder.extensions = extensions
+    if let issuer {
+        return .Bytes(value: try! builder.issued(to: key.publicKey, by: issuer.0, signingKey: issuer.1).der)
+    }
+
+    return .Bytes(value: try! builder.selfSigned(with: key).der)
+}
+
+// A tpm attestation statement, as much of it as is given.
+struct TpmStatement {
+    var version: String? = "2.0"
+    var algorithm: Int? = -7
+    var signature: U8[>..]? = none
+    var certInfo: U8[>..]? = none
+    var pubArea: U8[>..]? = none
+    var certificates: CborValue[>..]? = none
+
+    fn entries() -> CborEntry[>..] {
+        var made: CborEntry[>..] = []
+        if let version {
+            made.append(CborEntry { key: .Text(value: "ver"), value: .Text(value: version) })
+        }
+
+        if let algorithm {
+            made.append(WebAuthnTests.algorithm(algorithm))
+        }
+
+        if let signature {
+            made.append(WebAuthnTests.signature(signature))
+        }
+
+        if let certInfo {
+            made.append(CborEntry { key: .Text(value: "certInfo"), value: .Bytes(value: certInfo) })
+        }
+
+        if let pubArea {
+            made.append(CborEntry { key: .Text(value: "pubArea"), value: .Bytes(value: pubArea) })
+        }
+
+        if let certificates {
+            made.append(chain(certificates))
+        }
+
+        return made
+    }
+}
+
+// A P-256 credential's TPM attestation, by an attestation key of P-256,
+// each part of which a case may change.
+struct TpmAttested {
+    let credential: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+    let aik: EcdsaPrivateKey<P256> = EcdsaPrivateKey<P256>.generate()
+
+    var data: U8[>..] => attestedData(p256Key(credential))
+
+    var area: U8[>..] => eccPublicArea(credential.publicKey.bytes)
+
+    var extraData: U8[>..] => Sha256.hash(signedData(data)).bytes
+
+    // The statement of the certified information, signed by the AIK, and
+    // of the AIK's certificate.
+    fn statement(_ info: U8[>..]? = none, area given: U8[>..]? = none, certificate: CborValue? = none) -> TpmStatement {
+        let certified = info ?? certInfo(extraData, tpmName(area))
+        var made = TpmStatement()
+        made.signature = aik.sign(certified).der
+        made.certInfo = certified
+        made.pubArea = given ?? area
+        made.certificates = [certificate ?? aikCertificate(aik.anyKey)]
+        return made
+    }
+
+    fn check(_ statement: TpmStatement) -> String => attest("tpm", data, statement.entries())
+}
+
+@test
+fn aTpmAttestationIsCheckedAsItsFormatSays() {
+    let tpm = TpmAttested()
+    let good = tpm.statement()
+    assertEqual(tpm.check(good), "accepted")
+    // What it must have.
+    var changed = good
+    changed.version = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no version")
+    changed.version = "1.2"
+    assertEqual(tpm.check(changed), "a tpm attestation of the version 1.2, not 2.0")
+    changed = good
+    changed.algorithm = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no algorithm")
+    changed.algorithm = -8
+    assertEqual(tpm.check(changed), "a tpm attestation of the COSE algorithm -8")
+    changed.algorithm = -9
+    assertEqual(tpm.check(changed), "a tpm attestation of the COSE algorithm -9")
+    changed = good
+    changed.signature = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no signature")
+    changed = good
+    changed.certInfo = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no certified information")
+    changed = good
+    changed.pubArea = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no public area")
+    changed = good
+    changed.certificates = none
+    assertEqual(tpm.check(changed), "a tpm attestation has no certificate")
+}
+
+@test
+fn aTpmAttestationsPublicAreaIsTheCredentialsKey() {
+    let tpm = TpmAttested()
+    let point = tpm.credential.publicKey.bytes
+    // Another key's, though certified as the TPM would.
+    let other = eccPublicArea(EcdsaPrivateKey<P256>.generate().publicKey.bytes)
+    assertEqual(tpm.check(tpm.statement(certInfo(tpm.extraData, tpmName(other)), area: other)), "the tpm attestation's public area is of another key")
+    var cut = tpm.area
+    cut.removeLast()
+    assertEqual(tpm.check(tpm.statement(area: cut)), "the tpm attestation's public area is not one")
+    var longer = tpm.area
+    longer.append(0)
+    assertEqual(tpm.check(tpm.statement(area: longer)), "the tpm attestation's public area is not one")
+    // A KEYEDHASH object, a curve of none of NIST's, a point of none.
+    assertEqual(tpm.check(tpm.statement(area: eccPublicArea(point, type: 0x0008))), "the tpm attestation's public area is of the type 8, not RSA or ECC")
+    assertEqual(tpm.check(tpm.statement(area: eccPublicArea(point, curve: 0x0010))), "the tpm attestation's public area is of the curve 16")
+    var off = point
+    off[64] ^= 1
+    expect(tpm.check(tpm.statement(area: eccPublicArea(off))).hasPrefix("the tpm attestation's public area's key is not one"))
+    // Named by SM3.
+    assertEqual(tpm.check(tpm.statement(area: eccPublicArea(point, nameAlgorithm: 0x0012))), "the tpm attestation's public area is named by the algorithm 18")
+}
+
+@test
+fn aTpmAttestationsCertifiedInformationIsOfTheKeyAndTheData() {
+    let tpm = TpmAttested()
+    let name = tpmName(tpm.area)
+    assertEqual(tpm.check(tpm.statement(certInfo(tpm.extraData, name, magic: 0x12345678))), "the tpm attestation's certified information is not of the TPM's making")
+    // TPM_ST_ATTEST_QUOTE.
+    assertEqual(tpm.check(tpm.statement(certInfo(tpm.extraData, name, type: 0x8018))), "the tpm attestation's certified information is not of a key certified")
+    var data = tpm.extraData
+    data[0] ^= 1
+    assertEqual(tpm.check(tpm.statement(certInfo(data, name))), "the tpm attestation's certified information is of other data")
+    // Of the hash of another algorithm than the signature's.
+    assertEqual(tpm.check(tpm.statement(certInfo(Sha384.hash(signedData(tpm.data)).bytes, name))), "the tpm attestation's certified information is of other data")
+    var otherName = name
+    otherName[5] ^= 1
+    assertEqual(tpm.check(tpm.statement(certInfo(tpm.extraData, otherName))), "the tpm attestation's certified information is of another public area")
+    var cut = certInfo(tpm.extraData, name)
+    cut.removeLast()
+    assertEqual(tpm.check(tpm.statement(cut)), "the tpm attestation's certified information is not one")
+    // Signed by another key, or of RS1 by a key of P-256.
+    var forged = tpm.statement()
+    forged.signature = EcdsaPrivateKey<P256>.generate().sign(forged.certInfo!).der
+    assertEqual(tpm.check(forged), "the tpm attestation's signature is not its certificate's")
+    var rs1 = tpm.statement(certInfo(Insecure.Sha1.hash(signedData(tpm.data)).bytes, name))
+    rs1.algorithm = -65535
+    assertEqual(tpm.check(rs1), "the tpm attestation's signature is not its certificate's")
+}
+
+@test
+fn aTpmAttestationKeysCertificateIsAnAiks() {
+    let tpm = TpmAttested()
+    let key = tpm.aik.anyKey
+    let check = { (certificate: CborValue) -> String in tpm.check(tpm.statement(certificate: certificate)) }
+    assertEqual(check(aikCertificate(key, subject: DistinguishedName(commonName: "TPM"))), "the tpm attestation certificate has a subject")
+    assertEqual(check(aikCertificate(key, names: [])), "the tpm attestation certificate does not name the TPM's manufacturer, model and version")
+    assertEqual(check(aikCertificate(key, names: [.Dns("tpm.example.org"), tpmDirectory(model: false)])), "the tpm attestation certificate does not name the TPM's manufacturer, model and version")
+    assertEqual(check(aikCertificate(key, names: [.Dns("tpm.example.org"), tpmDirectory()])), "accepted")
+    assertEqual(check(aikCertificate(key, purposes: [])), "the tpm attestation certificate is not of an attestation key")
+    assertEqual(check(aikCertificate(key, purposes: [.serverAuth])), "the tpm attestation certificate is not of an attestation key")
+    assertEqual(check(aikCertificate(key, isAuthority: true)), "the tpm attestation certificate is an authority's")
+    // The FIDO extension of the AAGUID, of the authenticator's (attestedData's
+    // 16 bytes of 0xAA) or another's.
+    var aaguid: U8[>..] = [0x04, 0x10]
+    aaguid.append(contentsOf: U8[>..](repeating: 0xAA, count: 16))
+    let named = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
+    assertEqual(check(aikCertificate(key, extensions: [named])), "accepted")
+    aaguid[17] = 0xAB
+    let other = CertificateExtension(ObjectIdentifier([1, 3, 6, 1, 4, 1, 45724, 1, 1, 4]), isCritical: false, value: aaguid)
+    assertEqual(check(aikCertificate(key, extensions: [other])), "the attestation certificate is of another authenticator")
+}
+
+@test
+fn aTpmAttestationOfAnRsaKeyIsChecked() {
+    // A modulus of 2048 bits, odd: no one's, but a key of RSA's shape.
+    var modulus = SecureRandom.bytes(256)
+    modulus[0] |= 0x80
+    modulus[255] |= 1
+    let rsa = coseKey([(1, .integer(3)), (3, .integer(-257)), (-1, .Bytes(value: modulus)), (-2, .Bytes(value: [1, 0, 1]))])
+    let aik = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(rsa)
+    let check = { (area: U8[>..]) -> String in
+        let info = certInfo(Sha256.hash(signedData(data)).bytes, tpmName(area))
+        var statement = TpmStatement()
+        statement.signature = aik.sign(info).der
+        statement.certInfo = info
+        statement.pubArea = area
+        statement.certificates = [aikCertificate(aik.anyKey)]
+        return attest("tpm", data, statement.entries())
+    }
+
+    assertEqual(check(rsaPublicArea(modulus)), "accepted")
+    assertEqual(check(rsaPublicArea(modulus, exponent: 65537)), "accepted")
+    assertEqual(check(rsaPublicArea(modulus, exponent: 3)), "the tpm attestation's public area is of another key")
+    expect(check(rsaPublicArea(modulus[0..<64])).hasPrefix("the tpm attestation's public area's key is not one"))
+}
+
+@test
+fn aTpmAttestationChainsToTheRootsWhereTheyAreGiven() {
+    let tpm = TpmAttested()
+    let rootKey = EcdsaPrivateKey<P256>.generate().anyKey
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "TPM Root"), isAuthority: true)
+    builder.notBefore = start.adding(Duration.days(-1))
+    builder.notAfter = start.adding(Duration.days(10))
+    let root = try! builder.selfSigned(with: rootKey)
+    let statement = tpm.statement(certificate: aikCertificate(tpm.aik.anyKey, by: (root, rootKey)))
+    let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("tpm", tpm.data, .Map(entries: statement.entries())))
+    var party = site()
+    party.attestationRoots = TrustStore([root])
+    assertEqual(rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }, "accepted")
+    let other = try! CertificateBuilder(subject: DistinguishedName(commonName: "Other Root"), isAuthority: true).selfSigned(with: EcdsaPrivateKey<P256>.generate().anyKey)
+    party.attestationRoots = TrustStore([other])
+    expect(rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }.hasPrefix("the attestation certificate does not chain to a root trusted"))
 }
 
 @test

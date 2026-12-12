@@ -16,11 +16,14 @@ import Sable.Time
 /// passkeys; this is the ceremonies' checks alone.
 ///
 /// Attestation of the formats "none", "packed" (self, or of a certificate
-/// chain), "fido-u2f", "apple" and "android-key" is checked, each chain
-/// against `attestationRoots` where they are given; another format ("tpm")
-/// is refused. An Android key's origin and purpose are taken from its
-/// software and secure hardware lists alike. Credential keys of ES256,
-/// ES384, ES512, EdDSA (Ed25519), RS256 and PS256.
+/// chain), "tpm", "fido-u2f", "apple" and "android-key" is checked, each
+/// chain against `attestationRoots` where they are given; another format is
+/// refused. A TPM's key may be RSA or ECC (P-256, P-384, P-521), its
+/// attestation signed by any algorithm a credential's key may be of but
+/// EdDSA, or by RS1 (RSA and SHA-1, as older TPMs sign). An Android key's
+/// origin and purpose are taken from its software and secure hardware
+/// lists alike. Credential keys of ES256, ES384, ES512, EdDSA (Ed25519),
+/// RS256 and PS256.
 ///
 /// ```sable
 /// let site = RelyingParty(id: "example.org", name: "Example")
@@ -237,6 +240,8 @@ public struct RelyingParty: Sendable {
             try checkApple(statement, signed, key, time)
         } else if format == "android-key" {
             try checkAndroidKey(statement, signed, key, time)
+        } else if format == "tpm" {
+            try checkTpm(statement, signed, key, credential.aaguid, time)
         } else {
             throw rejected("the attestation format '\(format)' is not one checked")
         }
@@ -282,13 +287,106 @@ public struct RelyingParty: Sendable {
             throw rejected("the attestation certificate is not an authenticator's")
         }
 
+        try checkAaguid(leaf, aaguid)
+        try checkChain(certificates, time)
+    }
+
+    // §8.3: a TPM's attestation, of version 2.0. The public area is of the
+    // credential's key; the certified information is the TPM's, of a key
+    // certified, of the signed data's hash by the algorithm's hash and of
+    // the public area's name; the attestation key's certificate (§8.3.1)
+    // signs it, and is of version 3, of no subject, names the TPM, is an
+    // AIK's and no authority's, and of the authenticator's AAGUID where it
+    // says one.
+    fn checkTpm(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
+        guard let version = cborText(statement["ver"]) else {
+            throw rejected("a tpm attestation has no version")
+        }
+
+        if version != "2.0" {
+            throw rejected("a tpm attestation of the version \(version), not 2.0")
+        }
+
+        guard let algorithm = statement["alg"]?.int else {
+            throw rejected("a tpm attestation has no algorithm")
+        }
+
+        // RS1 too, which TPMs of before SHA-256 sign with.
+        let found: SignatureAlgorithm? = algorithm == -65535 ? .RsaPkcs1(.Sha1) : signatureAlgorithm(algorithm)
+        guard let scheme = found, let hash = signatureHash(scheme) else {
+            throw rejected("a tpm attestation of the COSE algorithm \(algorithm)")
+        }
+
+        guard let signature = cborBytes(statement["sig"]) else {
+            throw rejected("a tpm attestation has no signature")
+        }
+
+        guard let certified = cborBytes(statement["certInfo"]) else {
+            throw rejected("a tpm attestation has no certified information")
+        }
+
+        guard let publicArea = cborBytes(statement["pubArea"]) else {
+            throw rejected("a tpm attestation has no public area")
+        }
+
+        let certificates = try attestationCertificates("tpm", statement)
+        let area = try TpmPublicArea.parse(publicArea)
+        if area.key != key.key {
+            throw rejected("the tpm attestation's public area is of another key")
+        }
+
+        guard let nameHash = tpmHash(area.nameAlgorithm) else {
+            throw rejected("the tpm attestation's public area is named by the algorithm \(area.nameAlgorithm)")
+        }
+
+        let info = try TpmCertifyInfo.parse(certified)
+        if !constantTimeEquals(info.extraData, hash.digest(of: signed).bytes) {
+            throw rejected("the tpm attestation's certified information is of other data")
+        }
+
+        var name: U8[>..] = [U8(area.nameAlgorithm >> 8), U8(area.nameAlgorithm & 0xFF)]
+        name.append(contentsOf: nameHash.digest(of: publicArea).bytes)
+        if !constantTimeEquals(info.name, name) {
+            throw rejected("the tpm attestation's certified information is of another public area")
+        }
+
+        let leaf = certificates[0]
+        if !scheme.isValid(signature, for: certified, key: try certificateKey(leaf)) {
+            throw rejected("the tpm attestation's signature is not its certificate's")
+        }
+
+        if leaf.version != 3 {
+            throw rejected("the tpm attestation certificate is not of version 3")
+        }
+
+        if !leaf.subject.isEmpty {
+            throw rejected("the tpm attestation certificate has a subject")
+        }
+
+        if !namesTpm(leaf) {
+            throw rejected("the tpm attestation certificate does not name the TPM's manufacturer, model and version")
+        }
+
+        if !(leaf.purposes ?? []).contains(tpmAikPurpose) {
+            throw rejected("the tpm attestation certificate is not of an attestation key")
+        }
+
+        if leaf.basicConstraints?.isAuthority == true {
+            throw rejected("the tpm attestation certificate is an authority's")
+        }
+
+        try checkAaguid(leaf, aaguid)
+        try checkChain(certificates, time)
+    }
+
+    // The FIDO extension of the AAGUID, where an attestation certificate has
+    // it, is of the authenticator's.
+    fn checkAaguid(_ leaf: Certificate, _ aaguid: U8[:]) throws(IdentityError) {
         if let named = leaf.extension(aaguidExtension) {
             if named.value.count != 18 || named.value[0] != 0x04 || named.value[1] != 0x10 || named.value[2...] != aaguid {
                 throw rejected("the attestation certificate is of another authenticator")
             }
         }
-
-        try checkChain(certificates, time)
     }
 
     // §8.6: a U2F authenticator's signature, by its one certificate's P-256
@@ -667,6 +765,16 @@ fn signatureAlgorithm(_ cose: Int) -> SignatureAlgorithm? {
         case -259 => .RsaPkcs1(.Sha512)
         case -37  => .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32)
         case _    => none
+    }
+}
+
+// The hash a signature algorithm signs the digest of; none for Ed25519's.
+fn signatureHash(_ scheme: SignatureAlgorithm) -> HashAlgorithm? {
+    return match scheme {
+        case .Ecdsa(let hash)        => hash
+        case .RsaPkcs1(let hash)     => hash
+        case .RsaPss(let hash, _, _) => hash
+        case _                       => none
     }
 }
 

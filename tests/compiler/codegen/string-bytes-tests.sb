@@ -1,0 +1,212 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-search-a-vector-at-a-time-agrees-with-one-a-byte
+// A string's bytes as a slice (String.utf8Slice, #888), searched sixteen
+// candidate starts at a time — the needle's first and last bytes compared
+// as vectors, only the candidates compared whole, as runtime/strings.c's
+// find_bytes does — find what a byte-at-a-time search finds: the empty
+// needle, a text shorter than a vector, a match in the last bytes, one
+// that only the bytes after the last whole vector hold, and scalars of
+// two, three and four bytes.
+module Test
+
+@inline(never)
+fn scalarFind(_ text: String, _ part: String) -> Int {
+    let hay = text.utf8Slice()
+    let needle = part.utf8Slice()
+    var i = 0
+    while i + needle.count <= hay.count {
+        var j = 0
+        while j < needle.count && hay[i + j] == needle[j] {
+            j += 1
+        }
+
+        if j == needle.count {
+            return i
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+@inline(never)
+fn same(_ hay: U8[:], _ at: Int, _ needle: U8[:]) -> Bool {
+    for j in 0..<needle.count {
+        if hay[at + j] != needle[j] {
+            return false
+        }
+    }
+
+    return true
+}
+
+@inline(never)
+fn vectorFind(_ text: String, _ part: String) -> Int {
+    let hay = text.utf8Slice()
+    let needle = part.utf8Slice()
+    let size = needle.count
+    if size == 0 {
+        return 0
+    }
+
+    if size > hay.count {
+        return -1
+    }
+
+    // The candidate starts, and the bytes from the needle's last on: lane k
+    // of a load from each at i is where a match at i + k starts, and where
+    // it ends. Of one count, so the loop's test of it is each load's check.
+    // The loop's own arithmetic wraps, as a count less sixteen and a step
+    // within it cannot overflow: a checked add is a branch LLVM does not
+    // see past.
+    let ends = hay.slice(from: size - 1, to: hay.count)
+    let starts = hay.slice(from: 0, to: ends.count)
+    let first = SIMD<U8, 16>(repeating: needle[0])
+    let last = SIMD<U8, 16>(repeating: needle[size - 1])
+    var i = 0
+    while i <= ends.count &- 16 {
+        var bits = (SIMD<U8, 16>.load(from: starts, at: i).lanesEqual(first) & SIMD<U8, 16>.load(from: ends, at: i).lanesEqual(last)).bits
+        while bits != 0 {
+            let at = i &+ bits.trailingZeroCount
+            if same(hay, at, needle) {
+                return at
+            }
+
+            bits = bits & (bits &- 1)
+        }
+
+        i = i &+ 16
+    }
+
+    while i < ends.count {
+        if same(hay, i, needle) {
+            return i
+        }
+
+        i += 1
+    }
+
+    return -1
+}
+
+@main
+fn main() {
+    let long = "the quick brown fox jumps over the lazy dog, then naps"
+    let cases: (String, String)[>..] = [
+        ("", ""), ("", "a"), ("abc", ""), ("abc", "c"), ("abc", "abcd"), ("short", "ort"), ("short", "x"),
+        (long, "naps"), (long, "s"), (long, "the lazy"), (long, "dog, then"), (long, "cat"), (long, long),
+        ("0123456789abcdefXY", "XY"), ("0123456789abcdef0123456789abcdeZ", "eZ"), ("0123456789abcdef", "f"),
+        ("aé, b", "é"), ("prix: 5 €, 7 € et 9 €", "9 €"), ("€€€€€€€€€€€€", "€€"), ("a😀b😀c😀d😀e😀f", "f"),
+        ("😀😀😀😀😀😀😀😀", "😀😀"), ("x😀😀😀😀😀😀😀😀y", "😀y"), ("éééééééééééé", "é\u{1F600}"),
+    ]
+    for (text, part) in cases {
+        let scalar = scalarFind(text, part)
+        let vector = vectorFind(text, part)
+        let range = text.utf8Slice().firstRange(of: part.utf8Slice())
+        print("\(scalar) \(vector == scalar) \((range?.lowerBound ?? -1) == scalar)")
+    }
+}
+//=== a-loop-over-the-bytes-checks-no-index
+//@ run: dump ir -O --after-llvm --function Test.commas
+//@ view: grep -c @sable_trap_at|@sable_array_from_elements|@sable_retain|@sable_release|atomicrmw
+//@ agree:
+// A loop bounded by the slice's count reads each byte with no check of its
+// index, and the slice is the string's own bytes where it keeps them:
+// nothing copied, nothing retained or released, no trap left.
+module Test
+
+@inline(never)
+fn commas(_ text: String) -> Int {
+    let bytes = text.utf8Slice()
+    var count = 0
+    for i in 0..<bytes.count {
+        if bytes[i] == 0x2C {
+            count = count &+ 1
+        }
+    }
+
+    return count
+}
+
+@main
+fn main() {
+    print(commas("a, b, c"))
+    print(commas("no commas, but one"))
+}
+//=== a-loop-over-the-bytes-agrees
+//@ source: a-loop-over-the-bytes-checks-no-index
+//=== a-vector-load-of-the-bytes-is-one-load-and-one-check
+//@ run: dump ir -O --after-llvm --function Test.sixteenAt
+//@ view: grep -c = load <16 x i8>, ptr %\S+, align 1$|@sable_trap_at|@sable_array_from_elements|@sable_retain|@sable_release|atomicrmw
+//@ agree:
+// Sixteen bytes of the string loaded at once: one unaligned vector load from
+// the string's own bytes, after the one check that all sixteen are there,
+// and nothing copied or counted: two lines.
+module Test
+
+@inline(never)
+fn sixteenAt(_ text: String, _ at: Int) -> U64 {
+    let bytes = text.utf8Slice()
+    return SIMD<U8, 16>.load(from: bytes, at: at).lanesEqual(SIMD(repeating: 0x2C)).bits
+}
+
+@main
+fn main() {
+    print(sixteenAt("0123456789,bcdef!", 1))
+    print(sixteenAt(",,,,,,,,,,,,,,,,,,,,", 4))
+}
+//=== a-vector-load-of-the-bytes-agrees
+//@ source: a-vector-load-of-the-bytes-is-one-load-and-one-check
+//=== a-vector-search-loop-checks-no-load
+//@ source: a-search-a-vector-at-a-time-agrees-with-one-a-byte
+//@ requires: clang:23/99
+//@ run: dump ir -O --after-llvm --function Test.vectorFind
+//@ view: grep -c @sable_trap_at|@sable_array_from_elements|@sable_retain|@sable_release|atomicrmw
+//@ agree:
+// The search's loops read the string's bytes, sixteen at a time and one at a
+// time, with no check of an index nor a copy of the bytes. What is left
+// to LLVM to fold: LLVM 23 folds every check, LLVM 20 (CI's) keeps one or
+// two, so the case needs the newer one.
+//=== a-kept-slice-is-a-copy
+// A slice kept past the string — returned, stored — is the bytes copied
+// into a buffer of its own, and a write through any slice of them changes
+// a copy, never the string.
+module Test
+
+struct Holder {
+    var bytes: U8[:]
+}
+
+@inline(never)
+fn kept(_ text: String) -> U8[:] {
+    return text.utf8Slice()
+}
+
+@main
+fn main() {
+    var bytes = kept("héllo" + "\(3)")
+    bytes[0] = 0x48
+    let holder = Holder { bytes: "kept".utf8Slice() }
+    let text = "abc"
+    var view = text.utf8Slice()
+    view[1] = 0x42
+    print("\(bytes.count) \(bytes[0]) \(holder.bytes.count) \(view[1]) \(text)")
+    print("".utf8Slice().count)
+}
+//=== a-read-past-the-end-traps
+// The slice is checked against its own count, the string's bytes.
+module Test
+
+@inline(never)
+fn byte(_ text: String, _ at: Int) -> U8 {
+    return text.utf8Slice()[at]
+}
+
+@main
+fn main() {
+    print(byte("é", 1))
+    print(byte("é", 2))
+}

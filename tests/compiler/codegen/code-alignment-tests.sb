@@ -1,0 +1,62 @@
+//@ run: dump ir -O --after-llvm --function Test.steps
+//@ view: grep -o align 16 \{
+// A build for speed (-O2, -O3) aligns every function to 16 bytes and every
+// loop's header to 32 (#887, NativeBuild.alignsCode, docs/06 §6.1): a hot
+// loop's time does not move with where its function lands in the program.
+// The function's alignment is in its IR, which a link that optimises the
+// program compiles; the loops' is clang's -falign-loops and the linker's
+// -mllvm -align-loops.
+//=== a-function-is-aligned-to-16-bytes-at-o2
+module Test
+
+@inline(never)
+fn steps(_ start: Int) -> Int {
+    var n = start
+    var count = 0
+    while n != 1 {
+        n = n % 2 == 0 ? n / 2 : 3 * n + 1
+        count += 1
+    }
+    return count
+}
+
+@main
+fn main() {
+    print(steps(Runtime.argumentCount() + 26))
+}
+//=== a-function-is-not-aligned-in-a-build-for-size
+//@ source: a-function-is-aligned-to-16-bytes-at-o2
+//@ run: dump ir -Os --after-llvm --function Test.steps
+//@ view: grep -c align 16 \{
+// -Os and -Oz leave functions at the target's least alignment: they are
+// built for size, and padding is what they save.
+//=== a-loop-header-is-aligned-to-32-bytes-at-o2
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// The loop the benchmark calls, which runs until the numbers say and so
+// is neither unrolled nor vectorised, is one loop whose header the
+// assembly starts on a multiple of 32 bytes ('.p2align 5'): the link's
+// assembly where the link is lld's (Linux, Windows), the IR compiled whole
+// elsewhere. Apple's assembly writes the header's label and its comment on
+// lines of their own.
+sable bench benches --emit asm --function Steps.steps Steps.collatz | grep -o \.p2align(?=\s+5\b[^\n]*\n(?:\S+:[ \t]*;[^\n]*\n)?[^\n]*Inner Loop Header)
+//--- benches/steps.sb
+module Steps
+
+import Sable.Testing
+
+@inline(never)
+fn steps(_ start: Int) -> Int {
+    var n = start
+    var count = 0
+    while n != 1 {
+        n = n % 2 == 0 ? n / 2 : 3 * n + 1
+        count += 1
+    }
+    return count
+}
+
+@bench
+fn collatz(_ b: Bencher) {
+    b.check("\(b.iterate { steps(blackBox(27)) })")
+}

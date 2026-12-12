@@ -385,7 +385,7 @@ public struct NativeBuild {
         // same bytes (#686). Both in the directory, by the files' names.
         let directory = "\(made.path)"
         let objectName = "program" + (target.platform == .Windows ? ".obj" : ".o")
-        var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !lto.isEmpty, namesFrames: !options.optimise, extraAttributes: NativeBuild.sizeAttributes(options))
+        var ir = NativeBuild.forTarget(llvmIr, target, inlinesRuntime: !lto.isEmpty, namesFrames: !options.optimise, extraAttributes: NativeBuild.levelAttributes(options))
         if !NativeBuild.positionIndependentFlags(options).isEmpty {
             ir = NativeBuild.withPicLevel(ir)
         }
@@ -419,6 +419,7 @@ public struct NativeBuild {
         compiling.append(contentsOf: NativeBuild.sysrootFlags(options))
         compiling.append(contentsOf: NativeBuild.compileFlags(options))
         compiling.append(contentsOf: NativeBuild.mergeFlags(options))
+        compiling.append(contentsOf: NativeBuild.alignmentFlags(options))
         compiling.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         compiling.append(contentsOf: NativeObjects.bitcode(options))
         compiling.append(contentsOf: target.irFlags)
@@ -456,6 +457,7 @@ public struct NativeBuild {
         leading.append(contentsOf: NativeBuild.compileFlags(options))
         leading.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         leading.append(contentsOf: lto)
+        leading.append(contentsOf: NativeBuild.alignmentLinkFlags(options, target.family, lto))
         if splits {
             leading.append(contentsOf: NativeBuild.ltoPartitionFlags(options, target, wanted))
         }
@@ -1422,6 +1424,7 @@ public struct NativeBuild {
         var flags = options.targetOrHost.clangFlags
         flags.append(contentsOf: NativeBuild.sysrootFlags(options))
         flags.append(contentsOf: ["-c", level, "-fvisibility=hidden"])
+        flags.append(contentsOf: NativeBuild.alignmentFlags(options))
         flags.append(contentsOf: NativeBuild.sectionFlags(options.targetOrHost))
         flags.append(contentsOf: NativeBuild.positionIndependentFlags(options))
         for flag in lto {
@@ -1531,17 +1534,71 @@ public struct NativeBuild {
     /// optimisation, where a backtrace names every function.
     public static fn mergesFunctions(_ options: NativeOptions) -> Bool => options.optLevel == "s" || options.optLevel == "z"
 
-    /// What every function of the program is marked with in a build for
-    /// size, as clang marks a C file's: 'optsize' at '-Os', and 'minsize'
-    /// too at '-Oz'. LLVM decides by them, not by the level it is run at,
-    /// how much to inline, unroll and vectorise: without them the link's
-    /// optimisation, which compiles the program's code, built it for speed.
-    /// None at any other level.
-    public static fn sizeAttributes(_ options: NativeOptions) -> String? {
+    /// What every function of the program is marked with at its level. In a
+    /// build for size, as clang marks a C file's: 'optsize' at '-Os', and
+    /// 'minsize' too at '-Oz'. LLVM decides by them, not by the level it is
+    /// run at, how much to inline, unroll and vectorise: without them the
+    /// link's optimisation, which compiles the program's code, built it for
+    /// speed. In a build for speed ('alignsCode'), its alignment
+    /// ('functionAlignment'), which the IR carries into the bitcode a link
+    /// optimises. None at any other level.
+    public static fn levelAttributes(_ options: NativeOptions) -> String? {
+        if NativeBuild.alignsCode(options) {
+            return "align=\(NativeBuild.functionAlignment)"
+        }
+
         return match options.optLevel {
             case "s" => "optsize"
             case "z" => "minsize optsize"
             default  => none
+        }
+    }
+
+    /// Whether a build aligns its functions and its loops' headers (#887):
+    /// one for speed, '-O2' or '-O3', as GCC does there. Otherwise a hot
+    /// loop's time moves with where its function lands in the program —
+    /// which any function added or taken away before it changes — against
+    /// the 32- and 64-byte windows a processor fetches and caches decoded
+    /// instructions in, though its code is the same.
+    public static fn alignsCode(_ options: NativeOptions) -> Bool => options.optLevel == "2" || options.optLevel == "3"
+
+    /// The bytes a function starts on a multiple of where 'alignsCode':
+    /// x86-64's LLVM default, which AArch64's (4) is raised to.
+    public static let functionAlignment = 16
+
+    /// The bytes a loop's header starts on a multiple of where
+    /// 'alignsCode': a 32-byte window holds the start of the loop's body
+    /// whatever the address its function lands at (docs/06 §6.1).
+    public static let loopAlignment = 32
+
+    /// What compiles code aligned where 'alignsCode': clang's own
+    /// '-falign-loops', which LLVM takes for every loop's header, and
+    /// '-falign-functions' for C (the IR's functions carry it themselves,
+    /// 'levelAttributes'). Neither reaches code a link optimises
+    /// ('alignmentLinkFlags').
+    public static fn alignmentFlags(_ options: NativeOptions) -> String[>..] {
+        if !NativeBuild.alignsCode(options) {
+            return []
+        }
+
+        return ["-falign-functions=\(NativeBuild.functionAlignment)", "-falign-loops=\(NativeBuild.loopAlignment)"]
+    }
+
+    /// What has a link that optimises the program ('lto') align its loops'
+    /// headers as 'alignmentFlags' has clang: LLVM's '-align-loops',
+    /// given to the linker's LLVM (lld's and Apple's linker's '-mllvm',
+    /// lld-link's '/mllvm:'). Clang does not pass its '-falign-loops' on
+    /// to the link. None for WebAssembly, which has no such windows.
+    public static fn alignmentLinkFlags(_ options: NativeOptions, _ family: NativePlatform, _ lto: String[>..]) -> String[>..] {
+        if !NativeBuild.alignsCode(options) || lto.isEmpty {
+            return []
+        }
+
+        let option = "-align-loops=\(NativeBuild.loopAlignment)"
+        return match NativeTarget.familyOf(family) {
+            case .Windows       => ["-Wl,/mllvm:" + option]
+            case .Linux, .MacOS => ["-Wl,-mllvm," + option]
+            default             => []
         }
     }
 

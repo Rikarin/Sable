@@ -88,6 +88,32 @@ which takes the runtime's object whole — and in what start-up and a trap
 reach: a backtrace's line table reader is most of what `full` adds to a
 small program.
 
+**Code alignment** (#887). A build for speed (`-O2`, `-O3`;
+`NativeBuild.alignsCode`) starts every function on a multiple of 16 bytes
+and every loop's header on a multiple of 32, as GCC does at `-O2` and
+clang's `-falign-functions`/`-falign-loops` ask. A processor fetches, decodes
+and caches a loop's instructions by 32- and 64-byte windows, so the same
+loop at another offset in them runs at another speed: when a function added
+before it moved `sequence-reader`'s timed closure from 0 to 16 mod 64 in
+the linked program, its code byte for byte the same, it ran 1.2× slower.
+Aligned, a loop's header is where its code puts it whatever lands before
+its function. The function's alignment is in the IR (`align=16` in the
+group of attributes every function is given, `levelAttributes`), so it
+reaches the bitcode a link optimises; AArch64's LLVM aligns functions to 4
+bytes otherwise, x86-64's to 16 already. The loops' is LLVM's target option,
+which bitcode does not carry: clang's `-falign-loops=32` where a unit or the
+runtime is compiled, and `-mllvm -align-loops=32` given to the linker
+(`/mllvm:` to lld-link) where the link optimises the program — clang passes
+neither its `-falign-loops` nor anything like it to the link. LLVM aligns
+every loop's header so, not only the innermost; its one option for those
+alone is x86's (`-x86-experimental-pref-innermost-loop-alignment`), and
+none reaches AArch64's. `-Os`, `-Oz`, `-O1` and `-O0` align nothing more
+than LLVM does. Measured on Windows x86-64 (`.text` of the linked
+harness): 32 bytes add 2.0–2.4% to `sequence-reader`, `time-zone`,
+`frozen-int`, `map-int`, `regex`, `json-read` and `sort`, and 1.0% to the
+compiler's own (46.3 MB; 0.7% of its file); 64 bytes would add 6–7%, and
+the innermost loops alone at 32 bytes 1.3–1.5%.
+
 ## 6.2 Object header and metadata
 
 ```c

@@ -253,10 +253,10 @@ public struct Tracing: PipelineBehavior {
         self.trace = trace
     }
 
-    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+    public async fn handle<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
         trace.add("\(name) in \(type(of: request).name)")
         do {
-            let response = try await next.proceed(request)
+            let response = try await next()
             trace.add("\(name) out")
             return response
         } catch {
@@ -272,13 +272,13 @@ public struct Caching: PipelineBehavior, Injectable {
         return Caching()
     }
 
-    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+    public async fn handle<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
         if let increment = request as? Increment, increment.value == 100 {
             let cached: any Any = 0
             return cached as! R.Response
         }
 
-        return try await next.proceed(request)
+        return try await next()
     }
 }
 
@@ -286,31 +286,66 @@ public struct Caching: PipelineBehavior, Injectable {
 public struct Twice: PipelineBehavior {
     public init() { }
 
-    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
-        _ = try await next.proceed(request)
-        return try await next.proceed(request)
+    public async fn handle<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        _ = try await next()
+        return try await next()
     }
 }
 
-/// Hands on an Increment in place of a Ping, which it cannot.
-public struct Swapping: PipelineBehavior {
-    public init() { }
+/// Says each stream request as it is asked for and as its stream is given,
+/// under its name.
+public struct StreamTracing: StreamPipelineBehavior {
+    let name: String
+    let trace: Trace
 
-    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
-        _ = try await next.proceed(Increment(1))
-        return try await next.proceed(request)
+    public init(_ name: String, trace: Trace) {
+        self.name = name
+        self.trace = trace
+    }
+
+    public fn handle<R: StreamRequest>(_ request: R, next: () throws -> AsyncThrowingStream<R.Element, any Error>) throws -> AsyncThrowingStream<R.Element, any Error> {
+        trace.add("\(name) in \(type(of: request).name)")
+        do {
+            let stream = try next()
+            trace.add("\(name) out")
+            return stream
+        } catch {
+            trace.add("\(name) caught \(error.description())")
+            throw error
+        }
     }
 }
 
-/// Hands on a Ping of its text trimmed, in place of the one it was given.
-public struct Trimming: PipelineBehavior {
-    public init() { }
+/// Gives a Countdown of 0 a stream of its own, as a cache would; hands on
+/// the rest.
+public struct StreamCaching: StreamPipelineBehavior, Injectable {
+    public static fn make(_ services: ServiceScope) throws -> StreamCaching {
+        return StreamCaching()
+    }
 
-    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
-        if let ping = request as? Ping {
-            return try await next.proceed(Ping(ping.text.trimmed()) as! R)
+    public fn handle<R: StreamRequest>(_ request: R, next: () throws -> AsyncThrowingStream<R.Element, any Error>) throws -> AsyncThrowingStream<R.Element, any Error> {
+        if let countdown = request as? Countdown, countdown.from == 0 {
+            let (stream, continuation) = AsyncThrowingStream<R.Element, any Error>.make()
+            let cached: any Any = 42
+            continuation.yield(cached as! R.Element)
+            continuation.finish()
+            return stream
         }
 
-        return try await next.proceed(request)
+        return try next()
+    }
+}
+
+/// Refuses a Countdown from a number below -5, before its stream is asked
+/// for.
+public struct StreamRefusing: StreamPipelineBehavior {
+    public init() { }
+
+    public fn handle<R: StreamRequest>(_ request: R, next: () throws -> AsyncThrowingStream<R.Element, any Error>) throws -> AsyncThrowingStream<R.Element, any Error> {
+        if let countdown = request as? Countdown, countdown.from < -5 {
+            throw Refused.Once
+        }
+
+        return try next()
     }
 }

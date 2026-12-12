@@ -653,7 +653,10 @@ public struct NativeBuild {
         // archive made again of the same objects is the same bytes — a
         // macOS program with debug information keeps its archives beside
         // it, where its debug map names them (#686).
-        let (archiver, arguments) = NativeBuild.archiver(target, temporary, names)
+        guard let (archiver, arguments) = NativeBuild.archiver(target, temporary, names) else {
+            return NativeBuildResult(false, NativeBuild.noArchiver(target), setup: true)
+        }
+
         guard let (exitCode, output) = NativeBuild.run(archiver, arguments, in: members, environment: [("ZERO_AR_DATE", "1")]) else {
             return NativeBuildResult(false, "could not run the archiver: '\(archiver)' cannot be started; set AR to one that can write archives for \(target.triple)")
         }
@@ -682,7 +685,9 @@ public struct NativeBuild {
 
     /// What makes a static library of 'objects': '$AR' when it is set; for
     /// Windows, LLVM's 'llvm-lib', which writes the archives Microsoft's
-    /// linker reads; elsewhere the system's 'ar'.
+    /// linker reads; for Android, the NDK's 'llvm-ar'; elsewhere what
+    /// 'archiverProgram' chooses. None when the target's objects need an
+    /// 'llvm-ar' and none is found ('noArchiver').
     ///
     /// On Windows the archive takes in compiler-rt's builtins too, as
     /// 'llvm-lib' merges a library it is given: the program and the runtime
@@ -690,7 +695,7 @@ public struct NativeBuild {
     /// nor its linker has them, where on macOS and Linux every C compiler
     /// links them in. So the library is still all a C program needs beside
     /// its own objects.
-    static fn archiver(_ target: NativeTarget, _ output: String, _ objects: String[>..]) -> (String, String[>..]) {
+    static fn archiver(_ target: NativeTarget, _ output: String, _ objects: String[>..]) -> (String, String[>..])? {
         var archived: String[>..] = ["rcs", output]
         archived.append(contentsOf: objects)
         if let ar = Environment.variable("AR"), !ar.isEmpty {
@@ -710,7 +715,11 @@ public struct NativeBuild {
         }
 
         if target.platform != .Windows {
-            return (NativeBuild.llvmArchiver ?? "ar", archived)
+            guard let program = NativeBuild.archiverProgram(target, ArchiverSearch.current) else {
+                return none
+            }
+
+            return (program, archived)
         }
 
         var arguments: String[>..] = ["/out:" + output]
@@ -720,6 +729,89 @@ public struct NativeBuild {
         }
 
         return (NativeBuild.llvmLib ?? "llvm-lib", arguments)
+    }
+
+    /// The archiver of a target that is not Windows's, as 'search' finds
+    /// one: the C compiler's own 'llvm-ar' ('llvmArchiver'); else the
+    /// system's 'ar' where it reads the target's objects
+    /// ('systemArchives'); else the first 'llvm-ar' of
+    /// 'llvmArchiverCandidates' that is there. None when there is none:
+    /// a system's 'ar' given another format's objects leaves them out of
+    /// the archive or its index (Apple's reads Mach-O alone, GNU's indexes
+    /// no WebAssembly), so it is never fallen back to (#844).
+    public static fn archiverProgram(_ target: NativeTarget, _ search: ArchiverSearch) -> String? {
+        if let own = search.compilersOwn() {
+            return own
+        }
+
+        if NativeBuild.systemArchives(target.family, search.host) {
+            return "ar"
+        }
+
+        for candidate in NativeBuild.llvmArchiverCandidates(search) {
+            if search.exists(candidate) {
+                return candidate
+            }
+        }
+
+        return none
+    }
+
+    /// Whether the system's 'ar' on 'host' archives the objects of a target
+    /// of 'family': the host's own format, never WebAssembly.
+    public static fn systemArchives(_ family: NativePlatform, _ host: NativePlatform) -> Bool {
+        return family != .Wasi && family == NativeTarget.familyOf(host)
+    }
+
+    /// Where an 'llvm-ar' is looked for when the C compiler names none of
+    /// its own, in order: beside the C compiler, when it is given as a path;
+    /// each directory of the path; Homebrew's LLVM, on macOS; and wasi-sdk's
+    /// 'bin' ('$WASI_SDK_PATH', '/opt/wasi-sdk').
+    public static fn llvmArchiverCandidates(_ search: ArchiverSearch) -> String[>..] {
+        let windows = search.host == .Windows
+        let name = windows ? "llvm-ar.exe" : "llvm-ar"
+        var directories: String[>..] = []
+        let compilerDirectory = Path.directory(search.compiler)
+        if compilerDirectory != "." {
+            directories.append(compilerDirectory)
+        }
+
+        for directory in search.path.split(windows ? ";" : ":", maxSplits: .max, omittingEmpty: true) {
+            directories.append("\(directory)")
+        }
+
+        if search.host == .MacOS {
+            directories.append(contentsOf: ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"])
+        }
+
+        if let sdk = search.wasiSdk, !sdk.isEmpty {
+            directories.append(Path.join(sdk, "bin"))
+        }
+
+        if !windows {
+            directories.append("/opt/wasi-sdk/bin")
+        }
+
+        var candidates: String[>..] = []
+        for directory in directories {
+            candidates.append(Path.join(directory, name))
+        }
+
+        return candidates
+    }
+
+    /// Why a static library for 'target' cannot be made: its objects need
+    /// LLVM's 'llvm-ar', and none is found.
+    public static fn noArchiver(_ target: NativeTarget) -> String {
+        let install = NativeTarget.host.platform == .MacOS ? "install LLVM ('brew install llvm')" : "install LLVM"
+        return "archiving for \(target.given) needs LLVM's llvm-ar, as the system's ar cannot index its objects, and none was found "
+            + "(beside the C compiler '\(NativeBuild.compilerPath)', on PATH, in Homebrew's LLVM or in wasi-sdk): \(install), or set AR to an llvm-ar, or CC to a clang that has one beside it"
+    }
+
+    /// Why a build for 'target' cannot archive its libraries, said before
+    /// anything is compiled; none when it can.
+    public static fn missingArchiver(_ target: NativeTarget) -> String? {
+        return NativeBuild.archiver(target, "", []) == none ? NativeBuild.noArchiver(target) : none
     }
 
     /// 'llvm-ar' and 'llvm-lib', each asked once by whichever thread asks
@@ -2164,5 +2256,37 @@ public struct NativeBuild {
         }
 
         return (exitCode, said)
+    }
+}
+
+/// What the archiver of a build is chosen with ('NativeBuild.archiverProgram',
+/// #844): the C compiler, its own 'llvm-ar' (asked when wanted), the
+/// directories of the path, wasi-sdk's root, the host, and whether a file is
+/// there. A test gives its own.
+public struct ArchiverSearch {
+    public let compiler: String
+    public let compilersOwn: () -> String?
+    public let path: String
+    public let wasiSdk: String?
+    public let host: NativePlatform
+    public let exists: (String) -> Bool
+
+    public init(compiler: String, compilersOwn: @escaping () -> String?, path: String, wasiSdk: String?, host: NativePlatform, exists: @escaping (String) -> Bool) {
+        self.compiler = compiler
+        self.compilersOwn = compilersOwn
+        self.path = path
+        self.wasiSdk = wasiSdk
+        self.host = host
+        self.exists = exists
+    }
+
+    /// This process's: '$CC', '$PATH', '$WASI_SDK_PATH', and the file system.
+    public static var current: ArchiverSearch {
+        get {
+            return ArchiverSearch(
+                compiler: NativeBuild.compilerPath, compilersOwn: { NativeBuild.llvmArchiver }, path: Environment.variable("PATH") ?? "",
+                wasiSdk: Environment.variable("WASI_SDK_PATH"), host: NativeTarget.host.platform, exists: { File.exists($0) }
+            )
+        }
     }
 }

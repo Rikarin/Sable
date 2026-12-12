@@ -237,16 +237,24 @@ public struct NativeSplit {
             }
         }
 
-        // The groups placed, the biggest first, each in the part with the
-        // fewest bytes so far; the first part has the globals.
+        // The groups placed in the order of their leaders' names, each part
+        // taking the next run of them up to its share of the module, a group
+        // in the part its middle falls in; the first part has the globals.
+        // Placed as they were, the biggest first, each in the part with the
+        // fewest bytes so far, a group grown or shrunk by an edit far from
+        // it moved every group placed after it, and inlining in the code the
+        // edit never touched with them: '_ = f()' for 'f()' in 20 cold calls moved Anbu's hot
+        // layout code from inlined to out of line (#804). In order of names,
+        // an edit moves only the groups at a cut it shifts, and a type's
+        // functions, named alike, are in one part, where they inline.
         var owner = Int[>..](repeating: -1, count: pieces.count)
-        var load = Int[>..](repeating: 0, count: parts)
+        var firstBytes = 0
         var size = Int[>..](repeating: 0, count: pieces.count)
         var leaders: Int[>..] = []
         for k in 0..<pieces.count {
             if pieces[k].entity == .First {
                 owner[k] = 0
-                load[0] += pieces[k].end - pieces[k].start
+                firstBytes += pieces[k].end - pieces[k].start
             } else if pieces[k].entity == .Function {
                 let leader = NativeSplit.groupOf(&group, k)
                 if size[leader] == 0 {
@@ -258,20 +266,20 @@ public struct NativeSplit {
         }
 
         leaders.sort { a, b in
-            return size[a] != size[b] ? size[a] > size[b] : a < b
+            return NativeSplit.namedBefore(bytes, pieces[a], pieces[b]) || !NativeSplit.namedBefore(bytes, pieces[b], pieces[a]) && a < b
+        }
+
+        var whole = firstBytes
+        for leader in leaders {
+            whole += size[leader]
         }
 
         var part = Int[>..](repeating: -1, count: pieces.count)
+        var before = firstBytes
         for leader in leaders {
-            var least = 0
-            for p in 1..<parts {
-                if load[p] < load[least] {
-                    least = p
-                }
-            }
-
-            part[leader] = least
-            load[least] += size[leader]
+            let middle = (before + size[leader] / 2) * parts / (whole < 1 ? 1 : whole)
+            part[leader] = middle < parts - 1 ? middle : parts - 1
+            before += size[leader]
         }
 
         for k in 0..<pieces.count {
@@ -850,6 +858,22 @@ public struct NativeSplit {
     /// Whether 'text' is somewhere from 'start', ending by 'end'.
     static fn contains(_ bytes: Utf8View, _ start: Int, _ end: Int, _ text: String) -> Bool =>
         NativeSplit.find(bytes, start, end, text) >= 0
+
+    /// Whether the name 'a' defines comes before the one 'b' does, byte
+    /// by byte, a name before those it starts.
+    static fn namedBefore(_ bytes: Utf8View, _ a: IrPiece, _ b: IrPiece) -> Bool {
+        let length = a.nameEnd - a.nameStart
+        let other = b.nameEnd - b.nameStart
+        for j in 0..<(length < other ? length : other) {
+            let x = bytes[a.nameStart + j]
+            let y = bytes[b.nameStart + j]
+            if x != y {
+                return x < y
+            }
+        }
+
+        return length < other
+    }
 
     /// Whether the 'length' bytes from 'a' are those from 'b'.
     static fn same(_ bytes: Utf8View, _ a: Int, _ b: Int, _ length: Int) -> Bool {

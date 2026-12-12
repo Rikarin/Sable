@@ -1003,7 +1003,10 @@ A single file's optimised build whose link optimises the whole program
 (#742): one a megabyte of IR, from two to sixteen, so that the parts are
 the same on every machine, as many compiled at once as `-j` says (one a
 processor by default), and the link, which merges them before it
-optimises, generates its code in as many partitions. An internal symbol
+optimises, generates its code in as many partitions. The functions are
+dealt to the parts in the order of their names, each part the next run of
+them, so that an edit elsewhere moves no function to another part but
+those at a cut it shifts, nor what that function's part inlines (#804). An internal symbol
 another part uses is hidden in the parts and internal again after the
 link; a function always inlined, or a constant of literal data, is copied
 into each part that uses it, and another part's function small enough to

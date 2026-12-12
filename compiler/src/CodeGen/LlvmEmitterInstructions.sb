@@ -25,6 +25,8 @@ extension FunctionEmitter {
                 case "Aes"               => ["+aes", "+ssse3", "+sse4.1"]
                 case "Sha1", "Sha256"    => ["+sha", "+ssse3", "+sse4.1"]
                 case "Crc32c"            => ["+crc32", "+ssse3", "+sse4.1", "+sse4.2"]
+                case "Aes256"            => ["+aes", "+pclmul", "+ssse3", "+sse4.1", "+avx2", "+vaes", "+vpclmulqdq"]
+                case "Aes512"            => ["+aes", "+pclmul", "+ssse3", "+sse4.1", "+avx2", "+vaes", "+vpclmulqdq", "+avx512f", "+avx512vl", "+avx512bw"]
                 default                  => none
             }
         }
@@ -44,7 +46,7 @@ extension FunctionEmitter {
 
     fn instruction(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         let op = SimdBuiltins.op(builtin.name)
-        let family = SimdBuiltins.instructionFamily(builtin.name)!
+        let family = SimdBuiltins.instructionFamily(builtin.name, builtin.operands.map { $0.type })!
         let arch = emitter.arch
         let ownArch = SimdBuiltins.instructionArch(builtin.name)
         guard let features = FunctionEmitter.featuresOf(family, arch), ownArch == none || ownArch! == arch else {
@@ -67,10 +69,15 @@ extension FunctionEmitter {
     fn x86Instruction(_ op: String, _ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         let words = "<2 x i64>"
         let lanes = "<4 x i32>"
+        // AES's rounds and the carry-less product of 256 or 512 bits are
+        // VAES's and VPCLMULQDQ's, their intrinsics named for the width.
+        let blocks = (builtin.operands[0].type as? VectorType).map { $0.count * SilType.integerInfo($0.element)!.bits / 128 } ?? 1
+        let suffix = blocks == 1 ? "" : ".\(128 * blocks)"
+        let wide = "<\(2 * blocks) x i64>"
         match op {
             case "carryless_multiply_low", "carryless_multiply_high" => {
                 let selector = op == "carryless_multiply_low" ? 0x00 : 0x11
-                line("\(result()) = call \(words) \(intrinsic("llvm.x86.pclmulqdq", words, [words, words, "i8"]))(\(words) \(operands[0]), \(words) \(operands[1]), i8 \(selector))")
+                line("\(result()) = call \(wide) \(intrinsic("llvm.x86.pclmulqdq\(suffix)", wide, [wide, wide, "i8"]))(\(wide) \(operands[0]), \(wide) \(operands[1]), i8 \(selector))")
             }
 
             case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last" => {
@@ -82,8 +89,8 @@ extension FunctionEmitter {
                 }
 
                 let found = fresh()
-                line("\(found) = call \(words) \(intrinsic("llvm.x86.aesni.\(name)", words, [words, words]))(\(words) \(asWords(operands[0])), \(words) \(asWords(operands[1])))")
-                line("\(result()) = bitcast \(words) \(found) to <16 x i8>")
+                line("\(found) = call \(wide) \(intrinsic("llvm.x86.aesni.\(name)\(suffix)", wide, [wide, wide]))(\(wide) \(asWords(operands[0], blocks)), \(wide) \(asWords(operands[1], blocks)))")
+                line("\(result()) = bitcast \(wide) \(found) to <\(16 * blocks) x i8>")
             }
 
             case "aes_inverse_mix_columns" => {
@@ -264,10 +271,11 @@ extension FunctionEmitter {
         }
     }
 
-    /// Sixteen bytes as the two 64-bit lanes x86-64's AES intrinsics take.
-    fn asWords(_ value: String) -> String {
+    /// Sixteen bytes, or so many blocks of them, as the 64-bit lanes
+    /// x86-64's AES intrinsics take.
+    fn asWords(_ value: String, _ blocks: Int = 1) -> String {
         let cast = fresh()
-        line("\(cast) = bitcast <16 x i8> \(value) to <2 x i64>")
+        line("\(cast) = bitcast <\(16 * blocks) x i8> \(value) to <\(2 * blocks) x i64>")
         return cast
     }
 

@@ -101,6 +101,8 @@ enum {
     INSTRUCTIONS_SHA512 = 1 << 4,               // ARMv8.2's SHA512, and SHA3, which LLVM gives with it
     INSTRUCTIONS_CRC32 = 1 << 5,                // ARMv8's CRC32 of IEEE 802.3's polynomial
     INSTRUCTIONS_CRC32C = 1 << 6,               // SSE4.2's CRC32; ARMv8's CRC32C
+    INSTRUCTIONS_AES256 = 1 << 7,               // VAES and VPCLMULQDQ with AVX2: two blocks at a time
+    INSTRUCTIONS_AES512 = 1 << 8,               // those with AVX-512: four
     INSTRUCTIONS_ASKED = 1 << 30,
 };
 
@@ -121,6 +123,14 @@ static int32_t instructions_found(void) {
     found |= vectors && (c >> 20 & 1) ? INSTRUCTIONS_CRC32C : 0;
     if (vectors && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1)) {
         found |= INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256;
+    }
+
+    // VAES and VPCLMULQDQ, on registers the system keeps (processor_known,
+    // which SABLE_PORTABLE=avx2 holds to AVX2's).
+    int features = processor_known();
+    bool aes = (found & INSTRUCTIONS_AES) && (found & INSTRUCTIONS_CARRYLESS_MULTIPLY);
+    if (aes && (features & PROCESSOR_AVX2) && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (c >> 9 & 1) && (c >> 10 & 1)) {
+        found |= INSTRUCTIONS_AES256 | ((features & PROCESSOR_AVX512) ? INSTRUCTIONS_AES512 : 0);
     }
 
     return found;

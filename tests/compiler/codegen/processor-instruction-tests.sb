@@ -238,6 +238,74 @@ fn main() {
     let edge = SIMD<U64, 2>([U64.max, U64.max])
     print(Platform.processorHas(.CarrylessMultiply) ? edge.carrylessMultiplyLow(edge) : product(U64.max, U64.max))
 }
+//=== two-and-four-blocks-at-once-are-each-block-alone
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Text
+
+fn block(_ seed: U8) -> SIMD<U8, 16> {
+    var bytes = SIMD<U8, 16>()
+    var value = seed
+    for i in 0..<16 {
+        bytes[i] = value
+        value = value &* 29 &+ 7
+    }
+
+    return bytes
+}
+
+/// AES's rounds and the carry-less product of two and four blocks, where
+/// the processor has VAES and VPCLMULQDQ, against each block's alone: each
+/// width in a function of its own, which is compiled for it.
+@main
+fn main() {
+    let blocks = [block(1), block(7), block(11), block(200)]
+    let keys = [block(3), block(91), block(17), block(250)]
+    var same = true
+    if Platform.processorHas(.Aes256) {
+        same = same && two(blocks, keys)
+    }
+
+    if Platform.processorHas(.Aes512) {
+        same = same && four(blocks, keys)
+    }
+
+    print(same)
+}
+
+fn words(_ block: SIMD<U8, 16>) -> SIMD<U64, 2> => SIMD<U64, 2>.reinterpreting(block)
+
+@inline(never)
+fn two(_ blocks: SIMD<U8, 16>[], _ keys: SIMD<U8, 16>[]) -> Bool {
+    let (a, b, keyA, keyB) = (blocks[0], blocks[1], keys[0], keys[1])
+    let both = SIMD<U8, 32>.concat(a, b)
+    let key = SIMD<U8, 32>.concat(keyA, keyB)
+    var same = both.aesEncryptRound(key: key) == SIMD<U8, 32>.concat(a.aesEncryptRound(key: keyA), b.aesEncryptRound(key: keyB))
+    same = same && both.aesEncryptLastRound(key: key) == SIMD<U8, 32>.concat(a.aesEncryptLastRound(key: keyA), b.aesEncryptLastRound(key: keyB))
+    same = same && both.aesDecryptRound(key: key) == SIMD<U8, 32>.concat(a.aesDecryptRound(key: keyA), b.aesDecryptRound(key: keyB))
+    same = same && both.aesDecryptLastRound(key: key) == SIMD<U8, 32>.concat(a.aesDecryptLastRound(key: keyA), b.aesDecryptLastRound(key: keyB))
+    let x = SIMD<U64, 4>.reinterpreting(both)
+    let y = SIMD<U64, 4>.reinterpreting(key)
+    same = same && x.carrylessMultiplyLow(y) == SIMD<U64, 4>.concat(words(a).carrylessMultiplyLow(words(keyA)), words(b).carrylessMultiplyLow(words(keyB)))
+    return same && x.carrylessMultiplyHigh(y) == SIMD<U64, 4>.concat(words(a).carrylessMultiplyHigh(words(keyA)), words(b).carrylessMultiplyHigh(words(keyB)))
+}
+
+@inline(never)
+fn four(_ blocks: SIMD<U8, 16>[], _ keys: SIMD<U8, 16>[]) -> Bool {
+    let all = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(blocks[0], blocks[1]), SIMD<U8, 32>.concat(blocks[2], blocks[3]))
+    let key = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(keys[0], keys[1]), SIMD<U8, 32>.concat(keys[2], keys[3]))
+    let rounds = SIMD<U8, 64>.concat(
+        SIMD<U8, 32>.concat(blocks[0].aesEncryptRound(key: keys[0]), blocks[1].aesEncryptRound(key: keys[1])),
+        SIMD<U8, 32>.concat(blocks[2].aesEncryptRound(key: keys[2]), blocks[3].aesEncryptRound(key: keys[3]))
+    )
+    let low = SIMD<U64, 8>.concat(
+        SIMD<U64, 4>.concat(words(blocks[0]).carrylessMultiplyLow(words(keys[0])), words(blocks[1]).carrylessMultiplyLow(words(keys[1]))),
+        SIMD<U64, 4>.concat(words(blocks[2]).carrylessMultiplyLow(words(keys[2])), words(blocks[3]).carrylessMultiplyLow(words(keys[3])))
+    )
+    return all.aesEncryptRound(key: key) == rounds && SIMD<U64, 8>.reinterpreting(all).carrylessMultiplyLow(SIMD<U64, 8>.reinterpreting(key)) == low
+}
 //=== crc-instructions-give-the-catalogues-check-values
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -951,7 +1019,7 @@ import Sable.Text
 
 @main
 fn main() {
-    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c]
+    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512]
     for family in families {
         print("\(family) \(Platform.processorHas(family))")
     }
@@ -973,6 +1041,26 @@ fn main() {
 
 @inline(never)
 fn folded(_ a: SIMD<U64, 2>) -> SIMD<U64, 2> => a.carrylessMultiplyLow(a) ^ a.carrylessMultiplyHigh(a)
+//=== a-function-of-two-blocks-at-once-is-compiled-for-vaes
+//@ run: build --emit llvm-ir --target x86_64-unknown-linux-gnu
+//@ view: grep -o llvm\.x86\.aesni\.aesenc\.256\([^)]*\)|llvm\.x86\.pclmulqdq\.256\([^)]*\)|"target-features"="[^"]*"
+module Test
+
+import Sable.Text
+
+@main
+fn main() {
+    let a = SIMD<U8, 32>(repeating: 7)
+    if Platform.processorHas(.Aes256) {
+        print(rounds(a))
+    }
+}
+
+@inline(never)
+fn rounds(_ a: SIMD<U8, 32>) -> SIMD<U8, 32> {
+    let x = SIMD<U64, 4>.reinterpreting(a.aesEncryptRound(key: a))
+    return SIMD<U8, 32>.reinterpreting(x.carrylessMultiplyLow(x))
+}
 //=== a-function-using-them-is-compiled-for-them-2
 //@ run: build --emit llvm-ir --target aarch64-unknown-linux-gnu
 //@ view: grep -o llvm\.aarch64\.neon\.pmull64\([^)]*\)|"target-features"="[^"]*"

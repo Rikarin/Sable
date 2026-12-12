@@ -71,9 +71,7 @@ enum {
     CRYPTO_SHA1 = 8,
     CRYPTO_WIDE = 16,   // of SHA-512's and Keccak's, the AVX-512 ones
     CRYPTO_ASKED = 128,
-    CRYPTO_AES = 256,          // AES, and the carryless multiplication GHASH is done by
-    CRYPTO_VAES = 512,         // those on two blocks at once
-    CRYPTO_VAES_WIDE = 1024,   // and on four
+    CRYPTO_AES = 256,          // AES, for the runtime's random generator (ciphers.c)
     CRYPTO_VECTORS = 2048,     // what ChaCha20 and Poly1305 need, which every one has
     CRYPTO_AVX2 = 4096,
     CRYPTO_ADX = 8192,         // MULX, ADCX and ADOX, for Montgomery multiplication
@@ -338,9 +336,6 @@ static int crypto_features(void) {
     bool wide = (processor_known() & PROCESSOR_AVX512) != 0;
     if (processor_has_avx2()) {
         features |= CRYPTO_SHA512 | CRYPTO_KECCAK | CRYPTO_AVX2;
-        if ((features & CRYPTO_AES) && (c >> 9 & 1) && (c >> 10 & 1)) {   // VAES and VPCLMULQDQ
-            features |= CRYPTO_VAES | (wide && (b >> 30 & 1) ? CRYPTO_VAES_WIDE : 0);   // AVX-512's BW
-        }
     }
 
     return features | (wide ? CRYPTO_WIDE : 0);
@@ -772,7 +767,7 @@ __attribute__((target("bmi2,adx"))) static void montgomery_square_adx(uint64_t *
 // look at once find the same. SABLE_CRYPTO_PORTABLE=1 says it has none, so
 // that the tests can run the portable code where the kernels would;
 // SABLE_CRYPTO_NARROW=1 that it has no AVX-512, so that they can run AVX2's,
-// and SABLE_CRYPTO_NARROW=2 that the ciphers have no AVX2 either.
+// and SABLE_CRYPTO_NARROW=2 that ChaCha20 has no AVX2 either.
 static int crypto_available(void) {
     static int known;
     int features = __atomic_load_n(&known, __ATOMIC_RELAXED);
@@ -781,7 +776,7 @@ static int crypto_available(void) {
         const char *narrow = getenv("SABLE_CRYPTO_NARROW");
         features = CRYPTO_ASKED | (portable != NULL && strcmp(portable, "1") == 0 ? 0 : crypto_features());
         if (narrow != NULL && (strcmp(narrow, "1") == 0 || strcmp(narrow, "2") == 0)) {
-            features &= ~(CRYPTO_WIDE | CRYPTO_VAES_WIDE | (narrow[0] == '2' ? CRYPTO_VAES | CRYPTO_AVX2 : 0));
+            features &= ~(CRYPTO_WIDE | (narrow[0] == '2' ? CRYPTO_AVX2 : 0));
         }
 
         __atomic_store_n(&known, features, __ATOMIC_RELAXED);

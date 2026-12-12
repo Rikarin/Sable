@@ -1,16 +1,17 @@
 module Sable.Crypto
 
 /// An AES key's round keys, in memory zeroed when the last cipher that has
-/// them goes: as the processor's instructions take them, or as the portable
-/// code does (and for GCM what GHASH multiplies by). A value, as the memory
-/// it holds is shared and never changed after it is made.
+/// them goes: as the processor's instructions take them (AesInstructions),
+/// or as the portable code does (and for GCM what GHASH multiplies by). A
+/// value, as the memory it holds is shared and never changed after it is
+/// made.
 struct AesKey: Sendable {
     let memory: SecretMemory
 
     /// Where the portable code's round keys are in the memory, after how
-    /// many rounds there are, and where its hash key is. A kernel has its own
-    /// order (runtime/ciphers.c), and 1024 bytes are enough for either; a
-    /// kernel's for GCM, without the inverse cipher's, has 768.
+    /// many rounds there are, and where its hash key is. The instructions'
+    /// have their own order (AesInstructions), and 1024 bytes are enough for
+    /// either; theirs for GCM, without the inverse cipher's, has 768.
     static var portableOffset: Int => 16
 
     static var hashOffset: Int => 976
@@ -20,34 +21,44 @@ struct AesKey: Sendable {
         try AesKey.check(key)
         memory = SecretMemory(count: 1024)
         unsafe {
-            _ = AesKey.expand(key, at: memory.address)
+            #if INSTRUCTION_BUILTINS
+            if aesByInstructions() {
+                AesInstructions.expand(memory.address, key: key.memory.address, count: key.byteCount, inverse: true)
+                return
+            }
+            #endif
+
+            AesKey.expand(key, at: memory.address)
         }
     }
 
-    /// The same for GCM, with what GHASH multiplies by: a kernel's without
-    /// the inverse cipher's round keys, as GCM decrypts by the cipher too.
+    /// The same for GCM, with what GHASH multiplies by: the instructions'
+    /// without the inverse cipher's round keys, as GCM decrypts by the
+    /// cipher too.
     init(hashing key: SymmetricKey) throws(CryptoError) {
         try AesKey.check(key)
-        let made = SecretMemory(count: 768)
-        unsafe {
-            if Native.cipher(Native.aesEncryptingKey, made.address, 0, from: key.memory.address, to: 0, count: key.byteCount) {
-                _ = Native.cipher(Native.gcmKey, made.address, 0, from: 0, to: 0, count: 0)
-                memory = made
-                return
+        #if INSTRUCTION_BUILTINS
+        if aesByInstructions() {
+            let made = SecretMemory(count: 768)
+            unsafe {
+                AesInstructions.expand(made.address, key: key.memory.address, count: key.byteCount, inverse: false)
+                AesInstructions.hashKey(made.address)
             }
+
+            memory = made
+            return
         }
+        #endif
 
         memory = SecretMemory(count: 1024)
         let address = memory.address
         unsafe {
-            if AesKey.expand(key, at: address) {
-                _ = Native.cipher(Native.gcmKey, address, 0, from: 0, to: 0, count: 0)
-            } else {
-                // The zero block's cipher.
-                let blocks = SecretMemory(count: 64)
-                PortableModes.encrypt(address, blocks.address)
-                PortableModes.copyBlock(blocks.address, to: address &+ AesKey.hashOffset)
-            }
+            AesKey.expand(key, at: address)
+
+            // The zero block's cipher.
+            let blocks = SecretMemory(count: 64)
+            PortableModes.encrypt(address, blocks.address)
+            PortableModes.copyBlock(blocks.address, to: address &+ AesKey.hashOffset)
         }
     }
 
@@ -58,30 +69,28 @@ struct AesKey: Sendable {
         }
     }
 
-    /// The round keys written at the address, 1024 bytes: true for a
-    /// kernel's, false for the portable code's.
-    unsafe static fn expand(_ key: SymmetricKey, at address: Int) -> Bool {
+    /// The portable code's round keys written at the address, 1024 bytes.
+    unsafe static fn expand(_ key: SymmetricKey, at address: Int) {
         let count = key.byteCount
-        if Native.cipher(Native.aesKey, address, 0, from: key.memory.address, to: 0, count: count) {
-            return true
-        }
-
         store64((count / 4 + 6) unchecked as U64, address)
         BitslicedAes.expand(key.memory.address, byteCount: count, to: address &+ AesKey.portableOffset, rounds: count / 4 + 6)
-        return false
     }
 
     var address: Int => memory.address
 
     /// The block at an address enciphered, or deciphered, with room for three more after it.
     unsafe fn cipher(_ block: Int, decrypt: Bool) {
-        let kind = decrypt ? .EcbDecrypt : Cipher.EcbEncrypt
-        if !Native.cipher(kind as Int, address, 0, from: block, to: block, count: 16) {
-            if decrypt {
-                BitslicedAes.decrypt(address &+ AesKey.portableOffset, rounds: load64(address) unchecked as Int, block)
-            } else {
-                PortableModes.encrypt(address, block)
-            }
+        #if INSTRUCTION_BUILTINS
+        if aesByInstructions() {
+            AesInstructions.one(address, block, decrypt: decrypt)
+            return
+        }
+        #endif
+
+        if decrypt {
+            BitslicedAes.decrypt(address &+ AesKey.portableOffset, rounds: load64(address) unchecked as Int, block)
+        } else {
+            PortableModes.encrypt(address, block)
         }
     }
 }

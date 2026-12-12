@@ -15,16 +15,39 @@ extension SilInterpreter {
     fn instruction(_ builtin: BuiltinInst, _ operands: AnyValue[>..]) throws(SilTrap) -> AnyValue {
         let op = SimdBuiltins.op(builtin.name)
         match op {
+            // Of 256 or 512 bits, each 128 as the instruction of 128 does.
             case "carryless_multiply_low", "carryless_multiply_high" => {
                 let lane = op == "carryless_multiply_low" ? 0 : 1
-                let (low, high) = SilInterpreter.carrylessProduct(SilInterpreter.words64(operands[0])[lane], SilInterpreter.words64(operands[1])[lane])
-                return try SilInterpreter.vector64([low, high])
+                let a = SilInterpreter.words64(operands[0])
+                let b = SilInterpreter.words64(operands[1])
+                var product: U64[>..] = []
+                for block in 0..<a.count / 2 {
+                    let (low, high) = SilInterpreter.carrylessProduct(a[2 * block + lane], b[2 * block + lane])
+                    product.append(low)
+                    product.append(high)
+                }
+
+                return try SilInterpreter.vector64(product)
             }
 
-            case "aes_encrypt"             => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.mixColumns(AesSteps.subBytes(AesSteps.shiftRows(SilInterpreter.bytes(operands[0])))), SilInterpreter.bytes(operands[1])))
-            case "aes_encrypt_last"        => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.subBytes(AesSteps.shiftRows(SilInterpreter.bytes(operands[0]))), SilInterpreter.bytes(operands[1])))
-            case "aes_decrypt"             => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.inverseMixColumns(AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(SilInterpreter.bytes(operands[0])))), SilInterpreter.bytes(operands[1])))
-            case "aes_decrypt_last"        => return try SilInterpreter.vector8(SilInterpreter.added(AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(SilInterpreter.bytes(operands[0]))), SilInterpreter.bytes(operands[1])))
+            case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last" => {
+                let state = SilInterpreter.bytes(operands[0])
+                let key = SilInterpreter.bytes(operands[1])
+                var rounds: U8[>..] = []
+                for block in 0..<state.count / 16 {
+                    let bytes = SilInterpreter.bytesIn(state, 16 * block, 16 * block + 16)
+                    let mixed = match op {
+                        case "aes_encrypt"      => AesSteps.mixColumns(AesSteps.subBytes(AesSteps.shiftRows(bytes)))
+                        case "aes_encrypt_last" => AesSteps.subBytes(AesSteps.shiftRows(bytes))
+                        case "aes_decrypt"      => AesSteps.inverseMixColumns(AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(bytes)))
+                        default                 => AesSteps.inverseSubBytes(AesSteps.inverseShiftRows(bytes))
+                    }
+
+                    rounds.append(contentsOf: SilInterpreter.added(mixed, SilInterpreter.bytesIn(key, 16 * block, 16 * block + 16)))
+                }
+
+                return try SilInterpreter.vector8(rounds)
+            }
             case "aes_inverse_mix_columns" => return try SilInterpreter.vector8(AesSteps.inverseMixColumns(SilInterpreter.bytes(operands[0])))
             case "aes_key_assist" => {
                 // SubWord of words 1 and 3, and RotWord of each with the

@@ -2721,7 +2721,11 @@ x86-64's PCLMULQDQ, AArch64's PMULL); AES rounds of `SIMD<U8, 16>`
 (`aesEncryptRound(key:)`, `aesEncryptLastRound`, `aesDecryptRound`,
 `aesDecryptLastRound`, `aesInverseMixColumns`, `aesKeyGenerationAssist`:
 x86's AES-NI, and on AArch64 `aese`/`aesmc` and the like with the key added
-after, so that a round means the same on both); SHA-1's and SHA-256's
+after, so that a round means the same on both); the rounds and the product
+also on two or four blocks at once (`SIMD<U8, 32>` and `<U8, 64>`,
+`SIMD<U64, 4>` and `<U64, 8>`: x86-64's VAES and VPCLMULQDQ, with AVX2 or
+AVX-512, the families `Aes256` and `Aes512`, which their builtins take by
+their operands' width); SHA-1's and SHA-256's
 instructions of `SIMD<U32, 4>`, each architecture's own as it has them
 (x86's `sha1Rounds4`, `sha1NextE`, `sha1Message1`/`2`, `sha256Rounds2`,
 `sha256Message1`/`2`; AArch64's `sha1HashUpdateChoose`, `Parity`,
@@ -5106,18 +5110,22 @@ getauxval, IsProcessorFeaturePresent, cpuid); a kernel is asked for whole
 blocks (`crypto_blocks`) and says whether it did them, and where it did not
 the portable loop does. For tests, `SABLE_CRYPTO_PORTABLE=1` says the
 processor has none, `SABLE_CRYPTO_NARROW=1` that it has no AVX-512, and
-`SABLE_CRYPTO_NARROW=2` that the ciphers have no AVX2 either.
+`SABLE_CRYPTO_NARROW=2` that ChaCha20 has no AVX2 either; AES's by
+instructions follow `SABLE_PORTABLE` (`1` none, `avx2` no `Aes512`).
 Of the rest, MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
 
-The ciphers' kernels (`runtime/ciphers.c`) are asked for whole messages
-(`crypto_cipher`), from one slice to another or in place. AES is by AES-NI or
-ARMv8's instructions, eight registers side by side, of one block, or with
-VAES of two or four; GCM's GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or
-PMULL as they come out, eight registers' products added up before they are
-reduced. ChaCha20 is by whatever vectors there are (SSE2, AVX2, AVX-512,
-NEON) in 4, 8 or 16 blocks, Poly1305 in vectors of limbs of 26 bits, or for
-short messages in three words. `cipher_blocks.h`, `cipher_chacha.h` and
-`cipher_poly.h` are the loops, each included once for every width. The
+AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
+instructions (above) where it has AES's and the carry-less product: eight
+registers side by side, of one block, or with VAES of two or four; GCM's
+GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or PMULL as they come out, eight
+registers' products added up before they are reduced. The runtime keeps
+AES-256 in counter mode for its own random generator alone. ChaCha20's and
+Poly1305's kernels (`runtime/ciphers.c`) are asked for whole messages
+(`crypto_cipher`), from one slice to another or in place: ChaCha20 by
+whatever vectors there are (SSE2, AVX2, AVX-512, NEON) in 4, 8 or 16
+blocks, Poly1305 in vectors of limbs of 26 bits, or for short messages in
+three words. `cipher_chacha.h` and `cipher_poly.h` are the loops, each
+included once for every width. The
 portable code is bitsliced AES of four blocks (`BitslicedAes`), GHASH by
 multiplications with room for their carries (`PortableGhash`), and Poly1305
 by limbs: no table is indexed by a secret anywhere.

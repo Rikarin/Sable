@@ -1141,7 +1141,10 @@ static void instance_conformances(SableTypeMetadata *type, const SableAggregateS
     sable_set_ref(&type->conformances, records);
 }
 
-enum { LAYOUT_TAGGED = 0, LAYOUT_NULLABLE = 1, LAYOUT_BOOL = 2, LAYOUT_CHAR = 3, LAYOUT_FIELDS = 4 };
+// LAYOUT_TAG: an enum in its one payload's tag's spare values (#851), as
+// the compiler's TypeLayout.tagNiche lays one out: the payload at the start,
+// each empty case one of the values from 'spare' on, 'tag_bytes' wide.
+enum { LAYOUT_TAGGED = 0, LAYOUT_NULLABLE = 1, LAYOUT_BOOL = 2, LAYOUT_CHAR = 3, LAYOUT_FIELDS = 4, LAYOUT_TAG = 5 };
 
 typedef struct SableAggregateInstance {
     SableTypeMetadata type;
@@ -1151,6 +1154,7 @@ typedef struct SableAggregateInstance {
     int64_t tag_bytes;                // a tagged enum's tag
     int64_t some;                     // the case with the payload, for a nullable or niche layout
     int64_t spare;                    // a niche's first value no payload takes
+    int64_t tag_limit;                // the values a tag holds, as far as spare ones go
     int64_t part_count;               // its cases or fields
     int64_t key_count;                // and its type arguments after them
     const SableTypeMetadata **parts;  // each case's payload or null, each field, then each type argument
@@ -1172,8 +1176,11 @@ int64_t sable_enum_tag(const void *value, const SableTypeMetadata *type) {
     case LAYOUT_NULLABLE:
         return *(void *const *)value == NULL ? 1 - instance->some : instance->some;
     case LAYOUT_BOOL:
-    case LAYOUT_CHAR: {
-        int64_t scalar = instance->layout == LAYOUT_BOOL ? *(const uint8_t *)value : *(const uint32_t *)value;
+    case LAYOUT_CHAR:
+    case LAYOUT_TAG: {
+        int64_t scalar = instance->layout == LAYOUT_BOOL || (instance->layout == LAYOUT_TAG && instance->tag_bytes == 1)
+                             ? *(const uint8_t *)value
+                             : *(const uint32_t *)value;
         if (scalar < instance->spare) {
             return instance->some;
         }
@@ -1209,7 +1216,8 @@ void sable_enum_inject(void *value, int64_t tag, const SableTypeMetadata *type) 
 
         return;
     case LAYOUT_BOOL:
-    case LAYOUT_CHAR: {
+    case LAYOUT_CHAR:
+    case LAYOUT_TAG: {
         if (tag == instance->some) {
             return;
         }
@@ -1219,7 +1227,7 @@ void sable_enum_inject(void *value, int64_t tag, const SableTypeMetadata *type) 
             scalar += instance->parts[i] == NULL;
         }
 
-        if (instance->layout == LAYOUT_BOOL) {
+        if (instance->layout == LAYOUT_BOOL || (instance->layout == LAYOUT_TAG && instance->tag_bytes == 1)) {
             *(uint8_t *)value = (uint8_t)scalar;
         } else {
             *(uint32_t *)value = (uint32_t)scalar;
@@ -1413,6 +1421,14 @@ static char *aggregate_name(const SableAggregateInstance *made) {
     return name;
 }
 
+// That an enum's tag has values to spare from 'first' on, where it has, as
+// TypeLayout.spareTag says: an optional of it takes them.
+static void spare_tag(SableAggregateInstance *made, int64_t first) {
+    if (first < made->tag_limit) {
+        made->type.flags |= SABLE_TYPE_SPARE_TAG | (made->tag_bytes == 4 ? SABLE_TYPE_WIDE_TAG : 0) | (int64_t)((uint64_t)first << SABLE_TYPE_SPARE_SHIFT);
+    }
+}
+
 static void lay_out_enum(SableAggregateInstance *made) {
     const SableTypeMetadata *payload = NULL;
     int64_t payloads = 0, empties = 0;
@@ -1452,8 +1468,29 @@ static void lay_out_enum(SableAggregateInstance *made) {
         return;
     }
 
+    // In its one payload's tag's spare values, as many as it has.
+    if (payloads == 1 && (payload->flags & SABLE_TYPE_SPARE_TAG) != 0) {
+        int64_t tag_bytes = (payload->flags & SABLE_TYPE_WIDE_TAG) != 0 ? 4 : 1;
+        int64_t first = (int64_t)((uint64_t)payload->flags >> SABLE_TYPE_SPARE_SHIFT);
+        int64_t limit = tag_bytes == 1 ? 256 : 0x7FFFFFFF;
+        if (first + empties <= limit) {
+            made->layout = LAYOUT_TAG;
+            made->tag_bytes = tag_bytes;
+            made->spare = first;
+            made->tag_limit = limit;
+            type->size = payload->size;
+            type->alignment = payload->alignment;
+            bool trivial = (payload->flags & SABLE_TYPE_TRIVIAL) != 0;
+            type->flags |= trivial ? SABLE_TYPE_TRIVIAL : 0;
+            type->witnesses = trivial ? &sable_bits_witnesses : &aggregate_witnesses;
+            spare_tag(made, first + empties);
+            return;
+        }
+    }
+
     made->layout = LAYOUT_TAGGED;
     made->tag_bytes = made->part_count <= 256 ? 1 : 4;
+    made->tag_limit = made->tag_bytes == 1 ? 256 : 0x7FFFFFFF;
     int64_t size = 0, unit = 1;
     bool trivial = true;
     for (int64_t i = 0; i < made->part_count; i++) {
@@ -1476,6 +1513,9 @@ static void lay_out_enum(SableAggregateInstance *made) {
     type->alignment = align;
     type->flags |= trivial ? SABLE_TYPE_TRIVIAL : 0;
     type->witnesses = trivial ? &sable_bits_witnesses : &aggregate_witnesses;
+    if (made->part_count > 0) {
+        spare_tag(made, made->part_count);
+    }
 }
 
 static void lay_out_fields(SableAggregateInstance *made) {

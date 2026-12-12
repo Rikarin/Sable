@@ -620,7 +620,12 @@ unspecialised code takes one, and takes one back, as it is. So an optional
 of an object or a string is the reference, null for none; one of a Bool or
 a Char is the scalar, none one of its spare values (which the metadata of
 those types says with the flags `SABLE_TYPE_NULLABLE`, `_BOOL` and
-`_CHAR`); any other is a tag and the payload after it; a tuple's elements
+`_CHAR`); one of an enum whose tag has values to spare is the enum, none
+the first of them (#851: `Outcome<Int, any Error>?` is 16 bytes, as the
+union is; the enum's metadata says with `SABLE_TYPE_SPARE_TAG`, the first
+spare value in the flags from bit 32, `_WIDE_TAG` for a four-byte tag, and
+`T??` takes the next while any is left); any other is a tag and the
+payload after it; a tuple's elements
 follow one another, each aligned. Its value witnesses copy, destroy and
 visit the active case's payload or each element; the runtime says what case
 a value is (`sable_enum_tag`), where its payload or an element is

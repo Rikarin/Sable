@@ -178,6 +178,16 @@ The literal `none` is sugar for `Optional.None` and is only valid where an
 optional is expected. `Optional<T>` is a `@frozen union { Some(T), None }`, so
 `.Some(x)` and `.None` are also spellable; `none` is the idiomatic form.
 
+A value converts implicitly to an optional of its type, and an optional to an
+optional of it at any depth, wrapped as many times as it takes, as Swift's
+does: given an `inner: Int?`, `let d: Int??? = inner` is `.Some(.Some(inner))`,
+so an `inner` that is `none` makes `.Some(.Some(none))`, which holds a value.
+The literal `none` takes the type it is written for and is never wrapped:
+`let d: Int??? = none` is the outermost none. Assignment, arguments, returns
+and `==`/`!=` convert alike, so `d == inner` compares the two by what they
+hold, with `inner` wrapped to `d`'s depth first. An optional never converts
+to a shallower one: that takes unwrapping.
+
 ### Type syntax
 
 ```sable

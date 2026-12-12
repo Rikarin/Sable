@@ -2,7 +2,7 @@ module Compiler.CodeGen
 
 // The processor's instructions (SimdBuiltins.instructionFamily) as LLVM's
 // intrinsics: on x86-64 PCLMULQDQ, AES-NI, the SHA extensions and SSE4.2's
-// CRC32; on AArch64 PMULL, AES, SHA1, SHA256, SHA512 and CRC32. Each is its
+// CRC32; on AArch64 PMULL, AES, SHA1, SHA256, SHA512, SHA3 and CRC32. Each is its
 // instruction, or on AArch64 the few that do what x86-64's AES ones do
 // (the round key added after, and aeskeygenassist a shuffle of aese's
 // bytes). A function that uses one is compiled for the family's features
@@ -35,7 +35,7 @@ extension FunctionEmitter {
             return match family {
                 case "CarrylessMultiply", "Aes" => ["+aes"]
                 case "Sha1", "Sha256"           => ["+sha2"]
-                case "Sha512"                   => ["+sha2", "+sha3"]
+                case "Sha512", "Sha3"           => ["+sha2", "+sha3"]
                 case "Crc32", "Crc32c"          => ["+crc"]
                 default                         => none
             }
@@ -254,6 +254,33 @@ extension FunctionEmitter {
 
             case "sha512_schedule0" => {
                 line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.sha512su0", words, [words, words]))(\(words) \(operands[0]), \(words) \(operands[1]))")
+            }
+
+            case "sha3_xor3", "sha3_bit_clear_xor" => {
+                let name = op == "sha3_xor3" ? "eor3u.v2i64" : "bcaxu.v2i64"
+                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.\(name)", words, [words, words, words]))(\(words) \(operands[0]), \(words) \(operands[1]), \(words) \(operands[2]))")
+            }
+
+            case "sha3_rotate_xor" => {
+                line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.rax1", words, [words, words]))(\(words) \(operands[0]), \(words) \(operands[1]))")
+            }
+
+            // xar's rotation is its immediate: where it is not a constant as
+            // this is compiled, the two lanes' sum rotated by LLVM's funnel
+            // shift, which is what xar is.
+            case "sha3_xor_rotate" => {
+                if let constant = FunctionEmitter.literal(operands[2]) {
+                    line("\(result()) = call \(words) \(intrinsic("llvm.aarch64.crypto.xar", words, [words, words, "i64"]))(\(words) \(operands[0]), \(words) \(operands[1]), i64 \(constant & 63))")
+                    return
+                }
+
+                let sum = fresh()
+                let count = fresh()
+                let counts = fresh()
+                line("\(sum) = xor \(words) \(operands[0]), \(operands[1])")
+                line("\(count) = insertelement \(words) poison, i64 \(operands[2]), i64 0")
+                line("\(counts) = shufflevector \(words) \(count), \(words) poison, <2 x i32> zeroinitializer")
+                line("\(result()) = call \(words) \(intrinsic("llvm.fshr.v2i64", words, [words, words, words]))(\(words) \(sum), \(words) \(sum), \(words) \(counts))")
             }
 
             default => {

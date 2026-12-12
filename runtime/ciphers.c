@@ -3,9 +3,9 @@
 // bytes (below). AES and its modes, and GHASH, are Sable.Crypto's, over the
 // processor's instructions (AesInstructions.sb).
 //
-// As with the hashes (crypto.c), the portable code is Sable.Crypto's, each
-// kernel does exactly what it does, and none branches or indexes on the key
-// or the data: only on their lengths.
+// As with Montgomery's product (crypto.c), the portable code is
+// Sable.Crypto's, each kernel does exactly what it does, and none branches or
+// indexes on the key or the data: only on their lengths.
 
 #if defined(SABLE_CRYPTO_ARM64) || defined(SABLE_CRYPTO_X64)
 

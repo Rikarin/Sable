@@ -2714,8 +2714,9 @@ Base64 and Hex in blocks are `@vectorised` over it (`BinaryTextKernels.sb`:
 thirty-two bytes a step there and on arm64, by tbl, and none at x86's
 baseline, where the portable loops do it all). The runtime's C is
 dispatched too where that is what the work is: the check that UTF-8 is well-formed
-(SSSE3), asked for as the program runs. So are SHA-512 and a byte's count, which
-have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
+(SSSE3), asked for as the program runs. So is a byte's count, which
+has a form for AVX2 that gives the same bits; SHA-512's and Keccak's on
+x86-64 are `@vectorised` Sable (Cryptography, below); `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs
 the tests of the libraries with vectorised code at the baseline, at AVX2 and
@@ -2741,7 +2742,9 @@ instructions of `SIMD<U32, 4>`, each architecture's own as it has them
 `sha256Message1`/`2`; AArch64's `sha1HashUpdateChoose`, `Parity`,
 `Majority`, `sha1ScheduleUpdate0`/`1`, `sha256HashUpdate1`/`2`,
 `sha256ScheduleUpdate0`/`1`) and AArch64's SHA-512 (`sha512HashUpdate1`/`2`,
-`sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`); and the CRC instructions of
+`sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`) and SHA3, Keccak's steps
+(`sha3Xor3`, `sha3RotateXor`, `sha3XorRotate(_:by:)`, `sha3BitClearXor`, the
+family `Sha3`); and the CRC instructions of
 a `U32` register (`crc32Updated(with:)`, `crc32cUpdated(with:)`, a byte or
 eight). Their builtins are `simd_` ones (`SimdBuiltins.instructionFamily`),
 checked where they are used. `Platform.processorHas(_:)` says whether the
@@ -5108,21 +5111,28 @@ linked. The alternative was CommonCrypto, CNG and OpenSSL: three libraries
 whose algorithms differ (none has BLAKE3; SHA-3 and Argon2 depend on the
 version), the last of which a Linux machine need not have, and none of which
 the interpreter could call. What only they had is speed, which is the
-processor's instructions, and those are in `runtime/crypto.c`, for SHA-1,
-SHA-256, SHA-512 and Keccak: ARMv8's SHA instructions and ARMv8.2's, x86's
-SHA extensions, and for what those do not have AVX-512 or else AVX2 and BMI2
-(SHA-512's schedule is worked out two blocks at a time while the first one's
-rounds wait on each other; Keccak's lanes are in AVX-512's registers, or in
-the ordinary ones with BMI's). ARM's Keccak instructions are used on Apple's
-processors only, as Neoverse's do one at a time and the portable code is
-twice as fast there. Which the processor has is asked once (sysctl,
-getauxval, IsProcessorFeaturePresent, cpuid); a kernel is asked for whole
-blocks (`crypto_blocks`) and says whether it did them, and where it did not
-the portable loop does. For tests, `SABLE_CRYPTO_PORTABLE=1` says the
-processor has none, `SABLE_CRYPTO_NARROW=1` that it has no AVX-512, and
-`SABLE_CRYPTO_NARROW=2` that ChaCha20 has no AVX2 either; AES's by
-instructions follow `SABLE_PORTABLE` (`1` none, `avx2` no `Aes512`).
-Of the rest, MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
+processor's instructions, and those are builtins (above). SHA-1's, SHA-256's,
+SHA-512's and Keccak's compression functions are Sable's over them
+(`ShaInstructions.sb`): x86's SHA extensions and ARMv8's SHA1 and SHA256,
+ARMv8.2's SHA512, and its SHA3 for Keccak on Apple's processors only, as
+Neoverse's do them one at a time and the portable code is twice as fast
+there. x86-64 has no instructions for SHA-512 or Keccak; there they are
+`@vectorised`, in the builds for AVX2 (with BMI2) and AVX-512: SHA-512's
+schedule is worked out two blocks at a time, one in each half of the
+registers, while the first one's rounds wait on each other, the second's
+words kept on the stack for after and zeroed; Keccak's lanes are in the
+ordinary registers with BMI's instructions, or each in a register of its own
+with AVX-512's rotations and logic of three. A hash asks for whole blocks
+(`BlockHash.compressByInstructions`, `keccakByInstructions`) and runs the
+portable loop where they were not done. Each follows `Platform.processorHas`
+and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
+`SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
+`runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
+of carries at once, which LLVM has no intrinsic for) and the choice of
+ChaCha20's and Poly1305's kernels: `SABLE_CRYPTO_PORTABLE=1` says the
+processor has none of those, `SABLE_CRYPTO_NARROW=1` that it has no AVX-512,
+and `SABLE_CRYPTO_NARROW=2` that ChaCha20 has no AVX2 either. Of the rest,
+MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
 
 AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
 instructions (above) where it has AES's and the carry-less product: eight

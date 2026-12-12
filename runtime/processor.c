@@ -109,6 +109,7 @@ enum {
     INSTRUCTIONS_CRC32C = 1 << 6,               // SSE4.2's CRC32; ARMv8's CRC32C
     INSTRUCTIONS_AES256 = 1 << 7,               // VAES and VPCLMULQDQ with AVX2: two blocks at a time
     INSTRUCTIONS_AES512 = 1 << 8,               // those with AVX-512: four
+    INSTRUCTIONS_SHA3 = 1 << 9,                 // ARMv8.2's SHA3: Keccak's steps
     INSTRUCTIONS_ASKED = 1 << 30,
 };
 
@@ -155,11 +156,12 @@ static bool instructions_sysctl(const char *name) {
 static int32_t instructions_found(void) {
     // Every 64-bit Apple processor has AES, PMULL, SHA-1, SHA-256 and CRC32.
     int32_t found = INSTRUCTIONS_CARRYLESS_MULTIPLY | INSTRUCTIONS_AES | INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256 | INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C;
-    if (instructions_sysctl("hw.optional.arm.FEAT_SHA512") && instructions_sysctl("hw.optional.arm.FEAT_SHA3")) {
+    bool sha3 = instructions_sysctl("hw.optional.arm.FEAT_SHA3");
+    if (sha3 && instructions_sysctl("hw.optional.arm.FEAT_SHA512")) {
         found |= INSTRUCTIONS_SHA512;
     }
 
-    return found;
+    return found | (sha3 ? INSTRUCTIONS_SHA3 : 0);
 }
 
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__linux__)
@@ -177,6 +179,7 @@ static int32_t instructions_found(void) {
     found |= (has >> 6 & 1) ? INSTRUCTIONS_SHA256 : 0;
     found |= (has >> 7 & 1) ? INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C : 0;
     found |= (has >> 17 & 1) && (has >> 21 & 1) ? INSTRUCTIONS_SHA512 : 0;
+    found |= (has >> 17 & 1) ? INSTRUCTIONS_SHA3 : 0;
     return found;
 }
 
@@ -191,6 +194,7 @@ static int32_t instructions_found(void) {
     found |= IsProcessorFeaturePresent(30) ? INSTRUCTIONS_CARRYLESS_MULTIPLY | INSTRUCTIONS_AES | INSTRUCTIONS_SHA1 | INSTRUCTIONS_SHA256 : 0;
     found |= IsProcessorFeaturePresent(31) ? INSTRUCTIONS_CRC32 | INSTRUCTIONS_CRC32C : 0;
     found |= IsProcessorFeaturePresent(64) && IsProcessorFeaturePresent(65) ? INSTRUCTIONS_SHA512 : 0;
+    found |= IsProcessorFeaturePresent(64) ? INSTRUCTIONS_SHA3 : 0;
     return found;
 }
 

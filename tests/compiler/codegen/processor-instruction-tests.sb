@@ -672,6 +672,78 @@ fn sha512Arm(_ message: U8[>..]) -> String {
     return bigEndian64([ab[0], ab[1], cd[0], cd[1], ef[0], ef[1], gh[0], gh[1]])
 }
 
+let rotations: Int[>..] = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+
+let roundConstants: U64[>..] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+]
+
+/// SHA3-256 by AArch64's SHA3 instructions, a lane of Keccak's state in each
+/// register's lane 0: theta by eor3 and rax1, rho and pi by xar, chi by bcax.
+fn sha3Arm(_ message: U8[>..]) -> String {
+    var m = message
+    m.append(0x06)
+    while m.count % 136 != 0 {
+        m.append(0)
+    }
+
+    m[m.count - 1] = m[m.count - 1] | 0x80
+    var a: SIMD<U64, 2>[>..] = []
+    for _ in 0..<25 {
+        a.append(SIMD())
+    }
+
+    var at = 0
+    while at < m.count {
+        for i in 0..<17 {
+            a[i] = a[i] ^ SIMD(repeating: m.readU64(at: at + 8 * i, endian: .Little))
+        }
+
+        for round in 0..<24 {
+            var c: SIMD<U64, 2>[>..] = []
+            for x in 0..<5 {
+                c.append(a[x].sha3Xor3(a[x + 5], a[x + 10]).sha3Xor3(a[x + 15], a[x + 20]))
+            }
+
+            var d: SIMD<U64, 2>[>..] = []
+            for x in 0..<5 {
+                d.append(c[(x + 4) % 5].sha3RotateXor(c[(x + 1) % 5]))
+            }
+
+            var b = a
+            for x in 0..<5 {
+                for y in 0..<5 {
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = a[x + 5 * y].sha3XorRotate(d[x], by: (64 - rotations[x + 5 * y]) % 64)
+                }
+            }
+
+            for x in 0..<5 {
+                for y in 0..<5 {
+                    a[x + 5 * y] = b[x + 5 * y].sha3BitClearXor(b[(x + 2) % 5 + 5 * y], b[(x + 1) % 5 + 5 * y])
+                }
+            }
+
+            a[0] = a[0] ^ SIMD(repeating: roundConstants[round])
+        }
+
+        at += 136
+    }
+
+    var digest: U8[>..] = []
+    for i in 0..<4 {
+        for shift in [0, 8, 16, 24, 32, 40, 48, 56] {
+            digest.append(U8(a[i][0] >> U64(shift) & 0xFF))
+        }
+    }
+
+    return hex(digest)
+}
+
 @main
 fn main() {
     let known = [
@@ -682,15 +754,22 @@ fn main() {
         ("e61cfffe0d9195a525fc6cf06ca2d77119c24a40", "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5",
             "4b11459c33f52a22ee8236782714c150a3b2c60994e9acee17fe68947a3e6789f31e7668394592da7bef827cddca88c4e6f86e4df7ed1ae6cba71f3e98faee9f"),
     ]
+    let sha3: String[>..] = [
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+        "cce34485baf2bf2aca99b94833892a4f52896d3d153f7b840cc4f9fe695f1387",
+    ]
     for i in 0..<messages.count {
         #if arch(arm64)
         print(Platform.processorHas(.Sha1) ? sha1Arm(messages[i]) : known[i].0)
         print(Platform.processorHas(.Sha256) ? sha256Arm(messages[i]) : known[i].1)
         print(Platform.processorHas(.Sha512) ? sha512Arm(messages[i]) : known[i].2)
+        print(Platform.processorHas(.Sha3) ? sha3Arm(messages[i]) : sha3[i])
         #else
         print(Platform.processorHas(.Sha1) ? sha1X86(messages[i]) : known[i].0)
         print(Platform.processorHas(.Sha256) ? sha256X86(messages[i]) : known[i].1)
         print(known[i].2)
+        print(sha3[i])
         #endif
     }
 }
@@ -991,13 +1070,330 @@ fn sha512Arm(_ message: U8[>..]) -> String {
     return bigEndian64([ab[0], ab[1], cd[0], cd[1], ef[0], ef[1], gh[0], gh[1]])
 }
 
+let rotations: Int[>..] = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+
+let roundConstants: U64[>..] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+]
+
+/// SHA3-256 by AArch64's SHA3 instructions, a lane of Keccak's state in each
+/// register's lane 0: theta by eor3 and rax1, rho and pi by xar, chi by bcax.
+fn sha3Arm(_ message: U8[>..]) -> String {
+    var m = message
+    m.append(0x06)
+    while m.count % 136 != 0 {
+        m.append(0)
+    }
+
+    m[m.count - 1] = m[m.count - 1] | 0x80
+    var a: SIMD<U64, 2>[>..] = []
+    for _ in 0..<25 {
+        a.append(SIMD())
+    }
+
+    var at = 0
+    while at < m.count {
+        for i in 0..<17 {
+            a[i] = a[i] ^ SIMD(repeating: m.readU64(at: at + 8 * i, endian: .Little))
+        }
+
+        for round in 0..<24 {
+            var c: SIMD<U64, 2>[>..] = []
+            for x in 0..<5 {
+                c.append(a[x].sha3Xor3(a[x + 5], a[x + 10]).sha3Xor3(a[x + 15], a[x + 20]))
+            }
+
+            var d: SIMD<U64, 2>[>..] = []
+            for x in 0..<5 {
+                d.append(c[(x + 4) % 5].sha3RotateXor(c[(x + 1) % 5]))
+            }
+
+            var b = a
+            for x in 0..<5 {
+                for y in 0..<5 {
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = a[x + 5 * y].sha3XorRotate(d[x], by: (64 - rotations[x + 5 * y]) % 64)
+                }
+            }
+
+            for x in 0..<5 {
+                for y in 0..<5 {
+                    a[x + 5 * y] = b[x + 5 * y].sha3BitClearXor(b[(x + 2) % 5 + 5 * y], b[(x + 1) % 5 + 5 * y])
+                }
+            }
+
+            a[0] = a[0] ^ SIMD(repeating: roundConstants[round])
+        }
+
+        at += 136
+    }
+
+    var digest: U8[>..] = []
+    for i in 0..<4 {
+        for shift in [0, 8, 16, 24, 32, 40, 48, 56] {
+            digest.append(U8(a[i][0] >> U64(shift) & 0xFF))
+        }
+    }
+
+    return hex(digest)
+}
+
 @main
 fn main() {
     for message in messages {
         print(sha1X86(message) + " " + sha1Arm(message))
         print(sha256X86(message) + " " + sha256Arm(message))
         print(sha512Arm(message))
+        print(sha3Arm(message))
     }
+}
+//=== sha-kernels-give-the-portable-codes-digests
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Crypto
+
+/// The digests of messages of each length around the blocks' edges, all at
+/// once and in pieces, each hash's run through SHA-256 to one line: what the
+/// kernels (Sable.Crypto's ShaInstructions.sb, by the processor's
+/// instructions or a '@vectorised' build) give, and what the portable code
+/// gives under SABLE_PORTABLE=1 and in the interpreter, which the lines hold
+/// to the same.
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8.truncating(i &* 7 &+ 3))
+        i += 1
+    }
+
+    return bytes
+}
+
+@main
+fn main() {
+    let data = message(1100)
+    let lengths = [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 135, 136, 137, 167, 168, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1000, 1100]
+    var sha1 = Sha256()
+    var sha256 = Sha256()
+    var sha384 = Sha256()
+    var sha512 = Sha256()
+    var sha3 = Sha256()
+    var shake = Sha256()
+    var hmac = Sha256()
+    for n in lengths {
+        let m = data[..<n]
+        sha1.update(Insecure.Sha1.hash(m).bytes)
+        sha256.update(Sha256.hash(m).bytes)
+        sha384.update(Sha384.hash(m).bytes)
+        sha512.update(Sha512.hash(m).bytes)
+        sha3.update(Sha3_256.hash(m).bytes)
+        sha3.update(Sha3_512.hash(m).bytes)
+        var x = Shake128()
+        x.update(m)
+        var reader = x.reader()
+        shake.update(reader.read(count: 400))
+        let key = SymmetricKey(data[n / 2..<n / 2 + 40])
+        hmac.update(Hmac<Sha256>.authenticationCode(for: m, using: key).bytes)
+        hmac.update(Hmac<Sha512>.authenticationCode(for: m, using: key).bytes)
+    }
+
+    // In pieces of every size, each hash's state carried from one to the next.
+    var a = Insecure.Sha1()
+    var b = Sha256()
+    var c = Sha512()
+    var d = Sha3_256()
+    var at = 0
+    var step = 1
+    while at < data.count {
+        let end = at + step < data.count ? at + step : data.count
+        a.update(data[at..<end])
+        b.update(data[at..<end])
+        c.update(data[at..<end])
+        d.update(data[at..<end])
+        at = end
+        step = step * 5 % 257 + 1
+    }
+
+    print("SHA-1 \(sha1.finalize())")
+    print("SHA-256 \(sha256.finalize())")
+    print("SHA-384 \(sha384.finalize())")
+    print("SHA-512 \(sha512.finalize())")
+    print("SHA-3 \(sha3.finalize())")
+    print("SHAKE128 \(shake.finalize())")
+    print("HMAC \(hmac.finalize())")
+    print("pieces \(a.finalize()) \(b.finalize())")
+    print("pieces \(c.finalize())")
+    print("pieces \(d.finalize())")
+    let derived = try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(data[..<20]), salt: data[20..<36], iterations: 50, byteCount: 64)
+    print("PBKDF2 \(Digest(derived.bytes()))")
+}
+//=== sha-kernels-give-the-portable-codes-digests-portably
+//@ env: SABLE_PORTABLE=1
+module Test
+
+import Sable.Crypto
+
+/// The digests of messages of each length around the blocks' edges, all at
+/// once and in pieces, each hash's run through SHA-256 to one line: what the
+/// kernels (Sable.Crypto's ShaInstructions.sb, by the processor's
+/// instructions or a '@vectorised' build) give, and what the portable code
+/// gives under SABLE_PORTABLE=1 and in the interpreter, which the lines hold
+/// to the same.
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8.truncating(i &* 7 &+ 3))
+        i += 1
+    }
+
+    return bytes
+}
+
+@main
+fn main() {
+    let data = message(1100)
+    let lengths = [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 135, 136, 137, 167, 168, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1000, 1100]
+    var sha1 = Sha256()
+    var sha256 = Sha256()
+    var sha384 = Sha256()
+    var sha512 = Sha256()
+    var sha3 = Sha256()
+    var shake = Sha256()
+    var hmac = Sha256()
+    for n in lengths {
+        let m = data[..<n]
+        sha1.update(Insecure.Sha1.hash(m).bytes)
+        sha256.update(Sha256.hash(m).bytes)
+        sha384.update(Sha384.hash(m).bytes)
+        sha512.update(Sha512.hash(m).bytes)
+        sha3.update(Sha3_256.hash(m).bytes)
+        sha3.update(Sha3_512.hash(m).bytes)
+        var x = Shake128()
+        x.update(m)
+        var reader = x.reader()
+        shake.update(reader.read(count: 400))
+        let key = SymmetricKey(data[n / 2..<n / 2 + 40])
+        hmac.update(Hmac<Sha256>.authenticationCode(for: m, using: key).bytes)
+        hmac.update(Hmac<Sha512>.authenticationCode(for: m, using: key).bytes)
+    }
+
+    // In pieces of every size, each hash's state carried from one to the next.
+    var a = Insecure.Sha1()
+    var b = Sha256()
+    var c = Sha512()
+    var d = Sha3_256()
+    var at = 0
+    var step = 1
+    while at < data.count {
+        let end = at + step < data.count ? at + step : data.count
+        a.update(data[at..<end])
+        b.update(data[at..<end])
+        c.update(data[at..<end])
+        d.update(data[at..<end])
+        at = end
+        step = step * 5 % 257 + 1
+    }
+
+    print("SHA-1 \(sha1.finalize())")
+    print("SHA-256 \(sha256.finalize())")
+    print("SHA-384 \(sha384.finalize())")
+    print("SHA-512 \(sha512.finalize())")
+    print("SHA-3 \(sha3.finalize())")
+    print("SHAKE128 \(shake.finalize())")
+    print("HMAC \(hmac.finalize())")
+    print("pieces \(a.finalize()) \(b.finalize())")
+    print("pieces \(c.finalize())")
+    print("pieces \(d.finalize())")
+    let derived = try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(data[..<20]), salt: data[20..<36], iterations: 50, byteCount: 64)
+    print("PBKDF2 \(Digest(derived.bytes()))")
+}
+//=== sha-kernels-give-the-portable-codes-digests-at-avx2
+//@ env: SABLE_PORTABLE=avx2
+module Test
+
+import Sable.Crypto
+
+/// The digests of messages of each length around the blocks' edges, all at
+/// once and in pieces, each hash's run through SHA-256 to one line: what the
+/// kernels (Sable.Crypto's ShaInstructions.sb, by the processor's
+/// instructions or a '@vectorised' build) give, and what the portable code
+/// gives under SABLE_PORTABLE=1 and in the interpreter, which the lines hold
+/// to the same.
+fn message(_ count: Int) -> U8[>..] {
+    var bytes: U8[>..] = []
+    var i = 0
+    while i < count {
+        bytes.append(U8.truncating(i &* 7 &+ 3))
+        i += 1
+    }
+
+    return bytes
+}
+
+@main
+fn main() {
+    let data = message(1100)
+    let lengths = [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 135, 136, 137, 167, 168, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1000, 1100]
+    var sha1 = Sha256()
+    var sha256 = Sha256()
+    var sha384 = Sha256()
+    var sha512 = Sha256()
+    var sha3 = Sha256()
+    var shake = Sha256()
+    var hmac = Sha256()
+    for n in lengths {
+        let m = data[..<n]
+        sha1.update(Insecure.Sha1.hash(m).bytes)
+        sha256.update(Sha256.hash(m).bytes)
+        sha384.update(Sha384.hash(m).bytes)
+        sha512.update(Sha512.hash(m).bytes)
+        sha3.update(Sha3_256.hash(m).bytes)
+        sha3.update(Sha3_512.hash(m).bytes)
+        var x = Shake128()
+        x.update(m)
+        var reader = x.reader()
+        shake.update(reader.read(count: 400))
+        let key = SymmetricKey(data[n / 2..<n / 2 + 40])
+        hmac.update(Hmac<Sha256>.authenticationCode(for: m, using: key).bytes)
+        hmac.update(Hmac<Sha512>.authenticationCode(for: m, using: key).bytes)
+    }
+
+    // In pieces of every size, each hash's state carried from one to the next.
+    var a = Insecure.Sha1()
+    var b = Sha256()
+    var c = Sha512()
+    var d = Sha3_256()
+    var at = 0
+    var step = 1
+    while at < data.count {
+        let end = at + step < data.count ? at + step : data.count
+        a.update(data[at..<end])
+        b.update(data[at..<end])
+        c.update(data[at..<end])
+        d.update(data[at..<end])
+        at = end
+        step = step * 5 % 257 + 1
+    }
+
+    print("SHA-1 \(sha1.finalize())")
+    print("SHA-256 \(sha256.finalize())")
+    print("SHA-384 \(sha384.finalize())")
+    print("SHA-512 \(sha512.finalize())")
+    print("SHA-3 \(sha3.finalize())")
+    print("SHAKE128 \(shake.finalize())")
+    print("HMAC \(hmac.finalize())")
+    print("pieces \(a.finalize()) \(b.finalize())")
+    print("pieces \(c.finalize())")
+    print("pieces \(d.finalize())")
+    let derived = try! Pbkdf2<Sha512>.deriveKey(from: SymmetricKey(data[..<20]), salt: data[20..<36], iterations: 50, byteCount: 64)
+    print("PBKDF2 \(Digest(derived.bytes()))")
 }
 //=== one-the-target-has-not-traps
 //@ requires: arch:x64
@@ -1019,7 +1415,7 @@ import Sable.Text
 
 @main
 fn main() {
-    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512]
+    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3]
     for family in families {
         print("\(family) \(Platform.processorHas(family))")
     }

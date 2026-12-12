@@ -1,0 +1,129 @@
+module Sable.Transactions
+
+import Sable.Concurrency
+
+/// Changes gathered as work goes, then made all together in one
+/// transaction, or none of them: Fowler's unit of work. Each change is the
+/// work that makes it and the work that undoes it. The undo is what puts
+/// back a change made somewhere that has no transaction of its own — a
+/// file, a service — should the transaction roll back; a change made
+/// through a resource enlisted in the transaction (a database connection
+/// opened in it) needs none, as the resource rolls back with it.
+///
+/// `commit` runs the changes in the order registered, in a `Required`
+/// scope: in the transaction current, if any, and with it current, so what
+/// they open enlists in it. Where one throws, or the transaction rolls
+/// back after, the changes made are undone, the last first.
+///
+/// ```sable
+/// let saved = Mutex<String[>..]>([])
+/// let work = UnitOfWork()
+/// for name in ["order", "invoice"] {
+///     work.register({ saved.withLock { $0.append(name) } }, undo: { saved.withLock { $0.removeLast() } })
+/// }
+/// assert(work.pendingCount == 2)
+/// try! await work.commit()
+/// assert(saved.withLock { $0 } == ["order", "invoice"] && work.pendingCount == 0)
+///
+/// work.register({ saved.withLock { $0.append("refund") } }, undo: { saved.withLock { $0.removeLast() } })
+/// work.register({ throw CancellationError() }, undo: { })
+/// assert((try? await work.commit()) == none)
+/// assert(saved.withLock { $0 } == ["order", "invoice"])
+/// ```
+@immutable
+public final class UnitOfWork: Sendable {
+    let pending: Mutex<Change[>..]>
+
+    /// A unit of work with no changes.
+    public init() {
+        pending = Mutex([])
+    }
+
+    /// Adds a change, to be made as the unit commits: the work that makes
+    /// it, and the work that undoes it once made.
+    public fn register(_ change: @escaping @Sendable async () throws -> (), undo: @escaping @Sendable async () -> ()) {
+        pending.withLock { $0.append(Change(change, undo)) }
+    }
+
+    /// How many changes wait for `commit`.
+    public var pendingCount: Int => pending.withLock { $0.count }
+
+    /// Drops the changes that wait, made none of them.
+    public fn discard() {
+        pending.withLock { $0 = [] }
+    }
+
+    /// Makes the changes that wait, in a `Required` transaction scope, and
+    /// clears them: those made are undone if one throws, which is thrown,
+    /// or if the transaction rolls back. Joining a transaction, the changes
+    /// are made now and kept or undone as it ends.
+    public fn commit() async throws {
+        let changes = pending.withLock { (p: inout Change[>..]) -> Change[>..] in
+            let taken = p
+            p = []
+            return taken
+        }
+
+        if changes.isEmpty {
+            return
+        }
+
+        try await Transaction.scope(.Required) {
+            let made = UndoLog()
+            try Transaction.current!.enlist(made)
+            for change in changes {
+                try await change.make()
+                made.add(change)
+            }
+        }
+    }
+}
+
+// A change, and what undoes it.
+@immutable
+final class Change: Sendable {
+    let make: async () throws -> ()
+    let undo: async () -> ()
+
+    init(_ make: @escaping @Sendable async () throws -> (), _ undo: @escaping @Sendable async () -> ()) {
+        self.make = make
+        self.undo = undo
+    }
+}
+
+// The undoing of the changes a unit of work has made, in its transaction:
+// run, the last first, if it rolls back; dropped if it commits.
+@immutable
+final class UndoLog: TransactionResource {
+    let made: Mutex<Change[>..]>
+
+    init() {
+        made = Mutex([])
+    }
+
+    fn add(_ change: Change) {
+        made.withLock { $0.append(change) }
+    }
+
+    fn prepare() async throws -> PrepareVote {
+        return .Prepared
+    }
+
+    fn commit() async {
+        made.withLock { $0 = [] }
+    }
+
+    fn rollback() async {
+        let taken = made.withLock { (m: inout Change[>..]) -> Change[>..] in
+            let all = m
+            m = []
+            return all
+        }
+
+        var at = taken.count
+        while at > 0 {
+            at -= 1
+            await taken[at].undo()
+        }
+    }
+}

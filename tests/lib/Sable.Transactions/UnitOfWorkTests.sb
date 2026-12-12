@@ -1,0 +1,83 @@
+module UnitOfWorkTests
+
+// UnitOfWork: changes made together in one transaction, or undone. Run
+// with
+//     tools/stdlib-coverage.sh Sable.Transactions
+
+import Sable.Concurrency
+import Sable.Testing
+import Sable.Transactions
+
+import TransactionSupport
+
+// A unit of work whose changes and undos are noted in the journal.
+fn work(_ names: String[], _ journal: Journal, failing: String = "") -> UnitOfWork {
+    let unit = UnitOfWork()
+    for name in names {
+        unit.register({
+            if name == failing {
+                throw Failure("\(name) failed")
+            }
+
+            journal.add("+\(name)")
+        }, undo: { journal.add("-\(name)") })
+    }
+
+    return unit
+}
+
+@test
+fn theChangesAreMadeInOrderAndCleared() async throws {
+    let journal = Journal()
+    let unit = work(["orders", "stock", "invoice"], journal)
+    assertEqual(unit.pendingCount, 3)
+    try await unit.commit()
+    assertEqual(journal.text, "+orders +stock +invoice")
+    assertEqual(unit.pendingCount, 0)
+
+    // Committed again, there is nothing to make.
+    try await unit.commit()
+    assertEqual(journal.text, "+orders +stock +invoice")
+}
+
+@test
+fn aChangeThatThrowsUndoesThoseMadeTheLastFirst() async {
+    let journal = Journal()
+    let unit = work(["orders", "stock", "invoice"], journal, failing: "invoice")
+    let thrown = await expectThrows(Failure.self) { try await unit.commit() }
+    assertEqual(thrown, Failure("invoice failed"))
+    assertEqual(journal.text, "+orders +stock -stock -orders")
+    assertEqual(unit.pendingCount, 0)
+}
+
+@test
+fn theChangesAreUndoneWhenTheTransactionTheyJoinedRollsBack() async {
+    let journal = Journal()
+    let unit = work(["orders", "stock"], journal)
+    _ = try? await Transaction.scope {
+        try await unit.commit()
+        journal.add("made")
+        throw Failure("later")
+    }
+
+    assertEqual(journal.text, "+orders +stock made -stock -orders")
+}
+
+@test
+fn theChangesRunInTheTransactionAndWhatTheyEnlistCommitsWithThem() async throws {
+    let journal = Journal()
+    let unit = UnitOfWork()
+    unit.register({ try Transaction.current!.enlist(Recorder("db", journal), durability: .Durable) }, undo: { })
+    try await unit.commit()
+    assertEqual(journal.text, "db:prepare db:commit")
+}
+
+@test
+fn discardedChangesAreNeverMade() async throws {
+    let journal = Journal()
+    let unit = work(["orders"], journal)
+    unit.discard()
+    assertEqual(unit.pendingCount, 0)
+    try await unit.commit()
+    assertEqual(journal.text, "")
+}

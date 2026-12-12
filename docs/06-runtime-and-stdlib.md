@@ -2701,10 +2701,13 @@ baseline's, and the sums a 64-byte register a step in the build for AVX-512;
 what LLVM makes of a vector of 64 bytes there is one register too, Adler-32's
 and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
 (of elements narrower than 64 bits, which SSE2 cannot compare at once) and
-Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
-dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
-or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
-(SSSE3), each asked for as the program runs. So are SHA-512 and a byte's count, which
+Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle;
+the builds for AVX2 and AVX-512 have pshufb, which `SIMD.lookup` is there, and
+Base64 and Hex in blocks are `@vectorised` over it (`BinaryTextKernels.sb`:
+thirty-two bytes a step there and on arm64, by tbl, and none at x86's
+baseline, where the portable loops do it all). The runtime's C is
+dispatched too where that is what the work is: the check that UTF-8 is well-formed
+(SSSE3), asked for as the program runs. So are SHA-512 and a byte's count, which
 have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs

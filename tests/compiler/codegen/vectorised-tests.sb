@@ -689,3 +689,143 @@ fn total(_ xs: F32[:]) -> Int {
 fn main() {
     print(total(F32[>..](repeating: 1, count: 64)))
 }
+//=== a-lookup-is-pshufb-with-avx2-1
+//@ run: build --emit llvm-ir -O0 --target x86_64-unknown-linux-gnu
+//@ view: grep -o @llvm\.x86\.(?:ssse3|avx2|avx512)\.pshuf\.b(?:\.128|\.512)?
+module L
+
+@vectorised
+fn looked(_ bytes: U8[:]) -> Int {
+    let small = SIMD<U8, 16>.load(from: bytes, at: 0)
+    let large = SIMD<U8, 64>.load(from: bytes, at: 0)
+    let indices = SIMD<U8, 32>.load(from: bytes, at: 64)
+    let narrow = SIMD<U8, 16>.load(from: bytes, at: 96)
+    let a = small.lookup(indices)
+    let b = large.lookup(indices)
+    let c = small.lookup(narrow)
+    return Int(a.reduceAdd()) + Int(b.reduceAdd()) + Int(c.reduceAdd())
+}
+
+@main
+fn main() {
+    print(looked(U8[>..](repeating: 3, count: 128)))
+}
+//=== a-lookup-is-pshufb-with-avx2-2
+//@ run: build --emit llvm-ir -O0 --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)^define [^\n]*@"sable\.L\.looked\$baseline"\((?=[^\n]*\n(?:(?!\}\n)[^\n]*\n)*?[^\n]*pshuf)
+module L
+
+@vectorised
+fn looked(_ bytes: U8[:]) -> Int {
+    let small = SIMD<U8, 16>.load(from: bytes, at: 0)
+    let indices = SIMD<U8, 32>.load(from: bytes, at: 64)
+    return Int(small.lookup(indices).reduceAdd())
+}
+
+@main
+fn main() {
+    print(looked(U8[>..](repeating: 3, count: 128)))
+}
+//=== a-lookup-is-the-same-in-every-build-1
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module L
+
+/// Each lookup's lanes against the table's entries, an index at a time:
+/// tables of 16, 32 and 64 entries, 16, 32 and 64 indices, and indices
+/// past the table, which give zero.
+@vectorised
+fn wrong(_ bytes: U8[:]) -> Int {
+    let t16 = SIMD<U8, 16>.load(from: bytes, at: 0)
+    let t32 = SIMD<U8, 32>.load(from: bytes, at: 0)
+    let t64 = SIMD<U8, 64>.load(from: bytes, at: 0)
+    var errors = 0
+    var start = 64
+    while start + 64 <= bytes.count {
+        let i16 = SIMD<U8, 16>.load(from: bytes, at: start)
+        let i32 = SIMD<U8, 32>.load(from: bytes, at: start)
+        let i64 = SIMD<U8, 64>.load(from: bytes, at: start)
+        let found = [t16.lookup(i16).toArray(), t16.lookup(i32).toArray(), t16.lookup(i64).toArray(),
+            t32.lookup(i16).toArray(), t32.lookup(i32).toArray(), t64.lookup(i64).toArray(), t64.lookup(i32).toArray()]
+        let sizes = [16, 16, 16, 32, 32, 64, 64]
+        for k in 0..<found.count {
+            for lane in 0..<found[k].count {
+                let index = Int(bytes[start + lane])
+                let expected = index < sizes[k] ? bytes[index] : 0
+                if found[k][lane] != expected {
+                    errors += 1
+                }
+            }
+        }
+
+        start += 7
+    }
+
+    return errors
+}
+
+@main
+fn main() {
+    var bytes: U8[>..] = []
+    for i in 0..<64 {
+        bytes.append(((i * 37 + 11) % 256) unchecked as U8)
+    }
+
+    var state = 5
+    for _ in 0..<400 {
+        state = (state * 75 + 74) % 65537
+        bytes.append((state % 3 == 0 ? state % 256 : state % 70) unchecked as U8)
+    }
+
+    print(wrong(bytes))
+}
+//=== a-lookup-is-the-same-in-every-build-2
+//@ source: a-lookup-is-the-same-in-every-build-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_PORTABLE=avx2
+//=== a-lookup-is-the-same-in-every-build-3
+//@ source: a-lookup-is-the-same-in-every-build-1
+//@ run: run
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_PORTABLE=1
+//=== a-build-without-the-optimiser-has-its-builds-1
+//@ run: build --emit llvm-ir -O0 --target x86_64-unknown-linux-gnu
+//@ view: grep -o (?m)^define [^\n]*@"sable\.O\.firstAbove\$(?:avx2|avx512)"
+module O
+
+/// A helper not inlined, as without the optimiser, giving a vector, and an
+/// optional one: each build calls its own copy of it.
+@inline(never)
+fn above(_ v: SIMD<U8, 32>, _ floor: U8) -> SIMD<U8, 32>? {
+    let over = v.lanesGreater(than: SIMD<U8, 32>(repeating: floor))
+    return over.anyTrue ? v : none
+}
+
+@vectorised
+fn firstAbove(_ bytes: U8[:], _ floor: U8) -> Int {
+    var i = 0
+    while bytes.count - i >= 32 {
+        if let found = above(SIMD<U8, 32>.load(from: bytes, at: i), floor) {
+            return i + Int(found.reduceMax())
+        }
+
+        i += 32
+    }
+
+    return -1
+}
+
+@main
+fn main() {
+    var bytes = U8[>..](repeating: 1, count: 200)
+    bytes[150] = 9
+    print(firstAbove(bytes, 5))
+}
+//=== a-build-without-the-optimiser-has-its-builds-2
+//@ source: a-build-without-the-optimiser-has-its-builds-1
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-build-without-the-optimiser-has-its-builds-3
+//@ source: a-build-without-the-optimiser-has-its-builds-1
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1 SABLE_PORTABLE=avx2

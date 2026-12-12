@@ -1,0 +1,320 @@
+module Sable.Text
+
+// Hex and Base64 over whole blocks, by byte shuffles: thirty-two bytes a
+// step where the build has a shuffle that looks bytes up in a register —
+// the '@vectorised' builds for AVX2 and AVX-512 (pshufb) and arm64 (tbl) —
+// and none at x86-64's baseline (SSE2 has no such shuffle) or on wasm32,
+// where the portable loops of Hex.sb and Base64.sb do it all. Each kernel
+// says how many bytes of the source it took; decoding stops before the
+// first block with a byte that is no digit, which those loops then find
+// and say where it is. A kernel stores only within the room it is given.
+//
+// Base64's blocks are Muła and Lemire's ("Faster Base64 Encoding and
+// Decoding using AVX2 Instructions", 2018): three bytes of a group put
+// where two multiplications move each six-bit value to a byte of its own,
+// and back by two multiply-and-adds.
+//
+// A kernel does nothing in a build without a byte shuffle: x86-64's
+// baseline, and wasm32. Each asks that itself, 'buildVectorBytes()' in its
+// own body, which is its build's there: a callee not inlined, as in a build
+// without the optimiser, is compiled for the baseline alone.
+
+// ---- Hex ---------------------------------------------------------------
+
+/// The digits of sixteen values, a lane each.
+@inline(always)
+fn hexDigitTable(uppercase: Bool) -> SIMD<U8, 16> {
+    let lower = SIMD<U8, 16>([0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66])
+    let upper = SIMD<U8, 16>([0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46])
+    return uppercase ? upper : lower
+}
+
+/// Thirty-two bytes' sixty-four digits, the first thirty-two and the rest.
+@inline(always)
+fn hexDigits(_ v: SIMD<U8, 32>, _ digits: SIMD<U8, 16>) -> (low: SIMD<U8, 32>, high: SIMD<U8, 32>) {
+    let high = digits.lookup(v >> SIMD(repeating: 4))
+    let low = digits.lookup(v & SIMD(repeating: 0x0F))
+    return SIMD.zip(high, low)
+}
+
+/// Thirty-two digits' sixteen bytes, each two neighbours' values put
+/// together by one multiply-and-add, sixteen bits a byte; and whether all
+/// were digits. A capital's bit of difference is set first.
+@inline(always)
+fn hexPairs(_ v: SIMD<U8, 32>) -> (SIMD<I16, 16>, Bool) {
+    let decimal = v &- SIMD(repeating: 0x30)
+    let letter = (v | SIMD(repeating: 0x20)) &- SIMD(repeating: 0x61)
+    let isDecimal = decimal.lanesLess(than: SIMD<U8, 32>(repeating: 10))
+    let isLetter = letter.lanesLess(than: SIMD<U8, 32>(repeating: 6))
+    let values = (v & SIMD(repeating: 0x0F)) &+ SIMD.select(isLetter, SIMD<U8, 32>(repeating: 9), SIMD<U8, 32>())
+    let weights = SIMD<I8, 32>.reinterpreting(SIMD<U16, 16>(repeating: 0x0110))
+    return (SIMD<I16, 16>.multiplyAddAdjacent(values, weights), (isDecimal | isLetter).allTrue)
+}
+
+/// Sixty-four digits' thirty-two bytes, or none where one is no digit.
+@inline(always)
+fn hexBytes(_ first: SIMD<U8, 32>, _ second: SIMD<U8, 32>) -> SIMD<U8, 32>? {
+    let (a, aDigits) = hexPairs(first)
+    let (b, bDigits) = hexPairs(second)
+    if !(aDigits && bDigits) {
+        return none
+    }
+
+    return SIMD<U8, 32>.converting(SIMD<I16, 32>.concat(a, b))
+}
+
+/// The bytes' digits written from 'start', thirty-two bytes a step while
+/// there is room for their sixty-four: how many bytes that was.
+@vectorised
+fn hexEncodeBlocks(_ bytes: U8[:], to text: inout U8[>..], at start: Int, uppercase: Bool) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let digits = hexDigitTable(uppercase: uppercase)
+    let count = bytes.count
+    var i = 0
+    var j = start
+    while count - i >= 32 && text.count - j >= 64 {
+        let (low, high) = hexDigits(SIMD<U8, 32>.load(from: bytes, at: i), digits)
+        text.store(low, at: j)
+        text.store(high, at: j + 32)
+        i += 32
+        j += 64
+    }
+
+    return i
+}
+
+/// The same, where a string's bytes are being written from the buffer's start.
+@vectorised
+fn hexEncodeBlocks(_ bytes: U8[:], into buffer: StringBuffer, uppercase: Bool) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let digits = hexDigitTable(uppercase: uppercase)
+    let count = bytes.count
+    var i = 0
+    while count - i >= 32 && buffer.capacity - 2 * i >= 64 {
+        let (low, high) = hexDigits(SIMD<U8, 32>.load(from: bytes, at: i), digits)
+        buffer.store(low, at: 2 * i)
+        buffer.store(high, at: 2 * i + 32)
+        i += 32
+    }
+
+    return i
+}
+
+/// The bytes the digits encode written from the start, sixty-four digits
+/// a step while there is room and they are all digits: how many digits
+/// that was.
+@vectorised
+fn hexDecodeBlocks(_ text: U8[:], to bytes: inout U8[>..]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let count = text.count
+    var i = 0
+    while count - i >= 64 && bytes.count - i / 2 >= 32 {
+        guard let decoded = hexBytes(SIMD<U8, 32>.load(from: text, at: i), SIMD<U8, 32>.load(from: text, at: i + 32)) else {
+            break
+        }
+
+        bytes.store(decoded, at: i / 2)
+        i += 64
+    }
+
+    return i
+}
+
+/// The same of a string's bytes from one offset up to another.
+@vectorised
+fn hexDecodeBlocks(_ text: String, from start: Int, to end: Int, to bytes: inout U8[>..]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) || start < 0 || end > text.utf8Count {
+        return 0
+    }
+
+    var i = 0
+    while end - start - i >= 64 && bytes.count - i / 2 >= 32 {
+        guard let decoded = hexBytes(text.utf8Vector(start + i), text.utf8Vector(start + i + 32)) else {
+            break
+        }
+
+        bytes.store(decoded, at: i / 2)
+        i += 64
+    }
+
+    return i
+}
+
+// ---- Base64 ------------------------------------------------------------
+
+/// What each run of values is moved by to its digit, by which run it is:
+/// 13 for A–Z, 0 for a–z, 1 to 10 for 0–9, 11 and 12 for the last two,
+/// which are the alphabet's.
+@inline(always)
+fn base64Ahead(_ digits: U8[:]) -> SIMD<U8, 16> {
+    let standard = SIMD<U8, 16>([71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 65, 0, 0])
+    let urlSafe = SIMD<U8, 16>([71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 65, 0, 0])
+    return digits[62] == 0x2B ? standard : urlSafe
+}
+
+/// Twenty-four bytes' thirty-two digits: the sixteen bytes from the first
+/// load and from the second, of which each takes twelve.
+@inline(always)
+fn base64Digits(_ first: SIMD<U8, 16>, _ second: SIMD<U8, 16>, _ ahead: SIMD<U8, 16>) -> SIMD<U8, 32> {
+    // Each group's bytes as 16-bit words, b1 b0 and b2 b1, in which one
+    // multiplication brings each value's bits to its byte.
+    let order = SIMD<U8, 32>([1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+        17, 16, 18, 17, 20, 19, 21, 20, 23, 22, 24, 23, 26, 25, 27, 26])
+    let words = SIMD<U16, 16>.reinterpreting(SIMD<U8, 32>.concat(first, second).swizzled(order))
+    let oddBits = words & SIMD<U16, 16>.reinterpreting(SIMD<U32, 8>(repeating: 0x0FC0_FC00))
+    let oddShift = SIMD<U32, 16>.converting(SIMD<U16, 16>.reinterpreting(SIMD<U32, 8>(repeating: 0x0400_0040)))
+    let odd = SIMD<U16, 16>.converting((SIMD<U32, 16>.converting(oddBits) &* oddShift) >> SIMD(repeating: 16))
+    let even = (words & SIMD<U16, 16>.reinterpreting(SIMD<U32, 8>(repeating: 0x003F_03F0)))
+        &* SIMD<U16, 16>.reinterpreting(SIMD<U32, 8>(repeating: 0x0100_0010))
+    let values = SIMD<U8, 32>.reinterpreting(odd | even)
+    let run = values.saturatingSub(SIMD<U8, 32>(repeating: 51))
+        | SIMD.select(values.lanesLess(than: SIMD<U8, 32>(repeating: 26)), SIMD<U8, 32>(repeating: 13), SIMD<U8, 32>())
+    return values &+ ahead.lookup(run)
+}
+
+/// Thirty-two digits' twenty-four bytes, in the first twenty-four lanes,
+/// or none where one is no digit. A value is the byte and what its run of
+/// digits is behind it; four are put together by two multiply-and-adds.
+@inline(always)
+fn base64Bytes(_ v: SIMD<U8, 32>, _ digit62: U8, _ digit63: U8) -> SIMD<U8, 32>? {
+    let isUpper = (v &- SIMD(repeating: 0x41)).lanesLess(than: SIMD<U8, 32>(repeating: 26))
+    let isLower = (v &- SIMD(repeating: 0x61)).lanesLess(than: SIMD<U8, 32>(repeating: 26))
+    let isDecimal = (v &- SIMD(repeating: 0x30)).lanesLess(than: SIMD<U8, 32>(repeating: 10))
+    let is62 = v.lanesEqual(SIMD<U8, 32>(repeating: digit62))
+    let is63 = v.lanesEqual(SIMD<U8, 32>(repeating: digit63))
+    if !(isUpper | isLower | isDecimal | is62 | is63).allTrue {
+        return none
+    }
+
+    let zero = SIMD<U8, 32>()
+    let behind = SIMD.select(isUpper, SIMD<U8, 32>(repeating: 0xBF), zero)
+        | SIMD.select(isLower, SIMD<U8, 32>(repeating: 0xB9), zero)
+        | SIMD.select(isDecimal, SIMD<U8, 32>(repeating: 4), zero)
+        | SIMD.select(is62, SIMD<U8, 32>(repeating: 62 &- digit62), zero)
+        | SIMD.select(is63, SIMD<U8, 32>(repeating: 63 &- digit63), zero)
+    let values = v &+ behind
+    let pairs = SIMD<I16, 16>.multiplyAddAdjacent(values, SIMD<I8, 32>.reinterpreting(SIMD<U32, 8>(repeating: 0x0140_0140)))
+    let groups = SIMD<I32, 8>.multiplyAddAdjacent(pairs, SIMD<I16, 16>.reinterpreting(SIMD<U32, 8>(repeating: 0x0001_1000)))
+    let order = SIMD<U8, 32>([2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22,
+        21, 20, 26, 25, 24, 30, 29, 28, 0, 0, 0, 0, 0, 0, 0, 0])
+    return SIMD<U8, 32>.reinterpreting(groups).swizzled(order)
+}
+
+/// The bytes' digits written from 'start', twenty-four bytes a step while
+/// twenty-eight are left to load and there is room for thirty-two digits:
+/// how many bytes that was.
+@vectorised
+fn base64EncodeBlocks(_ bytes: U8[:], to text: inout U8[>..], at start: Int, digits: U8[:]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let ahead = base64Ahead(digits)
+    let count = bytes.count
+    var i = 0
+    var j = start
+    while count - i >= 28 && text.count - j >= 32 {
+        text.store(base64Digits(SIMD<U8, 16>.load(from: bytes, at: i), SIMD<U8, 16>.load(from: bytes, at: i + 12), ahead), at: j)
+        i += 24
+        j += 32
+    }
+
+    return i
+}
+
+/// The same, where a string's bytes are being written from the buffer's start.
+@vectorised
+fn base64EncodeBlocks(_ bytes: U8[:], into buffer: StringBuffer, digits: U8[:]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let ahead = base64Ahead(digits)
+    let count = bytes.count
+    var i = 0
+    var j = 0
+    while count - i >= 28 && buffer.capacity - j >= 32 {
+        buffer.store(base64Digits(SIMD<U8, 16>.load(from: bytes, at: i), SIMD<U8, 16>.load(from: bytes, at: i + 12), ahead), at: j)
+        i += 24
+        j += 32
+    }
+
+    return i
+}
+
+/// The bytes the digits encode written from 'start', thirty-two digits a
+/// step while there is room to store thirty-two bytes, of which twenty-four
+/// stay, and they are all digits: how many digits that was.
+@vectorised
+fn base64DecodeBlocks(_ text: U8[:], to bytes: inout U8[>..], at start: Int, values: U8[:]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) {
+        return 0
+    }
+
+    let (digit62, digit63): (U8, U8) = values[0x2B] == 62 ? (0x2B, 0x2F) : (0x2D, 0x5F)
+    let count = text.count
+    var i = 0
+    var j = start
+    while count - i >= 32 && bytes.count - j >= 32 {
+        guard let decoded = base64Bytes(SIMD<U8, 32>.load(from: text, at: i), digit62, digit63) else {
+            break
+        }
+
+        bytes.store(decoded, at: j)
+        i += 32
+        j += 24
+    }
+
+    return i
+}
+
+/// The same of a string's bytes from one offset up to another, written
+/// from the start.
+@vectorised
+fn base64DecodeBlocks(_ text: String, from start: Int, to end: Int, to bytes: inout U8[>..], values: U8[:]) -> Int {
+    if !(Platform.hasByteLookup || buildVectorBytes() >= 32) || start < 0 || end > text.utf8Count {
+        return 0
+    }
+
+    let (digit62, digit63): (U8, U8) = values[0x2B] == 62 ? (0x2B, 0x2F) : (0x2D, 0x5F)
+    var i = 0
+    var j = 0
+    while end - start - i >= 32 && bytes.count - j >= 32 {
+        guard let decoded = base64Bytes(text.utf8Vector(start + i), digit62, digit63) else {
+            break
+        }
+
+        bytes.store(decoded, at: j)
+        i += 32
+        j += 24
+    }
+
+    return i
+}
+
+extension String {
+    /// The thirty-two bytes of the UTF-8 encoding from the offset, which
+    /// must all be in it, the first the first lane: four loads of eight,
+    /// which LLVM makes one, and one check, which covers theirs.
+    @inline(always)
+    fn utf8Vector(_ offset: Int) -> SIMD<U8, 32> {
+        if !(offset >= 0 && offset <= self.utf8Count - 32) {
+            preconditionFailure("string index out of range")
+        }
+
+        var words = SIMD<U64, 4>(repeating: self.utf8Word(offset))
+        words[1] = self.utf8Word(offset + 8)
+        words[2] = self.utf8Word(offset + 16)
+        words[3] = self.utf8Word(offset + 24)
+        return SIMD<U8, 32>.reinterpreting(words)
+    }
+}

@@ -5,9 +5,11 @@ module Compiler.Syntax
 import Sable.Syntax
 
 /// What a list of members is the body of: a member parsed in one may be
-/// reused only in the same.
+/// reused only in the same. A file's own members are apart from a type's,
+/// for a statement is a member only at the top level of a file.
 @derive(Equatable, Hashable)
 enum MemberContext {
+    TopLevel
     Declaration
     Union
     Enum
@@ -466,9 +468,113 @@ extension Parser {
             imports.append(parseImportDeclaration())
         }
 
-        let members = parseMembers(attributes, { pending in self.parseMemberDeclaration(pending) }, .EndOfFile, .Declaration)
+        let members = parseMembers(attributes, { pending in self.parseTopLevelMember(pending) }, .EndOfFile, .TopLevel)
         let eof = eatToken()
-        return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: members, endOfFileToken: eof)
+        return CompilationUnitSyntax.make(moduleName: moduleDeclaration, imports: .list(imports), members: Parser.topLevelBindings(members), endOfFileToken: eof)
+    }
+
+    /// A member of a file: a declaration, or a statement among them
+    /// (TopLevelStatementSyntax), which a program's entry file may hold
+    /// (docs/01 §1.7). Where a file may not, checking says so: parsed as a
+    /// statement, it is not an error at each of its tokens.
+    fn parseTopLevelMember(_ leading: GreenNode) -> GreenNode {
+        if leading.slotCount > 0 || !atTopLevelStatement() {
+            return parseMemberDeclaration(leading)
+        }
+
+        let reported = diagnostics.count
+        let before = index
+        let statement = parseStatement()
+
+        // Two statements on one line need a ';' between them, as in a block;
+        // a token nothing could start ('let a = _') was reported already.
+        if index != before && !atStatementStart && diagnostics.count == reported && !at(.BadToken) && !at(.EndOfFile) && !at(.SemicolonToken) {
+            let last = tokenAt(index - 1).syntaxKind
+            if last != .CloseBraceToken && last != .SemicolonToken {
+                reportUnexpected(.ERR_ExpectedStatementEnd, "expected a new line or ';' before '\(describeCurrent())'")
+                reportedAt = index
+            }
+        }
+
+        return TopLevelStatementSyntax.make(statement: statement)
+    }
+
+    /// Whether what follows at the top level of a file is a statement rather
+    /// than a declaration: it starts with neither a declaration's keyword,
+    /// a modifier nor an attribute, and is not the terse field 'x: F32'
+    /// ('outer: for' is a labelled loop). A 'let' or 'var' is parsed as a
+    /// declaration here, and made a statement once the file is known to
+    /// hold statements (topLevelBindings).
+    fn atTopLevelStatement() -> Bool {
+        if atModifier() {
+            return false
+        }
+
+        match currentKind {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => return false
+            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ComptimeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword        => return false
+            case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
+            case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
+            case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .SemicolonToken, .BadToken, .EndOfFile                             => return false
+            case .IdentifierToken => {
+                if peekKind(1) == .ColonToken {
+                    let labelled = peekKind(2)
+                    return labelled == .ForKeyword || labelled == .WhileKeyword || labelled == .RepeatKeyword || labelled == .DoKeyword
+                }
+
+                return true
+            }
+            default => return true
+        }
+    }
+
+    /// A file's members, its 'let' and 'var' declarations made statements
+    /// when it holds any: the top-level bindings of a program's entry file
+    /// are locals of its 'main' (docs/01 §1.7), not globals. One with a
+    /// modifier, accessors or a ',' after it stays a declaration.
+    static fn topLevelBindings(_ members: GreenNode) -> GreenNode {
+        var holdsStatements = false
+        for i in 0..<members.slotCount {
+            if let member = members.slot(i), member.isKind(.TopLevelStatement) {
+                holdsStatements = true
+                break
+            }
+        }
+
+        if !holdsStatements {
+            return members
+        }
+
+        var items: GreenNode[>..] = []
+        for i in 0..<members.slotCount {
+            if let member = members.slot(i) {
+                items.append(Parser.asLocalDeclaration(member) ?? member)
+            }
+        }
+
+        return .list(items)
+    }
+
+    /// A field declaration as the local declaration its tokens are in a
+    /// block, where it is one.
+    static fn asLocalDeclaration(_ member: GreenNode) -> GreenNode? {
+        if !member.isKind(.FieldDeclaration) {
+            return none
+        }
+
+        // Attributes, modifiers, 'let' or 'var', declarator, accessors, separator.
+        let modifiers = member.slot(1)
+        guard let keyword = member.slot(2), let declarator = member.slot(3), member.slot(4) == none, (modifiers?.slotCount ?? 0) == 0 else {
+            return none
+        }
+
+        let separator = member.slot(5)
+        if let token = separator, !token.isKind(.SemicolonToken) {
+            return none
+        }
+
+        let declaration = LocalDeclarationStatementSyntax.make(attributes: member.slot(0) ?? .list([]), asyncKeyword: none, usingKeyword: none, letOrVarKeyword: keyword, declarator: declarator, semicolonToken: separator)
+        return TopLevelStatementSyntax.make(statement: declaration)
     }
 
     fn atImportDeclaration() -> Bool {

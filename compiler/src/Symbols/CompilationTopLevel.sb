@@ -1,0 +1,202 @@
+module Compiler.Symbols
+
+// Top-level statements (docs/01 §1.7, #845): a program's entry file may hold
+// statements among its declarations, which are, in order, the body of the
+// program's 'main'. That 'main' is declared here, as the file is; its body
+// is bound by the file's model (SemanticModel.bindTopLevelCode) and lowered
+// as any other function's.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// The module of an entry file that names none.
+    public static var impliedEntryModule: String => "Main"
+
+    /// The first of a file's top-level statements, if it holds any.
+    public static fn firstTopLevelStatement(_ unit: CompilationUnitSyntax) -> TopLevelStatementSyntax? {
+        for member in unit.members {
+            if let statement = TopLevelStatementSyntax.cast(member.node) {
+                return statement
+            }
+        }
+
+        return none
+    }
+
+    /// The 'main' a program's top-level statements are the body of, if
+    /// its entry file holds any.
+    public var topLevelMain: FunctionSymbol? => topLevelMainKnown
+
+    /// The file whose top-level statements are the program's 'main'.
+    public var topLevelEntryFile: SourceFile? => topLevelMainKnown == none ? none : entryFile
+
+    /// The 'main' a file's top-level statements are the body of, by the
+    /// file's root: none for any file but the entry file.
+    public fn topLevelMain(of unit: SyntaxNode) -> FunctionSymbol? {
+        guard let main = topLevelMainKnown, let entry = entryFile, entry.root == unit else {
+            return none
+        }
+
+        return main
+    }
+
+    /// Declares the 'main' a file's top-level statements are the body of: in
+    /// the first file to hold any, the program's entry file. Another's are
+    /// refused (S2008), naming the entry file; so are they where the first
+    /// of the program's files, which a build puts first as its entry
+    /// ('src/main.sb', an executable's 'path:'), starts it with a 'main' of
+    /// its own. It awaits where they do, outside a closure or a local
+    /// function, and throws where they 'throw' or 'try'.
+    fn declareTopLevelCode(_ unit: CompilationUnitSyntax, _ tree: SourceFile, _ owner: ModuleSymbol) {
+        guard let first = Compilation.firstTopLevelStatement(unit) else {
+            return
+        }
+
+        if entryFile == none, let start = syntaxTrees.first(where: { !self.isFromInterface($0) }), start !== tree,
+            let startUnit = CompilationUnitSyntax.cast(start.root), Compilation.declaresMain(startUnit) {
+            entryFile = start
+        }
+
+        if let entry = entryFile {
+            reportDeclaration(
+                .error(
+                    .ERR_TopLevelCodeOutsideEntry,
+                    first.node.span,
+                    "only a program's entry file holds statements at its top level, and '\(entry.fileName)' is this program's: put this in a function"
+                ),
+                tree
+            )
+            return
+        }
+
+        entryFile = tree
+        var effects = (awaits: false, throwing: false)
+        for member in unit.members {
+            if let statement = TopLevelStatementSyntax.cast(member.node) {
+                Compilation.effectsOfTopLevelCode(statement.node, &effects)
+            }
+        }
+
+        let main = FunctionSymbol("main", owner, unit.node, .Internal, .Ordinary)
+        main.isAsync = effects.awaits
+        main.attributes = []
+        main.returnTypeResolver = [unowned self] { self.core.void }
+        let throwing = effects.throwing
+        main.thrownTypeResolver = [unowned self] { throwing ? self.core.anyError : none }
+        topLevelMainKnown = main
+
+        // The module's own 'main' or '@main' would be a second start.
+        typeBinder.deferLate([unowned self] { self.checkOneEntry(main, tree) })
+    }
+
+    /// Whether a file declares a 'main' of its module, or an '@main'
+    /// function: a start of the program written as a function.
+    static fn declaresMain(_ unit: CompilationUnitSyntax) -> Bool {
+        for member in unit.members {
+            guard let function = FunctionDeclarationSyntax.cast(member.node) else {
+                continue
+            }
+
+            if Compilation.identifierName(function.identifier) == "main" || Compilation.hasAttribute(function.attributes, "main") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether code awaits or throws: an 'await', a 'throw', or a 'try'
+    /// that is not 'try?', 'try!' or caught in place; not in a closure or a
+    /// local function, which have their own.
+    static fn effectsOfTopLevelCode(_ node: SyntaxNode, _ effects: inout (awaits: Bool, throwing: Bool)) {
+        for child in node.children {
+            if case .Node(let inner) = child {
+                let ownEffects = ClosureExpressionSyntax.cast(inner) != none || BraceClosureExpressionSyntax.cast(inner) != none || DeclarationStatementSyntax.cast(inner) != none
+                if !ownEffects {
+                    if let attempt = TryExpressionSyntax.cast(inner), attempt.questionOrBangToken == none && attempt.catchKeyword == none {
+                        effects.throwing = true
+                    }
+
+                    Compilation.effectsOfTopLevelCode(inner, &effects)
+                }
+            } else if case .Token(let token) = child {
+                if token.kind == SableKind.AwaitKeyword.raw {
+                    effects.awaits = true
+                } else if token.kind == SableKind.ThrowKeyword.raw {
+                    effects.throwing = true
+                }
+            }
+        }
+    }
+
+    /// Top-level statements are the program's 'main', so their module
+    /// declares no other: neither 'fn main' nor an '@main' function (S2009).
+    fn checkOneEntry(_ main: FunctionSymbol, _ tree: SourceFile) {
+        guard let owner = main.containingSymbol as? ModuleSymbol else {
+            return
+        }
+
+        for member in owner.members {
+            guard let other = member as? FunctionSymbol, other !== main, other.name == "main" || other.attribute("main") != none,
+                let declaration = other.declarations.first, let written = FunctionDeclarationSyntax.cast(declaration) else {
+                continue
+            }
+
+            reportDeclaration(
+                .error(
+                    .ERR_TopLevelCodeBesideMain,
+                    written.identifier.span,
+                    "the top-level statements of '\(tree.fileName)' are where the program starts, its 'main', so '\(other.name)' cannot be another start: move them into it, or call it from them under another name"
+                ),
+                treeOf(declaration)
+            )
+        }
+    }
+
+    /// Whether a name is one of the locals the top-level statements of the
+    /// file declare: what a declaration of the file cannot see (S2010).
+    public fn isTopLevelLocal(_ name: String, _ tree: SourceFile) -> Bool {
+        guard let entry = entryFile, entry === tree, topLevelMainKnown != none, let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return false
+        }
+
+        for member in unit.members {
+            guard let statement = TopLevelStatementSyntax.cast(member.node) else {
+                continue
+            }
+
+            let declares = statement.statement.node
+            if LocalDeclarationStatementSyntax.cast(declares) == none && GuardStatementSyntax.cast(declares) == none {
+                continue
+            }
+
+            for node in declares.descendantNodes() {
+                if let binding = BindingPatternSyntax.cast(node), binding.identifier.text == name {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a symbol is the top-level code's 'main' or inside it.
+    public fn inTopLevelCode(_ symbol: Symbol) -> Bool {
+        guard let main = topLevelMainKnown else {
+            return false
+        }
+
+        var at: Symbol? = symbol
+        while let here = at {
+            if here === main {
+                return true
+            }
+
+            at = here.containingSymbol
+        }
+
+        return false
+    }
+}

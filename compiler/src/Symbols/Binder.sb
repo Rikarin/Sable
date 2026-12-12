@@ -338,7 +338,7 @@ public final class Binder {
 
         var timed = compilation.phaseStart()
         let graph = ControlFlowGraph.build(block, parameters: parameters, initialized: initialized)
-        checkFlow(function, body, graph)
+        checkFlow(function, body.closeBraceToken.span, graph)
         compilation.phaseEnd("bind: flow", timed)
         var initializer = body.node.span
         if !function.declaringSyntax.isEmpty, let declaration = InitDeclarationSyntax.cast(function.declaringSyntax[0]) {
@@ -354,6 +354,65 @@ public final class Binder {
         generator = savedGenerator.0
         notGenerator = savedGenerator.1
         deferDepth = savedGenerator.2
+        enter(savedSymbol)
+        returnType = savedReturn
+        return block
+    }
+
+    /// The top-level statements of a program's entry file, in order, as the
+    /// body of its 'main' (docs/01 §1.7): one block, the file's 'let' and
+    /// 'var' statements its locals, which its declarations do not see.
+    public fn bindTopLevelCode(_ function: FunctionSymbol, _ unit: CompilationUnitSyntax) -> BoundBlock {
+        let savedSymbol = containingSymbol
+        let savedReturn = returnType
+        let savedEffects = saveEffects()
+        enter(function)
+        returnType = function.returnType
+        declaredThrows = function.thrownType
+        rethrowing = false
+        inAsyncContext = function.isAsync
+        pushScope()
+
+        var written: TopLevelStatementSyntax[>..] = []
+        for member in unit.members {
+            if let statement = TopLevelStatementSyntax.cast(member.node) {
+                written.append(statement)
+                hoistLocalTypes(statement.node)
+            }
+        }
+
+        // As bindBlock binds a block's statements.
+        pushScope()
+        pushNarrowing([:])
+        var statements: BoundStatement[>..] = []
+        for statement in written {
+            captureScopeAt(statement.node.span)
+            statements.append(bindStatement(statement.statement))
+        }
+
+        var declared: LocalSymbol[>..] = []
+        for symbol in locals[locals.count - 1].symbols {
+            if let local = symbol as? LocalSymbol {
+                declared.append(local)
+            }
+        }
+
+        popNarrowing()
+        popScope()
+        let block = BoundBlock(unit.node, declared, statements)
+        record(unit.node, block)
+
+        let end = TextSpan(start: unit.endOfFileToken.span.start, length: 0)
+        var timed = compilation.phaseStart()
+        let graph = ControlFlowGraph.build(block, parameters: [], initialized: none)
+        checkFlow(function, end, graph)
+        compilation.phaseEnd("bind: flow", timed)
+        timed = compilation.phaseStart()
+        DefiniteAssignment.analyze(graph, diagnosticBag, owner: function, initialized: none, initializer: end)
+        compilation.phaseEnd("bind: definite assignment", timed)
+        checkEscapes(block, function)
+        popScope()
+        restoreEffects(savedEffects)
         enter(savedSymbol)
         returnType = savedReturn
         return block
@@ -436,7 +495,7 @@ public final class Binder {
     }
 
     /// Checks that a function returns on every path, and warns on dead code.
-    fn checkFlow(_ function: FunctionSymbol, _ body: BlockSyntax, _ graph: ControlFlowGraph) {
+    fn checkFlow(_ function: FunctionSymbol, _ end: TextSpan, _ graph: ControlFlowGraph) {
         if let unreachable = FlowAnalysis.firstUnreachable(graph: graph) {
             diagnosticBag.add(.warning(.WRN_UnreachableCode, unreachable.syntax.span, "this statement can never be reached"))
         }
@@ -457,7 +516,7 @@ public final class Binder {
         }
 
         // Point at the closing brace, which is where the path runs out.
-        error(.ERR_NotAllPathsReturn, body.closeBraceToken.span, "not all paths return a value of type '\(function.returnType.toDisplayString())'")
+        error(.ERR_NotAllPathsReturn, end, "not all paths return a value of type '\(function.returnType.toDisplayString())'")
     }
 
     /// Whether control cannot fall off the end of the statement

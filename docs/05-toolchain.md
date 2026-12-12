@@ -47,6 +47,15 @@ sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
 
+**A program's entry file.** `sable run file.sb` and `sable build file.sb`
+take one file as the program's entry file; in a package it is `src/main.sb`,
+or an `.executable`'s `path:`. The entry file may start with statements
+rather than a `main` (docs/01 §1.7, #845): its top-level statements, in
+order, are the program's `main`, and with no `module` line it is in the
+module `Main`. A file holding only `print("hello")` is a program `sable run`
+runs. Statements at the top level of any other file, or of a library, are
+refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
+
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also the commands run), `--color auto|always|never` (`auto` honours
 `NO_COLOR`), `--message-format human|json` (json: each diagnostic as one

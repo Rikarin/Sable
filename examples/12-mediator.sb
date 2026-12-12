@@ -1,0 +1,252 @@
+module Examples.OrderDesk
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Mediator
+import Sable.Validation
+
+// ---------------------------------------------------------------------------
+// An order desk whose parts do not know one another: each request is sent
+// to the mediator, which finds the one handler of its type, and each
+// notification is told to every handler of it. What every request goes
+// through — a log, validation — is a behaviour of the pipeline, around the
+// handlers. All of it is registered in a ServiceCollection by type, and
+// each handler is made by the scope a request is sent in, from what it
+// needs.
+// ---------------------------------------------------------------------------
+
+/// What happens, as it does.
+@immutable
+final class Journal {
+    let lines: Mutex<String[>..]>
+
+    init() {
+        lines = Mutex([])
+    }
+
+    fn note(_ line: String) {
+        lines.withLock { $0.append(line) }
+    }
+
+    fn report() {
+        for line in lines.withLock({ $0 }) {
+            print("  \(line)")
+        }
+    }
+}
+
+/// The orders taken: one for the program.
+@immutable
+final class OrderBook {
+    let orders: Mutex<String[>..]>
+
+    init() {
+        orders = Mutex([])
+    }
+
+    fn add(_ order: String) -> Int {
+        return orders.withLock { all in
+            all.append(order)
+            return all.count
+        }
+    }
+
+    fn find(_ id: Int) -> String? {
+        return orders.withLock { all in id >= 1 && id <= all.count ? all[id - 1] : none }
+    }
+
+    var all: String[>..] => orders.withLock { $0 }
+}
+
+// ---- Requests and their handlers -----------------------------------------
+
+/// A command, answered by the new order's number.
+@derive(Validatable)
+struct PlaceOrder: Request {
+    alias Response = Int
+
+    @notEmpty
+    var item: String
+
+    @range(1...10)
+    var quantity: Int
+}
+
+/// A question, answered by the order, if there is one.
+struct GetOrder: Request {
+    alias Response = String?
+    let id: Int
+}
+
+/// Every order, one at a time.
+struct ListOrders: StreamRequest {
+    alias Element = String
+}
+
+@injectable
+struct PlaceOrderHandler: RequestHandler {
+    alias Handled = PlaceOrder
+    let book: OrderBook
+    let mediator: Mediator
+
+    init(book: OrderBook, mediator: Mediator) {
+        self.book = book
+        self.mediator = mediator
+    }
+
+    async fn handle(_ request: PlaceOrder) throws -> Int {
+        let id = book.add("\(request.quantity) x \(request.item)")
+        try await mediator.publish(OrderPlaced { id: id, item: request.item })
+        return id
+    }
+}
+
+@injectable
+struct GetOrderHandler: RequestHandler {
+    alias Handled = GetOrder
+    let book: OrderBook
+
+    init(book: OrderBook) {
+        self.book = book
+    }
+
+    async fn handle(_ request: GetOrder) throws -> String? {
+        return book.find(request.id)
+    }
+}
+
+@injectable
+struct ListOrdersHandler: StreamRequestHandler {
+    alias Handled = ListOrders
+    let book: OrderBook
+
+    init(book: OrderBook) {
+        self.book = book
+    }
+
+    fn handle(_ request: ListOrders) -> AsyncThrowingStream<String, any Error> {
+        let (stream, continuation) = AsyncThrowingStream<String, any Error>.make()
+        for order in book.all {
+            continuation.yield(order)
+        }
+
+        continuation.finish()
+        return stream
+    }
+}
+
+// ---- A notification and its handlers -------------------------------------
+
+struct OrderPlaced: Notification {
+    let id: Int
+    let item: String
+}
+
+@injectable
+struct ReserveStock: NotificationHandler {
+    alias Handled = OrderPlaced
+    let journal: Journal
+
+    init(journal: Journal) {
+        self.journal = journal
+    }
+
+    async fn handle(_ notification: OrderPlaced) throws {
+        journal.note("stock: \(notification.item) reserved for order \(notification.id)")
+    }
+}
+
+@injectable
+struct EmailCustomer: NotificationHandler {
+    alias Handled = OrderPlaced
+    let journal: Journal
+
+    init(journal: Journal) {
+        self.journal = journal
+    }
+
+    async fn handle(_ notification: OrderPlaced) throws {
+        journal.note("email: order \(notification.id) confirmed")
+    }
+}
+
+// ---- Behaviours ----------------------------------------------------------
+
+/// Notes each request as it goes in and as it comes out.
+@injectable
+struct Logging: PipelineBehavior {
+    let journal: Journal
+
+    init(journal: Journal) {
+        self.journal = journal
+    }
+
+    async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        let name = type(of: request).name
+        journal.note("-> \(name)")
+        do {
+            let response = try await next.proceed(request)
+            journal.note("<- \(name)")
+            return response
+        } catch {
+            journal.note("<- \(name) failed")
+            throw error
+        }
+    }
+}
+
+/// Lets no order through that breaks its rules (Sable.Validation).
+@injectable
+struct Validating: PipelineBehavior {
+    init() { }
+
+    async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        if let order = request as? PlaceOrder {
+            _ = try await order.validated()
+        }
+
+        return try await next.proceed(request)
+    }
+}
+
+async fn main() {
+    let journal = Journal()
+    var services = ServiceCollection()
+    services.addSingleton(Journal.self, value: journal)
+    services.addSingleton(OrderBook.self, value: OrderBook())
+    services.addMediator()
+    services.addRequestHandler(PlaceOrderHandler.self)
+    services.addRequestHandler(GetOrderHandler.self)
+    services.addStreamHandler(ListOrdersHandler.self)
+    services.addNotificationHandler(ReserveStock.self)
+    services.addNotificationHandler(EmailCustomer.self)
+    services.addPipelineBehavior(Logging.self)
+    services.addPipelineBehavior(Validating.self)
+    let provider = try! services.build()
+
+    // A scope for each request that comes in, as a server has.
+    for (item, quantity) in [("tea", 2), ("", 1), ("cups", 40), ("kettle", 1)] {
+        await provider.withAsyncScope { scope in
+            let mediator = try! scope.resolve(Mediator.self)
+            do {
+                let id = try await mediator.send(PlaceOrder { item: item, quantity: quantity })
+                print("order \(id) placed")
+            } catch {
+                print("refused: \(error.description())")
+            }
+        }
+    }
+
+    try! await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        print("order 2 is \(try await mediator.send(GetOrder { id: 2 }) ?? "missing")")
+        print("order 9 is \(try await mediator.send(GetOrder { id: 9 }) ?? "missing")")
+        print("the orders:")
+        for try await order in try mediator.stream(ListOrders()) {
+            print("  \(order)")
+        }
+    }
+
+    print("what happened:")
+    journal.report()
+}

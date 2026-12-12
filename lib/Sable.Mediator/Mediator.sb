@@ -1,0 +1,146 @@
+module Sable.Mediator
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+/// Sends requests to their handlers and tells notifications to theirs, in
+/// one scope of a `ServiceCollection`'s provider: MediatR's `IMediator`
+/// (`ISender` and `IPublisher` together). Handlers and behaviours are
+/// registered by type (`ServiceCollection.addRequestHandler` and the
+/// others) and made by the scope as their lifetimes say; a request's is
+/// found by its type, as a service is, with nothing called through
+/// reflection.
+///
+/// `ServiceCollection.addMediator` registers it as scoped, so that a
+/// singleton that would hold one, and the handlers of a scope with it, is
+/// an error as the provider is built (ServiceError.Captive).
+///
+/// ```sable
+/// struct Ping: Request {
+///     alias Response = String
+/// }
+///
+/// struct Pong: RequestHandler {
+///     alias Handled = Ping
+///     async fn handle(_ request: Ping) throws -> String { return "pong" }
+/// }
+///
+/// var services = ServiceCollection()
+/// services.addRequestHandler(Pong.self) { _services in Pong() }
+/// let provider = try! services.build()
+/// let answer = try! await provider.withAsyncScope { scope in
+///     try await Mediator(scope).send(Ping())
+/// }
+/// assert(answer == "pong")
+/// ```
+public final class Mediator {
+    /// The scope whose handlers and behaviours it calls.
+    public let scope: ServiceScope
+
+    /// How a notification's handlers are called.
+    public let publishing: PublishStrategy
+
+    /// One that calls what the scope gives.
+    public init(_ scope: ServiceScope, publishing: PublishStrategy = .Sequential) {
+        self.scope = scope
+        self.publishing = publishing
+    }
+
+    /// The response of the request's handler, through the pipeline's
+    /// behaviours. With no handler registered it is MediatorError.NoHandler.
+    public async fn send<R: Request>(_ request: R) throws -> R.Response {
+        guard let handling = try scope.find(RequestHandling<R>.self) else {
+            throw MediatorError.NoHandler(request: R.self)
+        }
+
+        let behaviors = try scope.resolveAll((any PipelineBehavior).self)
+        if behaviors.isEmpty {
+            return try await handling.call(scope, request)
+        }
+
+        return try await Mediator.through(behaviors, handling, scope, request)
+    }
+
+    // The request, given to the behaviours and then to its handler: apart
+    // from 'send', so that what the closure captures is put in a box only
+    // where there are behaviours.
+    static async fn through<R: Request>(_ behaviors: (any PipelineBehavior)[>..], _ handling: RequestHandling<R>, _ scope: ServiceScope, _ request: R) throws -> R.Response {
+        let next = RequestNext(behaviors, { given in
+            guard let same = given as? R else {
+                throw MediatorError.WrongRequest(sent: R.self, handedOn: type(of: given))
+            }
+
+            return try await handling.call(scope, same)
+        })
+
+        return try await next.proceed(request)
+    }
+
+    /// Tells every handler of the notification, as `publishing` says. With
+    /// none registered it does nothing.
+    public async fn publish<N: Notification>(_ notification: N) throws {
+        let handlings = try scope.resolveAll(NotificationHandling<N>.self)
+        match publishing {
+            case .Sequential => {
+                for handling in handlings {
+                    try await handling.call(scope, notification)
+                }
+            }
+            case .Concurrent => {
+                var handlers: BoundHandler<N>[>..] = []
+                for handling in handlings {
+                    handlers.append(try handling.bind(scope))
+                }
+
+                try await Mediator.all(handlers, notification)
+            }
+        }
+    }
+
+    // Each handler in a task of its own; the first error, in their order,
+    // once all have finished.
+    static async fn all<N: Notification>(_ handlers: BoundHandler<N>[>..], _ notification: N) throws {
+        let failed = await withTaskGroup(of: HandlerOutcome.self) { group in
+            for (index, each) in handlers.enumerated() {
+                group.spawn {
+                    do {
+                        try await each.call(notification)
+                        return HandlerOutcome { index: index, error: none }
+                    } catch {
+                        return HandlerOutcome { index: index, error: error }
+                    }
+                }
+            }
+
+            var first: HandlerOutcome? = none
+            for await outcome in group {
+                if outcome.error != none && (first == none || outcome.index < first!.index) {
+                    first = outcome
+                }
+            }
+
+            return first
+        }
+
+        if let error = failed?.error {
+            throw error
+        }
+    }
+
+    /// The stream the request's handler gives. With no handler registered
+    /// it is MediatorError.NoHandler.
+    public fn stream<R: StreamRequest>(_ request: R) throws -> AsyncThrowingStream<R.Element, any Error> {
+        guard let handling = try scope.find(StreamHandling<R>.self) else {
+            throw MediatorError.NoHandler(request: R.self)
+        }
+
+        return try handling.call(scope, request)
+    }
+}
+
+// What a handler that publishing called all at once ended with, and where
+// it is in their order.
+struct HandlerOutcome: Sendable {
+    let index: Int
+    let error: (any Error)?
+}

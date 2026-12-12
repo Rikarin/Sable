@@ -1,0 +1,285 @@
+module RequestTests
+
+// Requests, their handlers and the pipeline's behaviours (Sable.Mediator):
+// run with
+//     tools/stdlib-coverage.sh Sable.Mediator
+
+import Sable.DependencyInjection
+import Sable.Mediator
+import Sable.Testing
+
+import MediatorSupport
+
+fn services(_ trace: Trace) -> ServiceCollection {
+    var services = ServiceCollection()
+    services.addSingleton(Trace.self, value: trace)
+    services.addMediator()
+    return services
+}
+
+@test
+fn aRequestIsAnsweredByItsHandler() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Ping("hi"))
+    }
+
+    expect(answer == "pong hi")
+    expect(trace.all == ["ping hi"])
+}
+
+@test
+fn eachKindOfRequestHasItsOwnHandler() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addRequestHandler(Incrementer.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        expect(try await mediator.send(Increment(41)) == 42)
+        expect(try await mediator.send(Ping("x")) == "pong x")
+    }
+}
+
+@test
+fn aCommandAnswersNothing() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Forgetter.self) { scope in Forgetter(trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Forget())
+    }
+
+    expect(trace.all == ["forgotten"])
+}
+
+@test
+fn ofTwoHandlersTheLaterIsCalled() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addRequestHandler(LoudPinger.self) { _scope in LoudPinger() }
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Ping("hi"))
+    }
+
+    expect(answer == "PONG hi")
+    expect(trace.all.isEmpty)
+}
+
+@test
+fn aRequestNothingHandlesIsAnError() async throws {
+    let provider = try services(Trace()).build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(MediatorError.self) {
+            _ = try await mediator.send(Unanswered())
+        }
+        expect(error == .NoHandler(request: Unanswered.self))
+        expect(error?.description() == "no handler of MediatorSupport.Unanswered is registered")
+        expect(error?.debugDescription() == "no handler of MediatorSupport.Unanswered is registered")
+    }
+}
+
+@test
+fn whatAHandlerThrowsIsThrown() async throws {
+    var services = services(Trace())
+    services.addRequestHandler(Incrementer.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(Refused.self) {
+            _ = try await mediator.send(Increment(-1))
+        }
+        expect(error == .Once)
+    }
+}
+
+@test(arguments: [ServiceLifetime.Transient, ServiceLifetime.Scoped, ServiceLifetime.Singleton])
+fn aHandlerIsMadeAsItsLifetimeSays(_ lifetime: ServiceLifetime) async throws {
+    var services = services(Trace())
+    services.addRequestHandler(Incrementer.self, lifetime: lifetime)
+    let provider = try services.build()
+    let before = Incrementer.count
+    for _ in 0..<2 {
+        try await provider.withAsyncScope { scope in
+            let mediator = try scope.resolve(Mediator.self)
+            _ = try await mediator.send(Increment(1))
+            _ = try await mediator.send(Increment(2))
+        }
+    }
+
+    let made = Incrementer.count - before
+    match lifetime {
+        case .Transient => { expect(made == 4) }
+        case .Scoped    => { expect(made == 2) }
+        case .Singleton => { expect(made == 1) }
+    }
+}
+
+@test
+fn aHandlersDependenciesAreCheckedAsTheProviderIsBuilt() {
+    var services = ServiceCollection()
+    services.addMediator()
+    services.addRequestHandler(Pinger.self)
+    let error = expectThrows(ServiceError.self) {
+        _ = try services.build()
+    }
+    // The handler is registered under a key of its registration's.
+    let said = error?.description() ?? ""
+    expect(said.hasPrefix("the services cannot be provided: nothing provides MediatorSupport.Trace: MediatorSupport.Pinger (\"Sable.Mediator.handler."))
+    expect(said.hasSuffix("\") -> MediatorSupport.Trace"))
+}
+
+@test
+fn theMediatorIsScoped() throws {
+    let provider = try services(Trace()).build()
+    let error = expectThrows(ServiceError.self) {
+        _ = try provider.resolve(Mediator.self)
+    }
+    expect(error?.description().contains("is scoped") == true)
+    provider.withScope { scope in
+        let mediator = try! scope.resolve(Mediator.self)
+        expect(mediator === (try! scope.resolve(Mediator.self)))
+        expect(mediator.scope === scope)
+        expect(mediator.publishing == .Sequential)
+    }
+}
+
+/// Would keep a mediator, and the scope it is of, for the program.
+@immutable
+final class Outliving: Injectable, Sendable {
+    static fn make(_ services: ServiceScope) throws -> Outliving {
+        _ = try services.resolve(Mediator.self)
+        return Outliving()
+    }
+
+    static fn dependencies() -> ServiceDependency[>..] {
+        return [ServiceDependency(Mediator.self)]
+    }
+}
+
+@test
+fn aSingletonCannotHoldTheMediator() {
+    var services = services(Trace())
+    services.addSingleton(Outliving.self)
+    let error = expectThrows(ServiceError.self) {
+        _ = try services.build()
+    }
+    expect(error?.description() == "the services cannot be provided: a singleton would hold a scoped service: RequestTests.Outliving -> Sable.Mediator.Mediator")
+}
+
+// ---- Behaviours --------------------------------------------------------
+
+@test
+fn behavioursWrapTheHandlerTheFirstOutermost() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("outer", trace: try scope.resolve(Trace.self)) }
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("inner", trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Ping("hi"))
+    }
+
+    expect(answer == "pong hi")
+    expect(trace.all == ["outer in MediatorSupport.Ping", "inner in MediatorSupport.Ping", "ping hi", "inner out", "outer out"])
+}
+
+@test
+fn aBehaviourMayHandOnTheRequestAgain() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("outer", trace: try scope.resolve(Trace.self)) }
+    services.addPipelineBehavior(Twice.self) { _scope in Twice() }
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("inner", trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Ping("hi"))
+    }
+
+    expect(answer == "pong hi")
+    expect(trace.all == ["outer in MediatorSupport.Ping", "inner in MediatorSupport.Ping", "ping hi", "inner out", "inner in MediatorSupport.Ping", "ping hi", "inner out", "outer out"])
+}
+
+@test
+fn aBehaviourMayAnswerItselfAndTheHandlerIsNotCalled() async throws {
+    var services = services(Trace())
+    services.addRequestHandler(Incrementer.self, lifetime: .Singleton)
+    services.addPipelineBehavior(Caching.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        expect(try await mediator.send(Increment(100)) == 0)
+        expect(try await mediator.send(Increment(1)) == 2)
+    }
+}
+
+@test
+fn aBehaviourMayHandOnAnotherRequestOfTheSameType() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Pinger.self)
+    services.addPipelineBehavior(Trimming.self) { _scope in Trimming() }
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).send(Ping("  hi  "))
+    }
+
+    expect(answer == "pong hi")
+}
+
+@test
+fn aBehaviourCannotHandOnARequestOfAnotherType() async throws {
+    var services = services(Trace())
+    services.addRequestHandler(Pinger.self)
+    services.addRequestHandler(Incrementer.self)
+    services.addPipelineBehavior(Swapping.self) { _scope in Swapping() }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(MediatorError.self) {
+            _ = try await mediator.send(Ping("x"))
+        }
+        expect(error == .WrongRequest(sent: Ping.self, handedOn: Increment.self))
+        expect(error?.description() == "a behaviour handed on MediatorSupport.Increment where MediatorSupport.Ping was sent")
+    }
+}
+
+@test
+fn aBehaviourSeesWhatTheHandlerThrows() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addRequestHandler(Incrementer.self)
+    services.addPipelineBehavior(Tracing.self) { scope in Tracing("t", trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(Refused.self) {
+            _ = try await mediator.send(Increment(-1))
+        }
+        expect(error == .Once)
+    }
+
+    expect(trace.all == ["t in MediatorSupport.Increment", "t caught once"])
+}
+
+@test
+fn aMediatorMadeOfAScopeNeedsNoRegistration() async throws {
+    var services = ServiceCollection()
+    services.addRequestHandler(LoudPinger.self) { _scope in LoudPinger() }
+    let provider = try services.build()
+    let answer = try await provider.withAsyncScope { scope in
+        try await Mediator(scope).send(Ping("a"))
+    }
+
+    expect(answer == "PONG a")
+}

@@ -563,6 +563,51 @@ extension Binder {
         return ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) != none
     }
 
+    /// A call of a generic type named without its arguments, 'Empty()' or
+    /// 'M.Box(1)': what they are is the type the context wants, where the
+    /// initialiser's arguments do not say (#876). Its callee is bound as a
+    /// question, once.
+    fn callsBareGenericType(_ node: SyntaxNode) -> Bool {
+        guard let invocation = InvocationExpressionSyntax.cast(node), invocation.questionToken == none else {
+            return false
+        }
+
+        let callee = invocation.expression
+        if !Binder.isDottedName(callee.node) {
+            return false
+        }
+
+        if let known = bareGenericCalls[node] {
+            return known
+        }
+
+        var bare = false
+        if let type = speculate(callee, none) as? BoundTypeExpression {
+            if type.openAlias != none {
+                bare = true
+            } else if let generic = type.referencedType as? NamedTypeSymbol {
+                bare = generic.typeArguments.isEmpty && !generic.typeParameters.isEmpty && generic.typeKind != .Protocol
+            }
+        }
+
+        bareGenericCalls[node] = bare
+        return bare
+    }
+
+    /// 'Box' or 'M.Outer.Box': names alone, which binding as a question
+    /// costs a lookup each, unlike a receiver that is itself a call.
+    static fn isDottedName(_ node: SyntaxNode) -> Bool {
+        if IdentifierNameSyntax.cast(node) != none {
+            return true
+        }
+
+        guard let access = MemberAccessExpressionSyntax.cast(node), access.operatorToken.kind == SableKind.DotToken.raw, IdentifierNameSyntax.cast(access.name.node) != none else {
+            return false
+        }
+
+        return Binder.isDottedName(access.expression.node)
+    }
+
     /// An argument whose error type only stands in until a candidate types
     /// it: a closure not bound yet, or a tuple whose only errors are
     /// 'none's and '[]'s, as in '("a", none)'. It is no error of its own.
@@ -1188,7 +1233,7 @@ extension Binder {
     /// '[[0x42]]' for a 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'. None where it
     /// is no such argument, or a part does not convert.
     fn classifyByContext(_ argument: BoundExpression, _ wanted: TypeSymbol) -> ConversionKind? {
-        guard let syntax = ExpressionSyntax.cast(argument.syntax), Binder.takesParameterType(syntax) || isFlagsLiteral(syntax, wanted) else {
+        guard let syntax = ExpressionSyntax.cast(argument.syntax), takesParameterType(syntax) || isFlagsLiteral(syntax, wanted) else {
             return none
         }
 
@@ -1205,6 +1250,49 @@ extension Binder {
         return named.isFlags
     }
 
+    /// A generic type called bare, 'Empty()' or 'Box(1)', where 'wanted' is
+    /// wanted: what its own arguments make it converts as any value does;
+    /// what only the context makes it, bound again with 'wanted', costs a
+    /// literal's typing. So of 'f(_: Box<Int>)' and 'f(_: Box<I64>)',
+    /// 'f(Box(1))' calls the first, and 'f(Box())' either, ambiguous, as
+    /// Swift's does (#876).
+    fn classifyBareGeneric(_ syntax: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
+        let node = syntax.node
+        let alone = bound[node] as? BoundExpression
+        var closed = false
+        if let own = alone, !TypeSubstitution.containsError(own.type) {
+            closed = !Binder.isBareGeneric(own.type)
+            if closed, let kind = conversions.classify(own.type, wanted, false) {
+                return kind
+            }
+        }
+
+        let again = speculate(syntax, wanted)
+        if let own = alone {
+            bound[node] = own
+        }
+
+        if TypeSubstitution.containsError(again.type) || Binder.isBareGeneric(again.type) {
+            return none
+        }
+
+        guard let kind = conversions.classify(again.type, wanted, false) else {
+            return none
+        }
+
+        return closed && kind == .Identity ? .LiteralTyping : kind
+    }
+
+    /// A generic type with none of its arguments: what a bare 'Empty()'
+    /// is of where nothing says what they are.
+    static fn isBareGeneric(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeArguments.isEmpty && !named.typeParameters.isEmpty
+    }
+
     fn classifyPart(_ written: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
         let syntax = Binder.unparenthesised(written)
         let node = syntax.node
@@ -1217,6 +1305,10 @@ extension Binder {
             return .LiteralTyping
         }
 
+        if callsBareGenericType(node) {
+            return classifyBareGeneric(syntax, wanted)
+        }
+
         // 'none' is any optional, and nothing else.
         if let literal = LiteralExpressionSyntax.cast(node), literal.token.kind == SableKind.NoneKeyword.raw {
             return wanted is OptionalTypeSymbol ? .LiteralTyping : none
@@ -1224,7 +1316,7 @@ extension Binder {
 
         // Identity where every part is its own type already, a literal's
         // typing where one is not, and nothing where one does not fit.
-        if let tuple = TupleExpressionSyntax.cast(node), Binder.isTypedByContext(syntax) {
+        if let tuple = TupleExpressionSyntax.cast(node), isTypedByContext(syntax) {
             guard let tupleType = target as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count else {
                 return none
             }
@@ -1250,7 +1342,7 @@ extension Binder {
             for k in 0..<flagsArray.elements.count {
                 let element = flagsArray.elements[k]
                 var part: ConversionKind? = none
-                if Binder.isTypedByContext(element) || bound[element.node] != none {
+                if isTypedByContext(element) || bound[element.node] != none {
                     part = classifyPart(element, flags)
                 } else {
                     part = conversions.classify(speculate(element, none).type, flags, false)
@@ -1277,7 +1369,7 @@ extension Binder {
             return none
         }
 
-        if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, Binder.isTypedByContext(syntax) {
+        if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, isTypedByContext(syntax) {
             guard let arrayType = target as? ArrayTypeSymbol else {
                 return none
             }
@@ -1302,7 +1394,7 @@ extension Binder {
                 erred = earlier.type.isError
             }
 
-            if Binder.isTypedByContext(syntax) || erred {
+            if isTypedByContext(syntax) || erred {
                 let whenTrue = classifyPart(conditional.whenTrue, wanted)
                 let whenFalse = classifyPart(conditional.whenFalse, wanted)
                 guard let first = whenTrue, let second = whenFalse else {
@@ -2089,14 +2181,14 @@ extension Binder {
     /// literal with one among its elements — '[1 << 40, 2]' for a 'U64[:]'.
     /// It is bound first to choose the overload, then again with the
     /// parameter's type.
-    static fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
+    fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
         let node = syntax.node
         if LiteralExpressionSyntax.cast(node) != none {
             return false
         }
 
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
-            return Binder.takesParameterType(parenthesized.expression)
+            return takesParameterType(parenthesized.expression)
         }
 
         // '[1, 2]' is typed by its conversion already, as a bare literal
@@ -2104,7 +2196,7 @@ extension Binder {
         if let array = ArrayExpressionSyntax.cast(node) {
             for k in 0..<array.elements.count {
                 let element = array.elements[k]
-                if LiteralExpressionSyntax.cast(Binder.unparenthesised(element).node) == none && Binder.isTypedByContext(element) {
+                if LiteralExpressionSyntax.cast(Binder.unparenthesised(element).node) == none && isTypedByContext(element) {
                     return true
                 }
             }
@@ -2118,7 +2210,7 @@ extension Binder {
             return true
         }
 
-        return Binder.isTypedByContext(syntax)
+        return isTypedByContext(syntax)
     }
 
     /// A part of an argument whose type is the one its place in the
@@ -2126,10 +2218,12 @@ extension Binder {
     /// them, a member named alone ('.NonZero'), an array literal, and a
     /// tuple or conditional with one among its parts, at any depth —
     /// '(path, .NonZero)' for a '(Path2D, FillRule)', '[[0x42]]' for a
-    /// 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'.
-    static fn isTypedByContext(_ syntax: ExpressionSyntax) -> Bool {
+    /// 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'. A generic type called bare,
+    /// 'Empty()' for an 'Empty<Int>', is one too: what its arguments do not
+    /// say of its type's, the parameter's type does (#876).
+    fn isTypedByContext(_ syntax: ExpressionSyntax) -> Bool {
         let node = Binder.unparenthesised(syntax).node
-        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) || callsBareGenericType(node) {
             return true
         }
 
@@ -2140,7 +2234,7 @@ extension Binder {
 
         if let tuple = TupleExpressionSyntax.cast(node) {
             for k in 0..<tuple.elements.count {
-                if Binder.isTypedByContext(tuple.elements[k].expression) {
+                if isTypedByContext(tuple.elements[k].expression) {
                     return true
                 }
             }
@@ -2155,7 +2249,7 @@ extension Binder {
         }
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
-            return Binder.isTypedByContext(conditional.whenTrue) || Binder.isTypedByContext(conditional.whenFalse)
+            return isTypedByContext(conditional.whenTrue) || isTypedByContext(conditional.whenFalse)
         }
 
         return Binder.isLiteralOnly(node)

@@ -43,7 +43,8 @@ struct RedundantTypeTrial {
 ///   gives them: '{ (a: Int, b: Int) -> Bool in ... }' is '{ a, b in ... }'.
 /// - A local's annotation that repeats its initial value's type, 'let p:
 ///   Parser = Parser(text)', a literal's own among them, 'let n: Int = 0'.
-/// - Generic arguments inference gives: 'Set<String>(["a"])'.
+/// - Generic arguments inference gives: 'Set<String>(["a"])', and
+///   'take(Empty<Int>())' where the parameter is an 'Empty<Int>'.
 /// - An 'as' to the type the value has.
 /// - '.Some(x)' where an optional is wanted, which 'x' becomes anyway.
 /// - A type named before a member the context finds: 'Color.red' where a
@@ -94,7 +95,7 @@ final class RedundantTypesLint: Lint {
             } else if BraceClosureExpressionSyntax.cast(node) != none || ClosureExpressionSyntax.cast(node) != none {
                 found = RedundantTypesLint.closureTypes(node)
             } else if let generic = GenericNameSyntax.cast(node) {
-                found = RedundantTypesLint.genericArguments(generic)
+                found = RedundantTypesLint.genericArguments(context, generic)
             } else if let cast = CastExpressionSyntax.cast(node) {
                 found = RedundantTypesLint.sameTypeCast(context, cast)
             } else if let invocation = InvocationExpressionSyntax.cast(node) {
@@ -424,21 +425,21 @@ final class RedundantTypesLint: Lint {
         return [openParen.span, closeParen.span]
     }
 
-    /// 'Set<String>(["a"])', 'Box<Int>.make(3)': the generic arguments of a
-    /// type or function a call names.
-    static fn genericArguments(_ generic: GenericNameSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
-        guard let parent = generic.node.parent else {
+    /// 'Set<String>(["a"])', 'Box<Int>.make(3)', 'take(Empty<Int>())': the
+    /// generic arguments of a type or function a call names.
+    static fn genericArguments(_ context: LintContext, _ generic: GenericNameSyntax) -> (rank: Int, edits: RedundantTypeEdit[>..])? {
+        guard let parent = generic.node.parent, !RedundantTypesLint.builtByPinnedRelease(context.tree) else {
             return none
         }
 
-        // Only a call's arguments, or the context, can give them: not to
-        // 'Set<String>()', which has none, nor to 'Box<Int>.self'. Most
-        // generic names a program calls are of the first kind, and each one
-        // tried is its member bound again.
+        // Only a call's arguments, or the type its place wants, can give
+        // them: not to 'let s = Set<String>()', which has neither, nor to
+        // 'Box<Int>.self'. Most generic names a program calls are of the
+        // first kind, and each one tried is its member bound again.
         var called = false
         if let invocation = InvocationExpressionSyntax.cast(parent), invocation.expression.node == generic.node {
             let given = (invocation.argumentList?.arguments.count ?? 0) + invocation.labeledClosures.count + (invocation.trailingClosure == none ? 0 : 1)
-            called = given > 0
+            called = given > 0 || RedundantTypesLint.placeGivesType(invocation.node)
         } else if let access = MemberAccessExpressionSyntax.cast(parent), access.expression.node == generic.node {
             called = access.name.node.text != "self"
         }
@@ -450,6 +451,57 @@ final class RedundantTypesLint: Lint {
         let arguments = generic.typeArgumentList.node
         let message = "'\(arguments.text)' is what inference gives '\(generic.identifier.text)'; leave it out"
         return (rank: 2, edits: [RedundantTypeEdit(deletions: [arguments.span], message: message, title: "Remove the generic arguments")])
+    }
+
+    /// A call whose place says what type it is to be: an argument, what is
+    /// returned, an element of an array or dictionary literal, an annotated
+    /// local's value, what is assigned, or a branch of a conditional in one
+    /// of those. A generic type called bare there takes its arguments from
+    /// that type (#876).
+    static fn placeGivesType(_ call: SyntaxNode) -> Bool {
+        var node = call
+        while let parent = node.parent {
+            if ParenthesizedExpressionSyntax.cast(parent) != none {
+                node = parent
+                continue
+            }
+
+            if let conditional = ConditionalExpressionSyntax.cast(parent), conditional.condition.node != node {
+                node = parent
+                continue
+            }
+
+            if ArgumentSyntax.cast(parent) != none || ReturnStatementSyntax.cast(parent) != none || ArrayExpressionSyntax.cast(parent) != none || KeyValuePairSyntax.cast(parent) != none {
+                return true
+            }
+
+            if let assignment = AssignmentExpressionSyntax.cast(parent) {
+                return assignment.right.node == node
+            }
+
+            if EqualsValueClauseSyntax.cast(parent) != none, let declarator = parent.parent.flatMap({ VariableDeclaratorSyntax.cast($0) }) {
+                return declarator.typeAnnotation != none
+            }
+
+            return false
+        }
+
+        return false
+    }
+
+    /// A file of the standard library or of the compiler, which the pinned
+    /// release builds (tools/bootstrap/release.txt): until a release that
+    /// infers a generic type's arguments from their place is pinned, it
+    /// keeps the generic arguments it writes, which the inference this
+    /// compiler has could take out where that release cannot, at any depth
+    /// of a call (#876, #870).
+    static fn builtByPinnedRelease(_ tree: SourceFile) -> Bool {
+        if CoreLibrary.isStandardLibrary(tree.moduleName) {
+            return true
+        }
+
+        let path = tree.path.replacing("\\", with: "/")
+        return path.hasPrefix("compiler/src/") || path.contains("/compiler/src/")
     }
 
     /// 'x as Int' where 'x' is an Int.

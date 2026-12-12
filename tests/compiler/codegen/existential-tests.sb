@@ -1537,3 +1537,167 @@ fn main() {
 //@ source: a-mutating-call-on-an-existentials-property-writes-it-back-through-the-witnesses
 //@ run: dump sil --function Test.change
 //@ view: grep ^sil @|alloc_stack|"witness_generic|apply|load \[take\]|"box_project_unique"
+//=== a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Box<T> {
+    let value: T
+    let label: String
+}
+
+// A generic class laid out alike whatever T is: it holds T's values
+// behind a reference.
+final class Holder<T> {
+    let values: T[>..]
+
+    init(_ value: T) {
+        values = [value]
+    }
+
+    var value: T => values[0]
+}
+
+protocol Request {
+    associatedtype Response
+}
+
+struct Ask: Request {
+    alias Response = String
+    let question: String
+}
+
+protocol Runner {
+    fn make<T>(_ make: () -> T) -> T
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T
+    fn open<T>(_ box: Box<T>) -> T
+    fn hold<T>(_ value: T) -> Holder<T>
+    fn take<T>(_ holder: Holder<T>) -> T
+    fn later<T>(_ value: T) -> () -> T
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response
+    async fn wait<T>(_ next: async () throws -> T) throws -> T
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response
+}
+
+struct Plain: Runner {
+    let name: String
+
+    fn make<T>(_ make: () -> T) -> T { return make() }
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T { return step(step(value)) }
+    fn open<T>(_ box: Box<T>) -> T { return box.value }
+    fn hold<T>(_ value: T) -> Holder<T> { return Holder(value) }
+    fn take<T>(_ holder: Holder<T>) -> T { return holder.value }
+    fn later<T>(_ value: T) -> () -> T { return { value } }
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response { return try next() }
+    async fn wait<T>(_ next: async () throws -> T) throws -> T { return try await next() }
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        print("\(name) waits for \(type(of: request).name)")
+        return try await next()
+    }
+}
+
+final class Counting: Runner {
+    var calls = 0
+
+    fn make<T>(_ make: () -> T) -> T {
+        calls += 1
+        return make()
+    }
+
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T {
+        calls += 1
+        return step(step(value))
+    }
+
+    fn open<T>(_ box: Box<T>) -> T {
+        calls += 1
+        return box.value
+    }
+
+    fn hold<T>(_ value: T) -> Holder<T> {
+        calls += 1
+        return Holder(value)
+    }
+
+    fn take<T>(_ holder: Holder<T>) -> T {
+        calls += 1
+        return holder.value
+    }
+
+    fn later<T>(_ value: T) -> () -> T {
+        calls += 1
+        return { value }
+    }
+
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response {
+        calls += 1
+        return try next()
+    }
+
+    async fn wait<T>(_ next: async () throws -> T) throws -> T {
+        calls += 1
+        return try await next()
+    }
+
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        calls += 1
+        return try await next()
+    }
+}
+
+enum Failed: Error {
+    Once
+}
+
+async fn exercise(_ runner: any Runner) async {
+    let note = Note("held")
+    print(runner.make { 1 })
+    print(runner.make { "made " + note.text })
+    print(runner.twice(3) { $0 * 2 })
+    print(runner.twice("a") { $0 + note.text })
+    print(runner.open(Box(value: note.text + "!", label: "box")))
+    let held = runner.hold(note.text + " in a holder")
+    print(held.value)
+    print(runner.take(Holder(5)))
+    print(runner.take(held))
+    let later = runner.later(note.text + " later")
+    print(later())
+    print(runner.later(8)())
+    print(try! runner.answer(Ask(question: "q")) { "answered " + note.text })
+    print(try! await runner.wait { 7 })
+    print(try! await runner.wait { "waited " + note.text })
+    print(try! await runner.waitFor(Ask(question: "q")) { "awaited " + note.text })
+    do {
+        _ = try await runner.wait { () async throws -> String in throw Failed.Once }
+    } catch {
+        print("caught")
+    }
+}
+
+async fn generic<Q: Runner>(_ runner: Q) async {
+    let note = Note("given")
+    print(runner.make { "made " + note.text })
+    print(try! await runner.waitFor(Ask(question: "q")) { "awaited " + note.text })
+}
+
+@main
+async fn main() {
+    await exercise(Plain(name: "plain"))
+    let counting = Counting()
+    await exercise(counting)
+    print(counting.calls)
+    await generic(Plain(name: "generic"))
+    await generic(counting)
+    print(counting.calls)
+}
+//=== a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential-in-sil
+//@ source: a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential
+//@ run: dump sil
+//@ view: grep ^sil @\$generic\$witness\$Test\.Plain\$Test\.Runner\$\d\$\w+ :|witness_generic

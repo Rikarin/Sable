@@ -1,0 +1,106 @@
+module MediatorBench
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Mediator
+import Sable.Testing
+
+// In-process messaging: in a scope of its own, as a request's is, 10000
+// requests sent to their transient handler through one behaviour, and as
+// many notifications told to two handlers, one after the other.
+
+struct Add: Request {
+    alias Response = Int
+    let value: Int
+}
+
+struct AddHandler: RequestHandler, Injectable {
+    alias Handled = Add
+
+    static fn make(_ services: ServiceScope) throws -> AddHandler {
+        return AddHandler()
+    }
+
+    async fn handle(_ request: Add) throws -> Int {
+        return request.value + 1
+    }
+}
+
+/// Counts what goes through it, as a log or a timer would.
+@immutable
+final class Counted {
+    let calls: Atomic<Int>
+
+    init() {
+        calls = Atomic(0)
+    }
+}
+
+struct Counting: PipelineBehavior, Injectable {
+    let counted: Counted
+
+    static fn make(_ services: ServiceScope) throws -> Counting {
+        return Counting { counted: try services.resolve(Counted.self) }
+    }
+
+    static fn dependencies() -> ServiceDependency[>..] {
+        return [ServiceDependency(Counted.self)]
+    }
+
+    async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        counted.calls.add(1)
+        return try await next.proceed(request)
+    }
+}
+
+struct Added: Notification {
+    let value: Int
+}
+
+struct Tally: NotificationHandler, Injectable {
+    alias Handled = Added
+    let counted: Counted
+
+    static fn make(_ services: ServiceScope) throws -> Tally {
+        return Tally { counted: try services.resolve(Counted.self) }
+    }
+
+    static fn dependencies() -> ServiceDependency[>..] {
+        return [ServiceDependency(Counted.self)]
+    }
+
+    async fn handle(_ notification: Added) throws {
+        counted.calls.add(notification.value)
+    }
+}
+
+async fn run(_ provider: ServiceProvider, _ counted: Counted) -> String {
+    let start = counted.calls.load()
+    let total = try! await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        var total = 0
+        for i in 0..<10000 {
+            let sum = try await mediator.send(Add { value: i })
+            try await mediator.publish(Added { value: sum & 7 })
+            total += sum
+        }
+
+        return total
+    }
+
+    return "\(total) \(counted.calls.load() - start)"
+}
+
+@bench
+fn measure(_ b: Bencher) async {
+    let counted = Counted()
+    var services = ServiceCollection()
+    services.addSingleton(Counted.self, value: counted)
+    services.addMediator()
+    services.addRequestHandler(AddHandler.self)
+    services.addPipelineBehavior(Counting.self)
+    services.addNotificationHandler(Tally.self)
+    services.addNotificationHandler(Tally.self)
+    let provider = try! services.build()
+    b.check(await b.iterateAsync { await run(provider, counted) })
+}

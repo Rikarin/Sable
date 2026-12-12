@@ -1,0 +1,143 @@
+module Sable.Mediator
+
+import Sable.DependencyInjection
+
+// A handler is registered as itself, with its lifetime, under a key of its
+// own, and its request's type as a singleton that calls it (Handling.sb). A
+// behaviour is an 'any PipelineBehavior', as many as there are.
+extension ServiceCollection {
+    /// Registers the `Mediator`, one for each scope, which calls a
+    /// notification's handlers as `publishing` says: MediatR's `AddMediatR`.
+    ///
+    /// ```sable
+    /// var services = ServiceCollection()
+    /// services.addMediator(publishing: .Concurrent)
+    /// (try! services.build()).withScope { scope in
+    ///     assert(try! scope.resolve(Mediator.self).publishing == .Concurrent)
+    /// }
+    /// ```
+    public mutating fn addMediator(publishing: PublishStrategy = .Sequential) {
+        addScoped(Mediator.self) { scope in Mediator(scope, publishing: publishing) }
+    }
+
+    /// Registers the handler of a request, made from its own dependencies.
+    /// Of two handlers of one request, the later is the one called.
+    ///
+    /// ```sable
+    /// struct Add: Request {
+    ///     alias Response = Int
+    ///     let a: Int
+    ///     let b: Int
+    /// }
+    ///
+    /// struct Adder: RequestHandler, Injectable {
+    ///     alias Handled = Add
+    ///     static fn make(_ services: ServiceScope) throws -> Adder { return Adder() }
+    ///     async fn handle(_ request: Add) throws -> Int { return request.a + request.b }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addRequestHandler(Adder.self, lifetime: .Singleton)
+    /// let provider = try! services.build()
+    /// let sum = try! await provider.withAsyncScope { scope in
+    ///     try await Mediator(scope).send(Add { a: 2, b: 3 })
+    /// }
+    /// assert(sum == 5)
+    /// ```
+    public mutating fn addRequestHandler<H: RequestHandler & Injectable>(_ type: H.Type, lifetime: ServiceLifetime = .Transient) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key))
+        add(.of(RequestHandling<H.Handled>.self, none, RequestHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers the handler of a request, made by the closure.
+    public mutating fn addRequestHandler<H: RequestHandler>(_ type: H.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> H) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key, make))
+        add(.of(RequestHandling<H.Handled>.self, none, RequestHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers a handler of a notification, made from its own
+    /// dependencies, after those it has. Each registration is a handler of
+    /// its own: one registered twice is called twice.
+    public mutating fn addNotificationHandler<H: NotificationHandler & Injectable>(_ type: H.Type, lifetime: ServiceLifetime = .Transient) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key))
+        add(.of(NotificationHandling<H.Handled>.self, none, NotificationHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers a handler of a notification, made by the closure, after
+    /// those it has.
+    public mutating fn addNotificationHandler<H: NotificationHandler>(_ type: H.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> H) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key, make))
+        add(.of(NotificationHandling<H.Handled>.self, none, NotificationHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers the handler of a stream request, made from its own
+    /// dependencies. Of two handlers of one request, the later is the one
+    /// called.
+    public mutating fn addStreamHandler<H: StreamRequestHandler & Injectable>(_ type: H.Type, lifetime: ServiceLifetime = .Transient) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key))
+        add(.of(StreamHandling<H.Handled>.self, none, StreamHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers the handler of a stream request, made by the closure.
+    public mutating fn addStreamHandler<H: StreamRequestHandler>(_ type: H.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> H) {
+        let key = HandlerKeys.next()
+        add(.of(type, lifetime, key, make))
+        add(.of(StreamHandling<H.Handled>.self, none, StreamHandling<H.Handled>.of(type, key)))
+    }
+
+    /// Registers a behaviour of the pipeline every request is sent through,
+    /// made from its own dependencies, inside those it has: the first
+    /// registered is outermost.
+    ///
+    /// ```sable
+    /// struct Echo: Request {
+    ///     alias Response = String
+    ///     let text: String
+    /// }
+    ///
+    /// struct Echoer: RequestHandler {
+    ///     alias Handled = Echo
+    ///     async fn handle(_ request: Echo) throws -> String { return request.text }
+    /// }
+    ///
+    /// enum Invalid: Error {
+    ///     Empty
+    ///     fn description() -> String { return "empty" }
+    /// }
+    ///
+    /// // Lets no empty echo through to its handler.
+    /// struct Validating: PipelineBehavior, Injectable {
+    ///     static fn make(_ services: ServiceScope) throws -> Validating { return Validating() }
+    ///     async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+    ///         if let echo = request as? Echo, echo.text.isEmpty {
+    ///             throw Invalid.Empty
+    ///         }
+    ///         return try await next.proceed(request)
+    ///     }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addRequestHandler(Echoer.self) { _services in Echoer() }
+    /// services.addPipelineBehavior(Validating.self)
+    /// let provider = try! services.build()
+    /// await provider.withAsyncScope { scope in
+    ///     let mediator = Mediator(scope)
+    ///     assert(try! await mediator.send(Echo { text: "hi" }) == "hi")
+    ///     assert((try? await mediator.send(Echo { text: "" })) == none)
+    /// }
+    /// ```
+    public mutating fn addPipelineBehavior<B: PipelineBehavior & Injectable>(_ type: B.Type, lifetime: ServiceLifetime = .Transient) {
+        add(.of((any PipelineBehavior).self, type, lifetime))
+    }
+
+    /// Registers a behaviour of the pipeline every request is sent through,
+    /// made by the closure.
+    public mutating fn addPipelineBehavior<B: PipelineBehavior>(_ type: B.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> B) {
+        add(.of((any PipelineBehavior).self, lifetime, none) { scope in try make(scope) })
+    }
+}

@@ -1,0 +1,79 @@
+module Sable.Mediator
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+/// Something that happened, told to every handler of it: MediatR's
+/// `INotification`. `Mediator.publish` calls them as its `PublishStrategy`
+/// says, one after another or all at once; with none, nothing is called.
+///
+/// ```sable
+/// struct Shipped: Notification {
+///     let order: Int
+/// }
+///
+/// struct Counting: NotificationHandler, Injectable {
+///     alias Handled = Shipped
+///     let tally: Atomic<Int>
+///     static fn make(_ services: ServiceScope) throws -> Counting {
+///         return Counting { tally: try services.resolve(Atomic<Int>.self) }
+///     }
+///     async fn handle(_ notification: Shipped) throws { tally.add(notification.order) }
+/// }
+///
+/// let tally: Atomic<Int> = Atomic(0)
+/// var services = ServiceCollection()
+/// services.addSingleton(Atomic<Int>.self, value: tally)
+/// services.addMediator()
+/// services.addNotificationHandler(Counting.self)
+/// services.addNotificationHandler(Counting.self)
+/// let provider = try! services.build()
+/// try! await provider.withAsyncScope { scope in
+///     try await scope.resolve(Mediator.self).publish(Shipped { order: 3 })
+/// }
+/// assert(tally.load() == 6)
+/// ```
+public protocol Notification: Sendable { }
+
+/// What is told of one kind of notification: MediatR's
+/// `INotificationHandler<TNotification>`. A notification has any number of
+/// handlers, called in the order they were registered. A handler is
+/// Sendable, since `PublishStrategy.Concurrent` calls each in a task of its
+/// own.
+///
+/// ```sable
+/// struct Started: Notification { }
+///
+/// struct Quiet: NotificationHandler {
+///     alias Handled = Started
+///     async fn handle(_ notification: Started) throws { }
+/// }
+///
+/// var services = ServiceCollection()
+/// services.addMediator()
+/// services.addNotificationHandler(Quiet.self) { _services in Quiet() }
+/// let provider = try! services.build()
+/// try! await provider.withAsyncScope { scope in
+///     try await scope.resolve(Mediator.self).publish(Started())
+/// }
+/// ```
+public protocol NotificationHandler: Sendable {
+    /// The notification it is told of.
+    associatedtype Handled: Notification
+
+    /// Does what the notification asks of it.
+    async fn handle(_ notification: Handled) throws
+}
+
+/// How `Mediator.publish` calls a notification's handlers: MediatR's
+/// `ForeachAwaitPublisher` and `TaskWhenAllPublisher`.
+@derive(Equatable, Debug)
+public enum PublishStrategy: Sendable {
+    /// One after another, in the order they were registered; the first that
+    /// throws stops the rest, and what it threw is thrown.
+    Sequential
+
+    /// All at once, each in a child task; once all have finished, what the
+    /// first of them in their order threw, if any did, is thrown.
+    Concurrent
+}

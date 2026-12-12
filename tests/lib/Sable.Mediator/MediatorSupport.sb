@@ -1,0 +1,319 @@
+module MediatorSupport
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Mediator
+
+/// What the handlers and behaviours of the tests did, in order.
+@immutable
+public final class Trace: Sendable {
+    let lines: Mutex<String[>..]>
+
+    public init() {
+        lines = Mutex([])
+    }
+
+    public fn add(_ line: String) {
+        lines.withLock { $0.append(line) }
+    }
+
+    public var all: String[>..] => lines.withLock { $0 }
+}
+
+/// The error the tests' handlers throw.
+@derive(Equatable, Debug)
+public enum Refused: Error {
+    Once
+    Twice
+
+    public fn description() -> String {
+        match self {
+            case .Once  => { return "once" }
+            case .Twice => { return "twice" }
+        }
+    }
+}
+
+// ---- Requests ----------------------------------------------------------
+
+public struct Ping: Request {
+    public alias Response = String
+    public let text: String
+
+    public init(_ text: String) {
+        self.text = text
+    }
+}
+
+public struct Increment: Request {
+    public alias Response = Int
+    public let value: Int
+
+    public init(_ value: Int) {
+        self.value = value
+    }
+}
+
+/// A command that answers nothing.
+public struct Forget: Request {
+    public alias Response = Void
+
+    public init() { }
+}
+
+/// A request nothing handles.
+public struct Unanswered: Request {
+    public alias Response = Int
+
+    public init() { }
+}
+
+public struct Pinger: RequestHandler, Injectable {
+    public alias Handled = Ping
+    let trace: Trace
+
+    public init(trace: Trace) {
+        self.trace = trace
+    }
+
+    public static fn make(_ services: ServiceScope) throws -> Pinger {
+        return Pinger(trace: try services.resolve(Trace.self))
+    }
+
+    public static fn dependencies() -> ServiceDependency[>..] {
+        return [ServiceDependency(Trace.self)]
+    }
+
+    public async fn handle(_ request: Ping) throws -> String {
+        trace.add("ping \(request.text)")
+        return "pong \(request.text)"
+    }
+}
+
+/// Answers a ping loudly: a second handler of Ping.
+public struct LoudPinger: RequestHandler {
+    public alias Handled = Ping
+
+    public init() { }
+
+    public async fn handle(_ request: Ping) throws -> String {
+        return "PONG \(request.text)"
+    }
+}
+
+/// Counts how many there are of it: a class, made as its lifetime says.
+public final class Incrementer: RequestHandler, Injectable {
+    public alias Handled = Increment
+    static let made: Atomic<Int> = Atomic(0)
+
+    public init() {
+        Incrementer.made.add(1)
+    }
+
+    public static var count: Int => made.load()
+
+    public static fn make(_ services: ServiceScope) throws -> Incrementer {
+        return Incrementer()
+    }
+
+    public async fn handle(_ request: Increment) throws -> Int {
+        if request.value < 0 {
+            throw Refused.Once
+        }
+
+        return request.value + 1
+    }
+}
+
+public struct Forgetter: RequestHandler {
+    public alias Handled = Forget
+    let trace: Trace
+
+    public init(trace: Trace) {
+        self.trace = trace
+    }
+
+    public async fn handle(_ request: Forget) throws {
+        trace.add("forgotten")
+    }
+}
+
+// ---- Notifications -----------------------------------------------------
+
+public struct Shipped: Notification {
+    public let order: Int
+
+    public init(order: Int) {
+        self.order = order
+    }
+}
+
+/// Says that it was told, under its name; throws what it is given to.
+public struct Noting: NotificationHandler {
+    public alias Handled = Shipped
+    let name: String
+    let trace: Trace
+    let failure: Refused?
+
+    public init(_ name: String, trace: Trace, failure: Refused? = none) {
+        self.name = name
+        self.trace = trace
+        self.failure = failure
+    }
+
+    public async fn handle(_ notification: Shipped) throws {
+        trace.add("\(name) \(notification.order)")
+        if let failure = failure {
+            throw failure
+        }
+    }
+}
+
+public struct Auditing: NotificationHandler, Injectable {
+    public alias Handled = Shipped
+    let trace: Trace
+
+    public static fn make(_ services: ServiceScope) throws -> Auditing {
+        return Auditing { trace: try services.resolve(Trace.self) }
+    }
+
+    public async fn handle(_ notification: Shipped) throws {
+        trace.add("audit \(notification.order)")
+    }
+}
+
+/// Waits at its gate before it says it was told: so that handlers called
+/// at once are seen to be.
+public struct Waiting: NotificationHandler {
+    public alias Handled = Shipped
+    let name: String
+    let trace: Trace
+    let gate: Channel<Void>
+    let started: Channel<Void>
+
+    public init(_ name: String, trace: Trace, gate: Channel<Void>, started: Channel<Void>) {
+        self.name = name
+        self.trace = trace
+        self.gate = gate
+        self.started = started
+    }
+
+    public async fn handle(_ notification: Shipped) throws {
+        await started.send(())
+        _ = await gate.receive()
+        trace.add("\(name) \(notification.order)")
+    }
+}
+
+// ---- Streams -----------------------------------------------------------
+
+public struct Countdown: StreamRequest {
+    public alias Element = Int
+    public let from: Int
+
+    public init(from: Int) {
+        self.from = from
+    }
+}
+
+public struct Counter: StreamRequestHandler, Injectable {
+    public alias Handled = Countdown
+
+    public static fn make(_ services: ServiceScope) throws -> Counter {
+        return Counter()
+    }
+
+    public fn handle(_ request: Countdown) -> AsyncThrowingStream<Int, any Error> {
+        let (stream, continuation) = AsyncThrowingStream<Int, any Error>.make()
+        var n = request.from
+        while n > 0 {
+            continuation.yield(n)
+            n -= 1
+        }
+
+        if request.from < 0 {
+            continuation.finish(throwing: Refused.Twice)
+        } else {
+            continuation.finish()
+        }
+
+        return stream
+    }
+}
+
+// ---- Behaviours --------------------------------------------------------
+
+/// Says each request as it goes in and as it comes out, under its name.
+public struct Tracing: PipelineBehavior {
+    let name: String
+    let trace: Trace
+
+    public init(_ name: String, trace: Trace) {
+        self.name = name
+        self.trace = trace
+    }
+
+    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        trace.add("\(name) in \(type(of: request).name)")
+        do {
+            let response = try await next.proceed(request)
+            trace.add("\(name) out")
+            return response
+        } catch {
+            trace.add("\(name) caught \(error.description())")
+            throw error
+        }
+    }
+}
+
+/// Answers an Increment of 100 itself, as a cache would; hands on the rest.
+public struct Caching: PipelineBehavior, Injectable {
+    public static fn make(_ services: ServiceScope) throws -> Caching {
+        return Caching()
+    }
+
+    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        if let increment = request as? Increment, increment.value == 100 {
+            let cached: any Any = 0
+            return cached as! R.Response
+        }
+
+        return try await next.proceed(request)
+    }
+}
+
+/// Hands the request on twice, as a retry would, and answers the second.
+public struct Twice: PipelineBehavior {
+    public init() { }
+
+    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        _ = try await next.proceed(request)
+        return try await next.proceed(request)
+    }
+}
+
+/// Hands on an Increment in place of a Ping, which it cannot.
+public struct Swapping: PipelineBehavior {
+    public init() { }
+
+    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        _ = try await next.proceed(Increment(1))
+        return try await next.proceed(request)
+    }
+}
+
+/// Hands on a Ping of its text trimmed, in place of the one it was given.
+public struct Trimming: PipelineBehavior {
+    public init() { }
+
+    public async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+        if let ping = request as? Ping {
+            // Through an 'any Any': a plain cast to R traps once the behaviour
+            // is registered by type (#864).
+            let trimmed: any Any = Ping(ping.text.trimmed())
+            return try await next.proceed(trimmed as! R)
+        }
+
+        return try await next.proceed(request)
+    }
+}

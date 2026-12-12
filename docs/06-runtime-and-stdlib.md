@@ -1740,6 +1740,14 @@ Sable.DependencyInjection
                     @interceptable proxies, Owned, Factory, KeyedServices,
                     Meta, tagged scopes and scopes of their own registrations,
                     addAll(conformingTo:) over a module's InjectableTypes
+Sable.Mediator      Mediator (send, publish, stream): Request and
+                    RequestHandler, Notification and NotificationHandler
+                    (PublishStrategy: one by one or all at once),
+                    StreamRequest and StreamRequestHandler,
+                    PipelineBehavior and RequestNext, all registered in a
+                    ServiceCollection by type (addMediator,
+                    addRequestHandler, addNotificationHandler,
+                    addStreamHandler, addPipelineBehavior)
 Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
                     getOrCreate made once, statistics, metrics),
                     DistributedCache, MemoryDistributedCache, HybridCache
@@ -1946,7 +1954,7 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server, Web, Collections.Archetypes, Audio and Web.Grpc. A core module never imports an extension, directly or
+Web.Server, Web, Collections.Archetypes, Audio, Web.Grpc and Mediator. A core module never imports an extension, directly or
 through another (S3239), so a conformance joining the two lives in the
 extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
@@ -4035,6 +4043,88 @@ the collection's, as it runs. From Autofac's idioms:
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s
 collection 2.3 times it: .NET compiles a graph's code as it runs.
+
+### Mediator
+
+`Sable.Mediator` (#133) is MediatR's in-process messaging over
+`Sable.DependencyInjection`, which it extends, and so an extension itself.
+
+```sable
+struct PlaceOrder: Request {
+    alias Response = Int
+    let item: String
+}
+
+@injectable
+struct PlaceOrderHandler: RequestHandler {
+    alias Handled = PlaceOrder
+    init(book: OrderBook, mediator: Mediator) { … }
+    async fn handle(_ request: PlaceOrder) throws -> Int { … }
+}
+
+services.addMediator()
+services.addRequestHandler(PlaceOrderHandler.self)
+services.addNotificationHandler(EmailCustomer.self)
+services.addPipelineBehavior(Logging.self)
+let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
+```
+
+- **Requests** say their answer's type, `associatedtype Response` (`Void`
+  for a command, MediatR's `Unit`); a `RequestHandler` says the request it
+  answers, `associatedtype Handled`. `send` is `async throws` and typed by
+  the request: `send(PlaceOrder)` is an `Int`. A request has one handler;
+  of two registered, the later is called, and none is
+  `MediatorError.NoHandler`.
+- **Notifications** (`Notification`, Sendable) are told to every
+  `NotificationHandler` of them, in the order registered, as the
+  mediator's `PublishStrategy` says: `.Sequential`, the first error
+  stopping the rest (MediatR's `ForeachAwaitPublisher`), or `.Concurrent`,
+  each in a child task and the first error of their order thrown once all
+  have finished (`TaskWhenAllPublisher`). A handler is Sendable for that.
+- **Streams.** A `StreamRequest`'s handler gives an
+  `AsyncThrowingStream<Element, any Error>`; `stream` gives it.
+- **Behaviours.** A `PipelineBehavior` is called around every request's
+  handler, the first registered outermost, and hands the request on with
+  `next.proceed(request)` — or one of its type in its place, or answers it
+  itself. One for some requests asks what the request is (`request as?
+  PlaceOrder`). MediatR's pre- and post-processors and exception handlers
+  are behaviours: what is done before `proceed`, after it, and around it.
+- **Found by type, not reflection.** Each `add…Handler` registers the
+  handler under a key of its own registration, with its lifetime
+  (transient unless said), and, under its request's type, a singleton that
+  asks the scope for that handler and calls it. `send` asks the scope for
+  that singleton by the request's type, as any service is found: what a
+  handler is made from is checked as the provider is built, a handler of
+  a class or a struct is made by its `Injectable.make` (or `@injectable`'s,
+  or a closure). With no behaviours, sending makes nothing but what the
+  handler's lifetime makes; with them, the list of them, one `RequestNext`
+  that each is given in turn, and the request and its response boxed on
+  their way through.
+- **Scoped.** The mediator is a scope's (`addMediator` registers it as
+  scoped, or `Mediator(scope)`), and makes the handlers of the scope a
+  request is sent in; a singleton that would hold it is
+  `ServiceError.Captive` as the provider is built.
+
+A behaviour is not generic over the request's response: `RequestNext` is
+not a `RequestNext<R.Response>` nor a closure of it, and `proceed` is
+given the request again for its type. A requirement generic in a
+parameter of its own, called through an `any PipelineBehavior`, cannot yet
+take a value whose type is made of that parameter (S7000, "does not handle
+'handle' through a witness table yet"); `R` and `R.Response` alone it can.
+
+Over `benchmarks/library/mediator` (in a scope, 10 000 requests through a
+behaviour to a transient handler, and as many notifications to two), it
+allocates three quarters of the bytes of MediatR's dispatch written out over
+.NET's container, and takes five to seven times its time on a loaded
+machine: each handler is asked of the scope as `ServiceScope.resolve` asks,
+and each call through it waits as an `async` function does.
+
+What is not here: behaviours of streams (`IStreamPipelineBehavior`, whose
+result would be a stream of `R.Element`, the same limit), handlers of a
+notification's protocols or base classes (MediatR's contravariant
+handlers), registration by scanning an assembly (`addAll(conformingTo:)`
+does not reach a protocol with associated types), and sending a request
+known only as `any Request`.
 
 ### Caching
 

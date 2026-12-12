@@ -1,0 +1,77 @@
+module Sable.Mediator
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+// What the registrations of handlers put in a collection: the handler,
+// under a key of its own registration, so that two registrations of one
+// type are two handlers, each of its own lifetime; and for its request's
+// type a singleton that asks the scope a request is sent in for that
+// handler and calls it. The singletons are made once, as the handler is
+// registered, and capture nothing but its type and key, so that sending
+// makes nothing but what the handler's lifetime makes.
+
+// The keys of handlers' registrations: one for each, of the program's.
+struct HandlerKeys {
+    static let made: Atomic<Int> = Atomic(0)
+
+    static fn next() -> String {
+        return "Sable.Mediator.handler.\(made.add(1))"
+    }
+}
+
+@immutable
+final class RequestHandling<R: Request> {
+    let call: async (ServiceScope, R) throws -> R.Response
+
+    init(_ call: @escaping @Sendable async (ServiceScope, R) throws -> R.Response) {
+        self.call = call
+    }
+
+    static fn of<H: RequestHandler>(_ type: H.Type, _ key: String) -> RequestHandling<H.Handled> {
+        return RequestHandling<H.Handled>({ scope, request in try await scope.resolve(type, key: key).handle(request) })
+    }
+}
+
+@immutable
+final class NotificationHandling<N: Notification> {
+    let call: async (ServiceScope, N) throws -> Void
+
+    // The handler, of the scope, ready to be called in another task.
+    let bind: (ServiceScope) throws -> BoundHandler<N>
+
+    init(_ call: @escaping @Sendable async (ServiceScope, N) throws -> Void, _ bind: @escaping @Sendable (ServiceScope) throws -> BoundHandler<N>) {
+        self.call = call
+        self.bind = bind
+    }
+
+    static fn of<H: NotificationHandler>(_ type: H.Type, _ key: String) -> NotificationHandling<H.Handled> {
+        return NotificationHandling<H.Handled>({ scope, notification in try await scope.resolve(type, key: key).handle(notification) }, { scope in
+            let made = try scope.resolve(type, key: key)
+            return BoundHandler<H.Handled>({ notification in try await made.handle(notification) })
+        })
+    }
+}
+
+// A notification's handler, made: Sendable, as the handler is.
+@immutable
+final class BoundHandler<N: Notification> {
+    let call: async (N) throws -> Void
+
+    init(_ call: @escaping @Sendable async (N) throws -> Void) {
+        self.call = call
+    }
+}
+
+@immutable
+final class StreamHandling<R: StreamRequest> {
+    let call: (ServiceScope, R) throws -> AsyncThrowingStream<R.Element, any Error>
+
+    init(_ call: @escaping @Sendable (ServiceScope, R) throws -> AsyncThrowingStream<R.Element, any Error>) {
+        self.call = call
+    }
+
+    static fn of<H: StreamRequestHandler>(_ type: H.Type, _ key: String) -> StreamHandling<H.Handled> {
+        return StreamHandling<H.Handled>({ scope, request in try scope.resolve(type, key: key).handle(request) })
+    }
+}

@@ -1,0 +1,174 @@
+module NotificationTests
+
+// Notifications and their handlers, and stream requests (Sable.Mediator).
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+import Sable.Mediator
+import Sable.Testing
+
+import MediatorSupport
+
+fn services(_ trace: Trace, publishing: PublishStrategy = .Sequential) -> ServiceCollection {
+    var services = ServiceCollection()
+    services.addSingleton(Trace.self, value: trace)
+    services.addMediator(publishing: publishing)
+    return services
+}
+
+extension ServiceCollection {
+    mutating fn addNoting(_ name: String, failure: Refused? = none) {
+        addNotificationHandler(Noting.self) { scope in Noting(name, trace: try scope.resolve(Trace.self), failure: failure) }
+    }
+}
+
+@test(arguments: [PublishStrategy.Sequential, PublishStrategy.Concurrent])
+fn everyHandlerIsTold(_ publishing: PublishStrategy) async throws {
+    let trace = Trace()
+    var services = services(trace, publishing: publishing)
+    services.addNoting("a")
+    services.addNotificationHandler(Auditing.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).publish(Shipped(order: 7))
+    }
+
+    expect(trace.all.sorted() == ["a 7", "audit 7"])
+}
+
+@test
+fn handlersAreToldInTheOrderTheyWereRegistered() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addNotificationHandler(Auditing.self)
+    services.addNoting("a")
+    services.addNotificationHandler(Auditing.self, lifetime: .Singleton)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).publish(Shipped(order: 1))
+    }
+
+    expect(trace.all == ["audit 1", "a 1", "audit 1"])
+}
+
+@test
+fn aNotificationNoOneHandlesIsToldToNoOne() async throws {
+    let provider = try services(Trace()).build()
+    try await provider.withAsyncScope { scope in
+        try await scope.resolve(Mediator.self).publish(Shipped(order: 1))
+    }
+}
+
+@test
+fn oneByOneTheFirstErrorStopsTheRest() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addNoting("a", failure: .Once)
+    services.addNotificationHandler(Auditing.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(Refused.self) {
+            try await mediator.publish(Shipped(order: 2))
+        }
+        expect(error == .Once)
+    }
+
+    expect(trace.all == ["a 2"])
+}
+
+@test
+fn allAtOnceEveryHandlerRunsAndTheFirstErrorInTheirOrderIsThrown() async throws {
+    let trace = Trace()
+    var services = services(trace, publishing: .Concurrent)
+    services.addNotificationHandler(Auditing.self)
+    services.addNoting("a", failure: .Once)
+    services.addNoting("b", failure: .Twice)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = await expectThrows(Refused.self) {
+            try await mediator.publish(Shipped(order: 3))
+        }
+        expect(error == .Once)
+    }
+
+    expect(trace.all.sorted() == ["a 3", "audit 3", "b 3"])
+}
+
+@test
+fn allAtOnceTheHandlersWaitSideBySide() async throws {
+    let trace = Trace()
+    let gate = Channel<Void>()
+    let started = Channel<Void>()
+    var services = services(trace, publishing: .Concurrent)
+    services.addNotificationHandler(Waiting.self) { scope in
+        Waiting("a", trace: try scope.resolve(Trace.self), gate: gate, started: started)
+    }
+
+    services.addNotificationHandler(Waiting.self) { scope in
+        Waiting("b", trace: try scope.resolve(Trace.self), gate: gate, started: started)
+    }
+
+    let provider = try services.build()
+    let publishing = Task.spawn {
+        try! await provider.withAsyncScope { scope in
+            try await scope.resolve(Mediator.self).publish(Shipped(order: 4))
+        }
+    }
+
+    // Both have begun before either is let through.
+    _ = await started.receive()
+    _ = await started.receive()
+    expect(trace.all.isEmpty)
+    await gate.send(())
+    await gate.send(())
+    await publishing.value
+    expect(trace.all.sorted() == ["a 4", "b 4"])
+}
+
+// ---- Streams -----------------------------------------------------------
+
+@test
+fn aStreamRequestIsAnsweredByItsHandlersStream() async throws {
+    var services = services(Trace())
+    services.addStreamHandler(Counter.self)
+    let provider = try services.build()
+    let counted = try await provider.withAsyncScope { scope in
+        var seen: Int[>..] = []
+        for try await n in try scope.resolve(Mediator.self).stream(Countdown(from: 3)) {
+            seen.append(n)
+        }
+
+        return seen
+    }
+
+    expect(counted == [3, 2, 1])
+}
+
+@test
+fn whatAStreamThrowsIsThrownAsItIsRead() async throws {
+    var services = services(Trace())
+    services.addStreamHandler(Counter.self) { _scope in Counter() }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let stream = try scope.resolve(Mediator.self).stream(Countdown(from: -1))
+        let error = await expectThrows(Refused.self) {
+            for try await _ in stream { }
+        }
+
+        expect(error == .Twice)
+    }
+}
+
+@test
+fn aStreamRequestNothingHandlesIsAnError() async throws {
+    let provider = try services(Trace()).build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = expectThrows(MediatorError.self) {
+            _ = try mediator.stream(Countdown(from: 1))
+        }
+        expect(error == .NoHandler(request: Countdown.self))
+    }
+}

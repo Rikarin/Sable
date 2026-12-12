@@ -1,0 +1,104 @@
+module Sable.Mediator
+
+import Sable.Concurrency
+import Sable.DependencyInjection
+
+/// What a sent request goes through on its way to its handler: MediatR's
+/// `IPipelineBehavior`, for logging, validation, timing, transactions. The
+/// behaviours registered are called for every request, the first
+/// registered outermost; each hands the request on with `next.proceed`, or
+/// answers it itself and the handler is not called. One that is for some
+/// requests only asks what the request is (`request is Audited`,
+/// `request as? any Validatable`).
+///
+/// MediatR's pre- and post-processors and exception handlers are
+/// behaviours here: what is done before `proceed`, after it, and in a
+/// `catch` around it.
+///
+/// ```sable
+/// struct Double: Request {
+///     alias Response = Int
+///     let value: Int
+/// }
+///
+/// struct Doubler: RequestHandler {
+///     alias Handled = Double
+///     async fn handle(_ request: Double) throws -> Int { return request.value * 2 }
+/// }
+///
+/// // Says what is sent, and whether it was answered.
+/// struct Logging: PipelineBehavior {
+///     let log: Mutex<String[>..]>
+///     async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+///         log.withLock { $0.append("sending \(type(of: request).name)") }
+///         let response = try await next.proceed(request)
+///         log.withLock { $0.append("answered") }
+///         return response
+///     }
+/// }
+///
+/// let log: Mutex<String[>..]> = Mutex([])
+/// var services = ServiceCollection()
+/// services.addMediator()
+/// services.addRequestHandler(Doubler.self) { _services in Doubler() }
+/// services.addPipelineBehavior(Logging.self) { _services in Logging { log: log } }
+/// let provider = try! services.build()
+/// let doubled = try! await provider.withAsyncScope { scope in
+///     try await scope.resolve(Mediator.self).send(Double { value: 21 })
+/// }
+/// assert(doubled == 42)
+/// let lines = log.withLock { $0 }
+/// assert(lines.count == 2 && lines[0].hasSuffix("Double") && lines[1] == "answered")
+/// ```
+public protocol PipelineBehavior {
+    /// The response to the request: `next.proceed(request)`'s, or one of
+    /// its own.
+    async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response
+}
+
+/// The rest of a request's pipeline, after a behaviour: the behaviours
+/// inside it, then the handler. MediatR's `RequestHandlerDelegate`.
+// It is not generic (a closure of 'R.Response', or a 'RequestNext<R>'),
+// because a requirement generic in its own parameter, called on an
+// 'any PipelineBehavior', cannot be given a value of a type made of that
+// parameter (S7000, "SIL lowering does not handle 'handle' through a
+// witness table yet", #863): the request's type is given again to
+// 'proceed'.
+//
+// One is made for each request sent, and given to each behaviour in turn:
+// 'at' is the behaviour 'proceed' calls next, moved on while it does and
+// back after, so that a behaviour may call it again (a retry). 'proceed'
+// is compiled once where a behaviour is called through its existential, so
+// what is of the request's type alone — its handler — is a closure made
+// where the request is sent.
+public final class RequestNext {
+    let behaviors: (any PipelineBehavior)[>..]
+    let handle: async (any Any) throws -> any Any
+    var at: Int = 0
+
+    init(_ behaviors: (any PipelineBehavior)[>..], _ handle: @escaping async (any Any) throws -> any Any) {
+        self.behaviors = behaviors
+        self.handle = handle
+    }
+
+    /// The response of the rest of the pipeline to the request: the one the
+    /// behaviour was given, or another of its type in its place. One of
+    /// another type is MediatorError.WrongRequest.
+    public async fn proceed<R: Request>(_ request: R) throws -> R.Response {
+        let here = at
+        if here == behaviors.count {
+            // What the handler answers a request of the type sent is of its type.
+            return try await handle(request) as! R.Response
+        }
+
+        at = here + 1
+        do {
+            let response = try await behaviors[here].handle(request, next: self)
+            at = here
+            return response
+        } catch {
+            at = here
+            throw error
+        }
+    }
+}

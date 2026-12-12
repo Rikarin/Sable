@@ -887,7 +887,12 @@ A value of a type parameter's type becomes an existential — of the protocols
 it is known to conform to, or `any Any` — in a buffer of its own that its
 type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds; `x as? any P`, `x as? Dog` and `x is P` ask the box or
-the value's dynamic type (`opaque_type`). A cast to a struct, an enum, a
+the value's dynamic type (`opaque_type`). A value of a struct, a union or a
+tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
+the same way, its metadata made at run time and boxed as a value of the type
+known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
+each table is the registry's, of the conformance's template, and a type with
+none, or a tuple, is erased only to `any Any` (#883). A cast to a struct, an enum, a
 number or a string, `key as! String`, compares the metadata first and copies
 the value out where it is (`opaque_copy_as`), boxing it only where it may
 hold another's: an existential, an optional, a union. A specialised copy

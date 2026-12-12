@@ -214,6 +214,52 @@ extension FunctionLowering {
         return opaqueDowncast(BoundConversion(conversion.syntax, conversion.type, boxed, .Explicit))
     }
 
+    /// A struct, a union or a tuple made of type parameters here, laid out
+    /// at run time ('Box<T>', '(T, Int)'): not one of them itself.
+    fn isHeldHere(_ type: TypeSymbol) -> Bool {
+        if genericMetadata.isEmpty || isOpaqueHere(type) {
+            return false
+        }
+
+        let seen = sub(type)
+        if let named = seen as? NamedTypeSymbol {
+            if named.typeKind != .Struct && named.typeKind != .Union && named.typeKind != .Enum {
+                return false
+            }
+        } else if !(seen is TupleTypeSymbol) {
+            return false
+        }
+
+        if !SilGen.mentions(seen, genericParameterList()) {
+            return false
+        }
+
+        return SilGen.isHeld(seen, genericParameterList())
+    }
+
+    /// A value of a type made of type parameters here, laid out at run time,
+    /// as an existential (#883): moved to a buffer of its own and boxed as
+    /// one of a type known is ('opaque_box'), its metadata made at run
+    /// time, and each table the registry's, of its conformance's template.
+    fn heldAsExistential(_ conversion: BoundConversion, _ layout: StructType) -> SilValue? {
+        let type = sub(conversion.operand.type)
+        guard let protocols = generator.tabledProtocols(layout), let metadata = metadataOf(type), let value = expression(conversion.operand) else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        generator.erasesAny()
+        let held = owned(value)
+        let buffer = emit(BuiltinInst("opaque_alloc", .address(held.type), [metadata]))
+        _ = emit(StoreInst(held, buffer, .Init))
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
+        var fields: SilValue[>..] = [box, metadata]
+        for protocolType in protocols {
+            fields.append(tableFor(canonicalHere(type), protocolType))
+        }
+
+        return emit(StructInst(layout, fields))
+    }
+
     fn opaqueBoxed(_ conversion: BoundConversion, _ type: TypeSymbol, _ metadata: SilValue, _ value: SilValue, _ opaque: OpaqueType) -> SilValue? {
         generator.erasesAny()
         let held = emit(BuiltinInst("opaque_type", .metadata, [value, metadata]))

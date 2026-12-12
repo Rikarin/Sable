@@ -1962,3 +1962,142 @@ fn main() {
 //@ source: a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once
 //@ run: dump sil
 //@ view: grep ^sil @\$generic\$witness\$Test\.S\$Test\.P\$\d\$\w+ :|^sil @Test\.nest\$generic :
+//=== a-generic-struct-union-or-tuple-made-in-code-compiled-once-is-erased-to-an-existential
+// Inside code compiled once (each function recurses with a larger type) a
+// Box<T>, an Either<T> and a (T, String), laid out at run time, are erased
+// as a value of a type known is (#883): to 'any Any', to 'any Sized'
+// through the table the registry makes of the template for the instance,
+// appended to an array of 'any Any' and stored in a field of one, and given
+// back by a witness compiled once; 'as?' and 'is' where the types are known
+// give them back.
+module Test
+
+protocol Sized {
+    fn size() -> Int
+}
+
+struct Box<T>: Sized {
+    let value: T
+    let tag: String
+
+    fn size() -> Int { return tag.count }
+}
+
+union Either<T> {
+    Left(value: T)
+    Right(text: String)
+}
+
+final class Holder {
+    var value: any Any = 0
+}
+
+fn asAny<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let e: any Any = Box(value: value, tag: "any")
+        return e
+    }
+
+    return asAny([value], depth - 1)
+}
+
+fn asSized<T>(_ value: T, _ depth: Int) -> any Sized {
+    if depth == 0 {
+        return Box(value: value, tag: "sized")
+    }
+
+    return asSized((value, depth), depth - 1)
+}
+
+fn asCase<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let e: any Any = Either<T>.Left(value: value)
+        return e
+    }
+
+    return asCase([value], depth - 1)
+}
+
+fn asTuple<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return (value, "tuple")
+    }
+
+    return asTuple([value], depth - 1)
+}
+
+fn into<T>(_ value: T, _ depth: Int, _ all: inout (any Any)[>..]) {
+    if depth == 0 {
+        all.append(Box(value: value, tag: "array"))
+        all.append((value, 2))
+        return
+    }
+
+    into([value], depth - 1, &all)
+}
+
+fn store<T>(_ value: T, _ depth: Int, _ holder: Holder) {
+    if depth == 0 {
+        holder.value = Box(value: value, tag: "field")
+        return
+    }
+
+    store([value], depth - 1, holder)
+}
+
+protocol Maker {
+    fn make<T>(_ value: T) -> any Sized
+}
+
+struct Makes: Maker {
+    fn make<T>(_ value: T) -> any Sized { return Box(value: value, tag: "witness") }
+}
+
+@main
+fn main() {
+    let a = asAny("x", 2)
+    if let b = a as? Box<String[][]> {
+        print("\(b.value) \(b.tag)")
+    }
+    print(a is Box<String[][]>)
+    print(a is Box<String[]>)
+
+    let s = asSized(3, 1)
+    print(s.size())
+    if let b = s as? Box<(Int, Int)> {
+        print("\(b.value.0) \(b.value.1) \(b.tag)")
+    }
+
+    let c = asCase(7, 1)
+    if let e = c as? Either<Int[]> {
+        if case .Left(let v) = e {
+            print("left \(v)")
+        }
+    }
+
+    if let t = asTuple("t", 1) as? (String[], String) {
+        print("\(t.0) \(t.1)")
+    }
+
+    var all: (any Any)[>..] = []
+    into(5, 1, &all)
+    if let b = all[0] as? Box<Int[]> {
+        print("\(b.value) \(b.tag)")
+    }
+    if let t = all[1] as? (Int[], Int) {
+        print("\(t.0) \(t.1)")
+    }
+
+    let holder = Holder()
+    store("f", 2, holder)
+    if let b = holder.value as? Box<String[][]> {
+        print("\(b.value) \(b.tag)")
+    }
+
+    let maker: any Maker = Makes()
+    let made = maker.make("hi")
+    print(made.size())
+    if let b = made as? Box<String> {
+        print("\(b.value) \(b.tag)")
+    }
+}

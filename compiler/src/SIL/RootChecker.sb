@@ -26,6 +26,7 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Syntax
 import Sable.Collections
+import Sable.Concurrency
 
 /// What a reference is rooted in: the stack slot it points into, a
 /// parameter it came in as, the heap, a value with no storage of its own, or
@@ -368,6 +369,18 @@ final class ContextSet {
     }
 }
 
+/// What the functions of a module say of one another, by function name
+/// (RootChecker.summarise): the parameters a result may be rooted in, the
+/// local root generic code compiled once gives back, the closure parameters
+/// kept past the call, and the caller's storage what the heap holds may be
+/// put in.
+public struct RootSummaries {
+    let summaries: Dictionary<String, Set<Int>>
+    let localResults: Dictionary<String, String>
+    let escapes: Dictionary<String, Set<Int>>
+    let stores: Dictionary<String, Set<Int>>
+}
+
 /// Root inference (docs/04 §3.3, docs/02 §2.4): every reference has a
 /// static root — the local, parameter, 'static' or 'heap' that bounds its
 /// life — and no reference may outlive its root. Nothing is written by
@@ -552,11 +565,13 @@ public struct RootChecker {
         return false
     }
 
-    /// 'reported': told, after each function is checked, how many
-    /// diagnostics there were before it and which source it is — so that
-    /// what it reported can be given that file.
-    public static fn check(_ silModule: SilModule, _ sources: Dictionary<SilFunction, SourceLines>, _ diagnostics: Compiler.Syntax.DiagnosticBag,
-        _ reported: ((Int, SourceLines) -> Void)? = none) {
+    /// What the functions of a module say of one another, each to a fixed
+    /// point: the parameters each function's result may be rooted in, the
+    /// local roots generic code compiled once may give back, the closure
+    /// parameters each keeps past its call, and the caller's storage each may
+    /// put what the heap holds in. Worked out on one thread: each function's
+    /// turn reads what the turns before it found.
+    public static fn summarise(_ silModule: SilModule) -> RootSummaries {
         // Summaries to a fixed point: each pass may let a caller see more of its callee.
         var summaries: Dictionary<String, Set<Int>> = [:]
         var returning: SilFunction[>..] = []
@@ -719,36 +734,89 @@ public struct RootChecker {
             if let summary = summaries[function.name], RootChecker.holdsReference(function.type.result, bare: true) {
                 function.resultRoots = RootChecker.ordered(summary)
             }
+        }
 
+        return RootSummaries(summaries: summaries, localResults: localResults, escapes: escapes, stores: stores)
+    }
+
+    /// Checks each function of the module that has a body and a source
+    /// against what the module's functions say of one another ('summarise').
+    /// 'reported': told, after each function's diagnostics are added, how
+    /// many there were before them and which source it is — so that what it
+    /// reported can be given that file.
+    ///
+    /// A function's checks read the module and the summaries, and change
+    /// nothing, so with 'jobs' other than 1 they run on that many threads (0
+    /// as many as there are workers), each function's into a bag of its own;
+    /// the bags are added in the module's order, as one thread adds them.
+    public static fn check(_ silModule: SilModule, _ found: RootSummaries, _ sources: Dictionary<SilFunction, SourceLines>, _ diagnostics: Compiler.Syntax.DiagnosticBag,
+        _ reported: ((Int, SourceLines) -> Void)? = none, jobs: Int = 1) {
+        var checked: (function: SilFunction, source: SourceLines)[>..] = []
+        for function in silModule.functions {
             if function.blocks.isEmpty {
                 continue
             }
 
-            guard let source = sources[function] else {
-                continue
-            }
-
-            let before = diagnostics.count
-            let walked = RootChecker.walkAnchors(function, summaries, localResults, true, stores)
-            let anchors = walked.anchors
-            let contents = walked.contents
-            RootChecker.checkReturns(function, anchors, source, diagnostics)
-            RootChecker.checkGenericResults(function, localResults, source, diagnostics)
-            RootChecker.checkEscapingClosures(function, anchors, contents, escapes, source, diagnostics)
-            RootChecker.checkStores(function, anchors, stores, source, diagnostics)
-
-            // A closure that captured a region, not what it held, is not stale after a reset.
-            let resets = function.blocks.contains(where: { b in
-                b.instructions.contains(where: { RootChecker.isBuiltin($0, "region_reset") })
-            })
-
-            let resetAnchors = resets ? RootChecker.anchors(function, summaries, localResults, regionCaptures: false, heapStores: stores) : anchors
-            RootChecker.checkLiveness(function, anchors, resetAnchors, source, diagnostics)
-            RootChecker.checkExclusive(function, anchors, summaries, source, diagnostics)
-            if let told = reported {
-                told(before, source)
+            if let source = sources[function] {
+                checked.append((function: function, source: source))
             }
         }
+
+        if jobs == 1 {
+            for each in checked {
+                let before = diagnostics.count
+                RootChecker.checkFunction(each.function, found, each.source, diagnostics)
+                if let told = reported {
+                    told(before, each.source)
+                }
+            }
+
+            return
+        }
+
+        // The module and the summaries are only read: what reaches them is
+        // shared before the threads start, and each thread's bag is its own.
+        let lists = unsafe {
+            (0..<checked.count).parallel.withDegree(jobs).map { i in
+                let own = Compiler.Syntax.DiagnosticBag()
+                RootChecker.checkFunction(checked[i].function, found, checked[i].source, own)
+                return own.items
+            }
+        }
+
+        for (i, each) in checked.enumerated() {
+            let before = diagnostics.count
+            for diagnostic in lists[i] {
+                diagnostics.add(diagnostic)
+            }
+
+            if let told = reported {
+                told(before, each.source)
+            }
+        }
+    }
+
+    /// The checks of one function's roots, against the module's summaries.
+    static fn checkFunction(_ function: SilFunction, _ found: RootSummaries, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let summaries = found.summaries
+        let localResults = found.localResults
+        let stores = found.stores
+        let walked = RootChecker.walkAnchors(function, summaries, localResults, true, stores)
+        let anchors = walked.anchors
+        let contents = walked.contents
+        RootChecker.checkReturns(function, anchors, source, diagnostics)
+        RootChecker.checkGenericResults(function, localResults, source, diagnostics)
+        RootChecker.checkEscapingClosures(function, anchors, contents, found.escapes, source, diagnostics)
+        RootChecker.checkStores(function, anchors, stores, source, diagnostics)
+
+        // A closure that captured a region, not what it held, is not stale after a reset.
+        let resets = function.blocks.contains(where: { b in
+            b.instructions.contains(where: { RootChecker.isBuiltin($0, "region_reset") })
+        })
+
+        let resetAnchors = resets ? RootChecker.anchors(function, summaries, localResults, regionCaptures: false, heapStores: stores) : anchors
+        RootChecker.checkLiveness(function, anchors, resetAnchors, source, diagnostics)
+        RootChecker.checkExclusive(function, anchors, summaries, source, diagnostics)
     }
 
     // =======================================================================

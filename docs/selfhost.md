@@ -1787,6 +1787,45 @@ macOS's come from its next run, to be committed from its artifact. They
 are of the library at v0.9.3, not of today's, which the C# cannot check:
 of the same workloads, but not the same files as the port's rows.
 
+Master's nightly *Benchmarks* run 48865028037 (2026-12-11) measured both on
+its Linux (ubuntu-24.04, x86_64) and macOS (macos-15, arm64) runners: the
+release port at 93233b2, the C# release 0.9.3 on its tag (6f059df). Its
+rows are in `history.tsv`. Time and memory are the port's over the C#'s.
+The `check-*` rows are of different libraries (today's for the port,
+v0.9.3's for the C#, which is smaller), so they favour the C#; the
+others are the same programs.
+
+| Measure | Linux: C# | Linux: port | time | memory | macOS: C# | macOS: port | time | memory |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check-Sable.Core` | 2,092 ms, 226 MB | 1,263 ms, 204 MB | 0.60× | 0.90× | 1,959 ms, 255 MB | 1,513 ms, 200 MB | 0.77× | 0.78× |
+| `check-Sable.Collections` | 3,151 ms, 301 MB | 1,543 ms, 246 MB | 0.49× | 0.82× | 2,915 ms, 316 MB | 1,708 ms, 242 MB | 0.59× | 0.77× |
+| `check-Sable.Text` | 3,734 ms, 318 MB | 1,985 ms, 292 MB | 0.53× | 0.92× | 3,286 ms, 336 MB | 2,172 ms, 288 MB | 0.66× | 0.86× |
+| `check-Sable.Serialize` | 12,191 ms, 646 MB | 5,503 ms, 675 MB | 0.45× | 1.04× | 9,582 ms, 652 MB | 6,839 ms, 672 MB | 0.71× | 1.03× |
+| `check-Sable.Net.Http` | 19,717 ms, 836 MB | 10,036 ms, 1,100 MB | 0.51× | 1.32× | 16,366 ms, 846 MB | 13,573 ms, 1,095 MB | 0.83× | 1.29× |
+| `sil-O0` | 4,543 ms, 376 MB | 1,792 ms, 300 MB | 0.39× | 0.80× | 3,051 ms, 374 MB | 2,461 ms, 297 MB | 0.81× | 0.79× |
+| `ir-O0` | 4,439 ms, 386 MB | 1,965 ms, 312 MB | 0.44× | 0.81× | 2,965 ms, 384 MB | 2,619 ms, 312 MB | 0.88× | 0.81× |
+| `sil-O2` | 5,837 ms, 348 MB | 2,248 ms, 303 MB | 0.39× | 0.87× | 4,007 ms, 378 MB | 2,785 ms, 301 MB | 0.70× | 0.80× |
+| `ir-O2` | 5,828 ms, 362 MB | 2,440 ms, 315 MB | 0.42× | 0.87× | 4,419 ms, 350 MB | 2,709 ms, 315 MB | 0.61× | 0.90× |
+| `hello-cold` | 8,662 ms, 299 MB | 8,298 ms, 218 MB | 0.96× | 0.73× | 5,523 ms, 297 MB | 7,299 ms, 213 MB | 1.32× | 0.72× |
+| `hello-warm` | 2,267 ms, 240 MB | 1,574 ms, 191 MB | 0.69× | 0.80× | 1,432 ms, 268 MB | 1,614 ms, 185 MB | 1.13× | 0.69× |
+| `incremental-body` | 2,507 ms, 351 MB | 1,579 ms, 206 MB | 0.63× | 0.59× | 1,630 ms, 364 MB | 1,787 ms, 200 MB | 1.10× | 0.55× |
+| `incremental-api` | 3,231 ms, 368 MB | 1,597 ms, 207 MB | 0.49× | 0.56× | 2,468 ms, 386 MB | 1,600 ms, 200 MB | 0.65× | 0.52× |
+| `lsp-all-p50` | 3 ms | 4 ms | 1.33× | — | 5 ms | 6 ms | 1.20× | — |
+| `lsp-all-p95` | 6 ms | 7 ms | 1.17× | — | 12 ms | 38 ms | 3.17× | — |
+| `lsp-hover-p50` | 1 ms | 2 ms | 2.00× | — | 2 ms | 1 ms | 0.50× | — |
+| `lsp-hover-p95` | 12 ms | 2 ms | 0.17× | — | 15 ms | 5 ms | 0.33× | — |
+| `lsp-references-p50` | 698 ms | 852 ms | 1.22× | — | 594 ms | 688 ms | 1.16× | — |
+| `lsp-references-p95` | 734 ms | 873 ms | 1.19× | — | 1,191 ms | 799 ms | 0.67× | — |
+| `lsp-first-diagnostics` | 1,206 ms | 907 ms | 0.75× | — | 1,137 ms | 1,470 ms | 1.29× | — |
+
+Where the port is still not "no slower, no bigger" off Windows: the peak
+memory of `check-Sable.Net.Http` (1.3 times on both, as on Windows) and
+`check-Sable.Serialize` (1.04 and 1.03 times), `lsp-references` at p50
+(1.2 times on both), and on macOS `hello-cold`, `hello-warm`,
+`incremental-body` (1.10 to 1.32 times), `lsp-first-diagnostics` (1.29
+times) and `lsp-all` at p95 (38 ms against 12 ms). The LSP rows of a few
+milliseconds are within a runner's noise. The others are #703's.
+
 ### Where a release build of `compiler/` spends its time (#703)
 
 `sable build --timings` breaks a build into phases, each in wall and

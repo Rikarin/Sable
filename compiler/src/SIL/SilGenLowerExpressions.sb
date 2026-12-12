@@ -1910,6 +1910,27 @@ extension FunctionLowering {
         return slot
     }
 
+    /// A property an existential's table reaches has no address either: as
+    /// Swift does, its value is read through the getter's slot into a slot
+    /// of its own, changed there, and handed to the setter's slot — the
+    /// value's address, the box made the existential's own — once the
+    /// caller ends 'borrows'. Each witness runs once for the whole change.
+    fn existentialForWriteBack(_ property: BoundFieldAccess, _ holder: BoundExpression, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let currentValue = expression(property) else {
+            return none
+        }
+
+        let slot = newSlot(currentValue.type, "$\(property.field.name)")
+        _ = emit(StoreInst(owned(currentValue), slot, .Init))
+        let temporary = LocalSymbol("$\(property.field.name)", core.unit, none, true)
+        slots[temporary] = slot
+
+        let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
+        let setter = SilGen.setterSlot(property.field)
+        borrows.append(WriteBack({ _ = self.existentialCall(holder, setter, [taken], property) }))
+        return slot
+    }
+
     /// A call to a property's setter, on its receiver — 'self' when it is written bare.
     fn setterCall(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ value: BoundExpression, _ syntax: SyntaxNode) -> BoundCall {
         var receiver = property.receiver
@@ -1998,6 +2019,13 @@ extension FunctionLowering {
 
                 return emit(StructElementAddrInst(receiverAddress, index))
             }
+        }
+
+        // Part of a property reached through an existential: 'e.box.add(7)',
+        // 'e.box.items.append(7)'.
+        if let member = target as? BoundFieldAccess, let holder = member.receiver, !member.field.isStatic, sub(holder.type) is ExistentialTypeSymbol,
+            isRequirementOf(holder, SilGen.setterSlot(member.field)) {
+            return existentialForWriteBack(member, holder, &borrows)
         }
 
         // Part of a computed or observed property: 'h.c.n = 7',

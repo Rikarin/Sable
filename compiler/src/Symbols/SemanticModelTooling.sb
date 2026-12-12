@@ -12,6 +12,7 @@ module Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
+import Sable.Text
 
 extension SemanticModel {
     /// True for a declaration a member model can bind: one with a body or
@@ -553,15 +554,37 @@ extension SemanticModel {
 
     /// Every place in this file that names the symbol: its declaration, if
     /// it is here, and each use.
+    ///
+    /// A whole file's is searched where its text has the name, the nodes
+    /// around no such place not walked (#703): a search of every file of a
+    /// workspace for a name most of them have, as a method's often is, went
+    /// through each of their tokens.
     public fn findReferences(_ symbol: Symbol) -> TextSpan[>..] {
         let name = symbol.name
-        let root = member ?? tree.root
-        if name.isEmpty || !root.fullText.contains(name) {
+        if name.isEmpty {
             return []
         }
 
+        var root = tree.root
+        var places: Int[>..] = []
+        var descend: ((SyntaxNode) -> Bool)? = none
+        if let own = member {
+            root = own
+            if !own.fullText.contains(name) {
+                return []
+            }
+        } else {
+            places = SemanticModel.placesOf(name, in: tree.text)
+            if places.isEmpty {
+                return []
+            }
+
+            let starts = places
+            descend = { node in SemanticModel.anyWithin(starts, node.fullSpan) }
+        }
+
         var found: TextSpan[>..] = []
-        for token in root.descendantTokens() {
+        for token in root.descendantTokens(descendInto: descend) {
             // A keyword may stand as the name too: 'Pass.region(x)'.
             if token.text != name {
                 continue
@@ -573,6 +596,52 @@ extension SemanticModel {
         }
 
         return found
+    }
+
+    /// Where a text has a name, in order: each byte offset it starts at.
+    static fn placesOf(_ name: String, in text: String) -> Int[>..] {
+        let bytes = text.utf8Bytes()
+        let wanted = name.utf8Bytes()
+        var places: Int[>..] = []
+        if wanted.isEmpty || wanted.count > bytes.count {
+            return places
+        }
+
+        let first = wanted[0]
+        var at = 0
+        let last = bytes.count - wanted.count
+        while at <= last {
+            if bytes[at] == first {
+                var k = 1
+                while k < wanted.count && bytes[at + k] == wanted[k] {
+                    k += 1
+                }
+
+                if k == wanted.count {
+                    places.append(at)
+                }
+            }
+
+            at += 1
+        }
+
+        return places
+    }
+
+    /// Whether any of the places, in order, is in a span.
+    static fn anyWithin(_ places: Int[>..], _ span: TextSpan) -> Bool {
+        var low = 0
+        var high = places.count
+        while low < high {
+            let middle = (low + high) / 2
+            if places[middle] < span.start {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < places.count && places[low] < span.end
     }
 }
 

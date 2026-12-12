@@ -3,6 +3,7 @@
 
     tools/selfhost/baseline.py [--compiler <sable>] [--name <name>] [--tree <checkout>]
                                [--runs N] [--lsp] [--record] [name ...]
+    tools/selfhost/baseline.py --hold [--tolerance T] [--memory-tolerance M]
 
 Measures a compiler's wall time and peak memory (the process's largest
 resident set, or working set on Windows) on what a user waits for:
@@ -43,6 +44,14 @@ compiler, the OS and architecture, the measure, milliseconds and peak
 megabytes. The compiler's rows are compared with the C# one's of the same OS
 (csharp-r2r, the C# compiler as it was released until 0.9.3, kept as the
 bar): no slower and no bigger (#496, "No slower, no bigger").
+
+--hold measures nothing: it holds the newest port-release row of each
+measure in history.tsv, for this OS and architecture, to the newest
+csharp-r2r row of the same measure, and exits 1 if one is slower by more
+than --tolerance (default 0.20, a fifth, for the runners' noise) plus 10 ms,
+or bigger by more than --memory-tolerance (default 0.10) plus 16 MB. A
+measure the C# has no row of, or an OS with none of its rows, is not held
+(the Benchmarks workflow's `compiler` job runs it after measuring both).
 """
 
 import argparse
@@ -220,6 +229,48 @@ def measure_all(measures, scratch, lsp):
             measures.results.append(("lsp-first-diagnostics", float(first.group(1)), 0.0))
 
 
+def newest(rows, compiler, where):
+    """The newest row of each measure of a compiler on a platform: measure -> (ms, peak MB, commit)."""
+    found = {}
+    for row in rows:
+        if row[2] == compiler and row[3] == where:
+            found[row[4]] = (float(row[5]), float(row[6]), row[1])
+    return found
+
+
+def hold(tolerance, memory_tolerance, compiler="port-release", bar="csharp-r2r"):
+    """Holds the compiler's newest rows to the C#'s of the same platform: the exit code."""
+    where = f"{platform.system().lower()}-{platform.machine().lower()}"
+    rows = [line.split("\t") for line in HISTORY.read_text(encoding="utf-8").splitlines()[1:] if line.strip()]
+    ours = newest(rows, compiler, where)
+    theirs = newest(rows, bar, where)
+    if not theirs:
+        print(f"baseline: no {bar} rows for {where} in {HISTORY.name}: nothing to hold {compiler} to")
+        return 0
+    if not ours:
+        print(f"baseline: no {compiler} rows for {where} in {HISTORY.name}")
+        return 1
+
+    over = []
+    print(f"{'measure':24} {compiler + ' ms':>16} {bar + ' ms':>14} {'MB':>8} {'C# MB':>8}")
+    for measure, (ms, mb, _) in ours.items():
+        if measure not in theirs:
+            continue
+        their_ms, their_mb, _ = theirs[measure]
+        slow = ms > their_ms * (1 + tolerance) + 10
+        big = their_mb > 0 and mb > their_mb * (1 + memory_tolerance) + 16
+        flag = "  slower" if slow else ""
+        flag += "  bigger" if big else ""
+        print(f"{measure:24} {ms:16.0f} {their_ms:14.0f} {mb:8.0f} {their_mb:8.0f}{flag}")
+        if slow or big:
+            over.append(measure)
+    if over:
+        print(f"baseline: {compiler} is over {bar} on {where} in {', '.join(over)} "
+              f"(time beyond {tolerance:.0%} + 10 ms, memory beyond {memory_tolerance:.0%} + 16 MB)")
+        return 1
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compiler", help="the sable to measure (default: compiler/target/release/sable)")
@@ -228,8 +279,13 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--lsp", action="store_true", help="also measure the language server with tools/lsp-bench.py")
     parser.add_argument("--record", action="store_true", help="append the results to benchmarks/selfhost/history.tsv")
+    parser.add_argument("--hold", action="store_true", help="measure nothing: hold history.tsv's newest port-release rows to the C#'s")
+    parser.add_argument("--tolerance", type=float, default=0.20, help="with --hold, how much slower than the C# a measure may be")
+    parser.add_argument("--memory-tolerance", type=float, default=0.10, help="with --hold, how much bigger than the C# a measure may be")
     parser.add_argument("names", nargs="*", help="measures to run, by prefix (default: all)")
     options = parser.parse_args()
+    if options.hold:
+        sys.exit(hold(options.tolerance, options.memory_tolerance))
 
     with tempfile.TemporaryDirectory(prefix="sable-baseline-") as directory:
         scratch = pathlib.Path(directory)

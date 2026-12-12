@@ -2570,8 +2570,8 @@ that the library's files — Sable.Core and the modules imported, for that
 target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in
 `$SABLE_HOME/cache/library-checked/<compiler identity>/`
-(`Library.MarkChecked`), as a build that checked the library whole does
-(`LibraryCheck.Passed`). A fresh process then checks none of it again for a
+(`Library.MarkChecked`), as a build or a `sable check` that checked the
+library whole with nothing to say does (`LibraryCheck.Passed`). A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it

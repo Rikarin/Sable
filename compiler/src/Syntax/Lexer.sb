@@ -63,6 +63,16 @@ struct Scanned {
     }
 }
 
+/// What makes two tokens of a file one (Lexer.shareTokens).
+@derive(Equatable, Hashable)
+struct SharedTokenKey {
+    let kind: U16
+    let flagged: Bool
+    let leading: Int
+    let trailing: Int
+    let text: String
+}
+
 /// Turns a file's text into tokens.
 public final class Lexer {
     let text: String
@@ -96,6 +106,15 @@ public final class Lexer {
     var crlf: GreenNode? = none
     var lists: Dictionary<Int, GreenNode[>..]> = [:]
 
+    /// The key of the trivia list lexTrivia last made: 0 for none, a
+    /// shared list's (Lexer.listKey), -1 for one that is not shared; and
+    /// that of the last token's leading trivia.
+    var triviaKey: Int = 0
+    var leadingKey: Int = 0
+
+    /// Each token's trivia keys, leading and trailing, as lexAll lexes them.
+    var triviaKeys: (leading: Int, trailing: Int)[>..] = []
+
     /// The longest run of spaces shared.
     static let longestSharedRun: Int = 64
 
@@ -124,10 +143,12 @@ public final class Lexer {
             report(.ERR_ByteOrderMarkNotAllowed, TextSpan(start: 0, length: 3), "byte order mark is not allowed; save the file as UTF-8 without a BOM")
         }
 
+        triviaKeys = []
         var tokens: GreenNode[>..] = []
         while true {
             let token = lexToken()
             tokens.append(token)
+            triviaKeys.append((leading: leadingKey, trailing: triviaKey))
             if token.kind == SableKind.EndOfFile.raw {
                 break
             }
@@ -135,7 +156,34 @@ public final class Lexer {
 
         reportUnterminatedConditionals()
         Lexer.markTerminators(&tokens)
+        shareTokens(&tokens)
         return tokens
+    }
+
+    /// One token for each that recurs (#703): of a kind, a text, a flag
+    /// and shared trivia lists, without a value, made once a file. Green
+    /// nodes are immutable and placed by their parents, so one may stand
+    /// at many places, as Roslyn's are; a file of the library is mostly
+    /// punctuation, keywords and names with the same space around them,
+    /// most of a compilation's tokens.
+    fn shareTokens(_ tokens: inout GreenNode[>..]) {
+        var made: Dictionary<SharedTokenKey, GreenNode> = [:]
+        for i in 0..<tokens.count {
+            let token = tokens[i]
+            let keys = triviaKeys[i]
+            if keys.leading < 0 || keys.trailing < 0 || token.value != none || !token.ownDiagnostics.isEmpty || !token.annotations.isEmpty {
+                continue
+            }
+
+            let key = SharedTokenKey(kind: token.kind, flagged: token.isFlagged, leading: keys.leading, trailing: keys.trailing, text: token.text)
+            if let known = made[key] {
+                tokens[i] = known
+            } else {
+                made[key] = token
+            }
+        }
+
+        triviaKeys = []
     }
 
     /// Reports conditionals left open at the end of the file.
@@ -218,6 +266,7 @@ public final class Lexer {
 
     public fn lexToken() -> GreenNode {
         let leading = lexTrivia(false)
+        leadingKey = triviaKey
         tokenStart = position
         let start = position
         let scanned = scanToken()
@@ -373,9 +422,11 @@ public final class Lexer {
         }
 
         if key <= 0 || sharedPieces != builder.count {
+            triviaKey = builder.isEmpty ? 0 : -1
             return builder
         }
 
+        triviaKey = key
         if let shared = lists[key] {
             return shared
         }

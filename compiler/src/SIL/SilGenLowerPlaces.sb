@@ -163,11 +163,138 @@ extension FunctionLowering {
             }
         }
 
+        // What is evaluated already, before the reference is made, is only read.
+        let held = evaluated
         guard let named = root else {
-            return others.allSatisfy({ FunctionLowering.leavesAlone($0) })
+            return others.allSatisfy({ held[$0] != none || FunctionLowering.leavesAlone($0) })
         }
 
-        return others.allSatisfy({ !FunctionLowering.names($0, named) })
+        return others.allSatisfy({ held[$0] != none || !FunctionLowering.names($0, named) })
+    }
+
+    /// A mutating call on part of what a subscript's 'modify' gives, whose
+    /// arguments, or the indices along the place, could reach what the
+    /// reference refers into: those are evaluated first, in the order they
+    /// are written — an object the place is in, the indices from the root
+    /// out, then the arguments — and held in 'evaluated', so the access
+    /// begins once they are, as an inout argument's does, and nothing that
+    /// runs while it is held reaches it (#860). Nothing is evaluated where
+    /// an argument cannot be ahead of the call — one passed by reference,
+    /// a closure, which runs inside it — and the call reads the value out
+    /// and sets it back. False when what was evaluated failed.
+    fn evaluateBeforeModify(_ call: BoundCall, _ heldNodes: inout BoundExpression[>..]) -> Bool {
+        guard call.function.isMutating, let receiver = call.receiver, !(receiver is BoundSelfAccess), throughModify(receiver), !modifies(receiver, call.arguments) else {
+            return true
+        }
+
+        var parts: BoundExpression[>..] = []
+        if !formallyEvaluated(receiver, &parts) {
+            return true
+        }
+
+        let parameters = call.function.parameters
+        for (i, argument) in call.arguments.enumerated() {
+            if FunctionLowering.leavesAlone(argument) {
+                continue
+            }
+
+            let at = i < parameters.count ? i : parameters.count - 1
+            if at < 0 || parameters[at].isByReference || parameters[at].modifier == .InOut || parameters[at].modifier == .Out {
+                return true
+            }
+
+            if !FunctionLowering.evaluatesAhead(argument) {
+                return true
+            }
+
+            parts.append(argument)
+        }
+
+        var evaluating: BoundExpression[>..] = []
+        for part in parts {
+            if FunctionLowering.leavesAlone(part) || evaluated[part] != none {
+                continue
+            }
+
+            guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
+                return true
+            }
+
+            evaluating.append(part)
+        }
+
+        for part in evaluating {
+            if !evaluateOnce(part, &heldNodes) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a mutating call's argument, passed by value, can be
+    /// evaluated before the access to its receiver begins, as any argument
+    /// is before an inout one's: anything but a closure, which runs inside
+    /// the call, a variadic pack, and what throws, waits or takes an address
+    /// (#860).
+    static fn evaluatesAhead(_ argument: BoundExpression) -> Bool {
+        if FunctionLowering.unconverted(argument) is BoundClosure {
+            return false
+        }
+
+        if let pack = argument as? BoundArray, pack.isVariadicPack {
+            return false
+        }
+
+        if let address = FunctionLowering.unconverted(argument) as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+            return false
+        }
+
+        for node in SilGen.descendants(argument) {
+            if node is BoundTry {
+                return false
+            }
+
+            if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// EvaluateBeforeModify's walk of the place, from its root out: the
+    /// indices along it, and an object it is in that is more than a
+    /// variable, in the order they are evaluated. False when its root is
+    /// more than a variable, and could not be evaluated ahead.
+    fn formallyEvaluated(_ place: BoundExpression, _ parts: inout BoundExpression[>..]) -> Bool {
+        if place.type.isReferenceType && !place.children.isEmpty {
+            parts.append(place)
+            return true
+        }
+
+        if let index = place as? BoundIndexAccess {
+            if !formallyEvaluated(index.receiver, &parts) {
+                return false
+            }
+
+            parts.append(contentsOf: index.indices)
+            return true
+        }
+
+        if let fieldAccess = place as? BoundFieldAccess, let receiver = fieldAccess.receiver {
+            return formallyEvaluated(receiver, &parts)
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return formallyEvaluated(element.receiver, &parts)
+        }
+
+        if let conversion = place as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
+            return formallyEvaluated(conversion.operand, &parts)
+        }
+
+        return place.children.isEmpty
     }
 
     /// A literal, or a plain read of a local or a parameter (LeavesAlone).

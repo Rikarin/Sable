@@ -1252,13 +1252,17 @@ What `modify` returns is a reference that writes, rooted in `self`
 to the receiver until its last use, as a mutating member's does, so what is
 evaluated while it is held must not reach the receiver. A compound
 assignment evaluates its right side before the access begins
-(`counts[w, default: 0] += counts.count` is fine); a call's other arguments,
-and the indices of the place outside the `modify`, are evaluated after, so
-where they could reach the receiver — they name it, or it is `self`, an
-object's or a global's and they do more than read a local — the value is
-read out by `get` and stored back by `set` instead. `modify` is a word only
-in a subscript's accessors; a property, a protocol's subscript and a static
-one have none (S3669).
+(`counts[w, default: 0] += counts.count` is fine); so does a mutating call
+(`groups[key(x), default: []].append(f(x))`), which evaluates, in the order
+they are written, an object the place is in, the indices along it and its
+own arguments, and then begins the access, as an `inout` argument's begins
+once the call's other arguments are evaluated. Only an argument passed by
+reference, or a closure, which runs inside the call, is not evaluated
+ahead: where one could reach the receiver — it names it, or it is `self`,
+an object's or a global's and the argument does more than read a local —
+the value is read out by `get` and stored back by `set` instead. `modify`
+is a word only in a subscript's accessors; a property, a protocol's
+subscript and a static one have none (S3669).
 
 A `modify` may yield instead of returning: `yield &value` hands the caller
 the place to change, and the code after it runs once the caller is done.
@@ -1291,9 +1295,10 @@ read first: only literals, locals and parameters, and its calls only where
 the receiver is a local or an `inout` parameter, which they cannot reach. A
 mutating member whose value is not used goes through it as well
 (`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
-value changed where the `modify` keeps it: its arguments, read first, call
-nothing and read only literals, locals, parameters and their stored fields
-(`append(-i)`), and it neither throws nor waits; one the program declares,
+value changed where the `modify` keeps it: its arguments are evaluated after
+the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
+for a closure, which would run inside it, and what throws or waits, and the
+call neither throws nor waits; one the program declares,
 rather than the standard library's builtin, only where the receiver is a
 local or an `inout` parameter. Anything else, and an `inout` argument, reads
 with `get` and stores with `set`. A call through it is a call given a

@@ -1088,23 +1088,34 @@ extension Binder {
                 argumentError = true
             }
 
-            for argument in arguments {
+            for i in 0..<arguments.count {
+                let argument = arguments[i]
                 let waits = Binder.isNone(argument) || argument is BoundTuple && Binder.waitsForItsType(argument)
                 if !(argument is BoundUnboundClosure) && TypeSubstitution.containsError(argument.type) && !waits && !untold.contains(where: { $0 === argument }) {
                     argumentError = true
                 }
+
+                // 'alone(Empty())': the argument said it could not infer
+                // its own 'T'.
+                if Binder.isBareGeneric(argument.type) && i < syntaxes.count && callsBareGenericType(Binder.unparenthesised(syntaxes[i]).node) {
+                    argumentError = true
+                }
             }
 
-            // A bare generic type's, where its initialiser's or a static
-            // function's parameters mention it, or its extension's
-            // requirements.
+            // A bare generic type's: outside the type, every one of its
+            // initialiser's, which makes the type, so 'Empty()' with
+            // nothing to say what 'T' is is refused here, not in lowering
+            // (#886), and a static function's its result mentions; where
+            // its parameters mention it; or its extension's requirements.
             var checked = resolved.typeParameters
             for p in ownerTypeParameters {
                 if resolved.functionKind != .Initializer && isInScope(p) {
                     continue
                 }
 
+                // Inside the type, 'Empty()' is of its own 'T'.
                 var mentioned = resolved.parameters.contains(where: { TypeSubstitution.mentions($0.type, p) })
+                    || !isInScope(p) && (resolved.functionKind == .Initializer || TypeSubstitution.mentions(resolved.returnType, p))
                 if !mentioned, let declaredIn = resolved.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained {
                     mentioned = declaredIn.conformanceRequirements.contains(where: { TypeSubstitution.mentions($0.subject, p) })
                         || declaredIn.sameTypeRequirements.contains(where: { TypeSubstitution.mentions($0.left, p) })
@@ -1305,6 +1316,14 @@ extension Binder {
             if let why = Binder.whyUnsaid(arguments[i], i < syntaxes.count ? syntaxes[i] : none, untold) {
                 return why
             }
+        }
+
+        // 'Empty()' or 'Empty.make()' of a generic type named bare: the
+        // type is what to give.
+        let ofType = resolved.functionKind == .Initializer || TypeSubstitution.mentions(resolved.returnType, typeParameter)
+        if ofType, let made = typeParameter.containingSymbol as? NamedTypeSymbol, !made.typeParameters.isEmpty {
+            let ints = made.typeParameters.map { _ in "Int" }
+            return ": give the call a type to produce, as in 'let x: \(made.name)<\(ints.joined(separator: ", "))> = ...'"
         }
 
         if TypeSubstitution.mentions(resolved.returnType, typeParameter) {

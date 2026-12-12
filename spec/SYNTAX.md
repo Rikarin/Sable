@@ -62,6 +62,19 @@ Re-export:
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+A program's entry file may hold statements at its top level, among its
+declarations: they are, in order, the program's `main`, and the file may
+leave out its module declaration, which is then `module Main` (docs/01 §1.7).
+Its top-level `let` and `var` bindings are locals of that `main`; one with a
+modifier (`private let`) is a global of the module.
+
+```sable
+let names = ["world", "Sable"]
+for name in names {
+    print("hello, \(name)")
+}
+```
+
 ---
 
 ## 2. Declarations and visibility

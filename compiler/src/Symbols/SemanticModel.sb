@@ -110,11 +110,17 @@ public final class SemanticModel {
     /// The symbol a declaration introduced — for a speculative model's own
     /// declaration, the original's.
     fn declaredSymbol(_ declaration: SyntaxNode) -> Symbol? {
+        var asked = declaration
         if let replaced = original, let own = member, declaration == own {
-            return compilation.getDeclaredSymbol(replaced)
+            asked = replaced
         }
 
-        return compilation.getDeclaredSymbol(declaration)
+        // An entry file's top-level statements are its 'main''s body.
+        if CompilationUnitSyntax.cast(asked) != none {
+            return compilation.topLevelMain(of: asked)
+        }
+
+        return compilation.getDeclaredSymbol(asked)
     }
 
     fn newBinder(_ scope: FileScope, _ owner: Symbol) -> Binder {
@@ -480,7 +486,8 @@ public final class SemanticModel {
         var pending: SyntaxNode[>..] = [tree.root]
         while !pending.isEmpty {
             let node = pending.removeLast()
-            if DeclarationSyntax.cast(node) != none || AccessorSyntax.cast(node) != none {
+            // The file itself owns its top-level statements, 'main''s body.
+            if DeclarationSyntax.cast(node) != none || AccessorSyntax.cast(node) != none || CompilationUnitSyntax.cast(node) != none {
                 let local = Compilation.syntaxParent(node).map { DeclarationStatementSyntax.cast($0) != none } ?? false
                 if !local, let body = bound[node], body is BoundBlock {
                     roots.append(BoundRoot(node, body))
@@ -531,6 +538,7 @@ public final class SemanticModel {
             bindMember(own, scope)
         } else if let unit = CompilationUnitSyntax.cast(tree.root) {
             bindAll(unit.members, scope)
+            bindTopLevelCode(unit, scope)
         } else {
             return
         }
@@ -563,6 +571,11 @@ public final class SemanticModel {
     }
 
     fn bindMember(_ member: SyntaxNode, _ scope: FileScope) {
+        if let unit = CompilationUnitSyntax.cast(member) {
+            bindTopLevelCode(unit, scope)
+            return
+        }
+
         checkUnsafeModifier(member)
         if let declaration = FunctionDeclarationSyntax.cast(member) {
             bindBody(member, declaration.body?.node, declaration.expressionBody?.node, scope)
@@ -596,6 +609,23 @@ public final class SemanticModel {
         } else if let type = ExtensionDeclarationSyntax.cast(member) {
             bindAll(type.members, scope)
         }
+    }
+
+    /// The top-level statements of a program's entry file, as the body of
+    /// its 'main' (docs/01 §1.7); another file's are refused as it is
+    /// declared (S2008), and not bound.
+    fn bindTopLevelCode(_ unit: CompilationUnitSyntax, _ scope: FileScope) {
+        guard let main = declaredSymbol(unit.node) as? FunctionSymbol else {
+            return
+        }
+
+        let binder = newBinder(scope, main)
+        let body = binder.bindTopLevelCode(main, unit)
+        bound[unit.node] = body
+        boundWrites += 1
+        collect(binder, body)
+        diagnostics.append(contentsOf: CompileTimeRules.checkBody(body, main))
+        recordComptime(body, main)
     }
 
     fn bindAll<Member: SyntaxView>(_ members: SyntaxList<Member>, _ scope: FileScope) {

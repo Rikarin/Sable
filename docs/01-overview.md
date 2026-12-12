@@ -202,3 +202,52 @@ Phase 3, not deferred.
   is worth the cost (docs/08 §8.10).
 - **No inheritance from generic base classes across modules** without an
   explicit `open` declaration — devirtualisation matters more than flexibility.
+
+## 1.7 A program starts at its first line
+
+A program's entry file may hold statements at its top level, among its
+declarations, as Swift's `main.swift` and C#'s top-level statements do
+(#845). This is a whole program:
+
+```sable
+print("hello")
+```
+
+- **Which file.** The entry file is `src/main.sb`, or the `path:` of an
+  `.executable`, or the one file given to `sable run` or `sable build`. The
+  compiler wraps its top-level statements, in order, into the program's
+  `main`. That `main` is `async` when they `await`, and `throws` when they
+  `throw` or `try`; an error thrown out of it ends the program as one thrown
+  out of a throwing `@main` does. `return` ends it early, so `guard ... else
+  { return }` works at the top level as in a function.
+- **One entry.** Only one file of a program holds top-level statements: in
+  any other, or in a library, they are refused, naming the entry file
+  (S2008). The entry file's module declares no other start, neither
+  `fn main` nor an `@main` function (S2009).
+- **No `module` line needed.** A file that holds top-level statements and
+  says no `module` is in the module `Main`. Every other file that declares
+  anything still needs its `module` line (S2007).
+- **Scope.** The file's types and functions are ordinary members of its
+  module. Its top-level `let` and `var` bindings are locals of `main`, not
+  globals: they are made in order, as the statements run, and a declaration
+  of the file does not see them (S2010 says so, rather than that the name is
+  unknown). A binding with a modifier, `private let limit = 10`, stays a
+  global of the module that the file's functions can see.
+- **Arguments.** `Environment.arguments()` and the rest of `Sable.IO` work as
+  they do from `fn main()`; no `args` binding is implied.
+
+```sable
+struct Point {
+    x: Int
+    y: Int
+}
+
+fn describe(_ p: Point) -> String {
+    return "(\(p.x), \(p.y))"
+}
+
+let points = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+for p in points {
+    print(describe(p))
+}
+```

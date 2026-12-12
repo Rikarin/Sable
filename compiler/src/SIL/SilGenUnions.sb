@@ -100,6 +100,124 @@ extension FunctionLowering {
         return binding.whole
     }
 
+    /// A read of a binding a test has narrowed that the cases above leave:
+    /// an optional narrowed past what it holds, 'g is Derived' of a 'Base?'
+    /// (#849), and a value narrowed to a protocol, 'g is Named' of a class
+    /// or an existential. The binding as declared.
+    fn narrowedCast(_ expression: BoundExpression) -> BoundExpression? {
+        guard let binding = narrowedBinding(expression) else {
+            return none
+        }
+
+        let narrowed = sub(expression.type)
+        var held = sub(binding.declared)
+        if narrowed is OptionalTypeSymbol {
+            return none
+        }
+
+        if let optional = held as? OptionalTypeSymbol {
+            held = sub(optional.underlyingType)
+        }
+
+        if held.equals(narrowed) {
+            return none
+        }
+
+        let target = castTarget(narrowed)
+        if isExistential(target) {
+            let kind = held.typeKind
+            if kind == .Class || kind == .Actor || isExistential(held) {
+                return binding.whole
+            }
+
+            // 'square is Named' of a type known to conform: always so.
+            if let existential = target as? ExistentialTypeSymbol, held is NamedTypeSymbol, Conversions.satisfies(held, existential.constraint) {
+                return binding.whole
+            }
+
+            return none
+        }
+
+        // A subclass, or a base class of what an optional holds, which the
+        // test of 'g is Base' of a 'Derived?' narrows it to.
+        if let stored = lowerType(held) as? ClassType, let asked = lowerType(narrowed) as? ClassType, asked != stored, asked.isSubclassOf(stored) || stored.isSubclassOf(asked) {
+            return binding.whole
+        }
+
+        if held is ExistentialTypeSymbol, !(narrowed is CompositionTypeSymbol) {
+            return binding.whole
+        }
+
+        return none
+    }
+
+    /// The narrowed binding's value, 'value' of the type it is declared
+    /// with, borrowed or owned, as the type the test said it is: what an
+    /// optional holds, then the object as the subclass, the value an
+    /// existential holds, or the value as the existential of a protocol.
+    /// The checks trap, as the test has said they hold.
+    fn narrowedConverted(_ expression: BoundExpression, _ value: SilValue, _ declared: TypeSymbol) -> SilValue? {
+        var held = value
+        var heldType = sub(declared)
+        if let optional = heldType as? OptionalTypeSymbol, let optionalType = value.type as? EnumType {
+            guard let payload = narrowedPayload(expression, value, optionalType, [optionalType.caseIndex("Some")]) else {
+                return none
+            }
+
+            held = payload
+            heldType = sub(optional.underlyingType)
+        } else {
+            held = owned(value)
+        }
+
+        let narrowed = sub(expression.type)
+        let target = castTarget(narrowed)
+        if isExistential(target) && !(held.type is ClassType) && !isExistential(heldType) {
+            // Of a type known to conform: boxed, as 'square as any Named' is.
+            guard let layout = lowerType(target) as? StructType else {
+                destroy(held)
+                return missing(expression, "the conversion to '\(target.toDisplayString())'")
+            }
+
+            let boxed = emit(AllocRefInst(generator.existentialBox(held.type)))
+            _ = emit(StoreInst(held, emit(RefElementAddrInst(boxed, 0)), .Assign))
+            let box = emit(CopyValueInst(emit(UpcastInst(boxed, generator.existentialBoxRoot()))))
+            _ = emit(DestroyValueInst(boxed))
+            return existential(layout, heldType, held.type, box, expression)
+        }
+
+        if isExistential(target) {
+            guard let cast = castHeld(held, target, expression) else {
+                return none
+            }
+
+            return forcedSome(cast, "a narrowed value that is not '\(target.toDisplayString())'")
+        }
+
+        if let asked = lowerType(narrowed) as? ClassType, let stored = held.type as? ClassType {
+            if asked == stored {
+                return held
+            }
+
+            var seen: SilValue = held
+            if stored.isSubclassOf(asked) {
+                seen = emit(UpcastInst(held, asked))
+            } else {
+                seen = emit(UncheckedRefCastInst(held, asked))
+            }
+
+            let cast = emit(CopyValueInst(seen))
+            destroy(held)
+            return cast
+        }
+
+        if heldType is ExistentialTypeSymbol {
+            return unbox(held, narrowed, expression)
+        }
+
+        return held
+    }
+
     /// The narrowed existential's value, as the type the test said it holds.
     fn narrowedHeld(_ expression: BoundExpression, _ whole: BoundExpression) -> SilValue? {
         guard let existential = self.expression(whole) else {
@@ -148,6 +266,10 @@ extension FunctionLowering {
 
         if narrowedExistential(expression) != none {
             return unbox(whole, sub(expression.type), expression)
+        }
+
+        if let binding = narrowedCast(expression) {
+            return narrowedConverted(expression, whole, binding.type)
         }
 
         return whole

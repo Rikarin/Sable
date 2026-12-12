@@ -99,8 +99,17 @@ extension FunctionLowering {
             optional = lowerType(conversion.type) as? EnumType
         }
 
+        // A struct with closures of them, held in its types' convention as
+        // a type parameter's value and in the generic one here (#883).
+        let reconvenes = holdsClosuresHere(target)
         guard let optionalType = optional else {
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [same])), "cast to '\(target.toDisplayString())' failed"))
+            if reconvenes {
+                guard reconveneHere(seen, target, to, toKnown: false) else {
+                    return none
+                }
+            }
+
             return emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))
         }
 
@@ -110,6 +119,12 @@ extension FunctionLowering {
         let made = after.addArgument(optionalType)
         jump(CondBranchInst(same, yes, [], no, []))
         current = yes
+        if reconvenes {
+            if !reconveneHere(seen, target, to, toKnown: false) {
+                return none
+            }
+        }
+
         branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("Some"), emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))))])
         current = no
         _ = emit(DestroyAddrInst(slot))
@@ -237,10 +252,73 @@ extension FunctionLowering {
         return SilGen.isHeld(seen, genericParameterList())
     }
 
+    /// A struct made of type parameters here with closures of them
+    /// ('Next<T> { let run: () -> T }'), which this code holds in the
+    /// generic convention, where a value of a type parameter's or an
+    /// existential holds one in its types' (#883).
+    fn holdsClosuresHere(_ type: TypeSymbol) -> Bool {
+        if genericMetadata.isEmpty || isOpaqueHere(type) {
+            return false
+        }
+
+        let seen = sub(type)
+        return SilGen.mentions(seen, genericParameterList()) && SilGen.holdsClosures(seen)
+    }
+
+    /// The closures of such a struct where 'address' is converted in place
+    /// by the reconvener of its type, which its metadata finds: to its
+    /// types' convention ('toKnown'), as it leaves this code for a type
+    /// parameter's value or an existential, or back, as it comes from one
+    /// (#883). A type no code that knows it made one for keeps its value
+    /// as it is, both ways. The reconvener takes them in the convention of
+    /// the struct's own type parameters ('SilGen.ownLayout'): one this code
+    /// holds otherwise — a Next<T[]>'s '() -> T[]' gives its array back
+    /// directly — is converted to that first, or from it after.
+    fn reconveneHere(_ address: SilValue, _ type: TypeSymbol, _ given: SilValue?, toKnown: Bool) -> Bool {
+        guard let metadata = given ?? metadataOf(type), let here = lowerType(type), let named = sub(type) as? NamedTypeSymbol,
+            let own = generator.ownLayout(named) else {
+            return false
+        }
+
+        let differs = FunctionLowering.reconvenes(here, own)
+        if toKnown && differs && !reconvene(address, here, own, toGeneric: true) {
+            return false
+        }
+
+        _ = emit(BuiltinInst(toKnown ? "reconvene_known" : "reconvene_generic", .unit, [address, metadata]))
+        return toKnown || !differs || reconvene(address, here, own, toGeneric: false)
+    }
+
+    /// A value of such a struct for a callee's type parameter, which holds
+    /// it in its types' convention: a copy of it in a slot, its closures
+    /// converted there, borrowed as the callee's and destroyed after the
+    /// call (#883).
+    fn closuresLent(_ argument: BoundExpression, _ given: TypeSymbol, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let value = expression(argument) else {
+            return none
+        }
+
+        let slot = newSlot(type)
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        if !reconveneHere(slot, given, none, toKnown: true) {
+            return none
+        }
+
+        let lent = emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot]))))
+        borrows.append(WriteBack({
+            _ = self.emit(EndBorrowInst(lent))
+            _ = self.emit(DestroyAddrInst(slot))
+        }))
+
+        return lent
+    }
+
     /// A value of a type made of type parameters here, laid out at run time,
     /// as an existential (#883): moved to a buffer of its own and boxed as
     /// one of a type known is ('opaque_box'), its metadata made at run
     /// time, and each table the registry's, of its conformance's template.
+    /// A struct with closures of them has them converted to its types'
+    /// convention there first.
     fn heldAsExistential(_ conversion: BoundConversion, _ layout: StructType) -> SilValue? {
         let type = sub(conversion.operand.type)
         guard let protocols = generator.tabledProtocols(layout), let metadata = metadataOf(type), let value = expression(conversion.operand) else {
@@ -251,6 +329,12 @@ extension FunctionLowering {
         let held = owned(value)
         let buffer = emit(BuiltinInst("opaque_alloc", .address(held.type), [metadata]))
         _ = emit(StoreInst(held, buffer, .Init))
+        if holdsClosuresHere(type) {
+            if !reconveneHere(buffer, type, metadata, toKnown: true) {
+                return none
+            }
+        }
+
         let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
         var fields: SilValue[>..] = [box, metadata]
         for protocolType in protocols {
@@ -374,8 +458,18 @@ extension FunctionLowering {
 
         let isOne = emit(BuiltinInst("existential_cast", .bool, [box, metadata, slot]))
         end(existential)
+
+        // A struct with closures of them, held in its types' convention
+        // there and in the generic one here (#883).
+        let reconvenes = holdsClosuresHere(target)
         if !SilGen.givesOptional(conversion, sub(conversion.type)) {
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
+            if reconvenes {
+                guard reconveneHere(slot, target, metadata, toKnown: false) else {
+                    return none
+                }
+            }
+
             return emit(LoadInst(slot, .Take))
         }
 
@@ -386,6 +480,12 @@ extension FunctionLowering {
         jump(CondBranchInst(isOne, yes, [], no, []))
 
         current = yes
+        if reconvenes {
+            if !reconveneHere(slot, target, metadata, toKnown: false) {
+                return none
+            }
+        }
+
         _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("Some"), emit(LoadInst(slot, .Take)))), result, .Init))
         branch(after)
 

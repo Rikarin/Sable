@@ -1850,19 +1850,33 @@ async fn main() {
         print(back.run())
     }
 }
-//=== a-generic-struct-with-closures-made-in-code-compiled-once-reaches-no-existential
-//@ run: dump sil
-//@ view: claims
-// A Next<T> of code compiled once holds its closure in the generic
-// convention: it reaches no existential, where 'as? Next<Int[]>' would read
-// it in the convention of the types known (#867). Each way there keeps the
-// function from being compiled once: given as another function's or a
-// requirement's type parameter, erased, appended, stored, written out, or
-// cast to.
+//=== a-generic-struct-with-closures-made-in-code-compiled-once-is-erased-and-cast-back
+// A Next<T> made in code compiled once (each function recurses with a
+// larger type) holds its closure in the generic convention; an existential,
+// or a value of a type parameter's, holds it in the convention of its types.
+// Given to a generic function's or a requirement's type parameter, erased,
+// appended to an array of 'any Any', stored in a field of one or written
+// out, its closure is converted by the reconverter code that knows the type
+// registered (#883), so 'as? Next<Int[]>' there calls it; 'as? Next<T>' in
+// code compiled once converts it back, and erasing it again forth.
 module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
 
 struct Next<T> {
     let run: () -> T
+}
+
+// One held indirectly where T is opaque, a value beside its closure.
+struct Pair<T> {
+    let value: T
+    let step: (T) -> T
 }
 
 final class Holder {
@@ -1886,7 +1900,7 @@ fn viaGeneric<T>(_ next: Next<T>, _ depth: Int) -> any Any {
         return hold(next)
     }
 
-    return viaGeneric(Next(run: { [next.run()] }), depth - 1)   //! S7003 'hold(next)' in its body
+    return viaGeneric(Next(run: { [next.run()] }), depth - 1)
 }
 
 fn viaWitness<T>(_ next: Next<T>, _ taker: any Taker, _ depth: Int) -> any Any {
@@ -1894,7 +1908,7 @@ fn viaWitness<T>(_ next: Next<T>, _ taker: any Taker, _ depth: Int) -> any Any {
         return taker.take(next)
     }
 
-    return viaWitness(Next(run: { [next.run()] }), taker, depth - 1)   //! S7003 'taker.take(next)' in its body
+    return viaWitness(Next(run: { [next.run()] }), taker, depth - 1)
 }
 
 fn viaAny<T>(_ next: Next<T>, _ depth: Int) -> any Any {
@@ -1903,7 +1917,7 @@ fn viaAny<T>(_ next: Next<T>, _ depth: Int) -> any Any {
         return erased
     }
 
-    return viaAny(Next(run: { [next.run()] }), depth - 1)   //! S7003 larger type
+    return viaAny(Next(run: { [next.run()] }), depth - 1)
 }
 
 fn viaArray<T>(_ next: Next<T>, _ depth: Int, _ into: inout (any Any)[>..]) {
@@ -1912,7 +1926,7 @@ fn viaArray<T>(_ next: Next<T>, _ depth: Int, _ into: inout (any Any)[>..]) {
         return
     }
 
-    viaArray(Next(run: { [next.run()] }), depth - 1, &into)   //! S7003 larger type
+    viaArray(Next(run: { [next.run()] }), depth - 1, &into)
 }
 
 fn viaField<T>(_ next: Next<T>, _ depth: Int, _ holder: Holder) {
@@ -1921,42 +1935,135 @@ fn viaField<T>(_ next: Next<T>, _ depth: Int, _ holder: Holder) {
         return
     }
 
-    viaField(Next(run: { [next.run()] }), depth - 1, holder)   //! S7003 larger type
+    viaField(Next(run: { [next.run()] }), depth - 1, holder)
 }
 
 fn viaText<T>(_ next: Next<T>, _ depth: Int) -> String {
     if depth == 0 {
-        return "\(next)"
+        return "\(next) \(next.run())"
     }
 
-    return viaText(Next(run: { [next.run()] }), depth - 1)   //! S7003 larger type
+    return viaText(Next(run: { [next.run()] }), depth - 1)
 }
 
-fn viaCast<T>(_ value: any Any, _ seed: T, _ depth: Int) -> Int {
+fn viaPair<T>(_ pair: Pair<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return hold(pair)
+    }
+
+    return viaPair(Pair(value: [pair.value], step: { [pair.step($0[0])] }), depth - 1)
+}
+
+// 'as? Next<T>' where T is known only by its metadata: the closure called
+// here, and wrapped in another erased again.
+fn viaCast<T>(_ value: any Any, _ seed: T, _ depth: Int) -> any Any {
     if depth == 0 {
         if let next = value as? Next<T> {
-            print(next.run())
+            print("cast \(next.run())")
+            let again: any Any = Next(run: { [next.run(), seed] })
+            return again
         }
 
         return 0
     }
 
-    return viaCast(value, [seed], depth - 1)   //! S7003 'value as? Next<T>' in its body
+    return viaCast(value, [seed], depth - 1)
 }
 
 @main
 fn main() {
+    let note = Note("held")
     if let n = viaGeneric(Next(run: { 1 }), 1) as? Next<Int[]> {
         print(n.run())
     }
 
-    _ = viaWitness(Next(run: { 1 }), Takes(), 1)
-    _ = viaAny(Next(run: { 1 }), 1)
+    if let n = viaGeneric(Next(run: { note.text }), 2) as? Next<String[][]> {
+        print(n.run())
+    }
+
+    if let n = viaWitness(Next(run: { 2 }), Takes(), 1) as? Next<Int[]> {
+        print(n.run())
+    }
+
+    if let n = viaAny(Next(run: { 3 }), 2) as? Next<Int[][]> {
+        print(n.run())
+    }
+
     var all: (any Any)[>..] = []
-    viaArray(Next(run: { 1 }), 1, &all)
-    viaField(Next(run: { 1 }), 1, Holder())
-    print(viaText(Next(run: { 1 }), 1))
-    print(viaCast(Next(run: { [1] }) as any Any, 1, 1))
+    viaArray(Next(run: { 4 }), 1, &all)
+    viaArray(Next(run: { note.text + " too" }), 1, &all)
+    for each in all {
+        if let n = each as? Next<Int[]> {
+            print(n.run())
+        } else if let n = each as? Next<String[]> {
+            print(n.run())
+        }
+    }
+
+    let holder = Holder()
+    viaField(Next(run: { 5 }), 1, holder)
+    if let n = holder.value as? Next<Int[]> {
+        print(n.run())
+    }
+
+    print(viaText(Next(run: { 6 }), 1))
+
+    if let p = viaPair(Pair(value: 7, step: { $0 * 2 }), 1) as? Pair<Int[]> {
+        print(p.step(p.value))
+    }
+
+    let back = viaCast(Next(run: { [8] }) as any Any, 9, 1)
+    if let n = back as? Next<Int[][]> {
+        print(n.run())
+    }
+
+    let unknown = viaCast(Next(run: { 1 }) as any Any, 9, 1)
+    print(unknown is Next<Int[][]>)
+}
+//=== a-generic-struct-with-closures-made-in-code-compiled-once-reaches-no-existential-of-a-protocol-nor-comes-back-from-a-type-parameter
+//@ run: dump sil
+//@ view: claims
+// A Next<T> of code compiled once is erased only to 'any Any': the template
+// of its conformance to Runs would read its closure in the generic
+// convention. Nor is it given to a type parameter it would come back as,
+// held then in its types' convention (#883).
+module Test
+
+protocol Runs {
+    fn go() -> String
+}
+
+struct Next<T>: Runs {
+    let run: () -> T
+
+    fn go() -> String { return "went" }
+}
+
+fn same<U>(_ value: U) -> U {
+    return value
+}
+
+fn viaRuns<T>(_ next: Next<T>, _ depth: Int) -> any Runs {
+    if depth == 0 {
+        return next
+    }
+
+    return viaRuns(Next(run: { [next.run()] }), depth - 1)   //! S7003 larger type
+}
+
+fn viaSame<T>(_ next: Next<T>, _ depth: Int) -> Int {
+    if depth == 0 {
+        _ = same(next)
+        return 0
+    }
+
+    return viaSame(Next(run: { [next.run()] }), depth - 1)   //! S7003 'same(next)' in its body
+}
+
+@main
+fn main() {
+    print(viaRuns(Next(run: { 1 }), 1).go())
+    print(viaSame(Next(run: { 1 }), 1))
 }
 //=== a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once-in-sil
 //@ source: a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once

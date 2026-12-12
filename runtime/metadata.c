@@ -738,6 +738,60 @@ void sable_register_boxer(const SableTypeMetadata *type, SableBoxer box) {
     boxer_count++;
 }
 
+// What converts the closures of a generic struct that holds closures of its
+// type parameters ('Next<T> { let run: () -> T }', #883): code compiled once
+// holds them in the generic convention, and an existential or a value of a
+// type parameter in the convention of the types, where code that knows them
+// reads them. Made by each image for the instances it knows, registered as
+// boxers are, and asked only where code compiled once gives such a value
+// away or takes one ('reconvene_known', 'reconvene_generic'): a type no image
+// knows has none, and its value stays as it is, which only code compiled
+// once can read, both ways alike.
+typedef void (*SableReconvener)(void *value, int64_t to_known);
+
+static struct {
+    const SableTypeMetadata *type;
+    SableReconvener convert;
+    int64_t image;
+} *reconveners;
+static int64_t reconvener_count, reconvener_capacity;
+
+void sable_register_reconvener(const SableTypeMetadata *type, SableReconvener convert) {
+    if (reconvener_count == reconvener_capacity) {
+        reconvener_capacity = reconvener_capacity == 0 ? 16 : reconvener_capacity * 2;
+        reconveners = realloc(reconveners, (size_t)reconvener_capacity * sizeof *reconveners);
+        if (reconveners == NULL) {
+            sable_trap("out of memory");
+        }
+    }
+
+    reconveners[reconvener_count].type = type;
+    reconveners[reconvener_count].convert = convert;
+    reconveners[reconvener_count].image = registering_image;
+    reconvener_count++;
+}
+
+// The value at 'value', of the type, its closures converted in place: to the
+// convention of its types ('to_known') or to the generic one.
+void sable_reconvene(void *value, const SableTypeMetadata *type, int64_t to_known) {
+    SableReconvener convert = NULL;
+    for (int64_t i = 0; i < reconvener_count && convert == NULL; i++) {
+        if (reconveners[i].type == type) {
+            convert = reconveners[i].convert;
+        }
+    }
+
+    for (int64_t i = 0; i < reconvener_count && convert == NULL; i++) {
+        if (sable_metadata_equal(reconveners[i].type, type)) {
+            convert = reconveners[i].convert;
+        }
+    }
+
+    if (convert != NULL) {
+        convert(value, to_known);
+    }
+}
+
 // The types that ask for their members to be callable ('@reflectable(callable)',
 // docs/06 section 6.3), registered by each image as it starts, each with the
 // function that gives its members' descriptors, an array.
@@ -1877,6 +1931,25 @@ static SableString *struct_described(void *value, const SableTypeMetadata *type)
 }
 
 static SableString *described_as_made(void *value, const SableTypeMetadata *type, bool debug) {
+    // A closure, a field of a struct made here (#883): its type, as
+    // Reflect.describe writes one, '<() -> Int[]>'.
+    if (type->kind == SABLE_KIND_FUNCTION) {
+        const char *name = name_of(type);
+        size_t length = strlen(name);
+        char *written = malloc(length + 3);
+        if (written == NULL) {
+            sable_trap("out of memory");
+        }
+
+        written[0] = '<';
+        memcpy(written + 1, name, length);
+        written[length + 1] = '>';
+        written[length + 2] = 0;
+        SableString *described = make_cstring(written);
+        free(written);
+        return described;
+    }
+
     if (type->kind == SABLE_KIND_ARRAY || type->kind == SABLE_KIND_SLICE) {
         const SableTypeMetadata *element = type_argument(type, 0);
         char *first = NULL;
@@ -2261,6 +2334,7 @@ static void forget_image_metadata(int64_t image) {
     FORGET_IMAGE(debug_describers, debug_describer_count, image);
     FORGET_IMAGE(erasers, eraser_count, image);
     FORGET_IMAGE(boxers, boxer_count, image);
+    FORGET_IMAGE(reconveners, reconvener_count, image);
     FORGET_IMAGE(callables, callable_count, image);
     FORGET_IMAGE(casters, caster_count, image);
     FORGET_IMAGE(generic_deinits, generic_deinit_count, image);

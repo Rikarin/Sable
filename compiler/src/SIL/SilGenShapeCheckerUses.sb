@@ -102,12 +102,18 @@ extension ShapeChecker {
     /// opaque types, laid out at run time ('Box<T>', '(T, Int)'), as an
     /// existential — of nothing, or of protocols whose conformance has a
     /// template the registry finds for the instance made at run time
-    /// (FunctionLowering.heldAsExistential, #883). Not one with closures
-    /// of them, held here in the generic convention (#867).
+    /// (FunctionLowering.heldAsExistential, #883). One with closures of
+    /// them, held here in the generic convention, has them converted to
+    /// its types' as it goes, and goes only to 'any Any': a template's
+    /// witnesses would read them in the generic one.
     fn isHeldErasure(_ erasure: BoundConversion) -> Bool {
         let type = v(erasure.operand.type)
-        guard erasure.conversionKind == .Existential, mentions(type), SilGen.isHeld(type, own), !SilGen.holdsClosures(type),
+        guard erasure.conversionKind == .Existential, mentions(type), SilGen.isHeld(type, own),
             let existential = erasure.type as? ExistentialTypeSymbol, existential.metatypeOf == none else {
+            return false
+        }
+
+        if SilGen.holdsClosures(type) && !CompositionTypeSymbol.partsOf(existential.constraint).isEmpty {
             return false
         }
 
@@ -145,9 +151,10 @@ extension ShapeChecker {
             return false
         }
 
-        // Not a struct with closures of them, which an existential holds in
-        // its types' convention, where they are known (#867).
-        return SilGen.isHeld(v(target), own) && !SilGen.holdsClosures(v(target))
+        // A struct with closures of them, which an existential holds in its
+        // types' convention, has them converted to the generic one here
+        // (#883).
+        return SilGen.isHeld(v(target), own)
     }
 
     /// An 'as?' or 'as!' from one of the function's opaque types to an
@@ -169,7 +176,41 @@ extension ShapeChecker {
             madeOf = true
         }
 
-        return madeOf && mentions(target) && SilGen.isHeld(v(target), own) && !SilGen.holdsClosures(v(target))
+        return madeOf && mentions(target) && SilGen.isHeld(v(target), own)
+    }
+
+    /// Whether a callee may be given a struct with closures of this
+    /// function's opaque types for its type parameter: a value of it, held
+    /// here in the generic convention, has them converted to its types' as
+    /// it is lent (FunctionLowering.closuresLent, #883), which a value of a
+    /// type parameter's, or an existential, holds them in. Only where the
+    /// callee asks nothing of it, takes it bare and by value, and gives
+    /// none back, which this code would hold in the other convention.
+    fn givesClosures(_ callee: FunctionSymbol, _ parameter: TypeParameterSymbol, _ protocols: NamedTypeSymbol[>..]) -> Bool {
+        if !protocols.isEmpty {
+            return false
+        }
+
+        let only: TypeParameterSymbol[>..] = [parameter]
+        for p in callee.parameters {
+            if !SilGen.mentions(p.type, only) {
+                continue
+            }
+
+            guard let bare = p.type as? TypeParameterSymbol, bare === parameter, !p.isByReference, p.modifier == .None || p.modifier == .In else {
+                return false
+            }
+        }
+
+        if let result = SilGen.resultOf(callee), SilGen.mentions(result, only) {
+            return false
+        }
+
+        if let thrown = callee.thrownType, SilGen.mentions(thrown, only) {
+            return false
+        }
+
+        return true
     }
 
     /// The type a cast asks for: 'as? T' gives a T?.
@@ -492,12 +533,11 @@ extension ShapeChecker {
             // parameter's values, its metadata made at run time —
             // polymorphic recursion — for a callee that asks nothing of it;
             // or a generic type's instance, whose conformances have
-            // templates. Not a struct with closures of them, held in the
-            // generic convention here, which the callee would hold as a
-            // value of its type parameter's and could erase or give back
-            // as one, where code that knows the type would read it in its
-            // own (#867).
-            if !isOwn(bound) && SilGen.isHeld(bound, own) && !(bound is MetatypeTypeSymbol) && !SilGen.holdsClosures(bound) {
+            // templates. A struct with closures of them, held in the
+            // generic convention here, only where the callee takes it bare
+            // ('givesClosures').
+            if !isOwn(bound) && SilGen.isHeld(bound, own) && !(bound is MetatypeTypeSymbol)
+                && (!SilGen.holdsClosures(bound) || givesClosures(callee, parameter, calleeShape.protocolsOf(parameter))) {
                 if !calleeShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
                     return no()
                 }
@@ -745,7 +785,8 @@ extension ShapeChecker {
                     return none
                 }
             } else if mentions(bound) {
-                if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol || SilGen.holdsClosures(bound)
+                if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol
+                    || SilGen.holdsClosures(bound) && !givesClosures(call.function, parameter, ownShape.protocolsOf(parameter))
                     || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
                     return none
                 }

@@ -171,6 +171,74 @@ extension SilGen {
         silModule.boxers[described.description] = (type: described, function: name)
     }
 
+    /// A generic struct as code compiled once for its own type parameters
+    /// lays it out: each closure of them in their generic convention,
+    /// which a reconvener converts from and to (#883).
+    fn ownLayout(_ instance: NamedTypeSymbol) -> StructType? {
+        let definition = instance.originalDefinition
+        var own: TypeSymbol[>..] = []
+        for parameter in definition.typeParameters {
+            own.append(parameter)
+        }
+
+        let mark = enterOpaque(GenericShape(definition.typeParameters, []))
+        let lowered = lower(definition.construct(own))
+        leaveOpaque(mark)
+        return lowered as? StructType
+    }
+
+    /// Converts the closures of an instance of a generic struct that holds
+    /// closures of its type parameters ('Next<Int[]>' of 'struct Next<T> {
+    /// let run: () -> T }') in place, given where one is and which way
+    /// (#883): to the instance's own convention, as code that knows its
+    /// types reads them, from the generic one code compiled once holds them
+    /// in, or back. Made where the type is known, for each such instance of
+    /// a struct laid out at run time too, and registered with the runtime as
+    /// boxers are: code compiled once converts one so ('reconvene_known',
+    /// 'reconvene_generic') where it gives it to a type parameter or an
+    /// existential, or takes it from one, which hold it in its types'
+    /// convention. False when one cannot be made.
+    @discardable
+    fn reconvener(_ instance: NamedTypeSymbol, _ known: StructType) -> Bool {
+        if SilType.mentionsOpaque(known) || silModule.reconveners[known.description] != none {
+            return false
+        }
+
+        let definition = instance.originalDefinition
+        guard let held = ownLayout(instance), FunctionLowering.reconvenes(known, held) else {
+            return false
+        }
+
+        let name = "$reconvener$\(SilGen.sanitise(known.description))"
+        let function = SilFunction(name, FunctionType([.address(known), .int], .unit))
+        function.parameterNames.append(contentsOf: ["$value", "$toKnown"])
+        let entry = function.addBlock()
+        let address = entry.addArgument(.address(known))
+        let toKnown = entry.addArgument(.int)
+        let lowering = FunctionLowering(self, .synthesized(name, definition), function, SourceLines(""), .empty)
+        lowering.entry = entry
+        lowering.current = entry
+        let toGeneric = function.addBlock()
+        let fromGeneric = function.addBlock()
+        let after = function.addBlock()
+        lowering.jump(CondBranchInst(lowering.emit(BuiltinInst("cmp_eq_Int", .bool, [toKnown, lowering.emit(IntegerLiteralInst(.int, 0))])), toGeneric, [], fromGeneric, []))
+        lowering.current = toGeneric
+        let there = lowering.reconvene(address, known, held, toGeneric: true)
+        lowering.branch(after)
+        lowering.current = fromGeneric
+        let back = lowering.reconvene(address, known, held, toGeneric: false)
+        lowering.branch(after)
+        lowering.current = after
+        lowering.jump(ReturnInst(none))
+        if !there || !back {
+            return false
+        }
+
+        _ = silModule.add(function)
+        silModule.reconveners[known.description] = (type: known, function: name)
+        return true
+    }
+
     /// Casts to an existential in code that knows it only by its metadata
     /// ('existential_cast'): a function given a box and where to put what
     /// it holds, as the existential, if it is one. Made where the type is

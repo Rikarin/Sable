@@ -788,9 +788,19 @@ the same two words: code that knows the types gives such a value as a copy
 with each closure converted by a reabstraction thunk, and converts those
 of one it is given back the other way (#867). Such a struct is held only
 whole: not in an array, an optional, a tuple, an object or another generic
-type, nor given to another function's type parameter, erased, cast to or
-written out where it is laid out at run time, so that no existential holds
-one in the other convention. Until #651 an unspecialised build kept one in
+type. A value of a type parameter's type, or an existential, holds one in
+its types' convention: code compiled once that gives one to a callee's type
+parameter it takes bare (`hold(next)`, a requirement's own), erases it to
+`any Any` (in an array of them, a field, an interpolation) or casts one
+back (`as? Next<T>`) converts its closures where it is, by its metadata, with
+the **reconvener** code that knows its types made and registered as boxers
+are (`reconvene_known`, `reconvene_generic`, `sable_reconvene`; #883). A type
+no image knows has none, and stays as it is both ways, where only code
+compiled once can read it. The conversion is placed where the struct's type
+is known statically to hold such closures, so no other erasure or cast asks
+anything more. Such a struct is not erased to `any P`, whose template's
+witnesses would read the generic convention, nor given to a callee that
+gives the type parameter back or asks a protocol of it. Until #651 an unspecialised build kept one in
 the generic convention of the type's own parameters, converting it at each read and
 write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 

@@ -23,7 +23,7 @@
 // the system (sockets, files, watching, processes, the terminal, IPC, trust,
 // key stores)
 // and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs,
-// checksums, validation) and the diagnostics endpoint, and a browser's
+// validation) and the diagnostics endpoint, and a browser's
 // runtime (SABLE_BROWSER) the page's calls (page.c). Full adds the tools: backtraces named by the
 // source's lines, coverage and call profiles. What a part left out exports is
 // a stub the build makes (NativeBuild.Runtime), which traps by
@@ -103,7 +103,6 @@ static void coverage_write(void) {}
 #include "trust.c"
 #include "keystore.c"
 #include "codecs.c"
-#include "checksums.c"
 #endif
 #include "leaks.c"
 #include "metadata.c"

@@ -34,7 +34,7 @@ runtime that is not C, written beside every module built for it (docs/05
 | Profile | Contents |
 |---|---|
 | `minimal` | the core: the platform layer, objects, memory, references and regions, exclusivity, traps, numbers, strings, hashing, random numbers, arrays, metadata, inline layout, the leak check, the standard streams, arguments and the environment (`io.c`) |
-| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs, checksums, validation) |
+| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs, validation) |
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
@@ -2750,8 +2750,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 | `XxHash3`, `XxHash128` | XXH3, a seed (no secret of one's own, as in .NET) | big-endian |
 
 - **CRCs.** Where the processor multiplies without carries (x86-64's
-  PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `runtime/checksums.c`
-  does them: sixty-four bytes a step folded into four lanes, by constants
+  PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `CrcFolding.sb` does
+  them, over the processor's instructions (above, SIMD): sixty-four bytes a step folded into four lanes, by constants
   for each polynomial, reflected or not (one kernel), and sixteen a step in
   one lane under sixty-four; the bytes after the last sixteen shifted in,
   and the sixteen that stand for the whole reduced to the register by a
@@ -2759,8 +2759,10 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
   sixteen and what is short of sixty-four instead; tables eight bytes a step
   do what is short of sixteen of the others.
-  Elsewhere, under `SABLE_PORTABLE=1` and in the interpreter, the same tables
-  in Sable. `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
+  Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
+  interpreter folds as the processor it runs on can. (Until the release
+  that builds compiler/ has the builtins, the folding is behind
+  `#if INSTRUCTION_BUILTINS`, which a compiler with them defines.) `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
 - **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`

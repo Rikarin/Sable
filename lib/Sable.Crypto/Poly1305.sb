@@ -1,0 +1,386 @@
+module Sable.Crypto
+
+/// Poly1305 (RFC 8439 §2.5) of a message, as ChaCha20-Poly1305 has it: the
+/// sum in three limbs of 44, 44 and 42 bits, whose products by r's, in
+/// U128, add up without overflowing; and where there are 512 bytes or more
+/// and vectors for them (the builds of a '@vectorised' function for AVX2 and
+/// AVX-512, and AArch64's), L blocks side by side in lanes of five limbs of
+/// 26 bits, the products of two of which, ten added up, are still 64 bits:
+/// each lane takes every Lth block, by r^L, two steps at a time (by r^2L
+/// and r^L), and the last step puts the lanes together. Nothing branches
+/// on, or indexes by, the key or the message: only its length.
+struct Poly1305 {
+    var h0: U64
+    var h1: U64
+    var h2: U64
+    let r0: U64
+    let r1: U64
+    let r2: U64
+    let pad0: U64
+    let pad1: U64
+
+    /// Nothing summed yet, under the key's r and s, each two little-endian
+    /// words.
+    @inline(always)
+    init(_ r: SIMD<U64, 2>, _ s: SIMD<U64, 2>) {
+        let low = r[0] & 0x0FFFFFFC0FFFFFFF
+        let high = r[1] & 0x0FFFFFFC0FFFFFFC
+        r0 = low & 0xFFFFFFFFFFF
+        r1 = (low >> 44 | high << 20) & 0xFFFFFFFFFFF
+        r2 = high >> 24
+        pad0 = s[0]
+        pad1 = s[1]
+        h0 = 0
+        h1 = 0
+        h2 = 0
+    }
+
+    /// The bytes at an address, and zeros to a whole block after them.
+    @inline(always)
+    unsafe mutating fn add(_ address: Int, _ count: Int) {
+        var done = 0
+        if count >= 512 {
+            done = vectors(address, count)
+        }
+
+        let whole = count &- count % 16
+        blocks(address &+ done, whole &- done)
+        if whole < count {
+            var low: U64 = 0
+            var high: U64 = 0
+            var i = count &- 1
+            while i >= whole {
+                high = high << 8 | low >> 56
+                low = low << 8 | U64(RawPtr<U8>(address: address).load(at: i))
+                i = i &- 1
+            }
+
+            block(low, high)
+        }
+    }
+
+    /// A block, of two little-endian words.
+    @inline(always)
+    mutating fn block(_ low: U64, _ high: U64) {
+        h0 = h0 &+ (low & 0xFFFFFFFFFFF)
+        h1 = h1 &+ ((low >> 44 | high << 20) & 0xFFFFFFFFFFF)
+        h2 = h2 &+ (high >> 24 | 1 << 40)
+        Poly1305.multiply(&h0, &h1, &h2, r0, r1, r2)
+    }
+
+    /// The whole blocks at an address.
+    @inline(always)
+    unsafe mutating fn blocks(_ address: Int, _ count: Int) {
+        var a0 = h0
+        var a1 = h1
+        var a2 = h2
+        var at = 0
+        while count &- at >= 16 {
+            let low = load64(address &+ at)
+            let high = load64(address &+ at &+ 8)
+            a0 = a0 &+ (low & 0xFFFFFFFFFFF)
+            a1 = a1 &+ ((low >> 44 | high << 20) & 0xFFFFFFFFFFF)
+            a2 = a2 &+ (high >> 24 | 1 << 40)
+            Poly1305.multiply(&a0, &a1, &a2, r0, r1, r2)
+            at = at &+ 16
+        }
+
+        h0 = a0
+        h1 = a1
+        h2 = a2
+    }
+
+    /// h times r, its limbs carried: the first two are then less than 2^44,
+    /// and the third at most one more than 42 bits are.
+    @inline(always)
+    static fn multiply(_ h0: inout U64, _ h1: inout U64, _ h2: inout U64, _ r0: U64, _ r1: U64, _ r2: U64) {
+        let s1 = r1 &* 20
+        let s2 = r2 &* 20
+        let d0 = wide(h0) &* wide(r0) &+ wide(h1) &* wide(s2) &+ wide(h2) &* wide(s1)
+        var d1 = wide(h0) &* wide(r1) &+ wide(h1) &* wide(r0) &+ wide(h2) &* wide(s2)
+        var d2 = wide(h0) &* wide(r2) &+ wide(h1) &* wide(r1) &+ wide(h2) &* wide(r0)
+        d1 = d1 &+ wide(lowHalf(d0 >> 44))
+        d2 = d2 &+ wide(lowHalf(d1 >> 44))
+        let carry = lowHalf(d2 >> 42)
+        let low = (lowHalf(d0) & 0xFFFFFFFFFFF) &+ carry &* 5
+        let middle = (lowHalf(d1) & 0xFFFFFFFFFFF) &+ (low >> 44)
+        h0 = low & 0xFFFFFFFFFFF
+        h1 = middle & 0xFFFFFFFFFFF
+        h2 = (lowHalf(d2) & 0x3FFFFFFFFFF) &+ (middle >> 44)
+    }
+
+    /// The tag written at an address: the sum less the prime, if that is
+    /// not negative, chosen by a mask, and the pad added.
+    unsafe fn finish(at address: Int) {
+        var a0 = h0
+        var a1 = h1
+        var a2 = h2
+        var carry = a2 >> 42
+        a2 = a2 & 0x3FFFFFFFFFF
+        a0 = a0 &+ carry &* 5
+        carry = a0 >> 44
+        a0 = a0 & 0xFFFFFFFFFFF
+        a1 = a1 &+ carry
+        carry = a1 >> 44
+        a1 = a1 & 0xFFFFFFFFFFF
+        a2 = a2 &+ carry
+        carry = a2 >> 42
+        a2 = a2 & 0x3FFFFFFFFFF
+        a0 = a0 &+ carry &* 5
+        carry = a0 >> 44
+        a0 = a0 & 0xFFFFFFFFFFF
+        a1 = a1 &+ carry
+        var g0 = a0 &+ 5
+        carry = g0 >> 44
+        g0 = g0 & 0xFFFFFFFFFFF
+        var g1 = a1 &+ carry
+        carry = g1 >> 44
+        g1 = g1 & 0xFFFFFFFFFFF
+        let g2 = a2 &+ carry &- (1 << 42)
+        let smaller = blackBox((g2 >> 63) &- 1)
+        a0 = (a0 & ~smaller) | (g0 & smaller)
+        a1 = (a1 & ~smaller) | (g1 & smaller)
+        a2 = (a2 & ~smaller) | (g2 & smaller)
+        let sum = wide(a0 | a1 << 44) &+ wide(pad0)
+        store64(lowHalf(sum), address)
+        store64((a1 >> 20 | a2 << 24) &+ pad1 &+ highHalf(sum), address &+ 8)
+    }
+
+    // ---- In lanes ----
+
+    /// As many whole strides of 2L blocks as there are summed in lanes of
+    /// as many as the build has registers for: how many bytes.
+    @inline(always)
+    unsafe mutating fn vectors(_ address: Int, _ count: Int) -> Int {
+        var done = 0
+        if buildVectorBytes() == 64 {
+            done = vectors(address, count, SIMD<U64, 8>.self)
+        }
+
+        #if arch(arm64)
+        done = done &+ vectors(address &+ done, count &- done, SIMD<U64, 2>.self)
+        #else
+        if buildVectorBytes() >= 32 {
+            done = done &+ vectors(address &+ done, count &- done, SIMD<U64, 4>.self)
+        }
+        #endif
+
+        return done
+    }
+
+    /// The same in L lanes.
+    @inline(always)
+    unsafe mutating fn vectors<L: Int>(_ address: Int, _ count: Int, _ width: SIMD<U64, L>.Type) -> Int {
+        let whole = count &- count % (32 &* L)
+        if whole == 0 {
+            return 0
+        }
+
+        // r^L to r in the lanes, for the last step, r^L and r^2L in each.
+        var last0 = SIMD<U64, L>()
+        var last1 = SIMD<U64, L>()
+        var last2 = SIMD<U64, L>()
+        var last3 = SIMD<U64, L>()
+        var last4 = SIMD<U64, L>()
+        var p0 = r0
+        var p1 = r1
+        var p2 = r2
+        var k = 1
+        while true {
+            let limbs = Poly1305.limbs(p0, p1, p2)
+            last0[L &- k] = limbs.0
+            last1[L &- k] = limbs.1
+            last2[L &- k] = limbs.2
+            last3[L &- k] = limbs.3
+            last4[L &- k] = limbs.4
+            if k == L {
+                break
+            }
+
+            Poly1305.multiply(&p0, &p1, &p2, r0, r1, r2)
+            k = k &+ 1
+        }
+
+        let first = Poly1305.limbs(p0, p1, p2)
+        var q0 = p0
+        var q1 = p1
+        var q2 = p2
+        Poly1305.multiply(&q0, &q1, &q2, p0, p1, p2)
+        let second = Poly1305.limbs(q0, q1, q2)
+        let f0 = SIMD<U64, L>(repeating: first.0)
+        let f1 = SIMD<U64, L>(repeating: first.1)
+        let f2 = SIMD<U64, L>(repeating: first.2)
+        let f3 = SIMD<U64, L>(repeating: first.3)
+        let f4 = SIMD<U64, L>(repeating: first.4)
+        let s0 = SIMD<U64, L>(repeating: second.0)
+        let s1 = SIMD<U64, L>(repeating: second.1)
+        let s2 = SIMD<U64, L>(repeating: second.2)
+        let s3 = SIMD<U64, L>(repeating: second.3)
+        let s4 = SIMD<U64, L>(repeating: second.4)
+
+        // What has been summed goes on with the first block, in lane 0.
+        let sum = Poly1305.limbs(h0, h1, h2)
+        var d0 = SIMD<U64, L>()
+        var d1 = SIMD<U64, L>()
+        var d2 = SIMD<U64, L>()
+        var d3 = SIMD<U64, L>()
+        var d4 = SIMD<U64, L>()
+        d0[0] = sum.0
+        d1[0] = sum.1
+        d2[0] = sum.2
+        d3[0] = sum.3
+        d4[0] = sum.4
+        let zero = SIMD<U64, L>()
+        var at = address
+        var left = whole
+        while left > 32 &* L {
+            let a = Poly1305.take(at, d0, d1, d2, d3, d4)
+            let b = Poly1305.take(at &+ 16 &* L, zero, zero, zero, zero, zero)
+            let x = Poly1305.product(a.0, a.1, a.2, a.3, a.4, s0, s1, s2, s3, s4)
+            let y = Poly1305.product(b.0, b.1, b.2, b.3, b.4, f0, f1, f2, f3, f4)
+            d0 = x.0 &+ y.0
+            d1 = x.1 &+ y.1
+            d2 = x.2 &+ y.2
+            d3 = x.3 &+ y.3
+            d4 = x.4 &+ y.4
+            Poly1305.carry(&d0, &d1, &d2, &d3, &d4)
+            at = at &+ 32 &* L
+            left = left &- 32 &* L
+        }
+
+        // The last stride: its second half by the power each lane is short of.
+        let a = Poly1305.take(at, d0, d1, d2, d3, d4)
+        let x = Poly1305.product(a.0, a.1, a.2, a.3, a.4, f0, f1, f2, f3, f4)
+        d0 = x.0
+        d1 = x.1
+        d2 = x.2
+        d3 = x.3
+        d4 = x.4
+        Poly1305.carry(&d0, &d1, &d2, &d3, &d4)
+        let b = Poly1305.take(at &+ 16 &* L, d0, d1, d2, d3, d4)
+        let y = Poly1305.product(b.0, b.1, b.2, b.3, b.4, last0, last1, last2, last3, last4)
+        d0 = y.0
+        d1 = y.1
+        d2 = y.2
+        d3 = y.3
+        d4 = y.4
+        Poly1305.carry(&d0, &d1, &d2, &d3, &d4)
+        set(d0.reduceAdd(), d1.reduceAdd(), d2.reduceAdd(), d3.reduceAdd(), d4.reduceAdd())
+        return whole
+    }
+
+    /// The 44-bit limbs as five of 26 bits.
+    @inline(always)
+    static fn limbs(_ h0: U64, _ h1: U64, _ h2: U64) -> (U64, U64, U64, U64, U64) =>
+        (h0 & 0x3FFFFFF, (h0 >> 26 | h1 << 18) & 0x3FFFFFF, h1 >> 8 & 0x3FFFFFF, (h1 >> 34 | h2 << 10) & 0x3FFFFFF, h2 >> 16)
+
+    /// The sum, from limbs of 26 bits with some more in each.
+    @inline(always)
+    mutating fn set(_ l0: U64, _ l1: U64, _ l2: U64, _ l3: U64, _ l4: U64) {
+        var a0 = l0
+        var a1 = l1
+        var a2 = l2
+        var a3 = l3
+        var a4 = l4
+        var pass = 0
+        while pass < 2 {
+            a1 = a1 &+ (a0 >> 26)
+            a0 = a0 & 0x3FFFFFF
+            a2 = a2 &+ (a1 >> 26)
+            a1 = a1 & 0x3FFFFFF
+            a3 = a3 &+ (a2 >> 26)
+            a2 = a2 & 0x3FFFFFF
+            a4 = a4 &+ (a3 >> 26)
+            a3 = a3 & 0x3FFFFFF
+            a0 = a0 &+ (a4 >> 26) &* 5
+            a4 = a4 & 0x3FFFFFF
+            pass = pass &+ 1
+        }
+
+        // The first may have one bit more again; the sum is of values, not bits.
+        let first = a0 &+ (a1 << 26)
+        let second = (first >> 44) &+ (a2 << 8) &+ (a3 << 34 & 0xFFFFFFFFFFF)
+        h0 = first & 0xFFFFFFFFFFF
+        h1 = second & 0xFFFFFFFFFFF
+        h2 = (second >> 44) &+ (a3 >> 10) &+ (a4 << 16)
+    }
+
+    /// The L blocks at an address, with the bit after each, added to the
+    /// sum's limbs: block j in lane j.
+    @inline(always)
+    unsafe static fn take<L: Int>(_ address: Int, _ s0: SIMD<U64, L>, _ s1: SIMD<U64, L>, _ s2: SIMD<U64, L>, _ s3: SIMD<U64, L>, _ s4: SIMD<U64, L>) -> (SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>) {
+        let words = SIMD.unzip(RawPtr<U8>(address: address).load(as: SIMD<U64, L>.self), RawPtr<U8>(address: address &+ 8 &* L).load(as: SIMD<U64, L>.self))
+        let low = words.even
+        let high = words.odd
+        let mask = SIMD<U64, L>(repeating: 0x3FFFFFF)
+        return (
+            s0 &+ (low & mask),
+            s1 &+ ((low >> SIMD(repeating: 26)) & mask),
+            s2 &+ (((low >> SIMD(repeating: 52)) | (high << SIMD(repeating: 12))) & mask),
+            s3 &+ ((high >> SIMD(repeating: 14)) & mask),
+            s4 &+ ((high >> SIMD(repeating: 40)) | SIMD(repeating: 0x1000000))
+        )
+    }
+
+    /// The limbs of a product, 'a' by r's five limbs, five times r's for
+    /// those past the fifth: each limb's low 32 bits by the other's, which
+    /// is one instruction (x86's pmuludq, AArch64's umull).
+    @inline(always)
+    static fn product<L: Int>(
+        _ a0: SIMD<U64, L>, _ a1: SIMD<U64, L>, _ a2: SIMD<U64, L>, _ a3: SIMD<U64, L>, _ a4: SIMD<U64, L>,
+        _ r0: SIMD<U64, L>, _ r1: SIMD<U64, L>, _ r2: SIMD<U64, L>, _ r3: SIMD<U64, L>, _ r4: SIMD<U64, L>
+    ) -> (SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>, SIMD<U64, L>) {
+        let low = SIMD<U64, L>(repeating: 0xFFFFFFFF)
+        let b0 = a0 & low
+        let b1 = a1 & low
+        let b2 = a2 & low
+        let b3 = a3 & low
+        let b4 = a4 & low
+        let t0 = r0 & low
+        let t1 = r1 & low
+        let t2 = r2 & low
+        let t3 = r3 & low
+        let t4 = r4 & low
+        let five = SIMD<U64, L>(repeating: 5)
+        let v1 = (t1 &* five) & low
+        let v2 = (t2 &* five) & low
+        let v3 = (t3 &* five) & low
+        let v4 = (t4 &* five) & low
+        return (
+            b0 &* t0 &+ b1 &* v4 &+ b2 &* v3 &+ b3 &* v2 &+ b4 &* v1,
+            b0 &* t1 &+ b1 &* t0 &+ b2 &* v4 &+ b3 &* v3 &+ b4 &* v2,
+            b0 &* t2 &+ b1 &* t1 &+ b2 &* t0 &+ b3 &* v4 &+ b4 &* v3,
+            b0 &* t3 &+ b1 &* t2 &+ b2 &* t1 &+ b3 &* t0 &+ b4 &* v4,
+            b0 &* t4 &+ b1 &* t3 &+ b2 &* t2 &+ b3 &* t1 &+ b4 &* t0
+        )
+    }
+
+    /// What a limb has past its 26 bits carried to the next, the fifth's
+    /// to the first five times: two chains at once.
+    @inline(always)
+    static fn carry<L: Int>(_ d0: inout SIMD<U64, L>, _ d1: inout SIMD<U64, L>, _ d2: inout SIMD<U64, L>, _ d3: inout SIMD<U64, L>, _ d4: inout SIMD<U64, L>) {
+        let mask = SIMD<U64, L>(repeating: 0x3FFFFFF)
+        let bits = SIMD<U64, L>(repeating: 26)
+        var c = d0 >> bits
+        var e = d3 >> bits
+        d0 = d0 & mask
+        d3 = d3 & mask
+        d1 = d1 &+ c
+        d4 = d4 &+ e
+        c = d1 >> bits
+        e = d4 >> bits
+        d1 = d1 & mask
+        d4 = d4 & mask
+        d2 = d2 &+ c
+        d0 = d0 &+ e &+ (e << SIMD(repeating: 2))
+        c = d2 >> bits
+        e = d0 >> bits
+        d2 = d2 & mask
+        d0 = d0 & mask
+        d3 = d3 &+ c
+        d1 = d1 &+ e
+        e = d3 >> bits
+        d3 = d3 & mask
+        d4 = d4 &+ e
+    }
+}

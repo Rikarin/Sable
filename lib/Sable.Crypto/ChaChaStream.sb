@@ -1,0 +1,446 @@
+module Sable.Crypto
+
+// ChaCha20 (RFC 8439) by vectors of words, N blocks side by side: word i of
+// block j in lane j of the ith vector (ChaChaLanes), block j's counter j
+// more than the first's. Four blocks a stride where the registers are of 16
+// bytes (SSE2, WebAssembly's, the interpreter's), eight on AArch64 (two
+// registers to a word: the rounds of a block wait on each other more than
+// on the registers) and in the build for AVX2 of a '@vectorised' function,
+// and sixteen in the build for AVX-512 (buildVectorBytes). After the rounds
+// each block's words are put together by zips, of words and then of pairs
+// of them, and by halves where a register has more than one block's 16
+// bytes, so that the text is mixed a register at a time. What is short of
+// a stride is four blocks', mixed 16 bytes at a time and the last ones a
+// byte at a time. ChaCha20-Poly1305 (aead) makes Poly1305's key and its
+// first 192 bytes of stream in four blocks at once, as a message is often
+// short, and goes 16 KiB at a time, the stream then Poly1305, so that what
+// one wrote the other reads while it is in the cache.
+//
+// Nothing branches on, or indexes by, the key or the text: only their
+// lengths. What the '@vectorised' functions call is inlined into them
+// (@inline(always)), so that they are compiled for each width (docs/06 §6.4).
+
+/// The sixteen words of N blocks of ChaCha20: word i of block j in lane j of
+/// 'x<i>'.
+struct ChaChaLanes<N: Int> where N >= 2 && (N == 2 || N == 3 || N == 4 || N == 8 || N == 16 || N == 32 || N == 64) {
+    var x0: SIMD<U32, N>
+    var x1: SIMD<U32, N>
+    var x2: SIMD<U32, N>
+    var x3: SIMD<U32, N>
+    var x4: SIMD<U32, N>
+    var x5: SIMD<U32, N>
+    var x6: SIMD<U32, N>
+    var x7: SIMD<U32, N>
+    var x8: SIMD<U32, N>
+    var x9: SIMD<U32, N>
+    var x10: SIMD<U32, N>
+    var x11: SIMD<U32, N>
+    var x12: SIMD<U32, N>
+    var x13: SIMD<U32, N>
+    var x14: SIMD<U32, N>
+    var x15: SIMD<U32, N>
+
+    /// The blocks of the key at an address and the nonce's 12 bytes at
+    /// another, from the counter's block on: block j's counter is the
+    /// counter and j, wrapping.
+    @inline(always)
+    init(key: Int, nonce: Int, counter: U32) {
+        unsafe {
+            x0 = SIMD(repeating: 0x61707865)
+            x1 = SIMD(repeating: 0x3320646E)
+            x2 = SIMD(repeating: 0x79622D32)
+            x3 = SIMD(repeating: 0x6B206574)
+            x4 = SIMD(repeating: load32(key))
+            x5 = SIMD(repeating: load32(key &+ 4))
+            x6 = SIMD(repeating: load32(key &+ 8))
+            x7 = SIMD(repeating: load32(key &+ 12))
+            x8 = SIMD(repeating: load32(key &+ 16))
+            x9 = SIMD(repeating: load32(key &+ 20))
+            x10 = SIMD(repeating: load32(key &+ 24))
+            x11 = SIMD(repeating: load32(key &+ 28))
+            x12 = SIMD(repeating: counter) &+ SIMD.sequence(start: 0, step: 1)
+            x13 = SIMD(repeating: load32(nonce))
+            x14 = SIMD(repeating: load32(nonce &+ 4))
+            x15 = SIMD(repeating: load32(nonce &+ 8))
+        }
+    }
+
+    /// The words put through ten double rounds: with what they were added
+    /// to what came out, the stream's blocks; without, what HChaCha20 takes
+    /// its key from.
+    @inline(always)
+    mutating fn rounds(added: Bool) {
+        var a0 = x0
+        var a1 = x1
+        var a2 = x2
+        var a3 = x3
+        var a4 = x4
+        var a5 = x5
+        var a6 = x6
+        var a7 = x7
+        var a8 = x8
+        var a9 = x9
+        var a10 = x10
+        var a11 = x11
+        var a12 = x12
+        var a13 = x13
+        var a14 = x14
+        var a15 = x15
+        var round = 0
+        while round < 10 {
+            chaChaQuarter(&a0, &a4, &a8, &a12)
+            chaChaQuarter(&a1, &a5, &a9, &a13)
+            chaChaQuarter(&a2, &a6, &a10, &a14)
+            chaChaQuarter(&a3, &a7, &a11, &a15)
+            chaChaQuarter(&a0, &a5, &a10, &a15)
+            chaChaQuarter(&a1, &a6, &a11, &a12)
+            chaChaQuarter(&a2, &a7, &a8, &a13)
+            chaChaQuarter(&a3, &a4, &a9, &a14)
+            round = round &+ 1
+        }
+
+        if added {
+            x0 = x0 &+ a0
+            x1 = x1 &+ a1
+            x2 = x2 &+ a2
+            x3 = x3 &+ a3
+            x4 = x4 &+ a4
+            x5 = x5 &+ a5
+            x6 = x6 &+ a6
+            x7 = x7 &+ a7
+            x8 = x8 &+ a8
+            x9 = x9 &+ a9
+            x10 = x10 &+ a10
+            x11 = x11 &+ a11
+            x12 = x12 &+ a12
+            x13 = x13 &+ a13
+            x14 = x14 &+ a14
+            x15 = x15 &+ a15
+        } else {
+            x0 = a0
+            x1 = a1
+            x2 = a2
+            x3 = a3
+            x4 = a4
+            x5 = a5
+            x6 = a6
+            x7 = a7
+            x8 = a8
+            x9 = a9
+            x10 = a10
+            x11 = a11
+            x12 = a12
+            x13 = a13
+            x14 = a14
+            x15 = a15
+        }
+    }
+}
+
+@inline(always)
+fn chaChaQuarter<N: Int>(_ a: inout SIMD<U32, N>, _ b: inout SIMD<U32, N>, _ c: inout SIMD<U32, N>, _ d: inout SIMD<U32, N>) {
+    a = a &+ b
+    d = chaChaRotated(d ^ a, 16)
+    c = c &+ d
+    b = chaChaRotated(b ^ c, 12)
+    a = a &+ b
+    d = chaChaRotated(d ^ a, 8)
+    c = c &+ d
+    b = chaChaRotated(b ^ c, 7)
+}
+
+@inline(always)
+fn chaChaRotated<N: Int>(_ x: SIMD<U32, N>, _ count: U32) -> SIMD<U32, N> =>
+    (x << SIMD(repeating: count)) | (x >> SIMD(repeating: 32 &- count))
+
+/// Four words of N blocks, as ChaChaLanes has them, block by block: each
+/// of the four a quarter of the blocks', in order, words i to i + 3 of
+/// each. M is half N, the lanes' count as pairs.
+@inline(always)
+fn chaChaColumns<N: Int, M: Int>(_ a: SIMD<U32, N>, _ b: SIMD<U32, N>, _ c: SIMD<U32, N>, _ d: SIMD<U32, N>, pairs: SIMD<U64, M>.Type) -> (SIMD<U32, N>, SIMD<U32, N>, SIMD<U32, N>, SIMD<U32, N>) {
+    let ab = SIMD.zip(a, b)
+    let cd = SIMD.zip(c, d)
+    let low = SIMD.zip(SIMD<U64, M>.reinterpreting(ab.low), SIMD<U64, M>.reinterpreting(cd.low))
+    let high = SIMD.zip(SIMD<U64, M>.reinterpreting(ab.high), SIMD<U64, M>.reinterpreting(cd.high))
+    return (
+        .reinterpreting(low.low),
+        .reinterpreting(low.high),
+        .reinterpreting(high.low),
+        .reinterpreting(high.high)
+    )
+}
+
+/// The bytes at an address, as many as the stream has, exclusive or with
+/// it, written at another.
+@inline(always)
+unsafe fn chaChaMix<N: Int>(_ stream: SIMD<U32, N>, _ input: Int, _ output: Int) {
+    let text = RawPtr<U8>(address: input).load(as: SIMD<U32, N>.self)
+    RawPtr<U8>(address: output).storeBytes(of: text ^ stream)
+}
+
+/// Four blocks of the stream, block by block: 'b<j>w<i>' has words i to
+/// i + 3 of block j.
+struct ChaChaFour {
+    let b0w0: SIMD<U32, 4>
+    let b0w4: SIMD<U32, 4>
+    let b0w8: SIMD<U32, 4>
+    let b0w12: SIMD<U32, 4>
+    let b1w0: SIMD<U32, 4>
+    let b1w4: SIMD<U32, 4>
+    let b1w8: SIMD<U32, 4>
+    let b1w12: SIMD<U32, 4>
+    let b2w0: SIMD<U32, 4>
+    let b2w4: SIMD<U32, 4>
+    let b2w8: SIMD<U32, 4>
+    let b2w12: SIMD<U32, 4>
+    let b3w0: SIMD<U32, 4>
+    let b3w4: SIMD<U32, 4>
+    let b3w8: SIMD<U32, 4>
+    let b3w12: SIMD<U32, 4>
+
+    /// The four blocks of a key and a nonce (ChaChaLanes) from the counter's on.
+    @inline(always)
+    init(key: Int, nonce: Int, counter: U32) {
+        var lanes = ChaChaLanes<4>(key: key, nonce: nonce, counter: counter)
+        lanes.rounds(added: true)
+        let w0 = chaChaColumns(lanes.x0, lanes.x1, lanes.x2, lanes.x3, pairs: SIMD<U64, 2>.self)
+        let w4 = chaChaColumns(lanes.x4, lanes.x5, lanes.x6, lanes.x7, pairs: SIMD<U64, 2>.self)
+        let w8 = chaChaColumns(lanes.x8, lanes.x9, lanes.x10, lanes.x11, pairs: SIMD<U64, 2>.self)
+        let w12 = chaChaColumns(lanes.x12, lanes.x13, lanes.x14, lanes.x15, pairs: SIMD<U64, 2>.self)
+        b0w0 = w0.0
+        b0w4 = w4.0
+        b0w8 = w8.0
+        b0w12 = w12.0
+        b1w0 = w0.1
+        b1w4 = w4.1
+        b1w8 = w8.1
+        b1w12 = w12.1
+        b2w0 = w0.2
+        b2w4 = w4.2
+        b2w8 = w8.2
+        b2w12 = w12.2
+        b3w0 = w0.3
+        b3w4 = w4.3
+        b3w8 = w8.3
+        b3w12 = w12.3
+    }
+
+    /// The text of 'count' bytes at 'input' exclusive or with the stream
+    /// from 'skip' bytes on, written at 'output': at most 256 - skip bytes.
+    @inline(always)
+    unsafe fn mix(_ input: Int, _ output: Int, _ count: Int, skip: Int) {
+        ChaChaFour.mix(b0w0, 0, input, output, count, skip)
+        ChaChaFour.mix(b0w4, 16, input, output, count, skip)
+        ChaChaFour.mix(b0w8, 32, input, output, count, skip)
+        ChaChaFour.mix(b0w12, 48, input, output, count, skip)
+        ChaChaFour.mix(b1w0, 64, input, output, count, skip)
+        ChaChaFour.mix(b1w4, 80, input, output, count, skip)
+        ChaChaFour.mix(b1w8, 96, input, output, count, skip)
+        ChaChaFour.mix(b1w12, 112, input, output, count, skip)
+        ChaChaFour.mix(b2w0, 128, input, output, count, skip)
+        ChaChaFour.mix(b2w4, 144, input, output, count, skip)
+        ChaChaFour.mix(b2w8, 160, input, output, count, skip)
+        ChaChaFour.mix(b2w12, 176, input, output, count, skip)
+        ChaChaFour.mix(b3w0, 192, input, output, count, skip)
+        ChaChaFour.mix(b3w4, 208, input, output, count, skip)
+        ChaChaFour.mix(b3w8, 224, input, output, count, skip)
+        ChaChaFour.mix(b3w12, 240, input, output, count, skip)
+    }
+
+    /// The 16 bytes of the stream from 'at' on, mixed into the text where
+    /// it has them: whole, or a byte at a time where it ends among them.
+    @inline(always)
+    unsafe static fn mix(_ stream: SIMD<U32, 4>, _ at: Int, _ input: Int, _ output: Int, _ count: Int, _ skip: Int) {
+        let text = at &- skip
+        if text < 0 || text >= count {
+            return
+        }
+
+        if text &+ 16 <= count {
+            chaChaMix(stream, input &+ text, output &+ text)
+            return
+        }
+
+        let bytes = SIMD<U8, 16>.reinterpreting(stream)
+        var i = 0
+        while text &+ i < count {
+            store8(RawPtr<U8>(address: input &+ text).load(at: i) ^ bytes[i], output &+ text &+ i)
+            i = i &+ 1
+        }
+    }
+}
+
+/// ChaCha20 and ChaCha20-Poly1305 by vectors (above): what Hazmat.ChaCha20,
+/// Cipher's PolySeal and PolyOpen, and XChaCha20's keys run.
+struct ChaChaStream {
+    /// The 'count' bytes at 'input' exclusive or with the stream of the key
+    /// at an address and the nonce's 12 bytes at another, from the
+    /// counter's block on, written at 'output': the same address, or one
+    /// apart from them.
+    @vectorised
+    unsafe static fn apply(_ key: Int, _ nonce: Int, _ counter: U32, _ input: Int, _ output: Int, _ count: Int) {
+        mix(key, nonce, counter, input, output, count)
+    }
+
+    /// ChaCha20-Poly1305 (RFC 8439 §2.8): the text at 'input' sealed or
+    /// opened to 'output', under the key at an address, with the associated
+    /// data at another; 'work' has the nonce's 12 bytes, and the tag is
+    /// written 16 bytes on. Poly1305 reads the ciphertext before it is
+    /// opened, so 'output' may be 'input'.
+    @vectorised
+    unsafe static fn aead(open: Bool, _ key: Int, _ work: Int, _ associatedData: Int, _ associatedCount: Int, _ input: Int, _ output: Int, _ count: Int) {
+        // Poly1305's key is the first block's first 32 bytes, and the
+        // message's stream the blocks after it.
+        let first = ChaChaFour(key: key, nonce: work, counter: 0)
+        var poly = Poly1305(SIMD<U64, 2>.reinterpreting(first.b0w0), SIMD<U64, 2>.reinterpreting(first.b0w4))
+        poly.add(associatedData, associatedCount)
+        var done = 0
+        while done < count {
+            let taken = count &- done < 16384 ? count &- done : 16384
+            if open {
+                poly.add(input &+ done, taken)
+            }
+
+            if done == 0 {
+                first.mix(input, output, taken, skip: 64)
+                if taken > 192 {
+                    mix(key, work, 4, input &+ 192, output &+ 192, taken &- 192)
+                }
+            } else {
+                mix(key, work, 1 &+ ((done / 64) unchecked as U32), input &+ done, output &+ done, taken)
+            }
+
+            if !open {
+                poly.add(output &+ done, taken)
+            }
+
+            done = done &+ taken
+        }
+
+        poly.block(associatedCount unchecked as U64, count unchecked as U64)
+        poly.finish(at: work &+ 16)
+    }
+
+    /// The stream mixed into the text (apply), as many blocks at a time as
+    /// the build has registers for, then four, then what is left.
+    @inline(always)
+    unsafe static fn mix(_ key: Int, _ nonce: Int, _ counter: U32, _ input: Int, _ output: Int, _ count: Int) {
+        var done = 0
+        if buildVectorBytes() == 64 {
+            done = sixteen(key, nonce, counter, input, output, count)
+        }
+
+        #if arch(arm64)
+        done = done &+ eight(key, nonce, counter &+ ((done / 64) unchecked as U32), input &+ done, output &+ done, count &- done)
+        #else
+        if buildVectorBytes() >= 32 {
+            done = done &+ eight(key, nonce, counter &+ ((done / 64) unchecked as U32), input &+ done, output &+ done, count &- done)
+        }
+        #endif
+
+        while done < count {
+            let taken = count &- done < 256 ? count &- done : 256
+            ChaChaFour(key: key, nonce: nonce, counter: counter &+ ((done / 64) unchecked as U32)).mix(input &+ done, output &+ done, taken, skip: 0)
+            done = done &+ taken
+        }
+    }
+
+    /// As many strides of eight blocks as there are: how many bytes.
+    @inline(always)
+    unsafe static fn eight(_ key: Int, _ nonce: Int, _ counter: U32, _ input: Int, _ output: Int, _ count: Int) -> Int {
+        var done = 0
+        var next = counter
+        while count &- done >= 512 {
+            var lanes = ChaChaLanes<8>(key: key, nonce: nonce, counter: next)
+            lanes.rounds(added: true)
+            let w0 = chaChaColumns(lanes.x0, lanes.x1, lanes.x2, lanes.x3, pairs: SIMD<U64, 4>.self)
+            let w4 = chaChaColumns(lanes.x4, lanes.x5, lanes.x6, lanes.x7, pairs: SIMD<U64, 4>.self)
+            let w8 = chaChaColumns(lanes.x8, lanes.x9, lanes.x10, lanes.x11, pairs: SIMD<U64, 4>.self)
+            let w12 = chaChaColumns(lanes.x12, lanes.x13, lanes.x14, lanes.x15, pairs: SIMD<U64, 4>.self)
+            let from = input &+ done
+            let to = output &+ done
+            mixTwo(w0.0, w4.0, w8.0, w12.0, from, to)
+            mixTwo(w0.1, w4.1, w8.1, w12.1, from &+ 128, to &+ 128)
+            mixTwo(w0.2, w4.2, w8.2, w12.2, from &+ 256, to &+ 256)
+            mixTwo(w0.3, w4.3, w8.3, w12.3, from &+ 384, to &+ 384)
+            next = next &+ 8
+            done = done &+ 512
+        }
+
+        return done
+    }
+
+    /// Two blocks, each its 16 bytes of words 0, 4, 8 and 12 a half of
+    /// those, mixed 32 bytes at a time.
+    @inline(always)
+    unsafe static fn mixTwo(_ w0: SIMD<U32, 8>, _ w4: SIMD<U32, 8>, _ w8: SIMD<U32, 8>, _ w12: SIMD<U32, 8>, _ input: Int, _ output: Int) {
+        chaChaMix(SIMD<U32, 8>.concat(SIMD<U32, 4>.lowHalf(of: w0), SIMD<U32, 4>.lowHalf(of: w4)), input, output)
+        chaChaMix(SIMD<U32, 8>.concat(SIMD<U32, 4>.lowHalf(of: w8), SIMD<U32, 4>.lowHalf(of: w12)), input &+ 32, output &+ 32)
+        chaChaMix(SIMD<U32, 8>.concat(SIMD<U32, 4>.highHalf(of: w0), SIMD<U32, 4>.highHalf(of: w4)), input &+ 64, output &+ 64)
+        chaChaMix(SIMD<U32, 8>.concat(SIMD<U32, 4>.highHalf(of: w8), SIMD<U32, 4>.highHalf(of: w12)), input &+ 96, output &+ 96)
+    }
+
+    /// As many strides of sixteen blocks as there are: how many bytes.
+    @inline(always)
+    unsafe static fn sixteen(_ key: Int, _ nonce: Int, _ counter: U32, _ input: Int, _ output: Int, _ count: Int) -> Int {
+        var done = 0
+        var next = counter
+        while count &- done >= 1024 {
+            var lanes = ChaChaLanes<16>(key: key, nonce: nonce, counter: next)
+            lanes.rounds(added: true)
+            let w0 = chaChaColumns(lanes.x0, lanes.x1, lanes.x2, lanes.x3, pairs: SIMD<U64, 8>.self)
+            let w4 = chaChaColumns(lanes.x4, lanes.x5, lanes.x6, lanes.x7, pairs: SIMD<U64, 8>.self)
+            let w8 = chaChaColumns(lanes.x8, lanes.x9, lanes.x10, lanes.x11, pairs: SIMD<U64, 8>.self)
+            let w12 = chaChaColumns(lanes.x12, lanes.x13, lanes.x14, lanes.x15, pairs: SIMD<U64, 8>.self)
+            let from = input &+ done
+            let to = output &+ done
+            mixFour(w0.0, w4.0, w8.0, w12.0, from, to)
+            mixFour(w0.1, w4.1, w8.1, w12.1, from &+ 256, to &+ 256)
+            mixFour(w0.2, w4.2, w8.2, w12.2, from &+ 512, to &+ 512)
+            mixFour(w0.3, w4.3, w8.3, w12.3, from &+ 768, to &+ 768)
+            next = next &+ 16
+            done = done &+ 1024
+        }
+
+        return done
+    }
+
+    /// Four blocks, each its 16 bytes of words 0, 4, 8 and 12 a quarter of
+    /// those, mixed 64 bytes at a time.
+    @inline(always)
+    unsafe static fn mixFour(_ w0: SIMD<U32, 16>, _ w4: SIMD<U32, 16>, _ w8: SIMD<U32, 16>, _ w12: SIMD<U32, 16>, _ input: Int, _ output: Int) {
+        let low0 = SIMD<U32, 8>.lowHalf(of: w0)
+        let low4 = SIMD<U32, 8>.lowHalf(of: w4)
+        let low8 = SIMD<U32, 8>.lowHalf(of: w8)
+        let low12 = SIMD<U32, 8>.lowHalf(of: w12)
+        let high0 = SIMD<U32, 8>.highHalf(of: w0)
+        let high4 = SIMD<U32, 8>.highHalf(of: w4)
+        let high8 = SIMD<U32, 8>.highHalf(of: w8)
+        let high12 = SIMD<U32, 8>.highHalf(of: w12)
+        chaChaMix(block(SIMD<U32, 4>.lowHalf(of: low0), SIMD<U32, 4>.lowHalf(of: low4), SIMD<U32, 4>.lowHalf(of: low8), SIMD<U32, 4>.lowHalf(of: low12)), input, output)
+        chaChaMix(block(SIMD<U32, 4>.highHalf(of: low0), SIMD<U32, 4>.highHalf(of: low4), SIMD<U32, 4>.highHalf(of: low8), SIMD<U32, 4>.highHalf(of: low12)), input &+ 64, output &+ 64)
+        chaChaMix(block(SIMD<U32, 4>.lowHalf(of: high0), SIMD<U32, 4>.lowHalf(of: high4), SIMD<U32, 4>.lowHalf(of: high8), SIMD<U32, 4>.lowHalf(of: high12)), input &+ 128, output &+ 128)
+        chaChaMix(block(SIMD<U32, 4>.highHalf(of: high0), SIMD<U32, 4>.highHalf(of: high4), SIMD<U32, 4>.highHalf(of: high8), SIMD<U32, 4>.highHalf(of: high12)), input &+ 192, output &+ 192)
+    }
+
+    /// A block's 64 bytes, of its four quarters.
+    @inline(always)
+    static fn block(_ a: SIMD<U32, 4>, _ b: SIMD<U32, 4>, _ c: SIMD<U32, 4>, _ d: SIMD<U32, 4>) -> SIMD<U32, 16> =>
+        .concat(SIMD<U32, 8>.concat(a, b), SIMD<U32, 8>.concat(c, d))
+
+    /// HChaCha20: the key XChaCha20 uses ChaCha20 under, written at an
+    /// address, of the key at another and a nonce's first 16 bytes at a
+    /// third.
+    unsafe static fn subkey(_ target: Int, key: Int, nonce: Int) {
+        var lanes = ChaChaLanes<4>(key: key, nonce: nonce &+ 4, counter: load32(nonce))
+        lanes.rounds(added: false)
+        store32(lanes.x0[0], target)
+        store32(lanes.x1[0], target &+ 4)
+        store32(lanes.x2[0], target &+ 8)
+        store32(lanes.x3[0], target &+ 12)
+        store32(lanes.x12[0], target &+ 16)
+        store32(lanes.x13[0], target &+ 20)
+        store32(lanes.x14[0], target &+ 24)
+        store32(lanes.x15[0], target &+ 28)
+    }
+}

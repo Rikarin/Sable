@@ -1,9 +1,8 @@
 module Sable.Crypto
 
 /// A cipher's mode: AES's, done by the processor's instructions where it
-/// has them (AesInstructions) and by the portable code elsewhere, and
-/// ChaCha20-Poly1305's, which the runtime does (runtime/ciphers.c, of the
-/// same number there) where it can. Whichever runs, the bytes are the same.
+/// has them (AesInstructions) and by the portable code elsewhere, whose
+/// bytes are the same, and ChaCha20-Poly1305's (ChaChaStream).
 enum Cipher: Int {
     /// Whole blocks.
     EcbEncrypt = 3
@@ -40,63 +39,79 @@ enum Cipher: Int {
     /// The text put through the cipher, in place, under the key at an
     /// address, with the associated data; 'work' is an address too.
     unsafe fn run(_ key: Int, _ work: Int, associatedData: U8[:] = [], inPlace text: inout U8[:]) {
-        if isAes {
-            #if INSTRUCTION_BUILTINS
-            if aesByInstructions() {
-                let count = text.count
-                // The text outermost: a closure that captured it, being
-                // inout, would hold it in a box of its own.
-                text.withMutablePointer { bytes in
-                    associatedData.withPointer { start in
-                        unsafe {
-                            AesInstructions.run(self, key, work, start.address, associatedData.count, bytes.address, bytes.address, count)
-                        }
+        let count = text.count
+        if !isAes {
+            // The text outermost: a closure that captured it, being inout,
+            // would hold it in a box of its own.
+            text.withMutablePointer { bytes in
+                associatedData.withPointer { start in
+                    unsafe {
+                        ChaChaStream.aead(open: self == .PolyOpen, key, work, start.address, associatedData.count, bytes.address, bytes.address, count)
                     }
                 }
-
-                return
             }
-            #endif
 
-            runPortably(key, work, associatedData, &text)
             return
         }
 
-        if !text.cipher(self as Int, key, work, associatedData) {
-            runPortably(key, work, associatedData, &text)
+        #if INSTRUCTION_BUILTINS
+        if aesByInstructions() {
+            text.withMutablePointer { bytes in
+                associatedData.withPointer { start in
+                    unsafe {
+                        AesInstructions.run(self, key, work, start.address, associatedData.count, bytes.address, bytes.address, count)
+                    }
+                }
+            }
+
+            return
         }
+        #endif
+
+        runPortably(key, work, associatedData, &text)
     }
 
     /// The input put through the cipher, over as many bytes of the output.
     unsafe fn run(_ key: Int, _ work: Int, associatedData: U8[:] = [], _ input: U8[:], to output: inout U8[:]) {
-        if isAes {
-            #if INSTRUCTION_BUILTINS
-            if aesByInstructions() {
-                let count = input.count
-                output.withMutablePointer { to in
-                    input.withPointer { from in
-                        associatedData.withPointer { start in
-                            unsafe {
-                                AesInstructions.run(self, key, work, start.address, associatedData.count, from.address, to.address, count)
-                            }
+        let count = input.count
+        if !isAes {
+            output.withMutablePointer { to in
+                input.withPointer { from in
+                    associatedData.withPointer { start in
+                        unsafe {
+                            ChaChaStream.aead(open: self == .PolyOpen, key, work, start.address, associatedData.count, from.address, to.address, count)
                         }
                     }
                 }
-
-                return
             }
-            #endif
-        } else if output.cipher(self as Int, key, work, associatedData, input) {
+
             return
         }
 
+        #if INSTRUCTION_BUILTINS
+        if aesByInstructions() {
+            output.withMutablePointer { to in
+                input.withPointer { from in
+                    associatedData.withPointer { start in
+                        unsafe {
+                            AesInstructions.run(self, key, work, start.address, associatedData.count, from.address, to.address, count)
+                        }
+                    }
+                }
+            }
+
+            return
+        }
+        #endif
+
         copyBytes(input, to: &output)
-        runPortably(key, work, associatedData, &output[..<input.count])
+        runPortably(key, work, associatedData, &output[..<count])
     }
 
-    /// Whether it is one of AES's modes, which the runtime has no part in.
+    /// Whether it is one of AES's modes, not ChaCha20-Poly1305.
     var isAes: Bool => self != .PolySeal && self != .PolyOpen
 
+    /// One of AES's modes by the portable code.
     unsafe fn runPortably(_ key: Int, _ work: Int, _ associatedData: U8[:], _ text: inout U8[:]) {
         match self {
             case .EcbEncrypt | .EcbDecrypt    => PortableModes.ecb(key, decrypt: self == .EcbDecrypt, &text)
@@ -107,19 +122,9 @@ enum Cipher: Int {
             case .Cfb8Encrypt | .Cfb8Decrypt  => PortableModes.cfb8(key, work, decrypt: self == .Cfb8Decrypt, &text)
             case .GcmSeal | .GcmOpen | .Ghash => PortableModes.gcm(self, key, work, associatedData, &text)
             case .CcmSeal | .CcmOpen          => PortableModes.ccm(key, work, decrypt: self == .CcmOpen, associatedData, &text)
-            case .PolySeal | .PolyOpen        => PortableChaCha.poly(key, work, decrypt: self == .PolyOpen, associatedData, &text)
+            case .PolySeal | .PolyOpen        => preconditionFailure("ChaCha20-Poly1305 is ChaChaStream's")
         }
     }
-}
-
-extension U8[:] {
-    /// The input put through a cipher, over this one's first bytes.
-    @builtin("crypto_cipher")
-    unsafe mutating fn cipher(_ kind: Int, _ key: Int, _ work: Int, _ associatedData: U8[:], _ input: U8[:]) -> Bool
-
-    /// These bytes put through a cipher in place.
-    @builtin("crypto_cipher_in_place")
-    unsafe mutating fn cipher(_ kind: Int, _ key: Int, _ work: Int, _ associatedData: U8[:]) -> Bool
 }
 
 /// The bytes written over as many of another's first ones.

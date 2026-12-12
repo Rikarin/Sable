@@ -45,11 +45,8 @@
 
 // What the processor has kernels for.
 enum {
-    CRYPTO_WIDE = 16,          // of ChaCha20's, the AVX-512 ones
     CRYPTO_ASKED = 128,
     CRYPTO_AES = 256,          // AES, for the runtime's random generator (ciphers.c)
-    CRYPTO_VECTORS = 2048,     // what ChaCha20 and Poly1305 need, which every one has
-    CRYPTO_AVX2 = 4096,
     CRYPTO_ADX = 8192,         // MULX, ADCX and ADOX, for Montgomery multiplication
 };
 
@@ -60,16 +57,16 @@ enum {
 static int crypto_features(void) {
 #if defined(__APPLE__)
     // Every 64-bit ARM Apple has made has AES.
-    return CRYPTO_VECTORS | CRYPTO_AES;
+    return CRYPTO_AES;
 #elif defined(__linux__)
     // HWCAP_AES and HWCAP_PMULL, which older headers lack.
     unsigned long has = getauxval(AT_HWCAP);
-    return CRYPTO_VECTORS | ((has >> 3 & 3) == 3 ? CRYPTO_AES : 0);
+    return (has >> 3 & 3) == 3 ? CRYPTO_AES : 0;
 #elif defined(_WIN32)
     // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE, which older headers lack.
-    return CRYPTO_VECTORS | (IsProcessorFeaturePresent(30) ? CRYPTO_AES : 0);
+    return IsProcessorFeaturePresent(30) ? CRYPTO_AES : 0;
 #else
-    return CRYPTO_VECTORS;
+    return 0;
 #endif
 }
 
@@ -80,22 +77,17 @@ static int crypto_features(void) {
 static int crypto_features(void) {
     unsigned int a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) {
-        return CRYPTO_VECTORS;
+        return 0;
     }
 
     bool vectors = (c >> 9 & 1) && (c >> 19 & 1);   // SSSE3 and SSE4.1
-    int features = CRYPTO_VECTORS | (vectors && (c >> 25 & 1) && (c >> 1 & 1) ? CRYPTO_AES : 0);
+    int features = (vectors && (c >> 25 & 1) && (c >> 1 & 1) ? CRYPTO_AES : 0);
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
         b = c = 0;
     }
 
     features |= (b >> 8 & 1) && (b >> 19 & 1) ? CRYPTO_ADX : 0;   // BMI2 and ADX
-    bool wide = (processor_known() & PROCESSOR_AVX512) != 0;
-    if (processor_has_avx2()) {
-        features |= CRYPTO_AVX2;
-    }
-
-    return features | (wide ? CRYPTO_WIDE : 0);
+    return features;
 }
 
 // ---- Montgomery multiplication, by MULX, ADCX and ADOX -------------------------
@@ -249,19 +241,13 @@ __attribute__((target("bmi2,adx"))) static void montgomery_square_adx(uint64_t *
 
 // What the processor has kernels for, found once and kept. Two threads that
 // look at once find the same. SABLE_CRYPTO_PORTABLE=1 says it has none, so
-// that the tests can run the portable code where the kernels would;
-// SABLE_CRYPTO_NARROW=1 that it has no AVX-512, so that they can run AVX2's,
-// and SABLE_CRYPTO_NARROW=2 that ChaCha20 has no AVX2 either.
+// that the tests can run the portable code where the kernels would.
 static int crypto_available(void) {
     static int known;
     int features = __atomic_load_n(&known, __ATOMIC_RELAXED);
     if (features == 0) {
         const char *portable = getenv("SABLE_CRYPTO_PORTABLE");
-        const char *narrow = getenv("SABLE_CRYPTO_NARROW");
         features = CRYPTO_ASKED | (portable != NULL && strcmp(portable, "1") == 0 ? 0 : crypto_features());
-        if (narrow != NULL && (strcmp(narrow, "1") == 0 || strcmp(narrow, "2") == 0)) {
-            features &= ~(CRYPTO_WIDE | (narrow[0] == '2' ? CRYPTO_AVX2 : 0));
-        }
 
         __atomic_store_n(&known, features, __ATOMIC_RELAXED);
     }

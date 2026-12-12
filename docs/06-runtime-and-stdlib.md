@@ -5128,10 +5128,10 @@ portable loop where they were not done. Each follows `Platform.processorHas`
 and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
 `SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
 `runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
-of carries at once, which LLVM has no intrinsic for) and the choice of
-ChaCha20's and Poly1305's kernels: `SABLE_CRYPTO_PORTABLE=1` says the
-processor has none of those, `SABLE_CRYPTO_NARROW=1` that it has no AVX-512,
-and `SABLE_CRYPTO_NARROW=2` that ChaCha20 has no AVX2 either. Of the rest,
+of carries at once, which LLVM has no intrinsic for), which
+`SABLE_CRYPTO_PORTABLE=1` turns off. AES's by instructions, and the widths
+of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
+`Aes512` and no AVX-512). Of the rest,
 MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
 
 AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
@@ -5139,16 +5139,21 @@ instructions (above) where it has AES's and the carry-less product: eight
 registers side by side, of one block, or with VAES of two or four; GCM's
 GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or PMULL as they come out, eight
 registers' products added up before they are reduced. The runtime keeps
-AES-256 in counter mode for its own random generator alone. ChaCha20's and
-Poly1305's kernels (`runtime/ciphers.c`) are asked for whole messages
-(`crypto_cipher`), from one slice to another or in place: ChaCha20 by
-whatever vectors there are (SSE2, AVX2, AVX-512, NEON) in 4, 8 or 16
-blocks, Poly1305 in vectors of limbs of 26 bits, or for short messages in
-three words. `cipher_chacha.h` and `cipher_poly.h` are the loops, each
-included once for every width. The
-portable code is bitsliced AES of four blocks (`BitslicedAes`), GHASH by
-multiplications with room for their carries (`PortableGhash`), and Poly1305
-by limbs: no table is indexed by a secret anywhere.
+AES-256 in counter mode for its own random generator alone. ChaCha20 and
+Poly1305 are Sable's too, over `SIMD` alone (`ChaChaStream.sb`,
+`Poly1305.sb`), each message in one call of a `@vectorised` function, so
+that x86-64's builds for AVX2 and AVX-512 have registers of 32 and 64 bytes:
+ChaCha20 in vectors of words, a block a lane, 4 blocks at a time at the
+baseline (SSE2, WebAssembly, the interpreter), 8 on AArch64 and with AVX2,
+16 with AVX-512, each block's words then put together by zips to be mixed
+into the text a register at a time; Poly1305 in three limbs of 44 bits or
+so, multiplied in `U128`, and for 512 bytes or more, with AVX2, AVX-512 or
+NEON, in 4, 8 or 2 lanes of five limbs of 26 bits, the products of their
+low halves (`pmuludq`, `umull`). ChaCha20-Poly1305 makes Poly1305's key and
+the first 192 bytes of the stream in four blocks at once, as runtime C did.
+The portable code is bitsliced AES of four blocks (`BitslicedAes`), and
+GHASH by multiplications with room for their carries (`PortableGhash`): no
+table is indexed by a secret anywhere.
 
 - **State** — a hash's, an HMAC's, a key's — is raw memory of its own
   (`SecretMemory`), zeroed by its owner's deinit, where no copy of it is

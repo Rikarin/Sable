@@ -58,6 +58,54 @@ fn wrongStreamsAreSaid() {
     }
 }
 
+// Damaged elements, each refused, with nothing past the input read nor past
+// the output written (#852: the length of a literal in the input's last 1 to
+// 3 bytes was read four bytes at a time, past its end).
+@test(arguments: [
+    ("40f03f", "an element cut short"),
+    ("40f43f00", "an element cut short"),
+    ("40f83f0000", "an element cut short"),
+    ("40fc3f000000", "an element cut short"),
+    ("40f43f", "an element cut short"),
+    ("40f83f00", "an element cut short"),
+    ("40fc3f0000", "an element cut short"),
+    ("080c6162636401", "an element cut short"),
+    ("080c616263640e00", "an element cut short"),
+    ("080c616263640f000000", "an element cut short"),
+    ("080c616263640100", "a copy from before the data"),
+    ("080c616263640e0000", "a copy from before the data"),
+    ("080c616263640f00000000", "a copy from before the data"),
+    ("080c616263640105", "a copy from before the data"),
+    ("080c616263640f05000000", "a copy from before the data"),
+    ("080c616263640fffffffff", "a copy from before the data"),
+    ("060c616263640104", "more bytes than the length says"),
+    ("030c61626364", "more bytes than the length says"),
+])
+fn damagedElementsAreRefused(_ elements: String, _ problem: String) {
+    expectThrows(CompressionError.Corrupt(problem), elements) { _ = try Snappy.decompress(hex(elements)) }
+}
+
+/// The same among enough bytes for the decoder's quick path: 32 bytes, the
+/// element, and a literal of 16; and in a framed chunk, whose checksum is not
+/// reached.
+@test(arguments: [
+    ("34", "0100", "a copy from before the data"),
+    ("34", "2100", "a copy from before the data"),
+    ("34", "0e0000", "a copy from before the data"),
+    ("34", "0e2100", "a copy from before the data"),
+    ("7f", "f0ff", "an element cut short"),
+    ("7f", "f4ffff", "an element cut short"),
+    ("2f", "3e2000", "more bytes than the length says"),
+])
+fn damagedElementsAmongOthersAreRefused(_ length: String, _ element: String, _ problem: String) {
+    let error = CompressionError.Corrupt(problem)
+    let before = join(hex(length + "7c"), U8[>..](repeating: 0x61, count: 32))
+    let raw = join(join(before, hex(element)), join(hex("3c"), U8[>..](repeating: 0x62, count: 16)))
+    expectThrows(error, element) { _ = try Snappy.decompress(raw) }
+    let chunk = join(hex("ff060000734e6150705900"), [U8(4 + raw.count), 0, 0, 0, 0, 0, 0])
+    expectThrows(error, "\(element), framed") { _ = try Snappy.decompress(join(chunk, raw), framed: true) }
+}
+
 @test(arguments: [0, 1, 2, 3, 4, 5, 6, 7])
 fn rawStreamsRoundTrip(_ kind: Int) throws {
     for length in sampleLengths {
@@ -113,6 +161,9 @@ fn framesAreCheckedAndPassedOver() throws {
     expectThrows(CompressionError.Corrupt("a chunk of a length it cannot have")) { _ = try Snappy.decompress(hex("ff050000"), framed: true) }
     expectThrows(CompressionError.Truncated) { _ = try Snappy.decompress(framed[..<(framed.count - 1)], framed: true) }
     expectThrows(CompressionError.Truncated) { _ = try Snappy.decompress([], framed: true) }
+    // A literal whose length is the chunk's last byte.
+    let short = hex("ff060000734e61507059" + "00070000" + "00000000" + "40f03f")
+    expectThrows(CompressionError.Corrupt("an element cut short")) { _ = try Snappy.decompress(short, framed: true) }
 }
 
 @test(tags: ["slow"], timeout: .minutes(3))

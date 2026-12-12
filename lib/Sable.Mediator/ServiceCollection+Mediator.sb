@@ -1,10 +1,12 @@
 module Sable.Mediator
 
+import Sable.Concurrency
 import Sable.DependencyInjection
 
 // A handler is registered as itself, with its lifetime, under a key of its
 // own, and its request's type as a singleton that calls it (Handling.sb). A
-// behaviour is an 'any PipelineBehavior', as many as there are.
+// behaviour is an 'any PipelineBehavior' or an 'any StreamPipelineBehavior',
+// as many as there are.
 extension ServiceCollection {
     /// Registers the `Mediator`, one for each scope, which calls a
     /// notification's handlers as `publishing` says: MediatR's `AddMediatR`.
@@ -113,11 +115,11 @@ extension ServiceCollection {
     /// // Lets no empty echo through to its handler.
     /// struct Validating: PipelineBehavior, Injectable {
     ///     static fn make(_ services: ServiceScope) throws -> Validating { return Validating() }
-    ///     async fn handle<R: Request>(_ request: R, next: RequestNext) throws -> R.Response {
+    ///     async fn handle<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
     ///         if let echo = request as? Echo, echo.text.isEmpty {
     ///             throw Invalid.Empty
     ///         }
-    ///         return try await next.proceed(request)
+    ///         return try await next()
     ///     }
     /// }
     ///
@@ -139,5 +141,63 @@ extension ServiceCollection {
     /// made by the closure.
     public mutating fn addPipelineBehavior<B: PipelineBehavior>(_ type: B.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> B) {
         add(.of((any PipelineBehavior).self, lifetime, none) { scope in try make(scope) })
+    }
+
+    /// Registers a behaviour of the pipeline every stream request is sent
+    /// through, made from its own dependencies, inside those it has: the
+    /// first registered is outermost.
+    ///
+    /// ```sable
+    /// struct Letters: StreamRequest {
+    ///     alias Element = String
+    ///     let word: String
+    /// }
+    ///
+    /// struct Speller: StreamRequestHandler {
+    ///     alias Handled = Letters
+    ///     fn handle(_ request: Letters) -> AsyncThrowingStream<String, any Error> {
+    ///         let (stream, continuation) = AsyncThrowingStream<String, any Error>.make()
+    ///         for letter in request.word {
+    ///             continuation.yield("\(letter)")
+    ///         }
+    ///         continuation.finish()
+    ///         return stream
+    ///     }
+    /// }
+    ///
+    /// enum Invalid: Error {
+    ///     Empty
+    ///     fn description() -> String { return "empty" }
+    /// }
+    ///
+    /// // Asks for no stream of an empty word.
+    /// struct Validating: StreamPipelineBehavior, Injectable {
+    ///     static fn make(_ services: ServiceScope) throws -> Validating { return Validating() }
+    ///     fn handle<R: StreamRequest>(_ request: R, next: () throws -> AsyncThrowingStream<R.Element, any Error>) throws -> AsyncThrowingStream<R.Element, any Error> {
+    ///         if let letters = request as? Letters, letters.word.isEmpty {
+    ///             throw Invalid.Empty
+    ///         }
+    ///         return try next()
+    ///     }
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addStreamHandler(Speller.self) { _services in Speller() }
+    /// services.addStreamPipelineBehavior(Validating.self)
+    /// let provider = try! services.build()
+    /// provider.withScope { scope in
+    ///     let mediator = Mediator(scope)
+    ///     assert((try? mediator.stream(Letters { word: "hi" })) != none)
+    ///     assert((try? mediator.stream(Letters { word: "" })) == none)
+    /// }
+    /// ```
+    public mutating fn addStreamPipelineBehavior<B: StreamPipelineBehavior & Injectable>(_ type: B.Type, lifetime: ServiceLifetime = .Transient) {
+        add(.of((any StreamPipelineBehavior).self, type, lifetime))
+    }
+
+    /// Registers a behaviour of the pipeline every stream request is sent
+    /// through, made by the closure.
+    public mutating fn addStreamPipelineBehavior<B: StreamPipelineBehavior>(_ type: B.Type, lifetime: ServiceLifetime = .Transient, _ make: @escaping @Sendable (ServiceScope) throws -> B) {
+        add(.of((any StreamPipelineBehavior).self, lifetime, none) { scope in try make(scope) })
     }
 }

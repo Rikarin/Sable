@@ -1,6 +1,7 @@
 module NotificationTests
 
-// Notifications and their handlers, and stream requests (Sable.Mediator).
+// Notifications and their handlers, and stream requests and their
+// behaviours (Sable.Mediator).
 
 import Sable.Concurrency
 import Sable.DependencyInjection
@@ -171,4 +172,67 @@ fn aStreamRequestNothingHandlesIsAnError() async throws {
         }
         expect(error == .NoHandler(request: Countdown.self))
     }
+}
+
+@test
+fn streamBehavioursWrapTheHandlerTheFirstOutermost() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addStreamHandler(Counter.self)
+    services.addStreamPipelineBehavior(StreamTracing.self) { scope in StreamTracing("outer", trace: try scope.resolve(Trace.self)) }
+    services.addStreamPipelineBehavior(StreamTracing.self) { scope in StreamTracing("inner", trace: try scope.resolve(Trace.self)) }
+    let provider = try services.build()
+    let counted = try await provider.withAsyncScope { scope in
+        var seen: Int[>..] = []
+        for try await n in try scope.resolve(Mediator.self).stream(Countdown(from: 2)) {
+            seen.append(n)
+        }
+
+        return seen
+    }
+
+    expect(counted == [2, 1])
+    expect(trace.all == ["outer in MediatorSupport.Countdown", "inner in MediatorSupport.Countdown", "inner out", "outer out"])
+}
+
+@test
+fn aStreamBehaviourMayGiveAStreamOfItsOwn() async throws {
+    var services = services(Trace())
+    services.addStreamHandler(Counter.self)
+    services.addStreamPipelineBehavior(StreamCaching.self)
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        var cached: Int[>..] = []
+        for try await n in try mediator.stream(Countdown(from: 0)) {
+            cached.append(n)
+        }
+
+        var counted: Int[>..] = []
+        for try await n in try mediator.stream(Countdown(from: 1)) {
+            counted.append(n)
+        }
+
+        expect(cached == [42])
+        expect(counted == [1])
+    }
+}
+
+@test
+fn aStreamBehaviourSeesWhatTheOneInsideItThrows() async throws {
+    let trace = Trace()
+    var services = services(trace)
+    services.addStreamHandler(Counter.self)
+    services.addStreamPipelineBehavior(StreamTracing.self) { scope in StreamTracing("t", trace: try scope.resolve(Trace.self)) }
+    services.addStreamPipelineBehavior(StreamRefusing.self) { _scope in StreamRefusing() }
+    let provider = try services.build()
+    try await provider.withAsyncScope { scope in
+        let mediator = try scope.resolve(Mediator.self)
+        let error = expectThrows(Refused.self) {
+            _ = try mediator.stream(Countdown(from: -6))
+        }
+        expect(error == .Once)
+    }
+
+    expect(trace.all == ["t in MediatorSupport.Countdown", "t caught once"])
 }

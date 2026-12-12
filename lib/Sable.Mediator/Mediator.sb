@@ -62,18 +62,21 @@ public final class Mediator {
     }
 
     // The request, given to the behaviours and then to its handler: apart
-    // from 'send', so that what the closure captures is put in a box only
-    // where there are behaviours.
+    // from 'send', so that what the closures capture is put in a box only
+    // where there are behaviours. Each behaviour but the outermost is a
+    // closure over the rest of the pipeline, made inside out; the outermost
+    // is called with them.
     static async fn through<R: Request>(_ behaviors: (any PipelineBehavior)[>..], _ handling: RequestHandling<R>, _ scope: ServiceScope, _ request: R) throws -> R.Response {
-        let next = RequestNext(behaviors, { given in
-            guard let same = given as? R else {
-                throw MediatorError.WrongRequest(sent: R.self, handedOn: type(of: given))
-            }
+        var next: async () throws -> R.Response = { try await handling.call(scope, request) }
+        var i = behaviors.count - 1
+        while i > 0 {
+            let behavior = behaviors[i]
+            let inner = next
+            next = { try await behavior.handle(request, next: inner) }
+            i -= 1
+        }
 
-            return try await handling.call(scope, same)
-        })
-
-        return try await next.proceed(request)
+        return try await behaviors[0].handle(request, next: next)
     }
 
     /// Tells every handler of the notification, as `publishing` says. With
@@ -127,14 +130,37 @@ public final class Mediator {
         }
     }
 
-    /// The stream the request's handler gives. With no handler registered
-    /// it is MediatorError.NoHandler.
+    /// The stream the request's handler gives, through the stream
+    /// pipeline's behaviours. With no handler registered it is
+    /// MediatorError.NoHandler.
     public fn stream<R: StreamRequest>(_ request: R) throws -> AsyncThrowingStream<R.Element, any Error> {
         guard let handling = try scope.find(StreamHandling<R>.self) else {
             throw MediatorError.NoHandler(request: R.self)
         }
 
-        return try handling.call(scope, request)
+        let behaviors = try scope.resolveAll((any StreamPipelineBehavior).self)
+        if behaviors.isEmpty {
+            return try handling.call(scope, request)
+        }
+
+        return try Mediator.streamThrough(behaviors, handling, scope, request)
+    }
+
+    // The stream request, given to the behaviours and then to its handler,
+    // as 'through' gives a request.
+    static fn streamThrough<R: StreamRequest>(
+        _ behaviors: (any StreamPipelineBehavior)[>..], _ handling: StreamHandling<R>, _ scope: ServiceScope, _ request: R
+    ) throws -> AsyncThrowingStream<R.Element, any Error> {
+        var next: () throws -> AsyncThrowingStream<R.Element, any Error> = { try handling.call(scope, request) }
+        var i = behaviors.count - 1
+        while i > 0 {
+            let behavior = behaviors[i]
+            let inner = next
+            next = { try behavior.handle(request, next: inner) }
+            i -= 1
+        }
+
+        return try behaviors[0].handle(request, next: next)
     }
 }
 

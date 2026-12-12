@@ -181,7 +181,9 @@ extension Binder {
     /// not be bound to it whatever is in it: an array literal where a
     /// struct, a class, a union or a builtin type as String is wanted, a
     /// dictionary literal where a value that is no dictionary is, a leading
-    /// dot where an array is, or where the type has no member of its name.
+    /// dot where an array is, or where the type has no member of its name;
+    /// or an array or dictionary literal, a conditional or a closure's one
+    /// value with such a part where its part of the type is wanted.
     /// 'on([.Interrupt, .Quit])' means the 'on' that takes an array, and
     /// 'on(.Interrupt)' the other; '.decimal' is of the one whose type has
     /// a 'decimal'.
@@ -214,7 +216,19 @@ extension Binder {
         }
 
         let node = argument.node
-        if ArrayExpressionSyntax.cast(node) != none {
+        if let array = ArrayExpressionSyntax.cast(node) {
+            // Where an array is wanted, an element its element type cannot
+            // be: '[.A(7)]' for a 'P[>..]' where P has no 'A' (#866).
+            if let arrayType = type as? ArrayTypeSymbol {
+                for element in array.elements {
+                    if isMisshapen(element, arrayType.elementType) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+
             guard let named = type as? NamedTypeSymbol else {
                 return false
             }
@@ -222,7 +236,7 @@ extension Binder {
             return !named.isFlags && Binder.isValueKind(named.typeKind)
         }
 
-        if DictionaryExpressionSyntax.cast(node) != none {
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
             if (type as? ArrayTypeSymbol) != none || (type as? FunctionTypeSymbol) != none || (type as? TupleTypeSymbol) != none {
                 return true
             }
@@ -231,7 +245,24 @@ extension Binder {
                 return false
             }
 
+            // A key or a value its type cannot be: '["a": .A(1)]' for a
+            // '[String: P]'.
+            if core.isDictionary(named) && named.typeArguments.count == 2 {
+                for entry in dictionary.entries {
+                    if isMisshapen(entry.key, named.typeArguments[0]) || isMisshapen(entry.value, named.typeArguments[1]) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+
             return Binder.isValueKind(named.typeKind) && !core.isDictionary(named)
+        }
+
+        // 'c ? .A : .B': either branch that the type cannot be.
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return isMisshapen(conditional.whenTrue, wanted) || isMisshapen(conditional.whenFalse, wanted)
         }
 
         if let member = ImplicitMemberAccessExpressionSyntax.cast(node) {
@@ -250,17 +281,43 @@ extension Binder {
             }
 
             return closure.signature.parameters.count != function.parameterTypes.count
+                || isMisshapen(ExpressionSyntax.cast(closure.body), function.returnType)
         }
 
-        if let brace = BraceClosureExpressionSyntax.cast(node), let header = brace.header {
+        // A closure whose one line is a value its result type cannot be,
+        // '{ .A(1) }' for a '() -> P' where P has no 'A', is for another.
+        if let brace = BraceClosureExpressionSyntax.cast(node) {
             guard let function = type as? FunctionTypeSymbol else {
                 return false
             }
 
-            return header.parameters.count != function.parameterTypes.count
+            if let header = brace.header, header.parameters.count != function.parameterTypes.count {
+                return true
+            }
+
+            return isMisshapen(Binder.soleValue(brace), function.returnType)
         }
 
         return false
+    }
+
+    /// The value a brace closure of one line gives: 'x' of '{ x }' or
+    /// '{ return x }'; none for any other.
+    static fn soleValue(_ brace: BraceClosureExpressionSyntax) -> ExpressionSyntax? {
+        if brace.statements.count != 1 {
+            return none
+        }
+
+        let line = brace.statements[0]
+        if let statement = ExpressionStatementSyntax.cast(line.node) {
+            return statement.expression
+        }
+
+        if let statement = ReturnStatementSyntax.cast(line.node) {
+            return statement.expression
+        }
+
+        return none
     }
 
     fn lacksMember(_ member: ImplicitMemberAccessExpressionSyntax, _ type: TypeSymbol?) -> Bool {

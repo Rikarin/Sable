@@ -127,6 +127,14 @@ what the sources are now: `TestContext.executable("name")` is its path (none
 for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
 
+A package with no library and no `tests/` or `benches/` files (one of
+executables alone) has nothing to test: `sable test` says so, naming the
+package and its directory, and exits 0, as `cargo test` and `dotnet test`
+do with no tests (#915); only `--harness-out`, which asks for a harness
+there is none of, fails then. A library with no tests, `--doc` with no doc
+examples, and a filter that matches no test run a harness of none and
+pass as well: `test result: ok. 0 passed`.
+
 `sable test` runs tests in processes of their own, as many at once as there
 are processors (`-j`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's
@@ -799,7 +807,7 @@ instead:
   `--bin` names.
 - `sable test` tests every member in turn, each with its own harness, and
   ends with a line per member: what passed and failed, or that it has
-  nothing to test (no library and no `tests/`). It exits 1 if any member's
+  nothing to test (no library and no `tests/`), which is no failure. It exits 1 if any member's
   tests failed. `--doc` runs each member's own doc examples, not its
   dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
   writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`

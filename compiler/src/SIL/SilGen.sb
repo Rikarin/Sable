@@ -997,18 +997,22 @@ public final class SilGen {
         return model.getMemberModel(found)
     }
 
-    /// A method of a class or an actor, or of an extension of one: its
-    /// vtable is built from the methods lowered by then, so these are never
-    /// left for later.
-    static fn dispatchesFrom(_ function: FunctionSymbol) -> Bool {
+    /// A method of a class whose vtable has slots — one with a superclass,
+    /// or one something inherits from (isInherited) — or of an actor, or of
+    /// an extension of one: the vtable is built from the methods lowered by
+    /// then, so these are never left for later. A class with neither has
+    /// no slots (buildVTable): its methods are called directly, and are
+    /// lowered when something reaches them, as a struct's are (#934).
+    fn dispatchesFrom(_ function: FunctionSymbol) -> Bool {
         var at = function.containingSymbol
         while let symbol = at {
+            var type = symbol as? NamedTypeSymbol
             if let extended = symbol as? ExtensionSymbol {
-                return extended.extendedType.typeKind == .Class || extended.extendedType.typeKind == .Actor
+                type = extended.extendedType
             }
 
-            if let type = symbol as? NamedTypeSymbol {
-                return type.typeKind == .Class || type.typeKind == .Actor
+            if let found = type {
+                return found.typeKind == .Actor || found.typeKind == .Class && (SilGen.superclassOf(found) != none || isInherited(found))
             }
 
             at = symbol.containingSymbol
@@ -1025,13 +1029,37 @@ public final class SilGen {
     fn lowerReached() {
         lowerCallables()
         lowerPendingInstances()
+        let half = SilGen.initializerName("")
         while !deferred.isEmpty {
             var reached: String[>..] = []
             for function in silModule.functions {
                 for block in function.blocks {
                     for instruction in block.instructions {
-                        if let reference = instruction as? FunctionRefInst, deferred[reference.function] != none {
-                            reached.append(reference.function)
+                        // An object of a class whose methods wait to be
+                        // reached (dispatchesFrom) made: its deinit, which
+                        // names the type only once it is lowered.
+                        if let allocation = instruction as? AllocRefInst {
+                            if allocation.classType.deinitFunction == none, let symbol = classes[allocation.classType],
+                                let declared = SilGen.deinitOf(symbol.originalDefinition), let name = names[declared], deferred[name] != none {
+                                reached.append(name)
+                            }
+
+                            continue
+                        }
+
+                        guard let reference = instruction as? FunctionRefInst else {
+                            continue
+                        }
+
+                        // A class's initialiser's second half ('self.init',
+                        // 'super.init'): lowered with the initialiser.
+                        var name = reference.function
+                        if deferred[name] == none && name.hasSuffix(half) {
+                            name = name.slice(from: 0, to: name.count - half.count)
+                        }
+
+                        if deferred[name] != none {
+                            reached.append(name)
                         }
                     }
                 }
@@ -1548,7 +1576,7 @@ public final class SilGen {
             // syntax is only where a failure of its signature, which a
             // library found to check has none of, would be reported).
             let isEntry = entry.map({ $0 === symbol }) ?? false
-            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !SilGen.dispatchesFrom(symbol)
+            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !dispatchesFrom(symbol)
             let syntax = later ? source.syntaxOr(compilation.syntaxTrees[0].root) : source.syntax
 
             guard let type = signatureOf(symbol, syntax, .empty) else {

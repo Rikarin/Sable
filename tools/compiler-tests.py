@@ -308,6 +308,22 @@ def units(cases):
     return found
 
 
+def writable(function, name, _):
+    """rmtree's onerror: a repository's objects are read-only on Windows,
+    and removed once they are made writable."""
+    os.chmod(name, 0o700)
+    function(name)
+
+
+def remove_tree(directory):
+    """A case's directory removed whole, its repositories' read-only objects
+    too (#935): what cannot be removed even so is left."""
+    try:
+        shutil.rmtree(directory, onerror=writable)
+    except OSError:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
@@ -467,7 +483,7 @@ def run_unit(unit, sable, keep):
         if keep:
             print(f"kept {first.id}: {directory}", file=sys.stderr)
         else:
-            shutil.rmtree(directory, ignore_errors=True)
+            remove_tree(directory)
 
 
 def cleaned(data, directory):
@@ -645,9 +661,6 @@ def run_steps(case, sable, directory):
                 target = path(rest)
                 if os.path.isdir(target):
                     # A repository's objects are read-only on Windows.
-                    def writable(function, name, _):
-                        os.chmod(name, 0o700)
-                        function(name)
                     shutil.rmtree(target, onerror=writable)
                 else:
                     os.remove(target)
@@ -1983,7 +1996,7 @@ def check_same_tree(out, err, status, source, c):
             dumps.append(again(c.sable, ["dump", "tree", name], directory, c.env, None))
         return same_tree(*dumps)
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        remove_tree(directory)
 
 
 def same_tree(before, after):

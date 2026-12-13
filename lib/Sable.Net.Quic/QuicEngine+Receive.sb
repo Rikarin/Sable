@@ -35,7 +35,7 @@ extension QuicEngine {
                 return
             }
 
-            if !header.isLong || header.kind == QuicPacketHeader.retry || header.kind == QuicPacketHeader.versionNegotiation || header.version != 1 {
+            if !header.isLong || header.kind == QuicPacketHeader.retry || header.kind == QuicPacketHeader.versionNegotiation || !QuicVersion(header.version).isSupported {
                 break
             }
 
@@ -99,16 +99,29 @@ extension QuicEngine {
             return false
         }
 
-        if header.version != 1 {
+        // A client's 0-RTT packet, taken while a server has the keys of
+        // early data it accepted (RFC 9001 §4.6), in the application's
+        // space; dropped otherwise. It is of the client's first version.
+        let early = header.kind == QuicPacketHeader.zeroRtt
+        if early && (isClient || earlyKeys == none || header.version != firstVersion.number) {
             return false
         }
 
-        // A client's 0-RTT packet, taken while a server has the keys of
-        // early data it accepted (RFC 9001 §4.6), in the application's
-        // space; dropped otherwise.
-        let early = header.kind == QuicPacketHeader.zeroRtt
-        if early && (isClient || earlyKeys == none) {
-            return false
+        // A long header of another version than the connection's: the
+        // server's first Initial of the version it chose, which the client
+        // moves to (RFC 9368 §2.3), or the client's Initial of its first
+        // version, which a server that chose another still takes.
+        var firstInitial = false
+        var movingTo: QuicVersion? = none
+        if header.isLong && !early && header.version != version.number {
+            let other = QuicVersion(header.version)
+            if isClient && !hasHeardFromServer && header.kind == QuicPacketHeader.initial && versions.contains(other) {
+                movingTo = other
+            } else if !isClient && header.version == firstVersion.number && header.kind == QuicPacketHeader.initial && firstInitialReadKeys != none {
+                firstInitial = true
+            } else {
+                return false
+            }
         }
 
         if header.kind == QuicPacketHeader.retry {
@@ -125,7 +138,12 @@ extension QuicEngine {
             return false
         }
 
-        guard let keys = early ? earlyKeys : spaces[space].readKeys else {
+        var chosen = early ? earlyKeys : firstInitial ? firstInitialReadKeys : spaces[space].readKeys
+        if let other = movingTo {
+            chosen = .initial(connectionId: retrySource ?? originalDestination, client: false, version: other)
+        }
+
+        guard let keys = chosen else {
             return false
         }
 
@@ -165,6 +183,10 @@ extension QuicEngine {
 
         if !isOpen {
             return false
+        }
+
+        if let other = movingTo {
+            moveToVersion(other)
         }
 
         let payload = opened
@@ -322,20 +344,119 @@ extension QuicEngine {
             return
         }
 
-        var versions: Int[>..] = []
+        var offered: QuicVersion[>..] = []
         var at = header.numberAt
         while at + 4 <= datagram.count {
-            versions.append(Int(datagram[at]) << 24 | Int(datagram[at + 1]) << 16 | Int(datagram[at + 2]) << 8 | Int(datagram[at + 3]))
+            offered.append(QuicVersion(Int(datagram[at]) << 24 | Int(datagram[at + 1]) << 16 | Int(datagram[at + 2]) << 8 | Int(datagram[at + 3])))
             at += 4
         }
 
-        // One that lists the version offered is ignored (RFC 9000 §6.2).
-        if versions.contains(1) {
+        // One that lists the version of the client's Initial is ignored
+        // (RFC 9000 §6.2).
+        if offered.contains(firstVersion) {
             return
         }
 
-        error = .VersionNegotiation(versions)
+        error = .VersionNegotiation(offered)
         phase = .Closed
+    }
+
+    /// The client moves to the version the server answered in (RFC 9368
+    /// §2.3): its Initial keys are made again under that version's salt,
+    /// and what it sends from now on is of it.
+    mutating fn moveToVersion(_ other: QuicVersion) {
+        version = other
+        let id = retrySource ?? originalDestination
+        spaces[0].readKeys = .initial(connectionId: id, client: false, version: other)
+        spaces[0].writeKeys = .initial(connectionId: id, client: true, version: other)
+    }
+
+    /// The server's version chosen, once the client's ClientHello has come
+    /// whole (RFC 9368 §2.3): the first of this end's that the client's
+    /// version_information offers, if it sent one. The client's own Chosen
+    /// Version must be its packets'. A version other than the client's
+    /// first makes the Initial keys again, the first's kept to read the
+    /// client's Initial packets of it, and the TLS connection again, its
+    /// transport parameters saying the version chosen.
+    mutating fn chooseVersion(_ hello: U8[:]) throws(QuicError) {
+        versionChosen = true
+        guard let bytes = QuicEngine.transportParameters(ofClientHello: hello), let offered = try? QuicTransportParameters.parse(bytes, fromServer: false), let chosen = offered.chosenVersion else {
+            return
+        }
+
+        if chosen != firstVersion {
+            throw .Transport(.versionNegotiationError, reason: "the client's Chosen Version is not its Initial's", byPeer: false)
+        }
+
+        var choice = firstVersion
+        for each in versions {
+            if offered.availableVersions.contains(each) || each == firstVersion {
+                choice = each
+                break
+            }
+        }
+
+        if choice == firstVersion {
+            return
+        }
+
+        let id = originalDestinationAlias!
+        firstInitialReadKeys = spaces[0].readKeys
+        version = choice
+        spaces[0].readKeys = .initial(connectionId: id, client: true, version: choice)
+        spaces[0].writeKeys = .initial(connectionId: id, client: false, version: choice)
+        var parameters = localParameters!
+        parameters.chosenVersion = choice
+        tls = .Server(TlsServerConnection(options: serverTls!, quicTransportParameters: parameters.encoded(), earlyDataContext: QuicEngine.earlyDataContext(parameters)))
+    }
+
+    /// The bytes of quic_transport_parameters in a ClientHello message
+    /// (RFC 8446 §4.1.2, RFC 9001 §8.2), if it has them.
+    static fn transportParameters(ofClientHello hello: U8[:]) -> U8[:]? {
+        // Its type and length, the legacy version and the random.
+        var at = 4 + 2 + 32
+        if hello.count < at + 1 || hello[0] != 1 {
+            return none
+        }
+
+        // The session id, the cipher suites, the compression methods.
+        at += 1 + Int(hello[at])
+        if hello.count < at + 2 {
+            return none
+        }
+
+        at += 2 + (Int(hello[at]) << 8 | Int(hello[at + 1]))
+        if hello.count < at + 1 {
+            return none
+        }
+
+        at += 1 + Int(hello[at])
+        if hello.count < at + 2 {
+            return none
+        }
+
+        let end = at + 2 + (Int(hello[at]) << 8 | Int(hello[at + 1]))
+        at += 2
+        if end > hello.count {
+            return none
+        }
+
+        while at + 4 <= end {
+            let type = Int(hello[at]) << 8 | Int(hello[at + 1])
+            let length = Int(hello[at + 2]) << 8 | Int(hello[at + 3])
+            at += 4
+            if at + length > end {
+                return none
+            }
+
+            if type == 0x39 {
+                return hello[at..<at + length]
+            }
+
+            at += length
+        }
+
+        return none
     }
 
     /// A Retry (RFC 9000 §17.2.5): its tag checked, the client's Initial
@@ -347,7 +468,7 @@ extension QuicEngine {
         }
 
         let tagAt = header.end - 16
-        let wanted = retryIntegrityTag(originalConnectionId: originalDestination, retry: datagram[start..<tagAt])
+        let wanted = retryIntegrityTag(originalConnectionId: originalDestination, retry: datagram[start..<tagAt], version: version)
         if !sameBytes(wanted, datagram[tagAt..<header.end]) || header.source.isEmpty {
             return
         }
@@ -355,8 +476,8 @@ extension QuicEngine {
         retrySource = header.source.toArray()
         initialToken = datagram[header.numberAt..<tagAt].toArray()
         peerIds[0].id = header.source.toArray()
-        spaces[0].readKeys = .initial(connectionId: header.source, client: false)
-        spaces[0].writeKeys = .initial(connectionId: header.source, client: true)
+        spaces[0].readKeys = .initial(connectionId: header.source, client: false, version: version)
+        spaces[0].writeKeys = .initial(connectionId: header.source, client: true, version: version)
         // Everything sent in Initial packets is sent again.
         var space = spaces[0]
         for packet in space.inFlight {
@@ -484,6 +605,10 @@ extension QuicEngine {
 
     /// CRYPTO data of a space, given to TLS in order.
     mutating fn receiveCrypto(_ space: Int, _ offset: Int, _ data: U8[:], _ now: Instant) throws(QuicError) {
+        if space == 0 {
+            helloStarted = true
+        }
+
         // Taken out, so that it is not copied to change it.
         var buffer = spaces[space].cryptoIn
         spaces[space].cryptoIn = QuicReceiveBuffer()
@@ -492,10 +617,28 @@ extension QuicEngine {
         }
 
         try buffer.insert(offset: offset, data, fin: false)
-        let ready = buffer.read(upTo: .max)
+        var ready = buffer.read(upTo: .max)
         spaces[space].cryptoIn = buffer
         if ready.isEmpty {
             return
+        }
+
+        if !versionChosen && space == 0 {
+            // The ClientHello is held till it is whole, and the version
+            // chosen of it, before TLS reads it.
+            helloBytes.append(contentsOf: ready)
+            if helloBytes.count > 65536 {
+                throw .Transport(.cryptoBufferExceeded, reason: "a ClientHello of more than 64 KiB", byPeer: false)
+            }
+
+            // What is not a ClientHello goes to TLS at once, to fail there.
+            if helloBytes[0] == 1 && (helloBytes.count < 4 || helloBytes.count < 4 + (Int(helloBytes[1]) << 16 | Int(helloBytes[2]) << 8 | Int(helloBytes[3]))) {
+                return
+            }
+
+            ready = helloBytes
+            helloBytes = []
+            try chooseVersion(ready)
         }
 
         let level = space == 0 ? .Initial : space == 1 ? .Handshake : TlsEncryptionLevel.Application
@@ -519,7 +662,7 @@ extension QuicEngine {
 
         for secret in tls.takeSecrets() {
             if secret.level == .EarlyData {
-                earlyKeys = QuicPacketKeys(tls.earlyDataCipherSuite!, secret: secret.secret)
+                earlyKeys = QuicPacketKeys(tls.earlyDataCipherSuite!, secret: secret.secret, version: firstVersion)
                 if isClient {
                     earlyState = .Offered
                     if let bytes = tls.earlyTransportParameters {
@@ -533,7 +676,7 @@ extension QuicEngine {
             }
 
             let space = secret.level == .Handshake ? 1 : 2
-            let keys = QuicPacketKeys(tls.cipherSuite!, secret: secret.secret)
+            let keys = QuicPacketKeys(tls.cipherSuite!, secret: secret.secret, version: version)
             if secret.isOwn {
                 spaces[space].writeKeys = keys
             } else {
@@ -580,6 +723,12 @@ extension QuicEngine {
 
             if !QuicEngine.same(parameters.retrySourceConnectionId, retrySource) {
                 throw QuicTransportParameters.error("retry_source_connection_id is not the Retry's")
+            }
+
+            // The server's Chosen Version is the version its packets are
+            // of; with none, they are of the client's first (RFC 9368 §4).
+            if (parameters.chosenVersion ?? firstVersion) != version {
+                throw .Transport(.versionNegotiationError, reason: "the server's Chosen Version is not its packets'", byPeer: false)
             }
 
             peerIds[0].token = parameters.statelessResetToken

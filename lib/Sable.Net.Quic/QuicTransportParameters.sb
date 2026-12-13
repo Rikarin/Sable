@@ -69,6 +69,16 @@ public struct QuicTransportParameters: Sendable {
     /// The largest DATAGRAM frame this end takes (RFC 9221); none for none.
     public var maxDatagramFrameSize: Int? = none
 
+    /// The version this end's packets are of, of version_information (RFC
+    /// 9368 §3): the client's first Initial's, or the one the server chose.
+    /// None if the parameter is not sent.
+    public var chosenVersion: QuicVersion? = none
+
+    /// The versions this end speaks, as version_information lists them: a
+    /// client's it offers the server to choose of, a server's in its order
+    /// of preference.
+    public var availableVersions: QuicVersion[>..] = []
+
     public init() { }
 
     /// The parameters as quic_transport_parameters carries them.
@@ -118,6 +128,15 @@ public struct QuicTransportParameters: Sendable {
 
         if let id = retrySourceConnectionId {
             QuicTransportParameters.append(&bytes, 0x10, id)
+        }
+
+        if let chosen = chosenVersion {
+            appendVarint(&bytes, 0x11)
+            appendVarint(&bytes, 4 + 4 * availableVersions.count)
+            chosen.append(to: &bytes)
+            for version in availableVersions {
+                version.append(to: &bytes)
+            }
         }
 
         if let size = maxDatagramFrameSize {
@@ -236,6 +255,28 @@ public struct QuicTransportParameters: Sendable {
                     }
                     case 0x10 => {
                         parameters.retrySourceConnectionId = try QuicTransportParameters.connectionId(value)
+                    }
+                    case 0x11 => {
+                        // Chosen Version, then Available Versions, four
+                        // bytes each, none of them 0 (RFC 9368 §4).
+                        if value.isEmpty || value.count % 4 != 0 {
+                            throw QuicTransportParameters.error("a version_information of \(value.count) bytes")
+                        }
+
+                        var versions: QuicVersion[>..] = []
+                        var at = 0
+                        while at < value.count {
+                            let number = Int(value[at]) << 24 | Int(value[at + 1]) << 16 | Int(value[at + 2]) << 8 | Int(value[at + 3])
+                            if number == 0 {
+                                throw QuicTransportParameters.error("a version_information of version 0")
+                            }
+
+                            versions.append(QuicVersion(number))
+                            at += 4
+                        }
+
+                        parameters.chosenVersion = versions.remove(at: 0)
+                        parameters.availableVersions = versions
                     }
                     case 0x20 => {
                         parameters.maxDatagramFrameSize = try QuicTransportParameters.number(value)

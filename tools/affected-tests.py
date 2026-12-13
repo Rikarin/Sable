@@ -113,9 +113,9 @@ RUNTIME_MODULES = {
     "topology": ["Sable.Concurrency"],
     "crypto": ["Sable.Crypto"], "ciphers": ["Sable.Crypto"], "cipher": ["Sable.Crypto"],
     "trust": ["Sable.Crypto.X509"],
-    "checksums": ["Sable.IO.Hashing"],
+    "processor": ["Sable.Core", "Sable.IO.Hashing", "Sable.Crypto"],
     "codecs": ["Sable.IO.Compression"],
-    "vectors": ["Sable.Math.Tensors", "Sable.Core"], "dlpack": ["Sable.Math.Tensors"],
+    "dlpack": ["Sable.Math.Tensors"],
     "validation": ["Sable.Text", "Sable.Core"],
 }
 

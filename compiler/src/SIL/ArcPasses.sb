@@ -1538,7 +1538,7 @@ public final class ForwardCopies: SilPass {
         }
 
         if let builtin = instruction as? BuiltinInst {
-            return Simplify.pure(builtin.name) || builtin.name == "array_get_borrowed"
+            return Simplify.pure(builtin) || builtin.name == "array_get_borrowed"
         }
 
         return false
@@ -1945,8 +1945,13 @@ public final class ForwardCopies: SilPass {
             return false
         }
 
+        // A field's first store into an object just made (InitFields)
+        // consumes as a call does: an initialiser inlined after its
+        // 'alloc_ref', 'GreenNode(..., offsets: offsets)' (#881), unless a
+        // borrow of the slot may still be open there.
         let call = users[0]
-        if !(call is ApplyInst || call is TryApplyInst) || !Uses.consumes(call, load) || !(ForwardCopies.holdsNoObject(load.type) || ForwardCopies.movesUnseen(function, load.type)) {
+        let consumer = call is ApplyInst || call is TryApplyInst ? Uses.consumes(call, load) : ForwardCopies.initialisesFresh(call, load) && !ForwardCopies.borrowedAcross(function, block, index, slot, uses)
+        if !consumer || !(ForwardCopies.holdsNoObject(load.type) || ForwardCopies.movesUnseen(function, load.type)) {
             return false
         }
 
@@ -2221,6 +2226,45 @@ public final class ForwardCopies: SilPass {
         }
 
         return false
+    }
+
+    // Whether a borrow of the slot may be open at the load: one made in
+    // another block, or before the load in its block and ended after it.
+    // A take there would write what the borrow reads.
+    static fn borrowedAcross(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ slot: AllocStackInst, _ uses: Uses) -> Bool {
+        for other in function.blocks {
+            for (j, instruction) in other.instructions.enumerated() {
+                guard let borrow = instruction as? LoadBorrowInst, let under = ForwardCopies.slotUnder(borrow.address), under === slot else {
+                    continue
+                }
+
+                if !(other === block) {
+                    return true
+                }
+
+                if j > index {
+                    continue
+                }
+
+                for user in uses.of(borrow) {
+                    if user is EndBorrowInst && (!SilEdit.same(user.block, block) || SilEdit.indexOf(block.instructions, user) > index) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Whether the instruction stores the value as the first of a field of
+    // an object just made, which then holds it.
+    static fn initialisesFresh(_ instruction: SilInstruction, _ value: SilValue) -> Bool {
+        guard let store = instruction as? StoreInst else {
+            return false
+        }
+
+        return store.intoFresh && store.kind == .Init && store.value === value
     }
 
     static fn tryOutlivingCopy(_ function: SilFunction, _ block: SilBlock, _ index: Int, _ copy: CopyValueInst, _ uses: Uses) -> Bool {

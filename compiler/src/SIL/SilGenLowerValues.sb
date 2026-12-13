@@ -648,12 +648,14 @@ extension FunctionLowering {
     }
 
     /// Expressions gathered into a new array: what a variadic parameter
-    /// receives.
-    fn gather(_ type: SilType, _ elements: BoundExpression[>..]) -> SilValue? {
+    /// receives. Each a struct with closures of type parameters here, for
+    /// a callee's variadic type parameter, has them converted to its types'
+    /// convention, which the callee holds them in ('reconvening', #894).
+    fn gather(_ type: SilType, _ elements: BoundExpression[>..], reconvening: TypeSymbol? = none) -> SilValue? {
         // A variadic parameter is a slice: the arguments, gathered into an
         // array, are the whole of it.
         if let slice = type as? SliceType {
-            guard let gathered = gather(ArrayType(slice.element), elements) else {
+            guard let gathered = gather(ArrayType(slice.element), elements, reconvening: reconvening) else {
                 return none
             }
 
@@ -672,8 +674,19 @@ extension FunctionLowering {
         let slot = newSlot(arrayType)
         _ = emit(StoreInst(empty, slot, .Assign))
         for element in elements {
-            guard let value = expression(element) else {
+            guard let made = expression(element) else {
                 return none
+            }
+
+            var value = made
+            if let converted = reconvening {
+                let held = newSlot(value.type)
+                _ = emit(StoreInst(owned(value), held, .Init))
+                if !reconveneHere(held, converted, none, toKnown: true) {
+                    return none
+                }
+
+                value = emit(LoadInst(held, .Take))
             }
 
             _ = emit(BuiltinInst("array_append", .unit, [slot, value]))
@@ -750,13 +763,24 @@ extension FunctionLowering {
     }
 
     /// A protocol's subscript, used on a T that stands for a known type now:
-    /// that type's own. Any other subscript is itself.
+    /// that type's own, a named type's or an Optional's. Any other
+    /// subscript is itself.
     ///
     /// Only a requirement has a witness: a subscript a protocol's extension
-    /// gives, by a FromEnd or a range, is its own getter.
+    /// gives, by a FromEnd or a range, is its own getter. An array's is the
+    /// one an array extension gives that meets it ('subscript(key:)'); its
+    /// elements are its own indexing (asArrayIndexing).
     fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ receiver: BoundExpression) -> FunctionSymbol {
-        if let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !(subscriptFunction.containingSymbol is ExtensionSymbol),
-            let concrete = sub(receiver.type) as? NamedTypeSymbol, let own = SilGen.implementation(concrete, subscriptFunction), own.functionKind == .Subscript {
+        guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !(subscriptFunction.containingSymbol is ExtensionSymbol) else {
+            return subscriptFunction
+        }
+
+        let known = sub(receiver.type)
+        if let array = known as? ArrayTypeSymbol {
+            return generator.arraySubscript(array, subscriptFunction) ?? subscriptFunction
+        }
+
+        if let concrete = nominal(known), let own = SilGen.implementation(concrete, subscriptFunction), own.functionKind == .Subscript {
             return own
         }
 
@@ -764,10 +788,20 @@ extension FunctionLowering {
     }
 
     /// A protocol's property, used on a T that stands for a known type now:
-    /// that type's own field. None for any other property.
+    /// that type's own field — a named type's, an Optional's, or the one an
+    /// array extension gives arrays or slices of its kind (#882). None for
+    /// any other property.
     fn propertyWitness(_ property: FieldSymbol, _ receiver: BoundExpression) -> FieldSymbol? {
-        guard !property.isStatic, let owner = property.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol,
-            let concrete = sub(receiver.type) as? NamedTypeSymbol, concrete.typeKind != .Protocol else {
+        guard !property.isStatic, let owner = property.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol else {
+            return none
+        }
+
+        let known = sub(receiver.type)
+        if let array = known as? ArrayTypeSymbol {
+            return generator.arrayProperty(array, property.name)
+        }
+
+        guard let concrete = nominal(known), concrete.typeKind != .Protocol else {
             return none
         }
 
@@ -778,10 +812,13 @@ extension FunctionLowering {
     /// own indexing, which needs no subscript.
     ///
     /// A subscript a protocol's extension gives, by a FromEnd or a range, is
-    /// a getter like any other, called with Self the array.
+    /// a getter like any other, called with Self the array; so is one an
+    /// array extension gives to meet the requirement, 'subscript(key:)' or
+    /// one giving other than an element.
     fn asArrayIndexing(_ index: BoundIndexAccess) -> BoundIndexAccess? {
         guard let subscriptFunction = index.subscriptFunction, let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol,
-            !(subscriptFunction.containingSymbol is ExtensionSymbol), sub(index.receiver.type) is ArrayTypeSymbol else {
+            !(subscriptFunction.containingSymbol is ExtensionSymbol), let array = sub(index.receiver.type) as? ArrayTypeSymbol,
+            generator.arraySubscript(array, subscriptFunction) == none else {
             return none
         }
 
@@ -794,12 +831,8 @@ extension FunctionLowering {
     /// written with, its getter called with Self standing for the type.
     fn staticPropertyWitness(_ access: BoundFieldAccess, _ on: BoundTypeExpression) -> SilValue? {
         let property = access.field
-        if !SilGen.isExtensionOnly(property), let concrete = sub(on.referencedType) as? NamedTypeSymbol, concrete.typeKind != .Protocol,
-            let own = FunctionLowering.staticField(concrete, property.name) {
-            // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
-            let read = BoundFieldAccess(access.syntax, none, own, type: access.type)
-            read.substitution = .forType(concrete)
-            return expression(read)
+        if let own = staticRequirementWitness(access) {
+            return expression(own)
         }
 
         // The requirement's own default ('static var kind: String { get => "" }') where no extension gives one.
@@ -809,6 +842,39 @@ extension FunctionLowering {
         }
 
         return expression(BoundCall(access.syntax, on, getter, [], type: access.type))
+    }
+
+    /// A protocol's static property requirement used through a type that
+    /// stands for a known one now ('count' or 'Self.count' in a protocol's
+    /// extension, 'T.count'): that type's own property, stored or with
+    /// accessors, read, written or lent where it is (#868). None for any
+    /// other property, and where the type has none of its own. An array's
+    /// or slice's is the one an array extension gives its kind, and an
+    /// optional's Optional's (#884).
+    fn staticRequirementWitness(_ access: BoundFieldAccess) -> BoundFieldAccess? {
+        let property = access.field
+        let ofProtocol = (property.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol || (property.containingSymbol as? ExtensionSymbol)?.extendedType.typeKind == .Protocol
+        guard property.isStatic, ofProtocol, let on = access.receiver as? BoundTypeExpression, !SilGen.isExtensionOnly(property) else {
+            return none
+        }
+
+        let known = sub(on.referencedType)
+        if let array = known as? ArrayTypeSymbol {
+            guard let own = generator.arrayStaticProperty(array, property.name) else {
+                return none
+            }
+
+            return BoundFieldAccess(access.syntax, none, own, type: access.type)
+        }
+
+        guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, property.name) else {
+            return none
+        }
+
+        // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
+        let witness = BoundFieldAccess(access.syntax, none, own, type: access.type)
+        witness.substitution = .forType(concrete)
+        return witness
     }
 
     /// A type's own static property (not its protocols' defaults), by name.

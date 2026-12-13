@@ -146,6 +146,16 @@ extension FunctionLowering {
             return narrowedHeld(bound, heldType)
         }
 
+        // One a test narrowed past what an optional holds, or to a
+        // protocol: what it holds, cast (#849).
+        if let castFrom = narrowedCast(bound) {
+            guard let value = castFrom.type is OptionalTypeSymbol ? borrow(castFrom) : self.expression(castFrom) else {
+                return none
+            }
+
+            return narrowedConverted(bound, value, castFrom.type)
+        }
+
         if let literalNode = bound as? BoundLiteral {
             return literal(literalNode, literalNode.type)
         }
@@ -785,6 +795,13 @@ extension FunctionLowering {
             return ExpressionCase(opaqueDowncast(conversion))
         }
 
+        // 'Ping(..) as! R', of a value whose type is known here to one only
+        // its metadata knows (#864).
+        if marked && !genericMetadata.isEmpty && isOpaqueHere(castTo(conversion)) && !SilGen.mentions(sub(conversion.operand.type), metadataParameters())
+            && FunctionLowering.isBoxableKnown(sub(conversion.operand.type)) {
+            return ExpressionCase(knownToOpaqueCast(conversion))
+        }
+
         // 'shape as? Square', 'shape as? any Named': asked of the existential's box;
         // 'animal as? any Named', of a box made for the object.
         if isExistential(conversion.operand.type) || isObjectToProtocol(conversion) {
@@ -968,7 +985,7 @@ extension FunctionLowering {
         }
 
         guard let type = generator.signatureOf(callee, local.syntax, substitution) else {
-            failed = true
+            failQuietly(local.syntax, "the local function '\(callee.name)', whose signature is not lowered")
             return
         }
 
@@ -1349,6 +1366,78 @@ extension FunctionLowering {
         return endEvaluated(heldNodes, result)
     }
 
+    /// Whether a place's address is a slot read through a getter and
+    /// handed to a setter once the access ends (address(_:_:)): a computed
+    /// property, one an existential's table reaches, or a subscript with a
+    /// setter, on the way from the root — not past an object, whose field
+    /// is where it is.
+    fn writesBack(_ place: BoundExpression) -> Bool {
+        if standIn(place) != none {
+            return false
+        }
+
+        if let member = place as? BoundFieldAccess {
+            guard !member.field.isStatic, !SilGen.isGlobal(member.field) else {
+                return false
+            }
+
+            if let holder = member.receiver, sub(holder.type) is ExistentialTypeSymbol {
+                return isRequirementOf(holder, SilGen.setterSlot(member.field))
+            }
+
+            if member.field.isComputed {
+                return generator.setterOf(member.field) != none
+            }
+
+            guard let receiver = member.receiver, !isInlineType(receiver.type) else {
+                return false
+            }
+
+            let kind = sub(receiver.type).typeKind
+            return kind != .Class && kind != .Actor && writesBack(receiver)
+        }
+
+        if let subscripted = place as? BoundIndexAccess {
+            if let written = subscripted.subscriptFunction, asArrayIndexing(subscripted) == none {
+                return generator.subscriptSetter(subscriptWitness(written, subscripted.receiver)) != none
+            }
+
+            return slicingRange(subscripted) == none && !isInlineArray(subscripted.receiver) && writesBack(subscripted.receiver)
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return writesBack(element.receiver)
+        }
+
+        if let unwrap = place as? BoundConversion, unwrap.isForceUnwrap {
+            return writesBack(unwrap.operand)
+        }
+
+        return false
+    }
+
+    /// The place a place is part of: a field's receiver, an element's
+    /// array or tuple, an unwrapped optional; none for a whole one.
+    static fn container(_ place: BoundExpression) -> BoundExpression? {
+        if let member = place as? BoundFieldAccess {
+            return member.receiver
+        }
+
+        if let subscripted = place as? BoundIndexAccess {
+            return subscripted.receiver
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return element.receiver
+        }
+
+        if let unwrap = place as? BoundConversion, unwrap.isForceUnwrap {
+            return unwrap.operand
+        }
+
+        return none
+    }
+
     fn assignmentHere(_ assigning: BoundAssignment) -> SilValue? {
         if let root = Binder.chainRoot(assigning.target, core.optional) {
             return chainedAssignment(assigning, root)
@@ -1372,6 +1461,12 @@ extension FunctionLowering {
             ))
         }
 
+        // 'count = v' in a protocol's extension, 'T.count = v': the static
+        // property of the type Self or T stands for, now that it is known.
+        if let requirement = assigning.target as? BoundFieldAccess, let own = staticRequirementWitness(requirement) {
+            return assignment(BoundAssignment(assigning.syntax, own, assigning.value))
+        }
+
         // 'c[i] = v' for C: MutableCollection, C an array: the array's own element.
         if let indexTarget = assigning.target as? BoundIndexAccess, let arrayTarget = asArrayIndexing(indexTarget) {
             return assignment(BoundAssignment(assigning.syntax, arrayTarget, assigning.value))
@@ -1387,6 +1482,30 @@ extension FunctionLowering {
         // yields: one call, given what is done with the value (SilGen.YieldingModify.cs).
         if let yielding = throughYield(assigning) {
             return assignThroughYield(assigning, yielding)
+        }
+
+        // 'p.box.label += "?"', 's[i].count += 1', 'e.box.count += 1': part
+        // of a place with accessors is changed where the place is opened —
+        // once, its getter run once, after the right side — and the place
+        // handed to the setter. The whole of one, 'p.count += f()', is read
+        // by its getter and stored by its setter below, each once, after
+        // the right side, evaluated here (#869); a literal or a variable's
+        // read, which the getter cannot change, where it is.
+        if let container = FunctionLowering.container(assigning.target), writesBack(container), let operands = compoundOperands(assigning) {
+            return compoundInPlace(assigning, operands, assigning.target)
+        }
+
+        if writesBack(assigning.target), let operands = compoundOperands(assigning) {
+            var heldNodes: BoundExpression[>..] = []
+            for operand in operands {
+                if !FunctionLowering.leavesAlone(operand) && !evaluateOnce(operand, &heldNodes) {
+                    return endEvaluated(heldNodes, none)
+                }
+            }
+
+            if !heldNodes.isEmpty {
+                return endEvaluated(heldNodes, assignmentHere(assigning))
+            }
         }
 
         // 'grid[x, y] = v': a call to the subscript's setter, which takes
@@ -1895,7 +2014,9 @@ extension FunctionLowering {
     /// 'borrows' — the slot's value is handed to the setter, so 'willSet'
     /// and 'didSet' run once, for the whole change.
     fn readForWriteBack(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ borrows: inout SilValue[>..]) -> SilValue? {
-        guard let currentValue = expression(property) else {
+        let receiver = property.receiver
+        let opened = openedPlace(receiver, &borrows)
+        guard !opened.failed, let currentValue = readOnOpened(receiver, opened.address, { self.expression(property) }) else {
             return none
         }
 
@@ -1906,8 +2027,121 @@ extension FunctionLowering {
 
         let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
         let writeCall = setterCall(property, setter, taken, property.syntax)
-        borrows.append(WriteBack({ _ = self.expression(writeCall) }))
+        borrows.append(WriteBack({ _ = self.writtenOnOpened(receiver, opened.address, { self.expression(writeCall) }) }))
         return slot
+    }
+
+    /// A property an existential's table reaches has no address either: as
+    /// Swift does, its value is read through the getter's slot into a slot
+    /// of its own, changed there, and handed to the setter's slot — the
+    /// value's address, the box made the existential's own — once the
+    /// caller ends 'borrows'. Each witness runs once for the whole change.
+    fn existentialForWriteBack(_ property: BoundFieldAccess, _ holder: BoundExpression, _ borrows: inout SilValue[>..]) -> SilValue? {
+        let opened = openedPlace(holder, &borrows)
+        guard !opened.failed, let currentValue = readOnOpened(holder, opened.address, { self.expression(property) }) else {
+            return none
+        }
+
+        let slot = newSlot(currentValue.type, "$\(property.field.name)")
+        _ = emit(StoreInst(owned(currentValue), slot, .Init))
+        let temporary = LocalSymbol("$\(property.field.name)", core.unit, none, true)
+        slots[temporary] = slot
+
+        let taken = BoundUnaryOperator(property.syntax, property.type, .Move, BoundLocalAccess(property.syntax, temporary, narrowed: property.type))
+        let setter = SilGen.setterSlot(property.field)
+        borrows.append(WriteBack({ _ = self.writtenOnOpened(holder, opened.address, { self.existentialCall(holder, setter, [taken], property) }) }))
+        return slot
+    }
+
+    /// The receiver of a place with accessors, when it is a place with
+    /// accessors itself — 'p.nested' of 'p.nested.box' — opened once
+    /// (address(_:_:)), so its getter runs once for both the read and the
+    /// setter's call, and its setter after theirs. An object that is more
+    /// than a read — 'p.owner' of 'p.owner.box', 'owner' computed — is
+    /// evaluated once for both, and held until the setter's call is made
+    /// (#869). None for any other receiver, read and written as it is;
+    /// failed when it cannot be opened.
+    fn openedPlace(_ place: BoundExpression?, _ borrows: inout SilValue[>..]) -> (failed: Bool, address: SilValue?) {
+        guard let receiver = place else {
+            return (failed: false, address: none)
+        }
+
+        if sub(receiver.type).isReferenceType {
+            guard evaluated[receiver] == none, standIn(receiver) == none, !FunctionLowering.isRead(receiver, BoundSelfAccess(receiver.syntax, receiver.type)),
+                lowerType(sub(receiver.type)) != none else {
+                return (failed: false, address: none)
+            }
+
+            guard let object = expression(receiver) else {
+                return (failed: true, address: none)
+            }
+
+            let held = hold(owned(object))
+            borrows.append(held)
+            return (failed: false, address: held)
+        }
+
+        guard writesBack(receiver) else {
+            return (failed: false, address: none)
+        }
+
+        guard let receiverAddress = address(receiver, &borrows) else {
+            return (failed: true, address: none)
+        }
+
+        return (failed: false, address: receiverAddress)
+    }
+
+    /// What 'evaluate' gives with an opened place (OpenedPlace) read where
+    /// it is, a copy for the getter's call; with an object, that object.
+    fn readOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, _ evaluate: () -> T) -> T {
+        guard let receiver = place, let receiverAddress = at else {
+            return evaluate()
+        }
+
+        guard let addressType = receiverAddress.type as? AddressType else {
+            return onHeld(receiver, receiverAddress, evaluate)
+        }
+
+        let value = hold(emit(LoadInst(receiverAddress, addressType.pointee.isTrivial ? .Trivial : .Copy)))
+        evaluated[receiver] = value
+        defer {
+            evaluated.remove(receiver)
+            end(value)
+        }
+
+        return evaluate()
+    }
+
+    /// What 'evaluate' gives with an opened place (OpenedPlace) stored to
+    /// where it is, as the setter's call takes it; with an object, that
+    /// object.
+    fn writtenOnOpened<T>(_ place: BoundExpression?, _ at: SilValue?, _ evaluate: () -> T) -> T {
+        guard let receiver = place, let receiverAddress = at else {
+            return evaluate()
+        }
+
+        if !(receiverAddress.type is AddressType) {
+            return onHeld(receiver, receiverAddress, evaluate)
+        }
+
+        placed[receiver] = receiverAddress
+        defer {
+            placed.remove(receiver)
+        }
+
+        return evaluate()
+    }
+
+    /// What 'evaluate' gives with an object OpenedPlace evaluated and holds
+    /// given for the receiver, not evaluated again.
+    fn onHeld<T>(_ receiver: BoundExpression, _ object: SilValue, _ evaluate: () -> T) -> T {
+        evaluated[receiver] = object
+        defer {
+            evaluated.remove(receiver)
+        }
+
+        return evaluate()
     }
 
     /// A call to a property's setter, on its receiver — 'self' when it is written bare.
@@ -1961,6 +2195,20 @@ extension FunctionLowering {
             return ownSelf
         }
 
+        // Part of 'x.name' for x: T, T: Named, where T stands for a known
+        // type now: that type's own property, stored or with a setter, as
+        // an assignment to it is ('box.add(x)' in a protocol's mutating
+        // extension method, #815).
+        if let requirement = target as? BoundFieldAccess, let holder = requirement.receiver, let own = propertyWitness(requirement.field, holder) {
+            return address(BoundFieldAccess(requirement.syntax, holder, own, type: requirement.type), &borrows)
+        }
+
+        // 'count' in a protocol's extension, 'T.count', changed in part or
+        // lent: the static property of the type Self or T stands for (#868).
+        if let requirement = target as? BoundFieldAccess, let own = staticRequirementWitness(requirement) {
+            return address(own, &borrows)
+        }
+
         if let access = target as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic {
             let receiverKind = sub(receiver.type).typeKind
             if receiverKind == .Class || receiverKind == .Actor {
@@ -1992,9 +2240,16 @@ extension FunctionLowering {
             }
         }
 
+        // Part of a property reached through an existential: 'e.box.add(7)',
+        // 'e.box.items.append(7)'.
+        if let member = target as? BoundFieldAccess, let holder = member.receiver, !member.field.isStatic, sub(holder.type) is ExistentialTypeSymbol,
+            isRequirementOf(holder, SilGen.setterSlot(member.field)) {
+            return existentialForWriteBack(member, holder, &borrows)
+        }
+
         // Part of a computed or observed property: 'h.c.n = 7',
-        // 'h.c.bump()', '&h.c'.
-        if let computed = target as? BoundFieldAccess, computed.field.isComputed, !computed.field.isStatic, computed.receiver == none || !(sub(computed.receiver!.type) is ExistentialTypeSymbol),
+        // 'h.c.bump()', '&h.c', '&T.count'.
+        if let computed = target as? BoundFieldAccess, computed.field.isComputed, computed.receiver == none || !(sub(computed.receiver!.type) is ExistentialTypeSymbol),
             let setter = generator.setterOf(computed.field) {
             return readForWriteBack(computed, setter, &borrows)
         }

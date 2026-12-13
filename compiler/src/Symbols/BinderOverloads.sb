@@ -181,7 +181,9 @@ extension Binder {
     /// not be bound to it whatever is in it: an array literal where a
     /// struct, a class, a union or a builtin type as String is wanted, a
     /// dictionary literal where a value that is no dictionary is, a leading
-    /// dot where an array is, or where the type has no member of its name.
+    /// dot where an array is, or where the type has no member of its name;
+    /// or an array or dictionary literal, a conditional or a closure's one
+    /// value with such a part where its part of the type is wanted.
     /// 'on([.Interrupt, .Quit])' means the 'on' that takes an array, and
     /// 'on(.Interrupt)' the other; '.decimal' is of the one whose type has
     /// a 'decimal'.
@@ -214,7 +216,19 @@ extension Binder {
         }
 
         let node = argument.node
-        if ArrayExpressionSyntax.cast(node) != none {
+        if let array = ArrayExpressionSyntax.cast(node) {
+            // Where an array is wanted, an element its element type cannot
+            // be: '[.A(7)]' for a 'P[>..]' where P has no 'A' (#866).
+            if let arrayType = type as? ArrayTypeSymbol {
+                for element in array.elements {
+                    if isMisshapen(element, arrayType.elementType) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+
             guard let named = type as? NamedTypeSymbol else {
                 return false
             }
@@ -222,7 +236,7 @@ extension Binder {
             return !named.isFlags && Binder.isValueKind(named.typeKind)
         }
 
-        if DictionaryExpressionSyntax.cast(node) != none {
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
             if (type as? ArrayTypeSymbol) != none || (type as? FunctionTypeSymbol) != none || (type as? TupleTypeSymbol) != none {
                 return true
             }
@@ -231,7 +245,24 @@ extension Binder {
                 return false
             }
 
+            // A key or a value its type cannot be: '["a": .A(1)]' for a
+            // '[String: P]'.
+            if core.isDictionary(named) && named.typeArguments.count == 2 {
+                for entry in dictionary.entries {
+                    if isMisshapen(entry.key, named.typeArguments[0]) || isMisshapen(entry.value, named.typeArguments[1]) {
+                        return true
+                    }
+                }
+
+                return false
+            }
+
             return Binder.isValueKind(named.typeKind) && !core.isDictionary(named)
+        }
+
+        // 'c ? .A : .B': either branch that the type cannot be.
+        if let conditional = ConditionalExpressionSyntax.cast(node) {
+            return isMisshapen(conditional.whenTrue, wanted) || isMisshapen(conditional.whenFalse, wanted)
         }
 
         if let member = ImplicitMemberAccessExpressionSyntax.cast(node) {
@@ -250,17 +281,43 @@ extension Binder {
             }
 
             return closure.signature.parameters.count != function.parameterTypes.count
+                || isMisshapen(ExpressionSyntax.cast(closure.body), function.returnType)
         }
 
-        if let brace = BraceClosureExpressionSyntax.cast(node), let header = brace.header {
+        // A closure whose one line is a value its result type cannot be,
+        // '{ .A(1) }' for a '() -> P' where P has no 'A', is for another.
+        if let brace = BraceClosureExpressionSyntax.cast(node) {
             guard let function = type as? FunctionTypeSymbol else {
                 return false
             }
 
-            return header.parameters.count != function.parameterTypes.count
+            if let header = brace.header, header.parameters.count != function.parameterTypes.count {
+                return true
+            }
+
+            return isMisshapen(Binder.soleValue(brace), function.returnType)
         }
 
         return false
+    }
+
+    /// The value a brace closure of one line gives: 'x' of '{ x }' or
+    /// '{ return x }'; none for any other.
+    static fn soleValue(_ brace: BraceClosureExpressionSyntax) -> ExpressionSyntax? {
+        if brace.statements.count != 1 {
+            return none
+        }
+
+        let line = brace.statements[0]
+        if let statement = ExpressionStatementSyntax.cast(line.node) {
+            return statement.expression
+        }
+
+        if let statement = ReturnStatementSyntax.cast(line.node) {
+            return statement.expression
+        }
+
+        return none
     }
 
     fn lacksMember(_ member: ImplicitMemberAccessExpressionSyntax, _ type: TypeSymbol?) -> Bool {
@@ -506,6 +563,51 @@ extension Binder {
         return ImplicitMemberAccessExpressionSyntax.cast(invocation.expression.node) != none
     }
 
+    /// A call of a generic type named without its arguments, 'Empty()' or
+    /// 'M.Box(1)': what they are is the type the context wants, where the
+    /// initialiser's arguments do not say (#876). Its callee is bound as a
+    /// question, once.
+    fn callsBareGenericType(_ node: SyntaxNode) -> Bool {
+        guard let invocation = InvocationExpressionSyntax.cast(node), invocation.questionToken == none else {
+            return false
+        }
+
+        let callee = invocation.expression
+        if !Binder.isDottedName(callee.node) {
+            return false
+        }
+
+        if let known = bareGenericCalls[node] {
+            return known
+        }
+
+        var bare = false
+        if let type = speculate(callee, none) as? BoundTypeExpression {
+            if type.openAlias != none {
+                bare = true
+            } else if let generic = type.referencedType as? NamedTypeSymbol {
+                bare = generic.typeArguments.isEmpty && !generic.typeParameters.isEmpty && generic.typeKind != .Protocol
+            }
+        }
+
+        bareGenericCalls[node] = bare
+        return bare
+    }
+
+    /// 'Box' or 'M.Outer.Box': names alone, which binding as a question
+    /// costs a lookup each, unlike a receiver that is itself a call.
+    static fn isDottedName(_ node: SyntaxNode) -> Bool {
+        if IdentifierNameSyntax.cast(node) != none {
+            return true
+        }
+
+        guard let access = MemberAccessExpressionSyntax.cast(node), access.operatorToken.kind == SableKind.DotToken.raw, IdentifierNameSyntax.cast(access.name.node) != none else {
+            return false
+        }
+
+        return Binder.isDottedName(access.expression.node)
+    }
+
     /// An argument whose error type only stands in until a candidate types
     /// it: a closure not bound yet, or a tuple whose only errors are
     /// 'none's and '[]'s, as in '("a", none)'. It is no error of its own.
@@ -729,7 +831,7 @@ extension Binder {
                 continue
             }
 
-            _ = TypeSubstitution.unify(wanted, said(Binder.adaptForInference(wanted, arguments[i]), inferrable), inferrable, &map)
+            _ = Binder.unifyWrapping(wanted, said(Binder.adaptForInference(wanted, arguments[i]), inferrable), inferrable, &map)
         }
 
         // A 'Type' given for a 'T.Type' that nothing else settles opens it:
@@ -764,7 +866,7 @@ extension Binder {
                 continue
             }
 
-            _ = TypeSubstitution.unify(wanted, argument.type, inferrable, &map)
+            _ = Binder.unifyWrapping(wanted, argument.type, inferrable, &map)
         }
 
         // What only a literal settled says the rest: 'init(each a: A) where
@@ -787,6 +889,23 @@ extension Binder {
         }
 
         return TypeSubstitution(map)
+    }
+
+    /// Unifies a parameter's type with its argument's, where a value
+    /// passed for an optional is wrapped: 'f(4)' for 'f<T>(_ g: T?)' makes
+    /// T an Int, as an 'Int?' parameter takes 4 (#874). An argument that is
+    /// optional itself says what the optional holds, not T = Int?.
+    static fn unifyWrapping(
+        _ wanted: TypeSymbol,
+        _ given: TypeSymbol,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) -> Bool {
+        if let optional = wanted as? OptionalTypeSymbol, !(given is OptionalTypeSymbol) {
+            return Binder.unifyWrapping(optional.underlyingType, given, inferrable, &map)
+        }
+
+        return TypeSubstitution.unify(wanted, given, inferrable, &map)
     }
 
     /// Whether any of 'inferrable' is not settled in 'map' yet.
@@ -1114,7 +1233,7 @@ extension Binder {
     /// '[[0x42]]' for a 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'. None where it
     /// is no such argument, or a part does not convert.
     fn classifyByContext(_ argument: BoundExpression, _ wanted: TypeSymbol) -> ConversionKind? {
-        guard let syntax = ExpressionSyntax.cast(argument.syntax), Binder.takesParameterType(syntax) || isFlagsLiteral(syntax, wanted) else {
+        guard let syntax = ExpressionSyntax.cast(argument.syntax), takesParameterType(syntax) || isFlagsLiteral(syntax, wanted) else {
             return none
         }
 
@@ -1131,6 +1250,49 @@ extension Binder {
         return named.isFlags
     }
 
+    /// A generic type called bare, 'Empty()' or 'Box(1)', where 'wanted' is
+    /// wanted: what its own arguments make it converts as any value does;
+    /// what only the context makes it, bound again with 'wanted', costs a
+    /// literal's typing. So of 'f(_: Box<Int>)' and 'f(_: Box<I64>)',
+    /// 'f(Box(1))' calls the first, and 'f(Box())' either, ambiguous, as
+    /// Swift's does (#876).
+    fn classifyBareGeneric(_ syntax: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
+        let node = syntax.node
+        let alone = bound[node] as? BoundExpression
+        var closed = false
+        if let own = alone, !TypeSubstitution.containsError(own.type) {
+            closed = !Binder.isBareGeneric(own.type)
+            if closed, let kind = conversions.classify(own.type, wanted, false) {
+                return kind
+            }
+        }
+
+        let again = speculate(syntax, wanted)
+        if let own = alone {
+            bound[node] = own
+        }
+
+        if TypeSubstitution.containsError(again.type) || Binder.isBareGeneric(again.type) {
+            return none
+        }
+
+        guard let kind = conversions.classify(again.type, wanted, false) else {
+            return none
+        }
+
+        return closed && kind == .Identity ? .LiteralTyping : kind
+    }
+
+    /// A generic type with none of its arguments: what a bare 'Empty()'
+    /// is of where nothing says what they are.
+    static fn isBareGeneric(_ type: TypeSymbol) -> Bool {
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeArguments.isEmpty && !named.typeParameters.isEmpty
+    }
+
     fn classifyPart(_ written: ExpressionSyntax, _ wanted: TypeSymbol) -> ConversionKind? {
         let syntax = Binder.unparenthesised(written)
         let node = syntax.node
@@ -1143,6 +1305,10 @@ extension Binder {
             return .LiteralTyping
         }
 
+        if callsBareGenericType(node) {
+            return classifyBareGeneric(syntax, wanted)
+        }
+
         // 'none' is any optional, and nothing else.
         if let literal = LiteralExpressionSyntax.cast(node), literal.token.kind == SableKind.NoneKeyword.raw {
             return wanted is OptionalTypeSymbol ? .LiteralTyping : none
@@ -1150,7 +1316,7 @@ extension Binder {
 
         // Identity where every part is its own type already, a literal's
         // typing where one is not, and nothing where one does not fit.
-        if let tuple = TupleExpressionSyntax.cast(node), Binder.isTypedByContext(syntax) {
+        if let tuple = TupleExpressionSyntax.cast(node), isTypedByContext(syntax) {
             guard let tupleType = target as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count else {
                 return none
             }
@@ -1176,7 +1342,7 @@ extension Binder {
             for k in 0..<flagsArray.elements.count {
                 let element = flagsArray.elements[k]
                 var part: ConversionKind? = none
-                if Binder.isTypedByContext(element) || bound[element.node] != none {
+                if isTypedByContext(element) || bound[element.node] != none {
                     part = classifyPart(element, flags)
                 } else {
                     part = conversions.classify(speculate(element, none).type, flags, false)
@@ -1203,7 +1369,7 @@ extension Binder {
             return none
         }
 
-        if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, Binder.isTypedByContext(syntax) {
+        if let array = ArrayExpressionSyntax.cast(node), !array.elements.isEmpty, isTypedByContext(syntax) {
             guard let arrayType = target as? ArrayTypeSymbol else {
                 return none
             }
@@ -1228,7 +1394,7 @@ extension Binder {
                 erred = earlier.type.isError
             }
 
-            if Binder.isTypedByContext(syntax) || erred {
+            if isTypedByContext(syntax) || erred {
                 let whenTrue = classifyPart(conditional.whenTrue, wanted)
                 let whenFalse = classifyPart(conditional.whenFalse, wanted)
                 guard let first = whenTrue, let second = whenFalse else {
@@ -1926,6 +2092,14 @@ extension Binder {
         return !ownerTypeParameters.isEmpty && ownerTypeParameters.contains(where: { TypeSubstitution.mentions(type, $0) })
     }
 
+    /// True when a type names one of 'parameters' that 'substitution' does
+    /// not settle. One settled to a type that mentions it — a call of a
+    /// generic function from its own body, at 'T[>..]' or at T — is
+    /// settled (#878).
+    static fn mentionsUnsettled(_ type: TypeSymbol, _ parameters: TypeParameterSymbol[>..], _ substitution: TypeSubstitution) -> Bool {
+        return parameters.contains(where: { substitution.lookup($0) == none && TypeSubstitution.mentions(type, $0) })
+    }
+
     /// True when a type still names one of the candidate's own, uninferred,
     /// parameters.
     static fn containsUninferred(_ type: TypeSymbol, _ candidate: FunctionSymbol) -> Bool {
@@ -2007,14 +2181,14 @@ extension Binder {
     /// literal with one among its elements — '[1 << 40, 2]' for a 'U64[:]'.
     /// It is bound first to choose the overload, then again with the
     /// parameter's type.
-    static fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
+    fn takesParameterType(_ syntax: ExpressionSyntax) -> Bool {
         let node = syntax.node
         if LiteralExpressionSyntax.cast(node) != none {
             return false
         }
 
         if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
-            return Binder.takesParameterType(parenthesized.expression)
+            return takesParameterType(parenthesized.expression)
         }
 
         // '[1, 2]' is typed by its conversion already, as a bare literal
@@ -2022,7 +2196,7 @@ extension Binder {
         if let array = ArrayExpressionSyntax.cast(node) {
             for k in 0..<array.elements.count {
                 let element = array.elements[k]
-                if LiteralExpressionSyntax.cast(Binder.unparenthesised(element).node) == none && Binder.isTypedByContext(element) {
+                if LiteralExpressionSyntax.cast(Binder.unparenthesised(element).node) == none && isTypedByContext(element) {
                     return true
                 }
             }
@@ -2036,7 +2210,7 @@ extension Binder {
             return true
         }
 
-        return Binder.isTypedByContext(syntax)
+        return isTypedByContext(syntax)
     }
 
     /// A part of an argument whose type is the one its place in the
@@ -2044,10 +2218,12 @@ extension Binder {
     /// them, a member named alone ('.NonZero'), an array literal, and a
     /// tuple or conditional with one among its parts, at any depth —
     /// '(path, .NonZero)' for a '(Path2D, FillRule)', '[[0x42]]' for a
-    /// 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'.
-    static fn isTypedByContext(_ syntax: ExpressionSyntax) -> Bool {
+    /// 'U8[:][:]', 'c ? 0 : 0x11' for a 'U8'. A generic type called bare,
+    /// 'Empty()' for an 'Empty<Int>', is one too: what its arguments do not
+    /// say of its type's, the parameter's type does (#876).
+    fn isTypedByContext(_ syntax: ExpressionSyntax) -> Bool {
         let node = Binder.unparenthesised(syntax).node
-        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) {
+        if ImplicitMemberAccessExpressionSyntax.cast(node) != none || Binder.callsImplicitMember(node) || callsBareGenericType(node) {
             return true
         }
 
@@ -2058,7 +2234,7 @@ extension Binder {
 
         if let tuple = TupleExpressionSyntax.cast(node) {
             for k in 0..<tuple.elements.count {
-                if Binder.isTypedByContext(tuple.elements[k].expression) {
+                if isTypedByContext(tuple.elements[k].expression) {
                     return true
                 }
             }
@@ -2073,7 +2249,7 @@ extension Binder {
         }
 
         if let conditional = ConditionalExpressionSyntax.cast(node) {
-            return Binder.isTypedByContext(conditional.whenTrue) || Binder.isTypedByContext(conditional.whenFalse)
+            return isTypedByContext(conditional.whenTrue) || isTypedByContext(conditional.whenFalse)
         }
 
         return Binder.isLiteralOnly(node)

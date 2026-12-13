@@ -15,7 +15,10 @@ import Sable.Collections
 /// as a copy — 'slice_of' or 'array_slice' of the array, its elements
 /// copied into a buffer of their own, and 'fixed_lend_mut_copy' for the
 /// place a mutating member of 'Element[:]' changes — which is always right;
-/// this pass makes one a lend where it proves the lend is.
+/// this pass makes one a lend where it proves the lend is. A string's
+/// bytes seen as a slice ('string_utf8_bytes', String.utf8Slice) are the
+/// same: lent where the string keeps them ('string_utf8_lend') when the
+/// string lives through every use, as a read of an inline array is.
 ///
 /// What holds the view. The view, and every value that comes to hold it — a
 /// copy, a slot it is stored in and what is loaded from that, a slice of
@@ -58,7 +61,7 @@ public final class LendInlineArrays: SilPass {
         if !function.blocks.contains(where: { b in
             b.instructions.contains(where: { i in
                 if let view = i as? BuiltinInst {
-                    return LendInlineArrays.viewed(view) != none
+                    return LendInlineArrays.isView(view)
                 }
 
                 return false
@@ -72,7 +75,7 @@ public final class LendInlineArrays: SilPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                guard let view = block.instructions[i] as? BuiltinInst, LendInlineArrays.viewed(view) != none else {
+                guard let view = block.instructions[i] as? BuiltinInst, LendInlineArrays.isView(view) else {
                     i += 1
                     continue
                 }
@@ -93,7 +96,7 @@ public final class LendInlineArrays: SilPass {
 
                 if let keepers = LendInlineArrays.keepers(view.operands[0], function, switches), LendInlineArrays.alive(view, used, keepers) {
                     // Lent from what keeps it.
-                } else if let slot = LendInlineArrays.lentSlot(view, uses), LendInlineArrays.unwritten(view, used, slot, uses) {
+                } else if view.name != "string_utf8_bytes", let slot = LendInlineArrays.lentSlot(view, uses), LendInlineArrays.unwritten(view, used, slot, uses) {
                     // Lent from the slot itself, past the borrow it was read through.
                     let borrow = view.operands[0]
                     view.setOperand(0, slot)
@@ -104,28 +107,130 @@ public final class LendInlineArrays: SilPass {
                 }
 
                 // A guaranteed value now: never destroyed, and copied where it was consumed.
-                view.rename(view.name == "slice_of" ? "fixed_lend" : "fixed_lend_slice")
-                for user in uses.of(view) {
-                    if let destroy = user as? DestroyValueInst {
-                        SilEdit.remove(destroy.block!, destroy)
-                    } else if Uses.consumes(user, view) {
-                        let userBlock = user.block!
-                        let copy = SilEdit.placed(CopyValueInst(view), userBlock, user.location)
-                        userBlock.instructions.insert(copy, at: SilEdit.indexOf(userBlock.instructions, user))
-                        var k = 0
-                        while k < user.operands.count {
-                            if user.operands[k] === view {
-                                user.setOperand(k, copy)
-                            }
-
-                            k += 1
-                        }
-                    }
+                view.rename(LendInlineArrays.lent(view.name))
+                LendInlineArrays.borrowUses(view, uses, view.name == "string_utf8_lend")
+                if view.name == "string_utf8_lend" {
+                    LendInlineArrays.borrowRanges(view, used)
                 }
 
                 i = SilEdit.indexOf(block.instructions, view) + 1
             }
         }
+    }
+
+    /// The uses of a value borrowed from what is lent: its destroys gone,
+    /// a copy where it is consumed — or, with 'bind', none where a local
+    /// slot holds it unretained.
+    static fn borrowUses(_ value: SilValue, _ uses: Uses, _ bind: Bool) {
+        for user in uses.of(value) {
+            if let destroy = user as? DestroyValueInst {
+                SilEdit.remove(destroy.block!, destroy)
+            } else if bind, let store = user as? StoreInst, LendInlineArrays.holdsUnretained(store, value, uses) {
+                // 'let bytes = text.utf8Slice()': the binding holds the view as it is.
+            } else if Uses.consumes(user, value) {
+                let userBlock = user.block!
+                let copy = SilEdit.placed(CopyValueInst(value), userBlock, user.location)
+                userBlock.instructions.insert(copy, at: SilEdit.indexOf(userBlock.instructions, user))
+                var k = 0
+                while k < user.operands.count {
+                    if user.operands[k] === value {
+                        user.setOperand(k, copy)
+                    }
+
+                    k += 1
+                }
+            }
+        }
+    }
+
+    /// A range of a string's lent bytes, 'bytes.slice(from: a, to: b)' of
+    /// the view or of the binding that holds it, is borrowed from it in
+    /// turn ('array_slice_borrowed'): it is one of the view's holders, every
+    /// use of which the string outlives, so it need not hold the frame's
+    /// header; and a binding of it holds it unretained too.
+    static fn borrowRanges(_ view: BuiltinInst, _ used: Set<SilInstruction>) {
+        guard let function = view.block?.function else {
+            return
+        }
+
+        var uses = Uses(function)
+        var lent = Set<SilValue>()
+        lent.insert(view)
+        var changed = true
+        while changed {
+            changed = false
+            for range in used {
+                guard let slice = range as? BuiltinInst, slice.name == "array_slice", !slice.operands.isEmpty, slice.block != none else {
+                    continue
+                }
+
+                // Of the binding: of what it holds, which it was given once
+                // and which lives as long, so that the range is borrowed
+                // from that and not from a read of the slot that ends.
+                if !lent.contains(slice.operands[0]) {
+                    guard let read = slice.operands[0] as? LoadBorrowInst, let slot = read.address as? AllocStackInst, slot.unmanaged else {
+                        continue
+                    }
+
+                    var held: SilValue? = none
+                    for user in uses.of(slot) {
+                        if let store = user as? StoreInst, lent.contains(store.value) {
+                            held = store.value
+                        }
+                    }
+
+                    guard let value = held else {
+                        continue
+                    }
+
+                    slice.setOperand(0, value)
+                    LendInlineArrays.dropUnused(read, slice, uses)
+                }
+
+                slice.rename("array_slice_borrowed")
+                LendInlineArrays.borrowUses(slice, uses, true)
+                lent.insert(slice)
+                uses = Uses(function)
+                changed = true
+            }
+        }
+    }
+
+    /// Whether a local slot the view is stored in, and only it, can hold
+    /// it unretained, as BorrowLets leaves a binding: stored once, then only
+    /// read — every read is a use of the view, which the string outlives —
+    /// and destroyed. It is then 'alloc_stack [unmanaged]', its destroys
+    /// gone, so that neither a retain of the frame's header nor its
+    /// release is left.
+    static fn holdsUnretained(_ store: StoreInst, _ view: SilValue, _ uses: Uses) -> Bool {
+        guard store.value === view, let slot = store.address as? AllocStackInst, !slot.unmanaged else {
+            return false
+        }
+
+        var destroys: SilInstruction[>..] = []
+        for user in uses.of(slot) {
+            if user === store || user is LoadBorrowInst || user is DeallocStackInst {
+                continue
+            }
+
+            if let load = user as? LoadInst, load.kind == .Copy {
+                continue
+            }
+
+            if user is DestroyAddrInst {
+                destroys.append(user)
+                continue
+            }
+
+            return false
+        }
+
+        slot.unmanaged = true
+        for destroy in destroys {
+            SilEdit.remove(destroy.block!, destroy)
+        }
+
+        return true
     }
 
     /// The escape summaries of the module, made once for this pass.
@@ -180,6 +285,19 @@ public final class LendInlineArrays: SilPass {
         }
 
         return BorrowHeld.keepers(array, function, switches)
+    }
+
+    /// Whether the builtin is a view this pass may make a lend: of an
+    /// inline array, or a string's bytes ('string_utf8_bytes').
+    static fn isView(_ view: BuiltinInst) -> Bool => view.name == "string_utf8_bytes" || LendInlineArrays.viewed(view) != none
+
+    /// What a view to read is once lent.
+    static fn lent(_ name: String) -> String {
+        match name {
+            case "slice_of"          => return "fixed_lend"
+            case "string_utf8_bytes" => return "string_utf8_lend"
+            default                  => return "fixed_lend_slice"
+        }
     }
 
     /// The inline array a view is of: its value's type, or its place's.

@@ -99,8 +99,17 @@ extension FunctionLowering {
             optional = lowerType(conversion.type) as? EnumType
         }
 
+        // A struct with closures of them, held in its types' convention as
+        // a type parameter's value and in the generic one here (#883).
+        let reconvenes = holdsClosuresHere(target)
         guard let optionalType = optional else {
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [same])), "cast to '\(target.toDisplayString())' failed"))
+            if reconvenes {
+                guard reconveneHere(seen, target, to, toKnown: false) else {
+                    return none
+                }
+            }
+
             return emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))
         }
 
@@ -110,6 +119,12 @@ extension FunctionLowering {
         let made = after.addArgument(optionalType)
         jump(CondBranchInst(same, yes, [], no, []))
         current = yes
+        if reconvenes {
+            if !reconveneHere(seen, target, to, toKnown: false) {
+                return none
+            }
+        }
+
         branch(after, [emit(EnumInst(optionalType, optionalType.caseIndex("Some"), emit(LoadInst(seen, wanted.isTrivial ? .Trivial : .Take))))])
         current = no
         _ = emit(DestroyAddrInst(slot))
@@ -190,6 +205,143 @@ extension FunctionLowering {
         }
 
         return named.typeKind == .Struct || named.typeKind == .Enum || named.typeKind == .Builtin
+    }
+
+    /// A type known here whose values go in an 'any Any' as they are: a
+    /// nominal type's, an array's or a tuple's (ShapeChecker.isKnownToOpaqueCast).
+    static fn isBoxableKnown(_ type: TypeSymbol) -> Bool {
+        if type is ArrayTypeSymbol || type is TupleTypeSymbol {
+            return true
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeKind != .Protocol
+    }
+
+    /// 'value as? T' and 'value as! T' of a value of a type known here to a
+    /// type only its metadata knows (#864): the value boxed as an 'any Any'
+    /// and asked of T's metadata, as 'opaqueDowncast' asks any existential.
+    fn knownToOpaqueCast(_ conversion: BoundConversion) -> SilValue? {
+        let boxed = BoundConversion(conversion.syntax, ExistentialTypeSymbol(CompositionTypeSymbol([])), conversion.operand, .Existential)
+        return opaqueDowncast(BoundConversion(conversion.syntax, conversion.type, boxed, .Explicit))
+    }
+
+    /// A struct, a union or a tuple made of type parameters here, laid out
+    /// at run time ('Box<T>', '(T, Int)'): not one of them itself.
+    fn isHeldHere(_ type: TypeSymbol) -> Bool {
+        if genericMetadata.isEmpty || isOpaqueHere(type) {
+            return false
+        }
+
+        let seen = sub(type)
+        if let named = seen as? NamedTypeSymbol {
+            if named.typeKind != .Struct && named.typeKind != .Union && named.typeKind != .Enum {
+                return false
+            }
+        } else if !(seen is TupleTypeSymbol) {
+            return false
+        }
+
+        if !SilGen.mentions(seen, genericParameterList()) {
+            return false
+        }
+
+        return SilGen.isHeld(seen, genericParameterList())
+    }
+
+    /// A struct made of type parameters here with closures of them
+    /// ('Next<T> { let run: () -> T }'), which this code holds in the
+    /// generic convention, where a value of a type parameter's or an
+    /// existential holds one in its types' (#883).
+    fn holdsClosuresHere(_ type: TypeSymbol) -> Bool {
+        if genericMetadata.isEmpty || isOpaqueHere(type) {
+            return false
+        }
+
+        let seen = sub(type)
+        return SilGen.mentions(seen, genericParameterList()) && SilGen.holdsClosures(seen)
+    }
+
+    /// The closures of such a struct where 'address' is converted in place
+    /// by the reconvener of its type, which its metadata finds: to its
+    /// types' convention ('toKnown'), as it leaves this code for a type
+    /// parameter's value or an existential, or back, as it comes from one
+    /// (#883). A type no code that knows it made one for keeps its value
+    /// as it is, both ways. The reconvener takes them in the convention of
+    /// the struct's own type parameters ('SilGen.ownLayout'): one this code
+    /// holds otherwise — a Next<T[]>'s '() -> T[]' gives its array back
+    /// directly — is converted to that first, or from it after.
+    fn reconveneHere(_ address: SilValue, _ type: TypeSymbol, _ given: SilValue?, toKnown: Bool) -> Bool {
+        guard let metadata = given ?? metadataOf(type), let here = lowerType(type), let named = sub(type) as? NamedTypeSymbol,
+            let own = generator.ownLayout(named) else {
+            return false
+        }
+
+        let differs = FunctionLowering.reconvenes(here, own)
+        if toKnown && differs && !reconvene(address, here, own, toGeneric: true) {
+            return false
+        }
+
+        _ = emit(BuiltinInst(toKnown ? "reconvene_known" : "reconvene_generic", .unit, [address, metadata]))
+        return toKnown || !differs || reconvene(address, here, own, toGeneric: false)
+    }
+
+    /// A value of such a struct for a callee's type parameter, which holds
+    /// it in its types' convention: a copy of it in a slot, its closures
+    /// converted there, borrowed as the callee's and destroyed after the
+    /// call (#883).
+    fn closuresLent(_ argument: BoundExpression, _ given: TypeSymbol, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        guard let value = expression(argument) else {
+            return none
+        }
+
+        let slot = newSlot(type)
+        _ = emit(StoreInst(owned(value), slot, .Init))
+        if !reconveneHere(slot, given, none, toKnown: true) {
+            return none
+        }
+
+        let lent = emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot]))))
+        borrows.append(WriteBack({
+            _ = self.emit(EndBorrowInst(lent))
+            _ = self.emit(DestroyAddrInst(slot))
+        }))
+
+        return lent
+    }
+
+    /// A value of a type made of type parameters here, laid out at run time,
+    /// as an existential (#883): moved to a buffer of its own and boxed as
+    /// one of a type known is ('opaque_box'), its metadata made at run
+    /// time, and each table the registry's, of its conformance's template.
+    /// A struct with closures of them has them converted to its types'
+    /// convention there first.
+    fn heldAsExistential(_ conversion: BoundConversion, _ layout: StructType) -> SilValue? {
+        let type = sub(conversion.operand.type)
+        guard let protocols = generator.tabledProtocols(layout), let metadata = metadataOf(type), let value = expression(conversion.operand) else {
+            return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
+        }
+
+        generator.erasesAny()
+        let held = owned(value)
+        let buffer = emit(BuiltinInst("opaque_alloc", .address(held.type), [metadata]))
+        _ = emit(StoreInst(held, buffer, .Init))
+        if holdsClosuresHere(type) {
+            if !reconveneHere(buffer, type, metadata, toKnown: true) {
+                return none
+            }
+        }
+
+        let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
+        var fields: SilValue[>..] = [box, metadata]
+        for protocolType in protocols {
+            fields.append(tableFor(canonicalHere(type), protocolType))
+        }
+
+        return emit(StructInst(layout, fields))
     }
 
     fn opaqueBoxed(_ conversion: BoundConversion, _ type: TypeSymbol, _ metadata: SilValue, _ value: SilValue, _ opaque: OpaqueType) -> SilValue? {
@@ -306,8 +458,18 @@ extension FunctionLowering {
 
         let isOne = emit(BuiltinInst("existential_cast", .bool, [box, metadata, slot]))
         end(existential)
+
+        // A struct with closures of them, held in its types' convention
+        // there and in the generic one here (#883).
+        let reconvenes = holdsClosuresHere(target)
         if !SilGen.givesOptional(conversion, sub(conversion.type)) {
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
+            if reconvenes {
+                guard reconveneHere(slot, target, metadata, toKnown: false) else {
+                    return none
+                }
+            }
+
             return emit(LoadInst(slot, .Take))
         }
 
@@ -318,6 +480,12 @@ extension FunctionLowering {
         jump(CondBranchInst(isOne, yes, [], no, []))
 
         current = yes
+        if reconvenes {
+            if !reconveneHere(slot, target, metadata, toKnown: false) {
+                return none
+            }
+        }
+
         _ = emit(StoreInst(emit(EnumInst(optional, optional.caseIndex("Some"), emit(LoadInst(slot, .Take)))), result, .Init))
         branch(after)
 
@@ -339,7 +507,7 @@ extension FunctionLowering {
             return none
         }
 
-        guard let argumentType = lowerType(argument.type), argumentType == type else {
+        guard let argumentType = lowerType(argument.type), argumentType == type, !FunctionLowering.reconvenes(type, expected) else {
             return none
         }
 
@@ -352,6 +520,113 @@ extension FunctionLowering {
         return lent
     }
 
+    /// Whether a value of 'known', a type this code knows, and one of
+    /// 'held', as code compiled once holds it, differ in the convention of
+    /// closures they hold — 'Next<Int>' and 'Next<T>' of 'struct Next<T> {
+    /// let run: () -> T }' — and in nothing else: laid out alike, each such
+    /// closure given through a thunk that converts ('reconvene', #867).
+    static fn reconvenes(_ known: SilType, _ held: SilType) -> Bool {
+        if known == held || !SilType.holdsGenericClosure(held) || SilType.sameErasingOpaque(known, held, opaqueOnly: true) {
+            return false
+        }
+
+        return FunctionLowering.convertible(known, held)
+    }
+
+    /// Each part alike, a closure of either convention, or a struct of such
+    /// parts: what 'reconvene' converts.
+    static fn convertible(_ known: SilType, _ held: SilType) -> Bool {
+        if SilType.sameErasingOpaque(known, held, opaqueOnly: true) || known is ThickFunctionType && held is ThickFunctionType {
+            return true
+        }
+
+        guard let x = known as? StructType, let y = held as? StructType, x.fields.count == y.fields.count, SilType.genericBase(x.name) == SilType.genericBase(y.name) else {
+            return false
+        }
+
+        for i in 0..<x.fields.count {
+            if !FunctionLowering.convertible(x.fields[i].type, y.fields[i].type) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Each closure a value at 'address', of the type 'known', holds that
+    /// 'held' — its type as code compiled once holds it — has in the generic
+    /// convention: given through a thunk that converts it to that
+    /// convention ('toGeneric'), or from it, in place (#867). False where
+    /// one cannot be converted.
+    fn reconvene(_ address: SilValue, _ known: SilType, _ held: SilType, toGeneric: Bool) -> Bool {
+        guard let x = known as? StructType, let y = held as? StructType else {
+            return false
+        }
+
+        for i in 0..<x.fields.count {
+            let mine = x.fields[i].type
+            let theirs = y.fields[i].type
+            if SilType.sameErasingOpaque(mine, theirs, opaqueOnly: true) {
+                continue
+            }
+
+            let field: SilValue = emit(StructElementAddrInst(address, i))
+            guard let from = mine as? ThickFunctionType, let to = theirs as? ThickFunctionType else {
+                if !reconvene(field, mine, theirs, toGeneric: toGeneric) {
+                    return false
+                }
+
+                continue
+            }
+
+            let seen: SilValue = emit(BuiltinInst("opaque_cast", .address(to), [field]))
+            let source = toGeneric ? field : seen
+            let target = toGeneric ? seen : field
+            let wanted: SilType = toGeneric ? to : from
+            let converted = asFunction(emit(LoadInst(source, .Take)), wanted)
+            if converted.type != wanted {
+                return false
+            }
+
+            _ = emit(StoreInst(converted, target, .Init))
+        }
+
+        return true
+    }
+
+    /// A value of a type this code knows, lent to code compiled once that
+    /// holds its closures in the generic convention: a copy of it in a
+    /// slot, each closure converted there, borrowed as the callee's and
+    /// destroyed after the call (#867).
+    fn reconvenedLent(_ value: SilValue, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        let slot = newSlot(type)
+        _ = emit(StoreInst(type.isTrivial ? value : emit(CopyValueInst(value)), slot, .Init))
+        if !reconvene(slot, type, expected, toGeneric: true) {
+            return none
+        }
+
+        let lent = emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot]))))
+        borrows.append(WriteBack({
+            _ = self.emit(EndBorrowInst(lent))
+            _ = self.emit(DestroyAddrInst(slot))
+        }))
+
+        return lent
+    }
+
+    /// A value code compiled once gives back, whose closures it holds in
+    /// the generic convention, as this code holds it: each closure
+    /// converted, in a slot of its type (#867).
+    fn reconvenedTaken(_ value: SilValue, _ wanted: SilType) -> SilValue? {
+        let slot = newSlot(wanted)
+        _ = emit(StoreInst(value, emit(BuiltinInst("opaque_cast", .address(value.type), [slot])), .Init))
+        if !reconvene(slot, wanted, value.type, toGeneric: false) {
+            return none
+        }
+
+        return emit(LoadInst(slot, wanted.isTrivial ? .Trivial : .Take))
+    }
+
     /// A value a call borrows, for an unspecialised callee that takes it by
     /// address: put in a slot that holds it unowned — 'alloc_stack
     /// [unmanaged]', stored without a copy, never destroyed — and borrowed
@@ -359,6 +634,10 @@ extension FunctionLowering {
     /// value keeps it alive until the call is done: it is among 'borrows'
     /// already, ended after the slot's borrow.
     fn genericLent(_ value: SilValue, _ type: SilType, _ expected: SilType, _ borrows: inout SilValue[>..]) -> SilValue {
+        if FunctionLowering.reconvenes(type, expected), let lent = reconvenedLent(value, type, expected, &borrows) {
+            return lent
+        }
+
         // An array or a slice of them, or a generic struct holding them by
         // reference: the same bits, seen as the callee's.
         if !SilType.isIndirect(expected) && SilType.sameErasingOpaque(value.type, expected, opaqueOnly: true) {
@@ -555,7 +834,7 @@ extension FunctionLowering {
         code.removeUnreachableBlocks()
         _ = generator.silModule.add(code)
         generator.associatedRecipes(code, enclosing, shape)
-        MoveChecker.check(code, source, generator.diagnosticBag)
+        generator.checkMoves(code, source)
 
         // The closure's code: the generic one, given what the context holds.
         let thunk = SilFunction(name, thick.implementation)

@@ -1,0 +1,460 @@
+module Sable.Core
+
+// The processor's instructions for checksums and cryptography, as builtins
+// on SIMD's lanes (and the CRC ones on a U32): Swift's LLVM intrinsics and
+// .NET's System.Runtime.Intrinsics (docs/06 §6.4, "Processor instructions").
+// Each is the one instruction, or the few that do the same on the other
+// architecture, and is used only where 'Platform.processorHas' says its
+// family is there (ProcessorInstructions); the interpreter computes each.
+// The SHA ones are each architecture's own, as their instructions differ:
+// x86-64's SHA extensions, and AArch64's SHA1, SHA256, SHA512 and SHA3.
+
+extension SIMD where Scalar == U64 {
+    /// The carry-less product of lane 0 of each, 128 bits, its low half in
+    /// lane 0: polynomials over GF(2) multiplied, as CRCs and GHASH do
+    /// (x86-64's `pclmulqdq` 0x00, AArch64's `pmull`). N is 2; or 4 or 8,
+    /// each pair of lanes alone, where `.Aes256` or `.Aes512` is there.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.CarrylessMultiply) {
+    ///     let a = SIMD<U64, 2>([0x8000_0000_0000_0001, 0])
+    ///     let b = SIMD<U64, 2>([0x8000_0000_0000_0003, 0])
+    ///     assert(a.carrylessMultiplyLow(b) == SIMD([3, 0x4000_0000_0000_0001]))
+    /// }
+    /// ```
+    @builtin("simd_carryless_multiply_low")
+    public fn carrylessMultiplyLow(_ other: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// The carry-less product of lane 1 of each (x86-64's `pclmulqdq` 0x11,
+    /// AArch64's `pmull2`). N is 2; or 4 or 8, as `carrylessMultiplyLow`.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.CarrylessMultiply) {
+    ///     let a = SIMD<U64, 2>([7, 0b101])
+    ///     assert(a.carrylessMultiplyHigh(SIMD([7, 0b11])) == SIMD([0b1111, 0]))
+    /// }
+    /// ```
+    @builtin("simd_carryless_multiply_high")
+    public fn carrylessMultiplyHigh(_ other: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// Two rounds of SHA-512's compression, their first part (AArch64's
+    /// `sha512h`, Sha512): of this, the round constants and words added to
+    /// the state's last two, and the state's other words as SHA512H takes
+    /// them. N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha512) {
+    ///     let w = SIMD<U64, 2>([1, 2])
+    ///     assert(w.sha512HashUpdate1(SIMD([3, 4]), SIMD([5, 6])) == SIMD([0x27_C060_6480_0003, 0x19_8000_0300_0004]))
+    /// }
+    /// ```
+    @builtin("simd_sha512_hash1")
+    public fn sha512HashUpdate1(_ x: SIMD<U64, N>, _ y: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// The second part of two rounds of SHA-512's compression (AArch64's
+    /// `sha512h2`). N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha512) {
+    ///     let w = SIMD<U64, 2>([1, 2])
+    ///     assert(w.sha512HashUpdate2(SIMD([3, 4]), SIMD([5, 6])) == SIMD([0x5014_0092_5200_0506, 0x51_4A00_0009]))
+    /// }
+    /// ```
+    @builtin("simd_sha512_hash2")
+    public fn sha512HashUpdate2(_ x: SIMD<U64, N>, _ y: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// SHA-512's message schedule, its first part: σ0 of the next two words
+    /// added (AArch64's `sha512su0`). N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha512) {
+    ///     let w = SIMD<U64, 2>([1, 2])
+    ///     assert(w.sha512ScheduleUpdate0(SIMD([3, 4])) == SIMD([0x0200_0000_0000_0002, 0x8300_0000_0000_0003]))
+    /// }
+    /// ```
+    @builtin("simd_sha512_schedule0")
+    public fn sha512ScheduleUpdate0(_ x: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// Its second part: σ1 of two words and two more added (AArch64's
+    /// `sha512su1`). N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha512) {
+    ///     let w = SIMD<U64, 2>([1, 2])
+    ///     assert(w.sha512ScheduleUpdate1(SIMD([3, 4]), SIMD([5, 6])) == SIMD([0x6000_0000_001E, 0x8000_0000_0028]))
+    /// }
+    /// ```
+    @builtin("simd_sha512_schedule1")
+    public fn sha512ScheduleUpdate1(_ x: SIMD<U64, N>, _ y: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// The three XORed (AArch64's `eor3`, Sha3): Keccak's theta sums a
+    /// column so. N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha3) {
+    ///     let a = SIMD<U64, 2>([1, 2])
+    ///     assert(a.sha3Xor3(SIMD([3, 4]), SIMD([5, 6])) == SIMD([7, 0]))
+    /// }
+    /// ```
+    @builtin("simd_sha3_xor3")
+    public fn sha3Xor3(_ b: SIMD<U64, N>, _ c: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// This XOR the other rotated left by one bit (AArch64's `rax1`):
+    /// what theta adds to a column. N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha3) {
+    ///     let a = SIMD<U64, 2>([1, 2])
+    ///     assert(a.sha3RotateXor(SIMD([3, 4])) == SIMD([7, 10]))
+    /// }
+    /// ```
+    @builtin("simd_sha3_rotate_xor")
+    public fn sha3RotateXor(_ b: SIMD<U64, N>) -> SIMD<U64, N>
+
+    /// The two XORed, rotated right by 'count' bits, 0 to 63, a constant
+    /// (AArch64's `xar`): Keccak's rho, theta's sum added first. N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha3) {
+    ///     let a = SIMD<U64, 2>([1, 2])
+    ///     assert(a.sha3XorRotate(SIMD([3, 4]), by: 8) == SIMD([0x0200_0000_0000_0000, 0x0600_0000_0000_0000]))
+    /// }
+    /// ```
+    @builtin("simd_sha3_xor_rotate")
+    public fn sha3XorRotate(_ b: SIMD<U64, N>, by count: Int) -> SIMD<U64, N>
+
+    /// This XOR the bits of 'b' that 'c' does not have (AArch64's `bcax`):
+    /// Keccak's chi. N is 2.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha3) {
+    ///     let a = SIMD<U64, 2>([1, 2])
+    ///     assert(a.sha3BitClearXor(SIMD([3, 4]), SIMD([5, 6])) == SIMD([3, 2]))
+    /// }
+    /// ```
+    @builtin("simd_sha3_bit_clear_xor")
+    public fn sha3BitClearXor(_ b: SIMD<U64, N>, _ c: SIMD<U64, N>) -> SIMD<U64, N>
+}
+
+extension SIMD where Scalar == U8 {
+    /// One round of AES's encryption: ShiftRows, SubBytes and MixColumns of
+    /// the state, then the round key added (x86-64's `aesenc`; AArch64's
+    /// `aese` with no key, `aesmc`, and the key added). N is 16, a state's
+    /// bytes in the order FIPS 197 lays them out; or 32 or 64, two or four
+    /// states each with its own key, where `.Aes256` or `.Aes512` is there
+    /// (x86-64's VAES).
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Aes) {
+    ///     // FIPS 197's appendix B: the state at the start of round 1, its key, and the next state.
+    ///     let state = SIMD<U8, 16>([0x19, 0x3D, 0xE3, 0xBE, 0xA0, 0xF4, 0xE2, 0x2B, 0x9A, 0xC6, 0x8D, 0x2A, 0xE9, 0xF8, 0x48, 0x08])
+    ///     let key = SIMD<U8, 16>([0xA0, 0xFA, 0xFE, 0x17, 0x88, 0x54, 0x2C, 0xB1, 0x23, 0xA3, 0x39, 0x39, 0x2A, 0x6C, 0x76, 0x05])
+    ///     let next = SIMD<U8, 16>([0xA4, 0x9C, 0x7F, 0xF2, 0x68, 0x9F, 0x35, 0x2B, 0x6B, 0x5B, 0xEA, 0x43, 0x02, 0x6A, 0x50, 0x49])
+    ///     assert(state.aesEncryptRound(key: key) == next)
+    /// }
+    /// ```
+    @builtin("simd_aes_encrypt")
+    public fn aesEncryptRound(key: SIMD<U8, N>) -> SIMD<U8, N>
+
+    /// AES's last round of encryption, which has no MixColumns (x86-64's
+    /// `aesenclast`; AArch64's `aese` and the key added). N is 16, or 32
+    /// or 64 as `aesEncryptRound`.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Aes) {
+    ///     let state = SIMD<U8, 16>.sequence(start: 0, step: 17)
+    ///     let zero = SIMD<U8, 16>()
+    ///     assert(state.aesEncryptLastRound(key: zero).aesDecryptLastRound(key: zero) == state)
+    /// }
+    /// ```
+    @builtin("simd_aes_encrypt_last")
+    public fn aesEncryptLastRound(key: SIMD<U8, N>) -> SIMD<U8, N>
+
+    /// One round of AES's equivalent inverse cipher: InvShiftRows,
+    /// InvSubBytes and InvMixColumns, then the round key added, which is to
+    /// have been through `aesInverseMixColumns` (x86-64's `aesdec`; AArch64's
+    /// `aesd` with no key, `aesimc`, and the key added). N is 16, or 32 or
+    /// 64 as `aesEncryptRound`.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Aes) {
+    ///     let state = SIMD<U8, 16>.sequence(start: 3, step: 13)
+    ///     let zero = SIMD<U8, 16>()
+    ///     assert(state.aesDecryptRound(key: zero) == state.aesDecryptLastRound(key: zero).aesInverseMixColumns())
+    /// }
+    /// ```
+    @builtin("simd_aes_decrypt")
+    public fn aesDecryptRound(key: SIMD<U8, N>) -> SIMD<U8, N>
+
+    /// AES's last round of decryption, with no InvMixColumns (x86-64's
+    /// `aesdeclast`; AArch64's `aesd` and the key added). N is 16, or 32
+    /// or 64 as `aesEncryptRound`.
+    @builtin("simd_aes_decrypt_last")
+    public fn aesDecryptLastRound(key: SIMD<U8, N>) -> SIMD<U8, N>
+
+    /// InvMixColumns of the state: a round key of encryption made one of
+    /// decryption (x86-64's `aesimc`, AArch64's `aesimc`). N is 16.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Aes) {
+    ///     // FIPS 197's appendix A.1: round key 1 of 2b7e1516 28aed2a6 abf71588 09cf4f3c.
+    ///     let key = SIMD<U8, 16>([0xA0, 0xFA, 0xFE, 0x17, 0x88, 0x54, 0x2C, 0xB1, 0x23, 0xA3, 0x39, 0x39, 0x2A, 0x6C, 0x76, 0x05])
+    ///     let inverse = SIMD<U8, 16>([0x2B, 0x37, 0x08, 0xA7, 0xF2, 0x62, 0xD4, 0x05, 0xBC, 0x3E, 0xBD, 0xBF, 0x4B, 0x61, 0x7D, 0x62])
+    ///     assert(key.aesInverseMixColumns() == inverse)
+    /// }
+    /// ```
+    @builtin("simd_aes_inverse_mix_columns")
+    public fn aesInverseMixColumns() -> SIMD<U8, N>
+
+    /// What AES's key expansion needs of a round key (x86-64's
+    /// `aeskeygenassist`; AArch64's `aese` with no key and a shuffle): as
+    /// four U32s, SubWord of word 1, RotWord of that with the round
+    /// constant added, and the same of word 3. N is 16.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Aes) {
+    ///     let key = SIMD<U8, 16>([0x2B, 0x7E, 0x15, 0x16, 0x28, 0xAE, 0xD2, 0xA6, 0xAB, 0xF7, 0x15, 0x88, 0x09, 0xCF, 0x4F, 0x3C])
+    ///     let assist = SIMD<U8, 16>([0x34, 0xE4, 0xB5, 0x24, 0xE5, 0xB5, 0x24, 0x34, 0x01, 0x8A, 0x84, 0xEB, 0x8B, 0x84, 0xEB, 0x01])
+    ///     assert(key.aesKeyGenerationAssist(roundConstant: 1) == assist)
+    /// }
+    /// ```
+    @builtin("simd_aes_key_assist")
+    public fn aesKeyGenerationAssist(roundConstant: U8) -> SIMD<U8, N>
+}
+
+extension SIMD where Scalar == U32 {
+    /// Four rounds of SHA-1, of A, B, C and D in lanes 3 to 0, and E added
+    /// to the first word of the four in lanes 3 to 0; 'function' (0 to 3,
+    /// a constant) is which twenty rounds' function and constant (x86-64's
+    /// `sha1rnds4`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .X86_64 {
+    ///     let abcd = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(abcd.sha1Rounds4(SIMD([5, 6, 7, 8]), function: 0) == SIMD([0xD6A0_9E88, 0xAAB4_6F83, 0x34BA_3B77, 0x344A_868D]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_rounds4")
+    public fn sha1Rounds4(_ words: SIMD<U32, N>, function: Int) -> SIMD<U32, N>
+
+    /// The next four rounds' E, A of this rotated by 30, added to the
+    /// first of the words (x86-64's `sha1nexte`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .X86_64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha1NextE(SIMD([5, 6, 7, 8])) == SIMD([5, 6, 7, 9]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_next_e")
+    public fn sha1NextE(_ words: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// SHA-1's message schedule, its first part: the words sixteen and
+    /// fourteen before each of the next four, added (x86-64's `sha1msg1`).
+    /// N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .X86_64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha1Message1(SIMD([5, 6, 7, 8])) == SIMD([6, 10, 2, 6]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_message1")
+    public fn sha1Message1(_ next: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Its second part: the next four words (x86-64's `sha1msg2`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .X86_64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha1Message2(SIMD([5, 6, 7, 8])) == SIMD([14, 14, 10, 6]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_message2")
+    public fn sha1Message2(_ previous: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Two rounds of SHA-256, of C, D, G and H in lanes 3 to 0, A, B, E and
+    /// F in 'abef', and the two rounds' words and constants added in lanes
+    /// 0 and 1 of 'wk': the next A, B, E and F (x86-64's `sha256rnds2`).
+    /// N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .X86_64 {
+    ///     let cdgh = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(cdgh.sha256Rounds2(SIMD([5, 6, 7, 8]), SIMD([9, 10, 11, 12])) == SIMD([0x18C0_0311, 0x4641_9094, 0x1900_2314, 0x64AE_2134]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_rounds2")
+    public fn sha256Rounds2(_ abef: SIMD<U32, N>, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// SHA-256's message schedule, its first part: σ0 of the next words
+    /// added (x86-64's `sha256msg1`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .X86_64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha256Message1(SIMD([5, 6, 7, 8])) == SIMD([0x0400_8001, 0x0600_C002, 0x0801_0003, 0x0A01_4004]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_message1")
+    public fn sha256Message1(_ next: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Its second part: σ1 of the words before added (x86-64's
+    /// `sha256msg2`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .X86_64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha256Message2(SIMD([5, 6, 7, 8])) == SIMD([0x0003_6001, 0x0005_0002, 0xDC00_A0DC, 0x2001_4146]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_message2")
+    public fn sha256Message2(_ previous: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Four rounds of SHA-1 of the first twenty's function, Ch, of A, B, C
+    /// and D in lanes 0 to 3, E, and the four rounds' words and constant
+    /// added (AArch64's `sha1c`, .NET's `Sha1.HashUpdateChoose`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .Arm64 {
+    ///     let abcd = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(abcd.sha1HashUpdateChoose(5, SIMD([9, 10, 11, 12])) == SIMD([0xC01A_41DC, 0x8000_D20E, 0x1A4, 0xD]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_choose")
+    public fn sha1HashUpdateChoose(_ e: U32, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// The same with the function of rounds 20 to 39 and 60 to 79, parity
+    /// (AArch64's `sha1p`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .Arm64 {
+    ///     let abcd = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(abcd.sha1HashUpdateParity(5, SIMD([9, 10, 11, 12])) == SIMD([0x8019_D0C0, 0xC000_CE51, 0x2000_019C, 0xC000_000C]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_parity")
+    public fn sha1HashUpdateParity(_ e: U32, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// The same with the function of rounds 40 to 59, Maj (AArch64's
+    /// `sha1m`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .Arm64 {
+    ///     let abcd = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(abcd.sha1HashUpdateMajority(5, SIMD([9, 10, 11, 12])) == SIMD([0x8018_3DD8, 0xC1EE, 0xC000_0183, 0xC]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_majority")
+    public fn sha1HashUpdateMajority(_ e: U32, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// SHA-1's message schedule, its first part (AArch64's `sha1su0`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .Arm64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha1ScheduleUpdate0(SIMD([5, 6, 7, 8]), SIMD([9, 10, 11, 12])) == SIMD([11, 12, 13, 14]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_schedule0")
+    public fn sha1ScheduleUpdate0(_ x: SIMD<U32, N>, _ y: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Its second part (AArch64's `sha1su1`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha1) && Platform.architecture == .Arm64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha1ScheduleUpdate1(SIMD([5, 6, 7, 8])) == SIMD([14, 10, 22, 20]))
+    /// }
+    /// ```
+    @builtin("simd_sha1_schedule1")
+    public fn sha1ScheduleUpdate1(_ x: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Four rounds of SHA-256, of A, B, C and D in lanes 0 to 3, E to H, and
+    /// the four rounds' words and constants added: the next A to D
+    /// (AArch64's `sha256h`, .NET's `Sha256.HashUpdate1`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .Arm64 {
+    ///     let abcd = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(abcd.sha256HashUpdate1(SIMD([5, 6, 7, 8]), SIMD([9, 10, 11, 12])) == SIMD([0x24A4_1E7D, 0x9919_A766, 0x7114_274C, 0x54A8_069A]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_hash1")
+    public fn sha256HashUpdate1(_ efgh: SIMD<U32, N>, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// The same four rounds' next E to H, of E to H in this and A to D
+    /// (AArch64's `sha256h2`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .Arm64 {
+    ///     let efgh = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(efgh.sha256HashUpdate2(SIMD([5, 6, 7, 8]), SIMD([9, 10, 11, 12])) == SIMD([0x0498_447A, 0xE417_D640, 0x5EF0_4F95, 0x0420_0097]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_hash2")
+    public fn sha256HashUpdate2(_ abcd: SIMD<U32, N>, _ wk: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// SHA-256's message schedule, its first part (AArch64's `sha256su0`).
+    /// N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .Arm64 {
+    ///     assert(SIMD<U32, 4>([1, 2, 3, 4]).sha256ScheduleUpdate0(SIMD([5, 6, 7, 8])) == SIMD([0x0400_8001, 0x0600_C002, 0x0801_0003, 0x0A01_4004]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_schedule0")
+    public fn sha256ScheduleUpdate0(_ x: SIMD<U32, N>) -> SIMD<U32, N>
+
+    /// Its second part (AArch64's `sha256su1`). N is 4.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Sha256) && Platform.architecture == .Arm64 {
+    ///     let w = SIMD<U32, 4>([1, 2, 3, 4])
+    ///     assert(w.sha256ScheduleUpdate1(SIMD([5, 6, 7, 8]), SIMD([9, 10, 11, 12])) == SIMD([0x0004_E007, 0x0007_8009, 0xEC03_6145, 0x3005_A1F0]))
+    /// }
+    /// ```
+    @builtin("simd_sha256_schedule1")
+    public fn sha256ScheduleUpdate1(_ x: SIMD<U32, N>, _ y: SIMD<U32, N>) -> SIMD<U32, N>
+}
+
+extension U32 {
+    /// This CRC-32 register (IEEE 802.3's polynomial, reflected, neither
+    /// complemented) after the eight bytes of a word, the least significant
+    /// first (AArch64's `crc32x`; .NET's `Crc32.Arm64.ComputeCrc32`).
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Crc32) {
+    ///     let word: U64 = 0x3837_3635_3433_3231 // "12345678", the "1" lowest
+    ///     assert(U32(0xFFFF_FFFF).crc32Updated(with: word) == 0x651F_2550)
+    /// }
+    /// ```
+    @builtin("simd_crc32")
+    public fn crc32Updated(with word: U64) -> U32
+
+    /// The same after one byte (AArch64's `crc32b`).
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Crc32) {
+    ///     assert(U32(0xFFFF_FFFF).crc32Updated(with: U8(0x31)) == 0x7C23_1048)
+    /// }
+    /// ```
+    @builtin("simd_crc32")
+    public fn crc32Updated(with byte: U8) -> U32
+
+    /// This CRC-32C register (Castagnoli's polynomial) after the eight
+    /// bytes of a word, the least significant first (x86-64's `crc32`
+    /// of SSE4.2, AArch64's `crc32cx`).
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Crc32c) {
+    ///     let word: U64 = 0x3837_3635_3433_3231 // "12345678", the "1" lowest
+    ///     assert(U32(0xFFFF_FFFF).crc32cUpdated(with: word) == 0x9F78_7F65)
+    /// }
+    /// ```
+    @builtin("simd_crc32c")
+    public fn crc32cUpdated(with word: U64) -> U32
+
+    /// The same after one byte.
+    ///
+    /// ```sable
+    /// if Platform.processorHas(.Crc32c) {
+    ///     assert(U32(0xFFFF_FFFF).crc32cUpdated(with: U8(0x31)) == 0x6F0A_661C)
+    /// }
+    /// ```
+    @builtin("simd_crc32c")
+    public fn crc32cUpdated(with byte: U8) -> U32
+}

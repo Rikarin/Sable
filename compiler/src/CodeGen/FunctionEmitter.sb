@@ -23,6 +23,18 @@ public final class FunctionEmitter {
     let suffix: String
     let copy: Bool
 
+    /// The suffix of the copies its calls go to, where they have one
+    /// (LlvmEmitter.buildCallee): its own, or for a function whose
+    /// instructions' features pass vectors otherwise than the baseline, its
+    /// copies' (LlvmEmitterVectorised.sb's featureCopies).
+    let calls: String
+
+    /// Whether this is a build for AVX2 or AVX-512 of a function taking or
+    /// giving a vector, called through its entry that passes them in memory
+    /// (LlvmEmitterVectorised.sb): not 'noinline', so that the entry, and a
+    /// build of the same width calling it, may inline it.
+    let entered: Bool
+
     /// What each SIL value is called, or its constant text.
     var names: Dictionary<SilValue, String> = [:]
 
@@ -55,6 +67,14 @@ public final class FunctionEmitter {
     /// Instructions an earlier one has written already, as part of its own.
     var folded: Set<SilInstruction> = Set()
 
+    /// The target features the processor's instructions the function uses
+    /// need (LlvmEmitterInstructions.sb): its 'target-features', with a
+    /// build's own.
+    var instructionFeatures: Set<String> = Set()
+
+    /// Whether it is compiled for SSSE3, once found ('hasSsse3').
+    var ssse3Known: Bool? = none
+
     /// The arrays, by address, that an 'array_set' earlier in the block made
     /// the only reference to their buffers, with nothing since that could
     /// share one ('keepsSole'): a write to one again needs its index
@@ -69,6 +89,10 @@ public final class FunctionEmitter {
     /// is first asked for: its growth and its destroy, which may come first
     /// in the function's text, tell it from the heap's array it may become.
     var frameBlocks: Dictionary<BuiltinInst, String> = [:]
+
+    /// The capacity of each headerless array of elements whose size is
+    /// known only at run time, computed where the function starts.
+    var frameCapacities: Dictionary<BuiltinInst, String> = [:]
 
     var soleBlockSlotsMade: Set<SilValue>? = none
 
@@ -117,11 +141,13 @@ public final class FunctionEmitter {
 
     // Fields other parts added.
 
-    public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false) {
+    public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false, entered: Bool = false, calls: String? = none) {
         self.emitter = emitter
         self.function = function
         self.suffix = suffix
         self.copy = copy
+        self.entered = entered
+        self.calls = calls ?? suffix
     }
 }
 
@@ -163,7 +189,7 @@ extension FunctionEmitter {
         if let builtin = instruction as? BuiltinInst {
             match builtin.name {
                 case "array_set", "array_count", "array_get", "array_get_borrowed" => return true
-                default                                                            => return Simplify.onlyComputes(builtin.name)
+                default                                                            => return Simplify.onlyComputes(builtin)
             }
         }
 
@@ -345,6 +371,59 @@ extension FunctionEmitter {
         return literal.operands.count + (frameArrays.appended[literal] ?? 0)
     }
 
+    /// The bytes of the header of a headerless array of elements whose
+    /// size is known only at run time, before its elements: the header's
+    /// (40 on a 64-bit target, 36 on wasm32) rounded up to the 16 any
+    /// element is aligned to at most, as the runtime's arrays made in the
+    /// frame have (sable_stack_array).
+    static var runtimeSizedHeaderBytes: Int => 48
+
+    /// Whether a headerless array's elements are of a size known only at
+    /// run time (a generic function compiled once, docs/06 §6.2, #765): its
+    /// block's size, its capacity and its elements' places are computed from
+    /// their stride, which their metadata gives.
+    fn sizedAtRunTime(_ literal: BuiltinInst) -> Bool => SilType.isIndirect((literal.type as! ArrayType).element)
+
+    /// frameCapacity as IR. Of elements sized at run time, one that grows
+    /// has as many more as StackHeaders.grownRoom bytes hold by their
+    /// stride, computed where the function starts (as many as the bytes, of
+    /// elements of no size, which take none).
+    fn frameCapacityText(_ literal: BuiltinInst) -> String {
+        if !sizedAtRunTime(literal) || !frameArrays.grown.contains(literal) {
+            return "\(frameCapacity(literal))"
+        }
+
+        if let made = frameCapacities[literal] {
+            return made
+        }
+
+        let stride = opaqueStride((literal.type as! ArrayType).element)
+        let sizeless = fresh()
+        let divisor = fresh()
+        let more = fresh()
+        let capacity = fresh()
+        entryAllocas.append("  \(sizeless) = icmp eq i64 \(stride), 0\n")
+        entryAllocas.append("  \(divisor) = select i1 \(sizeless), i64 1, i64 \(stride)\n")
+        entryAllocas.append("  \(more) = udiv i64 \(StackHeaders.grownRoom), \(divisor)\n")
+        entryAllocas.append("  \(capacity) = add nuw nsw i64 \(more), \(literal.operands.count)\n")
+        frameCapacities[literal] = capacity
+        return capacity
+    }
+
+    /// Where a headerless array's elements start in its block of the frame,
+    /// past the header written there: by the layout of one lent, or of
+    /// elements sized at run time, at runtimeSizedHeaderBytes.
+    fn frameRoomOf(_ literal: BuiltinInst, _ block: String) -> String {
+        let room = fresh()
+        if sizedAtRunTime(literal) {
+            line("\(room) = getelementptr inbounds i8, ptr \(block), i64 \(FunctionEmitter.runtimeSizedHeaderBytes)")
+        } else {
+            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(block), i32 0, i32 1")
+        }
+
+        return room
+    }
+
     /// The layout of a headerless array appended to: its count, and its
     /// elements with room for as many more as it is appended to.
     fn countedArrayType(_ literal: BuiltinInst) -> String => "{ i64, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
@@ -363,17 +442,16 @@ extension FunctionEmitter {
             return elements
         }
 
-        var layout: String
         if frameArrays.lent.contains(literal) {
-            layout = lentArrayType(literal)
-        } else if frameArrays.appended[literal] != none {
-            layout = countedArrayType(literal)
-        } else {
+            return frameRoomOf(literal, array)
+        }
+
+        if frameArrays.appended[literal] == none {
             return array
         }
 
         let elements = fresh()
-        line("\(elements) = getelementptr inbounds \(layout), ptr \(array), i32 0, i32 1")
+        line("\(elements) = getelementptr inbounds \(countedArrayType(literal)), ptr \(array), i32 0, i32 1")
         return elements
     }
 
@@ -425,9 +503,9 @@ extension FunctionEmitter {
     /// the heap's snapshots), so that its first append makes it an array of
     /// the heap, which the snapshots see holding them.
     fn frameRoom(_ literal: BuiltinInst) -> String {
-        let capacity = frameCapacity(literal)
-        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == literal.operands.count {
-            return "\(capacity)"
+        let capacity = frameCapacityText(literal)
+        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == "\(literal.operands.count)" {
+            return capacity
         }
 
         let tracked = fresh()
@@ -439,10 +517,48 @@ extension FunctionEmitter {
         return room
     }
 
-    /// The frame's block of a headerless array that grows: its header and its room.
+    /// The header of a headerless array lent written in its block of the
+    /// frame: what a function lent it reads, and the capacity, as the
+    /// runtime's would be; nothing counted, but itself, as the first of
+    /// those that hold one held by its slices. Where its elements go.
+    fn writeFrameHeader(_ literal: BuiltinInst, _ block: String) -> String {
+        if frameArrays.held.contains(literal) {
+            line("store i32 1, ptr \(frameHolds(literal))")
+        }
+
+        let room = frameRoomOf(literal, block)
+        let countField = fresh()
+        let capacityField = fresh()
+        let elementsField = fresh()
+        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 1")
+        line("store i64 \(literal.operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 2")
+        line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 3")
+        line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        return room
+    }
+
+    /// The frame's block of a headerless array that grows or is held, or of
+    /// elements sized at run time that is lent: its header and its room.
     fn frameBlock(_ literal: BuiltinInst) -> String {
         if let made = frameBlocks[literal] {
             return made
+        }
+
+        // Of elements sized at run time: a block of the header's bytes and
+        // the elements' by their stride, made where the function starts.
+        if sizedAtRunTime(literal) {
+            let stride = opaqueStride((literal.type as! ArrayType).element)
+            let capacity = frameCapacityText(literal)
+            let elementBytes = fresh()
+            let bytes = fresh()
+            let block = fresh()
+            entryAllocas.append("  \(elementBytes) = mul nuw nsw i64 \(stride), \(capacity)\n")
+            entryAllocas.append("  \(bytes) = add nuw nsw i64 \(elementBytes), \(FunctionEmitter.runtimeSizedHeaderBytes)\n")
+            entryAllocas.append("  \(block) = alloca i8, i64 \(bytes), align 16\n")
+            frameBlocks[literal] = block
+            return block
         }
 
         let made = scratch(lentArrayType(literal), align: LlvmEmitter.heapAlign)
@@ -615,10 +731,15 @@ extension FunctionEmitter {
             line("br i1 \(more), label %\(body), label %\(after)")
             continueAt(body)
             let at = fresh()
-            let value = fresh()
             line("\(at) = \(elementAt(element, elements, index))")
-            line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-            own(false, element, value)
+            if LlvmEmitter.held(element) {
+                opaqueWitness(element, LlvmEmitter.destroyWitness, [at])
+            } else {
+                let value = fresh()
+                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+                own(false, element, value)
+            }
+
             line("br label %\(step)")
             continueAt(step)
             line("\(next) = add nuw nsw i64 \(index), 1")
@@ -643,14 +764,14 @@ extension FunctionEmitter {
 
         // Its elements moved out of the frame to a buffer: the buffer freed.
         if grows {
-            let room = fresh()
+            let room = frameRoomOf(literal, array)
             let moved = fresh()
             let free = newLabel("arrayfree")
-            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(array), i32 0, i32 1")
             line("\(moved) = icmp ne ptr \(elements), \(room)")
             line("br i1 \(moved), label %\(free), label %\(gone!)")
             continueAt(free)
-            line("call void @sable_frame_array_free(ptr \(array), i64 \(LlvmEmitter.size(element)))")
+            let size = sizedAtRunTime(literal) ? opaqueStride(element) : "\(LlvmEmitter.size(element))"
+            line("call void @sable_frame_array_free(ptr \(array), i64 \(size))")
         }
 
         if let gone = gone {
@@ -661,11 +782,10 @@ extension FunctionEmitter {
         // Emptied: the frame's again, as it was made, empty.
         if let slot = emptied {
             let frame = frameBlock(literal)
-            let room = fresh()
+            let room = frameRoomOf(literal, frame)
             let countField = fresh()
             let capacityField = fresh()
             let elementsField = fresh()
-            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(frame), i32 0, i32 1")
             line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 1")
             line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
             line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 2")
@@ -1049,9 +1169,57 @@ extension FunctionEmitter {
             return made
         }
 
-        // A function, of any type: two words, the second counted.
-        if part is ThickFunctionType {
-            return emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit)))
+        // A function: two words, the second counted, as any closure is,
+        // named by its signature made from its parts' (#894).
+        // In the generic convention, a result or an error of a type
+        // parameter's is written where the last parameters say: named as
+        // the result and the error they are.
+        if let thick = part as? ThickFunctionType {
+            let signature = thick.signature
+            var parameters = signature.parameters
+            var thrown = signature.thrown
+            if let error = thrown as? AddressType, !parameters.isEmpty {
+                parameters.removeLast()
+                thrown = error.pointee
+            }
+
+            var result = signature.result
+            if thick.writesResult, let written = parameters.last as? AddressType {
+                parameters.removeLast()
+                result = written.pointee
+            }
+
+            var parts: String[>..] = []
+            var inouts = 0
+            for (i, parameter) in parameters.enumerated() {
+                var seen = parameter
+                if let changed = parameter as? AddressType {
+                    seen = changed.pointee
+                    if i < 63 {
+                        inouts |= 1 << i
+                    }
+                }
+
+                parts.append(partMetadata(seen))
+            }
+
+            parts.append(partMetadata(result))
+            if let error = thrown {
+                parts.append(partMetadata(error))
+            }
+
+            let list = fresh()
+            entryAllocas.append("  \(list) = alloca [\(parts.count) x ptr], align 8\n")
+            for i in 0..<parts.count {
+                let at = fresh()
+                entryAllocas.append("  \(at) = getelementptr inbounds [\(parts.count) x ptr], ptr \(list), i32 0, i32 \(i)\n")
+                entryAllocas.append("  store ptr \(parts[i]), ptr \(at)\n")
+            }
+
+            let like = emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit)))
+            let made = fresh()
+            entryAllocas.append("  \(made) = call ptr @sable_function_type(ptr \(emitter.runtimeCache()), ptr \(like), i64 \(parameters.count), ptr \(list), i64 \(thrown == none ? 0 : 1), i64 \(inouts))\n")
+            return made
         }
 
         return opaqueMetadata(part)
@@ -1758,17 +1926,45 @@ extension FunctionEmitter {
 
         let symbol = LlvmEmitter.global(function.name + suffix)
         let inlining = function.inline == .Always ? " alwaysinline" : function.inline == .Never ? " noinline" : ""
+        // The features the function is compiled for beyond the target's: a
+        // build's or a copy's, and the processor's instructions it uses —
+        // what LLVM then inlines only into a function with them too. The
+        // baseline's build is no longer to be inlined into its chooser,
+        // which has not.
+        var built = emitter.buildFeatures(suffix)
         var attributes: String
         if copy {
-            attributes = inlining + " " + (suffix == LlvmEmitter.widestSuffix ? LlvmEmitter.widestTarget : LlvmEmitter.wideTarget)
+            attributes = inlining
         } else if suffix == LlvmEmitter.baselineSuffix {
             attributes = " alwaysinline"
-        } else if suffix == LlvmEmitter.wideSuffix {
-            attributes = " " + LlvmEmitter.wideAttributes
-        } else if suffix == LlvmEmitter.widestSuffix {
-            attributes = " " + LlvmEmitter.widestAttributes
+        } else if suffix == LlvmEmitter.wideSuffix || suffix == LlvmEmitter.widestSuffix {
+            attributes = entered ? "" : " noinline"
         } else {
             attributes = inlining + (Inliner.cold(function) ? " cold" : "")
+        }
+
+        if !instructionFeatures.isEmpty {
+            // Those the build or copy is not already compiled for.
+            let had = "," + (built ?? "") + ","
+            var features: String[>..] = []
+            for feature in instructionFeatures {
+                if !had.contains("," + feature + ",") {
+                    features.append(feature)
+                }
+            }
+
+            features.sort()
+            let more = features.joined(separator: ",")
+            if let features = built {
+                built = more.isEmpty ? features : features + "," + more
+            } else {
+                attributes = attributes.replacing(" alwaysinline", with: "")
+                built = more
+            }
+        }
+
+        if let features = built {
+            attributes += " " + LlvmEmitter.targetFeatures(features)
         }
 
         text.append("define ")
@@ -2413,18 +2609,26 @@ extension FunctionEmitter {
     }
 
     /// Traps unless the index, and the elements after it, as many as are
-    /// wanted in all, are in range: one comparison, of the index with the
-    /// first that has too few from it on — none has enough, and that is 0,
-    /// in an array of fewer.
+    /// wanted in all, are in range. One element: one comparison, unsigned,
+    /// of the index with the count. Several (a vector's load): the index
+    /// neither below 0 nor past the last that has enough from it on, the
+    /// count less as many, which is below 0 in an array of fewer — a signed
+    /// pair LLVM folds against a loop's own test of the index (#888), where
+    /// it could not see through 'usub.sat' of the count.
     fn indexTraps(_ index: String, _ count: String, _ elements: Int) {
-        var limit = count
+        let outside = fresh()
         if elements > 1 {
-            limit = fresh()
-            line("\(limit) = call i64 @llvm.usub.sat.i64(i64 \(count), i64 \(elements - 1))")
+            let last = fresh()
+            let negative = fresh()
+            let past = fresh()
+            line("\(last) = sub nsw i64 \(count), \(elements)")
+            line("\(negative) = icmp slt i64 \(index), 0")
+            line("\(past) = icmp sgt i64 \(index), \(last)")
+            line("\(outside) = or i1 \(negative), \(past)")
+        } else {
+            line("\(outside) = icmp uge i64 \(index), \(count)")
         }
 
-        let outside = fresh()
-        line("\(outside) = icmp uge i64 \(index), \(limit)")
         trapIf(outside, "array index out of range")
     }
 
@@ -2435,24 +2639,12 @@ extension FunctionEmitter {
         trapIf(negative, "array index out of range")
     }
 
-    /// The scalar at a byte of a string, or where the next starts: an ASCII
-    /// byte's read in place, any other's a call — which is also where an
-    /// offset not known to be in range traps.
-    fn asciiOrCall(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String, _ inRange: Bool) {
+    /// The scalar at a cursor of a string, or where the next starts: an
+    /// ASCII byte's read in place, any other's a call. The cursor is known
+    /// to be in range.
+    fn asciiOrCall(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         let call = newLabel("wide")
         let done = newLabel("scalar")
-        if !inRange {
-            let lengthAt = fresh()
-            let length = fresh()
-            let inside = fresh()
-            let read = newLabel("inside")
-            line("\(lengthAt) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-            line("\(length) = load i64, ptr \(lengthAt), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
-            line("\(inside) = icmp ult i64 \(operands[1]), \(length)")
-            line("br i1 \(inside), label %\(read), label %\(call)")
-            continueAt(read)
-        }
-
         let bytes = fresh()
         let at = fresh()
         let value = fresh()
@@ -2470,10 +2662,6 @@ extension FunctionEmitter {
         line(scalar ? "\(fast) = zext i8 \(value) to i32" : "\(fast) = add i64 \(operands[1]), 1")
         line("br label %\(done)")
         continueAt(call)
-        if !inRange {
-            siteForRuntime()
-        }
-
         line("\(slow) = call \(scalar ? "i32" : "i64") @sable_\(builtin.name)(ptr \(operands[0]), i64 \(operands[1]))")
         line("br label %\(done)")
         continueAt(done)

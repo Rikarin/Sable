@@ -17,7 +17,12 @@ extension Binder {
             return bindModuleMember(syntax, named, Binder.writtenName(syntax.name.node, raw: true))
         }
 
-        var receiver = bindExpression(syntax.expression)
+        var receiver = typeWrittenAsValue(syntax.expression) ?? bindExpression(syntax.expression)
+
+        // 'Int?.make()': after a type, '?' is the optional's, not a chain.
+        if !isDot, let written = receiver as? BoundTypeExpression {
+            receiver = BoundTypeExpression(syntax.expression.node, OptionalTypeSymbol(written.referencedType))
+        }
 
         // A member of a reference is the member of what it refers to.
         if let reference = receiver.type as? ReferenceTypeSymbol {
@@ -308,6 +313,74 @@ extension Binder {
         }
 
         return member
+    }
+
+    /// '[String: Int].make()', '(Int, String).make()' and 'Int[].make()':
+    /// a type the parser read as a value, as it is written as one would
+    /// be, where every part of it names a type (SYNTAX.md "Metatypes").
+    /// None where it is not one, to be bound as the value it is.
+    fn typeWrittenAsValue(_ expression: ExpressionSyntax) -> BoundExpression? {
+        let node = expression.node
+        guard DictionaryExpressionSyntax.cast(node) != none || TupleExpressionSyntax.cast(node) != none || ElementAccessExpressionSyntax.cast(node) != none,
+            let type = typeNamedBy(expression) else {
+            return none
+        }
+
+        let result = BoundTypeExpression(node, sub(type))
+        record(node, result)
+        return result
+    }
+
+    /// The type a part of a type written as a value names, none where it
+    /// names none: a name is bound to see, with nothing it reports kept.
+    fn typeNamedBy(_ expression: ExpressionSyntax) -> TypeSymbol? {
+        let node = expression.node
+        if let dictionary = DictionaryExpressionSyntax.cast(node) {
+            guard dictionary.colonToken == none, dictionary.entries.count == 1, let definition = core.dictionary,
+                let key = typeNamedBy(dictionary.entries[0].key), let value = typeNamedBy(dictionary.entries[0].value) else {
+                return none
+            }
+
+            compilation.typeBinder.checkTypeArguments(definition, [key, value], node.span, containingSymbol, node)
+            return definition.construct([key, value])
+        }
+
+        if let tuple = TupleExpressionSyntax.cast(node) {
+            var types: TypeSymbol[>..] = []
+            var labels: String?[>..] = []
+            for element in tuple.elements {
+                guard let type = typeNamedBy(element.expression) else {
+                    return none
+                }
+
+                types.append(type)
+                labels.append(element.nameToken.map { $0.text })
+            }
+
+            return types.isEmpty ? none : TupleTypeSymbol(types, labels)
+        }
+
+        // 'Int[]': no value is indexed by nothing.
+        if let element = ElementAccessExpressionSyntax.cast(node) {
+            guard element.questionToken == none, element.argumentList.openToken.kind == SableKind.OpenBracketToken.raw, element.argumentList.arguments.isEmpty,
+                let elementType = typeNamedBy(element.expression) else {
+                return none
+            }
+
+            return ArrayTypeSymbol(elementType, .Fixed)
+        }
+
+        if let parenthesized = ParenthesizedExpressionSyntax.cast(node) {
+            return typeNamedBy(parenthesized.expression)
+        }
+
+        let named = IdentifierNameSyntax.cast(node) != none || GenericNameSyntax.cast(node) != none || TypeExpressionSyntax.cast(node) != none || SelfExpressionSyntax.cast(node) != none
+        let qualified = MemberAccessExpressionSyntax.cast(node).map { $0.operatorToken.kind == SableKind.DotToken.raw } ?? false
+        guard named || qualified, let written = speculate(expression, none) as? BoundTypeExpression, !written.referencedType.isError else {
+            return none
+        }
+
+        return written.referencedType
     }
 
     /// The name a member access writes: an identifier's or a generic name's.

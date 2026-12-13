@@ -2340,3 +2340,169 @@ fn main() {
     let x: any Any = 3
     print(force(String.self, x))
 }
+//=== a-witness-casts-a-known-value-to-its-own-type-parameter
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#864) A witness generic over its own parameter casts a value of a type it
+// knows to that parameter ('Ping(..) as! R', 'as? R'): compiled once, the
+// value is asked of R's metadata. Called through an existential formed in
+// source, through one formed at run time from a type opened by its metadata
+// (as the dependency injection container does), and specialised; to a
+// struct holding a string, a class, and an existential, each cast both
+// succeeding and failing.
+module Test
+
+protocol Tag {
+    fn tag() -> String
+}
+
+struct Ping: Tag {
+    var text: String
+    fn tag() -> String => "ping \(text)"
+}
+
+struct Count: Tag {
+    var n: Int
+    fn tag() -> String => "count \(n)"
+}
+
+final class Node: Tag {
+    let name: String
+    init(_ name: String) { self.name = name }
+    fn tag() -> String => "node \(name)"
+}
+
+protocol Behavior {
+    fn forced<R: Tag>(_ request: R) -> String
+    fn asked<R: Tag>(_ request: R) -> String
+    fn boxed<R>(_ request: R) -> String
+}
+
+protocol Made {
+    init()
+}
+
+struct Rewrite: Behavior, Made {
+    init() {}
+
+    fn forced<R: Tag>(_ request: R) -> String {
+        if request is Ping {
+            return (Ping(text: "rewritten") as! R).tag()
+        }
+
+        if request is Node {
+            return (Node("made") as! R).tag()
+        }
+
+        return request.tag()
+    }
+
+    fn asked<R: Tag>(_ request: R) -> String {
+        if let ping = Ping(text: "maybe") as? R {
+            return "yes \(ping.tag())"
+        }
+
+        if let node = Node("maybe") as? R {
+            return "yes \(node.tag())"
+        }
+
+        return "no \(request.tag())"
+    }
+
+    fn boxed<R>(_ request: R) -> String {
+        if let held = Count(n: 7) as? R {
+            return "boxed \((held as! any Tag).tag())"
+        }
+
+        return "not boxed"
+    }
+}
+
+final class Rewritten: Behavior, Made {
+    init() {}
+
+    fn forced<R: Tag>(_ request: R) -> String {
+        if request is Count {
+            return (Count(n: 42) as! R).tag()
+        }
+
+        return request.tag()
+    }
+
+    fn asked<R: Tag>(_ request: R) -> String {
+        if let count = Count(n: 1) as? R {
+            return "yes \(count.tag())"
+        }
+
+        return "no \(request.tag())"
+    }
+
+    fn boxed<R>(_ request: R) -> String {
+        if let held = Ping(text: "in") as? R {
+            return "boxed \((held as! any Tag).tag())"
+        }
+
+        return "not boxed"
+    }
+}
+
+fn made<T: Made>(_ type: T.Type) -> any Any => T()
+
+fn run(_ behavior: any Behavior) {
+    print(behavior.forced(Ping(text: "a")))
+    print(behavior.forced(Node("b")))
+    print(behavior.forced(Count(n: 3)))
+    print(behavior.asked(Ping(text: "c")))
+    print(behavior.asked(Node("d")))
+    print(behavior.asked(Count(n: 4)))
+    let tag: any Tag = Count(n: 5)
+    print(behavior.boxed(tag))
+    print(behavior.boxed(Ping(text: "e")))
+}
+
+@main
+fn main() {
+    print("source")
+    run(Rewrite())
+
+    print("run time")
+    let types: (any Made.Type)[>..] = [Rewritten.self]
+    for type in types {
+        run(made(type) as! any Behavior)
+    }
+
+    print("specialised")
+    print(Rewrite().forced(Ping(text: "f")))
+    print(Rewritten().asked(Count(n: 6)))
+}
+//=== a-witness-forced-cast-of-a-known-value-to-its-own-type-parameter-traps
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#864) Compiled once and reached through an existential formed at run
+// time, 'as! R' of a value that is not an R traps as any failed cast does.
+module Test
+
+protocol Behavior {
+    fn forced<R>(_ request: R) -> R
+}
+
+protocol Made {
+    init()
+}
+
+final class Wrong: Behavior, Made {
+    init() {}
+    fn forced<R>(_ request: R) -> R => "not it" as! R
+}
+
+fn made<T: Made>(_ type: T.Type) -> any Any => T()
+
+@main
+fn main() {
+    let types: (any Made.Type)[>..] = [Wrong.self]
+    let behavior = made(types[0]) as! any Behavior
+    print(behavior.forced("it"))
+    print(behavior.forced(3))
+}

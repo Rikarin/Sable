@@ -1,0 +1,1315 @@
+module Sable.Crypto
+
+// AES and its modes, and GHASH, by the processor's instructions (SIMD's
+// aesEncryptRound and the rest, carrylessMultiplyLow and High: x86-64's
+// AES-NI and PCLMULQDQ, AArch64's AES and PMULL), where it has both
+// (aesByInstructions); the portable code (PortableModes, BitslicedAes,
+// PortableGhash) everywhere else, and either gives the same bytes. Nothing
+// here branches or indexes on the key or the data: only on their lengths.
+//
+// A round is x86-64's: the key added after MixColumns. AArch64's aese adds
+// it first, so there a round is given the key of the round before (roundKey)
+// and the last adds the last key itself, which LLVM folds into aese and aesd
+// as runtime/ciphers.c had it. Eight blocks go through the rounds side by
+// side (two AesFours), so that each round's instructions do not wait on
+// each other; GHASH sums eight blocks at a time by H to the eighth power
+// down to H, and reduces once (Gueron's, as in RFC 8452's appendix A: the
+// field's bits the other way round, made up for by the bytes reversed and H
+// doubled). Where x86-64 has VAES and VPCLMULQDQ (.Aes256, .Aes512), CTR
+// and GCM go by registers of two or four blocks, eight of them at a time,
+// and GHASH by H to the 16th or the 32nd power down.
+//
+// An AesKey's memory, where the processor has the instructions: how many
+// rounds at 0, the nonces' count at 8 (AeadState), the round keys at 16,
+// GHASH's powers of H from 256, H^32 first and H last, and the inverse
+// cipher's round keys at 768, which a key for GCM has no room for (AesKey).
+//
+// INSTRUCTION_BUILTINS: a compiler with the builtins defines it; the release
+// that builds compiler/ (tools/bootstrap/release.txt, 0.14.0) has neither, and
+// builds this module with the portable code alone. The test goes once the pin
+// has them.
+
+#if INSTRUCTION_BUILTINS
+
+/// Whether AES's modes are done by the processor's instructions: it has
+/// AES's rounds and the carry-less product GHASH needs, which the kernels'
+/// functions are compiled for together.
+@inline(always)
+fn aesByInstructions() -> Bool {
+    return Platform.processorHas(.Aes) && Platform.processorHas(.CarrylessMultiply)
+}
+
+/// Four blocks, side by side.
+struct AesFour {
+    var b0: SIMD<U8, 16>
+    var b1: SIMD<U8, 16>
+    var b2: SIMD<U8, 16>
+    var b3: SIMD<U8, 16>
+
+    @inline(always)
+    init(_ b0: SIMD<U8, 16>, _ b1: SIMD<U8, 16>, _ b2: SIMD<U8, 16>, _ b3: SIMD<U8, 16>) {
+        self.b0 = b0
+        self.b1 = b1
+        self.b2 = b2
+        self.b3 = b3
+    }
+
+    /// The four blocks at an address.
+    @inline(always)
+    unsafe static fn load(_ address: Int) -> AesFour {
+        let a = AesInstructions.load(address)
+        let b = AesInstructions.load(address &+ 16)
+        let c = AesInstructions.load(address &+ 32)
+        let d = AesInstructions.load(address &+ 48)
+        return AesFour(a, b, c, d)
+    }
+
+    /// So many blocks at an address, 1 to 4, and zeros for the rest.
+    @inline(always)
+    unsafe static fn load(_ address: Int, count: Int) -> AesFour {
+        let zero = SIMD<U8, 16>()
+        let a = AesInstructions.load(address)
+        let b = count > 1 ? AesInstructions.load(address &+ 16) : zero
+        let c = count > 2 ? AesInstructions.load(address &+ 32) : zero
+        let d = count > 3 ? AesInstructions.load(address &+ 48) : zero
+        return AesFour(a, b, c, d)
+    }
+
+    @inline(always)
+    unsafe fn store(_ address: Int) {
+        AesInstructions.store(b0, address)
+        AesInstructions.store(b1, address &+ 16)
+        AesInstructions.store(b2, address &+ 32)
+        AesInstructions.store(b3, address &+ 48)
+    }
+
+    /// The first so many, 1 to 4, written at an address.
+    @inline(always)
+    unsafe fn store(_ address: Int, count: Int) {
+        AesInstructions.store(b0, address)
+        if count > 1 {
+            AesInstructions.store(b1, address &+ 16)
+        }
+
+        if count > 2 {
+            AesInstructions.store(b2, address &+ 32)
+        }
+
+        if count > 3 {
+            AesInstructions.store(b3, address &+ 48)
+        }
+    }
+
+    @inline(always)
+    mutating fn mix(_ other: AesFour) {
+        b0 = b0 ^ other.b0
+        b1 = b1 ^ other.b1
+        b2 = b2 ^ other.b2
+        b3 = b3 ^ other.b3
+    }
+
+    @inline(always)
+    mutating fn start(_ key: SIMD<U8, 16>) {
+        b0 = AesInstructions.start(b0, key)
+        b1 = AesInstructions.start(b1, key)
+        b2 = AesInstructions.start(b2, key)
+        b3 = AesInstructions.start(b3, key)
+    }
+
+    @inline(always)
+    mutating fn round(_ key: SIMD<U8, 16>) {
+        b0 = AesInstructions.round(b0, key)
+        b1 = AesInstructions.round(b1, key)
+        b2 = AesInstructions.round(b2, key)
+        b3 = AesInstructions.round(b3, key)
+    }
+
+    @inline(always)
+    mutating fn last(_ before: SIMD<U8, 16>, _ key: SIMD<U8, 16>) {
+        b0 = AesInstructions.last(b0, before, key)
+        b1 = AesInstructions.last(b1, before, key)
+        b2 = AesInstructions.last(b2, before, key)
+        b3 = AesInstructions.last(b3, before, key)
+    }
+
+    @inline(always)
+    mutating fn unround(_ key: SIMD<U8, 16>) {
+        b0 = AesInstructions.unround(b0, key)
+        b1 = AesInstructions.unround(b1, key)
+        b2 = AesInstructions.unround(b2, key)
+        b3 = AesInstructions.unround(b3, key)
+    }
+
+    @inline(always)
+    mutating fn unlast(_ before: SIMD<U8, 16>, _ key: SIMD<U8, 16>) {
+        b0 = AesInstructions.unlast(b0, before, key)
+        b1 = AesInstructions.unlast(b1, before, key)
+        b2 = AesInstructions.unlast(b2, before, key)
+        b3 = AesInstructions.unlast(b3, before, key)
+    }
+}
+
+/// The kernels, each a function compiled for AES and the carry-less
+/// product, never inlined into one that is not: what Cipher, AesKey and
+/// AeadState run where 'aesByInstructions' says.
+struct AesInstructions {
+    static var encryptOffset: Int => 16
+
+    static var powersOffset: Int => 256
+
+    static var decryptOffset: Int => 768
+
+    /// How many powers of H there are, H to this power first.
+    static var powers: Int => 32
+
+    // ---- The kernels ----
+
+    /// The round keys of the key at an address, of 16, 24 or 32 bytes,
+    /// written at another, and the inverse cipher's where it has room.
+    @inline(never)
+    unsafe static fn expand(_ address: Int, key: Int, count: Int, inverse: Bool) {
+        let words = count / 4
+        let rounds = words + 6
+        store64(rounds unchecked as U64, address)
+        let w = address &+ encryptOffset
+        NativeMemory.copy(from: RawPtr<U8>(address: key), to: RawPtr<U8>(address: w), byteCount: count)
+        var constant: U32 = 1
+        var i = words
+        while i < 4 * (rounds + 1) {
+            var word = load32(w &+ 4 &* (i &- 1))
+            if i % words == 0 {
+                word = AesInstructions.substitute((word >> 8) | (word << 24)) ^ constant
+                constant = (constant << 1) ^ ((constant >> 7) &* 0x11B)
+            } else if words > 6 && i % words == 4 {
+                word = AesInstructions.substitute(word)
+            }
+
+            store32(load32(w &+ 4 &* (i &- words)) ^ word, w &+ 4 &* i)
+            i += 1
+        }
+
+        if inverse {
+            let inverted = address &+ decryptOffset
+            var r = 0
+            while r <= rounds {
+                let roundKey = load(w &+ 16 &* (rounds &- r))
+                store(r == 0 || r == rounds ? roundKey : roundKey.aesInverseMixColumns(), inverted &+ 16 &* r)
+                r += 1
+            }
+        }
+    }
+
+    /// GHASH's powers of H, the zero block enciphered, in the key's memory.
+    @inline(never)
+    unsafe static fn hashKey(_ key: Int) {
+        let rounds = load64(key) unchecked as Int
+        let words = SIMD<U64, 2>.reinterpreting(encrypt(key &+ encryptOffset, rounds, SIMD<U8, 16>()))
+        let high = words[0].byteSwapped
+        let low = words[1].byteSwapped
+
+        // H doubled, in the field with its bits the other way round.
+        let carry = high >> 63
+        let h = pair((low << 1) ^ carry, ((high << 1) | (low >> 63)) ^ (carry &* 0xC200_0000_0000_0000))
+        var power = h
+        var n = 1
+        while n <= powers {
+            store(SIMD<U8, 16>.reinterpreting(power), key &+ powersOffset &+ 16 &* (powers &- n))
+            if n < powers {
+                power = multiply(power, h)
+            }
+
+            n += 1
+        }
+    }
+
+    /// The block at an address enciphered, or deciphered, in place.
+    @inline(never)
+    unsafe static fn one(_ key: Int, _ block: Int, decrypt: Bool) {
+        let rounds = load64(key) unchecked as Int
+        if decrypt {
+            store(AesInstructions.decrypt(key &+ decryptOffset, rounds, load(block)), block)
+        } else {
+            store(encrypt(key &+ encryptOffset, rounds, load(block)), block)
+        }
+    }
+
+    /// What a cipher says done to so many bytes at one address, written at
+    /// another, which may be the same one: Cipher's 'work' and associated
+    /// data, as it has them.
+    @inline(never)
+    unsafe static fn run(_ cipher: Cipher, _ key: Int, _ work: Int, _ data: Int, _ dataCount: Int, _ input: Int, _ output: Int, _ count: Int) {
+        match cipher {
+            case .EcbEncrypt  => ecb(key, decrypt: false, input, output, count)
+            case .EcbDecrypt  => ecb(key, decrypt: true, input, output, count)
+            case .CbcEncrypt  => cbcEncrypt(key, work, input, output, count)
+            case .CbcDecrypt  => chained(key, feedback: false, work, input, output, count)
+            case .Ctr         => ctr(key, work, input, output, count)
+            case .CfbEncrypt  => cfbEncrypt(key, work, input, output, count)
+            case .CfbDecrypt  => cfbDecrypt(key, work, input, output, count)
+            case .Cfb8Encrypt => cfb8(key, decrypt: false, work, input, output, count)
+            case .Cfb8Decrypt => cfb8(key, decrypt: true, work, input, output, count)
+            case .GcmSeal     => gcm(key, sealing, work, data, dataCount, input, output, count)
+            case .GcmOpen     => gcm(key, opening, work, data, dataCount, input, output, count)
+            case .Ghash       => ghashOnly(key, work, data, dataCount, input, count)
+            case .CcmSeal     => ccm(key, decrypt: false, work, data, dataCount, input, output, count)
+            case .CcmOpen     => ccm(key, decrypt: true, work, data, dataCount, input, output, count)
+            case _            => { }
+        }
+    }
+
+    // ---- A block ----
+
+    @inline(always)
+    unsafe static fn load(_ address: Int) -> SIMD<U8, 16> => RawPtr<U8>(address: address).load(as: SIMD<U8, 16>.self)
+
+    @inline(always)
+    unsafe static fn store(_ block: SIMD<U8, 16>, _ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: block)
+    }
+
+    /// The block before the first round.
+    @inline(always)
+    static fn start(_ block: SIMD<U8, 16>, _ key: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return block
+        #else
+        return block ^ key
+        #endif
+    }
+
+    /// The key a round adds: on AArch64 the one before, which aese adds
+    /// first.
+    @inline(always)
+    unsafe static fn roundKey(_ keys: Int, _ round: Int) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return load(keys &+ 16 &* (round &- 1))
+        #else
+        return load(keys &+ 16 &* round)
+        #endif
+    }
+
+    @inline(always)
+    static fn round(_ block: SIMD<U8, 16>, _ key: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return (block ^ key).aesEncryptRound(key: SIMD<U8, 16>())
+        #else
+        return block.aesEncryptRound(key: key)
+        #endif
+    }
+
+    /// The last round, given the keys of the round before and its own.
+    @inline(always)
+    static fn last(_ block: SIMD<U8, 16>, _ before: SIMD<U8, 16>, _ key: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return (block ^ before).aesEncryptLastRound(key: key)
+        #else
+        return block.aesEncryptLastRound(key: key)
+        #endif
+    }
+
+    @inline(always)
+    static fn unround(_ block: SIMD<U8, 16>, _ key: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return (block ^ key).aesDecryptRound(key: SIMD<U8, 16>())
+        #else
+        return block.aesDecryptRound(key: key)
+        #endif
+    }
+
+    @inline(always)
+    static fn unlast(_ block: SIMD<U8, 16>, _ before: SIMD<U8, 16>, _ key: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        #if arch(arm64)
+        return (block ^ before).aesDecryptLastRound(key: key)
+        #else
+        return block.aesDecryptLastRound(key: key)
+        #endif
+    }
+
+    /// The S-box of each byte of a word: the last round of a state whose
+    /// four columns are the word, which ShiftRows leaves as it is.
+    @inline(always)
+    static fn substitute(_ word: U32) -> U32 {
+        let state = SIMD<U8, 16>.reinterpreting(SIMD<U32, 4>(repeating: word))
+        return SIMD<U32, 4>.reinterpreting(state.aesEncryptLastRound(key: SIMD<U8, 16>()))[0]
+    }
+
+    @inline(always)
+    unsafe static fn encrypt(_ keys: Int, _ rounds: Int, _ block: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        var b = start(block, load(keys))
+        var r = 1
+        while r < rounds {
+            b = round(b, roundKey(keys, r))
+            r += 1
+        }
+
+        return last(b, load(keys &+ 16 &* (rounds &- 1)), load(keys &+ 16 &* rounds))
+    }
+
+    @inline(always)
+    unsafe static fn decrypt(_ keys: Int, _ rounds: Int, _ block: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        var b = start(block, load(keys))
+        var r = 1
+        while r < rounds {
+            b = unround(b, roundKey(keys, r))
+            r += 1
+        }
+
+        return unlast(b, load(keys &+ 16 &* (rounds &- 1)), load(keys &+ 16 &* rounds))
+    }
+
+    /// Two blocks side by side.
+    @inline(always)
+    unsafe static fn encrypt(_ keys: Int, _ rounds: Int, _ a: inout SIMD<U8, 16>, _ b: inout SIMD<U8, 16>) {
+        let first = load(keys)
+        a = start(a, first)
+        b = start(b, first)
+        var r = 1
+        while r < rounds {
+            let key = roundKey(keys, r)
+            a = round(a, key)
+            b = round(b, key)
+            r += 1
+        }
+
+        let before = load(keys &+ 16 &* (rounds &- 1))
+        let key = load(keys &+ 16 &* rounds)
+        a = last(a, before, key)
+        b = last(b, before, key)
+    }
+
+    @inline(always)
+    unsafe static fn encrypt(_ keys: Int, _ rounds: Int, _ x: inout AesFour) {
+        x.start(load(keys))
+        var r = 1
+        while r < rounds {
+            x.round(roundKey(keys, r))
+            r += 1
+        }
+
+        x.last(load(keys &+ 16 &* (rounds &- 1)), load(keys &+ 16 &* rounds))
+    }
+
+    @inline(always)
+    unsafe static fn encrypt(_ keys: Int, _ rounds: Int, _ x: inout AesFour, _ y: inout AesFour) {
+        let first = load(keys)
+        x.start(first)
+        y.start(first)
+        var r = 1
+        while r < rounds {
+            let key = roundKey(keys, r)
+            x.round(key)
+            y.round(key)
+            r += 1
+        }
+
+        let before = load(keys &+ 16 &* (rounds &- 1))
+        let key = load(keys &+ 16 &* rounds)
+        x.last(before, key)
+        y.last(before, key)
+    }
+
+    @inline(always)
+    unsafe static fn decrypt(_ keys: Int, _ rounds: Int, _ x: inout AesFour) {
+        x.start(load(keys))
+        var r = 1
+        while r < rounds {
+            x.unround(roundKey(keys, r))
+            r += 1
+        }
+
+        x.unlast(load(keys &+ 16 &* (rounds &- 1)), load(keys &+ 16 &* rounds))
+    }
+
+    @inline(always)
+    unsafe static fn decrypt(_ keys: Int, _ rounds: Int, _ x: inout AesFour, _ y: inout AesFour) {
+        let first = load(keys)
+        x.start(first)
+        y.start(first)
+        var r = 1
+        while r < rounds {
+            let key = roundKey(keys, r)
+            x.unround(key)
+            y.unround(key)
+            r += 1
+        }
+
+        let before = load(keys &+ 16 &* (rounds &- 1))
+        let key = load(keys &+ 16 &* rounds)
+        x.unlast(before, key)
+        y.unlast(before, key)
+    }
+
+    /// Up to eight blocks enciphered, or deciphered: one, four or eight as
+    /// so many are wanted.
+    @inline(always)
+    unsafe static fn several(_ key: Int, decrypt: Bool, _ x: inout AesFour, _ y: inout AesFour, count: Int) {
+        let rounds = load64(key) unchecked as Int
+        if decrypt {
+            let keys = key &+ decryptOffset
+            if count == 1 {
+                x.b0 = AesInstructions.decrypt(keys, rounds, x.b0)
+            } else if count <= 4 {
+                AesInstructions.decrypt(keys, rounds, &x)
+            } else {
+                AesInstructions.decrypt(keys, rounds, &x, &y)
+            }
+        } else {
+            let keys = key &+ encryptOffset
+            if count == 1 {
+                x.b0 = encrypt(keys, rounds, x.b0)
+            } else if count <= 4 {
+                encrypt(keys, rounds, &x)
+            } else {
+                encrypt(keys, rounds, &x, &y)
+            }
+        }
+    }
+
+    /// So many bytes, fewer than a block's, at one address exclusive or as
+    /// many of a block's, written at another.
+    @inline(always)
+    unsafe static fn mixPart(_ stream: SIMD<U8, 16>, _ input: Int, _ output: Int, _ count: Int) {
+        var i = 0
+        while i < count {
+            store8(RawPtr<U8>(address: input).load(at: i) ^ stream[i], output &+ i)
+            i += 1
+        }
+    }
+
+    /// So many bytes at an address, fewer than a block's, and zeros after them.
+    @inline(always)
+    unsafe static fn loadPart(_ address: Int, _ count: Int) -> SIMD<U8, 16> {
+        var block = SIMD<U8, 16>()
+        var i = 0
+        while i < count {
+            block[i] = RawPtr<U8>(address: address).load(at: i)
+            i += 1
+        }
+
+        return block
+    }
+
+    // ---- ECB, CBC and CFB ----
+
+    @inline(always)
+    unsafe static fn ecb(_ key: Int, decrypt: Bool, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        var at = 0
+        while count &- at >= 128 {
+            var x = AesFour.load(input &+ at)
+            var y = AesFour.load(input &+ at &+ 64)
+            if decrypt {
+                AesInstructions.decrypt(key &+ decryptOffset, rounds, &x, &y)
+            } else {
+                encrypt(key &+ encryptOffset, rounds, &x, &y)
+            }
+
+            x.store(output &+ at)
+            y.store(output &+ at &+ 64)
+            at = at &+ 128
+        }
+
+        let n = (count &- at) / 16
+        if n > 0 {
+            var x = AesFour.load(input &+ at, count: n)
+            var y = n > 4 ? .load(input &+ at &+ 64, count: n &- 4) : x
+            several(key, decrypt: decrypt, &x, &y, count: n)
+            x.store(output &+ at, count: n)
+            if n > 4 {
+                y.store(output &+ at &+ 64, count: n &- 4)
+            }
+        }
+    }
+
+    @inline(always)
+    unsafe static fn cbcEncrypt(_ key: Int, _ work: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        var b = load(work)
+        var at = 0
+        while count &- at >= 16 {
+            b = encrypt(keys, rounds, b ^ load(input &+ at))
+            store(b, output &+ at)
+            at = at &+ 16
+        }
+
+        store(b, work)
+    }
+
+    /// CBC's and CFB's decryption, of whole blocks: the blocks before are
+    /// the ciphertext's, so eight are done at once. 'work' is the block
+    /// before the first, then the last one.
+    @inline(always)
+    unsafe static fn chained(_ key: Int, feedback: Bool, _ work: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        var before = load(work)
+        var at = 0
+        while count &- at >= 128 {
+            let x = AesFour.load(input &+ at)
+            let y = AesFour.load(input &+ at &+ 64)
+            if feedback {
+                var a = AesFour(before, x.b0, x.b1, x.b2)
+                var b = AesFour(x.b3, y.b0, y.b1, y.b2)
+                encrypt(key &+ encryptOffset, rounds, &a, &b)
+                a.mix(x)
+                b.mix(y)
+                a.store(output &+ at)
+                b.store(output &+ at &+ 64)
+            } else {
+                var a = x
+                var b = y
+                AesInstructions.decrypt(key &+ decryptOffset, rounds, &a, &b)
+                a.mix(AesFour(before, x.b0, x.b1, x.b2))
+                b.mix(AesFour(x.b3, y.b0, y.b1, y.b2))
+                a.store(output &+ at)
+                b.store(output &+ at &+ 64)
+            }
+
+            before = y.b3
+            at = at &+ 128
+        }
+
+        let n = (count &- at) / 16
+        if n > 0 {
+            let zero = SIMD<U8, 16>()
+            let x = AesFour.load(input &+ at, count: n)
+            let y = n > 4 ? .load(input &+ at &+ 64, count: n &- 4) : AesFour(zero, zero, zero, zero)
+            var a = feedback ? AesFour(before, x.b0, x.b1, x.b2) : x
+            var b = feedback ? AesFour(x.b3, y.b0, y.b1, y.b2) : y
+            several(key, decrypt: !feedback, &a, &b, count: n)
+            a.mix(feedback ? x : AesFour(before, x.b0, x.b1, x.b2))
+            b.mix(feedback ? y : AesFour(x.b3, y.b0, y.b1, y.b2))
+            a.store(output &+ at, count: n)
+            if n > 4 {
+                b.store(output &+ at &+ 64, count: n &- 4)
+            }
+
+            before = n == 1 ? x.b0 : n == 2 ? x.b1 : n == 3 ? x.b2 : n == 4 ? x.b3 : n == 5 ? y.b0 : n == 6 ? y.b1 : n == 7 ? y.b2 : y.b3
+        }
+
+        store(before, work)
+    }
+
+    /// The last segment may be less than a block.
+    @inline(always)
+    unsafe static fn cfbEncrypt(_ key: Int, _ work: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        var b = load(work)
+        var at = 0
+        while count &- at >= 16 {
+            b = encrypt(keys, rounds, b) ^ load(input &+ at)
+            store(b, output &+ at)
+            at = at &+ 16
+        }
+
+        if at < count {
+            mixPart(encrypt(keys, rounds, b), input &+ at, output &+ at, count &- at)
+        }
+
+        store(b, work)
+    }
+
+    @inline(always)
+    unsafe static fn cfbDecrypt(_ key: Int, _ work: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let whole = count & ~15
+        chained(key, feedback: true, work, input, output, whole)
+        if count > whole {
+            let rounds = load64(key) unchecked as Int
+            mixPart(encrypt(key &+ encryptOffset, rounds, load(work)), input &+ whole, output &+ whole, count &- whole)
+        }
+    }
+
+    @inline(always)
+    unsafe static fn cfb8(_ key: Int, decrypt: Bool, _ work: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        var window = load(work)
+        var i = 0
+        while i < count {
+            let read = RawPtr<U8>(address: input).load(at: i)
+            let written = read ^ encrypt(keys, rounds, window)[0]
+            store8(written, output &+ i)
+            window = window.swizzled(SIMD<U8, 16>([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]))
+            window[15] = decrypt ? read : written
+            i += 1
+        }
+
+        store(window, work)
+    }
+
+    // ---- CTR ----
+
+    /// A block with each of its words' bytes in the other order: a counter
+    /// block's last word, big-endian, as a number to add to, and back.
+    @inline(always)
+    static fn wordsReversed(_ block: SIMD<U8, 16>) -> SIMD<U8, 16> {
+        return block.swizzled(SIMD<U8, 16>([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]))
+    }
+
+    @inline(always)
+    unsafe static fn counter(_ address: Int) -> SIMD<U32, 4> => SIMD<U32, 4>.reinterpreting(wordsReversed(load(address)))
+
+    /// The counter block so many on, its last word wrapping.
+    @inline(always)
+    static fn counterBlock(_ counter: SIMD<U32, 4>, _ n: U32) -> SIMD<U8, 16> {
+        var by = SIMD<U32, 4>()
+        by[3] = n
+        return wordsReversed(SIMD<U8, 16>.reinterpreting(counter &+ by))
+    }
+
+    /// The sixteen bytes at an address the cipher's output for 'stream'
+    /// exclusive or, or as many as there are of them where there are fewer.
+    @inline(always)
+    unsafe static fn mixOut(_ stream: SIMD<U8, 16>, _ input: Int, _ output: Int, _ count: Int) {
+        if count >= 16 {
+            store(stream ^ load(input), output)
+        } else if count > 0 {
+            mixPart(stream, input, output, count)
+        }
+    }
+
+    /// The bytes in CTR whose counter is the block's last four bytes,
+    /// big-endian, from the counter block at an address on, which is then
+    /// the next one; GCM's GHASH of the ciphertext with it, eight blocks at
+    /// a time, into 'sum'.
+    @inline(always)
+    unsafe static fn ctr32(_ key: Int, _ counter: Int, _ input: Int, _ output: Int, _ count: Int, mode: Int, _ sum: inout SIMD<U64, 2>) {
+        var done = 0
+        #if arch(x86_64)
+        if count >= 256 {
+            if count >= 512 && Platform.processorHas(.Aes512) {
+                done = stridesOfFour(key, counter, input, output, count, mode: mode, &sum)
+            }
+
+            if count &- done >= 256 && Platform.processorHas(.Aes256) {
+                done = done &+ stridesOfTwo(key, counter, input &+ done, output &+ done, count &- done, mode: mode, &sum)
+            }
+        }
+        #endif
+
+        done = done &+ strides(key, counter, input &+ done, output &+ done, count &- done, mode: mode, &sum)
+        if done == count {
+            return
+        }
+
+        // Less than eight blocks, the last of them maybe not whole; hashed
+        // by GCM before or after.
+        let from = input &+ done
+        let to = output &+ done
+        let left = count &- done
+        if mode == opening {
+            sum = ghash(key, sum, from, left)
+        }
+
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        let next = AesInstructions.counter(counter)
+        let blocks = (left &+ 15) / 16
+        var x = AesFour(counterBlock(next, 0), counterBlock(next, 1), counterBlock(next, 2), counterBlock(next, 3))
+        var y = AesFour(counterBlock(next, 4), counterBlock(next, 5), counterBlock(next, 6), counterBlock(next, 7))
+        if blocks == 1 {
+            x.b0 = encrypt(keys, rounds, x.b0)
+        } else if blocks <= 4 {
+            encrypt(keys, rounds, &x)
+        } else {
+            encrypt(keys, rounds, &x, &y)
+        }
+
+        mixOut(x.b0, from, to, left)
+        mixOut(x.b1, from &+ 16, to &+ 16, left &- 16)
+        mixOut(x.b2, from &+ 32, to &+ 32, left &- 32)
+        mixOut(x.b3, from &+ 48, to &+ 48, left &- 48)
+        if blocks > 4 {
+            mixOut(y.b0, from &+ 64, to &+ 64, left &- 64)
+            mixOut(y.b1, from &+ 80, to &+ 80, left &- 80)
+            mixOut(y.b2, from &+ 96, to &+ 96, left &- 96)
+            mixOut(y.b3, from &+ 112, to &+ 112, left &- 112)
+        }
+
+        store32((load32(counter &+ 12).byteSwapped &+ (blocks unchecked as U32)).byteSwapped, counter &+ 12)
+        if mode == sealing {
+            sum = ghash(key, sum, to, left)
+        }
+    }
+
+    /// What 'ctr32' does by eight blocks at a time: how many bytes it did.
+    @inline(always)
+    unsafe static fn strides(_ key: Int, _ counter: Int, _ input: Int, _ output: Int, _ count: Int, mode: Int, _ sum: inout SIMD<U64, 2>) -> Int {
+        if count < 128 {
+            return 0
+        }
+
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        var next = AesInstructions.counter(counter)
+        var total = sum
+        var done = 0
+        while count &- done >= 128 {
+            var x = AesFour(counterBlock(next, 0), counterBlock(next, 1), counterBlock(next, 2), counterBlock(next, 3))
+            var y = AesFour(counterBlock(next, 4), counterBlock(next, 5), counterBlock(next, 6), counterBlock(next, 7))
+            next = next &+ SIMD<U32, 4>([0, 0, 0, 8])
+            encrypt(keys, rounds, &x, &y)
+            let a = AesFour.load(input &+ done)
+            let b = AesFour.load(input &+ done &+ 64)
+            x.mix(a)
+            y.mix(b)
+            x.store(output &+ done)
+            y.store(output &+ done &+ 64)
+            if mode == opening {
+                total = hashEight(key, total, a, b)
+            } else if mode == sealing {
+                total = hashEight(key, total, x, y)
+            }
+
+            done = done &+ 128
+        }
+
+        store32((load32(counter &+ 12).byteSwapped &+ ((done / 16) unchecked as U32)).byteSwapped, counter &+ 12)
+        sum = total
+        return done
+    }
+
+    /// The bytes in CTR whose counter is the whole block's 128 bits, from
+    /// the counter block at an address on, which is then the next one.
+    @inline(always)
+    unsafe static fn ctr(_ key: Int, _ counter: Int, _ input: Int, _ output: Int, _ count: Int) {
+        var sum = SIMD<U64, 2>()
+        var at = 0
+        while at < count {
+            // As far as the last word wraps.
+            let first = load32(counter &+ 12).byteSwapped
+            let left = (0x1_0000_0000 &- (first unchecked as Int)) &* 16
+            let done = count &- at < left ? count &- at : left
+            ctr32(key, counter, input &+ at, output &+ at, done, mode: counting, &sum)
+            if load32(counter &+ 12) == 0 {
+                var i = 11
+                while i >= 0 {
+                    let byte = RawPtr<U8>(address: counter).load(at: i) &+ 1
+                    store8(byte, counter &+ i)
+                    i = byte == 0 ? i - 1 : -1
+                }
+            }
+
+            at = at &+ done
+        }
+    }
+
+    // ---- CTR and GCM by VAES and VPCLMULQDQ ----
+
+    #if arch(x86_64)
+
+    /// The two blocks at an address, as one register.
+    @inline(always)
+    unsafe static fn loadTwo(_ address: Int) -> SIMD<U8, 32> => RawPtr<U8>(address: address).load(as: SIMD<U8, 32>.self)
+
+    /// The four blocks at an address, as one register.
+    @inline(always)
+    unsafe static fn loadFour(_ address: Int) -> SIMD<U8, 64> => RawPtr<U8>(address: address).load(as: SIMD<U8, 64>.self)
+
+    @inline(always)
+    unsafe static fn storeTwo(_ blocks: SIMD<U8, 32>, _ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: blocks)
+    }
+
+    @inline(always)
+    unsafe static fn storeFour(_ blocks: SIMD<U8, 64>, _ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: blocks)
+    }
+
+    /// The round key at an address in each block of a register.
+    @inline(always)
+    unsafe static fn roundKeyTwo(_ address: Int) -> SIMD<U8, 32> {
+        let k = load(address)
+        return SIMD<U8, 32>.concat(k, k)
+    }
+
+    @inline(always)
+    unsafe static fn roundKeyFour(_ address: Int) -> SIMD<U8, 64> {
+        let k = roundKeyTwo(address)
+        return SIMD<U8, 64>.concat(k, k)
+    }
+
+    /// The parts of the products of a register of blocks, their bytes the
+    /// other way round, by the powers of H at an address, added to those of
+    /// others.
+    @inline(always)
+    unsafe static fn accumulateTwo(_ x: SIMD<U64, 4>, _ powers: Int, _ low: inout SIMD<U64, 4>, _ middle: inout SIMD<U64, 4>, _ high: inout SIMD<U64, 4>) {
+        let p = SIMD<U64, 4>.reinterpreting(loadTwo(powers))
+        accumulate(x, p, p.swizzled(SIMD<U8, 4>([1, 0, 3, 2])), &low, &middle, &high)
+    }
+
+    @inline(always)
+    unsafe static fn accumulateFour(_ x: SIMD<U64, 8>, _ powers: Int, _ low: inout SIMD<U64, 8>, _ middle: inout SIMD<U64, 8>, _ high: inout SIMD<U64, 8>) {
+        let p = SIMD<U64, 8>.reinterpreting(loadFour(powers))
+        accumulate(x, p, p.swizzled(SIMD<U8, 8>([1, 0, 3, 2, 5, 4, 7, 6])), &low, &middle, &high)
+    }
+
+    /// A register's halves added.
+    @inline(always)
+    static fn folded(_ x: SIMD<U64, 4>) -> SIMD<U64, 2> => SIMD<U64, 2>.lowHalf(of: x) ^ SIMD<U64, 2>.highHalf(of: x)
+
+    @inline(always)
+    static fn folded(_ x: SIMD<U64, 8>) -> SIMD<U64, 2> => folded(SIMD<U64, 4>.lowHalf(of: x) ^ SIMD<U64, 4>.highHalf(of: x))
+
+    /// What 'strides' does by registers of two blocks (.Aes256), sixteen
+    /// blocks at a time: how many bytes it did.
+    @inline(never)
+    unsafe static fn stridesOfTwo(_ key: Int, _ counter: Int, _ input: Int, _ output: Int, _ count: Int, mode: Int, _ sum: inout SIMD<U64, 2>) -> Int {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        let reverse = SIMD<U8, 32>.concat(SIMD<U8, 16>([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]), SIMD<U8, 16>([31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16]))
+        let words = SIMD<U8, 32>.concat(SIMD<U8, 16>([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]), SIMD<U8, 16>([19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28]))
+        let one = AesInstructions.counter(counter)
+        var next = SIMD<U32, 8>.concat(one, one) &+ SIMD<U32, 8>.concat(SIMD<U32, 4>(), SIMD<U32, 4>([0, 0, 0, 1]))
+        let step = SIMD<U32, 8>.concat(SIMD<U32, 4>([0, 0, 0, 2]), SIMD<U32, 4>([0, 0, 0, 2]))
+        let h = key &+ powersOffset &+ 16 &* (powers &- 16)
+        let zero = SIMD<U64, 2>()
+        let opens = mode == opening
+        var total = sum
+        var done = 0
+        while count &- done >= 256 {
+            let first = roundKeyTwo(keys)
+            var b0 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b1 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b2 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b3 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b4 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b5 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b6 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b7 = SIMD<U8, 32>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var round = 1
+            while round < rounds {
+                let r = roundKeyTwo(keys &+ 16 &* round)
+                b0 = b0.aesEncryptRound(key: r)
+                b1 = b1.aesEncryptRound(key: r)
+                b2 = b2.aesEncryptRound(key: r)
+                b3 = b3.aesEncryptRound(key: r)
+                b4 = b4.aesEncryptRound(key: r)
+                b5 = b5.aesEncryptRound(key: r)
+                b6 = b6.aesEncryptRound(key: r)
+                b7 = b7.aesEncryptRound(key: r)
+                round += 1
+            }
+
+            let last = roundKeyTwo(keys &+ 16 &* rounds)
+            let at = input &+ done
+            let to = output &+ done
+            let i0 = loadTwo(at)
+            let i1 = loadTwo(at &+ 32)
+            let i2 = loadTwo(at &+ 64)
+            let i3 = loadTwo(at &+ 96)
+            let i4 = loadTwo(at &+ 128)
+            let i5 = loadTwo(at &+ 160)
+            let i6 = loadTwo(at &+ 192)
+            let i7 = loadTwo(at &+ 224)
+            b0 = b0.aesEncryptLastRound(key: last) ^ i0
+            b1 = b1.aesEncryptLastRound(key: last) ^ i1
+            b2 = b2.aesEncryptLastRound(key: last) ^ i2
+            b3 = b3.aesEncryptLastRound(key: last) ^ i3
+            b4 = b4.aesEncryptLastRound(key: last) ^ i4
+            b5 = b5.aesEncryptLastRound(key: last) ^ i5
+            b6 = b6.aesEncryptLastRound(key: last) ^ i6
+            b7 = b7.aesEncryptLastRound(key: last) ^ i7
+            storeTwo(b0, to)
+            storeTwo(b1, to &+ 32)
+            storeTwo(b2, to &+ 64)
+            storeTwo(b3, to &+ 96)
+            storeTwo(b4, to &+ 128)
+            storeTwo(b5, to &+ 160)
+            storeTwo(b6, to &+ 192)
+            storeTwo(b7, to &+ 224)
+            if mode != counting {
+                var low = SIMD<U64, 4>()
+                var middle = SIMD<U64, 4>()
+                var high = SIMD<U64, 4>()
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 4>.concat(total, zero), h, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i1 : b1).swizzled(reverse)), h &+ 32, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i2 : b2).swizzled(reverse)), h &+ 64, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i3 : b3).swizzled(reverse)), h &+ 96, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i4 : b4).swizzled(reverse)), h &+ 128, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i5 : b5).swizzled(reverse)), h &+ 160, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i6 : b6).swizzled(reverse)), h &+ 192, &low, &middle, &high)
+                accumulateTwo(SIMD<U64, 4>.reinterpreting((opens ? i7 : b7).swizzled(reverse)), h &+ 224, &low, &middle, &high)
+                total = reduce(folded(low), folded(middle), folded(high))
+            }
+
+            done = done &+ 256
+        }
+
+        store32((load32(counter &+ 12).byteSwapped &+ ((done / 16) unchecked as U32)).byteSwapped, counter &+ 12)
+        sum = total
+        return done
+    }
+
+    /// The same by registers of four blocks (.Aes512), thirty-two at a time.
+    @inline(never)
+    unsafe static fn stridesOfFour(_ key: Int, _ counter: Int, _ input: Int, _ output: Int, _ count: Int, mode: Int, _ sum: inout SIMD<U64, 2>) -> Int {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        let reverse = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(SIMD<U8, 16>([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]), SIMD<U8, 16>([31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16])), SIMD<U8, 32>.concat(SIMD<U8, 16>([47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32]), SIMD<U8, 16>([63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48])))
+        let words = SIMD<U8, 64>.concat(SIMD<U8, 32>.concat(SIMD<U8, 16>([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]), SIMD<U8, 16>([19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28])), SIMD<U8, 32>.concat(SIMD<U8, 16>([35, 34, 33, 32, 39, 38, 37, 36, 43, 42, 41, 40, 47, 46, 45, 44]), SIMD<U8, 16>([51, 50, 49, 48, 55, 54, 53, 52, 59, 58, 57, 56, 63, 62, 61, 60])))
+        let one = AesInstructions.counter(counter)
+        var next = SIMD<U32, 16>.concat(SIMD<U32, 8>.concat(one, one), SIMD<U32, 8>.concat(one, one)) &+ SIMD<U32, 16>.concat(SIMD<U32, 8>.concat(SIMD<U32, 4>(), SIMD<U32, 4>([0, 0, 0, 1])), SIMD<U32, 8>.concat(SIMD<U32, 4>([0, 0, 0, 2]), SIMD<U32, 4>([0, 0, 0, 3])))
+        let step = SIMD<U32, 16>.concat(SIMD<U32, 8>.concat(SIMD<U32, 4>([0, 0, 0, 4]), SIMD<U32, 4>([0, 0, 0, 4])), SIMD<U32, 8>.concat(SIMD<U32, 4>([0, 0, 0, 4]), SIMD<U32, 4>([0, 0, 0, 4])))
+        let h = key &+ powersOffset &+ 16 &* (powers &- 32)
+        let zero = SIMD<U64, 2>()
+        let opens = mode == opening
+        var total = sum
+        var done = 0
+        while count &- done >= 512 {
+            let first = roundKeyFour(keys)
+            var b0 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b1 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b2 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b3 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b4 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b5 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b6 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var b7 = SIMD<U8, 64>.reinterpreting(next).swizzled(words) ^ first
+            next = next &+ step
+            var round = 1
+            while round < rounds {
+                let r = roundKeyFour(keys &+ 16 &* round)
+                b0 = b0.aesEncryptRound(key: r)
+                b1 = b1.aesEncryptRound(key: r)
+                b2 = b2.aesEncryptRound(key: r)
+                b3 = b3.aesEncryptRound(key: r)
+                b4 = b4.aesEncryptRound(key: r)
+                b5 = b5.aesEncryptRound(key: r)
+                b6 = b6.aesEncryptRound(key: r)
+                b7 = b7.aesEncryptRound(key: r)
+                round += 1
+            }
+
+            let last = roundKeyFour(keys &+ 16 &* rounds)
+            let at = input &+ done
+            let to = output &+ done
+            let i0 = loadFour(at)
+            let i1 = loadFour(at &+ 64)
+            let i2 = loadFour(at &+ 128)
+            let i3 = loadFour(at &+ 192)
+            let i4 = loadFour(at &+ 256)
+            let i5 = loadFour(at &+ 320)
+            let i6 = loadFour(at &+ 384)
+            let i7 = loadFour(at &+ 448)
+            b0 = b0.aesEncryptLastRound(key: last) ^ i0
+            b1 = b1.aesEncryptLastRound(key: last) ^ i1
+            b2 = b2.aesEncryptLastRound(key: last) ^ i2
+            b3 = b3.aesEncryptLastRound(key: last) ^ i3
+            b4 = b4.aesEncryptLastRound(key: last) ^ i4
+            b5 = b5.aesEncryptLastRound(key: last) ^ i5
+            b6 = b6.aesEncryptLastRound(key: last) ^ i6
+            b7 = b7.aesEncryptLastRound(key: last) ^ i7
+            storeFour(b0, to)
+            storeFour(b1, to &+ 64)
+            storeFour(b2, to &+ 128)
+            storeFour(b3, to &+ 192)
+            storeFour(b4, to &+ 256)
+            storeFour(b5, to &+ 320)
+            storeFour(b6, to &+ 384)
+            storeFour(b7, to &+ 448)
+            if mode != counting {
+                var low = SIMD<U64, 8>()
+                var middle = SIMD<U64, 8>()
+                var high = SIMD<U64, 8>()
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i0 : b0).swizzled(reverse)) ^ SIMD<U64, 8>.concat(SIMD<U64, 4>.concat(total, zero), SIMD<U64, 4>()), h, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i1 : b1).swizzled(reverse)), h &+ 64, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i2 : b2).swizzled(reverse)), h &+ 128, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i3 : b3).swizzled(reverse)), h &+ 192, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i4 : b4).swizzled(reverse)), h &+ 256, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i5 : b5).swizzled(reverse)), h &+ 320, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i6 : b6).swizzled(reverse)), h &+ 384, &low, &middle, &high)
+                accumulateFour(SIMD<U64, 8>.reinterpreting((opens ? i7 : b7).swizzled(reverse)), h &+ 448, &low, &middle, &high)
+                total = reduce(folded(low), folded(middle), folded(high))
+            }
+
+            done = done &+ 512
+        }
+
+        store32((load32(counter &+ 12).byteSwapped &+ ((done / 16) unchecked as U32)).byteSwapped, counter &+ 12)
+        sum = total
+        return done
+    }
+
+    #endif
+
+    // ---- GHASH and GCM ----
+
+    /// What 'ctr32' is asked: the stream alone, or GCM's sealing or opening.
+    static var counting: Int => 0
+
+    static var sealing: Int => 1
+
+    static var opening: Int => 2
+
+    @inline(always)
+    static fn pair(_ low: U64, _ high: U64) -> SIMD<U64, 2> {
+        var lane = SIMD<U64, 2>(repeating: low)
+        lane[1] = high
+        return lane
+    }
+
+    @inline(always)
+    static fn swap(_ x: SIMD<U64, 2>) -> SIMD<U64, 2> => x.swizzled(SIMD<U8, 2>([1, 0]))
+
+    /// A block's bytes in the other order, as GHASH's field has them.
+    @inline(always)
+    static fn reversed(_ block: SIMD<U8, 16>) -> SIMD<U64, 2> {
+        return SIMD<U64, 2>.reinterpreting(block.swizzled(SIMD<U8, 16>([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])))
+    }
+
+    /// A product's three parts, its low half, the middle and its high half,
+    /// reduced (x^128 + x^7 + x^2 + x + 1, its bits the other way round):
+    /// the middle's halves added to the others, then the low half reduced
+    /// by two products more.
+    @inline(always)
+    static fn reduce(_ low: SIMD<U64, 2>, _ middle: SIMD<U64, 2>, _ high: SIMD<U64, 2>) -> SIMD<U64, 2> {
+        let zero = SIMD<U64, 2>()
+        let polynomial = SIMD<U64, 2>([0xC200_0000_0000_0000, 1])
+        var l = low ^ SIMD.zip(zero, middle).low
+        let h = high ^ SIMD.zip(middle, zero).high
+        l = swap(l) ^ l.carrylessMultiplyLow(polynomial)
+        l = swap(l) ^ l.carrylessMultiplyLow(polynomial)
+        return l ^ h
+    }
+
+    /// The parts of a product, by H to some power and the same with its
+    /// halves swapped, added to those of others.
+    @inline(always)
+    static fn accumulate<N: Int>(_ x: SIMD<U64, N>, _ power: SIMD<U64, N>, _ swapped: SIMD<U64, N>, _ low: inout SIMD<U64, N>, _ middle: inout SIMD<U64, N>, _ high: inout SIMD<U64, N>) {
+        low = low ^ x.carrylessMultiplyLow(power)
+        high = high ^ x.carrylessMultiplyHigh(power)
+        middle = middle ^ x.carrylessMultiplyLow(swapped) ^ x.carrylessMultiplyHigh(swapped)
+    }
+
+    @inline(always)
+    static fn multiply(_ a: SIMD<U64, 2>, _ b: SIMD<U64, 2>) -> SIMD<U64, 2> {
+        let swapped = swap(b)
+        let middle = a.carrylessMultiplyLow(swapped) ^ a.carrylessMultiplyHigh(swapped)
+        return reduce(a.carrylessMultiplyLow(b), middle, a.carrylessMultiplyHigh(b))
+    }
+
+    /// H to the power given, and with its halves swapped.
+    @inline(always)
+    unsafe static fn power(_ key: Int, _ n: Int) -> (SIMD<U64, 2>, SIMD<U64, 2>) {
+        let h = SIMD<U64, 2>.reinterpreting(load(key &+ powersOffset &+ 16 &* (powers &- n)))
+        return (h, swap(h))
+    }
+
+    /// Eight blocks worked into the sum.
+    @inline(always)
+    unsafe static fn hashEight(_ key: Int, _ sum: SIMD<U64, 2>, _ x: AesFour, _ y: AesFour) -> SIMD<U64, 2> {
+        let zero = SIMD<U64, 2>()
+        var low = zero
+        var middle = zero
+        var high = zero
+        let p8 = power(key, 8)
+        let p7 = power(key, 7)
+        let p6 = power(key, 6)
+        let p5 = power(key, 5)
+        let p4 = power(key, 4)
+        let p3 = power(key, 3)
+        let p2 = power(key, 2)
+        let p1 = power(key, 1)
+        accumulate(reversed(x.b0) ^ sum, p8.0, p8.1, &low, &middle, &high)
+        accumulate(reversed(x.b1), p7.0, p7.1, &low, &middle, &high)
+        accumulate(reversed(x.b2), p6.0, p6.1, &low, &middle, &high)
+        accumulate(reversed(x.b3), p5.0, p5.1, &low, &middle, &high)
+        accumulate(reversed(y.b0), p4.0, p4.1, &low, &middle, &high)
+        accumulate(reversed(y.b1), p3.0, p3.1, &low, &middle, &high)
+        accumulate(reversed(y.b2), p2.0, p2.1, &low, &middle, &high)
+        accumulate(reversed(y.b3), p1.0, p1.1, &low, &middle, &high)
+        return reduce(low, middle, high)
+    }
+
+    /// The bytes at an address, and zeros to a whole block after them,
+    /// worked into the sum: up to eight blocks at a time, by H's powers.
+    @inline(always)
+    unsafe static fn ghash(_ key: Int, _ sum: SIMD<U64, 2>, _ data: Int, _ count: Int) -> SIMD<U64, 2> {
+        var total = sum
+        var at = 0
+        while at < count {
+            let left = count &- at
+            let blocks = left >= 128 ? 8 : (left &+ 15) / 16
+            let zero = SIMD<U64, 2>()
+            var low = zero
+            var middle = zero
+            var high = zero
+            var i = 0
+            while i < blocks {
+                let part = left &- 16 &* i
+                var x = reversed(part >= 16 ? load(data &+ at &+ 16 &* i) : loadPart(data &+ at &+ 16 &* i, part))
+                if i == 0 {
+                    x = x ^ total
+                }
+
+                let p = power(key, blocks &- i)
+                accumulate(x, p.0, p.1, &low, &middle, &high)
+                i += 1
+            }
+
+            total = reduce(low, middle, high)
+            at = at &+ 16 &* blocks
+        }
+
+        return total
+    }
+
+    /// The lengths, in bits, of the associated data and the text worked
+    /// into the sum, as GCM's last block.
+    @inline(always)
+    unsafe static fn lengths(_ key: Int, _ sum: SIMD<U64, 2>, _ dataCount: Int, _ count: Int) -> SIMD<U64, 2> {
+        let bits = pair((count unchecked as U64) &* 8, (dataCount unchecked as U64) &* 8)
+        let p = power(key, 1)
+        let x = sum ^ bits
+        return reduce(x.carrylessMultiplyLow(p.0), x.carrylessMultiplyLow(p.1) ^ x.carrylessMultiplyHigh(p.1), x.carrylessMultiplyHigh(p.0))
+    }
+
+    /// AES-GCM, SP 800-38D: 'work' has the first counter block, J0, the tag
+    /// is made 16 bytes on, and the counter is 32 bytes on. Opening gives
+    /// the plaintext and the tag it should have had.
+    @inline(always)
+    unsafe static fn gcm(_ key: Int, _ mode: Int, _ work: Int, _ data: Int, _ dataCount: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let counter = work &+ 32
+        store(load(work), counter)
+        store32((load32(work &+ 12).byteSwapped &+ 1).byteSwapped, counter &+ 12)
+        var sum = ghash(key, SIMD<U64, 2>(), data, dataCount)
+        ctr32(key, counter, input, output, count, mode: mode, &sum)
+        sum = lengths(key, sum, dataCount, count)
+        let rounds = load64(key) unchecked as Int
+        let mask = encrypt(key &+ encryptOffset, rounds, load(work))
+        store(reversedBack(sum) ^ mask, work &+ 16)
+    }
+
+    /// GHASH's sum as the bytes of a block.
+    @inline(always)
+    static fn reversedBack(_ sum: SIMD<U64, 2>) -> SIMD<U8, 16> {
+        return SIMD<U8, 16>.reinterpreting(sum).swizzled(SIMD<U8, 16>([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]))
+    }
+
+    /// GHASH alone, of the associated data and the text, with their lengths.
+    @inline(always)
+    unsafe static fn ghashOnly(_ key: Int, _ work: Int, _ data: Int, _ dataCount: Int, _ input: Int, _ count: Int) {
+        var sum = ghash(key, SIMD<U64, 2>(), data, dataCount)
+        sum = ghash(key, sum, input, count)
+        store(reversedBack(lengths(key, sum, dataCount, count)), work &+ 16)
+    }
+
+    // ---- CCM ----
+
+    /// Bytes worked into a CBC-MAC, 'used' of whose first block are in it
+    /// already, its cipher still to come.
+    @inline(always)
+    unsafe static fn cbcMac(_ keys: Int, _ rounds: Int, _ mac: SIMD<U8, 16>, _ data: Int, _ count: Int) -> SIMD<U8, 16> {
+        var sum = mac
+        var at = 0
+        while count &- at >= 16 {
+            sum = encrypt(keys, rounds, sum ^ load(data &+ at))
+            at = at &+ 16
+        }
+
+        if at < count {
+            sum = encrypt(keys, rounds, sum ^ loadPart(data &+ at, count &- at))
+        }
+
+        return sum
+    }
+
+    /// AES-CCM, SP 800-38C: 'work' has B0, whose flags, nonce and length
+    /// say all there is to know, the tag is made 16 bytes on, and the
+    /// counter is 32 bytes on.
+    @inline(always)
+    unsafe static fn ccm(_ key: Int, decrypt: Bool, _ work: Int, _ data: Int, _ dataCount: Int, _ input: Int, _ output: Int, _ count: Int) {
+        let rounds = load64(key) unchecked as Int
+        let keys = key &+ encryptOffset
+        var mac = encrypt(keys, rounds, load(work))
+        if dataCount > 0 {
+            // How long it is, in two, six or ten bytes, goes before it, and
+            // as much of it as there is room for after.
+            var first = SIMD<U8, 16>()
+            var used = 2
+            let length = dataCount unchecked as U64
+            if dataCount < 0xFF00 {
+                first[0] = .truncating(length >> 8)
+                first[1] = .truncating(length)
+            } else {
+                first[0] = 0xFF
+                first[1] = dataCount <= 0xFFFF_FFFF ? 0xFE : 0xFF
+                used = dataCount <= 0xFFFF_FFFF ? 6 : 10
+                var i = 2
+                while i < used {
+                    first[i] = .truncating(length >> (8 &* ((used &- 1 &- i) unchecked as U64)))
+                    i += 1
+                }
+            }
+
+            let taken = dataCount < 16 - used ? dataCount : 16 - used
+            var i = 0
+            while i < taken {
+                first[used + i] = RawPtr<U8>(address: data).load(at: i)
+                i += 1
+            }
+
+            mac = encrypt(keys, rounds, mac ^ first)
+            mac = cbcMac(keys, rounds, mac, data &+ taken, dataCount &- taken)
+        }
+
+        // The counter blocks have the length's width, of the flags, and no
+        // more; a message is too short for the counter to reach the nonce.
+        let counter = work &+ 32
+        store(load(work), counter)
+        let width = Int(RawPtr<U8>(address: counter).load() & 7) + 1
+        store8(RawPtr<U8>(address: counter).load() & 7, counter)
+        Native.zero(counter &+ 16 &- width, width)
+        let base = load64(counter &+ 8).byteSwapped
+        var number: U64 = 0
+        let start = encrypt(keys, rounds, load(counter))
+
+        // Each block of the stream is made beside the MAC of the block before it.
+        number = number &+ 1
+        store64((base &+ number).byteSwapped, counter &+ 8)
+        var stream = encrypt(keys, rounds, load(counter))
+        var at = 0
+        while at < count {
+            let taken = count &- at < 16 ? count &- at : 16
+            var text = SIMD<U8, 16>()
+            if taken == 16 {
+                let read = load(input &+ at)
+                let written = read ^ stream
+                store(written, output &+ at)
+                text = decrypt ? written : read
+            } else {
+                let read = loadPart(input &+ at, taken)
+                mixPart(stream, input &+ at, output &+ at, taken)
+                text = decrypt ? loadPart(output &+ at, taken) : read
+            }
+
+            mac = mac ^ text
+            number = number &+ 1
+            store64((base &+ number).byteSwapped, counter &+ 8)
+            stream = load(counter)
+            encrypt(keys, rounds, &mac, &stream)
+            at = at &+ taken
+        }
+
+        store(mac ^ start, work &+ 16)
+    }
+}
+
+#endif

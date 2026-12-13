@@ -95,10 +95,16 @@ public struct SimdBuiltins {
     /// The scalar builtin a lane-wise one is in each lane of vectors of this element.
     public static fn scalarOf(_ name: String, _ element: SilType) -> String => "\(SimdBuiltins.op(name))_\(element.description)"
 
-    /// Whether a builtin neither traps nor has an effect: what may be
-    /// removed when unused, or computed once for two uses.
-    public static fn isPure(_ name: String, _ operands: SilType[>..]) -> Bool {
-        let op = SimdBuiltins.op(name)
+    /// Whether a 'simd_' builtin neither traps nor has an effect, on any
+    /// target: what may be removed when unused, or computed once for two
+    /// uses. Simplify.pure asks it for every 'simd_' one, and nothing else
+    /// decides it.
+    public static fn isPure(_ builtin: BuiltinInst) -> Bool {
+        let op = SimdBuiltins.op(builtin.name)
+        if SimdBuiltins.reductions.contains(op) {
+            return true
+        }
+
         switch op {
             case "splat", "select", "concat", "low_half", "high_half", "zip_low", "zip_high", "unzip_even", "unzip_odd", "convert", "reinterpret", "lookup", "mask_bits",
                 "multiply_add_adjacent", "sum_absolute_differences":
@@ -107,28 +113,187 @@ public struct SimdBuiltins {
                 break
         }
 
-        if SimdBuiltins.reductions.contains(op) {
+        return SimdBuiltins.laneWise.contains(op) && !SimdBuiltins.laneTraps(builtin)
+    }
+
+    /// Whether a 'simd_' builtin computes its result from its operands
+    /// alone, but may trap: computed once for two uses, the one dominated
+    /// by the other, but kept when unused (Simplify.onlyTraps). A lane
+    /// outside the vector traps, and an integer's checked arithmetic. So
+    /// does an instruction of the processor's on a target without it
+    /// (LlvmEmitterInstructions): the other architecture's, or any on
+    /// WebAssembly. SIL does not know the target, so cannot prove one there;
+    /// where it is, the instruction's intrinsic computes only, and LLVM
+    /// removes it unused.
+    public static fn onlyTraps(_ builtin: BuiltinInst) -> Bool {
+        if SimdBuiltins.instructionFamily(builtin.name) != none {
             return true
         }
 
-        if !SimdBuiltins.laneWise.contains(op) || operands.isEmpty {
+        let op = SimdBuiltins.op(builtin.name)
+        return match op {
+            case "extract", "insert", "swizzle" => true
+            default                             => SimdBuiltins.laneWise.contains(op) && SimdBuiltins.laneTraps(builtin)
+        }
+    }
+
+    /// Whether a lane-wise builtin traps where a lane does: an integer's
+    /// checked arithmetic, its shift by too much, and its absolute value of
+    /// the least; a float's arithmetic and the rest never do.
+    static fn laneTraps(_ builtin: BuiltinInst) -> Bool {
+        guard !builtin.operands.isEmpty, let vector = builtin.operands[0].type as? VectorType, SilType.isInteger(vector.element) else {
             return false
+        }
+
+        return match SimdBuiltins.op(builtin.name) {
+            case "add", "sub", "mul", "div", "rem", "neg", "abs", "shl", "shr" => true
+            default                                                            => false
+        }
+    }
+
+    /// The family of the processor's instructions a builtin is one of
+    /// (Sable.Core's 'SIMD+Instructions.sb'), as Sable.Core's
+    /// ProcessorInstructions names it, or none for the rest. A function
+    /// using one is compiled for the family (FunctionEmitter's
+    /// 'instructionFeatures') and is run only where the processor has it.
+    public static fn instructionFamily(_ name: String) -> String? {
+        if !SimdBuiltins.isSimd(name) {
+            return none
+        }
+
+        return match SimdBuiltins.op(name) {
+            case "carryless_multiply_low", "carryless_multiply_high"                                                                                                => "CarrylessMultiply"
+            case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last", "aes_inverse_mix_columns", "aes_key_assist"                                  => "Aes"
+            case "sha1_rounds4", "sha1_next_e", "sha1_message1", "sha1_message2", "sha1_choose", "sha1_parity", "sha1_majority", "sha1_schedule0", "sha1_schedule1" => "Sha1"
+            case "sha256_rounds2", "sha256_message1", "sha256_message2", "sha256_hash1", "sha256_hash2", "sha256_schedule0", "sha256_schedule1"                     => "Sha256"
+            case "sha512_hash1", "sha512_hash2", "sha512_schedule0", "sha512_schedule1"                                                                             => "Sha512"
+            case "sha3_xor3", "sha3_rotate_xor", "sha3_xor_rotate", "sha3_bit_clear_xor"                                                                            => "Sha3"
+            case "crc32"                                                                                                                                            => "Crc32"
+            case "crc32c"                                                                                                                                           => "Crc32c"
+            default                                                                                                                                                 => none
+        }
+    }
+
+    /// The same of a builtin on operands of these types: AES's rounds and
+    /// the carry-less product of registers of 256 or 512 bits, two or four
+    /// blocks at a time, are families of their own (x86-64's VAES and
+    /// VPCLMULQDQ, with AVX2 or AVX-512), as a processor may have the one
+    /// of 128 bits and not them.
+    public static fn instructionFamily(_ name: String, _ operands: SilType[>..]) -> String? {
+        let family = SimdBuiltins.instructionFamily(name)
+        if family != "Aes" && family != "CarrylessMultiply" || operands.isEmpty {
+            return family
         }
 
         guard let vector = operands[0] as? VectorType else {
-            return false
+            return family
         }
 
-        // An integer's arithmetic that can trap does; the rest of it, and a float's, never.
-        if !SilType.isInteger(vector.element) {
+        let bits = vector.count * SilType.integerInfo(vector.element)!.bits
+        return bits == 256 ? "Aes256" : bits == 512 ? "Aes512" : family
+    }
+
+    /// The one architecture that has a builtin of the processor's
+    /// instructions, for those the other has none of: the SHA extensions'
+    /// on x86-64, and AArch64's SHA ones and CRC-32 of IEEE's polynomial.
+    public static fn instructionArch(_ name: String) -> String? {
+        return match SimdBuiltins.op(name) {
+            case "sha1_rounds4", "sha1_next_e", "sha1_message1", "sha1_message2", "sha256_rounds2", "sha256_message1", "sha256_message2" => "x86_64"
+            case "sha1_choose", "sha1_parity", "sha1_majority", "sha1_schedule0", "sha1_schedule1", "sha256_hash1", "sha256_hash2", "sha256_schedule0", "sha256_schedule1",
+                "sha512_hash1", "sha512_hash2", "sha512_schedule0", "sha512_schedule1", "sha3_xor3", "sha3_rotate_xor", "sha3_xor_rotate", "sha3_bit_clear_xor", "crc32" => "arm64"
+            default => none
+        }
+    }
+
+    /// The signature of a builtin of the processor's instructions, or none
+    /// where it does not apply: each on 128 bits, as its instruction is, but
+    /// AES's rounds and the carry-less product, also on 256 or 512 bits, as
+    /// many blocks side by side.
+    static fn resolveInstruction(_ op: String, _ operands: SilType[>..]) -> SilBuiltins.Signature? {
+        let words = VectorType(.u64, 2)
+        let bytes = VectorType(.u8, 16)
+        let lanes = VectorType(.u32, 4)
+        fn all(_ vector: VectorType, _ count: Int) -> Bool {
+            if operands.count != count {
+                return false
+            }
+
+            for operand in operands {
+                guard let given = operand as? VectorType, given.element == vector.element, given.count == vector.count else {
+                    return false
+                }
+            }
+
             return true
         }
 
-        switch op {
-            case "add", "sub", "mul", "div", "rem", "neg", "abs", "shl", "shr":
-                return false
-            default:
-                return true
+        fn wide(_ vector: VectorType) -> SilBuiltins.Signature? {
+            for times in [1, 2, 4] {
+                let each = VectorType(vector.element, vector.count * times)
+                if all(each, 2) {
+                    return SilBuiltins.Signature([each, each], each)
+                }
+            }
+
+            return none
+        }
+
+        match op {
+            case "carryless_multiply_low", "carryless_multiply_high" => return wide(words)
+            case "sha512_schedule0"                                  => return all(words, 2) ? SilBuiltins.Signature([words, words], words) : none
+            case "sha512_hash1", "sha512_hash2", "sha512_schedule1"  => return all(words, 3) ? SilBuiltins.Signature([words, words, words], words) : none
+            case "sha3_xor3", "sha3_bit_clear_xor"                   => return all(words, 3) ? SilBuiltins.Signature([words, words, words], words) : none
+            case "sha3_rotate_xor"                                   => return all(words, 2) ? SilBuiltins.Signature([words, words], words) : none
+            case "sha3_xor_rotate" => {
+                guard operands.count == 3, let a = operands[0] as? VectorType, a.element == .u64, a.count == 2, operands[1] == a, operands[2] == .int else {
+                    return none
+                }
+
+                return SilBuiltins.Signature([words, words, .int], words)
+            }
+
+            case "aes_encrypt", "aes_encrypt_last", "aes_decrypt", "aes_decrypt_last" => return wide(bytes)
+            case "aes_inverse_mix_columns"                                            => return all(bytes, 1) ? SilBuiltins.Signature([bytes], bytes) : none
+            case "aes_key_assist" => {
+                guard operands.count == 2, let state = operands[0] as? VectorType, state.element == .u8, state.count == 16, operands[1] == .u8 else {
+                    return none
+                }
+
+                return SilBuiltins.Signature([bytes, .u8], bytes)
+            }
+
+            case "sha1_rounds4" => {
+                guard operands.count == 3, let a = operands[0] as? VectorType, a.element == .u32, a.count == 4, operands[1] == a, operands[2] == .int else {
+                    return none
+                }
+
+                return SilBuiltins.Signature([lanes, lanes, .int], lanes)
+            }
+
+            case "sha1_next_e", "sha1_message1", "sha1_message2", "sha256_message1", "sha256_message2", "sha1_schedule1", "sha256_schedule0" =>
+                return all(lanes, 2) ? SilBuiltins.Signature([lanes, lanes], lanes) : none
+
+            case "sha256_rounds2", "sha1_schedule0", "sha256_hash1", "sha256_hash2", "sha256_schedule1" =>
+                return all(lanes, 3) ? SilBuiltins.Signature([lanes, lanes, lanes], lanes) : none
+
+            case "sha1_choose", "sha1_parity", "sha1_majority" => {
+                guard operands.count == 3, let a = operands[0] as? VectorType, a.element == .u32, a.count == 4, operands[1] == .u32, operands[2] == a else {
+                    return none
+                }
+
+                return SilBuiltins.Signature([lanes, .u32, lanes], lanes)
+            }
+
+            // A CRC's register after a word or a byte.
+            case "crc32", "crc32c" => {
+                guard operands.count == 2, operands[0] == .u32, operands[1] == .u64 || operands[1] == .u8 else {
+                    return none
+                }
+
+                return SilBuiltins.Signature([.u32, operands[1]], .u32)
+            }
+
+            default => return none
         }
     }
 
@@ -137,6 +302,10 @@ public struct SimdBuiltins {
     /// their vector's type from the result they are declared to give.
     public static fn resolve(_ name: String, _ operands: SilType[>..], _ result: SilType?) -> SilBuiltins.Signature? {
         let op = SimdBuiltins.op(name)
+        if SimdBuiltins.instructionFamily(name) != none {
+            return SimdBuiltins.resolveInstruction(op, operands)
+        }
+
         let n = operands.count
         let first = n > 0 ? operands[0] : none
         let firstVector = first as? VectorType

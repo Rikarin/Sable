@@ -154,6 +154,11 @@ public final class SilGen {
     /// build of the same files with one would (S3411).
     var checking: Bool = false
 
+    /// How many threads check the functions' roots once they are lowered
+    /// (RootChecker.check): 1, the default, this one alone; 0 as many as
+    /// there are workers.
+    var jobs: Int = 1
+
     /// Each file's declarations, when none were gathered ('declarations'):
     /// shared with the generator that computes the constants.
     var walked = DeclarationWalks()
@@ -717,6 +722,14 @@ public final class SilGen {
         }
     }
 
+    /// Checks a lowered function's moves (MoveChecker), timed as
+    /// 'sil: moves'.
+    fn checkMoves(_ function: SilFunction, _ source: SourceLines) {
+        let started = compilation.phaseStart()
+        MoveChecker.check(function, source, diagnosticBag)
+        compilation.phaseEnd("sil: moves", started)
+    }
+
     /// Gives the diagnostics reported since 'before' the file they were
     /// reported in, unless they have one.
     fn place(_ before: Int, _ tree: SourceFile) {
@@ -779,10 +792,15 @@ public final class SilGen {
     /// limit, not the program's mistake, and is left to a build to report.
     /// Lowering is only asked of a program that type-checks: a bound tree
     /// with errors in it is not one it can take.
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+    ///
+    /// 'jobs': the threads that check the lowered functions' roots, 1 this
+    /// one alone, 0 as many as there are workers (RootChecker.check); what
+    /// is said, and its order, is the same for any.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, jobs: Int = 1) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
         let generator = SilGen(compilation)
         generator.onDemand = onDemand
         generator.checking = true
+        generator.jobs = jobs
         generator.lowerAll()
         var kept: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
         for placed in generator.placedDiagnostics {
@@ -1223,6 +1241,11 @@ public final class SilGen {
                 functions.append(FunctionSource(symbol, declaration, model))
             }
 
+            // The entry file's top-level statements: its 'main''s body.
+            if let main = compilation.topLevelMain(of: tree.root) {
+                functions.append(FunctionSource(main, tree.root, model))
+            }
+
             // A computed property's getter and setter: methods of the type,
             // named for the property, that reading and writing it call.
             // An observed property's 'willSet' and 'didSet' are methods too,
@@ -1419,12 +1442,24 @@ public final class SilGen {
             }
         }
 
-        // '@main' marks where a program starts; failing that, a function
-        // called main does. A library starts nowhere: a 'main' in it is an
-        // ordinary function.
+        // The entry file's top-level statements are where a program starts
+        // (docs/01 §1.7); failing those, '@main' marks it, and failing
+        // that, a function called main does. A library starts nowhere: a
+        // 'main' in it is an ordinary function, and it holds no top-level
+        // statements.
         var entry: FunctionSymbol? = none
+        if library, let file = compilation.topLevelEntryFile, let first = CompilationUnitSyntax.cast(file.root).flatMap({ Compilation.firstTopLevelStatement($0) }) {
+            let before = diagnosticBag.items.count
+            diagnosticBag.add(.error(.ERR_TopLevelCodeOutsideEntry, first.node.span, "a library has no entry file, so no file of it holds statements at its top level: put this in a function"))
+            place(before, file)
+        }
+
         if !library {
             entry = entryOverride
+            if entry == none {
+                entry = compilation.topLevelMain
+            }
+
             if entry == none {
                 for source in functions {
                     if source.symbol.functionKind == .Ordinary, let main = source.symbol.attribute("main"), !main.fromExtension {
@@ -1567,11 +1602,17 @@ public final class SilGen {
 
         buildVTables()
         SharedStorage.insertChecks(silModule)
-        RootChecker.check(silModule, sources, diagnosticBag, { before, source in
+        var started = compilation.phaseStart()
+        let summaries = RootChecker.summarise(silModule)
+        compilation.phaseEnd("sil: root summaries", started)
+        started = compilation.phaseStart()
+        RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in
             if let tree = self.treeOf(source) {
                 self.place(before, tree)
             }
-        })
+        }, jobs: jobs)
+
+        compilation.phaseEnd("sil: roots", started)
 
         if let unitInfo = silModule.unit {
             recordGenerics(unitInfo)

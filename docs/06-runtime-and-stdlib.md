@@ -34,7 +34,7 @@ runtime that is not C, written beside every module built for it (docs/05
 | Profile | Contents |
 |---|---|
 | `minimal` | the core: the platform layer, objects, memory, references and regions, exclusivity, traps, numbers, strings, hashing, random numbers, arrays, metadata, inline layout, the leak check, the standard streams, arguments and the environment (`io.c`) |
-| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (vectors, DLPack, crypto, ciphers, codecs, checksums, validation) |
+| `standard` | + the executor and threads (frames, tasks, the watchdog, locks, threads C makes, parallel loops), the system (sockets, files, watching, processes, the terminal, IPC, the trust store) and the processor's kernels (DLPack, crypto, ciphers, codecs, validation) |
 | `full` | + the tools: backtraces named by the source's lines (`lines.c`), coverage, call profiles |
 
 **Choosing one.** `--runtime minimal|standard|full` (`sable build` and
@@ -87,6 +87,32 @@ most where nothing is left out by the linker — a static library C links,
 which takes the runtime's object whole — and in what start-up and a trap
 reach: a backtrace's line table reader is most of what `full` adds to a
 small program.
+
+**Code alignment** (#887). A build for speed (`-O2`, `-O3`;
+`NativeBuild.alignsCode`) starts every function on a multiple of 16 bytes
+and every loop's header on a multiple of 32, as GCC does at `-O2` and
+clang's `-falign-functions`/`-falign-loops` ask. A processor fetches, decodes
+and caches a loop's instructions by 32- and 64-byte windows, so the same
+loop at another offset in them runs at another speed: when a function added
+before it moved `sequence-reader`'s timed closure from 0 to 16 mod 64 in
+the linked program, its code byte for byte the same, it ran 1.2× slower.
+Aligned, a loop's header is where its code puts it whatever lands before
+its function. The function's alignment is in the IR (`align=16` in the
+group of attributes every function is given, `levelAttributes`), so it
+reaches the bitcode a link optimises; AArch64's LLVM aligns functions to 4
+bytes otherwise, x86-64's to 16 already. The loops' is LLVM's target option,
+which bitcode does not carry: clang's `-falign-loops=32` where a unit or the
+runtime is compiled, and `-mllvm -align-loops=32` given to the linker
+(`/mllvm:` to lld-link) where the link optimises the program — clang passes
+neither its `-falign-loops` nor anything like it to the link. LLVM aligns
+every loop's header so, not only the innermost; its one option for those
+alone is x86's (`-x86-experimental-pref-innermost-loop-alignment`), and
+none reaches AArch64's. `-Os`, `-Oz`, `-O1` and `-O0` align nothing more
+than LLVM does. Measured on Windows x86-64 (`.text` of the linked
+harness): 32 bytes add 2.0–2.4% to `sequence-reader`, `time-zone`,
+`frozen-int`, `map-int`, `regex`, `json-read` and `sort`, and 1.0% to the
+compiler's own (46.3 MB; 0.7% of its file); 64 bytes would add 6–7%, and
+the innermost loops alone at 32 bytes 1.3–1.5%.
 
 ## 6.2 Object header and metadata
 
@@ -583,7 +609,7 @@ metadata (`sable_array_metadata`), once per element type, and the
 runtime's array code copies and destroys such elements through the
 element's value witnesses. Such an array can be made, indexed, walked with
 `for`, appended to, popped, and passed to and returned from code that knows
-the type, which sees it as the array it is. Its type's own metadata, `[T]`,
+the type, which sees it as the array it is. Its type's own metadata, `T[]`,
 is made the same way (`sable_array_type`), so that an array of one can be a
 type argument: **polymorphic recursion** — `nest<T>` calling `nest([x])` —
 is one function. A specialised build makes the copies the program's calls
@@ -591,7 +617,7 @@ ask for, until one would ask for a copy that is one of an endless series
 (`SilGen.growsWithoutEnd`): that call goes to the function compiled once,
 its `$generic` instance, given the metadata of the type it built, made at
 run time, as a call that opens a `Type` does (#650). So `type(of:)` there
-says `[[[Int]]]`, and a parameter that holds the type parameter (`T[]`), or
+says `Int[][][]`, and a parameter that holds the type parameter (`T[]`), or
 a generic type's method that calls itself on `Nest<Nest<T>>`, is served
 too, as is a local function (its `<T>` or its `some P` parameters), whose
 code compiled once has the types around it as the instance of the function
@@ -620,7 +646,12 @@ unspecialised code takes one, and takes one back, as it is. So an optional
 of an object or a string is the reference, null for none; one of a Bool or
 a Char is the scalar, none one of its spare values (which the metadata of
 those types says with the flags `SABLE_TYPE_NULLABLE`, `_BOOL` and
-`_CHAR`); any other is a tag and the payload after it; a tuple's elements
+`_CHAR`); one of an enum whose tag has values to spare is the enum, none
+the first of them (#851: `Outcome<Int, any Error>?` is 16 bytes, as the
+union is; the enum's metadata says with `SABLE_TYPE_SPARE_TAG`, the first
+spare value in the flags from bit 32, `_WIDE_TAG` for a four-byte tag, and
+`T??` takes the next while any is left); any other is a tag and the
+payload after it; a tuple's elements
 follow one another, each aligned. Its value witnesses copy, destroy and
 visit the active case's payload or each element; the runtime says what case
 a value is (`sable_enum_tag`), where its payload or an element is
@@ -750,8 +781,34 @@ parameter and result go as an async function's do.
 A function **stored** in a field of a generic struct or class, or a
 payload of a union's, is kept in the convention of the instance's types and
 called directly; such a type's code is copied for each instance (the list
-below). Until #651 an unspecialised build kept one in the generic
-convention of the type's own parameters, converting it at each read and
+below). Where a struct with closures of its type parameters is laid out
+at run time (`Next<T> { let run: () -> T }`, given through a witness table
+or made in code compiled once), each is held in the generic convention,
+the same two words: code that knows the types gives such a value as a copy
+with each closure converted by a reabstraction thunk, and converts those
+of one it is given back the other way (#867). Such a struct is held only
+whole: not in an array, an optional, a tuple, an object or another generic
+type. A value of a type parameter's type, or an existential, holds one in
+its types' convention: code compiled once that gives one to a callee's type
+parameter it takes bare (`hold(next)`, a requirement's own), erases it to
+`any Any` (in an array of them, a field, an interpolation) or casts one
+back (`as? Next<T>`) converts its closures where it is, by its metadata, with
+the **reconvener** code that knows its types made and registered as boxers
+are (`reconvene_known`, `reconvene_generic`, `sable_reconvene`; #883). A type
+no image knows has none, and stays as it is both ways, where only code
+compiled once can read it. The conversion is placed where the struct's type
+is known statically to hold such closures, so no other erasure or cast asks
+anything more. Erased to `any P`, the table is the template's, whose
+witnesses convert Self (and a parameter or a result of Self) to the generic
+convention as they begin and back as they leave; given to a callee that
+changes it inout, takes a variadic list of it or gives it back, each is
+converted for the call and back after; `case let n as Next<T>` converts as
+`as?` does (#894). A closure inside a struct laid out at run time has
+metadata of its own, made from its parts' (`sable_function_type`), so a
+type no image knows is written with its real signature. A type made at
+run time is named as Sable writes it, as one known is: `Box<Int[]>`,
+`Int[:]`. Until #651 an unspecialised build kept one in
+the generic convention of the type's own parameters, converting it at each read and
 write, so that the Lazy adapters and `PriorityQueue` were compiled once.
 
 A **requirement generic over its own parameters** (`relative<C:
@@ -851,6 +908,8 @@ to code compiled once, and registered as boxers are; or, with none, of the
 registry. A cast to an instance of a generic protocol, `any Repo<Order>`,
 tries each type of the program that conforms, and each generic type's
 instance whose arguments that says (`Sql<Order>`, for `Sql<T>: Repo<T>`).
+A value of a type known there cast to one only its metadata knows,
+`Ping(..) as! R`, is put in an `any Any` and cast the same way (#864).
 
 **A generic type without its type arguments** is a value too: `Stack.self` is
 a `GenericType` — its name, how many type arguments it takes, and a function
@@ -871,7 +930,12 @@ A value of a type parameter's type becomes an existential — of the protocols
 it is known to conform to, or `any Any` — in a buffer of its own that its
 type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds; `x as? any P`, `x as? Dog` and `x is P` ask the box or
-the value's dynamic type (`opaque_type`). A cast to a struct, an enum, a
+the value's dynamic type (`opaque_type`). A value of a struct, a union or a
+tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
+the same way, its metadata made at run time and boxed as a value of the type
+known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
+each table is the registry's, of the conformance's template, and a type with
+none, or a tuple, is erased only to `any Any` (#883). A cast to a struct, an enum, a
 number or a string, `key as! String`, compares the metadata first and copies
 the value out where it is (`opaque_copy_as`), boxing it only where it may
 hold another's: an existential, an optional, a union. A specialised copy
@@ -1503,7 +1567,8 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
                     by hand with a clock of its own. Not yet: GSO
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
-                    dictionaries, Duration, UtcDateTime and JsonValue;
+                    dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
+                    LocalDateTime, Decimal and JsonValue;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
@@ -1691,6 +1756,27 @@ Sable.Time          Instant Duration (checked, saturating, ISO 8601),
                     ZonedDateTime, Period, Weekday Month, Disambiguation;
                     .NET custom/standard patterns, RFC 3339, RFC 2822,
                     ISO 8601, RFC 9557
+Sable.Transactions  Transaction (the ambient one a task-local, scope with
+                    TransactionScopeOption Required, RequiresNew, Suppress,
+                    IsolationLevel, a timeout on any Clock; made by hand,
+                    run, commit, rollback), TransactionResource (two-phase
+                    commit: prepare, commit, rollback, inDoubt,
+                    commitSinglePhase; Volatile and Durable), UnitOfWork
+                    (below)
+Sable.Data          the database provider interface (ADO.NET's
+                    System.Data.Common, Go's database/sql): DataDriver and
+                    DriverConnection, DriverResult, DriverStatement (what a
+                    driver implements); DataDrivers (by name); Connection
+                    (execute, query as a RowStream or as Serializable
+                    types, queryFirst, executeBatch, prepare,
+                    begin/transaction, cancellation), DataTransaction
+                    (savepoints, withSavepoint; enlisted in an ambient
+                    Transaction, one phase or two), PreparedStatement,
+                    Statement and Parameter (by place or by name),
+                    DataValue, Row and RowDecoder, Column, DataError with
+                    SqlState and DataErrorKind, ConnectionString,
+                    TransactionOptions; DataSource (pooled on AsyncPool,
+                    PoolOptions); TestDriver, scripted, in memory (below)
 Sable.Process       Command (arguments, environment, directory, streams;
                     detached, processGroup, noWindow, userId, groupId,
                     user(_:password:), priority, affinity; spawn, output, status), Child (piped
@@ -1733,6 +1819,15 @@ Sable.DependencyInjection
                     @interceptable proxies, Owned, Factory, KeyedServices,
                     Meta, tagged scopes and scopes of their own registrations,
                     addAll(conformingTo:) over a module's InjectableTypes
+Sable.Mediator      Mediator (send, publish, stream): Request and
+                    RequestHandler, Notification and NotificationHandler
+                    (PublishStrategy: one by one or all at once),
+                    StreamRequest and StreamRequestHandler,
+                    PipelineBehavior and StreamPipelineBehavior, all
+                    registered in a ServiceCollection by type
+                    (addMediator, addRequestHandler,
+                    addNotificationHandler, addStreamHandler,
+                    addPipelineBehavior, addStreamPipelineBehavior)
 Sable.Caching       MemoryCache (capacity, LRU or W-TinyLFU, expirations,
                     getOrCreate made once, statistics, metrics),
                     DistributedCache, MemoryDistributedCache, HybridCache
@@ -1939,7 +2034,7 @@ Each module is **core** or an **extension**, as `lib/package.sb` lists them
 list the compiler reads. The extensions are Sable.DependencyInjection,
 Caching, Hosting, Configuration, Validation, CommandLine, Serialize.Yaml,
 IO.Ports, Math.Tensors, Drawing, Localization, RateLimiting, Resilience,
-Web.Server, Web, Collections.Archetypes, Audio and Web.Grpc. A core module never imports an extension, directly or
+Web.Server, Web, Collections.Archetypes, Audio, Web.Grpc and Mediator. A core module never imports an extension, directly or
 through another (S3239), so a conformance joining the two lives in the
 extension:
 Sable.DependencyInjection makes `Logger.Of` `Injectable`.
@@ -2220,8 +2315,8 @@ room (`benchmarks/library/small-vec`).
   one of the caller's. A word is mixed in with one 64×64→128-bit multiply
   whose halves are folded together, under the seed (foldhash's
   construction, which Rust's hashbrown uses by default); a string's bytes
-  are hashed the same way in the runtime, sixteen to a multiply
-  (`sable_string_hash`), which the interpreter computes identically. That
+  are hashed the same way, sixteen to a multiply, in Sable
+  (`String.hash(utf8From:to:key:)`), which the interpreter runs as it is. That
   resists flooding as long as the seed stays secret — the level of .NET's
   randomised hashing rather than SipHash's keyed-PRF guarantee, which costs
   about 40% on string-keyed maps (`map-string`, measured) and was not
@@ -2521,7 +2616,10 @@ two agree by construction. The rest move lanes (`swizzled`, `concat`,
 give a mask as bits (`mask.bits`, x86's movemask, with `firstTrue`,
 `lastTrue` and `trueCount` over them),
 look bytes up in a table of them (`table.lookup(indices)`, NEON's tbl;
-where `Platform.hasByteLookup` is false, a lane at a time),
+on x86-64 SSSE3's pshufb, sixteen entries a shuffle and a register of
+indices at a time, in a function compiled for it — the AVX2 and AVX-512
+builds, and one using the processor's instructions; elsewhere, where
+`Platform.hasByteLookup` is false, a lane at a time),
 add neighbouring lanes' products into lanes twice as wide
 (`multiplyAddAdjacent`: I16 by I16 to I32, wrapping, x86's pmaddwd; U8 by
 I8 to I16, saturating, pmaddubsw, which the baseline has not and the builds
@@ -2601,7 +2699,8 @@ conversion to or from F16 is `vcvtps2ph`; nothing is fused that was not asked
 to be, so every build gives the same bits. What a closure made in a
 `@vectorised` function does (a loop in `withPointer`'s body) is compiled for
 each build too. Array searches, sums and
-extremes are, a bit set's count, `softmax`, Adler-32, and XXH3's and XXH128's
+extremes are, a bit set's count, `TensorPrimitives`' sums, products and
+elementwise arithmetic and `softmax`, Adler-32, and XXH3's and XXH128's
 inputs of over 240 bytes. The builds differ in one thing, the builtin
 `vector_bytes` (16, 32 or 64), by which the array searches take 64 bytes a
 step in the builds for AVX2 (two registers) and AVX-512 (one), and 32 in the
@@ -2609,18 +2708,65 @@ baseline's, and the sums a 64-byte register a step in the build for AVX-512;
 what LLVM makes of a vector of 64 bytes there is one register too, Adler-32's
 and XXH3's. Choosing costs a call: an array search of fewer than 256 bytes
 (of elements narrower than 64 bits, which SSE2 cannot compare at once) and
-Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle, and the runtime's C is
-dispatched too where that is what the work is: Base64 and Hex in blocks (`runtime/codecs.c`: SSSE3
-or AVX2, or NEON's table lookups) and the check that UTF-8 is well-formed
-(SSSE3), each asked for as the program runs. So are the kernels of
-`TensorPrimitives` (`runtime/vectors.c`), SHA-512 and a byte's count, which
-have forms for AVX2 that give the same bits; `SABLE_PORTABLE=1` says the
+Adler-32 of fewer than 256 are done where they are called, at the baseline. SSE2 has no byte shuffle;
+the builds for AVX2 and AVX-512 have pshufb, which `SIMD.lookup` is there, and
+Base64 and Hex in blocks are `@vectorised` over it (`BinaryTextKernels.sb`:
+thirty-two bytes a step there and on arm64, by tbl, and none at x86's
+baseline, where the portable loops do it all). The runtime's C is
+dispatched too where that is what the work is: the check that UTF-8 is well-formed
+(SSSE3), asked for as the program runs. So is a byte's count, which
+has a form for AVX2 that gives the same bits; SHA-512's and Keccak's on
+x86-64 are `@vectorised` Sable (Cryptography, below); `SABLE_PORTABLE=1` says the
 processor has no more than the baseline, and `SABLE_PORTABLE=avx2` no more
 than AVX2, so that each build can be tested on a processor with more (CI runs
 the tests of the libraries with vectorised code at the baseline, at AVX2 and
 at the widest the runner has on Linux x64, and on Linux arm64; #229). UTF-8 and UTF-16 are put in each
 other there too. What those leave, and the interpreter, WebAssembly and an
 older processor, is the Sable code's, which comes to the same.
+
+**The processor's instructions** for checksums and cryptography (#873) are
+builtins on `SIMD` too, as LLVM's intrinsics are Swift's and
+`System.Runtime.Intrinsics` .NET's (`lib/Sable.Core/SIMD+Instructions.sb`):
+a carry-less product (`carrylessMultiplyLow` and `High` of `SIMD<U64, 2>`:
+x86-64's PCLMULQDQ, AArch64's PMULL); AES rounds of `SIMD<U8, 16>`
+(`aesEncryptRound(key:)`, `aesEncryptLastRound`, `aesDecryptRound`,
+`aesDecryptLastRound`, `aesInverseMixColumns`, `aesKeyGenerationAssist`:
+x86's AES-NI, and on AArch64 `aese`/`aesmc` and the like with the key added
+after, so that a round means the same on both); the rounds and the product
+also on two or four blocks at once (`SIMD<U8, 32>` and `<U8, 64>`,
+`SIMD<U64, 4>` and `<U64, 8>`: x86-64's VAES and VPCLMULQDQ, with AVX2 or
+AVX-512, the families `Aes256` and `Aes512`, which their builtins take by
+their operands' width); SHA-1's and SHA-256's
+instructions of `SIMD<U32, 4>`, each architecture's own as it has them
+(x86's `sha1Rounds4`, `sha1NextE`, `sha1Message1`/`2`, `sha256Rounds2`,
+`sha256Message1`/`2`; AArch64's `sha1HashUpdateChoose`, `Parity`,
+`Majority`, `sha1ScheduleUpdate0`/`1`, `sha256HashUpdate1`/`2`,
+`sha256ScheduleUpdate0`/`1`) and AArch64's SHA-512 (`sha512HashUpdate1`/`2`,
+`sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`) and SHA3, Keccak's steps
+(`sha3Xor3`, `sha3RotateXor`, `sha3XorRotate(_:by:)`, `sha3BitClearXor`, the
+family `Sha3`); and the CRC instructions of
+a `U32` register (`crc32Updated(with:)`, `crc32cUpdated(with:)`, a byte or
+eight). Their builtins are `simd_` ones (`SimdBuiltins.instructionFamily`),
+checked where they are used. `Platform.processorHas(_:)` says whether the
+processor has a family (`ProcessorInstructions`): asked once, by
+`sable_processor_has` (`runtime/processor.c`: CPUID, which on x86-64 asks
+SSSE3 and SSE4.1 with each and SSE4.2 with CRC-32C; `getauxval`, `sysctl`
+or `IsProcessorFeaturePresent` on AArch64), false under `SABLE_PORTABLE=1`
+and on any other processor. The code that uses them says so first: a
+function using one is compiled for its family (LLVM's `target-features`,
+`LlvmEmitterInstructions.sb`, an attribute group for each set of them,
+`NativeBuild.withHostAttributes`), and is inlined only into a caller that
+uses the same, or where it says `@inline(always)` (`Inliner.instructionsAllow`),
+so that nothing before the question is compiled for them. On a target
+without an instruction (WebAssembly; SHA-1's x86 form on AArch64) it traps,
+saying which. The interpreter computes every one, both architectures' SHA
+alike (`SilInterpreterInstructions.sb`), and answers `processorHas` as the
+processor it runs on does, so `tests/compiler/codegen/processor-instruction-tests.sb`
+holds each, natively and interpreted, to FIPS 197's and FIPS 180-4's vectors.
+A key's bytes are wiped by the stores the optimiser keeps that were there
+before them (`raw_secure_zero`, `bytes_secure_zero`: `zeroSecurely()` of
+`Sable.Crypto`'s `SecretMemory.sb`), and kept from becoming branches by
+`value_barrier`.
 
 A string made a byte at a time is made where it will be, by `StringBuffer`
 (.NET's `string.Create`) and `StringWriter`, which appends to one: case
@@ -2660,8 +2806,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
 | `XxHash3`, `XxHash128` | XXH3, a seed (no secret of one's own, as in .NET) | big-endian |
 
 - **CRCs.** Where the processor multiplies without carries (x86-64's
-  PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `runtime/checksums.c`
-  does them: sixty-four bytes a step folded into four lanes, by constants
+  PCLMULQDQ with SSE4.2, AArch64's PMULL with CRC32) `CrcFolding.sb` does
+  them, over the processor's instructions (above, SIMD): sixty-four bytes a step folded into four lanes, by constants
   for each polynomial, reflected or not (one kernel), and sixteen a step in
   one lane under sixty-four; the bytes after the last sixteen shifted in,
   and the sixteen that stand for the whole reduced to the register by a
@@ -2669,8 +2815,10 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   instructions (AArch64's CRC-32 and CRC-32C, SSE4.2's CRC-32C), they do the
   sixteen and what is short of sixty-four instead; tables eight bytes a step
   do what is short of sixteen of the others.
-  Elsewhere, under `SABLE_PORTABLE=1` and in the interpreter, the same tables
-  in Sable. `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
+  Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
+  interpreter folds as the processor it runs on can. (Until the release
+  that builds compiler/ has the builtins, the folding is behind
+  `#if INSTRUCTION_BUILTINS`, which a compiler with them defines.) `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
 - **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`
@@ -3357,9 +3505,7 @@ place.
   system withholds is none. A `RunningProcess` is the process of its
   identifier and start, so one whose identifier is another's since is not
   signalled (`sable_process_signal_id`) and has ended; no system tells any
-  but a parent of an end, so `wait` asks again, at most every 50 ms. Both
-  are called by `@extern` until the pinned release calls a runtime function
-  by its name (#751).
+  but a parent of an end, so `wait` asks again, at most every 50 ms.
 - **How a program is started.** `detached` starts it in a session of its
   own (`setsid`), or on Windows with no console (`DETACHED_PROCESS`) and out
   of a job this program is in where the job lets it, its unsaid streams
@@ -3759,8 +3905,7 @@ a reference-counted runtime (#244):
 
 The operating system's own channels between processes (#239), over
 `runtime/ipc.c` and `platform_ipc_posix.c` / `platform_ipc_win32.c`, which
-the library calls by `@extern` rather than as builtins; under WASI each
-throws `Unsupported`.
+the library calls as builtins; under WASI each throws `Unsupported`.
 
 - **OsPipe.** Each end this program has is an I/O source as a child's stream
   is (§6.7): nonblocking on POSIX, an overlapped named pipe of its own name on
@@ -3839,6 +3984,188 @@ throws `Unsupported`.
   `withTimeout`. The ports are /dev's tty and cu devices on macOS, the ttys
   of Linux that have a device, and the registry's SERIALCOMM on Windows.
   Tests use a pseudo-terminal, which has no control lines.
+
+### Transactions
+
+`Sable.Transactions` is .NET's `System.Transactions` (issue #248): work
+that commits across every resource enlisted in it, or across none.
+
+- **Scopes, not objects.** `Transaction.scope(_:isolation:timeout:)` runs
+  a closure in a transaction and gives what it gives: a new one commits as
+  the closure returns and rolls back as it throws, and there is no scope
+  object to forget to complete or dispose. `Required` joins the current
+  transaction, `RequiresNew` begins one of its own, `Suppress` runs with
+  none. A joining scope that throws rolls the whole transaction back at
+  once, and the scope that made it throws `TransactionError.Aborted` with
+  that error as its cause, even where the error was caught in between. A
+  joining scope names its transaction's isolation level or none: .NET's
+  `ArgumentException` for another becomes `InvalidOperation`.
+- **The current transaction is a task-local** (`TaskLocal`, #57), so it
+  flows across `await` and into the tasks the work spawns, a group's and
+  an `async let`'s, as .NET's does only with
+  `TransactionScopeAsyncFlowOption.Enabled`; a detached task begins with
+  none, unless handed `TaskLocals.capture()`. Resources enlisted from
+  several tasks at once are kept under a lock. Work that outlives its
+  scope finds the transaction ended; .NET's dependent clones are not here.
+- **Enlistment** is `TransactionResource`, `IEnlistmentNotification` and
+  `ISinglePhaseNotification` in one protocol: `prepare` votes `Prepared`
+  or `ReadOnly`, or throws to roll back; then `commit`, `rollback` or
+  `inDoubt`, which cannot fail. `commitSinglePhase` (by default prepare,
+  then commit) is asked of a resource alone, and of the one durable
+  resource after the volatile ones have prepared, so a transaction of one
+  database is that database's own transaction (#117's connections enlist
+  so). Several durable resources go through both phases. Volatile ones are
+  prepared first, so what they do as they prepare is inside the durable
+  ones' work, and are told the outcome after them. A resource that throws
+  from `prepare` is rolled back with the rest; one that voted `ReadOnly`
+  hears no more.
+- **Timeouts are a scope's,** on the clock given (a `TestClock` in tests),
+  monotonic otherwise: a timer task rolls the transaction back at the
+  deadline, its resources told at once, though the work goes on, and the
+  scope's end checks again. The cause is the library's `TimeoutError`.
+  There is no default timeout (.NET's is a minute), so a scope that asks
+  for none starts no task; the default isolation is `ReadCommitted`, not
+  .NET's `Serializable`, which deadlocks where most databases would not.
+- **A transaction made by hand,** `Transaction(isolation:)`, is .NET's
+  `CommittableTransaction`: made current for some work with `run`, and
+  committed with `commit()` by its maker; a scope's own is committed by
+  its scope alone.
+- **`UnitOfWork`** gathers changes, each the work that makes it and the
+  work that undoes it, and makes them in order in a `Required` scope on
+  `commit()`; where one throws, or the transaction rolls back after, those
+  made are undone, the last first. A change made through an enlisted
+  resource needs no undo; one made where there is no transaction (a file,
+  a service) does.
+- **The tier is core.** System.Transactions is the BCL's, and the data
+  providers that enlist in it (#117) must be able to import it from
+  whichever tier they are: an extension could not be. It imports
+  Sable.Concurrency and Sable.Time alone, and nothing imports it but what
+  enlists.
+- **What is not here**: transactions across processes (MSDTC, XA,
+  promotion), and with them a log of the coordinator's decisions and
+  recovery (`Reenlist`): a durable resource that prepared and was not told
+  the outcome recovers on its own. Where several services must agree, the
+  outbox pattern stands in: the message is written in the database's
+  transaction, to a table that a relay sends from after it commits.
+
+### Data
+
+`Sable.Data` (#117) is the interface every database driver is written
+against, as `System.Data.Common` is .NET's and `database/sql` Go's; the
+drivers themselves (SQLite, PostgreSQL, MySQL, SQL Server: #610) and the
+query layer (#118) are `sable-db`'s, outside the standard library.
+
+- **Two sides, as Go splits them.** A driver implements four small
+  protocols: `DataDriver` (opens connections from a `ConnectionString`),
+  `DriverConnection` (runs a `Statement`, prepares, begins, commits and
+  rolls back, savepoints, two-phase commit, `cancel()`, `ping()`,
+  `close()`), `DriverResult` (columns, then rows of `DataValue`s one at a
+  time, then the count changed) and `DriverStatement` (a prepared one).
+  A program uses the library's classes over them, `Connection`,
+  `DataTransaction`, `PreparedStatement`, `RowStream` and `DataSource`,
+  which keep the state each driver would otherwise keep again: whether
+  rows or a transaction are open, savepoints, what was let go of,
+  cancellation, enlistment and pooling. ADO.NET's abstract classes put
+  that state in every provider, and its rules (one open reader, a
+  transaction passed to each command) are each provider's to enforce; here
+  they are enforced once. Savepoints and batches have defaults in
+  standard SQL that a driver may replace; two-phase commit has none.
+- **Values are a union,** `DataValue`: NULL, Bool, Int, Float, Decimal,
+  Text, Bytes, Uuid, Date, Time, DateTime (no zone), Timestamp (a
+  `UtcDateTime`) and Interval, the library's own types for SQL's. A
+  parameter is bound by place or by name (`Parameter`); the SQL and its
+  placeholders are the driver's dialect, never rewritten here.
+- **Rows are read as `Serializable` types** through `RowDecoder`, a
+  `Decoder` over a `Row`: `row.get(T.self, "name")` is ADO.NET's
+  `GetFieldValue<T>`, `row.decode(T.self)` and `connection.query(T.self,
+  sql, values)` Dapper's mapping — a struct's fields from the columns of
+  their names, matched as written, then whatever their case, then without
+  underscores (`createdAt` from `created_at`) — and a row of one column is
+  that column, so `queryFirst(Int.self, "SELECT count(*) …")` is
+  `ExecuteScalar`. No reflection, no attributes of the module's own: what
+  `@derive(Serializable)` writes is what reads a row. Date, TimeOfDay,
+  LocalDateTime and Decimal became `Serializable` for it (Sable.Serialize).
+- **Rows stream.** `query` gives a `RowStream`, an `AsyncSequence` of
+  rows read off the wire as they come; while one is open the connection
+  runs nothing else (`DataErrorKind.Usage`), as a reader without MARS. Rows
+  let go of before their end are closed, and a transaction let go of while
+  open rolled back, before the connection's next statement; a pool drops a
+  connection that comes back with either still open.
+- **Errors are typed.** `DataError` carries the database's `SqlState` and
+  a `DataErrorKind` read from its class (08 and 28 `Connection`, 22
+  `Data`, 23 `Constraint`, 40 `Conflict`, 42 `Syntax`, 57014
+  `Cancelled`), and `isTransient` for what Sable.Resilience retries; one of
+  kind `Connection` leaves the connection broken. Cancelling a task throws
+  `CancellationError` and a closed `DataSource` `PoolClosedError`, as the
+  rest of Sable.Concurrency's do.
+- **Cancellation is the task's.** A statement checks for it before it
+  starts; cancelling the task while it runs calls the driver's `cancel()`
+  from the cancelling task (Npgsql's cancel request, SQLite's
+  `sqlite3_interrupt`), and the statement throws `CancellationError`. A
+  rollback runs in a cancelled task too. A command timeout is
+  `withTimeout` around the work, not a property of each command.
+- **Transactions** are begun on a connection (`begin`, or `transaction {
+  }`, which commits as its closure returns and rolls back as it throws),
+  one at a time; savepoints nest within one (`withSavepoint { }` is a
+  nested transaction). The isolation level is Sable.Transactions'
+  `IsolationLevel`, one type for both layers.
+- **Ambient transactions** (Sable.Transactions, #248): a connection that
+  runs a statement inside `Transaction.scope` begins its own transaction at
+  the scope's isolation level and enlists it, durable, once. Alone, it
+  commits in a single phase (its COMMIT; a connection lost in the commit is
+  `TransactionError.InDoubt`); with others, each prepares
+  (`prepareTransaction`, PostgreSQL's `PREPARE TRANSACTION`, MySQL's `XA
+  PREPARE`) and is then told to commit or roll back what it prepared. A
+  connection enlisted in a transaction refuses statements outside it
+  (`RequiresNew`, `Suppress`) until it ends. A `DataSource` lends the
+  connection that came back enlisted again within the same transaction, so
+  pooled work in one scope stays one connection and one phase, as .NET's
+  pools keep a transaction's connection aside.
+- **Pooling** is `DataSource` over `AsyncPool`: at most so many
+  connections, the rest waiting in turn; an idle timeout and a lifetime on
+  any clock; a ping before lending where asked (`PoolOptions`, which reads
+  ADO.NET's `Max Pool Size`, `Connection Idle Lifetime`, `Connection
+  Lifetime` keys); `clear()` (`ClearPool`) and `drain()`.
+- **A test driver is in the module.** `TestDriver` is scripted, in memory:
+  rows and counts for SQL, failures (at once or after so many rows, of
+  connecting, of a prepare), statements held until released or cancelled,
+  connections lost; it logs what its connections did. Code written against
+  `Sable.Data` is tested with it, with no database.
+- **The tier is core.** The library itself reaches a database without
+  naming a driver (a SQL-backed `DistributedCache`, Hosting's health
+  checks), and every driver, first-party or not, implements one interface.
+  It imports Sable.Concurrency, Sable.Serialize, Sable.Math, Sable.Time
+  and Sable.Transactions, all core.
+
+What a driver maps to each member, for the four .NET providers the
+clients repository's drivers follow:
+
+| Capability | Npgsql | Microsoft.Data.Sqlite | MySqlConnector | Microsoft.Data.SqlClient | `Sable.Data` |
+|---|---|---|---|---|---|
+| Open from a connection string | `NpgsqlConnection.Open` | `SqliteConnection.Open` | `MySqlConnection.Open` | `SqlConnection.Open` | `DataDriver.connect(_:)` |
+| Provider factory, by name | `NpgsqlFactory` | `SqliteFactory` | `MySqlConnectorFactory` | `SqlClientFactory` | `DataDrivers.register`, `named` |
+| Server version | `PostgresVersion` | `ServerVersion` | `ServerVersion` | `ServerVersion` | `serverVersion` |
+| Non-query, rows affected | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `ExecuteNonQuery` | `execute(_:)` → `DriverResult.rowsAffected` |
+| Reader, streamed | `NpgsqlDataReader` | `SqliteDataReader` (`sqlite3_step`) | `MySqlDataReader` | `SqlDataReader` | `DriverResult.next()` |
+| Column names and types | `GetName`, `GetDataTypeName` | the same | the same | the same | `DriverResult.columns` (`Column`) |
+| Positional parameters | `$1` | `?`, `?1` | `?` | (none) | `Parameter(_:)` |
+| Named parameters | `@p` (rewritten) | `@p`, `:p`, `$p` | `@p` | `@p` | `Parameter(_:_:)` |
+| Prepared statement | `Prepare` | `Prepare` (`sqlite3_prepare_v2`) | `Prepare` | `Prepare` (`sp_prepare`) | `prepare(_:)` → `DriverStatement` |
+| Batch | `NpgsqlBatch` (pipelined) | statements in turn | `MySqlBatch` | `SqlBatch` | `executeBatch(_:)` |
+| Begin, isolation, read only | `BeginTransaction(level)` | `BeginTransaction(deferred)` | `BeginTransaction(level)`, `START TRANSACTION READ ONLY` | `BeginTransaction(level)` | `begin(_:)` (`TransactionOptions`) |
+| Commit, rollback | `Commit`, `Rollback` | the same | the same | the same | `commit()`, `rollback()` |
+| Savepoints | `Save`, `Rollback(name)`, `Release` | `SAVEPOINT` | `SAVEPOINT` | `Save`, `Rollback(name)` (`SAVE TRANSACTION`) | `savepoint`, `rollback(toSavepoint:)`, `release(savepoint:)` |
+| Two-phase commit | `PREPARE TRANSACTION` | (none) | `XA PREPARE` | MSDTC (none here) | `prepareTransaction`, `commitPrepared`, `rollbackPrepared` |
+| Ambient enlistment | `Enlist=true` | (none) | `AutoEnlist` | `Enlist=true` | `Connection` enlists in `Transaction.current` |
+| Cancel a running command | `Cancel` (a cancel request) | `sqlite3_interrupt` | `KILL QUERY` | `Cancel` (attention) | `cancel()`, from the task cancelled |
+| Connection alive | `NpgsqlConnection.State` | (always) | `Ping` | (a query) | `ping()` |
+| Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
+| Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
+
+Not here, by design: a SQL dialect, a query builder or migrations (#118),
+schema metadata (`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's
+own API), notifications (`LISTEN`), and multiple result sets from one
+statement (a driver gives the first; batches are statements of their own).
 
 ### Dependency injection
 
@@ -3965,6 +4292,85 @@ the collection's, as it runs. From Autofac's idioms:
 Over the fifty-service graph of `benchmarks/library/dependency-container`, the
 container takes 0.5 to 0.7 of .NET's time, and `dependency-injection`'s
 collection 2.3 times it: .NET compiles a graph's code as it runs.
+
+### Mediator
+
+`Sable.Mediator` (#133) is MediatR's in-process messaging over
+`Sable.DependencyInjection`, which it extends, and so an extension itself.
+
+```sable
+struct PlaceOrder: Request {
+    alias Response = Int
+    let item: String
+}
+
+@injectable
+struct PlaceOrderHandler: RequestHandler {
+    alias Handled = PlaceOrder
+    init(book: OrderBook, mediator: Mediator) { … }
+    async fn handle(_ request: PlaceOrder) throws -> Int { … }
+}
+
+services.addMediator()
+services.addRequestHandler(PlaceOrderHandler.self)
+services.addNotificationHandler(EmailCustomer.self)
+services.addPipelineBehavior(Logging.self)
+let id = try await scope.resolve(Mediator.self).send(PlaceOrder { item: "tea" })
+```
+
+- **Requests** say their answer's type, `associatedtype Response` (`Void`
+  for a command, MediatR's `Unit`); a `RequestHandler` says the request it
+  answers, `associatedtype Handled`. `send` is `async throws` and typed by
+  the request: `send(PlaceOrder)` is an `Int`. A request has one handler;
+  of two registered, the later is called, and none is
+  `MediatorError.NoHandler`.
+- **Notifications** (`Notification`, Sendable) are told to every
+  `NotificationHandler` of them, in the order registered, as the
+  mediator's `PublishStrategy` says: `.Sequential`, the first error
+  stopping the rest (MediatR's `ForeachAwaitPublisher`), or `.Concurrent`,
+  each in a child task and the first error of their order thrown once all
+  have finished (`TaskWhenAllPublisher`). A handler is Sendable for that.
+- **Streams.** A `StreamRequest`'s handler gives an
+  `AsyncThrowingStream<Element, any Error>`; `stream` gives it, through
+  the `StreamPipelineBehavior`s registered, as a request goes through its
+  behaviours: each gives `next()`'s stream, one of its own made of it, or
+  one of its own alone.
+- **Behaviours.** A `PipelineBehavior` is called around every request's
+  handler, the first registered outermost, and hands the request on by
+  calling `next: async () throws -> R.Response` (MediatR's
+  `RequestHandlerDelegate`), again for a retry, or answers it itself. One
+  for some requests asks what the request is (`request as? PlaceOrder`).
+  MediatR's pre- and post-processors and exception handlers are
+  behaviours: what is done before `next()`, after it, and around it.
+- **Found by type, not reflection.** Each `add…Handler` registers the
+  handler under a key of its own registration, with its lifetime
+  (transient unless said), and, under its request's type, a singleton that
+  asks the scope for that handler and calls it. `send` asks the scope for
+  that singleton by the request's type, as any service is found: what a
+  handler is made from is checked as the provider is built, a handler of
+  a class or a struct is made by its `Injectable.make` (or `@injectable`'s,
+  or a closure). With no behaviours, sending makes nothing but what the
+  handler's lifetime makes; with them, the list of them, and a closure
+  for each but the outermost over the rest of the pipeline, made inside
+  out, and each given to its behaviour in the generic convention, through
+  a thunk (#863).
+- **Scoped.** The mediator is a scope's (`addMediator` registers it as
+  scoped, or `Mediator(scope)`), and makes the handlers of the scope a
+  request is sent in; a singleton that would hold it is
+  `ServiceError.Captive` as the provider is built.
+
+Over `benchmarks/library/mediator` (in a scope, 10 000 requests through a
+behaviour to a transient handler, and as many notifications to two), it
+allocates three quarters of the bytes of MediatR's dispatch written out over
+.NET's container, and takes five to seven times its time on a loaded
+machine: each handler is asked of the scope as `ServiceScope.resolve` asks,
+and each call through it waits as an `async` function does.
+
+What is not here: handlers of a
+notification's protocols or base classes (MediatR's contravariant
+handlers), registration by scanning an assembly (`addAll(conformingTo:)`
+does not reach a protocol with associated types), and sending a request
+known only as `any Request`.
 
 ### Caching
 
@@ -4705,33 +5111,49 @@ linked. The alternative was CommonCrypto, CNG and OpenSSL: three libraries
 whose algorithms differ (none has BLAKE3; SHA-3 and Argon2 depend on the
 version), the last of which a Linux machine need not have, and none of which
 the interpreter could call. What only they had is speed, which is the
-processor's instructions, and those are in `runtime/crypto.c`, for SHA-1,
-SHA-256, SHA-512 and Keccak: ARMv8's SHA instructions and ARMv8.2's, x86's
-SHA extensions, and for what those do not have AVX-512 or else AVX2 and BMI2
-(SHA-512's schedule is worked out two blocks at a time while the first one's
-rounds wait on each other; Keccak's lanes are in AVX-512's registers, or in
-the ordinary ones with BMI's). ARM's Keccak instructions are used on Apple's
-processors only, as Neoverse's do one at a time and the portable code is
-twice as fast there. Which the processor has is asked once (sysctl,
-getauxval, IsProcessorFeaturePresent, cpuid); a kernel is asked for whole
-blocks (`crypto_blocks`) and says whether it did them, and where it did not
-the portable loop does. For tests, `SABLE_CRYPTO_PORTABLE=1` says the
-processor has none, `SABLE_CRYPTO_NARROW=1` that it has no AVX-512, and
-`SABLE_CRYPTO_NARROW=2` that the ciphers have no AVX2 either.
-Of the rest, MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
+processor's instructions, and those are builtins (above). SHA-1's, SHA-256's,
+SHA-512's and Keccak's compression functions are Sable's over them
+(`ShaInstructions.sb`): x86's SHA extensions and ARMv8's SHA1 and SHA256,
+ARMv8.2's SHA512, and its SHA3 for Keccak on Apple's processors only, as
+Neoverse's do them one at a time and the portable code is twice as fast
+there. x86-64 has no instructions for SHA-512 or Keccak; there they are
+`@vectorised`, in the builds for AVX2 (with BMI2) and AVX-512: SHA-512's
+schedule is worked out two blocks at a time, one in each half of the
+registers, while the first one's rounds wait on each other, the second's
+words kept on the stack for after and zeroed; Keccak's lanes are in the
+ordinary registers with BMI's instructions, or each in a register of its own
+with AVX-512's rotations and logic of three. A hash asks for whole blocks
+(`BlockHash.compressByInstructions`, `keccakByInstructions`) and runs the
+portable loop where they were not done. Each follows `Platform.processorHas`
+and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
+`SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
+`runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
+of carries at once, which LLVM has no intrinsic for), which
+`SABLE_CRYPTO_PORTABLE=1` turns off. AES's by instructions, and the widths
+of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
+`Aes512` and no AVX-512). Of the rest,
+MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
 
-The ciphers' kernels (`runtime/ciphers.c`) are asked for whole messages
-(`crypto_cipher`), from one slice to another or in place. AES is by AES-NI or
-ARMv8's instructions, eight registers side by side, of one block, or with
-VAES of two or four; GCM's GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or
-PMULL as they come out, eight registers' products added up before they are
-reduced. ChaCha20 is by whatever vectors there are (SSE2, AVX2, AVX-512,
-NEON) in 4, 8 or 16 blocks, Poly1305 in vectors of limbs of 26 bits, or for
-short messages in three words. `cipher_blocks.h`, `cipher_chacha.h` and
-`cipher_poly.h` are the loops, each included once for every width. The
-portable code is bitsliced AES of four blocks (`BitslicedAes`), GHASH by
-multiplications with room for their carries (`PortableGhash`), and Poly1305
-by limbs: no table is indexed by a secret anywhere.
+AES and its modes are Sable's (`AesInstructions.sb`), by the processor's
+instructions (above) where it has AES's and the carry-less product: eight
+registers side by side, of one block, or with VAES of two or four; GCM's
+GHASH is worked in by PCLMULQDQ, VPCLMULQDQ or PMULL as they come out, eight
+registers' products added up before they are reduced. The runtime keeps
+AES-256 in counter mode for its own random generator alone. ChaCha20 and
+Poly1305 are Sable's too, over `SIMD` alone (`ChaChaStream.sb`,
+`Poly1305.sb`), each message in one call of a `@vectorised` function, so
+that x86-64's builds for AVX2 and AVX-512 have registers of 32 and 64 bytes:
+ChaCha20 in vectors of words, a block a lane, 4 blocks at a time at the
+baseline (SSE2, WebAssembly, the interpreter), 8 on AArch64 and with AVX2,
+16 with AVX-512, each block's words then put together by zips to be mixed
+into the text a register at a time; Poly1305 in three limbs of 44 bits or
+so, multiplied in `U128`, and for 512 bytes or more, with AVX2, AVX-512 or
+NEON, in 4, 8 or 2 lanes of five limbs of 26 bits, the products of their
+low halves (`pmuludq`, `umull`). ChaCha20-Poly1305 makes Poly1305's key and
+the first 192 bytes of the stream in four blocks at once, as runtime C did.
+The portable code is bitsliced AES of four blocks (`BitslicedAes`), and
+GHASH by multiplications with room for their carries (`PortableGhash`): no
+table is indexed by a secret anywhere.
 
 - **State** — a hash's, an HMAC's, a key's — is raw memory of its own
   (`SecretMemory`), zeroed by its owner's deinit, where no copy of it is

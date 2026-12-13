@@ -1,0 +1,133 @@
+module Sable.Data
+
+import Sable.Serialize
+
+/// The rows of a statement, read as they come off the wire, for
+/// `for try await`: ADO.NET's `DbDataReader`, Go's `sql.Rows`. While it is
+/// open its connection runs nothing else; it closes as its last row is
+/// read, or as `close()` skips the rest, or, let go of before then, before
+/// the connection's next statement. `rowsAffected` is known once it is
+/// closed.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// driver.on("SELECT id FROM parts", columns: ["id"], rows: [[.Int(1)], [.Int(2)], [.Int(3)]])
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// let rows = try! await connection.query("SELECT id FROM parts")
+/// assert(rows.columns[0].name == "id")
+/// let first = try! await rows.next()!
+/// assert(first[0] == .Int(1) && connection.isReading)
+/// try! await rows.close()
+/// assert(!connection.isReading && try! await rows.next() == none)
+/// ```
+public final class RowStream: AsyncSequence {
+    public alias Element = Row
+    public alias Failure = any Error
+    public alias Iter = RowIterator
+
+    /// The connection it is read from.
+    public let connection: Connection
+
+    let result: any DriverResult
+    let shape: RowShape
+    let serial: Int
+    var done: Bool = false
+
+    init(_ connection: Connection, _ result: any DriverResult, _ serial: Int) {
+        self.connection = connection
+        self.result = result
+        shape = RowShape(result.columns)
+        self.serial = serial
+    }
+
+    deinit {
+        if !done {
+            connection.abandon(serial, result)
+        }
+    }
+
+    /// The rows' columns; none for a statement that gives no rows.
+    public var columns: Column[>..] => shape.columns
+
+    /// Whether every row has been read, or it was closed.
+    public var isClosed: Bool => done
+
+    /// How many rows the statement changed, once it is closed; -1 where the
+    /// database does not say.
+    public var rowsAffected: Int => result.rowsAffected
+
+    /// The next row, waiting for it; none once there are no more, when it
+    /// closes. Cancelling the task asks the database to stop, and throws
+    /// `CancellationError`; after anything it throws, it is closed.
+    public fn next() async throws -> Row? {
+        if done {
+            return none
+        }
+
+        let result = self.result
+        do {
+            try connection.usable()
+            try Task.checkCancellation()
+            if let values = try await connection.call(cancellable: true, { try await result.next() }) {
+                return Row(shape, values)
+            }
+        } catch {
+            done = true
+            connection.abandon(serial, result)
+            throw error
+        }
+
+        done = true
+        connection.finished(serial)
+        return none
+    }
+
+    /// Every row left, read; closed after.
+    public fn all() async throws -> Row[>..] {
+        var rows: Row[>..] = []
+        while let row = try await next() {
+            rows.append(row)
+        }
+
+        return rows
+    }
+
+    /// Every row left, read as the type: `Row.decode`'s.
+    public fn decode<T: Serializable>(_ type: T.Type) async throws -> T[>..] {
+        var all: T[>..] = []
+        while let row = try await next() {
+            all.append(try row.decode(type))
+        }
+
+        return all
+    }
+
+    /// The rows not read skipped, and the statement finished, so the
+    /// connection can run another. Closing it again does nothing.
+    public fn close() async throws {
+        if done {
+            return
+        }
+
+        done = true
+        connection.finished(serial)
+        let result = self.result
+        try await connection.call(cancellable: false) { try await result.close() }
+    }
+
+    public fn makeAsyncIterator() -> RowIterator {
+        return RowIterator { stream: self }
+    }
+}
+
+/// What goes through a `RowStream`: its rows, one at a time.
+public struct RowIterator: AsyncIterator {
+    public alias Element = Row
+    public alias Failure = any Error
+
+    let stream: RowStream
+
+    public mutating fn next() async throws -> Row? {
+        return try await stream.next()
+    }
+}

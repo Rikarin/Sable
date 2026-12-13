@@ -30,6 +30,16 @@ struct OverriddenProperty {
     let seen: TypeSubstitution
 }
 
+/// Where a conformance is declared, as its check reads it: what its
+/// extension's 'where' clause makes the conformer's parameters, the
+/// symbol a mismatch is reported at, and the conformer as it is written
+/// there, which its diagnostics name.
+struct ConformanceSite {
+    let pinned: TypeSubstitution
+    let at: Symbol
+    let name: String
+}
+
 /// Checks that a type does what its base list says it does.
 ///
 /// Conformance is nominal and explicit, per docs/03-type-system.md §3.2:
@@ -50,6 +60,7 @@ public struct ConformanceChecker {
 
         var classBases = 0
         var conformances: TypeSymbol[>..] = []
+        let name = ConformanceChecker.written(type)
 
         for baseType in type.baseTypes {
             if baseType.isError {
@@ -60,16 +71,33 @@ public struct ConformanceChecker {
             // (docs/03 §3.2) — and so certainly not two in one place.
             if let proto = baseType as? NamedTypeSymbol, proto.typeKind == .Protocol {
                 if conformances.contains(where: { $0.equals(baseType) }) {
+                    // A non-generic protocol is one symbol in every list
+                    // that names it: which of them this is says where.
+                    let site = ConformanceChecker.siteOf(type, baseType, conformances.count(where: { $0 === baseType }), duplicate: true)
                     ConformanceChecker.report(
                         diagnostics,
                         .ERR_DuplicateConformance,
-                        type,
-                        "'\(type.name)' already conforms to '\(baseType.toDisplayString())'"
+                        site.at,
+                        "'\(site.name)' already conforms to '\(baseType.toDisplayString())'"
                     )
+                    conformances.append(baseType)
                     continue
                 }
 
                 conformances.append(baseType)
+
+                // Every array of a kind is one type, which each of its
+                // extensions has a carrier for: one conforming it to a
+                // protocol another already has is a duplicate too.
+                if ConformanceChecker.conformedByEarlierArrayExtension(type, baseType) {
+                    ConformanceChecker.report(
+                        diagnostics,
+                        .ERR_DuplicateConformance,
+                        type,
+                        "'\(ConformanceChecker.siteOf(type, baseType).name)' already conforms to '\(baseType.toDisplayString())'"
+                    )
+                    continue
+                }
             }
 
             guard let named = baseType as? NamedTypeSymbol else {
@@ -78,7 +106,7 @@ public struct ConformanceChecker {
                     .ERR_NotAProtocol,
                     type,
                     "'\(baseType.toDisplayString())' is not a type "
-                    + "'\(type.name)' can inherit from or conform to"
+                    + "'\(name)' can inherit from or conform to"
                 )
                 continue
             }
@@ -101,12 +129,13 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_DoesNotConform,
                     type,
-                    "'\(type.name)' cannot conform to 'InlineLayout' by naming it: the compiler conforms "
+                    "'\(name)' cannot conform to 'InlineLayout' by naming it: the compiler conforms "
                     + "every '@inline_layout' struct, writing 'fromBytes' for its layout; mark the struct '@inline_layout'"
                 )
             } else if named.typeKind == .Protocol {
                 var seen: NamedTypeSymbol[>..] = []
-                ConformanceChecker.checkProtocol(type, named, diagnostics, ConformanceChecker.hasBuiltins(type, core), &seen)
+                let site = ConformanceChecker.siteOf(type, baseType)
+                ConformanceChecker.checkProtocol(type, named, site, diagnostics, ConformanceChecker.hasBuiltins(type, core), &seen)
             } else if named.typeKind == .Class && (type.typeKind == .Class || type.typeKind == .Actor) {
                 classBases += 1
             } else {
@@ -114,7 +143,7 @@ public struct ConformanceChecker {
                     diagnostics,
                     .ERR_NotAProtocol,
                     type,
-                    "'\(type.name)' cannot inherit from "
+                    "'\(name)' cannot inherit from "
                     + "'\(named.toDisplayString())'; only a protocol or a class"
                 )
             }
@@ -129,7 +158,7 @@ public struct ConformanceChecker {
         // AnyObject, likewise: only a class or an actor is one (#578).
         if type.typeKind != .Class && type.typeKind != .Actor && type.typeKind != .Protocol
             && type.baseTypes.contains(where: { !$0.isError && ClassBound.refines($0) }) {
-            ConformanceChecker.report(diagnostics, .ERR_DoesNotConform, type, "'\(type.name)' cannot be AnyObject: only a class or an actor is an object")
+            ConformanceChecker.report(diagnostics, .ERR_DoesNotConform, type, "'\(name)' cannot be AnyObject: only a class or an actor is an object")
         }
 
         // PlainData, likewise: what it asks is the type's layout.
@@ -142,7 +171,7 @@ public struct ConformanceChecker {
                 diagnostics,
                 .ERR_MultipleBaseClasses,
                 type,
-                "'\(type.name)' lists more than one base class; inheritance is single"
+                "'\(name)' lists more than one base class; inheritance is single"
             )
         }
 
@@ -151,7 +180,7 @@ public struct ConformanceChecker {
                 diagnostics,
                 .ERR_CircularInheritance,
                 type,
-                "'\(type.name)' inherits from itself"
+                "'\(name)' inherits from itself"
             )
             return
         }
@@ -159,6 +188,111 @@ public struct ConformanceChecker {
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
+    }
+
+    /// What the 'where' clause of the extension that declares a conformance
+    /// makes the conformer's parameters: 'extension Dictionary: Made where
+    /// Key == String, Value == Int' conforms a 'Dictionary<String, Int>',
+    /// which is its Self, and its witnesses are read so. An array
+    /// extension's carrier holds its own clause. A mismatch is reported at
+    /// the type, or at the extension where the type is not the module's own:
+    /// another module declares it, or none does, as none declares Optional.
+    /// A duplicate is reported where it is written, which 'occurrence'
+    /// finds: it counts the entries of the type's base list that are this
+    /// conformance before the one asked about, the type's own declaration's
+    /// first, then each extension's.
+    static fn siteOf(_ type: NamedTypeSymbol, _ conformance: TypeSymbol, _ occurrence: Int = 0, duplicate: Bool = false) -> ConformanceSite {
+        var requirements: SameTypeRequirement[>..] = []
+        var at: Symbol = type
+        if type.extendedArray != none {
+            requirements = type.sameTypeRequirements
+        } else {
+            var declaring: ExtensionSymbol[>..] = []
+            for ext in type.extensions {
+                for each in ext.conformances where each === conformance {
+                    declaring.append(ext)
+                }
+            }
+
+            let own = type.baseTypes.count(where: { $0 === conformance }) - declaring.count
+            if occurrence >= own && occurrence - own < declaring.count {
+                let ext = declaring[occurrence - own]
+                requirements = ext.sameTypeRequirements
+                if duplicate || type.location == none || ext.declaringModule !== type.containingModule {
+                    at = ext
+                }
+            }
+        }
+
+        if requirements.isEmpty {
+            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type))
+        }
+
+        let own = { (candidate: TypeSymbol) -> TypeParameterSymbol? in
+            guard let parameter = candidate as? TypeParameterSymbol, type.typeParameters.contains(where: { $0 === parameter }) else {
+                return none
+            }
+
+            return parameter
+        }
+
+        var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for requirement in requirements {
+            if let parameter = own(requirement.left) {
+                map[parameter] = requirement.right
+            } else if let parameter = own(requirement.right) {
+                map[parameter] = requirement.left
+            }
+        }
+
+        let pinned = map.isEmpty ? .empty : TypeSubstitution(map)
+        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned))
+    }
+
+    /// A conformer as its diagnostics name it: an array extension's the
+    /// array and Optional's the optional, as written ('Int[>..]', 'Int?'),
+    /// never the carrier's internal name; a generic type its 'where' clause
+    /// pins, constructed so ('Dictionary<String, Int>'); any other by its
+    /// name.
+    static fn written(_ type: NamedTypeSymbol, _ pinned: TypeSubstitution = .empty) -> String {
+        if let array = type.extendedArray {
+            return pinned.apply(array).toDisplayString()
+        }
+
+        if let optional = type.extendedOptional {
+            return pinned.apply(optional).toDisplayString()
+        }
+
+        if pinned.isEmpty || type.typeParameters.isEmpty {
+            return type.name
+        }
+
+        var parameters: TypeSymbol[>..] = []
+        for parameter in type.typeParameters {
+            parameters.append(parameter)
+        }
+
+        return pinned.apply(type.construct(parameters)).toDisplayString()
+    }
+
+    /// Whether an array extension declared before this carrier's conforms
+    /// the same kind of array to this protocol.
+    static fn conformedByEarlierArrayExtension(_ carrier: NamedTypeSymbol, _ conformance: TypeSymbol) -> Bool {
+        guard let array = carrier.extendedArray, let proto = conformance as? NamedTypeSymbol else {
+            return false
+        }
+
+        for other in proto.originalDefinition.arrayConformers {
+            if other === carrier {
+                return false
+            }
+
+            if let theirs = other.extendedArray, theirs.arrayKind == array.arrayKind, other.baseTypes.contains(where: { $0.equals(conformance) }) {
+                return true
+            }
+        }
+
+        return false
     }
 
     static fn sameProtocol(_ a: TypeSymbol, _ b: TypeSymbol) -> Bool {
@@ -202,7 +336,7 @@ public struct ConformanceChecker {
                     .ERR_DoesNotConform,
                     function,
                     "'\(proto.name).\(function.name)' implements a requirement of '\(proto.name)', "
-                    + "but '\(type.name)' does not conform to '\(proto.name)'"
+                    + "but '\(ConformanceChecker.written(type))' does not conform to '\(proto.name)'"
                 )
                 continue
             }
@@ -934,6 +1068,7 @@ public struct ConformanceChecker {
     static fn checkProtocol(
         _ type: NamedTypeSymbol,
         _ given: NamedTypeSymbol,
+        _ site: ConformanceSite,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ hasBuiltins: Bool,
         _ seen: inout NamedTypeSymbol[>..]
@@ -952,7 +1087,7 @@ public struct ConformanceChecker {
 
         for refined in proto.baseTypes {
             if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
-                ConformanceChecker.checkProtocol(type, parent, diagnostics, hasBuiltins, &seen)
+                ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
             }
         }
 
@@ -964,17 +1099,17 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_DoesNotConform,
-                type,
-                "'\(type.name)' does not conform to '\(proto.name)': "
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)': "
                 + "it does not say what '\(associated.name)' is"
             )
         }
 
-        ConformanceChecker.checkRequirements(type, proto, arguments, diagnostics)
+        ConformanceChecker.checkRequirements(type, proto, arguments, site, diagnostics)
 
         for requirement in proto.members {
             if let function = requirement as? FunctionSymbol, function.isAbstract {
-                ConformanceChecker.checkFunction(type, proto, arguments, function, diagnostics, hasBuiltins)
+                ConformanceChecker.checkFunction(type, proto, arguments, site, function, diagnostics, hasBuiltins)
                 continue
             }
 
@@ -983,7 +1118,7 @@ public struct ConformanceChecker {
             }
 
             if field.isAbstract {
-                ConformanceChecker.checkProperty(type, proto, arguments, field, diagnostics, hasBuiltins)
+                ConformanceChecker.checkProperty(type, proto, arguments, site, field, diagnostics, hasBuiltins)
                 continue
             }
 
@@ -1014,7 +1149,7 @@ public struct ConformanceChecker {
                 continue
             }
 
-            ConformanceChecker.checkProperty(type, proto, arguments, field, diagnostics, hasBuiltins)
+            ConformanceChecker.checkProperty(type, proto, arguments, site, field, diagnostics, hasBuiltins)
         }
     }
 
@@ -1024,6 +1159,7 @@ public struct ConformanceChecker {
         _ type: NamedTypeSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
+        _ site: ConformanceSite,
         _ diagnostics: Compiler.Syntax.DiagnosticBag
     ) {
         if proto.sameTypeRequirements.isEmpty && proto.conformanceRequirements.isEmpty {
@@ -1046,8 +1182,8 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_DoesNotConform,
-                type,
-                "'\(type.name)' does not conform to '\(proto.name)', which requires "
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)', which requires "
                 + "'\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())': here they are "
                 + "'\(leftType.toDisplayString())' and '\(rightType.toDisplayString())'"
             )
@@ -1062,8 +1198,8 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_DoesNotConform,
-                type,
-                "'\(type.name)' does not conform to '\(proto.name)', which requires "
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)', which requires "
                 + "'\(requirement.subject.toDisplayString()): \(requirement.constraint.toDisplayString())', and "
                 + "'\(subjectType.toDisplayString())' does not conform to '\(requirement.constraint.toDisplayString())'"
             )
@@ -1074,6 +1210,7 @@ public struct ConformanceChecker {
         _ type: NamedTypeSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
+        _ site: ConformanceSite,
         _ requirement: FunctionSymbol,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ hasBuiltins: Bool
@@ -1108,7 +1245,7 @@ public struct ConformanceChecker {
         // The subscripts the protocols' extensions give every collection, by
         // a FromEnd or a range, are others, which meet no such requirement.
         if requirement.functionKind == .Subscript, let array = type.extendedArray,
-            !candidates.contains(where: { ConformanceChecker.matches(requirement, $0, proto, arguments, type) }) {
+            !candidates.contains(where: { ConformanceChecker.matches(requirement, $0, proto, arguments, type, site.pinned) }) {
             if requirement.parameters.count == 1 && !requirement.isStatic,
                 let position = ConformanceChecker.substituteSelf(arguments.apply(requirement.parameters[0].type), proto, type) as? NamedTypeSymbol,
                 position.typeKind == .Builtin && position.name == "Int",
@@ -1119,7 +1256,7 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_RequirementSignatureMismatch,
-                type,
+                site.at,
                 "an array's subscript takes an 'Int' and gives an element, and '\(proto.name)' requires '\(ConformanceChecker.describe(requirement))'",
                 requiredHere()
             )
@@ -1137,8 +1274,8 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_DoesNotConform,
-                type,
-                "'\(type.name)' does not conform to '\(proto.name)': "
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)': "
                 + "it is missing '\(ConformanceChecker.describe(requirement))'",
                 requiredHere(),
                 requirement
@@ -1147,23 +1284,26 @@ public struct ConformanceChecker {
         }
 
         for candidate in candidates {
-            if !ConformanceChecker.matches(requirement, candidate, proto, arguments, type) {
+            if !ConformanceChecker.matches(requirement, candidate, proto, arguments, type, site.pinned) {
                 continue
             }
 
             // A witness has to be visible wherever the conformance is, or the
-            // protocol's promise is one the caller cannot collect on. Every
-            // array is everywhere, so an array's conformance is as visible
-            // as the protocol it names.
-            let conformedWhere = type.extendedArray == none ? type.declaredAccessibility : proto.declaredAccessibility
+            // protocol's promise is one the caller cannot collect on. That is
+            // where both the type and the protocol are: every array is
+            // everywhere, so an array's conformance is as visible as the
+            // protocol it names, and a public type's to an internal protocol
+            // is internal.
+            let typeSeen = type.extendedArray == none ? type.declaredAccessibility : .Public
+            let conformedWhere = Int(typeSeen as U8) < Int(proto.declaredAccessibility as U8) ? typeSeen : proto.declaredAccessibility
             if Int(candidate.declaredAccessibility as U8) < Int(conformedWhere as U8) {
                 ConformanceChecker.report(
                     diagnostics,
                     .ERR_DoesNotConform,
                     candidate,
-                    "'\(type.toDisplayString()).\(candidate.name)' is "
+                    "'\(site.name).\(candidate.name)' is "
                     + "\(ConformanceChecker.lowercased(candidate.declaredAccessibility)), but "
-                    + "'\(type.toDisplayString())' conforms to '\(proto.name)' "
+                    + "'\(site.name)' conforms to '\(proto.name)' "
                     + "\(ConformanceChecker.lowercased(conformedWhere))ly"
                 )
                 return
@@ -1172,7 +1312,7 @@ public struct ConformanceChecker {
             ConformanceChecker.reportEscapingAdded(
                 candidate,
                 requirement,
-                "'\(type.toDisplayString()).\(candidate.name)' meets '\(proto.name).\(requirement.name)'",
+                "'\(site.name).\(candidate.name)' meets '\(proto.name).\(requirement.name)'",
                 "a call through the protocol",
                 "'\(proto.name)' requires it here",
                 diagnostics
@@ -1194,8 +1334,8 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_RequirementSignatureMismatch,
-                type,
-                "'\(type.name).\(requirement.name)' is "
+                site.at,
+                "'\(site.name).\(requirement.name)' is "
                 + "\(given) member, but "
                 + "'\(proto.name)' requires "
                 + "\(wanted) one",
@@ -1207,8 +1347,8 @@ public struct ConformanceChecker {
         ConformanceChecker.report(
             diagnostics,
             .ERR_RequirementSignatureMismatch,
-            type,
-            "'\(type.name).\(requirement.name)' does not match the signature "
+            site.at,
+            "'\(site.name).\(requirement.name)' does not match the signature "
             + "'\(proto.name)' requires: '\(ConformanceChecker.describe(requirement))'",
             requiredHere()
         )
@@ -1228,6 +1368,7 @@ public struct ConformanceChecker {
         _ type: NamedTypeSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
+        _ site: ConformanceSite,
         _ requirement: FieldSymbol,
         _ diagnostics: Compiler.Syntax.DiagnosticBag,
         _ hasBuiltins: Bool
@@ -1248,8 +1389,8 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_DoesNotConform,
-                type,
-                "'\(type.name)' does not conform to '\(proto.name)': "
+                site.at,
+                "'\(site.name)' does not conform to '\(proto.name)': "
                 + "it is missing '\(requirement.name): "
                 + "\(requirement.type.toDisplayString())'",
                 requiredHere(),
@@ -1266,16 +1407,16 @@ public struct ConformanceChecker {
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_RequirementSignatureMismatch,
-                type,
-                "'\(type.name).\(requirement.name)' cannot be written, but "
+                site.at,
+                "'\(site.name).\(requirement.name)' cannot be written, but "
                 + "'\(proto.name)' requires '\(requirement.name)' to have a setter",
                 requiredHere()
             )
             return
         }
 
-        let expected = arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, type))
-        if candidate.type.equals(expected) || candidate.type.isError || expected.isError {
+        let expected = site.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, type)))
+        if site.pinned.apply(candidate.type).equals(expected) || candidate.type.isError || expected.isError {
             if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
                 ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
             }
@@ -1286,8 +1427,8 @@ public struct ConformanceChecker {
         ConformanceChecker.report(
             diagnostics,
             .ERR_RequirementSignatureMismatch,
-            type,
-            "'\(type.name).\(requirement.name)' is "
+            site.at,
+            "'\(site.name).\(requirement.name)' is "
             + "'\(candidate.type.toDisplayString())' but '\(proto.name)' requires "
             + "'\(expected.toDisplayString())'",
             requiredHere()
@@ -1339,7 +1480,8 @@ public struct ConformanceChecker {
         _ candidate: FunctionSymbol,
         _ proto: NamedTypeSymbol,
         _ arguments: TypeSubstitution,
-        _ conformer: NamedTypeSymbol
+        _ conformer: NamedTypeSymbol,
+        _ pinned: TypeSubstitution = .empty
     ) -> Bool {
         if candidate.isStatic != requirement.isStatic {
             return false
@@ -1376,8 +1518,8 @@ public struct ConformanceChecker {
         let view = ConformanceChecker.arrayWitnessView(candidate, conformer)
 
         for i in 0..<requirement.parameters.count {
-            let expected = ConformanceChecker.expectedType(requirement.parameters[i].type, rename, arguments, proto, conformer)
-            let actual = ConformanceChecker.actualType(candidate.parameters[i].type, candidate, view, conformer)
+            let expected = pinned.apply(ConformanceChecker.expectedType(requirement.parameters[i].type, rename, arguments, proto, conformer))
+            let actual = pinned.apply(ConformanceChecker.actualType(candidate.parameters[i].type, candidate, view, conformer))
             if !expected.equals(actual) && !expected.isError && !actual.isError {
                 return false
             }
@@ -1390,7 +1532,7 @@ public struct ConformanceChecker {
                 return false
             }
 
-            if !ConformanceChecker.expectedType(allowed, rename, arguments, proto, conformer).equals(ConformanceChecker.actualType(thrown, candidate, view, conformer))
+            if !pinned.apply(ConformanceChecker.expectedType(allowed, rename, arguments, proto, conformer)).equals(pinned.apply(ConformanceChecker.actualType(thrown, candidate, view, conformer)))
                 && !thrown.isError {
                 return false
             }
@@ -1402,8 +1544,8 @@ public struct ConformanceChecker {
             return true
         }
 
-        let expectedReturn = ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer)
-        return expectedReturn.equals(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer))
+        let expectedReturn = pinned.apply(ConformanceChecker.expectedType(requirement.returnType, rename, arguments, proto, conformer))
+        return expectedReturn.equals(pinned.apply(ConformanceChecker.actualType(candidate.returnType, candidate, view, conformer)))
             || expectedReturn.isError
             || candidate.returnType.isError
     }
@@ -1453,10 +1595,12 @@ public struct ConformanceChecker {
     static fn substituteSelf(_ type: TypeSymbol, _ proto: NamedTypeSymbol, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         // 'Self' is the conforming type as it names itself, which for a
         // generic conformer means with its own parameters applied. An array
-        // extension's Self is the array.
+        // extension's Self is the array, and Optional's the optional, 'Wrapped?'.
         var asItself: TypeSymbol = conformer
         if let array = conformer.extendedArray {
             asItself = array
+        } else if let optional = conformer.extendedOptional {
+            asItself = optional
         } else if !conformer.typeParameters.isEmpty {
             var parameters: TypeSymbol[>..] = []
             for parameter in conformer.typeParameters {

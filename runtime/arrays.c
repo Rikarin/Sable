@@ -124,20 +124,30 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
         }
     }
 
+    // Named as Sable writes it, as the compiler names one it knows
+    // (TypeMetadata.displayName, #894): 'Int[]', 'Int[:]'; a function, a
+    // union or an existential in parentheses, '(() -> Int)[]'.
     SableArrayInstance *made = calloc(1, sizeof *made);
-    size_t length = type_name_of(element) == NULL ? 0 : strlen(type_name_of(element));
-    char *name = malloc(length + 3);
-    char *slice_name = malloc(length + 4);
+    const char *element_name = type_name_of(element) == NULL ? "" : type_name_of(element);
+    size_t length = strlen(element_name);
+    bool wrapped = element->kind == SABLE_KIND_FUNCTION || (element->flags & SABLE_TYPE_STRUCTURAL) != 0 || strncmp(element_name, "any ", 4) == 0;
+    size_t start = wrapped ? 1 : 0;
+    size_t end = start + length + (wrapped ? 1 : 0);
+    char *name = malloc(end + 3);
+    char *slice_name = malloc(end + 4);
     if (made == NULL || name == NULL || slice_name == NULL) {
         sable_trap("out of memory");
     }
 
-    name[0] = '[';
-    memcpy(name + 1, type_name_of(element) == NULL ? "" : type_name_of(element), length);
-    name[length + 1] = ']';
-    name[length + 2] = 0;
-    memcpy(slice_name, name, length + 1);
-    memcpy(slice_name + length + 1, ":]", 3);
+    if (wrapped) {
+        name[0] = '(';
+        name[end - 1] = ')';
+    }
+
+    memcpy(name + start, element_name, length);
+    memcpy(slice_name, name, end);
+    memcpy(name + end, "[]", 3);
+    memcpy(slice_name + end, "[:]", 4);
 
     bool trivial = (element->flags & SABLE_TYPE_TRIVIAL) != 0;
     made->element = element;
@@ -797,8 +807,13 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
 }
 
 // A run of another array's elements added at the end, each copied, grown as
-// sable_array_append_all grows an array. The run is never its own: an array
-// that is sliced never grows (StackHeaders.findArrays).
+// sable_array_append_all grows an array. The run is never its own: one that
+// is sliced and grows is moved to the heap before it grows while a slice
+// holds it (StackHeaders.findArrays). Leaving the frame's room, it is grown
+// from what it holds, as an array of the heap holding as many, its capacity
+// its count, would be: not by half the room again, which an array of the
+// heap never had (19 Ints appended to '[]' took 24, not 19), as
+// sable_frame_array_grow does for one element (#807).
 void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
     if (count == 0) {
         return;
@@ -807,7 +822,8 @@ void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, 
     int64_t size = type->element_size;
     SableArray *array = *slot;
     if (array->count + count > array->capacity) {
-        int64_t wanted = array->capacity + array->capacity / 2;
+        int64_t held = array == frame && frame->elements == room ? array->count : array->capacity;
+        int64_t wanted = held + held / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
         frame_array_resize(slot, type, frame, room, wanted < 4 ? 4 : wanted);
         array = *slot;
@@ -1057,6 +1073,13 @@ void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, 
 // the shorter side kept aside, the longer moved over in one go, and the
 // shorter put back after it. A permutation of the bytes, so no element is
 // retained or released.
+//
+// C rather than Sable (#872): a side longer than the stack's 64 bytes is
+// kept in the runtime's buffers, which Sable could only take as raw memory,
+// an allocation of its own that every such rotation would add (Deque's and
+// List's moves of a range); without it, a rotation in place by swaps moves
+// each byte about twice where this moves it once. And the builtin traps at
+// its caller's line, as an index does.
 static void rotate_elements(char *base, int64_t length, int64_t by, int64_t size) {
     int64_t left = by * size, right = (length - by) * size;
     int64_t aside = left < right ? left : right;
@@ -1601,6 +1624,13 @@ SABLE_TARGET_AVX2 static int64_t equal_blocks_avx2(const uint8_t *a, const uint8
 // Where the two runs of bytes first differ, or their length: sixty-four and
 // then sixteen at a time, the last sixteen over again in place of a scalar
 // tail, so that only a run of fewer is walked by eight and by one.
+//
+// C rather than Sable (#872): '==' of two arrays is lowered to this by the
+// compiler itself (SilGenLowerOperators), not through a declaration in
+// lib/, so the release that builds compiler/ (tools/bootstrap/release.txt)
+// calls it whatever lib/ says; and an element known only by its metadata
+// is told by it (sable_opaque_mismatch). It can move once a pinned release
+// lowers '==' to a Sable function.
 static int64_t first_difference(const uint8_t *a, const uint8_t *b, int64_t length) {
     int64_t i = 0;
 #if defined(SABLE_X64)
@@ -1865,20 +1895,21 @@ SableArray *sable_string_split(const SableString *s, int32_t separator) {
         return parts;
     }
 
+    // Another is its encoding, found byte for byte as a whole scalar only.
+    char needle[4];
+    int size = separator <= 0x10FFFF ? encode(separator, needle) : 0;
     SableArray *parts = NULL;
-    int64_t start = 0;
-    for (int64_t i = 0; i <= s->length;) {
-        int64_t width = 1;
-        if (i == s->length || decode(s->bytes + i, &width) == separator) {
-            SableString *part = make_string(s->bytes + start, i - start);
-            *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
-            start = i + width;
+    const char *start = s->bytes, *end = s->bytes + s->length;
+    for (;;) {
+        const char *stop = size == 0 ? NULL : find_bytes(start, end - start, needle, size);
+        SableString *part = make_string(start, (stop == NULL ? end : stop) - start);
+        *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
+        if (stop == NULL) {
+            return parts;
         }
 
-        i += width;
+        start = stop + size;
     }
-
-    return parts;
 }
 
 // ---- Joining (Sable.Text's floor) ------------------------------------

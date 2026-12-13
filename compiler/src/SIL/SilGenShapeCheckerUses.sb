@@ -51,7 +51,7 @@ extension ShapeChecker {
     /// (FunctionLowering.opaqueAsExistential).
     fn isErasure(_ erasure: BoundConversion) -> Bool {
         if !isOwn(erasure.operand.type) {
-            return false
+            return isHeldErasure(erasure)
         }
 
         var target: TypeSymbol? = none
@@ -98,6 +98,43 @@ extension ShapeChecker {
         })
     }
 
+    /// A value of a struct, a union or a tuple made of the function's
+    /// opaque types, laid out at run time ('Box<T>', '(T, Int)'), as an
+    /// existential — of nothing, or of protocols whose conformance has a
+    /// template the registry finds for the instance made at run time
+    /// (FunctionLowering.heldAsExistential, #883). One with closures of
+    /// them, held here in the generic convention, has them converted to
+    /// its types' as it goes, which a template's witnesses convert back
+    /// (FunctionLowering.bridgeArguments, #894).
+    fn isHeldErasure(_ erasure: BoundConversion) -> Bool {
+        let type = v(erasure.operand.type)
+        guard erasure.conversionKind == .Existential, mentions(type), SilGen.isHeld(type, own),
+            let existential = erasure.type as? ExistentialTypeSymbol, existential.metatypeOf == none else {
+            return false
+        }
+
+        if let named = type as? NamedTypeSymbol {
+            if !(named.typeKind == .Struct || named.typeKind == .Union || named.typeKind == .Enum) {
+                return false
+            }
+        } else if !(type is TupleTypeSymbol) {
+            return false
+        }
+
+        let constraint = existential.constraint
+        if constraint.equals(core.error) || mentions(constraint) {
+            return false
+        }
+
+        return CompositionTypeSymbol.partsOf(constraint).allSatisfy({ p in
+            guard let proto = p as? NamedTypeSymbol, proto.typeKind == .Protocol, proto.typeParameters.isEmpty else {
+                return false
+            }
+
+            return self.generator.hasTemplate(type, proto)
+        })
+    }
+
     /// An 'as?' or 'as!' of an existential to one of the function's opaque
     /// types, or a type made of them (FunctionLowering.opaqueDowncast).
     fn isOpenedCast(_ cast: BoundConversion) -> Bool {
@@ -110,6 +147,9 @@ extension ShapeChecker {
             return false
         }
 
+        // A struct with closures of them, which an existential holds in its
+        // types' convention, has them converted to the generic one here
+        // (#883).
         return SilGen.isHeld(v(target), own)
     }
 
@@ -135,6 +175,54 @@ extension ShapeChecker {
         return madeOf && mentions(target) && SilGen.isHeld(v(target), own)
     }
 
+    /// Whether a callee may be given a struct with closures of this
+    /// function's opaque types for its type parameter: a value of it, held
+    /// here in the generic convention, has them converted to its types' as
+    /// it is lent (FunctionLowering.closuresLent, #883), which a value of a
+    /// type parameter's, or an existential, holds them in; one changed in
+    /// place, each of a variadic list and one given back are converted too,
+    /// and the tables a template makes convert them for its witnesses
+    /// (#894). Only where the callee takes it bare, inout or as a variadic
+    /// list of it, gives back none or a bare one, and throws none.
+    fn givesClosures(_ callee: FunctionSymbol, _ parameter: TypeParameterSymbol) -> Bool {
+        let only: TypeParameterSymbol[>..] = [parameter]
+        fn bare(_ type: TypeSymbol) -> Bool {
+            if let found = type as? TypeParameterSymbol {
+                return found === parameter
+            }
+
+            return false
+        }
+
+        for p in callee.parameters {
+            if !SilGen.mentions(p.type, only) {
+                continue
+            }
+
+            if p.isByReference || !(p.modifier == .None || p.modifier == .In || p.modifier == .InOut) {
+                return false
+            }
+
+            if p.isVariadic, let list = p.type as? ArrayTypeSymbol, p.modifier != .InOut, bare(list.elementType) {
+                continue
+            }
+
+            if p.isVariadic || !bare(p.type) {
+                return false
+            }
+        }
+
+        if let result = SilGen.resultOf(callee), SilGen.mentions(result, only), !bare(result) {
+            return false
+        }
+
+        if let thrown = callee.thrownType, SilGen.mentions(thrown, only) {
+            return false
+        }
+
+        return true
+    }
+
     /// The type a cast asks for: 'as? T' gives a T?.
     static fn castTarget(_ cast: BoundConversion) -> TypeSymbol => SilGen.asked(cast, cast.type)
 
@@ -142,6 +230,18 @@ extension ShapeChecker {
     /// (FunctionLowering.opaqueForcedCast).
     fn isOpaqueCast(_ cast: BoundConversion) -> Bool =>
         ShapeChecker.isCheckedCast(cast.syntax) && !(cast.type is OptionalTypeSymbol) && isOwn(cast.type) && isOwn(cast.operand.type)
+
+    /// An 'as?' or 'as!' of a value of a type known here to one of the
+    /// function's opaque types ('Ping(..) as! R', #864): the value, boxed
+    /// as an 'any Any', asked of the opaque type's metadata
+    /// (FunctionLowering.knownToOpaqueCast).
+    fn isKnownToOpaqueCast(_ cast: BoundConversion) -> Bool {
+        guard ShapeChecker.isCheckedCast(cast.syntax), !mentions(cast.operand.type), isOwn(ShapeChecker.castTarget(cast)) else {
+            return false
+        }
+
+        return FunctionLowering.isBoxableKnown(v(cast.operand.type))
+    }
 
     /// A dictionary literal: a call of its type's 'init(dictionaryLiteral:)'
     /// with an array of its pairs, as lowering makes it.
@@ -443,8 +543,11 @@ extension ShapeChecker {
             // parameter's values, its metadata made at run time —
             // polymorphic recursion — for a callee that asks nothing of it;
             // or a generic type's instance, whose conformances have
-            // templates.
-            if !isOwn(bound) && SilGen.isHeld(bound, own) && !(bound is MetatypeTypeSymbol) {
+            // templates. A struct with closures of them, held in the
+            // generic convention here, only where the callee takes it bare,
+            // inout or variadic, or gives one back ('givesClosures').
+            if !isOwn(bound) && SilGen.isHeld(bound, own) && !(bound is MetatypeTypeSymbol)
+                && (!SilGen.holdsClosures(bound) || givesClosures(callee, parameter)) {
                 if !calleeShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
                     return no()
                 }
@@ -629,7 +732,8 @@ extension ShapeChecker {
         // A method that changes its value changes it in a local, or a
         // protocol extension's own self, when it may change it. Or a stored
         // field of the self of a method that may change it: 'base.next()'.
-        if callee.isMutating, let receiver = call.receiver, !isPlace(receiver) {
+        // (A static property's setter changes no value: 'T.count = v'.)
+        if callee.isMutating && !callee.isStatic, let receiver = call.receiver, !isPlace(receiver) {
             return no()
         }
 
@@ -691,7 +795,9 @@ extension ShapeChecker {
                     return none
                 }
             } else if mentions(bound) {
-                if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
+                if !SilGen.isHeld(bound, own) || bound is MetatypeTypeSymbol
+                    || SilGen.holdsClosures(bound) && !givesClosures(call.function, parameter)
+                    || !ownShape.protocolsOf(parameter).allSatisfy({ self.generator.hasTemplate(bound, $0) }) {
                     return none
                 }
             } else {

@@ -153,17 +153,10 @@ extension FunctionEmitter {
             // makes nothing else.
             case "string_from_ascii_words" => line("\(result()) = call ptr @sable_string_from_ascii_words(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]), i64 \(operands[4]), i64 \(operands[5]))")
 
-            case "string_index_before" => {
-                siteForRuntime()
-                line("\(result()) = call i64 @sable_\(name)(ptr \(operands[0]), i64 \(operands[1]))")
-            }
-
             case "string_utf8_slice" => {
                 siteForRuntime()
                 line("\(result()) = call ptr @sable_string_utf8_slice(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
             }
-
-            case "string_utf8_find", "string_utf8_find_last" => line("\(result()) = call i64 @sable_\(name)(ptr \(operands[0]), ptr \(operands[1]), i64 \(operands[2]))")
 
             // A byte searched for in a slice of bytes, or counted.
             case "bytes_find", "bytes_count" => {
@@ -456,13 +449,23 @@ extension FunctionEmitter {
 
             case "char_to_Int" => line("\(result()) = sext i32 \(operands[0]) to i64")
 
+            // A scalar is below U+110000 and not a surrogate: tested inline,
+            // so that a decoder makes its scalars with no call, and one known
+            // to be ASCII with nothing at all.
             case "char_from_Int" => {
-                let slot = scratch("i32")
+                let inRange = fresh()
+                let surrogateOffset = fresh()
+                let notSurrogate = fresh()
                 let ok = fresh()
+                let truncated = fresh()
                 let value = fresh()
                 let partial = fresh()
-                line("\(ok) = call zeroext i1 @sable_char_from_int(i64 \(operands[0]), ptr \(slot))")
-                line("\(value) = load i32, ptr \(slot)")
+                line("\(inRange) = icmp ult i64 \(operands[0]), 1114112")
+                line("\(surrogateOffset) = sub i64 \(operands[0]), 55296")
+                line("\(notSurrogate) = icmp ugt i64 \(surrogateOffset), 2047")
+                line("\(ok) = and i1 \(inRange), \(notSurrogate)")
+                line("\(truncated) = trunc i64 \(operands[0]) to i32")
+                line("\(value) = select i1 \(ok), i32 \(truncated), i32 0")
                 line("\(partial) = insertvalue { i1, i32 } poison, i1 \(ok), 0")
                 line("\(result()) = insertvalue { i1, i32 } \(partial), i32 \(value), 1")
             }
@@ -541,20 +544,29 @@ extension FunctionEmitter {
             // Of elements whose size is known only at run time: as many
             // as its operands, by their stride, in a block of the frame
             // made where the function starts (a loop's turns reuse it),
-            // each element moved there.
+            // each element moved there. Lent, sliced, appended to or
+            // grown (#765): the header such a one has written in the
+            // frame first, its room past it (frameBlock).
             if SilType.isIndirect(element) {
-                let stride = opaqueStride(element)
-                let bytes = fresh()
-                memory = fresh()
-                entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
-                entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
+                if frameArrays.lent.contains(builtin) {
+                    let block = frameBlock(builtin)
+                    memory = writeFrameHeader(builtin, block)
+                    names[builtin] = block
+                } else {
+                    let stride = opaqueStride(element)
+                    let bytes = fresh()
+                    memory = fresh()
+                    entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
+                    entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
+                    names[builtin] = memory
+                }
+
                 for i in 0..<operands.count {
                     let at = fresh()
                     line("\(at) = \(elementAt(element, memory, "\(i)"))")
                     storeElement(element, operands[i], at)
                 }
 
-                names[builtin] = memory
                 return true
             }
 
@@ -563,22 +575,7 @@ extension FunctionEmitter {
             // capacity, as the runtime's would be; nothing counted.
             if frameArrays.lent.contains(builtin) {
                 let lent = frameArrays.grown.contains(builtin) || frameArrays.held.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
-                // Held by its slices: itself the one counted to start with.
-                if frameArrays.held.contains(builtin) {
-                    line("store i32 1, ptr \(frameHolds(builtin))")
-                }
-
-                let countField = fresh()
-                let capacityField = fresh()
-                let elementsField = fresh()
-                memory = fresh()
-                line("\(memory) = getelementptr inbounds \(lentArrayType(builtin)), ptr \(lent), i32 0, i32 1")
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 1")
-                line("store i64 \(operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 2")
-                line("store i64 \(frameRoom(builtin)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(lent), i32 0, i32 3")
-                line("store ptr \(memory), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                memory = writeFrameHeader(builtin, lent)
                 names[builtin] = lent
             } else if frameArrays.appended[builtin] != none {
                 // Appended to: its count before its elements and their room.
@@ -615,6 +612,11 @@ extension FunctionEmitter {
             // not, grown, the first time into an array of the heap that the
             // slot then holds, whose header is the frame's in layout.
             if let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+                // Held by a slice or a copy: moved to the heap first, so that they see no change.
+                if frameArrays.held.contains(growing) {
+                    unshareFrameArray(growing, operands[0])
+                }
+
                 let element = (growing.type as! ArrayType).element
                 let array = fresh()
                 let countField = fresh()
@@ -632,8 +634,7 @@ extension FunctionEmitter {
                 line("\(room) = icmp ult i64 \(count), \(capacity)")
                 line("br i1 \(room), label %\(place), label %\(grow), !prof !{!\"branch_weights\", i32 10, i32 1}")
                 continueAt(grow)
-                let inFrame = fresh()
-                line("\(inFrame) = getelementptr inbounds \(lentArrayType(growing)), ptr \(frameBlock(growing)), i32 0, i32 1")
+                let inFrame = frameRoomOf(growing, frameBlock(growing))
                 line("call void @sable_frame_array_grow(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(element))), ptr \(frameBlock(growing)), ptr \(inFrame))")
                 line("br label %\(place)")
                 continueAt(place)
@@ -1211,7 +1212,14 @@ extension FunctionEmitter {
         // runtime's, given its slot, the array in the frame and its room
         // there, as an append that grows it is; the slot holds the frame's
         // array or the heap's it moved to, the same in layout.
-        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all" || name == "array_remove_last" || name == "array_clear", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+            // Held by a slice or a copy: moved to the heap first, so that
+            // they see no change, and a run appended from one of them is
+            // never the array's own.
+            if frameArrays.held.contains(growing) {
+                unshareFrameArray(growing, operands[0])
+            }
+
             let element = (growing.type as! ArrayType).element
             let metadata = arrayMetadataOf(ArrayType(element))
             if name == "array_truncate" {
@@ -1222,8 +1230,46 @@ extension FunctionEmitter {
                 return true
             }
 
-            let room = fresh()
-            line("\(room) = getelementptr inbounds \(lentArrayType(growing)), ptr \(frameBlock(growing)), i32 0, i32 1")
+            // Emptied: cut short to none, its room kept, in the frame or out of it.
+            if name == "array_clear" {
+                let array = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                siteForRuntime()
+                line("call void @sable_frame_array_truncate(ptr \(array), ptr \(metadata), i64 0)")
+                return true
+            }
+
+            // Its last element taken out where it is, its count one less;
+            // an empty one traps, as the runtime's removeLast does.
+            if name == "array_remove_last" {
+                let array = fresh()
+                let countField = fresh()
+                let count = fresh()
+                let empty = fresh()
+                let lowered = fresh()
+                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
+                line("\(count) = load i64, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
+                line("\(empty) = icmp slt i64 \(count), 1")
+                trapIf(empty, "removeLast of an empty array")
+                line("\(lowered) = sub nsw i64 \(count), 1")
+                line("store i64 \(lowered), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                let elements = frameElements(growing, array)
+                let at = fresh()
+                line("\(at) = \(elementAt(element, elements, lowered))")
+                // Held in memory: moved out into a buffer of its own.
+                if LlvmEmitter.held(element) {
+                    let buffer = opaqueBuffer(element)
+                    names[builtin] = buffer
+                    opaqueMove(element, buffer, at)
+                    return true
+                }
+
+                line("\(result()) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+                return true
+            }
+
+            let room = frameRoomOf(growing, frameBlock(growing))
             if name == "array_reserve" {
                 line("call void @sable_frame_array_reserve(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlock(growing)), ptr \(room), i64 \(operands[1]))")
                 return true

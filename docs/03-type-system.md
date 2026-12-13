@@ -431,7 +431,7 @@ at assignment and argument positions.
 The subtyping relation is deliberately small:
 
 ```
-  T            <: T?                      (optional promotion)
+  T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
   T            <: any P        when T: P  (existential erasure, boxes)
@@ -545,8 +545,8 @@ as and hashes as the String of its scalars, of whatever string, so:
 
 The runtime reads a piece through forms of its string calls over a range of
 bytes: counted (`string_count_range`), compared (`string_compare_range`),
-searched (`string_utf8_find_range`, `string_utf8_find_last_range`), hashed
-as a string of those bytes (`string_hash_range`, so a piece and its String
-hash alike) and parsed as a float (`string_to_F64`, `string_to_F32`). A
+searched (`string_utf8_find_range`; from the end, in Sable) and parsed
+as a float (`string_to_F64`, `string_to_F32`). A
 Substring's iterator is String's, walking its string's bytes up to the
-piece's end.
+piece's end. A piece hashes as a string of its bytes (Sable.Core's
+`String.hash(utf8From:to:key:)`), so a piece and its String hash alike.

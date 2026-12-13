@@ -1787,6 +1787,101 @@ macOS's come from its next run, to be committed from its artifact. They
 are of the library at v0.9.3, not of today's, which the C# cannot check:
 of the same workloads, but not the same files as the port's rows.
 
+Master's nightly *Benchmarks* run 48865028037 (2026-12-11) measured both on
+its Linux (ubuntu-24.04, x86_64) and macOS (macos-15, arm64) runners: the
+release port at 93233b2, the C# release 0.9.3 on its tag (6f059df). Its
+rows are in `history.tsv`. Time and memory are the port's over the C#'s.
+The `check-*` rows are of different libraries (today's for the port,
+v0.9.3's for the C#, which is smaller), so they favour the C#; the
+others are the same programs.
+
+| Measure | Linux: C# | Linux: port | time | memory | macOS: C# | macOS: port | time | memory |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check-Sable.Core` | 2,092 ms, 226 MB | 1,263 ms, 204 MB | 0.60× | 0.90× | 1,959 ms, 255 MB | 1,513 ms, 200 MB | 0.77× | 0.78× |
+| `check-Sable.Collections` | 3,151 ms, 301 MB | 1,543 ms, 246 MB | 0.49× | 0.82× | 2,915 ms, 316 MB | 1,708 ms, 242 MB | 0.59× | 0.77× |
+| `check-Sable.Text` | 3,734 ms, 318 MB | 1,985 ms, 292 MB | 0.53× | 0.92× | 3,286 ms, 336 MB | 2,172 ms, 288 MB | 0.66× | 0.86× |
+| `check-Sable.Serialize` | 12,191 ms, 646 MB | 5,503 ms, 675 MB | 0.45× | 1.04× | 9,582 ms, 652 MB | 6,839 ms, 672 MB | 0.71× | 1.03× |
+| `check-Sable.Net.Http` | 19,717 ms, 836 MB | 10,036 ms, 1,100 MB | 0.51× | 1.32× | 16,366 ms, 846 MB | 13,573 ms, 1,095 MB | 0.83× | 1.29× |
+| `sil-O0` | 4,543 ms, 376 MB | 1,792 ms, 300 MB | 0.39× | 0.80× | 3,051 ms, 374 MB | 2,461 ms, 297 MB | 0.81× | 0.79× |
+| `ir-O0` | 4,439 ms, 386 MB | 1,965 ms, 312 MB | 0.44× | 0.81× | 2,965 ms, 384 MB | 2,619 ms, 312 MB | 0.88× | 0.81× |
+| `sil-O2` | 5,837 ms, 348 MB | 2,248 ms, 303 MB | 0.39× | 0.87× | 4,007 ms, 378 MB | 2,785 ms, 301 MB | 0.70× | 0.80× |
+| `ir-O2` | 5,828 ms, 362 MB | 2,440 ms, 315 MB | 0.42× | 0.87× | 4,419 ms, 350 MB | 2,709 ms, 315 MB | 0.61× | 0.90× |
+| `hello-cold` | 8,662 ms, 299 MB | 8,298 ms, 218 MB | 0.96× | 0.73× | 5,523 ms, 297 MB | 7,299 ms, 213 MB | 1.32× | 0.72× |
+| `hello-warm` | 2,267 ms, 240 MB | 1,574 ms, 191 MB | 0.69× | 0.80× | 1,432 ms, 268 MB | 1,614 ms, 185 MB | 1.13× | 0.69× |
+| `incremental-body` | 2,507 ms, 351 MB | 1,579 ms, 206 MB | 0.63× | 0.59× | 1,630 ms, 364 MB | 1,787 ms, 200 MB | 1.10× | 0.55× |
+| `incremental-api` | 3,231 ms, 368 MB | 1,597 ms, 207 MB | 0.49× | 0.56× | 2,468 ms, 386 MB | 1,600 ms, 200 MB | 0.65× | 0.52× |
+| `lsp-all-p50` | 3 ms | 4 ms | 1.33× | — | 5 ms | 6 ms | 1.20× | — |
+| `lsp-all-p95` | 6 ms | 7 ms | 1.17× | — | 12 ms | 38 ms | 3.17× | — |
+| `lsp-hover-p50` | 1 ms | 2 ms | 2.00× | — | 2 ms | 1 ms | 0.50× | — |
+| `lsp-hover-p95` | 12 ms | 2 ms | 0.17× | — | 15 ms | 5 ms | 0.33× | — |
+| `lsp-references-p50` | 698 ms | 852 ms | 1.22× | — | 594 ms | 688 ms | 1.16× | — |
+| `lsp-references-p95` | 734 ms | 873 ms | 1.19× | — | 1,191 ms | 799 ms | 0.67× | — |
+| `lsp-first-diagnostics` | 1,206 ms | 907 ms | 0.75× | — | 1,137 ms | 1,470 ms | 1.29× | — |
+
+Where the port is still not "no slower, no bigger" off Windows: the peak
+memory of `check-Sable.Net.Http` (1.3 times on both, as on Windows) and
+`check-Sable.Serialize` (1.04 and 1.03 times), `lsp-references` at p50
+(1.2 times on both), and on macOS `hello-cold`, `hello-warm`,
+`incremental-body` (1.10 to 1.32 times), `lsp-first-diagnostics` (1.29
+times) and `lsp-all` at p95 (38 ms against 12 ms). The LSP rows of a few
+milliseconds are within a runner's noise. The others are #703's.
+
+### `check-Sable.Net.Http` and references after an edit (#703)
+
+The two measures above the C#'s, and what each was (Windows, 24 cores,
+shared with other agents; master's release build and this one's, run one
+after the other with the same tool):
+
+| Measure | master | after | C# (CI) |
+|---|---:|---:|---:|
+| `check-Sable.Net.Http` (baseline.py, best of 3) | 977 MB | 769 MB | 826 MB |
+| the same, the library not yet known to check | 979 MB | 888 MB | |
+| `check-Sable.Serialize` | 567 MB | 513 MB | |
+| references just after an edit, p50 (lsp-bench, 60 files) | 668 ms | 74 ms | 333 ms |
+| the same, p95 | 779 ms | 78 ms | 432 ms |
+
+- **References waited for a compilation.** An analysis answers references
+  and rename after an edit inside a body (BodyEdits) unless generators ran
+  for its package, and `Analysis.generated` said they had wherever a
+  generator could have run: the loose files always have the library's to
+  run, so every such request waited for a new compilation and bound every
+  file again. It now says whether they ran (`GeneratedTrees.ran`): the
+  loose files' only when one imports a module with generators
+  (`LibraryGenerators.runsFor`). The search then walked every token of
+  every file of the workspace (about 4.6 ms a file); a whole file's is now
+  walked only around the places its text has the name
+  (`SemanticModel.findReferences`), about 1 ms a file.
+- **Memory**, phase by phase for Net.Http (the process's resident set,
+  `MemoryStatistics`): parsing the 19 modules' 9.2 MB of source made 350 MB
+  of green tree, 1.5 million GreenNodes; declaring them 240 MB more, most
+  of it the red tree of every body, which `checkAttributes` made by walking
+  every node of each file for its attributes (1.3 million RedNodes, 0.75
+  million `OnceSlots`), kept by the tree; binding the bodies 100 MB; and
+  lowering the whole library for the SIL checks 210 MB more at the peak
+  (2 million SIL objects, which the roots' fixed points need all at once).
+  Three changes: the lexer makes one green token of each that recurs in a
+  file, of a kind, text, flag and shared trivia, without a value
+  (`Lexer.shareTokens`, as Roslyn does; 90 MB); the attributes are found on
+  the green tree, only the way to each made red
+  (`Compilation.attributeNodes`; 160 MB, until the bodies are bound); and
+  a `sable check` that bound and lowered the library whole with nothing to
+  say records it as a build does (`LibraryCheck.passed`), so the next binds
+  none of its bodies and lowers only what the program reaches (888 MB down
+  to 769 MB, and faster). baseline.py's best of three is such a next run.
+- What is left: the first check of a module with the library (888 MB), the
+  green tree's children arrays (1 million), and SIL's operand arrays (half
+  a million) at the peak.
+
+The *Benchmarks* `compiler` job now holds the port to the C#
+(`baseline.py --hold`, after both are measured): the newest `port-release`
+row of each measure against the newest `csharp-r2r` row of the same
+platform, slower by more than 20% and 10 ms, or bigger by more than 10% and
+16 MB, fails the job (`--tolerance`, `--memory-tolerance`); a platform with
+no C# rows passes, saying so. The table is in the job's summary.
+
+Not measured: Linux and macOS; the CI runners (the numbers above are this
+machine's, about 5% below the runner's for this measure before).
+
 ### Where a release build of `compiler/` spends its time (#703)
 
 `sable build --timings` breaks a build into phases, each in wall and
@@ -2095,6 +2190,42 @@ each token it was asked about. The places are now appended with
 token once per file. After: `unused_internal` 26.3 s, the lints 44.8 s,
 the diagnostics the same bytes. `redundant_types` is 10–11 s of it.
 
+A third profile (12 Dec 2026, the sampler again, on a debug build of
+8257184d) still had `unused_internal` at 17% of the samples, most of it
+in `NameUses.of`. `index.places[name, default: []].append(NamePlace(…))`
+copies the list each time as well: an argument with a call in it may reach
+the table, so the subscript's `modify` is not used and the list is read out
+and set back (FunctionLowering.modifies). With the place made first and
+passed as a local, the list is appended where it is. `sil checks` now also
+times its parts: `sil: moves` (the move checker, each function as it is
+lowered), `sil: root summaries` (the root checker's four fixed points) and
+`sil: roots` (its checks of each function). The last reads only the module
+and the summaries, so it runs on `-j` threads, each function's diagnostics
+into a bag of its own, added in the module's order: the same diagnostics, in
+the same order, for any `-j` (`tests/compiler/packages/check-jobs-tests.sb`).
+Warm checks of `compiler/` at 8257184d, the machine at full load, release
+builds of 8257184d ("before") and of the change ("after"), interleaved;
+seconds:
+
+| Phase | before (2 runs) | after (3 runs) | after, `-j 1` |
+|---|---:|---:|---:|
+| bind: bodies | 32.2 / 33.7 | 35.9 / 26.6 / 24.1 | 26.8 |
+| sil: moves | | 2.4 / 1.8 / 1.7 | 2.0 |
+| sil: root summaries | | 3.8 / 2.7 / 2.5 | 2.7 |
+| sil: roots (wall) | | 4.7 / 4.1 / 3.9 | 16.4 |
+| sil: roots (processor) | | 47.1 / 47.5 / 49.0 | 16.3 |
+| sil checks (wall) | 66.4 / 61.1 | 55.9 / 41.1 / 38.2 | 55.6 |
+| lint: unused_internal | 39.2 / 17.5 | 2.7 / 2.0 / 1.7 | 1.9 |
+| lints | 68.3 / 31.5 | 20.0 / 13.6 / 12.1 | 13.1 |
+| peak memory (MB) | 3594 / 3986 | 3973 / 3995 / 3994 | 3986 |
+| **the process** (wall) | 191 / 142 | 131 / 96 / 89 | 110 |
+
+The diagnostics (85 warnings) were the same bytes in every run. The roots'
+threads take three times the processor time one thread does: once the
+module is shared, every count of its objects is atomic, and the types the
+threads all reach are counted from all of them at once. Their wall time is a
+quarter of one thread's.
+
 So a check of `compiler/` takes about two thirds of the processor time it
 did cold, and three fifths warm. Against the C#'s 56 s (#666's table, the
 C# now deleted, so not measured again here): at the 0.69 of the cold
@@ -2114,12 +2245,120 @@ What would make it faster still, and was not done:
   the bodies (signatures, members, derived and inherited bodies), the rest
   locked or kept per thread, and each file's diagnostics gathered in the
   files' order, as now. Lowering for the checks has the same obstacle in
-  SilGen's tables.
+  SilGen's tables; only the root checks that follow it run on threads.
 - **The generators of a cold check** (20–31 s): compiled anew in each
   `SABLE_HOME`, as a build's are.
 
 Not measured: Linux and macOS; a quiet machine (the runs moved by 20–40%
 between one another); the C# compiler, deleted.
+
+### Against the C#'s figure (#861)
+
+What #706 left, timed in more parts (12 Dec 2026, warm checks of a copy of
+`compiler/` at b88e52f0 with its own copy of the repository, the machine at
+94–100% load from other agents' builds; processor seconds unless said):
+`bind: bodies` 38–46; `sil checks` 93–106, of which `sil: roots` 41–45
+(5.5 wall on `-j` threads, 23 on one: the shared module's counts are
+atomic), computing the constants 11–16, lowering the functions 23, lowering
+the instances and what they reach 13; `lints` 19–22, of which
+`redundant_types` 9–11. A sampling profile of a release build names only
+the PDB's public functions, too few to say more; these parts were timed by
+`phaseStart`/`phaseEnd` put in for the purpose and taken out.
+
+Three things were cheap:
+
+- **`redundant_types` parsed the whole file for each attempt** (721 in a
+  check of `compiler/`, 3.3 s): the deletions are now one change of the
+  text, from the first to the end of the last, parsed from the file's own
+  parse (`ParsedFile.withChange`), which gives the tree a full parse does;
+  1.8 s. A speculative model no longer checks the file's `@test` functions
+  and binds their arguments again for each attempt.
+- **`unused_import` walked up from each token of the file** to see whether
+  it was in an import line; those lines are the unit's own, before its
+  members, and their tokens are now skipped by place: 2.5–2.9 s to 1.6–1.8.
+- **Computing the constants went through every instruction of every lowered
+  function for each constant** (`lowerDemanded`), to find what they call:
+  each function is gone through once now (`Evaluation.scanned`), 5 s less.
+
+Three interleaved pairs of warm checks, the machine at full load (seconds;
+processor seconds for the phases; "after, `-j 1`" one run):
+
+| Phase | before | after | after, `-j 1` |
+|---|---:|---:|---:|
+| bind: bodies | 38.6 / 38.5 / 37.7 | 36.6 / 38.2 / 39.8 | 38.2 |
+| sil checks | 97.5 / 101.0 / 100.1 | 92.9 / 96.1 / 97.0 | 73.3 |
+| lint: unused_import | 2.8 / 2.4 / 2.5 | 1.6 / 1.7 / 1.8 | 1.8 |
+| lint: redundant_types | 10.3 / 9.5 / 9.2 | 7.6 / 8.5 / 8.6 | 8.4 |
+| lints | 21.6 / 19.3 / 18.7 | 15.8 / 17.5 / 18.0 | 17.6 |
+| peak memory (MB) | 3603 / 3933 / 3991 | 3730 / 3266 / 3716 | 3586 |
+| **the process** (wall) | 170 / 145 / 139 | 143 / 136 / 140 | 150 |
+
+The diagnostics (85 warnings) were the same bytes in every run, `-j 1`'s
+too.
+
+What is left is binding the bodies (about 38 s) and lowering for the
+checks (about 35 s, the roots aside), each on one thread, and the
+constants:
+
+- **The constants are computed three times** in a check of `compiler/`,
+  once for each target's compilation, and each time the first constant
+  computed lowers every method of every class lowering has met (388 of
+  them, through the globals' types): about 11,000 functions, 4–5 s, for
+  `bTreeMostKeys = 2 * bTreeDegree - 1` in Sable.Collections. That every
+  method of a class is lowered with it is by design (#512: its vtable may
+  call any); lowering only the methods of the classes the lowered code
+  makes, and their superclasses, would make it a fraction, but changes
+  what compile-time evaluation can reach, and is left to an issue of its
+  own.
+- **Binding in parallel and lowering in parallel** need the binder's and
+  SilGen's shared state made safe first, as #706 found: the compilation's
+  tables, the symbols' lazily worked-out state (members by name, a
+  function's return and thrown types, `isGeneratorKnown`, associated types,
+  constraints and default types, attributes: some forty fields that a body
+  being bound fills in, each read by every other) and, in lowering, the
+  153 members of SilGen that FunctionLowering reaches (names, lowered
+  types, the instances asked for, thunks, closures, the module). Not one of
+  them may be written from two threads, and the runtime has no check that
+  would say so; filling them all before the bodies, or keeping them per
+  thread and merging them in the files' order, is a change to most of the
+  binder and of SilGen, not done here. Until then the check stays above
+  the C#'s 56 s on this machine.
+
+**The constants since #880.** Evaluation now lowers a method reached only
+through a vtable once the code it lowered both makes the class and calls
+the slot, and the deinit with the class; and `sable check` of a package
+keeps what each compilation computes for the next where the files the
+constant's module sees, their text and options, and the extensions of their
+types from elsewhere are the same (docs/04, "Compile-time evaluation, as
+implemented"). `--timings` times it as `sil: constants`, a part of `sil
+checks`. Counted in a check of `compiler/`: the compilations that compute
+constants lower 25, 311, 278 and 334 functions, against about 11,000 each
+before; the binary's compilation takes 30 of its 40 constants from the
+library target's, the tests' none (Sable.Testing extends Sable.Core's
+types, which keeps them apart).
+
+Three interleaved pairs of warm checks (12 Dec 2026, a copy of the
+repository at a69096b0, `target/check` removed before each, the machine
+loaded by other agents' builds and tests; processor seconds but the
+process's wall):
+
+| Phase | before | after |
+|---|---:|---:|
+| sil: constants | 9.2 / 8.0 / 11.1 | 3.8 / 3.8 / 5.7 |
+| sil checks | 88.6 / 85.3 / 93.6 | 84.3 / 81.1 / 91.8 |
+| bind: bodies | 32.1 / 30.1 / 33.7 | 31.3 / 29.6 / 45.7 |
+| peak memory (MB) | 3075 / 3310 / 3206 | 3307 / 3138 / 3249 |
+| **the process** (wall) | 111 / 121 / 117 | 100 / 97 / 152 |
+
+The constants went from 8–11 s to 4–6 s of processor time; the third
+"after" ran while the machine was busiest (its binding, which this does not
+touch, took 46 s against 30–34). The diagnostics (64 warnings) were the
+same bytes in every run. What is left of the constants was not timed
+apart: with some 300 functions lowered, it is likely the setup each
+evaluation does before its first constant, once per compilation (naming
+every function of the program in `lowerAll`, the globals' types).
+
+Not measured: Linux and macOS; a quiet machine.
 
 ## What the C# compiler uses from .NET
 

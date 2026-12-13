@@ -38,7 +38,7 @@ December, after Adler-32 took `multiplyAddAdjacent` and
 | | json-write | 120 ms | 219 ms | 0.55× |
 | CSV's scans of fields (`CsvReader.sb`, `CsvWriter.sb`) | csv-read | 93.8 ms | 75 ms | 1.25× |
 | | csv-write | 161 ms | 156 ms | 1.03× |
-| `TensorPrimitives` (`VectorKernels.sb`, `runtime/vectors.c`) | tensor-primitives | 29.9 ms | 32.7 ms | 0.92× |
+| `TensorPrimitives` (`VectorKernels.sb`, `@vectorised`) | tensor-primitives | 29.9 ms | 32.7 ms | 0.92× |
 | CRC-32 (folding, Barrett's reduction: `runtime/checksums.c`) | hashing(crc32, 1 MiB) | 5.6 ms | 5.71 ms | 0.98× |
 | | hashing(crc32, 256 B) | 1.32 ms | 1.24 ms | 1.06× |
 | | hashing(crc32, 16 B) | 945 µs | 878 µs | 1.08× |

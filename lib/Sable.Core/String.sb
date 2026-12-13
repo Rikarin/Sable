@@ -37,6 +37,8 @@ extension String {
     public fn appending(other: String) -> String
 
     /// Whether the character occurs in the string.
+    // This and firstScalarIndex are the runtime's search for the
+    // character's UTF-8 (#871), as Runtime.findUtf8's range search is.
     @builtin("string_contains")
     public fn contains(character: Char) -> Bool
 
@@ -80,7 +82,7 @@ extension String {
     /// The eight bytes of the UTF-8 encoding from the offset, the first the
     /// lowest; traps unless all are in it.
     @builtin("string_utf8_load_U64")
-    fn utf8Word(_ offset: Int) -> U64
+    package fn utf8Word(_ offset: Int) -> U64
 
     /// The eight bytes from the offset, which must be in the encoding, the
     /// first the lowest, and zeros past the encoding's end.
@@ -112,9 +114,48 @@ extension String {
         return to &- from == other.utf8Count && Runtime.compareStrings(self, from, to, other, 0, other.utf8Count) == 0
     }
 
-    /// The same bytes' hash under a key, which is one string's in every run.
+    /// The same bytes' hash under a key, which is one string's in every run:
+    /// what a Hasher folds a string in with. Sixteen bytes to a folded
+    /// multiply (foldhash's construction, as the Hasher's words are), each
+    /// taking two words of text, one mixed with what came before and the
+    /// other with a second key made from the first, so that no input can be
+    /// chosen to collide without the key. Fewer than seventeen take one
+    /// multiply over two loads that between them cover every byte, the
+    /// length mixed in first, so that two such of different lengths differ.
     package fn hash(utf8From from: Int, to: Int, key: U64) -> U64 {
-        return Runtime.hashString(self, from, to, key: key unchecked as Int) unchecked as U64
+        if !(from >= 0 && from <= to && to <= self.utf8Count) {
+            stringIndexOutOfRange()
+        }
+
+        let k1 = (key << 32 | key >> 32) ^ 0x9E37_79B9_7F4A_7C15
+        let n = to &- from
+        var acc = key ^ (U64(n) &* 0xD6E8_FEB8_6659_FD93)
+        if n <= 16 {
+            var a: U64 = 0
+            var b: U64 = 0
+            if n >= 8 {
+                a = self.utf8Word(from)
+                b = self.utf8Word(to &- 8)
+            } else if n >= 4 {
+                a = self.utf8Window(from) & 0xFFFF_FFFF
+                b = self.utf8Window(to &- 4) & 0xFFFF_FFFF
+            } else if n > 0 {
+                a = U64(self.utf8Byte(from))
+                b = U64(self.utf8Byte(from &+ (n >> 1))) << 8 | U64(self.utf8Byte(to &- 1))
+            }
+
+            acc = Hasher.fold(a ^ acc, b ^ k1)
+        } else {
+            var i = from
+            while to &- i > 16 {
+                acc = Hasher.fold(self.utf8Word(i) ^ acc, self.utf8Word(i &+ 8) ^ k1)
+                i = i &+ 16
+            }
+
+            acc = Hasher.fold(self.utf8Word(to &- 16) ^ acc, self.utf8Word(to &- 8) ^ k1)
+        }
+
+        return Hasher.fold(acc, k1 ^ 0x2D35_8DCC_AA6C_78A5)
     }
 
     /// The last eight bytes of the UTF-8 encoding, the first of them the

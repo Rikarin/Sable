@@ -7,6 +7,7 @@ module Main
 // and Fix, 'sable fix' of a package.
 
 import Compiler.CodeGen
+import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
@@ -96,6 +97,17 @@ extension PackageBuilder {
         BuildTimings.end(timings, "resolve", started)
         var failed = false
         var reported: String[>..] = []
+
+        // The targets and the tests are each a compilation of their own: a
+        // constant is computed by the first that needs it, and taken by
+        // the others where nothing it depends on differs (#880).
+        let sharing = SilGen.beginSharingConstants()
+        defer {
+            if sharing {
+                SilGen.endSharingConstants()
+            }
+        }
+
         for member in try PackageBuilder.selected(workspace, request.packageNames) {
             let resolved = graph.packages[member.name]!
             GlobalOptions.status("    Checking \(PackageBuilder.describe(resolved, workspace))")
@@ -129,7 +141,7 @@ extension PackageBuilder {
 
             for target in targets {
                 started = BuildTimings.start(timings)
-                let trees = try PackageBuilder.program(graph, member.name, target, generated)
+                let trees = try PackageBuilder.program(graph, member.name, target, generated, target: request.target)
                 BuildTimings.end(timings, "read", started)
                 // A package with a binary has its library's files linted
                 // with the first binary, whose program has them too: a use
@@ -150,7 +162,7 @@ extension PackageBuilder {
                 // rather than worked out again.
                 let lints = member.manifest.lints.configuration
                 started = BuildTimings.start(timings)
-                let key = ResultCache.key(trees, "check|\(lints.fingerprint)|\(linted.map { $0.path }.joined(separator: ","))")
+                let key = ResultCache.key(trees, "check|\(request.target?.triple ?? "host")|\(lints.fingerprint)|\(linted.map { $0.path }.joined(separator: ","))")
                 let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName("\(member.name)-\(target?.name ?? "lib")") + ".json")
                 var found: String[>..] = []
                 var warnings: String[>..] = []
@@ -177,7 +189,7 @@ extension PackageBuilder {
                 failed = failed || !found.isEmpty
             }
 
-            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported, timings)) {
+            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported, timings, target: request.target)) {
                 failed = true
             }
         }
@@ -198,7 +210,7 @@ extension PackageBuilder {
     /// whether or not a file imports it; what the library's files say was
     /// reported with the library. False when there are errors.
     /// PackageBuilder.CheckTests.
-    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..], _ timings: BuildTimings? = none) throws(PackageError) -> Bool {
+    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..], _ timings: BuildTimings? = none, target: NativeTarget? = none) throws(PackageError) -> Bool {
         if PackageBuilder.testFiles(member).isEmpty {
             return true
         }
@@ -210,9 +222,9 @@ extension PackageBuilder {
             return false
         }
 
-        var trees = try PackageBuilder.testProgram(graph, member.name, generated)
+        var trees = try PackageBuilder.testProgram(graph, member.name, generated, target: target)
         trees.append(TestHarness.testingImport(trees[0]))
-        let key = ResultCache.key(trees, "check|tests")
+        let key = ResultCache.key(trees, "check|tests|\(target?.triple ?? "host")")
         let cached = Path.join(Path.join(workspace.targetDirectory, "check"), ResultCache.fileName("\(member.name)--tests") + ".json")
         var found: String[>..] = []
         var warnings: String[>..] = []

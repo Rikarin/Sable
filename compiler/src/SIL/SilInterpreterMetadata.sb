@@ -515,6 +515,13 @@ extension SilInterpreter {
     /// Formattable's. None for any other.
     fn describedAsMade(_ value: AnyValue, _ type: MetadataModel, debug: Bool, _ depth: Int) throws(SilTrap) -> AnyValue? {
         let silType = type.described.type
+
+        // A closure, a field of a struct made here: its type, as written
+        // (#894), as Reflect.describe writes one, '<() -> Int[]>'.
+        if let thick = silType as? ThickFunctionType {
+            return allocate(HeapString("<\(try closureName(thick))>"))
+        }
+
         if let array = silType as? ArrayType {
             var parts: AnyValue[>..] = []
             if let held = value as? HeapArray {
@@ -582,6 +589,41 @@ extension SilInterpreter {
         }
 
         return none
+    }
+
+    /// A closure's type as written, its parts as the function running now
+    /// has them: in the generic convention, a result or an error of a type
+    /// parameter's, written where its last parameters say, named as what
+    /// it is, as sable_function_type names one (#894).
+    fn closureName(_ thick: ThickFunctionType) throws(SilTrap) -> String {
+        var parameters = thick.signature.parameters
+        var thrown = thick.signature.thrown
+        if let error = thrown as? AddressType, !parameters.isEmpty {
+            parameters.removeLast()
+            thrown = error.pointee
+        }
+
+        var result = thick.signature.result
+        if thick.writesResult, let written = parameters.last as? AddressType {
+            parameters.removeLast()
+            result = written.pointee
+        }
+
+        var made: SilType[>..] = []
+        for parameter in parameters {
+            if let changed = parameter as? AddressType {
+                made.append(.address(try concrete(changed.pointee)))
+            } else {
+                made.append(try concrete(parameter))
+            }
+        }
+
+        var error: SilType? = none
+        if let found = thrown {
+            error = try concrete(found)
+        }
+
+        return TypeMetadata.displayName(ThickFunctionType(FunctionType(made, try concrete(result), thrown: error)))
     }
 
     /// A type's name as source writes it, without the modules its names are
@@ -1123,6 +1165,18 @@ extension SilInterpreter {
                 let type = operands[1]! as! MetadataModel
                 let value = try (operands[0]! as! StorageReference).get()
                 return Answer(try boxedOpaque(value, type, depth))
+            }
+
+            // A generic struct's closures converted where it is, by its
+            // type's reconvener; as they are where none was made (#883).
+            case "reconvene_known", "reconvene_generic" => {
+                let type = operands[1]! as! MetadataModel
+                if let known = silModule.reconveners[type.type.description], let convert = silModule.find(known.function) {
+                    let arguments: AnyValue[>..] = [operands[0], name == "reconvene_known" ? 1 : 0]
+                    _ = try call(convert, arguments, depth + 1)
+                }
+
+                return Answer(none)
             }
 
             // What an optional holds, at any depth, boxed; none where it

@@ -38,7 +38,7 @@ extension SilGen {
             return false
         }
 
-        return !(array.elementType is MetatypeTypeSymbol) && SilGen.isHeld(array.elementType, parameters)
+        return !(array.elementType is MetatypeTypeSymbol) && !SilGen.holdsClosures(array.elementType) && SilGen.isHeld(array.elementType, parameters)
     }
 
     /// A type a part of a held type may have: one that mentions none of the
@@ -78,12 +78,14 @@ extension SilGen {
             return SilGen.isArrayOf(type, parameters)
         }
 
+        // Not of a struct with closures of its type parameters, which code
+        // that knows the types gives only whole (#867).
         if let optional = type as? OptionalTypeSymbol {
-            return SilGen.isHeld(optional.underlyingType, parameters) && !(optional.underlyingType is MetatypeTypeSymbol)
+            return SilGen.isHeld(optional.underlyingType, parameters) && !(optional.underlyingType is MetatypeTypeSymbol) && !SilGen.holdsClosures(optional.underlyingType)
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { SilGen.mentions($0, parameters) }) && tuple.elementTypes.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+            return tuple.elementTypes.contains(where: { SilGen.mentions($0, parameters) }) && tuple.elementTypes.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) && !SilGen.holdsClosures($0) })
         }
 
         if let named = type as? NamedTypeSymbol {
@@ -96,7 +98,7 @@ extension SilGen {
 
             if named.isConstructed {
                 return SilGen.isPlainGeneric(named.originalDefinition) && named.typeArguments.contains(where: { SilGen.mentions($0, parameters) })
-                    && named.typeArguments.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) })
+                    && named.typeArguments.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) && !SilGen.holdsClosures($0) })
             }
         }
 
@@ -116,6 +118,12 @@ extension SilGen {
         }
 
         if !function.parameterTypes.allSatisfy({ SilGen.heldOrUnmentioned($0, parameters) }) || !SilGen.heldOrUnmentioned(function.returnType, parameters) {
+            return false
+        }
+
+        // Nor one of a struct with closures of them, which a thunk cannot
+        // convert (#867).
+        if function.parameterTypes.contains(where: { SilGen.holdsClosures($0) }) || SilGen.holdsClosures(function.returnType) {
             return false
         }
 
@@ -151,7 +159,11 @@ extension SilGen {
                         continue
                     }
 
-                    if unionCase.hasAttribute("indirect") || !unionCase.payload.allSatisfy({ SilGen.layable($0.type, definition) }) {
+                    // Nor a closure of them, nor a struct with one, which code that
+                    // knows the types converts only in a struct (#867).
+                    if unionCase.hasAttribute("indirect") || !unionCase.payload.allSatisfy({ p in
+                        SilGen.layable(p.type, definition) && !(p.type is FunctionTypeSymbol && SilGen.mentions(p.type, definition.typeParameters)) && !SilGen.holdsClosures(p.type)
+                    }) {
                         return false
                     }
                 }
@@ -215,9 +227,11 @@ extension SilGen {
             }
 
             // One held by value: the object laid out at run time, from its
-            // arguments' metadata.
+            // arguments' metadata. Not a struct with closures of them, which
+            // an object shares and code that knows the types cannot convert
+            // (#867).
             if !(!SilGen.mentions(field.type, own) || SilGen.byReference(field.type, own)
-                || SilGen.isHeld(field.type, own) && !(field.type is MetatypeTypeSymbol)) {
+                || SilGen.isHeld(field.type, own) && !(field.type is MetatypeTypeSymbol) && !SilGen.holdsClosures(field.type)) {
                 return false
             }
         }
@@ -385,12 +399,68 @@ extension SilGen {
         return false
     }
 
+    /// True for a type with a struct in it, by value or as a type argument,
+    /// that holds closures of its type parameters ('Next<T> { let run: ()
+    /// -> T }', or one with a field of such a struct): held in the generic
+    /// convention where it is laid out at run time and in its types' where
+    /// they are known, so given to code compiled once only whole, its
+    /// closures converted ('reconvene', #867) — never inside an array, an
+    /// optional, a tuple, an object, a closure's parameter or result, or
+    /// another generic type's arguments, whose bits would be seen as the
+    /// other's.
+    static fn holdsClosures(_ type: TypeSymbol, _ depth: Int = 0) -> Bool {
+        if depth > 8 {
+            return false
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.holdsClosures(optional.underlyingType, depth + 1)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.holdsClosures(array.elementType, depth + 1)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { SilGen.holdsClosures($0, depth + 1) })
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.isConstructed else {
+            return false
+        }
+
+        if named.typeArguments.contains(where: { SilGen.holdsClosures($0, depth + 1) }) {
+            return true
+        }
+
+        let definition = named.originalDefinition
+        if definition.typeKind != .Struct || definition.typeParameters.isEmpty {
+            return false
+        }
+
+        let own = definition.typeParameters
+        return SilGen.storedFields(definition).contains(where: { f in
+            SilGen.mentions(f.type, own) && (f.type is FunctionTypeSymbol || SilGen.holdsClosures(f.type, depth + 1))
+        })
+    }
+
     /// A field's or a payload's type: one of the definition's type
-    /// parameters held, or one that mentions none, and no instance of the
-    /// definition itself.
+    /// parameters held, a closure of their values, or one that mentions
+    /// none, and no instance of the definition itself.
+    ///
+    /// A closure — 'Next<T> { let run: () -> T }' — is held in the generic
+    /// convention where the struct is laid out at run time: the same bits
+    /// as one of the types known, called otherwise. Code that knows the
+    /// types gives such a struct to code compiled once with each closure
+    /// through a thunk that converts, and takes one back the other way
+    /// ('reconvene', #867).
     static fn layable(_ type: TypeSymbol, _ definition: NamedTypeSymbol) -> Bool {
         if SilGen.mentionsDefinition(type, definition) {
             return false
+        }
+
+        if let function = type as? FunctionTypeSymbol, SilGen.isGenericFunction(function, definition.typeParameters) {
+            return true
         }
 
         return SilGen.heldOrUnmentioned(type, definition.typeParameters)
@@ -506,6 +576,45 @@ extension SilGen {
         leaveAssociatedContext(context)
         leaveOpaque(mark)
         return held
+    }
+
+    /// A requirement's type made of its own type parameters alone — a
+    /// function of their values, '() -> T' or 'async (R) throws ->
+    /// R.Response', or a generic type of them, 'Next<T>' — as its witness,
+    /// compiled once for them, takes it: in the generic convention, a
+    /// closure the caller makes for the types it knows given through a
+    /// thunk that converts (#863). None for one that mentions Self or the
+    /// protocol's associated types, which the witness reads as the
+    /// conformer's.
+    fn madeOfOwn(_ type: TypeSymbol, _ selfParameter: TypeParameterSymbol, _ own: TypeParameterSymbol[>..]) -> SilType? {
+        guard !own.isEmpty, SilGen.mentions(type, own), let protocolType = selfParameter.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        var protocols: TypeParameterSymbol[>..] = [selfParameter]
+        for refined in SilGen.protocolClosure([protocolType]) {
+            protocols.append(contentsOf: refined.associatedTypes)
+        }
+
+        if SilGen.mentions(type, protocols) || type is MetatypeTypeSymbol {
+            return none
+        }
+
+        var generic = SilGen.isHeld(type, own)
+        if let function = SilGen.function(type) {
+            generic = SilGen.isGenericFunction(function, own)
+        }
+
+        if !generic {
+            return none
+        }
+
+        let mark = enterOpaque(GenericShape(own, []))
+        let context = enterAssociatedContext(selfParameter.containingSymbol)
+        let lowered = lower(type)
+        leaveAssociatedContext(context)
+        leaveOpaque(mark)
+        return lowered
     }
 
     /// An array of Self's values, or of its associated types', as a

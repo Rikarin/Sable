@@ -31,7 +31,23 @@ import Sable.Collections
 /// - That it is never negative: a constant that is not, an array's count, a
 ///   checked sum or product of such values (which traps where it would
 ///   not be), or a block's argument every value handed to which is never
-///   negative. 'x - k' then cannot overflow for any 'k' from 0 to 2⁶².
+///   negative, or is handed under a test that it is no less than such a
+///   value ('i - 16 >= 0', handing on 'i - 16'). 'x - k' then cannot
+///   overflow for any 'k' from 0 to 2⁶².
+/// - That it is at most 2⁶² + 2³³: a constant of at most 2⁶², an array's
+///   count, a checked difference of such a value and one never negative,
+///   or a block's argument every value handed to which is such a value, or
+///   is handed under a test that it is less than or no more than an
+///   array's count or such an argument, or is 'x + c' (0 <= c <= 2³²)
+///   handed under a test that 'x' or a checked 'x + d' (|d| <= 2³²) is
+///   less than or no more than an array's count. 'x + k' then cannot
+///   overflow for any 'k' from 0 to 2³². So the index of 'while i + 16 <=
+///   bytes.count { … i += 16 }', started at zero and handed on as the sum
+///   its test passed, is at most the count, and both the test's sum and the
+///   step wrap (#897): a checked sum in the test is a branch LLVM does not
+///   see past, which kept a check on each load the test makes safe. The
+///   bound is an array's count, not any value: under 'i + 16 <= n', 'n'
+///   could be Int.max. Not of a divided value, for the reason below.
 ///
 /// The operation becomes its wrapping form, which in range is the same,
 /// marked as never wrapping ('[no_overflow]', LLVM's 'nsw') so that LLVM
@@ -77,14 +93,16 @@ public final class ProveNoOverflow: SilPass {
             }
         }
 
-        let nonNegative = ProveNoOverflow.nonNegative(function, predecessors)
+        let incoming = ProveNoOverflow.incoming(function, predecessors, dominators)
+        let nonNegative = ProveNoOverflow.nonNegative(function, incoming)
+        let bounded = ProveNoOverflow.bounded(function, incoming, nonNegative)
         let divided = ProveNoOverflow.divided(function)
         for each in sites {
             guard let dominating = dominators[each.site.block!] else {
                 continue // unreachable
             }
 
-            if ProveNoOverflow.fits(each.value, each.delta, nonNegative, divided, ProveNoOverflow.facts(dominating, predecessors)) {
+            if ProveNoOverflow.fits(each.value, each.delta, nonNegative, bounded, divided, ProveNoOverflow.facts(dominating, predecessors)) {
                 each.site.rename(SilBuiltins.wrappingPrefix + each.site.name)
                 each.site.noOverflow = true
             }
@@ -147,21 +165,20 @@ public final class ProveNoOverflow: SilPass {
         return "ge"
     }
 
-    static fn fits(_ value: SilValue, _ delta: Int, _ nonNegative: Set<SilValue>, _ divided: Set<SilValue>, _ facts: (comparison: BuiltinInst, holds: Bool)[>..]) -> Bool {
-        if delta < 0 && delta >= -ProveNoOverflow.large && nonNegative.contains(value) {
-            return true
-        }
-
+    /// The relations a value is known to have where the facts hold: as
+    /// 'value < other' ("lt"), 'value <= other' ("le"), 'value > other'
+    /// ("gt") or 'value >= other' ("ge").
+    static fn relations(_ value: SilValue, _ facts: (comparison: BuiltinInst, holds: Bool)[>..]) -> (relation: String, other: SilValue)[>..] {
+        var relations: (relation: String, other: SilValue)[>..] = []
         for fact in facts {
-            // As 'value < other', 'value <= other', 'value > other' or 'value >= other'.
             let a = fact.comparison.operands[0]
             let b = fact.comparison.operands[1]
             var relation: String
             var other: SilValue
-            if a === value {
+            if ProveNoOverflow.same(a, value) {
                 relation = ProveNoOverflow.relationOf(fact.comparison.name)
                 other = b
-            } else if b === value {
+            } else if ProveNoOverflow.same(b, value) {
                 match ProveNoOverflow.relationOf(fact.comparison.name) {
                     case "lt" => relation = "gt"
                     case "le" => relation = "ge"
@@ -183,14 +200,78 @@ public final class ProveNoOverflow: SilPass {
                 }
             }
 
+            relations.append((relation: relation, other: other))
+        }
+
+        return relations
+    }
+
+    /// Whether two values are one: the same value, or Int sums or
+    /// differences of the same values, checked or not ('i + 16' of a loop's
+    /// test and of its step, before Simplify makes them one). Where a fact
+    /// of one holds the other is the same number: each is worked out from
+    /// the operands' latest values, as the fact's comparison is.
+    static fn same(_ a: SilValue, _ b: SilValue) -> Bool {
+        if a === b {
+            return true
+        }
+
+        guard let x = a as? BuiltinInst, let y = b as? BuiltinInst, x.operands.count == 2, y.operands.count == 2, x.operands[0] === y.operands[0], x.operands[1] === y.operands[1] else {
+            return false
+        }
+
+        return ProveNoOverflow.sumOrDifference(x.name) == ProveNoOverflow.sumOrDifference(y.name) && ProveNoOverflow.sumOrDifference(x.name) != none
+    }
+
+    /// The value an Int sum or difference moves by a constant of at most
+    /// 2³², checked or not, and by how much (as 'delta', of any form).
+    static fn offset(_ value: SilValue) -> (base: SilValue, offset: Int)? {
+        guard let sum = value as? BuiltinInst, let kind = ProveNoOverflow.sumOrDifference(sum.name), sum.operands.count == 2 else {
+            return none
+        }
+
+        var base = sum.operands[0]
+        var literal = sum.operands[1] as? IntegerLiteralInst
+        if literal == none && kind == "add_Int" {
+            base = sum.operands[1]
+            literal = sum.operands[0] as? IntegerLiteralInst
+        }
+
+        guard let constant = literal, constant.value >= -ProveNoOverflow.small, constant.value <= ProveNoOverflow.small else {
+            return none
+        }
+
+        return (base: base, offset: kind == "add_Int" ? constant.value : -constant.value)
+    }
+
+    /// 'add_Int' or 'sub_Int', for either and its wrapping form; none for any other builtin.
+    static fn sumOrDifference(_ name: String) -> String? {
+        match name {
+            case "add_Int", "wrapping_add_Int" => return "add_Int"
+            case "sub_Int", "wrapping_sub_Int" => return "sub_Int"
+            default                            => return none
+        }
+    }
+
+    static fn fits(_ value: SilValue, _ delta: Int, _ nonNegative: Set<SilValue>, _ bounded: Set<SilValue>, _ divided: Set<SilValue>, _ facts: (comparison: BuiltinInst, holds: Bool)[>..]) -> Bool {
+        if delta < 0 && delta >= -ProveNoOverflow.large && nonNegative.contains(value) {
+            return true
+        }
+
+        if delta > 0 && delta <= ProveNoOverflow.small && bounded.contains(value) && !divided.contains(value) {
+            return true
+        }
+
+        for known in ProveNoOverflow.relations(value, facts) {
             // Any step under an array's count; one of 1 under another bound
             // that is no constant, unless the value is divided: LLVM, told
             // the range of an index it divides, narrows the division to 32
             // bits, which on arm64 is longer ('round % 7' under 'round <
             // 50000', 'i % 10' under 'i < lines': the kernels and words
             // benchmarks), and a constant bound it sees itself.
+            let other = known.other
             var proves: Bool
-            match relation {
+            match known.relation {
                 case "lt" => proves = delta > 0 && delta <= ProveNoOverflow.small && ProveNoOverflow.atMostLarge(other)
                     || delta == 1 && !(other is IntegerLiteralInst) && !divided.contains(value)
                 case "le" => proves = delta > 0 && delta <= ProveNoOverflow.small && ProveNoOverflow.atMostLarge(other)
@@ -254,10 +335,60 @@ public final class ProveNoOverflow: SilPass {
         return nonNegative.contains(value)
     }
 
+    /// What each block's Int arguments are handed, by every way in, with
+    /// what the way's tests say of each value handed; none for an argument
+    /// a way in hands what cannot be seen. The blocks are all but the
+    /// entry, whose arguments are the function's.
+    static fn incoming(_ function: SilFunction, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>, _ dominators: Dictionary<SilBlock, Set<SilBlock>>) -> Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])[>..]> {
+        var incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])[>..]> = [:]
+        for i in 1..<function.blocks.count {
+            let block = function.blocks[i]
+            for argument in block.arguments {
+                if argument.type != .int {
+                    continue
+                }
+
+                let at = CanonicalLoops.argumentIndex(block.arguments, argument)
+                var values: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])[>..] = []
+                var seen = true
+                for from in predecessors[block]! {
+                    var value: SilValue
+                    var facts: (comparison: BuiltinInst, holds: Bool)[>..] = []
+                    if let dominating = dominators[from] {
+                        facts = ProveNoOverflow.facts(dominating, predecessors)
+                    }
+
+                    if let branch = from.terminator as? BranchInst {
+                        value = branch.operands[at]
+                    } else if let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse {
+                        value = branch.whenTrue === block ? branch.trueArguments[at] : branch.falseArguments[at]
+                        if let comparison = branch.condition as? BuiltinInst {
+                            match comparison.name {
+                                case "cmp_lt_Int", "cmp_le_Int", "cmp_gt_Int", "cmp_ge_Int" => facts.append((comparison: comparison, holds: branch.whenTrue === block))
+                                default                                                     => { }
+                            }
+                        }
+                    } else {
+                        seen = false
+                        break
+                    }
+
+                    values.append((value: value, facts: facts))
+                }
+
+                if seen {
+                    incoming[argument] = values
+                }
+            }
+        }
+
+        return incoming
+    }
+
     /// The Int values of a function that are never negative: assumed of
     /// every block's argument at first, and taken back from each handed a
     /// value that may be, until none is.
-    static fn nonNegative(_ function: SilFunction, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> Set<SilValue> {
+    static fn nonNegative(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])[>..]>) -> Set<SilValue> {
         var assumed = Set<SilValue>()
         var order: SilArgument[>..] = []
         for i in 1..<function.blocks.count {
@@ -265,29 +396,6 @@ public final class ProveNoOverflow: SilPass {
                 if argument.type == .int && assumed.insert(argument) {
                     order.append(argument)
                 }
-            }
-        }
-
-        // What each block's arguments are handed, by every way in; none where a way in hands them what cannot be seen.
-        var incoming: Dictionary<SilValue, SilValue[>..]> = [:]
-        for argument in order {
-            let block = argument.block
-            let at = CanonicalLoops.argumentIndex(block.arguments, argument)
-            var values: SilValue[>..] = []
-            var seen = true
-            for from in predecessors[block]! {
-                if let branch = from.terminator as? BranchInst {
-                    values.append(branch.operands[at])
-                } else if let branch = from.terminator as? CondBranchInst, branch.whenTrue !== branch.whenFalse {
-                    values.append(branch.whenTrue === block ? branch.trueArguments[at] : branch.falseArguments[at])
-                } else {
-                    seen = false
-                    break
-                }
-            }
-
-            if seen {
-                incoming[argument] = values
             }
         }
 
@@ -315,6 +423,26 @@ public final class ProveNoOverflow: SilPass {
             return false
         }
 
+        // Handed a value never negative, or one a test on the way found no
+        // less than such a value, or more than one or than -1.
+        fn handed(_ each: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])) -> Bool {
+            if holds(each.value, 0) {
+                return true
+            }
+
+            for known in ProveNoOverflow.relations(each.value, each.facts) {
+                if known.relation == "ge" && holds(known.other, 0) {
+                    return true
+                }
+
+                if known.relation == "gt" && (holds(known.other, 0) || (known.other as? IntegerLiteralInst)?.value == -1) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
         var changed = true
         while changed {
             changed = false
@@ -325,7 +453,126 @@ public final class ProveNoOverflow: SilPass {
 
                 var fine = false
                 if let values = incoming[argument] {
-                    fine = values.allSatisfy({ holds($0, 0) })
+                    fine = values.allSatisfy({ handed($0) })
+                }
+
+                if !fine {
+                    assumed.remove(argument)
+                    changed = true
+                }
+            }
+        }
+
+        var result = assumed
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction.hasResult && instruction.type == .int && holds(instruction, 0) {
+                    result.insert(instruction)
+                }
+            }
+        }
+
+        return result
+    }
+
+    /// The Int values of a function that are at most 2⁶² + 2³³: assumed of
+    /// every block's argument at first, and taken back from each handed a
+    /// value that may be more, until none is. A value handed under a test
+    /// that it is below an argument still assumed is no more: the
+    /// argument's value the test saw was handed to it before, and so is in
+    /// range unless one handed earlier was not.
+    static fn bounded(_ function: SilFunction, _ incoming: Dictionary<SilValue, (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])[>..]>, _ nonNegative: Set<SilValue>) -> Set<SilValue> {
+        var assumed = Set<SilValue>()
+        var order: SilArgument[>..] = []
+        for i in 1..<function.blocks.count {
+            for argument in function.blocks[i].arguments {
+                if argument.type == .int && assumed.insert(argument) {
+                    order.append(argument)
+                }
+            }
+        }
+
+        fn holds(_ value: SilValue, _ depth: Int) -> Bool {
+            if depth >= 32 {
+                return false
+            }
+
+            if let literal = value as? IntegerLiteralInst {
+                return literal.value <= ProveNoOverflow.large
+            }
+
+            if value is SilArgument {
+                return assumed.contains(value)
+            }
+
+            if let builtin = value as? BuiltinInst {
+                match builtin.name {
+                    case "array_count" => return true
+                    case "sub_Int"     => return nonNegative.contains(builtin.operands[1]) && holds(builtin.operands[0], depth + 1)
+                    default            => return false
+                }
+            }
+
+            return false
+        }
+
+        // A bound that keeps a value below it in range: an array's count
+        // or an argument still assumed, not any value ('n' of 'i + 16 <= n'
+        // could be Int.max).
+        fn bounds(_ other: SilValue) -> Bool {
+            if other is SilArgument {
+                return assumed.contains(other)
+            }
+
+            return ProveNoOverflow.atMostLarge(other)
+        }
+
+        fn handed(_ each: (value: SilValue, facts: (comparison: BuiltinInst, holds: Bool)[>..])) -> Bool {
+            if holds(each.value, 0) {
+                return true
+            }
+
+            if ProveNoOverflow.relations(each.value, each.facts).contains(where: { ($0.relation == "lt" || $0.relation == "le") && bounds($0.other) }) {
+                return true
+            }
+
+            // 'x + c' handed where 'x + d < count' or 'x + d <= count' (or
+            // 'x' itself) held: 'x' is less than 2⁶² + 2³², so 'x + c' is at
+            // most 2⁶² + 2³³ ('i += 16' under 'i + 15 < count'). The test's
+            // sum is checked, or proved: one that wrapped says nothing of
+            // 'x'. 'c' is never negative, as 'x' may be: below zero, a sum
+            // that wraps could go from Int.min to Int.max.
+            guard let step = ProveNoOverflow.offset(each.value), step.offset >= 0 else {
+                return false
+            }
+
+            for fact in each.facts {
+                for tested in fact.comparison.operands {
+                    var below = tested === step.base
+                    if let sum = tested as? BuiltinInst, sum.name == "add_Int" || sum.name == "sub_Int" || sum.noOverflow, let test = ProveNoOverflow.offset(sum), test.base === step.base {
+                        below = true
+                    }
+
+                    if below && ProveNoOverflow.relations(tested, [fact]).contains(where: { ($0.relation == "lt" || $0.relation == "le") && ProveNoOverflow.atMostLarge($0.other) }) {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+
+        var changed = true
+        while changed {
+            changed = false
+            for argument in order {
+                if !assumed.contains(argument) {
+                    continue
+                }
+
+                var fine = false
+                if let values = incoming[argument] {
+                    fine = values.allSatisfy({ handed($0) })
                 }
 
                 if !fine {

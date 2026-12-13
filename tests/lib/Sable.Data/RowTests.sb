@@ -1,0 +1,200 @@
+module RowTests
+
+// Row and RowDecoder (Sable.Data): columns by place and by name, values read
+// as Serializable types, and rows read as structs, Dapper's way: run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import Sable.Data
+import Sable.Math
+import Sable.Serialize
+import Sable.Testing
+import Sable.Time
+
+@derive(Serializable, Equatable, Debug)
+enum Status {
+    Active
+    Retired
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Part {
+    var id: Int
+    var partName: String
+    var price: Decimal
+    var weight: F64
+    var inStock: Bool
+    var status: Status
+    var note: String?
+    var image: U8[>..]
+    var added: Date
+}
+
+fn partRow() -> Row {
+    let columns: Column[>..] = [
+        Column("id"), Column("part_name"), Column("PRICE"), Column("weight"), Column("in_stock"), Column("status"),
+        Column("note"), Column("image"), Column("added"),
+    ]
+    let values: DataValue[>..] = [
+        .Int(7), .Text("bolt"), .Decimal(Decimal(1999, scale: 2)), .Int(3), .Int(1), .Text("Active"), .Null, .Bytes([1, 2]),
+        .Date(Date.of(year: 2026, month: 11, day: 17)!),
+    ]
+    return Row(columns, values)
+}
+
+@test
+fn aRowIsReadAsAStructOfItsColumns() throws {
+    let part = try partRow().decode(Part.self)
+    expect(part == Part {
+        id: 7, partName: "bolt", price: Decimal(1999, scale: 2), weight: 3.0, inStock: true, status: .Active, note: none,
+        image: [1, 2], added: Date.of(year: 2026, month: 11, day: 17)!,
+    })
+}
+
+@test
+fn columnsAreFoundAsWrittenThenWhateverTheirCaseThenWithoutUnderscores() {
+    let row = Row([Column("Name"), Column("name"), Column("created_at")], [.Text("a"), .Text("b"), .Int(1)])
+    expect(row.index(of: "name") == 1 && row.index(of: "Name") == 0)
+    expect(row.index(of: "NAME") == 0)
+    expect(row.index(of: "createdAt") == 2 && row.index(of: "CREATED_AT") == 2)
+    expect(row.index(of: "updatedAt") == none)
+    expect(row.count == 3 && row.columns[2].name == "created_at" && row[2] == .Int(1))
+}
+
+@test
+fn eachTypeReadsWhatItCan() throws {
+    let id = try UUID.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    let moment = UtcDateTime.fromUnix(86400)
+    let at = TimeOfDay.of(hour: 9, minute: 5)!
+    let day = Date.of(year: 2026, month: 1, day: 2)!
+    let row = Row(
+        [Column("b"), Column("i"), Column("f"), Column("d"), Column("u"), Column("t"), Column("m"), Column("at"), Column("dt"), Column("span")],
+        [.Bool(true), .Int(-3), .Float(2.5), .Decimal(Decimal(500, scale: 2)), .Uuid(id), .Timestamp(moment), .Time(at), .Date(day), .DateTime(day.at(at)), .Interval(Duration.seconds(2))]
+    )
+    expect(try row.get(Bool.self, "b"))
+    expect(try row.get(Int.self, "i") == -3)
+    expect(try row.get(F64.self, "i") == -3.0)
+    expect(try row.get(F64.self, "f") == 2.5)
+    expect(try row.get(F64.self, "d") == 5.0)
+    expect(try row.get(Int.self, "d") == 5)
+    expect(try row.get(Decimal.self, "i") == Decimal(-3))
+    expect(try row.get(Decimal.self, "f") == Decimal(25, scale: 1))
+    expect(try row.get(UUID.self, "u") == id)
+    expect(try row.get(UtcDateTime.self, "t") == moment)
+    expect(try row.get(TimeOfDay.self, "m") == at)
+    expect(try row.get(Date.self, "at") == day)
+    expect(try row.get(LocalDateTime.self, "dt") == day.at(at))
+    expect(try row.get(Duration.self, "span") == Duration.seconds(2))
+    expect(try row.get(U64.self, at: 3) == 5)
+    expect(try row.get(String.self, at: 5) == "1970-01-02T00:00:00Z")
+}
+
+@test(arguments: [
+    ("i", "$.i: expected a Bool, found an integer"),
+    ("big", "$.big: expected a Bool, found an integer"),
+    ("t", "$.t: expected a Bool, found text"),
+    ("n", "$.n: expected a Bool, found NULL"),
+])
+fn whatIsNotABoolIsRefused(_ name: String, _ reason: String) {
+    let row = Row([Column("i"), Column("big"), Column("t"), Column("n")], [.Int(1), .Int(2), .Text("yes"), .Null])
+    if name == "i" {
+        expect(try! row.get(Bool.self, name))
+        return
+    }
+
+    let error = expectThrows(DataError.self) { _ = try row.get(Bool.self, name) }
+    expect(error?.kind == .Data)
+    expect(error?.message == reason, "\(error?.message ?? "")")
+}
+
+@test
+fn valuesOfAnotherTypeAreRefusedSayingWhereAndWhat() throws {
+    let row = Row(
+        [Column("n"), Column("f"), Column("neg"), Column("half"), Column("x")],
+        [.Null, .Float(1.5), .Int(-1), .Decimal(Decimal(5, scale: 1)), .Bytes([1])]
+    )
+    let cases: (String, String)[>..] = [
+        ("n", "$.n: expected an integer, found NULL"),
+        ("half", "$.half: expected an integer, found a decimal"),
+        ("x", "$.x: expected a number, found bytes"),
+    ]
+    expect((try? row.get(Int.self, "n")) == none)
+    for (name, reason) in cases {
+        let error = expectThrows(DataError.self) {
+            if name == "x" {
+                _ = try row.get(F64.self, name)
+            } else {
+                _ = try row.get(Int.self, name)
+            }
+        }
+
+        expect(error?.message == reason, "\(error?.message ?? "")")
+    }
+
+    expect((try? row.get(U64.self, "neg")) == none)
+    expect((try? row.get(String.self, "f")) == none)
+    expect((try? row.get(U8[>..].self, "f")) == none)
+    expect((try? row.get(Decimal.self, "x")) == none)
+    expect((try? row.get(Status.self, "f")) == none)
+    expect(try row.get(Int?.self, "n") == none)
+}
+
+@test
+fn aColumnThatIsNotThereIsAUsageError() {
+    let row = Row([Column("id")], [.Int(1)])
+    expect(expectThrows(DataError.self) { _ = try row.get(Int.self, "name") }?.kind == .Usage)
+    expect(expectThrows(DataError.self) { _ = try row.get(Int.self, at: 1) }?.kind == .Usage)
+    expect(expectThrows(DataError.self) { _ = try row.get(Int.self, at: -1) }?.kind == .Usage)
+    expect(row["name"] == none)
+}
+
+@test
+fn aRowOfOneColumnIsItsValue() throws {
+    expect(try Row([Column("count")], [.Int(3)]).decode(Int.self) == 3)
+    expect(try Row([Column("name")], [.Null]).decode(String?.self) == none)
+    expect(try Row([Column("name")], [.Text("bolt")]).decode(String?.self) == "bolt")
+    expect((try? Row([Column("a"), Column("b")], [.Int(1), .Int(2)]).decode(Int.self)) == none)
+}
+
+@test
+fn aRowIsAlsoASequenceAndAMapOfItsColumns() throws {
+    let row = Row([Column("a"), Column("b")], [.Int(1), .Text("x")])
+    let decoder = RowDecoder(row)
+    expect(decoder.path == "$" && decoder.kind == .Map && !decoder.isNull && !decoder.isMissing)
+    let columns = try decoder.decodeSequence()
+    expect(columns.count == 2 && columns[1].path == "$[1]" && columns[1].kind == .String)
+    expect(try decoder.element(0).decodeInt() == 1 && decoder.element(2).isMissing)
+    let members = try decoder.decodeMap()
+    expect(members.count == 2 && members[1].key == "b" && members[1].value.path == "$.b")
+    let rest = decoder.excluding(["a"])
+    expect(try rest.decodeMap().count == 1 && rest.field("a").isMissing && !rest.hasField("a") && rest.hasField("b"))
+    expect(decoder.field("nothing").kind == .Missing)
+    expect(decoder.casePayload().isMissing)
+    try decoder.beginStruct("Pair")
+
+    let column = decoder.field("a")
+    expect((try? column.decodeSequence()) == none)
+    expect((try? column.decodeMap()) == none)
+    expect((try? column.beginStruct("Pair")) == none)
+    expect((try? column.caseName()) == none)
+    expect(column.element(0).isMissing)
+    expect(column.invalid("no").description() == "$.a: no")
+    expect(column.unknownCase("Z").description().contains("Z"))
+    expect(decoder.mismatch("a number").description().contains("a row of 2 columns"))
+    expect(decoder.field("nothing").mismatch("x") == SerializeError.MissingField(path: "$.nothing"))
+}
+
+@test
+fn eachValueHasAKind() {
+    let row = Row(
+        [Column("n"), Column("b"), Column("f"), Column("d"), Column("s"), Column("y")],
+        [.Null, .Bool(false), .Float(1.0), .Interval(Duration.seconds(1)), .Text("s"), .Bytes([])]
+    )
+    let decoder = RowDecoder(row)
+    let kinds: DecodedKind[>..] = [.Null, .Bool, .Number, .Number, .String, .Bytes]
+    for i in 0..<kinds.count {
+        expect(decoder.element(i).kind == kinds[i])
+    }
+
+    expect(decoder.element(0).isNull)
+    expect(try! decoder.element(2).decodeNumberText() == "1.0" || try! decoder.element(2).decodeNumberText() == "1")
+}

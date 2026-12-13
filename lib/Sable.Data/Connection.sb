@@ -1,0 +1,489 @@
+module Sable.Data
+
+import Sable.Concurrency
+import Sable.Serialize
+import Sable.Transactions
+
+/// A connection to a database, through its driver: ADO.NET's
+/// `DbConnection` and `DbCommand` together, Go's `sql.Conn`. It runs one
+/// statement at a time, for one task at a time: `execute` for what a
+/// statement changes, `query` for its rows as they come (a `RowStream`,
+/// which must be read to its end or closed before the next statement), and
+/// `query(T.self, …)` and `queryFirst` for them read as a `Serializable`
+/// type (Dapper's). `prepare` keeps a statement to run again, and
+/// `executeBatch` runs several. A transaction is `begin()`, or
+/// `transaction { }`, which commits as its closure returns and rolls back
+/// as it throws.
+///
+/// A statement checks for cancellation before it starts, and cancelling
+/// the task while it runs asks the database to stop it (the driver's
+/// `cancel()`): it throws `CancellationError`. A `DataError` of kind
+/// `.Connection` leaves the connection broken, which a pool drops.
+///
+/// Rows let go of before their end are closed, and a transaction let go of
+/// while open is rolled back, before the next statement runs; a pool drops
+/// a connection that comes back with either still open.
+///
+/// ```sable
+/// let driver = TestDriver()
+/// driver.on("SELECT name FROM parts", columns: ["name"], rows: [[.Text("bolt")], [.Text("nut")]])
+/// driver.on("DELETE FROM parts", affected: 3)
+/// let connection = try! await Connection.open(driver, ConnectionString())
+/// assert(try! await connection.query(String.self, "SELECT name FROM parts") == ["bolt", "nut"])
+/// assert(try! await connection.execute("DELETE FROM parts") == 3)
+/// await connection.close()
+/// assert(!connection.isOpen)
+/// ```
+public final class Connection {
+    let link: any DriverConnection
+
+    /// The name of the driver that opened it.
+    public let driverName: String
+
+    var closed: Bool = false
+    var broken: Bool = false
+
+    // The transaction open, by its serial, or 0; and whether it was let go
+    // of while open, to roll back before the next statement.
+    var transactionSerial: Int = 0
+    var transactionAbandoned: Bool = false
+
+    // The ambient transaction its transaction is enlisted in, by its id, or 0.
+    var enlistedIn: Int = 0
+
+    // The data source's list that keeps it for that transaction, if one
+    // does.
+    var keeper: Mutex<EnlistedConnection[>..]>? = none
+
+    // The rows being read, by their serial, or 0; and rows let go of before
+    // their end, to close before the next statement.
+    var streamSerial: Int = 0
+    var abandonedResults: (any DriverResult)[>..] = []
+    var serials: Int = 0
+
+    /// A connection over the driver's: what a driver's own tests, and a
+    /// pool, make.
+    public init(_ link: any DriverConnection, driverName: String) {
+        self.link = link
+        self.driverName = driverName
+    }
+
+    /// A connection the driver opens, as the settings say, apart from any
+    /// pool: `DataSource` keeps them.
+    public static fn open(_ driver: any DataDriver, _ settings: ConnectionString) async throws -> Connection {
+        try Task.checkCancellation()
+        let link = try await driver.connect(settings)
+        return Connection(link, driverName: driver.name)
+    }
+
+    /// Whether statements can be run on it: it is not closed, and not
+    /// broken.
+    public var isOpen: Bool => !closed && !broken
+
+    /// Whether the driver reported it broken: the connection was lost.
+    public var isBroken: Bool => broken
+
+    /// Whether a transaction is open on it.
+    public var inTransaction: Bool => transactionSerial != 0
+
+    /// Whether rows of a statement are being read from it.
+    public var isReading: Bool => streamSerial != 0
+
+    /// The database's version, as it gives it.
+    public var serverVersion: String => link.serverVersion
+
+    // ---- Statements ----------------------------------------------------------
+
+    /// Runs the SQL with the values bound to its placeholders in order:
+    /// how many rows it changed, or -1 where the database does not say.
+    /// Rows it gives are skipped.
+    public fn execute(_ sql: String, _ values: DataValue[>..] = []) async throws -> Int {
+        return try await execute(Statement(sql, values))
+    }
+
+    /// Runs the statement: how many rows it changed.
+    public fn execute(_ statement: Statement) async throws -> Int {
+        try await ready()
+        let link = self.link
+        return try await call(cancellable: true) {
+            let result = try await link.execute(statement)
+            try await result.close()
+            return result.rowsAffected
+        }
+    }
+
+    /// Runs the SQL with the values bound: its rows as they come, which
+    /// must be read to their end, or closed, before the connection runs
+    /// another statement.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.on("SELECT n FROM numbers", columns: ["n"], rows: [[.Int(1)], [.Int(2)]])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let rows = try! await connection.query("SELECT n FROM numbers")
+    /// var sum = 0
+    /// do {
+    ///     for try await row in rows {
+    ///         sum += try row.get(Int.self, "n")
+    ///     }
+    /// } catch {
+    ///     assert(false, "\(error)")
+    /// }
+    /// assert(sum == 3)
+    /// ```
+    public fn query(_ sql: String, _ values: DataValue[>..] = []) async throws -> RowStream {
+        return try await query(Statement(sql, values))
+    }
+
+    /// Runs the statement: its rows as they come.
+    public fn query(_ statement: Statement) async throws -> RowStream {
+        try await ready()
+        let link = self.link
+        let result = try await call(cancellable: true) { try await link.execute(statement) }
+        serials += 1
+        streamSerial = serials
+        return RowStream(self, result, serials)
+    }
+
+    /// Runs the SQL with the values bound: every row read as the type, a
+    /// struct of its columns or, for rows of one column, that column.
+    /// Dapper's `Query<T>`.
+    ///
+    /// ```sable
+    /// @derive(Serializable)
+    /// struct Part {
+    ///     var id: Int
+    ///     var name: String?
+    /// }
+    /// let driver = TestDriver()
+    /// driver.on("SELECT id, name FROM parts WHERE id > $1", columns: ["id", "name"], rows: [[.Int(7), .Text("bolt")], [.Int(8), .Null]])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let parts = try! await connection.query(Part.self, "SELECT id, name FROM parts WHERE id > $1", [.Int(0)])
+    /// assert(parts.count == 2 && parts[0].name == "bolt" && parts[1].name == none)
+    /// ```
+    public fn query<T: Serializable>(_ type: T.Type, _ sql: String, _ values: DataValue[>..] = []) async throws -> T[>..] {
+        return try await query(type, Statement(sql, values))
+    }
+
+    /// Runs the statement: every row read as the type.
+    public fn query<T: Serializable>(_ type: T.Type, _ statement: Statement) async throws -> T[>..] {
+        let rows = try await query(statement)
+        return try await rows.decode(type)
+    }
+
+    /// Runs the SQL with the values bound: its first row read as the type,
+    /// the rest skipped; none where it gives no rows. Dapper's
+    /// `QueryFirstOrDefault<T>`, and `ExecuteScalar` for a type of one
+    /// column.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.on("SELECT count(*) FROM parts", columns: ["count"], rows: [[.Int(42)]])
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// assert(try! await connection.queryFirst(Int.self, "SELECT count(*) FROM parts") == 42)
+    /// assert(try! await connection.queryFirst(Int.self, "SELECT 1 WHERE false") == none)
+    /// ```
+    public fn queryFirst<T: Serializable>(_ type: T.Type, _ sql: String, _ values: DataValue[>..] = []) async throws -> T? {
+        return try await queryFirst(type, Statement(sql, values))
+    }
+
+    /// Runs the statement: its first row read as the type.
+    public fn queryFirst<T: Serializable>(_ type: T.Type, _ statement: Statement) async throws -> T? {
+        let rows = try await query(statement)
+        guard let row = try await rows.next() else {
+            return none
+        }
+
+        try await rows.close()
+        return try row.decode(type)
+    }
+
+    /// Runs the statements in order, as one batch where the driver sends
+    /// one: how many rows each changed. ADO.NET's `DbBatch`.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// driver.on("UPDATE a SET x = 1", affected: 2)
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let counts = try! await connection.executeBatch([Statement("UPDATE a SET x = 1"), Statement("UPDATE b SET y = 2")])
+    /// assert(counts == [2, 0])
+    /// ```
+    public fn executeBatch(_ statements: Statement[>..]) async throws -> Int[>..] {
+        try await ready()
+        let link = self.link
+        return try await call(cancellable: true) { try await link.executeBatch(statements) }
+    }
+
+    /// The SQL prepared, to run again with other values: ADO.NET's
+    /// `DbCommand.Prepare`.
+    public fn prepare(_ sql: String) async throws -> PreparedStatement {
+        try await ready()
+        let link = self.link
+        let handle = try await call(cancellable: true) { try await link.prepare(sql) }
+        return PreparedStatement(self, sql, handle)
+    }
+
+    // ---- Transactions --------------------------------------------------------
+
+    /// Begins a transaction, which ends as it is committed or rolled back:
+    /// ADO.NET's `BeginTransaction`. One at a time: within one, a
+    /// savepoint is what nests. Let go of while open, it is rolled back
+    /// before the next statement.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let transaction = try! await connection.begin(TransactionOptions(isolation: .Serializable))
+    /// _ = try! await connection.execute("INSERT INTO log VALUES (1)")
+    /// try! await transaction.commit()
+    /// assert(driver.log == ["connect", "begin serializable", "INSERT INTO log VALUES (1)", "commit"])
+    /// ```
+    public fn begin(_ options: TransactionOptions = TransactionOptions()) async throws -> DataTransaction {
+        try await ready()
+        if enlistedIn != 0 {
+            throw DataError(.Usage, "the connection is enlisted in the ambient transaction: nest a savepoint, or a scope, in it")
+        }
+
+        if transactionSerial != 0 {
+            throw DataError(.Usage, "a transaction is open on the connection: nest a savepoint in it")
+        }
+
+        return try await start(options)
+    }
+
+    fn start(_ options: TransactionOptions) async throws -> DataTransaction {
+        let link = self.link
+        try await call(cancellable: true) { try await link.begin(options) }
+        serials += 1
+        transactionSerial = serials
+        return DataTransaction(self, options, serials)
+    }
+
+    /// What the closure makes in a transaction, committed as it returns
+    /// and rolled back as it throws (or the task is cancelled), unless the
+    /// closure ended it itself.
+    ///
+    /// ```sable
+    /// let driver = TestDriver()
+    /// let connection = try! await Connection.open(driver, ConnectionString())
+    /// let moved = try! await connection.transaction { _ in
+    ///     try await connection.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")
+    /// }
+    /// assert(moved == 0 && driver.log.last == "commit")
+    /// ```
+    public fn transaction<R>(_ options: TransactionOptions = TransactionOptions(), _ body: async (DataTransaction) throws -> R) async throws -> R {
+        let transaction = try await begin(options)
+        do {
+            let result = try await body(transaction)
+            if transaction.isActive {
+                try await transaction.commit()
+            }
+
+            return result
+        } catch {
+            if transaction.isActive {
+                await transaction.rollBackQuietly()
+            }
+
+            throw error
+        }
+    }
+
+    // ---- The connection ------------------------------------------------------
+
+    /// Whether the connection still works: a round trip to the database.
+    /// False once closed or broken; true, without asking, while its rows are
+    /// being read.
+    public fn ping() async -> Bool {
+        if !isOpen {
+            return false
+        }
+
+        if streamSerial != 0 {
+            return true
+        }
+
+        await settle()
+        if !isOpen {
+            return false
+        }
+
+        let alive = await link.ping()
+        if !alive {
+            broken = true
+        }
+
+        return alive
+    }
+
+    /// Closes it: rows still open are closed, and a transaction still
+    /// open is rolled back by the database. Closing it again does nothing.
+    public fn close() async {
+        if closed {
+            return
+        }
+
+        closed = true
+        transactionSerial = 0
+        enlistedIn = 0
+        forget()
+        streamSerial = 0
+        abandonedResults = []
+        await link.close()
+    }
+
+    // ---- What the other types ask of it ---------------------------------------
+
+    // Throws unless a statement can run now: open, not reading rows, the
+    // task not cancelled; what was let go of before is settled first, and,
+    // for a statement of the program's, the connection enlisted in the
+    // ambient transaction.
+    fn ready(enlisting: Bool = true) async throws {
+        try usable()
+        if streamSerial != 0 {
+            throw DataError(.Usage, "rows of a statement are being read: read them to the end, or close them, first")
+        }
+
+        try Task.checkCancellation()
+        await settle()
+        try usable()
+        if enlisting {
+            try await enlist()
+        }
+    }
+
+    // In a scope of an ambient transaction, the connection's own begun at
+    // its isolation level and enlisted in it, once; out of the scope it was
+    // enlisted in, a statement is refused until that transaction ends. A
+    // connection with a transaction of its own open goes on in that one.
+    fn enlist() async throws {
+        let ambient = Transaction.current
+        if enlistedIn != 0 {
+            if let current = ambient {
+                if current.id == enlistedIn {
+                    return
+                }
+            }
+
+            throw DataError(.Usage, "the connection is enlisted in another transaction, until it ends")
+        }
+
+        guard let current = ambient else {
+            return
+        }
+
+        if transactionSerial != 0 {
+            return
+        }
+
+        let transaction = try await start(TransactionOptions(isolation: current.isolationLevel))
+        do {
+            try current.enlist(ConnectionEnlistment(transaction, "sable-" + UUID.random().toString()), durability: .Durable)
+        } catch {
+            await transaction.rollBackQuietly()
+            throw error
+        }
+
+        enlistedIn = current.id
+    }
+
+    /// Whether the connection's transaction is enlisted in an ambient
+    /// transaction (Sable.Transactions), which it commits or rolls back
+    /// with.
+    public var isEnlisted: Bool => enlistedIn != 0
+
+    fn usable() throws {
+        if closed {
+            throw DataError(.Closed, "the connection is closed")
+        }
+
+        if broken {
+            throw DataError(.Connection, "the connection is broken")
+        }
+    }
+
+    // Rows let go of before their end closed, and a transaction let go of
+    // while open rolled back: a failure of either leaves the connection
+    // broken.
+    fn settle() async {
+        while !abandonedResults.isEmpty {
+            let result = abandonedResults.removeLast()
+            do {
+                try await result.close()
+            } catch {
+                broken = true
+            }
+        }
+
+        if transactionAbandoned {
+            transactionAbandoned = false
+            transactionSerial = 0
+            do {
+                try await link.rollback()
+            } catch {
+                broken = true
+            }
+        }
+    }
+
+    // What the operation gives; while it runs, cancelling the task asks the
+    // driver to stop it, and what it throws then is CancellationError. A
+    // DataError of kind .Connection leaves the connection broken.
+    fn call<R>(cancellable: Bool, _ operation: async () throws -> R) async throws -> R {
+        do {
+            if !cancellable {
+                return try await operation()
+            }
+
+            let link = self.link
+            return try await withTaskCancellationHandler(operation: operation, onCancel: { link.cancel() })
+        } catch {
+            if let failure = error as? DataError {
+                if failure.kind == .Connection {
+                    broken = true
+                }
+            }
+
+            if cancellable && Task.isCancelled && !(error is CancellationError) {
+                throw CancellationError()
+            }
+
+            throw error
+        }
+    }
+
+    // The rows of the serial read to their end, or closed.
+    fn finished(_ serial: Int) {
+        if streamSerial == serial {
+            streamSerial = 0
+        }
+    }
+
+    // The rows of the serial let go of before their end.
+    fn abandon(_ serial: Int, _ result: any DriverResult) {
+        if streamSerial == serial {
+            streamSerial = 0
+            abandonedResults.append(result)
+        }
+    }
+
+    // The transaction of the serial ended.
+    fn ended(_ serial: Int) {
+        if transactionSerial == serial {
+            transactionSerial = 0
+            enlistedIn = 0
+            forget()
+        }
+    }
+
+    // The transaction of the serial let go of while open.
+    fn abandonTransaction(_ serial: Int) {
+        if transactionSerial == serial {
+            transactionAbandoned = true
+        }
+    }
+
+    // Whether a pool may lend it again as it is: open, with no transaction
+    // or rows open.
+    var isReusable: Bool => isOpen && transactionSerial == 0 && streamSerial == 0
+}

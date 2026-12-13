@@ -1,0 +1,322 @@
+module Sable.IO.Hashing
+
+// CRCs by carry-less multiplication (SIMD.carrylessMultiplyLow and High:
+// x86-64's PCLMULQDQ, AArch64's PMULL), where the processor has it and the
+// CRC instructions too, and in the interpreter, which computes them.
+//
+// Sixty-four bytes at a time are folded into four lanes of sixteen: each lane
+// times x to the 512 (mod the polynomial), worked out as its two halves times
+// two constants, is added to the lane sixty-four bytes on (Intel's "Fast CRC
+// Computation for Generic Polynomials Using PCLMULQDQ"). The four are then
+// folded into one, and that over any sixteen bytes more; fewer than sixty-four
+// are folded sixteen at a time in one lane. Bytes after the last sixteen are
+// shifted in: the lane and they are sixteen bytes and a few, which are the few,
+// folded, added to the sixteen that end the whole. Those sixteen bytes, given
+// to the CRC from a state of zero, give what the whole would have, and a
+// Barrett reduction (two products more) makes them the register. Where the
+// kind has an instruction of its own (CRC-32C, and CRC-32 on AArch64), the
+// instruction does that and what is under sixty-four bytes; the tables of
+// eight bytes at a time (crcByTables) do what is under sixteen of the others.
+// One kernel does every polynomial: a reflected CRC's bytes are a
+// little-endian number, the other's a big-endian one.
+//
+// tools/conformance/hashing/constants.py works the constants out and checks
+// the folding and the reduction against a CRC computed a bit at a time.
+//
+// INSTRUCTION_BUILTINS: a compiler with the builtins defines it; the release
+// that builds compiler/ (tools/bootstrap/release.txt, 0.14.0) has neither, and
+// builds this module with the tables alone. The test goes once the pin has
+// them.
+
+#if INSTRUCTION_BUILTINS
+
+/// Whether the CRCs are folded: the processor multiplies without carries
+/// and has the CRC instructions (SSE4.2's on x86-64), which the folding's
+/// function is compiled for together.
+@inline(always)
+fn crcFolds() -> Bool {
+    #if arch(arm64)
+    return Platform.processorHas(.CarrylessMultiply) && Platform.processorHas(.Crc32)
+    #else
+    return Platform.processorHas(.CarrylessMultiply) && Platform.processorHas(.Crc32c)
+    #endif
+}
+
+/// For each kind, what a lane's low half and its high half are multiplied by
+/// to fold it sixty-four bytes on: x^575 and x^511 mod the polynomial,
+/// bit-reversed into 64 bits, for a reflected CRC, whose first bytes are the
+/// low half; x^512 and x^576, aligned to the top, for ECMA-182's, whose
+/// first bytes are the high half.
+@inline(always)
+fn crcBy64(_ kind: Int) -> SIMD<U64, 2> {
+    if kind == crc32Kind {
+        return crcPair(0x653D_9822_0000_0000, 0xCAD3_8E8F_0000_0000)
+    }
+
+    if kind == crc32cKind {
+        return crcPair(0x1C19_243B_0000_0000, 0x75BB_A45B_0000_0000)
+    }
+
+    if kind == crc64NvmeKind {
+        return crcPair(0x0C32_CDB3_1E18_A84A, 0x6224_2240_ACE5_045A)
+    }
+
+    if kind == crc64EcmaKind {
+        return crcPair(0x5F68_43CA_540D_F020, 0xDDF4_B698_1205_B83F)
+    }
+
+    return crcPair(0x6AE3_EFBB_9DD4_41F3, 0x081F_6054_A784_2DF4)
+}
+
+/// The same to fold it sixteen bytes on: x^191 and x^127, or x^128 and
+/// x^192.
+@inline(always)
+fn crcBy16(_ kind: Int) -> SIMD<U64, 2> {
+    if kind == crc32Kind {
+        return crcPair(0x6567_3B46_0000_0000, 0x9BA5_4C6F_0000_0000)
+    }
+
+    if kind == crc32cKind {
+        return crcPair(0x3743_F7BD_0000_0000, 0x3171_D430_0000_0000)
+    }
+
+    if kind == crc64NvmeKind {
+        return crcPair(0xEADC_41FD_2BA3_D420, 0x21E9_761E_2526_21AC)
+    }
+
+    if kind == crc64EcmaKind {
+        return crcPair(0x05F5_C3C7_EB52_FAB6, 0x4EB9_38A7_D257_740E)
+    }
+
+    return crcPair(0xE05D_D497_CA39_3AE4, 0xDABE_95AF_C787_5F40)
+}
+
+/// For each kind, its Barrett reduction's: what a lane's low half and its
+/// high are multiplied by, then the quotient and the polynomial, from
+/// x^(64+n) mod P, P less x^n and x^(64+n) / P less x^64 (of a CRC of n
+/// bits), bit-reversed into 64 bits for a reflected CRC, and a reflected
+/// CRC-32's shifted 31 bits down, so that its register is a half of the lane
+/// of its own.
+@inline(always)
+fn crcBarrett(_ kind: Int) -> (SIMD<U64, 2>, U64, U64) {
+    if kind == crc32Kind {
+        return (crcPair(0x0000_0000_CCAA_009E, 0x0000_0001_DB71_0640), 0x5A72_D812_FB80_8B20, 0x0000_0001_DB71_0640)
+    }
+
+    if kind == crc32cKind {
+        return (crcPair(0x0000_0001_4CD0_0BD6, 0x0000_0001_05EC_76F0), 0xA434_F61C_6F53_89F8, 0x0000_0001_05EC_76F0)
+    }
+
+    if kind == crc64NvmeKind {
+        return (crcPair(0x10F4_BB0F_1293_10D6, 0x9A6C_9329_AC4B_C9B5), 0x13F6_7D19_4D77_CFBB, 0x9A6C_9329_AC4B_C9B5)
+    }
+
+    if kind == crc64EcmaKind {
+        return (crcPair(0x42F0_E1EB_A9EA_3693, 0x05F5_C3C7_EB52_FAB6), 0x578D_29D0_6CC4_F872, 0x42F0_E1EB_A9EA_3693)
+    }
+
+    return (crcPair(0x6D5F_4AD7_E3C3_AFA0, 0xC96C_5795_D787_0F42), 0x4E1F_2336_0B94_B1EA, 0xC96C_5795_D787_0F42)
+}
+
+/// The state after the bytes at an address, by folding: where 'crcFolds'
+/// says. Compiled for carry-less multiplication and the CRC instructions,
+/// and never inlined into a caller that is not.
+@inline(never)
+unsafe fn crcFolded(_ kind: Int, _ state: U64, _ address: Int, _ count: Int) -> U64 {
+    let instruction = crcHasInstruction(kind)
+    if count < (instruction ? 64 : 16) {
+        return crcTail(kind, state, address, count)
+    }
+
+    let whole = count & ~15
+    let x = crcFoldAll(kind, state, address, whole)
+    let rest = count &- whole
+    if instruction {
+        // The lane's sixteen bytes, from a state of zero, then the rest.
+        return crcTail(kind, crcByInstruction(kind, crcByInstruction(kind, 0, x[0]), x[1]), address &+ whole, rest)
+    }
+
+    return crcReduce(kind, rest > 0 ? crcShiftIn(kind, x, address &+ whole, rest) : x)
+}
+
+/// Whether the kind has an instruction of its own: CRC-32C (SSE4.2's), and
+/// on AArch64 CRC-32 too.
+@inline(always)
+fn crcHasInstruction(_ kind: Int) -> Bool {
+    #if arch(arm64)
+    return kind == crc32Kind || kind == crc32cKind
+    #else
+    return kind == crc32cKind
+    #endif
+}
+
+/// The register after eight bytes, by the kind's instruction.
+@inline(always)
+fn crcByInstruction(_ kind: Int, _ state: U64, _ word: U64) -> U64 {
+    let crc = state unchecked as U32
+    #if arch(arm64)
+    if kind == crc32Kind {
+        return crc.crc32Updated(with: word) unchecked as U64
+    }
+    #endif
+
+    return crc.crc32cUpdated(with: word) unchecked as U64
+}
+
+/// The state after the bytes at an address, by the instructions where the
+/// kind has them and eight bytes a step by tables where it has not.
+@inline(always)
+unsafe fn crcTail(_ kind: Int, _ state: U64, _ address: Int, _ count: Int) -> U64 {
+    if !crcHasInstruction(kind) {
+        return crcByTables(kind, state, address, count)
+    }
+
+    var crc = state unchecked as U32
+    var at = address
+    let end = address &+ count
+    #if arch(arm64)
+    if kind == crc32Kind {
+        while end &- at >= 8 {
+            crc = crc.crc32Updated(with: load64(at))
+            at = at &+ 8
+        }
+
+        while at < end {
+            crc = crc.crc32Updated(with: load8(at))
+            at = at &+ 1
+        }
+
+        return crc unchecked as U64
+    }
+    #endif
+
+    while end &- at >= 8 {
+        crc = crc.crc32cUpdated(with: load64(at))
+        at = at &+ 8
+    }
+
+    while at < end {
+        crc = crc.crc32cUpdated(with: load8(at))
+        at = at &+ 1
+    }
+
+    return crc unchecked as U64
+}
+
+/// The lane times the constants' powers of x, added to the next: the low
+/// half by the first constant, the high by the second.
+@inline(always)
+fn crcFold(_ x: SIMD<U64, 2>, _ by: SIMD<U64, 2>, _ next: SIMD<U64, 2>) -> SIMD<U64, 2> {
+    return x.carrylessMultiplyLow(by) ^ x.carrylessMultiplyHigh(by) ^ next
+}
+
+/// Sixteen bytes as a lane: as they are for a reflected CRC, the other's
+/// reversed, its first byte the most significant.
+@inline(always)
+unsafe fn crcLoad(_ address: Int, _ reflected: Bool) -> SIMD<U64, 2> {
+    let bytes = RawPtr<U8>(address: address).load(as: SIMD<U8, 16>.self)
+    return SIMD<U64, 2>.reinterpreting(reflected ? bytes : crcReversed(bytes))
+}
+
+@inline(always)
+fn crcReversed(_ bytes: SIMD<U8, 16>) -> SIMD<U8, 16> {
+    return bytes.swizzled(SIMD<U8, 16>([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]))
+}
+
+/// Two halves as a lane, the first low: by lanes, as SIMD's array would
+/// make it (an array of lanes made where they are not constants).
+@inline(always)
+fn crcPair(_ low: U64, _ high: U64) -> SIMD<U64, 2> {
+    var lane = SIMD<U64, 2>(repeating: low)
+    lane[1] = high
+    return lane
+}
+
+/// A state as a lane, where its bytes are added to the first sixteen.
+@inline(always)
+fn crcState(_ state: U64, _ reflected: Bool) -> SIMD<U64, 2> {
+    return reflected ? crcPair(state, 0) : crcPair(0, state)
+}
+
+/// At least sixteen bytes, a multiple of sixteen, folded to a lane of sixteen.
+@inline(always)
+unsafe fn crcFoldAll(_ kind: Int, _ state: U64, _ address: Int, _ count: Int) -> SIMD<U64, 2> {
+    let reflected = kind != crc64EcmaKind
+    let by16 = crcBy16(kind)
+    var x0 = crcLoad(address, reflected) ^ crcState(state, reflected)
+    var at = address &+ 16
+    let end = address &+ count
+    if end &- at >= 48 {
+        let by64 = crcBy64(kind)
+        var x1 = crcLoad(at, reflected)
+        var x2 = crcLoad(at &+ 16, reflected)
+        var x3 = crcLoad(at &+ 32, reflected)
+        at = at &+ 48
+        while end &- at >= 64 {
+            x0 = crcFold(x0, by64, crcLoad(at, reflected))
+            x1 = crcFold(x1, by64, crcLoad(at &+ 16, reflected))
+            x2 = crcFold(x2, by64, crcLoad(at &+ 32, reflected))
+            x3 = crcFold(x3, by64, crcLoad(at &+ 48, reflected))
+            at = at &+ 64
+        }
+
+        x0 = crcFold(x0, by16, x1)
+        x0 = crcFold(x0, by16, x2)
+        x0 = crcFold(x0, by16, x3)
+    }
+
+    while at < end {
+        x0 = crcFold(x0, by16, crcLoad(at, reflected))
+        at = at &+ 16
+    }
+
+    return x0
+}
+
+/// The lane with 1 to 15 bytes after it, as a lane: of the thirty-two bytes
+/// the lane's and those make with zeros before them (which change nothing),
+/// the first sixteen folded and added to the last. Each is a shift of the
+/// lane's bytes, as a little-endian number, the last with the end of the
+/// whole, the sixteen bytes before the end loaded, in its top bytes.
+@inline(always)
+unsafe fn crcShiftIn(_ kind: Int, _ x: SIMD<U64, 2>, _ rest: Int, _ count: Int) -> SIMD<U64, 2> {
+    let reflected = kind != crc64EcmaKind
+    let bytes = crcNumber(reflected ? x : crcFlipped(x))
+    let ending = crcNumber(RawPtr<U8>(address: rest &+ count &- 16).load(as: SIMD<U64, 2>.self))
+    let kept = U128(8 &* (16 &- count))
+    let first = crcLane(bytes << kept)
+    let last = crcLane((bytes >> U128(8 &* count)) | (ending & (U128.max << kept)))
+    return reflected ? crcFold(first, crcBy16(kind), last) : crcFold(crcFlipped(first), crcBy16(kind), crcFlipped(last))
+}
+
+@inline(always)
+fn crcFlipped(_ lane: SIMD<U64, 2>) -> SIMD<U64, 2> => SIMD<U64, 2>.reinterpreting(crcReversed(SIMD<U8, 16>.reinterpreting(lane)))
+
+@inline(always)
+fn crcNumber(_ lane: SIMD<U64, 2>) -> U128 => U128(lane[0]) | (U128(lane[1]) << 64)
+
+@inline(always)
+fn crcLane(_ number: U128) -> SIMD<U64, 2> => crcPair(.truncating(number), .truncating(number >> 64))
+
+/// The register sixteen bytes leave, from a state of zero, by Barrett's
+/// reduction, the whole in vector registers: see
+/// tools/conformance/hashing/constants.py's reduced().
+@inline(always)
+fn crcReduce(_ kind: Int, _ x: SIMD<U64, 2>) -> U64 {
+    let (halves, quotient, polynomial) = crcBarrett(kind)
+    let t = x.carrylessMultiplyLow(halves) ^ x.carrylessMultiplyHigh(halves)
+    if kind == crc64EcmaKind {
+        let q = t ^ t.carrylessMultiplyHigh(crcPair(0, quotient))
+        return (t ^ q.carrylessMultiplyHigh(crcPair(0, polynomial)))[0]
+    }
+
+    // The low half of (s << 1) mu is that of s mu, shifted a bit up.
+    let wide = kind == crc64NvmeKind || kind == crc64XzKind
+    let one = SIMD<U64, 2>(repeating: 1)
+    let s = wide ? t << one : t
+    let q = s ^ (s << one).carrylessMultiplyLow(crcPair(quotient, 0))
+    let r = t ^ q.carrylessMultiplyLow(crcPair(polynomial, 0))
+    return wide ? (r[1] << 1) | (r[0] >> 63) : r[1] & 0xFFFF_FFFF
+}
+
+#endif

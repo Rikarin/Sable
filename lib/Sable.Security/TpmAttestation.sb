@@ -1,0 +1,202 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Serialize.Asn1
+
+// What a TPM's attestation (WebAuthn §8.3) is made of: the public area of
+// the key it made (TPMT_PUBLIC, TPM 2.0 Part 2 §12.2.4) and what it says of
+// it, signed by its attestation key (TPMS_ATTEST, Part 2 §10.12.12). Both
+// are big-endian, each TPM2B a 16-bit count and that many bytes.
+
+// TPM_ALG_NULL: no algorithm, and so no parameters of one.
+let tpmNull: Int = 0x0010
+
+// TPM_GENERATED_VALUE: what a TPM writes first of what it made itself.
+let tpmGenerated: U32 = 0xFF544347
+
+// TPM_ST_ATTEST_CERTIFY: an attestation of a key the TPM certifies.
+let tpmAttestCertify: Int = 0x8017
+
+// The extended key usage of a TPM's attestation key (AIK):
+// tcg-kp-AIKCertificate.
+let tpmAikPurpose: KeyPurpose = KeyPurpose(ObjectIdentifier([2, 23, 133, 8, 3]))
+
+// The parts of the directory name a TPM's attestation key certificate's
+// alternative names hold (TCG's EK Credential Profile §3.2.9):
+// tcg-at-tpmManufacturer, tcg-at-tpmModel and tcg-at-tpmVersion.
+let tpmNameParts: ObjectIdentifier[>..] = [ObjectIdentifier([2, 23, 133, 2, 1]), ObjectIdentifier([2, 23, 133, 2, 2]), ObjectIdentifier([2, 23, 133, 2, 3])]
+
+// The hash of a TPM_ALG_ID, of those a name is made with.
+fn tpmHash(_ algorithm: Int) -> HashAlgorithm? {
+    return match algorithm {
+        case 0x0004 => .Sha1
+        case 0x000B => .Sha256
+        case 0x000C => .Sha384
+        case 0x000D => .Sha512
+        case _      => none
+    }
+}
+
+// Bytes read in order, any read past their end refused for the reason.
+struct TpmReader {
+    let bytes: U8[>..]
+    let reason: String
+    var at: Int = 0
+
+    mutating fn skip(_ count: Int) throws(IdentityError) {
+        if count > bytes.count - at {
+            throw rejected(reason)
+        }
+
+        at += count
+    }
+
+    mutating fn u16() throws(IdentityError) -> Int {
+        try skip(2)
+        return Int(bytes.readU16(at: at - 2, endian: .Big))
+    }
+
+    mutating fn u32() throws(IdentityError) -> U32 {
+        try skip(4)
+        return bytes.readU32(at: at - 4, endian: .Big)
+    }
+
+    // A TPM2B: a count and that many bytes.
+    mutating fn sized() throws(IdentityError) -> U8[>..] {
+        let count = try u16()
+        try skip(count)
+        return bytes[at - count..<at].toArray()
+    }
+
+    fn finish() throws(IdentityError) {
+        if at != bytes.count {
+            throw rejected(reason)
+        }
+    }
+}
+
+// A TPMT_PUBLIC: its name's algorithm and the key it is of, RSA or ECC.
+struct TpmPublicArea {
+    let nameAlgorithm: Int
+    let key: PublicKey
+
+    static fn parse(_ bytes: U8[>..]) throws(IdentityError) -> TpmPublicArea {
+        var reader = TpmReader { bytes: bytes, reason: "the tpm attestation's public area is not one" }
+        let type = try reader.u16()
+        let nameAlgorithm = try reader.u16()
+        _ = try reader.u32()
+        _ = try reader.sized()
+        // The symmetric algorithm, and its key's bits and mode if it is one.
+        if try reader.u16() != tpmNull {
+            try reader.skip(4)
+        }
+
+        var key: PublicKey? = none
+        if type == 0x0001 {
+            // TPMS_RSA_PARMS: the scheme (and its hash), the key's bits and
+            // its exponent, 0 for 2^16 + 1; the modulus.
+            if try reader.u16() != tpmNull {
+                try reader.skip(2)
+            }
+
+            try reader.skip(2)
+            let exponent = try reader.u32()
+            let modulus = try reader.sized()
+            key = try tpmKey { () throws(CryptoError) in .Rsa(try RsaPublicKey(modulus: modulus, exponent: exponent == 0 ? 65537 : U64(exponent))) }
+        } else if type == 0x0023 {
+            // TPMS_ECC_PARMS: the scheme (its hash, and an ECDAA's count),
+            // the curve, the KDF (and its hash); x and y.
+            let scheme = try reader.u16()
+            if scheme != tpmNull {
+                try reader.skip(scheme == 0x001A ? 4 : 2)
+            }
+
+            let curve = try reader.u16()
+            if try reader.u16() != tpmNull {
+                try reader.skip(2)
+            }
+
+            var point: U8[>..] = [4]
+            point.append(contentsOf: try reader.sized())
+            point.append(contentsOf: try reader.sized())
+            if curve < 3 || curve > 5 {
+                throw rejected("the tpm attestation's public area is of the curve \(curve)")
+            }
+
+            key = try tpmKey { () throws(CryptoError) in try PublicKey(curve: curve == 3 ? .P256 : curve == 4 ? .P384 : .P521, point: point) }
+        } else {
+            throw rejected("the tpm attestation's public area is of the type \(type), not RSA or ECC")
+        }
+
+        try reader.finish()
+        return TpmPublicArea { nameAlgorithm: nameAlgorithm, key: key! }
+    }
+}
+
+// The key the body makes, or why the public area's is not one.
+fn tpmKey(_ body: () throws(CryptoError) -> PublicKey) throws(IdentityError) -> PublicKey {
+    do {
+        return try body()
+    } catch {
+        throw rejected("the tpm attestation's public area's key is not one: \(error.description())")
+    }
+}
+
+// A TPMS_ATTEST of a key certified (TPMS_CERTIFY_INFO): the data it was
+// asked to include and the name of the key; its signer, clock and firmware
+// are passed over.
+struct TpmCertifyInfo {
+    let extraData: U8[>..]
+    let name: U8[>..]
+
+    static fn parse(_ bytes: U8[>..]) throws(IdentityError) -> TpmCertifyInfo {
+        var reader = TpmReader { bytes: bytes, reason: "the tpm attestation's certified information is not one" }
+        if try reader.u32() != tpmGenerated {
+            throw rejected("the tpm attestation's certified information is not of the TPM's making")
+        }
+
+        if try reader.u16() != tpmAttestCertify {
+            throw rejected("the tpm attestation's certified information is not of a key certified")
+        }
+
+        _ = try reader.sized()
+        let extraData = try reader.sized()
+        // TPMS_CLOCK_INFO and the firmware's version.
+        try reader.skip(17 + 8)
+        let name = try reader.sized()
+        _ = try reader.sized()
+        try reader.finish()
+        return TpmCertifyInfo { extraData: extraData, name: name }
+    }
+}
+
+// Whether a TPM's attestation key certificate names the TPM's maker, model
+// and version in a directory name of its alternative names.
+fn namesTpm(_ certificate: Certificate) -> Bool {
+    for name in certificate.alternativeNames {
+        if case .Directory(let directory) = name {
+            var found = 0
+            for type in tpmNameParts {
+                var has = false
+                for part in directory.parts {
+                    for attribute in part {
+                        if attribute.type == type {
+                            has = true
+                        }
+                    }
+                }
+
+                if has {
+                    found += 1
+                }
+            }
+
+            if found == tpmNameParts.count {
+                return true
+            }
+        }
+    }
+
+    return false
+}

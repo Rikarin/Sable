@@ -926,16 +926,28 @@ so that a slice reads them after the array is let go of; a write while a
 slice holds it first moves it to an array of the heap
 (`sable_frame_array_copy`), which the slot holds from then on as any
 array, retained by the slices made of it, so that the slices see the
-elements as they were. One sliced that also grows or is emptied, changed
-while a loop goes over it, handed to a callee that may keep or write it,
-or built with debug information keeps the runtime's header, as
-does one handed to the runtime other than to read, write, slice or grow
-it as above: `array_address`, `array_append_holes`, `array_append_raw`,
-`array_append_repeating`, `array_append_utf8`, `array_capacity`,
-`array_clear`, `array_get_in_bounds`, `array_lend_range`,
-`array_mismatch`, `array_of_slice`, `array_of_slice_take`,
-`array_remove_last`, `array_return_range`, `array_rotate`,
-`array_shares`, `array_store_slice`, `array_take` and `array_unshare`. One
+elements as they were. Sliced and grown, it is held so too, and sliced
+and emptied (`= []`), its slices keep its elements; so is one copied out of its slot (a loop's copy of what it goes over,
+changed as it goes), the copy counted in the frame's header as a slice
+is: a write or a growth while a slice or a copy holds it moves it to the
+heap first, so that they see none, and one held that is written or
+copied and appended to checks its room at each append, as one appended to
+in a loop does, since the slot may hold the heap's array by then (#626).
+Compared (`array_mismatch`, `==`) or asked whether it shares another's
+elements (`array_shares`), it is lent: those read the count and the
+elements' address of the header written in the frame. Its last element
+taken out (`removeLast`, `array_remove_last`) or emptied (`clear`,
+`array_clear`), it grows as one cut short does: the element is moved out
+where it is and the count lowered, or the count set to none, its room
+kept. One held that
+grows and is emptied, handed to a callee that may keep or write it, or
+built with debug information keeps the runtime's header, as does one
+handed to the runtime other than to read, write, slice, compare or grow
+it as above (`array_get_in_bounds` is an `array_get`, lowered so): `array_address`,
+`array_append_holes`, `array_append_raw`, `array_append_repeating`,
+`array_append_utf8`, `array_capacity`, `array_lend_range`,
+`array_of_slice`, `array_of_slice_take`, `array_return_range`,
+`array_rotate`, `array_store_slice`, `array_take` and `array_unshare`. One
 appended to a counted number of times that also keeps its header is still
 given room in the frame for the appends (`StackHeaders.Room`), its
 capacity theirs too, and appends there, inline. Kept on the heap, a slice
@@ -946,9 +958,18 @@ run time (a generic function compiled once, docs/06 §6.2) that is only
 counted, read, written in place and destroyed is its elements alone too
 (#765): a block made where the function starts, as large as its count of
 them by the stride their metadata gives, each element reached by that
-stride and copied, assigned and destroyed by its witnesses; lent, sliced
-or appended to, it is the runtime's array, as before, since the header
-those need is laid out by types known here. An
+stride and copied, assigned and destroyed by its witnesses. Lent, sliced,
+appended to or grown, it is laid out as one lent of elements
+known here is, in a block of the frame sized at run time: the header's
+48 bytes (its 40, or wasm32's 36, rounded up to the 16 an element is
+aligned to at most), then its room, of its own elements and, for one
+that grows, as many more as 128 bytes hold by their stride, computed
+where the function starts; one appended to a counted number of times
+keeps its count in that header. It is held, moved to the heap and grown
+there by the runtime's frame forms as one of elements known here is,
+the runtime reading the elements' size from the array's metadata.
+Compared there, it is handed to `==` through `Equatable`'s witness table,
+a callee not known, and stays the runtime's array. An
 inline block that nothing copies, kept in a slot destroyed uncounted, is
 its only reference all its life, in the frame or on the heap once it
 outgrew it, and never immortal: each write reaches its bytes with no test
@@ -2667,6 +2688,61 @@ algorithms are `rethrows(Failure)`: `rethrows(E)` throws what the closures
 do and E as well, read at each call, so they throw only where the sequence
 or a closure does; the lazy views' iterators throw their base's Failure.
 
+### Compile-time evaluation, as implemented
+
+Each `const` is computed, and each `comptime` block run, in the SIL
+interpreter while the program is compiled (SYNTAX.md §21;
+`compiler/src/SIL/SilGenConstants.sb`), by a generator of its own that
+lowers only what the evaluation can run, as it is needed:
+
+- A constant's initialiser is lowered into a function of no parameters
+  that stores its value, then everything that code refers to
+  (`function_ref`: the functions it calls, the closures it makes, the
+  witnesses of the conformances it makes existentials of, instances of
+  generic functions), and what those refer to, until nothing is missing
+  (`lowerDemanded`). Each function is gone through once (#861).
+- A method reached only through a vtable is lowered once the code lowered
+  both makes an object of its class or a subclass (`alloc_ref`) and calls
+  its slot (`class_method`), whichever comes second (#880). A class's
+  vtable is built when the class is first made, each slot naming its
+  method whether lowered yet or not: the interpreter can only dispatch on
+  an object some lowered code made, through a slot some lowered code
+  calls, so the method is lowered before the code that reaches it runs. A
+  class's deinit is lowered with its first `alloc_ref`. Until #880 every
+  method of every class lowering had met was lowered before the first
+  constant was computed (#512) — 11,000 functions of 388 classes in a
+  check of `compiler/` — and a vtable built for one constant was emptied
+  for the next, so a second constant dispatching on the same class failed
+  ("no method").
+- A constant read by code being lowered is computed first, unless it is
+  being computed: read where the initialiser reads it, that is a cycle
+  (S3221); read from code merely lowered alongside, it is read from its
+  global, or waits its turn (`deferred`).
+
+Within one `sable check` of a package, the targets and the tests are each a
+compilation of their own; a constant computed by one is taken by the others
+where nothing it depends on can differ (`SilGenConstantShare.sb`). Its value
+depends on the code its module can see: the files of its module and of every
+module that imports, transitively, with Sable.Core; the options they are
+parsed with (target, `#if` symbols, features), which decide every `#if` and
+`os()` (the attributes the package's generators answer to are left out:
+they decide only whether an attribute may be written); and the files
+elsewhere that extend a type of those modules (a conformance or a member the
+code may meet: a public extension member is seen without an import). The
+first compilation keeps each
+value a literal can say under that closure — the files' paths, texts and
+options — and a later one whose closure for the constant's module is the
+same, file for file and byte for byte, takes it as a library's interface
+gives a constant, without lowering anything for it. Where any of it differs
+— another `#if` symbol defined, a file changed, a test module extending a
+library type — it is computed again. So in a check of `compiler/` the
+binary's compilation takes 30 of the 40 constants the library target's
+computed, and computes again the 10 whose closure differs between the two
+programs; the tests' takes none, Sable.Testing extending Sable.Core's
+types. A constant that failed, or holds an
+object, is computed in each compilation. `sable check --timings` times the
+evaluation as `sil: constants`.
+
 ### 4.4 Exit criteria
 
 - [x] Stdlib is self-hosted Sable, no C# in the shipping library — every
@@ -3414,7 +3490,7 @@ and lets the plugin find a dynamic type by the name in its metadata.
 
 ```
 (String) greeting = "hello, world"
-([Int]) numbers = count = 3 { [0] = 10  [1] = 20  [2] = 30 }
+(Int[]) numbers = count = 3 { [0] = 10  [1] = 20  [2] = 30 }
 (Values.Shape) rect = Rect(width: 2, height: 3)
 (Int?) absent = none
 (any Values.Named) bird = Values.Bird { [value] = Values.Bird { legs = 2  [strong] = 1 } }
@@ -3512,7 +3588,7 @@ of a variable's type, the Sable name: lldb names a scalar by C (`Int` is
 `long long`, `Char` `char32_t`), an optional class is the class, and it names
 a function by its public symbol (`sable.Steps.triple`). The plugin names the
 rest as Sable writes them — a list, a union, an optional, a class, a closure
-by its type less its suffix (`[Int]$list` is `[Int]`), `SableString *` as
+by its type less its suffix (`Int[]$list` is `Int[]`), `SableString *` as
 `String` — and a function without the `sable.`, and its `b` allows it; an
 enum's enumeration is named as the enum in CodeView. lldb does not find
 `sable.debug.types` in a PDB (its `S_LDATA32` is there), so an existential

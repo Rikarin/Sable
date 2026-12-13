@@ -1,0 +1,228 @@
+module TransactionTests
+
+// DataTransaction (Sable.Data), against the TestDriver: commit and rollback,
+// one at a time, savepoints and what nests in them, and transactions let go
+// of while open. Run with
+//     tools/stdlib-coverage.sh Sable.Data
+
+import DataSupport
+import Sable.Data
+import Sable.Testing
+
+struct Failure: Error {
+    init() { }
+}
+
+@test
+fn aTransactionCommitsOrRollsBackOnce() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let first = try await connection.begin(TransactionOptions(isolation: .RepeatableRead, readOnly: true))
+    expect(first.isActive && connection.inTransaction && first.connection === connection)
+    expect(first.options.readOnly)
+    try await first.commit()
+    expect(!first.isActive && !connection.inTransaction)
+    expect(await expectThrows(DataError.self) { try await first.commit() }?.kind == .Closed)
+    expect(await expectThrows(DataError.self) { try await first.rollback() }?.kind == .Closed)
+    expect(await expectThrows(DataError.self) { try await first.savepoint("a") }?.kind == .Closed)
+
+    let second = try await connection.begin()
+    _ = try await connection.execute("DELETE FROM parts")
+    try await second.rollback()
+    expect(driver.log == ["connect", "begin repeatable read read only", "commit", "begin", "DELETE FROM parts", "rollback"])
+}
+
+@test
+fn oneTransactionAtATime() async throws {
+    let connection = try await connect(TestDriver())
+    let transaction = try await connection.begin()
+    let error = await expectThrows(DataError.self) { _ = try await connection.begin() }
+    expect(error?.kind == .Usage)
+    try await transaction.commit()
+    try await connection.begin().commit()
+}
+
+@test
+fn theClosureCommitsAsItReturnsAndRollsBackAsItThrows() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let made = try await connection.transaction(TransactionOptions(isolation: .Serializable)) { _ in 42 }
+    expect(made == 42)
+    let thrown = await expectThrows(Failure.self) {
+        try await connection.transaction { _ in
+            _ = try await connection.execute("INSERT INTO parts VALUES (1)")
+            throw Failure()
+        }
+    }
+
+    expect(thrown != none)
+    try await connection.transaction { transaction in try await transaction.rollback() }
+    try await connection.transaction { transaction in try await transaction.commit() }
+    expect(driver.log == [
+        "connect", "begin serializable", "commit", "begin", "INSERT INTO parts VALUES (1)", "rollback", "begin", "rollback",
+        "begin", "commit",
+    ])
+}
+
+@test
+fn aCommitThatFailsHasEndedTheTransaction() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    driver.breakConnections()
+    let error = await expectThrows(DataError.self) { try await transaction.commit() }
+    expect(error?.kind == .Connection && !transaction.isActive && connection.isBroken)
+}
+
+@test
+fn aRollbackThatFailsBreaksTheConnection() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let thrown = await expectThrows(Failure.self) {
+        try await connection.transaction { _ in
+            driver.breakConnections()
+            throw Failure()
+        }
+    }
+
+    expect(thrown != none && connection.isBroken && !connection.inTransaction)
+}
+
+@test
+fn aTransactionWaitsForTheRowsBeforeItEnds() async throws {
+    let driver = TestDriver()
+    driver.on("SELECT 1", columns: ["one"], rows: [[.Int(1)]])
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    let rows = try await connection.query("SELECT 1")
+    expect(await expectThrows(DataError.self) { try await transaction.rollback() }?.kind == .Usage)
+    expect(await expectThrows(DataError.self) { try await transaction.commit() }?.kind == .Usage)
+    expect(transaction.isActive)
+    try await rows.close()
+    try await transaction.commit()
+}
+
+@test
+fn savepointsAreMarkedReturnedToAndReleased() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    try await transaction.savepoint("a")
+    try await transaction.savepoint("b")
+    try await transaction.savepoint("c")
+    expect(transaction.savepoints == ["a", "b", "c"])
+    try await transaction.rollback(toSavepoint: "b")
+    expect(transaction.savepoints == ["a", "b"])
+    try await transaction.release(savepoint: "a")
+    expect(transaction.savepoints.isEmpty)
+    let unknown = await expectThrows(DataError.self) { try await transaction.release(savepoint: "a") }
+    expect(unknown?.kind == .Usage)
+    expect(await expectThrows(DataError.self) { try await transaction.rollback(toSavepoint: "z") }?.kind == .Usage)
+    try await transaction.commit()
+    expect(transaction.savepoints.isEmpty)
+    expect(driver.log == ["connect", "begin", "savepoint a", "savepoint b", "savepoint c", "rollback to b", "release a", "commit"])
+}
+
+@test(arguments: ["", "1a", "a b", "a;DROP TABLE parts", "é"])
+fn aSavepointsNameIsAnIdentifier(_ name: String) async throws {
+    let connection = try await connect(TestDriver())
+    let transaction = try await connection.begin()
+    let error = await expectThrows(DataError.self) { try await transaction.savepoint(name) }
+    expect(error?.kind == .Usage)
+    try await transaction.savepoint("ok_1")
+    try await transaction.savepoint("_x")
+}
+
+@test
+fn whatASavepointsClosureDidIsKeptOrUndone() async throws {
+    let driver = TestDriver()
+    driver.fail("INSERT INTO parts VALUES (2)", DataError(sqlState: .uniqueViolation, message: "duplicate key"))
+    let connection = try await connect(driver)
+    try await connection.transaction { transaction in
+        let one = try await transaction.withSavepoint { try await connection.execute("INSERT INTO parts VALUES (1)") }
+        expect(one == 0)
+        let two = await expectThrows(DataError.self) {
+            _ = try await transaction.withSavepoint { try await connection.execute("INSERT INTO parts VALUES (2)") }
+        }
+        expect(two?.kind == .Constraint)
+        let nested = try await transaction.withSavepoint {
+            try await transaction.withSavepoint { 3 }
+        }
+        expect(nested == 3 && transaction.savepoints.isEmpty)
+    }
+
+    expect(driver.log == [
+        "connect", "begin", "savepoint sp1", "INSERT INTO parts VALUES (1)", "release sp1", "savepoint sp2",
+        "INSERT INTO parts VALUES (2)", "rollback to sp2", "release sp2", "savepoint sp3", "savepoint sp4", "release sp4",
+        "release sp3", "commit",
+    ])
+}
+
+@test
+fn aSavepointsClosureMayEndItsSavepointOrTheTransaction() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    let kept = try await transaction.withSavepoint {
+        try await transaction.release(savepoint: "sp1")
+        return 1
+    }
+
+    expect(kept == 1)
+    let thrown = await expectThrows(Failure.self) {
+        _ = try await transaction.withSavepoint {
+            try await transaction.rollback()
+            throw Failure()
+        }
+    }
+
+    expect(thrown != none && !transaction.isActive)
+    let ended = await expectThrows(DataError.self) {
+        _ = try await transaction.withSavepoint {
+            throw Failure()
+        }
+    }
+
+    expect(ended?.kind == .Closed)
+    expect(driver.log == ["connect", "begin", "savepoint sp1", "release sp1", "savepoint sp2", "rollback"])
+}
+
+@test
+fn aSavepointThatCannotBeUndoneLeavesTheTransactionToRollBack() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    let transaction = try await connection.begin()
+    let thrown = await expectThrows(DataError.self) {
+        _ = try await transaction.withSavepoint {
+            driver.breakConnections()
+            _ = try await connection.execute("SELECT 1")
+        }
+    }
+
+    expect(thrown?.kind == .Connection && transaction.isActive && transaction.savepoints == ["sp1"])
+}
+
+@test
+fn aTransactionLetGoOfIsRolledBackBeforeTheNextStatement() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    var transaction: DataTransaction? = try await connection.begin()
+    _ = try await connection.execute("DELETE FROM parts")
+    transaction = none
+    expect(connection.inTransaction)
+    expect(try await connection.execute("SELECT 1") == 0)
+    expect(!connection.inTransaction)
+    try await connection.begin().commit()
+    expect(driver.log == ["connect", "begin", "DELETE FROM parts", "rollback", "SELECT 1", "begin", "commit"])
+}
+
+@test
+fn aTransactionLetGoOfOnALostConnectionBreaksIt() async throws {
+    let driver = TestDriver()
+    let connection = try await connect(driver)
+    var transaction: DataTransaction? = try await connection.begin()
+    transaction = none
+    driver.breakConnections()
+    let error = await expectThrows(DataError.self) { _ = try await connection.execute("SELECT 1") }
+    expect(error?.message == "the connection is broken")
+}

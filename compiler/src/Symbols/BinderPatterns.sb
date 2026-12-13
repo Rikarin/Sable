@@ -94,6 +94,10 @@ extension Binder {
         }
 
         if let binding = BindingPatternSyntax.cast(node) {
+            if comparingNames && binding.letOrVarKeyword == none && !binding.identifier.isMissing {
+                return bindExpressionPattern(binding, inputType)
+            }
+
             var mutable = declaringMutable
             if let keyword = binding.letOrVarKeyword {
                 mutable = keyword.kind == SableKind.VarKeyword.raw
@@ -175,6 +179,73 @@ extension Binder {
         return BoundErrorPattern(node)
     }
 
+    /// 'case crc32Kind': a bare name in a case is the value it names — a
+    /// constant, a static, a local — and matches what is equal to it, as
+    /// Swift's expression pattern does; 'let x' binds (SYNTAX.md §15, #890).
+    /// The value matched is held in a local of the pattern's own, which
+    /// the '==' reads.
+    fn bindExpressionPattern(_ binding: BindingPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
+        let node = binding.node
+        let name = binding.identifier.text
+
+        // A name that names nothing is a binding meant: said so, once, and
+        // declared, so the arm's body does not say it again.
+        let before = diagnosticBag.count
+        let value = bindNameAsValue(name, node)
+        if value is BoundError {
+            if diagnosticBag.count == before + 1 && diagnosticBag.items[before].code == .ERR_NameNotFound {
+                diagnosticBag.items[before] = SableDiagnostic.error(.ERR_NameNotFound, node.span, "no symbol named '\(name)' is in scope: a bare name in a case is compared with what it names; write 'let \(name)' to bind a new one").anchoredAt(diagnosticBag.anchor)
+            }
+
+            let local = LocalSymbol(name, containingSymbol, node, false)
+            local.typeResolver = { inputType }
+            declare(name, local)
+            return BoundErrorPattern(node, [BoundBindingPattern(node, inputType, local)])
+        }
+
+        if let type = value as? BoundTypeExpression {
+            error(.ERR_PatternTypeMismatch, node.span, "'\(name)' is the type '\(type.referencedType.toDisplayString())', not a value to compare with: test for it with 'is \(name)', or write 'let \(name)' to bind a new name")
+            return BoundErrorPattern(node)
+        }
+
+        return comparedPattern(node, inputType, value, binding.identifier)
+    }
+
+    /// The value matched, held in a local of the pattern's own, '==' to
+    /// 'value'.
+    fn comparedPattern(_ node: SyntaxNode, _ inputType: TypeSymbol, _ value: BoundExpression, _ token: SyntaxToken) -> BoundPattern {
+        let subject = LocalSymbol("$case", containingSymbol, node, false)
+        subject.typeResolver = { inputType }
+        let held = BoundBindingPattern(node, inputType, subject)
+        let compared = bindBinaryOperator(node, .Equal, BoundLocalAccess(node, subject), value, token, symbolOverride: "==")
+        if compared.hasError {
+            return BoundErrorPattern(node)
+        }
+
+        return BoundExpressionPattern(node, inputType, held, value, convert(compared, core.bool, node))
+    }
+
+    /// 'case Kinds.adler', 'case .zero': a static of a type, not a case of
+    /// it, compared as 'case adler' would be (#890). None where the name
+    /// is not a static property alone, which the case pattern reports.
+    fn staticComparedPattern(_ pattern: UnionCasePatternSyntax, _ owner: TypeSymbol, _ inputType: TypeSymbol) -> BoundPattern? {
+        guard pattern.argumentList == none, let named = owner as? NamedTypeSymbol else {
+            return none
+        }
+
+        let members = named.members(named: pattern.identifier.text)
+        if members.isEmpty || !members.allSatisfy({ ($0 as? FieldSymbol)?.isStatic ?? false }) {
+            return none
+        }
+
+        let value = bindMemberGroup(pattern.node, none, members, named)
+        if value.hasError {
+            return BoundErrorPattern(pattern.node)
+        }
+
+        return comparedPattern(pattern.node, inputType, value, pattern.identifier)
+    }
+
     fn bindLiteralPattern(_ pattern: LiteralPatternSyntax, _ inputType: TypeSymbol) -> BoundPattern {
         let token = pattern.token
         let kind = token.kind
@@ -244,6 +315,10 @@ extension Binder {
         var owner = inputType
         if let qualifier = pattern.qualifier {
             owner = sub(compilation.typeBinder.bindType(qualifier, containingSymbol, scope))
+        }
+
+        if let compared = staticComparedPattern(pattern, owner, inputType) {
+            return compared
         }
 
         // An optional is 'union { Some(T), None }' (SYNTAX.md §4), so its two
@@ -431,6 +506,11 @@ extension Binder {
             if let rest = RestPatternSyntax.cast(element.node) {
                 restIndex = i
                 if let identifier = rest.identifier {
+                    // In a case only 'let' binds (#890).
+                    if comparingNames && rest.letKeyword == none {
+                        error(.ERR_NameNotFound, identifier.span, "a case binds a name only with 'let': write '...let \(identifier.text)'")
+                    }
+
                     let restType = ArrayTypeSymbol(elementType, .Slice)
                     let local = LocalSymbol(identifier.text, containingSymbol, rest.node, false)
                     local.typeResolver = { restType }
@@ -604,6 +684,14 @@ extension Binder {
     /// as '.Some(let v)' would; the last case of a union after the others,
     /// as 'let v as T' would.
     fn bindArmPattern(_ pattern: PatternSyntax, _ subject: TypeSymbol, _ remaining: TypeSymbol) -> BoundPattern {
+        let saved = comparingNames
+        comparingNames = true
+        let result = bindArmPatternCore(pattern, subject, remaining)
+        comparingNames = saved
+        return result
+    }
+
+    fn bindArmPatternCore(_ pattern: PatternSyntax, _ subject: TypeSymbol, _ remaining: TypeSymbol) -> BoundPattern {
         // Only a single type is narrowed to: a binding of it reads it
         // straight out of the subject, where several left would be a union
         // of their own, which the subject would have to be converted to.
@@ -613,7 +701,8 @@ extension Binder {
             inner = parenthesized.pattern.node
         }
 
-        if BindingPatternSyntax.cast(inner) == none || remaining.equals(subject) || remaining.isError || remaining is StructuralUnionTypeSymbol {
+        // A bare name is compared, not bound (#890).
+        if BindingPatternSyntax.cast(inner)?.letOrVarKeyword == none || remaining.equals(subject) || remaining.isError || remaining is StructuralUnionTypeSymbol {
             return bindPattern(pattern, subject)
         }
 

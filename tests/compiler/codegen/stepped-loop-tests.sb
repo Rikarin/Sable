@@ -1,0 +1,255 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-step-under-its-sum-agrees-with-a-wrapping-one
+// Loops stepping sixteen bytes at a time under a test of the index plus a
+// constant against the count (#897) — 'i + 16 <= count', 'i + 15 < count',
+// 'i + k <= count' of a 'let k', 'i - 16 >= 0' counting down, and over a
+// string's bytes — find what the same loops written with wrapping
+// arithmetic find, for counts below one vector, at one, and a byte before
+// and after each multiple of sixteen.
+module Test
+
+@inline(never)
+fn upTo(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var i = 0
+    while i + 16 <= bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i += 16
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn upToWrapping(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var i = 0
+    while i &+ 16 <= bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i = i &+ 16
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn below(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var i = 0
+    while i + 15 < bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i += 16
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn byConstant(_ bytes: U8[:]) -> U64 {
+    let k = 16
+    var total: U64 = 0
+    var i = 0
+    while i + k <= bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i += k
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn down(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var i = bytes.count
+    while i - 16 >= 0 {
+        i -= 16
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn downWrapping(_ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var i = bytes.count
+    while i &- 16 >= 0 {
+        i = i &- 16
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn text(_ text: String) -> U64 {
+    let bytes = text.utf8Slice()
+    var total: U64 = 0
+    var i = 0
+    while i + 16 <= bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i += 16
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@inline(never)
+fn textWrapping(_ text: String) -> U64 {
+    let bytes = text.utf8Slice()
+    var total: U64 = 0
+    var i = 0
+    while i &+ 16 <= bytes.count {
+        total = total &* 31 &+ SIMD<U8, 16>.load(from: bytes, at: i).lanesEqual(SIMD(repeating: 0x2C)).bits
+        i = i &+ 16
+    }
+
+    return total &* 31 &+ U64(i)
+}
+
+@main
+fn main() {
+    var all: U8[>..] = []
+    for x in 0..<50 {
+        all.append(x % 3 == 0 || x % 7 == 0 ? 0x2C : 0x61)
+    }
+
+    for n in [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 50] {
+        let bytes = all.slice(from: 50 - n, to: 50)
+        let wrapping = upToWrapping(bytes)
+        var head = ""
+        for x in 0..<n {
+            head += x % 3 == 0 || x % 5 == 0 ? "," : "é"
+        }
+
+        print("\(n) \(wrapping) \(upTo(bytes) == wrapping) \(below(bytes) == wrapping) \(byConstant(bytes) == wrapping) \(down(bytes) == downWrapping(bytes)) \(text(head) == textWrapping(head))")
+    }
+}
+//=== a-step-under-its-sum-checks-nothing
+//@ source: a-step-under-its-sum-agrees-with-a-wrapping-one
+//@ run: dump ir -O --after-llvm --function Test.upTo
+//@ view: grep -c @sable_trap_at|@llvm.sadd|@llvm.ssub
+//@ agree:
+// 'i + 16 <= bytes.count' with 'i += 16': the index is at most the count, so
+// neither the test's sum nor the step can overflow, and the test is each
+// load's check. No branch to a trap is left.
+//=== a-step-under-a-strict-test-checks-no-overflow
+//@ source: a-step-under-its-sum-agrees-with-a-wrapping-one
+//@ run: dump ir -O --after-llvm --function Test.below
+//@ view: grep -c @sable_trap_at|@llvm.sadd|@llvm.ssub
+//@ agree:
+// 'i + 15 < bytes.count' with 'i += 16': the step is one more than the
+// test's sum, which the count still bounds, and neither overflows. The one
+// trap left is the load's check, 'i > count - 16', which LLVM does not
+// derive from 'i + 15 < count' as it does from 'i + 16 <= count'.
+//=== a-step-of-a-let-checks-nothing
+//@ source: a-step-under-its-sum-agrees-with-a-wrapping-one
+//@ run: dump ir -O --after-llvm --function Test.byConstant
+//@ view: grep -c @sable_trap_at|@llvm.sadd|@llvm.ssub
+//@ agree:
+// 'i + k <= bytes.count' with 'i += k' of a 'let k = 16'.
+//=== a-step-down-checks-nothing
+//@ source: a-step-under-its-sum-agrees-with-a-wrapping-one
+//@ run: dump ir -O --after-llvm --function Test.down
+//@ view: grep -c @sable_trap_at|@llvm.sadd|@llvm.ssub
+//@ agree:
+// 'i - 16 >= 0' with 'i -= 16' from the count: the index is never negative.
+//=== a-step-over-a-strings-bytes-checks-nothing
+//@ source: a-step-under-its-sum-agrees-with-a-wrapping-one
+//@ run: dump ir -O --after-llvm --function Test.text
+//@ view: grep -c @sable_trap_at|@llvm.sadd|@llvm.ssub|@sable_retain|@sable_release
+//@ agree:
+// The same over a string's own bytes (String.utf8Slice).
+//=== a-step-under-a-bound-that-is-no-count-keeps-its-checks
+//@ run: dump ir -O --after-llvm --function Test.steps
+//@ view: grep -c @llvm.sadd
+//@ agree:
+// Under 'i + 16 <= n' of any 'n', which may be Int.max, the sum can
+// overflow; and from any start, so can the first: both keep their check.
+module Test
+
+@inline(never)
+fn steps(_ n: Int, _ start: Int, _ bytes: U8[:]) -> Int {
+    var count = 0
+    var i = 0
+    while i + 16 <= n {
+        count += 1
+        i += 16
+    }
+
+    var j = start
+    while j + 16 <= bytes.count {
+        count += 1
+        j += 16
+    }
+
+    return count
+}
+
+@main
+fn main() {
+    let bytes = U8[>..](repeating: 1, count: 40)
+    for n in [0, 3, 40] {
+        print(steps(n, n - 8, bytes.slice(from: 0, to: n)))
+    }
+}
+//=== a-step-under-a-bound-that-is-no-count-overflows
+// Under 'i + 16 <= n' with 'n' Int.max, the index reaches Int.max - 8, and
+// the next sum overflows, and traps.
+module Test
+
+@inline(never)
+fn upTo(_ n: Int) -> Int {
+    var count = 0
+    var i = n - 40
+    while i + 16 <= n {
+        count += 1
+        i += 16
+    }
+
+    return count
+}
+
+@main
+fn main() {
+    print(upTo(100))
+    print(upTo(.max))
+}
+//=== a-step-from-below-zero-checks-its-load
+// An index that starts below zero passes the test of its sum, and the load
+// at it is checked, and traps; one that never loads counts its steps.
+module Test
+
+@inline(never)
+fn steps(_ start: Int, _ bytes: U8[:]) -> Int {
+    var count = 0
+    var j = start
+    while j + 16 <= bytes.count {
+        count += 1
+        j += 16
+    }
+
+    return count
+}
+
+@inline(never)
+fn loads(_ start: Int, _ bytes: U8[:]) -> U64 {
+    var total: U64 = 0
+    var j = start
+    while j + 16 <= bytes.count {
+        total = total &+ SIMD<U8, 16>.load(from: bytes, at: j).lanesEqual(SIMD(repeating: 0x2C)).bits
+        j += 16
+    }
+
+    return total
+}
+
+@main
+fn main() {
+    let bytes = U8[>..](repeating: 0x2C, count: 40)
+    print(steps(-40, bytes.slice(from: 0, to: 3)))
+    print(loads(0, bytes.slice(from: 0, to: 40)))
+    print(loads(-8, bytes.slice(from: 0, to: 40)))
+}

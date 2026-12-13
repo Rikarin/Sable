@@ -133,7 +133,7 @@ Skipped are what the library has not: GCM's tags of fewer than 12 bytes, key
 wrap by the inverse cipher, CFB1 and OFB, counters that are not a sequence, and
 what is not of whole bytes. Every vector is sealed and opened into another
 array and in place, and what does not open must leave nothing but zeros. With
-`SABLE_CRYPTO_PORTABLE=1` the same is asked of the portable code.
+`SABLE_PORTABLE=1` the same is asked of the portable code.
 
 ## publickey: Wycheproof
 

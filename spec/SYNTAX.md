@@ -62,6 +62,19 @@ Re-export:
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+A program's entry file may hold statements at its top level, among its
+declarations: they are, in order, the program's `main`, and the file may
+leave out its module declaration, which is then `module Main` (docs/01 §1.7).
+Its top-level `let` and `var` bindings are locals of that `main`; one with a
+modifier (`private let`) is a global of the module.
+
+```sable
+let names = ["world", "Sable"]
+for name in names {
+    print("hello, \(name)")
+}
+```
+
 ---
 
 ## 2. Declarations and visibility
@@ -164,6 +177,16 @@ Never                  // the empty type; a function returning Never does not re
 The literal `none` is sugar for `Optional.None` and is only valid where an
 optional is expected. `Optional<T>` is a `@frozen union { Some(T), None }`, so
 `.Some(x)` and `.None` are also spellable; `none` is the idiomatic form.
+
+A value converts implicitly to an optional of its type, and an optional to an
+optional of it at any depth, wrapped as many times as it takes, as Swift's
+does: given an `inner: Int?`, `let d: Int??? = inner` is `.Some(.Some(inner))`,
+so an `inner` that is `none` makes `.Some(.Some(none))`, which holds a value.
+The literal `none` takes the type it is written for and is never wrapped:
+`let d: Int??? = none` is the outermost none. Assignment, arguments, returns
+and `==`/`!=` convert alike, so `d == inner` compares the two by what they
+hold, with `inner` wrapped to `d`'s depth first. An optional never converts
+to a shallower one: that takes unwrapping.
 
 ### Type syntax
 
@@ -1239,13 +1262,17 @@ What `modify` returns is a reference that writes, rooted in `self`
 to the receiver until its last use, as a mutating member's does, so what is
 evaluated while it is held must not reach the receiver. A compound
 assignment evaluates its right side before the access begins
-(`counts[w, default: 0] += counts.count` is fine); a call's other arguments,
-and the indices of the place outside the `modify`, are evaluated after, so
-where they could reach the receiver — they name it, or it is `self`, an
-object's or a global's and they do more than read a local — the value is
-read out by `get` and stored back by `set` instead. `modify` is a word only
-in a subscript's accessors; a property, a protocol's subscript and a static
-one have none (S3669).
+(`counts[w, default: 0] += counts.count` is fine); so does a mutating call
+(`groups[key(x), default: []].append(f(x))`), which evaluates, in the order
+they are written, an object the place is in, the indices along it and its
+own arguments, and then begins the access, as an `inout` argument's begins
+once the call's other arguments are evaluated. Only an argument passed by
+reference, or a closure, which runs inside the call, is not evaluated
+ahead: where one could reach the receiver — it names it, or it is `self`,
+an object's or a global's and the argument does more than read a local —
+the value is read out by `get` and stored back by `set` instead. `modify`
+is a word only in a subscript's accessors; a property, a protocol's
+subscript and a static one have none (S3669).
 
 A `modify` may yield instead of returning: `yield &value` hands the caller
 the place to change, and the code after it runs once the caller is done.
@@ -1278,9 +1305,10 @@ read first: only literals, locals and parameters, and its calls only where
 the receiver is a local or an `inout` parameter, which they cannot reach. A
 mutating member whose value is not used goes through it as well
 (`d[k]!.append(x)`, `d[k]?.append(x)`, `d[k]!.items.removeAll()`), the
-value changed where the `modify` keeps it: its arguments, read first, call
-nothing and read only literals, locals, parameters and their stored fields
-(`append(-i)`), and it neither throws nor waits; one the program declares,
+value changed where the `modify` keeps it: its arguments are evaluated after
+the indices and before the access begins (`d[key(x)]!.append(f(x))`), but
+for a closure, which would run inside it, and what throws or waits, and the
+call neither throws nor waits; one the program declares,
 rather than the standard library's builtin, only where the receiver is a
 local or an `inout` parameter. Anything else, and an `inout` argument, reads
 with `get` and stores with `set`. A call through it is a call given a
@@ -1304,7 +1332,13 @@ Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 
 A compound assignment evaluates what its target is made of once, before the
 right side: `xs[next()] += f()` calls `next` once, then reads the element,
-calls `f`, and stores where it read.
+calls `f`, and stores where it read. A target that is part of a place with
+accessors — a computed property, a subscript's `get` and `set`, a property
+an existential requires — is changed where that place is opened, once,
+after the right side, as an `inout` argument's access begins:
+`p.box.label += f()` calls `f`, then `box`'s getter, then its setter with
+the changed value. A whole one is the same: `p.count += f()` calls `f`, then
+the getter, then the setter.
 
 `_ = f()` drops what `f` gives: the value is made and destroyed, and the
 expression gives nothing. It is how the result of a function that is not
@@ -1432,10 +1466,37 @@ case let s as String           // type test with binding
 case is Drawable               // type test
 case .Some(.Ok(let v))         // nested
 case let v?                    // an optional holding a value: .Some(let v)
-case [first, _, last]          // array pattern, fixed length
+case [let first, _, let last]  // array pattern, fixed length
 case [let head, ...let tail]   // array pattern with rest
 case "a" | "b" | "c"           // string alternatives
+case crc32Kind                 // a value in scope, compared with '=='
+case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+### Names in a case
+
+In a case's pattern (a `match` arm, `if case`, `guard case`, `while case`,
+a `catch`), only `let` and `var` bind a new name: `case let x`, `.Some(let
+v)`, `...let tail`. A bare name is an expression: the constant, static,
+local or parameter it names in scope, and the case matches a value `==` to
+it, as Swift's expression pattern does.
+
+```sable
+let crc32Kind = 1
+let crc64Kind = 2
+match kind {
+    case crc32Kind => "32"         // kind == crc32Kind
+    case crc64Kind => "64"
+    case let other => "\(other)"   // binds
+}
+```
+
+A bare name that names nothing in scope is an error ("no symbol named 'x' is
+in scope"), not a new binding; one that names a type is an error too (test it
+with `is T`). The value's type needs an `==` with the subject's. A record
+pattern's `{ name }` still binds its field, which it names. Outside a case —
+`let (a, b) = pair`, `for (key, value) in d`, `if let (a, _) = e` — a pattern
+only takes a value apart, and its bare names bind.
 
 ### `=>` in a `where` clause
 
@@ -1564,6 +1625,16 @@ expression position when `.self` follows it, so `xs[0]` stays an index and
 `p?.x` stays an optional chain — or, for a dictionary type and a growable
 array's, when it is called: `[String: Int]()`, `Int[>..]()` and
 `Int[>..<]()` call the type's `init()`, an empty one.
+
+A static member is reached on a compound type as on a name, as Swift has
+it: `Int?.zero()`, `Int[>..].make()`, `Int[:].describe()`, `Int[].make()`,
+`[String: Int].empty`, `(Int, String).arity`, and so through the type
+written out, `Optional<Int>.zero()`. Where the type could be read as a
+value, what its parts name decides: `Int?.zero()` is the optional's static
+member because `Int` is a type, and `p?.x` an optional chain because `p`
+is a value; `[K: V]`, `(A, B)` and `T[]` are a type only where every part
+names one. `Int[>..]`, `Int[:]`, `Int[..]` and an `Int?` closing a bracket
+or before a comma are only ever types.
 
 The type of `T.self` is the metatype `T.Type` (written after a type's name,
 unless the type has a nested type called `Type`). Its one value is the type,

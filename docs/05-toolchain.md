@@ -47,6 +47,15 @@ sable help <command>               a command's arguments, as <command> --help
 sable <name> [args...]             a package's command: runs sable-<name> (below)
 ```
 
+**A program's entry file.** `sable run file.sb` and `sable build file.sb`
+take one file as the program's entry file; in a package it is `src/main.sb`,
+or an `.executable`'s `path:`. The entry file may start with statements
+rather than a `main` (docs/01 §1.7, #845): its top-level statements, in
+order, are the program's `main`, and with no `module` line it is in the
+module `Main`. A file holding only `print("hello")` is a program `sable run`
+runs. Statements at the top level of any other file, or of a library, are
+refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
+
 Every command also takes, before or after its name: `-q` (no status lines),
 `-v` (also the commands run), `--color auto|always|never` (`auto` honours
 `NO_COLOR`), `--message-format human|json` (json: each diagnostic as one
@@ -1003,7 +1012,10 @@ A single file's optimised build whose link optimises the whole program
 (#742): one a megabyte of IR, from two to sixteen, so that the parts are
 the same on every machine, as many compiled at once as `-j` says (one a
 processor by default), and the link, which merges them before it
-optimises, generates its code in as many partitions. An internal symbol
+optimises, generates its code in as many partitions. The functions are
+dealt to the parts in the order of their names, each part the next run of
+them, so that an edit elsewhere moves no function to another part but
+those at a cut it shifts, nor what that function's part inlines (#804). An internal symbol
 another part uses is hidden in the parts and internal again after the
 link; a function always inlined, or a constant of literal data, is copied
 into each part that uses it, and another part's function small enough to
@@ -1201,6 +1213,18 @@ on). The packages are the release pocket's, which is never changed, from
 `$SABLE_SYSROOT_MIRROR` (a URL or a directory laid out as the archive is,
 `pool/main/…`). Linking needs lld (`-fuse-ld=lld`), which LLVM's releases
 carry; on Windows the runtime's archive is made by LLVM's `llvm-ar`.
+
+A library's archive is made by `$AR` when it is set, else by the C
+compiler's own `llvm-ar` (`clang -print-prog-name=llvm-ar`). Without one,
+the system's `ar` makes it only for the host's own object format: for
+WebAssembly, and for any other system's objects from macOS (Apple's `ar`
+reads Mach-O alone), an `llvm-ar` is looked for beside the C compiler, on
+`PATH`, in Homebrew's LLVM (`/opt/homebrew/opt/llvm/bin`,
+`/usr/local/opt/llvm/bin`) and in wasi-sdk's `bin` (`$WASI_SDK_PATH`,
+`/opt/wasi-sdk`). A package's build that finds none stops before compiling
+its units, saying so; a file's build says so where it archives, after the
+runtime is compiled, so that a C library missing too is said first
+(`NativeBuild.archiverProgram`, #844).
 
 How a sysroot is made (`compiler/src/Driver/Sysroots.sb`), which every
 provided target follows:
@@ -2548,8 +2572,8 @@ that the library's files — Sable.Core and the modules imported, for that
 target and profile — bind and lower without a word: the build that finds or
 writes it (and `sable cache warm`) records them in
 `$SABLE_HOME/cache/library-checked/<compiler identity>/`
-(`Library.MarkChecked`), as a build that checked the library whole does
-(`LibraryCheck.Passed`). A fresh process then checks none of it again for a
+(`Library.MarkChecked`), as a build or a `sable check` that checked the
+library whole with nothing to say does (`LibraryCheck.Passed`). A fresh process then checks none of it again for a
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
@@ -2975,6 +2999,10 @@ the declarations but cannot read, write or run anything.
   §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
+- `sable check` and `sable lint` take `--target <triple>`: the code is
+  checked as it is compiled for that target, its `#if os(...)` and
+  `#if arch(...)` branches and the library's for it, so code only another
+  platform compiles (a `wasm32-browser` program) is linted too.
 - The lints are built into the compiler. Third-party lints, as packages
   implementing a `Lint` protocol against the `SemanticModel` API, are not
   offered: the .NET plugins the C# compiler loaded went with it (#496).

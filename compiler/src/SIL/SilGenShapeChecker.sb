@@ -192,14 +192,15 @@ final class ShapeChecker {
 
         if let property = place as? BoundFieldAccess {
             let field = property.field
-            if !field.isStatic && field.isComputed && field.builtin == none, let setter = generator.setterOf(field) {
+            if field.isComputed && field.builtin == none, let setter = generator.setterOf(field) {
+                // A static one, 'T.count', is the type's: no value holds it.
                 let of = property.receiver
-                var heldObject = false
-                if let receiver = of {
-                    heldObject = ShapeChecker.isObject(receiver.type)
+                var held = field.isStatic
+                if let receiver = of, !field.isStatic {
+                    held = ShapeChecker.isObject(receiver.type)
                 }
 
-                return (heldObject || isPlace(of)) && propertyAllowed(property)
+                return (held || isPlace(of)) && propertyAllowed(property)
                     && callAllowed(BoundCall(property.syntax, of, setter, [standing(property)], type: core.void))
             }
 
@@ -339,6 +340,36 @@ final class ShapeChecker {
         return none
     }
 
+    /// A struct, a union or a tuple made of the function's opaque types,
+    /// laid out at run time ('Box<T>', '(T, Int)'): written out by its
+    /// metadata, as a value of one of them is (FunctionLowering.hole).
+    fn isHeldValue(_ type: TypeSymbol) -> Bool {
+        let seen = v(type)
+        if !mentions(seen) || isOwn(seen) || !SilGen.isHeld(seen, own) || seen is MetatypeTypeSymbol {
+            return false
+        }
+
+        if let named = seen as? NamedTypeSymbol {
+            return named.typeKind == .Struct || named.typeKind == .Union || named.typeKind == .Enum
+        }
+
+        return seen is TupleTypeSymbol
+    }
+
+    /// 'value as? Next<T>' of a struct with closures of the function's
+    /// opaque types: an optional of one, held nowhere but where it is
+    /// unwrapped (a local of it is not simple), its closures converted to
+    /// the generic convention as it is cast (FunctionLowering.opaqueDowncast,
+    /// #883).
+    fn isClosuresCast(_ expression: BoundExpression) -> Bool {
+        guard let conversion = expression as? BoundConversion, conversion.conversionKind == .Explicit, let optional = conversion.type as? OptionalTypeSymbol else {
+            return false
+        }
+
+        let target = v(optional.underlyingType)
+        return SilGen.holdsClosures(target) && SilGen.isHeld(target, own) && (isOpenedCast(conversion) || isHeldCast(conversion))
+    }
+
     fn mentionsBinding(_ local: LocalSymbol, _ inClosure: Bool) -> Bool => mentions(local.type) && (inClosure || !simple(local.type))
 
     fn allowsHere(_ node: BoundNode, _ givenInClosure: Bool) -> Bool {
@@ -381,7 +412,7 @@ final class ShapeChecker {
             return !inClosure
         }
 
-        if let expression = node as? BoundExpression, mentions(expression.type), inClosure || !simple(expression.type) || !produces(expression) {
+        if let expression = node as? BoundExpression, mentions(expression.type), inClosure || !simple(expression.type) && !isClosuresCast(expression) || !produces(expression) {
             return false
         }
 
@@ -420,6 +451,9 @@ final class ShapeChecker {
                 return false
             }
 
+            // A struct with closures of them, which the existential holds
+            // in their types' convention, has them converted as it is
+            // taken out (#894), as 'as?' does (#883).
             if mentions(tested.testedType) && (inClosure || !openedExistential || !SilGen.isHeld(v(tested.testedType), own)) {
                 return false
             }
@@ -599,7 +633,7 @@ final class ShapeChecker {
         }
 
         if let conversion = expression as? BoundConversion {
-            return ShapeChecker.isNone(conversion.operand)
+            return !conversion.wrapsAnOptional && ShapeChecker.isNone(conversion.operand)
         }
 
         return false
@@ -720,7 +754,7 @@ final class ShapeChecker {
 
                     // 'lowerBound as! C.Index': the value, when its metadata is
                     // the other's.
-                    return isOpaqueCast(conversion) || isOpenedCast(conversion) || isHeldCast(conversion)
+                    return isOpaqueCast(conversion) || isOpenedCast(conversion) || isHeldCast(conversion) || isKnownToOpaqueCast(conversion)
                 default:
                     return false
             }
@@ -910,7 +944,7 @@ final class ShapeChecker {
         // '"\(self)"'): a describer would call it back. One made of them, an
         // array or an optional, is written by code made for each type.
         if let interpolated = parent as? BoundInterpolatedString {
-            guard let at = interpolated.parts.firstIndex(where: { $0 === child }), isOwn(child.type) || child.type is MetatypeTypeSymbol else {
+            guard let at = interpolated.parts.firstIndex(where: { $0 === child }), isOwn(child.type) || child.type is MetatypeTypeSymbol || isHeldValue(child.type) else {
                 return false
             }
 

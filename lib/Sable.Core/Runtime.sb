@@ -170,14 +170,6 @@ public struct Runtime {
     @builtin
     public static fn share<T>(_ value: T)
 
-    /// Each object the value holds made immortal, as an '@immortal' global's
-    /// are: never counted again, never freed, and no leak. For a value kept
-    /// for the rest of the program and copied out often, made after the
-    /// program starts (Locale.of's, #645). The compiler makes a call of it
-    /// the builtin 'make_immortal'; the body is for one that does not know
-    /// it, to which the value stays counted.
-    package static fn makeImmortal<T>(_ value: T) { }
-
     // ---- Locks ------------------------------------------------------------
     // The system's mutex and condition variable, by handle, for
     // Sable.Concurrency's Mutex, RwLock, Condition, Semaphore, Barrier and
@@ -1041,11 +1033,6 @@ public struct Runtime {
     // and ordering by the UTF-8 bytes, and joining, in one call rather than
     // a call per scalar or a copy per part.
 
-    /// The text's UTF-8 bytes hashed under a key (folded multiplies): what a
-    /// Hasher folds a string in with.
-    @builtin("string_hash")
-    public static fn hashString(text: String, key: Int) -> Int
-
     /// The seed every Hasher starts from: random for each run of the
     /// program, unless SABLE_DETERMINISTIC_HASHING=1 fixes it.
     @builtin("hash_seed")
@@ -1058,19 +1045,47 @@ public struct Runtime {
 
     /// Where the part next occurs in the text at or after the scalar
     /// position: its scalar index, or -1. Natively a vectorised byte search.
+    // The runtime's (#871): the scalar position's byte offset is found from
+    // the nearest of the places the string was last read at (strings.c's
+    // offset_of, a cache Sable has no call for), and the search is the
+    // range search's (below).
     @builtin("string_find")
     public static fn findString(text: String, part: String, from: Int) -> Int
 
-    /// Where the part next occurs in the text at or after the UTF-8 offset:
-    /// its UTF-8 offset, or -1. Natively a vectorised byte search, with no
-    /// scalars counted.
-    @builtin("string_utf8_find")
-    public static fn findUtf8(text: String, part: String, from: Int) -> Int
+    /// Where the part next occurs in the text at or after the UTF-8 offset
+    /// (from 0 when it is negative): its UTF-8 offset, or -1. The range
+    /// search (below) over the rest of the text, with no scalars counted.
+    ///
+    /// ```sable
+    /// assert(Runtime.findUtf8(text: "naïve naïve", part: "ïv", from: 3) == 9)
+    /// assert(Runtime.findUtf8(text: "abc", part: "", from: -2) == 0)
+    /// assert(Runtime.findUtf8(text: "abc", part: "c", from: 4) == -1)
+    /// ```
+    public static fn findUtf8(text: String, part: String, from: Int) -> Int {
+        let start = from < 0 ? 0 : from
+        if start > text.utf8Count {
+            return -1
+        }
+
+        return Runtime.findUtf8(text, start, text.utf8Count, part, 0, part.utf8Count)
+    }
 
     /// Where the last occurrence of the part that ends at or before the
     /// UTF-8 offset starts: its UTF-8 offset, or -1.
-    @builtin("string_utf8_find_last")
-    public static fn findLastUtf8(text: String, part: String, before: Int) -> Int
+    ///
+    /// ```sable
+    /// assert(Runtime.findLastUtf8(text: "abcabc", part: "bc", before: 6) == 4)
+    /// assert(Runtime.findLastUtf8(text: "abcabc", part: "bc", before: 5) == 1)
+    /// assert(Runtime.findLastUtf8(text: "abc", part: "", before: 9) == 3)
+    /// ```
+    public static fn findLastUtf8(text: String, part: String, before: Int) -> Int {
+        let to = before > text.utf8Count ? text.utf8Count : before
+        if to < part.utf8Count {
+            return -1
+        }
+
+        return Runtime.findLastUtf8(text, 0, to, part, 0, part.utf8Count)
+    }
 
     /// Where the first ill-formed UTF-8 sequence in the bytes starts, or -1
     /// when they are all well-formed: no overlong forms, no surrogates,
@@ -1199,6 +1214,11 @@ public struct Runtime {
 
     /// Where the part's range of bytes first occurs inside the text's: its
     /// UTF-8 offset in the text, or -1.
+    // The runtime's find_bytes, sixteen candidate starts a step (#871):
+    // Sable reads a string's bytes only through checked loads (utf8Word),
+    // four checks a step that LLVM does not fold, where C's loads have
+    // none. A load of a string's bytes with no check is a builtin the
+    // pinned release, which builds compiler/ against this library, lacks.
     @builtin("string_utf8_find_range")
     public static fn findUtf8(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int
 
@@ -1206,18 +1226,64 @@ public struct Runtime {
     /// ranges of ASCII bytes, each two characters, its least and its
     /// greatest: its UTF-8 offset in the text, or -1. Natively, up to four
     /// are looked for sixteen bytes at a time.
+    // The runtime's, for the reason the range search above is.
     @builtin("string_utf8_find_any")
     public static fn findAnyUtf8(_ text: String, _ from: Int, _ to: Int, _ ranges: String) -> Int
 
     /// Where the part's range of bytes last occurs inside the text's: its
-    /// UTF-8 offset in the text, or -1.
-    @builtin("string_utf8_find_last_range")
-    public static fn findLastUtf8(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int
+    /// UTF-8 offset in the text, or -1. Eight candidate starts a step from
+    /// the end, tested at once for the part's first byte (one load, and a
+    /// word's "has a zero byte" test); only a start that may have it is
+    /// compared whole.
+    ///
+    /// ```sable
+    /// assert(Runtime.findLastUtf8("xabxab", 0, 5, "ab", 0, 2) == 1)
+    /// assert(Runtime.findLastUtf8("xabxab", 2, 6, "", 0, 0) == 6)
+    /// ```
+    public static fn findLastUtf8(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int {
+        let size = partTo &- partFrom
+        if size > to &- from {
+            return -1
+        }
 
-    /// The range of bytes hashed under a key as a string of just those
-    /// bytes is: a Substring hashes as its String.
-    @builtin("string_hash_range")
-    public static fn hashString(_ text: String, _ from: Int, _ to: Int, key: Int) -> Int
+        if size == 0 {
+            return to
+        }
+
+        let first = part.utf8Byte(partFrom)
+        let ones: U64 = 0x0101_0101_0101_0101
+        let wanted = U64(first) &* ones
+        // The last candidate start; the word ends with it.
+        var at = to &- size
+        while at &- 7 >= from {
+            // A lane is zero where its byte is the first byte; a lane is
+            // marked where it is zero, and may be where a lower one is (the
+            // borrow), which the comparison then rules out.
+            let word = text.utf8Word(at &- 7) ^ wanted
+            var marked = (word &- ones) & ~word & (ones << 7)
+            while marked != 0 {
+                let lane = 63 &- marked.leadingZeroCount
+                let start = at &- 7 &+ (lane >> 3)
+                if Runtime.compareStrings(text, start, start &+ size, part, partFrom, partTo) == 0 {
+                    return start
+                }
+
+                marked = marked ^ (U64(1) << U64(lane))
+            }
+
+            at = at &- 8
+        }
+
+        while at >= from {
+            if text.utf8Byte(at) == first && Runtime.compareStrings(text, at, at &+ size, part, partFrom, partTo) == 0 {
+                return at
+            }
+
+            at = at &- 1
+        }
+
+        return -1
+    }
 
     // ---- The fallible calls, raw -----------------------------------------
 

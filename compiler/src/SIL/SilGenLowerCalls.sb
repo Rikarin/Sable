@@ -27,6 +27,21 @@ extension FunctionLowering {
     // -------------------------------------------------------------------
 
     fn call(_ given: BoundCall) -> SilValue? {
+        // A mutating call on part of what a subscript's 'modify' gives:
+        // what is evaluated for it first, so the access begins after (#860).
+        var heldNodes: BoundExpression[>..] = []
+        if !evaluateBeforeModify(given, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        if heldNodes.isEmpty {
+            return callHere(given)
+        }
+
+        return endEvaluated(heldNodes, callHere(given))
+    }
+
+    fn callHere(_ given: BoundCall) -> SilValue? {
         var call = given
         locate(call.syntax)
 
@@ -74,21 +89,6 @@ extension FunctionLowering {
 
         if SilGen.isCompilerWritten(callee) && callee.name == "compileError" && callee.containingSymbol is ModuleSymbol {
             return self.compileError(call)
-        }
-
-        // 'Runtime.makeImmortal(value)': each object the value holds made
-        // immortal, as an '@immortal' global's are (#645). Not a '@builtin'
-        // but a function with a body, which a compiler that does not know
-        // the builtin compiles as one that does nothing; nor is it one in
-        // generic code, where the value's layout is not known.
-        if callee.name == "makeImmortal" && call.arguments.count == 1 && FunctionLowering.isNamed(SilGen.owner(callee)?.originalDefinition, "Runtime", inModule: "Sable.Core"), let type = lowerType(FunctionLowering.unconverted(call.arguments[0]).type), !(type is OpaqueType) {
-            guard let value = expression(FunctionLowering.unconverted(call.arguments[0])) else {
-                return none
-            }
-
-            _ = emit(BuiltinInst("make_immortal", .unit, [value]))
-            destroy(value)
-            return UnitValue.instance
         }
 
         if SilGen.isCompilerWritten(callee) {
@@ -207,6 +207,11 @@ extension FunctionLowering {
             // 'arena.alloc(value)'.
             if let declared = owner, declared.equals(core.regionType) {
                 return regionAlloc(call)
+            }
+
+            // 'text.utf8Slice()': the string's bytes as a slice (String.sb).
+            if let declared = owner, declared.equals(core.string), callee.name == "utf8Slice" {
+                return utf8Slice(call)
             }
 
             // A type's metadata, and its value witnesses (SilGen.Metadata.cs).
@@ -397,7 +402,7 @@ extension FunctionLowering {
         let throughSlot = SilGen.isGeneric(callee) && !callee.opaqueTypeParameters.isEmpty && SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess)
             && generator.isDynamic(callee)
         if throughSlot && generator.overridableGeneric(callee) == none {
-            failed = true
+            failQuietly(call.syntax, "the call '\(FunctionLowering.describe(call.syntax))', to \(FunctionLowering.named(callee)) compiled once")
             return none
         }
 
@@ -406,7 +411,7 @@ extension FunctionLowering {
             genericShape = shape
             unspecialised = true
             guard let generic = generator.unspecialisedInstance(callee, shape, call.syntax) else {
-                failed = true
+                failQuietly(call.syntax, "the call '\(FunctionLowering.describe(call.syntax))', to \(FunctionLowering.named(callee)) compiled once")
                 return none
             }
 
@@ -426,7 +431,7 @@ extension FunctionLowering {
             return missing(call, "'\(callee.name)' with a type parameter of unspecialised code: its body is copied for each type (\(why)), and \(refused)")
         } else if SilGen.isGeneric(callee) {
             guard let instance = generator.instance(callee, callSubstitution(call, callee), call.syntax, polymorphic: true) else {
-                failed = true
+                failQuietly(call.syntax, "the call '\(FunctionLowering.describe(call.syntax))', to an instance of \(FunctionLowering.named(callee))")
                 return none
             }
 
@@ -449,7 +454,7 @@ extension FunctionLowering {
             name = plainName
             resolvedType = generator.silModule.find(name)?.type ?? generator.signatureOf(callee, call.syntax, .empty)
             if resolvedType == none {
-                failed = true
+                failQuietly(call.syntax, "the call '\(FunctionLowering.describe(call.syntax))', to \(FunctionLowering.named(callee)), whose signature is not lowered")
                 return none
             }
         }
@@ -632,6 +637,19 @@ extension FunctionLowering {
                 }
 
                 borrows.append(array)
+
+                // A generic struct with closures of them, which the callee
+                // holds in the generic convention (#867).
+                if FunctionLowering.reconvenes(array.type, arrayParameter) {
+                    guard let lent = reconvenedLent(array, array.type, arrayParameter, &borrows) else {
+                        endAll(borrows)
+                        return missing(call.arguments[i], "a value of type '\(array.type.description)' where unspecialised code takes '\(arrayParameter.description)'")
+                    }
+
+                    arguments.append(lent)
+                    continue
+                }
+
                 array = asSliceReceiver(array, arrayParameter, &borrows)
                 arguments.append(array.type == arrayParameter ? array : emit(BuiltinInst("opaque_borrow_as", arrayParameter, [array])))
                 continue
@@ -692,6 +710,22 @@ extension FunctionLowering {
                 // To unspecialised code, a type parameter's: the same storage, seen as the callee's.
                 let changed = type.parameters[arguments.count - 1]
                 if unspecialised && changed != inoutAddress.type && SilType.mentionsOpaque(changed) {
+                    // A struct with closures of type parameters here, which
+                    // the callee changes as its type parameter's value, in
+                    // its types' convention: converted there for the call,
+                    // and back after (#894).
+                    let given = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
+                    if (changed as? AddressType)?.pointee is OpaqueType && holdsClosuresHere(given) {
+                        if !reconveneHere(inoutAddress, given, none, toKnown: true) {
+                            endAll(borrows)
+                            return none
+                        }
+
+                        borrows.append(WriteBack({
+                            _ = self.reconveneHere(inoutAddress, given, none, toKnown: false)
+                        }))
+                    }
+
                     arguments[arguments.count - 1] = emit(BuiltinInst("opaque_cast", changed, [inoutAddress]))
                 }
 
@@ -739,8 +773,17 @@ extension FunctionLowering {
             // To unspecialised code, gathered as the type they are here, and seen as the callee's.
             let taken = type.parameters[arguments.count]
             var gatheredAs: SilType? = taken
+            var reconvening: TypeSymbol? = none
             if unspecialised && SilType.mentionsOpaque(taken) {
-                gatheredAs = lowerType(SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type))
+                let list = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[callee.parameters.count - 1].type)
+                gatheredAs = lowerType(list)
+
+                // Each a struct with closures of type parameters here, which
+                // the callee holds as its type parameter's values (#894).
+                if let elements = list as? ArrayTypeSymbol, (callee.parameters[callee.parameters.count - 1].type as? ArrayTypeSymbol)?.elementType is TypeParameterSymbol,
+                    holdsClosuresHere(elements.elementType) {
+                    reconvening = elements.elementType
+                }
             }
 
             var rest: BoundExpression[>..] = []
@@ -750,7 +793,7 @@ extension FunctionLowering {
                 j += 1
             }
 
-            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest) else {
+            guard let gatherType = gatheredAs, let gathered = gather(gatherType, rest, reconvening: reconvening) else {
                 return missing(call, "the variadic arguments of this call")
             }
 
@@ -886,6 +929,12 @@ extension FunctionLowering {
             }
 
             if !openedArray && SilType.mentionsOpaque(resultType) && !SilType.isIndirect(resultType), let wanted = lowerType(call.type), wanted != arrayResult.type {
+                // A generic struct with closures of them, which this code
+                // holds in its own convention (#867).
+                if current != none && FunctionLowering.reconvenes(wanted, resultType) {
+                    return reconvenedTaken(arrayResult, wanted)
+                }
+
                 return emit(BuiltinInst("opaque_take_as", wanted, [arrayResult]))
             }
         }
@@ -1053,7 +1102,7 @@ extension FunctionLowering {
         }
 
         if let conversion = expression as? BoundConversion {
-            return FunctionLowering.isNoneLiteral(conversion.operand)
+            return !conversion.wrapsAnOptional && FunctionLowering.isNoneLiteral(conversion.operand)
         }
 
         return false
@@ -1595,6 +1644,24 @@ extension FunctionLowering {
         _ = emit(StoreInst(owned(allocated), room, .Init))
         end(regionValue)
         return room
+    }
+
+    /// 'text.utf8Slice()', Sable.Core's '@builtin': the string's bytes as a
+    /// 'U8[:]', written as a copy ('string_utf8_bytes'), which
+    /// LendInlineArrays makes a view of the string's own where nothing
+    /// keeps the slice past it.
+    fn utf8Slice(_ call: BoundCall) -> SilValue? {
+        guard let receiver = call.receiver, call.arguments.isEmpty else {
+            return missing(call, "'utf8Slice' without a string")
+        }
+
+        guard let text = borrow(receiver) else {
+            return none
+        }
+
+        let bytes = emit(BuiltinInst("string_utf8_bytes", SliceType(.u8), [text]))
+        end(text)
+        return bytes
     }
 
     /// 'RawMemory.load(address)' and the rest, Sable.Core's '@builtin's

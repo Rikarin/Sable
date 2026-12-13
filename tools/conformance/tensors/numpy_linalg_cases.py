@@ -57,7 +57,7 @@ def shape(array):
 
 
 def matrix(array):
-    return f"Tensor<F64>(shape: {shape(array)}, elements: {exact(array)})"
+    return f"Tensor(shape: {shape(array)}, elements: {exact(array)})"
 
 
 square = [
@@ -205,7 +205,7 @@ fn {name}QRAndSingularValues() {{
     expect(svd.u.shape == [{m}, {k}] && svd.vt.shape == [{k}, {n}])
     expectOrthonormalColumns(svd.u)
     expectOrthonormalColumns(svd.vt.transposed())
-    expectClose(Tensor.matmul(Tensor.matmul(svd.u, diagonal(svd.singularValues)), svd.vt).toArray(), a.toArray())
+    expectClose(Tensor.matmul(.matmul(svd.u, diagonal(svd.singularValues)), svd.vt).toArray(), a.toArray())
     // NumPy's R, each row's sign made ours.
     let qr = QRFactorization.factor(a)
     expect(qr.q.shape == [{m}, {k}] && qr.r.shape == [{k}, {n}])

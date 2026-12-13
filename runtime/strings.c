@@ -504,6 +504,13 @@ int64_t sable_string_compare(const SableString *a, const SableString *b) {
 // what is left. A UTF-8 needle found byte for byte starts at a
 // scalar's first byte, and matches scalar for scalar, so a byte search is a
 // scalar search; the interpreter searches by scalar and finds the same place.
+//
+// Kept in C (#871): Sable reads a string's bytes only through checked loads
+// (string_utf8_load_U64), whose four checks a step LLVM does not fold,
+// where these loads have none. find_bytes and its callers — string_find,
+// string_utf8_find_range, string_index_of, string_contains, and
+// string_utf8_find_any's loop — move to Sable with a load of a string's
+// bytes that has no check, once the release that builds compiler/ has one.
 
 // Where the needle first occurs in the haystack, or null. Each block of
 // sixteen candidate starts is tested at once on the needle's first and last
@@ -625,56 +632,16 @@ int64_t sable_string_cursor_next(const SableString *s, int64_t cursor) {
 // ---- Byte positions
 //
 // A String.Index is a byte offset: where a scalar starts, or the length.
-// Reading at one, or stepping from one, is then constant time whatever the
-// text, where a scalar index must be counted to. An index is a plain number
-// a program can carry from one string to another, so each of these checks
-// that it is in range and on a scalar's first byte, and traps if not, rather
-// than decode from the middle of a scalar or past the end.
+// Reading at one, or stepping from one, is Sable's (String+Index.sb); a
+// slice between two is made here, its bounds checked to be in range and on
+// scalars' first bytes.
 
 static bool is_boundary(const SableString *s, int64_t offset) {
     return offset >= 0 && offset <= s->length && (offset == s->length || !is_continuation(s->bytes[offset]));
 }
 
-static void check_scalar_start(const SableString *s, int64_t offset) {
-    if (offset < 0 || offset >= s->length) {
-        trap_here("string index out of range");
-    }
-
-    if (is_continuation(s->bytes[offset])) {
-        trap_here("string index not on a character boundary");
-    }
-}
-
 int64_t sable_string_utf8_count(const SableString *s) {
     return s->length;
-}
-
-int32_t sable_string_index_scalar(const SableString *s, int64_t offset) {
-    check_scalar_start(s, offset);
-    int64_t width;
-    return decode(s->bytes + offset, &width);
-}
-
-int64_t sable_string_index_after(const SableString *s, int64_t offset) {
-    check_scalar_start(s, offset);
-    int64_t width;
-    decode(s->bytes + offset, &width);
-    return offset + width;
-}
-
-int64_t sable_string_index_before(const SableString *s, int64_t offset) {
-    if (offset <= 0 || offset > s->length) {
-        trap_here("string index out of range");
-    }
-
-    if (!is_boundary(s, offset)) {
-        trap_here("string index not on a character boundary");
-    }
-
-    do {
-        offset--;
-    } while (is_continuation(s->bytes[offset]));
-    return offset;
 }
 
 // Where the scalar before the cursor starts: the iterator's step back, its
@@ -697,53 +664,6 @@ SableString *sable_string_utf8_slice(const SableString *s, int64_t from, int64_t
     }
 
     return s->count == s->length ? make_counted(s->bytes + from, to - from, to - from) : make_string(s->bytes + from, to - from);
-}
-
-// Where 'part' next starts in 'text' at or after byte 'from' (taken as 0
-// when negative): a byte offset, or -1. The vectorised find_bytes, with no
-// scalars counted, which is what makes String's own search linear.
-int64_t sable_string_utf8_find(const SableString *text, const SableString *part, int64_t from) {
-    if (from < 0) {
-        from = 0;
-    }
-
-    if (from > text->length) {
-        return -1;
-    }
-
-    if (part->length == 0) {
-        return from;
-    }
-
-    const char *found = find_bytes(text->bytes + from, text->length - from, part->bytes, part->length);
-    return found == NULL ? -1 : found - text->bytes;
-}
-
-// Where the last occurrence of 'part' that ends at or before byte 'to'
-// starts: a byte offset, or -1. Searched backwards on the needle's first
-// byte with memrchr where there is one; a match is rare enough that the
-// compare after it is not the cost.
-int64_t sable_string_utf8_find_last(const SableString *text, const SableString *part, int64_t to) {
-    if (to > text->length) {
-        to = text->length;
-    }
-
-    int64_t start = to - part->length;
-    if (start < 0) {
-        return -1;
-    }
-
-    if (part->length == 0) {
-        return to;
-    }
-
-    for (int64_t i = start; i >= 0; i--) {
-        if (text->bytes[i] == part->bytes[0] && memcmp(text->bytes + i, part->bytes, (size_t)part->length) == 0) {
-            return i;
-        }
-    }
-
-    return -1;
 }
 
 // ---- Byte ranges
@@ -832,28 +752,6 @@ int64_t sable_string_utf8_find_any(const SableString *text, int64_t from, int64_
             if ((uint8_t)(byte - pairs[2 * k]) <= (uint8_t)(pairs[2 * k + 1] - pairs[2 * k])) {
                 return i;
             }
-        }
-    }
-
-    return -1;
-}
-
-// Where the part's range of bytes last occurs inside the text's range: a
-// byte offset in the text, or -1.
-int64_t sable_string_utf8_find_last_range(const SableString *text, int64_t from, int64_t to, const SableString *part, int64_t partFrom, int64_t partTo) {
-    int64_t size = partTo - partFrom;
-    if (size > to - from) {
-        return -1;
-    }
-
-    if (size == 0) {
-        return to;
-    }
-
-    const char *needle = part->bytes + partFrom;
-    for (int64_t i = to - size; i >= from; i--) {
-        if (text->bytes[i] == needle[0] && memcmp(text->bytes + i, needle, (size_t)size) == 0) {
-            return i;
         }
     }
 
@@ -1061,22 +959,32 @@ bool sable_string_buffer_valid(const char *bytes, int64_t length) {
     return first_invalid_utf8((const uint8_t *)bytes, length) < 0;
 }
 
-int64_t sable_string_index_of(const SableString *s, int32_t scalar) {
-    int64_t index = 0;
-    for (int64_t i = 0; i < s->length; index++) {
-        int64_t width;
-        if (decode(s->bytes + i, &width) == scalar) {
-            return index;
-        }
-
-        i += width;
+// Where the scalar first occurs in the bytes, or null: its UTF-8 encoding
+// searched for byte for byte (Searching, above), which, as UTF-8 is
+// self-synchronising, is found only where the whole scalar is. A value that
+// is no scalar's is found nowhere.
+static const char *find_scalar(const char *bytes, int64_t length, int32_t scalar) {
+    if (scalar < 0 || scalar > 0x10FFFF) {
+        return NULL;
     }
 
-    return -1;
+    char needle[4];
+    return find_bytes(bytes, length, needle, encode(scalar, needle));
+}
+
+int64_t sable_string_index_of(const SableString *s, int32_t scalar) {
+    const char *found = find_scalar(s->bytes, s->length, scalar);
+    if (found == NULL) {
+        return -1;
+    }
+
+    // Of an ASCII string, scalars are bytes: nothing to count.
+    int64_t offset = found - s->bytes;
+    return s->count == s->length ? offset : count_scalars(s->bytes, offset);
 }
 
 bool sable_string_contains(const SableString *s, int32_t scalar) {
-    return sable_string_index_of(s, scalar) >= 0;
+    return find_scalar(s->bytes, s->length, scalar) != NULL;
 }
 
 // Unicode's White_Space property (PropList.txt, 16.0): the scalars
@@ -1355,6 +1263,9 @@ int64_t sable_char_to_int(int32_t c) {
 }
 
 // The scalar for a code point, if it is one: not a surrogate, not past U+10FFFF.
+// The compiler tests this inline now; the pinned release (0.14.0), which
+// builds compiler/ against this runtime, still calls it. Goes when the pin
+// is past it.
 bool sable_char_from_int(int64_t code, int32_t *out) {
     if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
         *out = 0;

@@ -1,0 +1,77 @@
+module Main
+
+// A body whose lowering failed where nothing said why was a stub that
+// trapped at its entry, and the program built (#858): it is reported
+// (S7000), at what failed first unreported, else at the body, and not
+// where an error was given already. Fed a failure directly, not one
+// found by a gap of the compiler, which is fixed once found. Run from
+// the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Syntax
+import Sable.Testing
+
+/// A function's body and a call inside it, as lowering is given them.
+fn failedBody() -> (body: SyntaxNode, call: SyntaxNode) {
+    let file = SourceFile("f.sb", ParsedFile.parse("module M\nfn f() {\n    g()\n}\nfn g() { }\n", ParseOptions.host))
+    var body: SyntaxNode? = none
+    var call: SyntaxNode? = none
+    for node in file.root.descendantNodes() {
+        if body == none, BlockSyntax.cast(node) != none {
+            body = node
+        }
+
+        if call == none, InvocationExpressionSyntax.cast(node) != none {
+            call = node
+        }
+    }
+
+    return (body: require(body), call: require(call))
+}
+
+@test
+fn aBodyThatFailedWithNothingSaidIsReportedAtTheBody() {
+    let (body, _) = failedBody()
+    let failure = require(SilGen.unreportedFailure(Compiler.Syntax.DiagnosticBag(), suppressedBefore: 0, first: none, body: body, name: "f"))
+    expect(failure.at.span == body.span)
+    expect(failure.what == "the body of 'f'", failure.what)
+}
+
+@test
+fn whatFailedFirstUnreportedIsWhereItIsReported() {
+    let (body, call) = failedBody()
+    let failure = require(SilGen.unreportedFailure(Compiler.Syntax.DiagnosticBag(), suppressedBefore: 0, first: (at: call, what: "the call 'g()'"), body: body, name: "f"))
+    expect(failure.at.span == call.span)
+    expect(failure.what == "the call 'g()'", failure.what)
+}
+
+@test
+fn anErrorGivenAlreadyIsNotEchoed() {
+    let (body, call) = failedBody()
+    let bag = Compiler.Syntax.DiagnosticBag()
+    bag.error(.ERR_NotLoweredYet, call.span, "SIL lowering does not handle the call 'g()' yet")
+    expect(SilGen.unreportedFailure(bag, suppressedBefore: 0, first: (at: call, what: "the call 'g()'"), body: body, name: "f").isNone)
+}
+
+@test
+fn anErrorHeldBackSinceTheBodyBeganIsTheTryingCallersToHandle() {
+    let (body, call) = failedBody()
+    let bag = Compiler.Syntax.DiagnosticBag()
+
+    // One held back before the body began is another's: the body's failure is reported.
+    bag.suppress()
+    bag.error(.ERR_NotLoweredYet, call.span, "earlier")
+    bag.unsuppress()
+    let began = bag.suppressedErrors
+    expect(SilGen.unreportedFailure(bag, suppressedBefore: began, first: none, body: body, name: "f").isSome)
+
+    // One held back since is this body's, and the lowering only tried.
+    bag.suppress()
+    bag.error(.ERR_NotLoweredYet, call.span, "since")
+    bag.unsuppress()
+    expect(SilGen.unreportedFailure(bag, suppressedBefore: began, first: none, body: body, name: "f").isNone)
+}

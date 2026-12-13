@@ -2765,10 +2765,6 @@ extension SilInterpreter {
                 return allocate(HeapString(joined.build()))
             }
 
-            case "string_hash" => return SilInterpreter.stringHash((try text(operands[0])).value.utf8Bytes(), SilInterpreter.integer(operands[1]))
-
-            case "string_hash_range" => return SilInterpreter.stringHash(try byteRange(operands, 0), SilInterpreter.integer(operands[3]))
-
             case "string_count_range" => {
                 var count = 0
                 for b in try byteRange(operands, 0) {
@@ -2804,23 +2800,10 @@ extension SilInterpreter {
                 return -1
             }
 
-            case "string_utf8_find_last_range" => {
-                let text = try byteRange(operands, 0)
-                let part = try byteRange(operands, 3)
-                if part.count > text.count {
-                    return -1
-                }
-
-                let found = part.isEmpty ? text.count : SilInterpreter.lastIndexOf(text, part)
-                return found < 0 ? -1 : SilInterpreter.integer(operands[1]) + found
-            }
-
             case "hash_seed" => return SilInterpreter.hashSeed
 
             // The library's portable code is what the interpreter runs.
-            case "codec_bytes_bytes", "codec_string_bytes", "codec_bytes_raw", "utf8_to_utf16", "utf16_to_utf8" => return 0
-
-            case "crc_available" => return false
+            case "utf8_to_utf16", "utf16_to_utf8" => return 0
 
             case "vector_bytes" => return 16
 
@@ -2828,8 +2811,6 @@ extension SilInterpreter {
             case "trust_load" => return 0
 
             case "trust_free" => return none
-
-            case "crypto_blocks", "crypto_blocks_raw", "crypto_cipher", "crypto_cipher_in_place", "crypto_cipher_raw", "vector_available" => return false
 
             // A runtime function with no table entry, by its C name (#751): the
             // library runs its portable Montgomery product.
@@ -2930,6 +2911,30 @@ extension SilInterpreter {
                 throw SilTrap("string index out of range")
             }
 
+            // The bytes as a slice: a buffer of their own, or, lent, one of
+            // the frame's that nothing releases, as a lent inline array's.
+            case "string_utf8_bytes", "string_utf8_lend" => {
+                let bytes = (try text(operands[0])).utf8
+                if bytes.isEmpty {
+                    return SliceValue.empty
+                }
+
+                var elements: AnyValue[>..] = []
+                elements.reserveCapacity(bytes.count)
+                for byte in bytes {
+                    elements.append(Int(byte))
+                }
+
+                let buffer = HeapArray(ArrayType(.u8), elements)
+                if name == "string_utf8_lend" {
+                    buffer.immortal = true
+                    buffer.onStack = true
+                    return SliceValue(buffer, 0, bytes.count)
+                }
+
+                return SliceValue(allocate(buffer), 0, bytes.count)
+            }
+
             case "string_utf8_last_U64" => {
                 let bytes = (try text(operands[0])).utf8
                 var last = U8[>..](repeating: 0, count: 8)
@@ -2945,36 +2950,6 @@ extension SilInterpreter {
                 return SilInterpreter.readU64(last, 0)
             }
 
-            case "string_index_scalar" => {
-                let bytes = (try text(operands[0])).utf8
-                return SilInterpreter.decodeUtf8(bytes, try SilInterpreter.scalarStart(bytes, SilInterpreter.integer(operands[1]))).scalar
-            }
-
-            case "string_index_after" => {
-                let bytes = (try text(operands[0])).utf8
-                let at = try SilInterpreter.scalarStart(bytes, SilInterpreter.integer(operands[1]))
-                return at + SilInterpreter.decodeUtf8(bytes, at).width
-            }
-
-            case "string_index_before" => {
-                let bytes = (try text(operands[0])).utf8
-                var at = SilInterpreter.integer(operands[1])
-                if at <= 0 || at > bytes.count {
-                    throw SilTrap("string index out of range")
-                }
-
-                if !SilInterpreter.isBoundary(bytes, at) {
-                    throw SilTrap("string index not on a character boundary")
-                }
-
-                at -= 1
-                while SilInterpreter.isContinuation(bytes[at]) {
-                    at -= 1
-                }
-
-                return at
-            }
-
             case "string_utf8_slice" => {
                 let bytes = (try text(operands[0])).utf8
                 let from = SilInterpreter.integer(operands[1])
@@ -2988,36 +2963,6 @@ extension SilInterpreter {
                 }
 
                 return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, from, to))))
-            }
-
-            case "string_utf8_find" => {
-                let text = (try self.text(operands[0])).utf8
-                var from = SilInterpreter.integer(operands[2])
-                if from < 0 {
-                    from = 0
-                }
-
-                if from > text.count {
-                    return -1
-                }
-
-                let found = SilInterpreter.indexOf(SilInterpreter.bytesIn(text, from, text.count), (try self.text(operands[1])).utf8)
-                return found < 0 ? -1 : from + found
-            }
-
-            case "string_utf8_find_last" => {
-                let text = (try self.text(operands[0])).utf8
-                let part = (try self.text(operands[1])).utf8
-                var to = SilInterpreter.integer(operands[2])
-                if to > text.count {
-                    to = text.count
-                }
-
-                if to - part.count < 0 {
-                    return -1
-                }
-
-                return part.isEmpty ? to : SilInterpreter.lastIndexOf(SilInterpreter.bytesIn(text, 0, to), part)
             }
 
             case "bytes_find" => {
@@ -4036,6 +3981,16 @@ extension SilInterpreter {
 
         if SilBuiltins.runtimeCall(name) != none {
             return try runtimeCall(name, operands)
+        }
+
+        // Platform.processorHas, as the processor the interpreter runs on
+        // answers, so that a program asking does here what it does built;
+        // the interpreter computes each of the instructions itself
+        // (SilInterpreterInstructions.sb).
+        if name == "sable_processor_has" {
+            let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3]
+            let which = SilInterpreter.integer(operands[0])
+            return which >= 0 && which < families.count && Platform.processorHas(families[which])
         }
 
         // The runtime's function of a '@builtin' no table has (#751).
@@ -5234,29 +5189,6 @@ extension SilInterpreter {
         return -1
     }
 
-    /// Where part last is in bytes, or -1: the C#'s span LastIndexOf.
-    static fn lastIndexOf(_ bytes: U8[>..], _ part: U8[>..]) -> Int {
-        if part.isEmpty {
-            return bytes.count
-        }
-
-        var i = bytes.count - part.count
-        while i >= 0 {
-            var k = 0
-            while k < part.count && bytes[i + k] == part[k] {
-                k += 1
-            }
-
-            if k == part.count {
-                return i
-            }
-
-            i -= 1
-        }
-
-        return -1
-    }
-
     /// The sign of the byte-wise comparison of two runs: the C#'s
     /// Math.Sign(SequenceCompareTo).
     static fn compareBytes(_ a: U8[>..], _ b: U8[>..]) -> Int {
@@ -5278,20 +5210,6 @@ extension SilInterpreter {
         }
 
         return value
-    }
-
-    /// The offset, checked to be where a scalar starts, as a String.Index
-    /// must be to read there.
-    static fn scalarStart(_ bytes: U8[>..], _ at: Int) throws(SilTrap) -> Int {
-        if at < 0 || at >= bytes.count {
-            throw SilTrap("string index out of range")
-        }
-
-        if SilInterpreter.isContinuation(bytes[at]) {
-            throw SilTrap("string index not on a character boundary")
-        }
-
-        return at
     }
 
     /// The scalar whose well-formed UTF-8 starts at the offset, and how many
@@ -5392,57 +5310,6 @@ extension SilInterpreter {
         }
 
         return numbers
-    }
-
-    /// A string's UTF-8 bytes hashed under a key, sixteen to a folded
-    /// multiply: the runtime's 'sable_string_hash' exactly, so a program
-    /// hashes alike natively and interpreted.
-    static fn stringHash(_ bytes: U8[>..], _ key: Int) -> Int {
-        let k0 = U64.truncating(key)
-        let k1 = ((k0 << 32) | (k0 >> 32)) ^ 0x9E3779B97F4A7C15
-        let n = bytes.count
-        var acc = k0 ^ (U64(n) &* 0xD6E8FEB86659FD93)
-        if n <= 16 {
-            var a: U64 = 0
-            var b: U64 = 0
-            if n >= 8 {
-                a = SilInterpreter.readU64(bytes, 0)
-                b = SilInterpreter.readU64(bytes, n - 8)
-            } else if n >= 4 {
-                a = SilInterpreter.readU32(bytes, 0)
-                b = SilInterpreter.readU32(bytes, n - 4)
-            } else if n > 0 {
-                a = U64(bytes[0])
-                b = (U64(bytes[n / 2]) << 8) | U64(bytes[n - 1])
-            }
-
-            acc = SilInterpreter.fold(a ^ acc, b ^ k1)
-        } else {
-            var i = 0
-            while i + 16 < n {
-                acc = SilInterpreter.fold(SilInterpreter.readU64(bytes, i) ^ acc, SilInterpreter.readU64(bytes, i + 8) ^ k1)
-                i += 16
-            }
-
-            acc = SilInterpreter.fold(SilInterpreter.readU64(bytes, n - 16) ^ acc, SilInterpreter.readU64(bytes, n - 8) ^ k1)
-        }
-
-        return .truncating(SilInterpreter.fold(acc, k1 ^ 0x2D358DCCAA6C78A5))
-    }
-
-    /// The 128-bit product's halves, xored.
-    static fn fold(_ a: U64, _ b: U64) -> U64 {
-        let product = U128(a) * U128(b)
-        return U64.truncating(product) ^ U64.truncating(product >> 64)
-    }
-
-    static fn readU32(_ bytes: U8[>..], _ at: Int) -> U64 {
-        var value: U64 = 0
-        for i in 0..<4 {
-            value |= U64(bytes[at + i]) << U64(8 * i)
-        }
-
-        return value
     }
 
     /// An optional sign and decimal digits: what 'toInt' reads, and nothing

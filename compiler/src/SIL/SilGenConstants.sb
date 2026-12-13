@@ -144,6 +144,24 @@ final class Evaluation {
     /// its global, which only computing it sets.
     var givenUnwritten: Set<FieldSymbol> = Set()
     var demanded: Set<String> = Set()
+
+    /// The functions whose references 'lowerDemanded' has gone through: a
+    /// function is whole once it is in the module, and what it refers to
+    /// has been demanded then, so it is not gone through again for each
+    /// constant (#861).
+    var scanned: Set<SilFunction> = Set()
+
+    /// The classes the code lowered makes ('alloc_ref'): only an object of
+    /// one of them is dispatched on, so only their methods are lowered for
+    /// a vtable (#880).
+    var made: Set<ClassType> = Set()
+
+    /// The vtable slots the code lowered calls through ('class_method').
+    var called: Set<String> = Set()
+
+    /// By slot, the methods of the classes made that are not lowered yet:
+    /// each is when code that calls its slot is.
+    var waiting: Dictionary<String, String[>..]> = [:]
     var byName: Dictionary<String, FunctionSymbol> = [:]
     var compileErrors: (site: SyntaxNode, tree: SourceFile)[>..] = []
 
@@ -192,7 +210,10 @@ extension SilGen {
             generator.walked = shared
         }
 
+        // Timed apart, a part of the phase that asked ('sable check --timings').
+        let started = compilation.phaseStart()
         let table = generator.evaluate()
+        compilation.phaseEnd("sil: constants", started)
         // Of two threads that evaluate one compilation at once, the first
         // kept is what both give (ConditionalWeakTable.GetValue).
         return ConstantTables.tables.withLock({ tables in
@@ -280,6 +301,33 @@ extension SilGen {
             }
         }
 
+        // What another compilation of the check computed where nothing it
+        // depends on can differ (SilGenConstantShare.sb): given, as a
+        // library's interface gives its constants, and not computed again.
+        let share = SilGen.sharedConstants
+        var keys: Dictionary<FieldSymbol, (closure: ConstantClosure, key: String)> = [:]
+        if let shared = share, !constants.isEmpty {
+            let made = ConstantClosures(compilation)
+            var left: (field: FieldSymbol, syntax: ConstDeclarationSyntax, model: SemanticModel)[>..] = []
+            for constant in constants {
+                guard let closure = made.closureOf(constant.field), let key = LibrarySymbols.constantKey(compilation, constant.field) else {
+                    left.append(constant)
+                    continue
+                }
+
+                if let value = shared.value(closure, key), let type = lower(constant.field.type), SilGen.isLiteral(value, type) {
+                    evaluation.table.values[constant.field] = value
+                    evaluation.given.insert(constant.field)
+                    continue
+                }
+
+                keys[constant.field] = (closure: closure, key: key)
+                left.append(constant)
+            }
+
+            constants = left
+        }
+
         if constants.isEmpty && blocks.isEmpty {
             return evaluation.table
         }
@@ -295,6 +343,15 @@ extension SilGen {
 
         for constant in constants {
             ensureEvaluated(constant.field)
+        }
+
+        // Each computed here that a literal says, for the compilations after.
+        if let shared = share {
+            for (field, place) in keys {
+                if let value = evaluation.table.values[field], let type = lower(field.type), SilGen.isLiteral(value, type) {
+                    shared.keep(place.closure, place.key, value)
+                }
+            }
         }
 
         var count = 0
@@ -481,11 +538,19 @@ extension SilGen {
     }
 
     /// Lowers what the code lowered so far refers to and is not lowered yet
-    /// — functions it calls, instances of generic ones, the methods a class
-    /// it makes dispatches to — until nothing is missing.
+    /// — functions it calls, instances of generic ones, the methods of the
+    /// classes it makes that its calls through a vtable may reach — until
+    /// nothing is missing; then the vtables of the classes made.
+    ///
+    /// A method of a class is lowered only once code lowered both makes an
+    /// object of the class (or a subclass) and calls the method's slot: no
+    /// other call can reach it (#880; until then every method of every class
+    /// lowering had met was, #512). A class's deinit is lowered with the
+    /// class's first 'alloc_ref'.
     fn lowerDemanded() {
         let evaluation = self.evaluation!
         var progress = true
+        var newlyMade: ClassType[>..] = []
         while progress {
             progress = false
             while let next = pending.dequeue() {
@@ -497,25 +562,33 @@ extension SilGen {
             var wanted: String[>..] = []
             let functions = silModule.functions
             for function in functions {
+                if !evaluation.scanned.insert(function) {
+                    continue
+                }
+
                 for block in function.blocks {
                     for instruction in block.instructions {
                         if let reference = instruction as? FunctionRefInst {
                             wanted.append(reference.function)
+                        } else if let allocation = instruction as? AllocRefInst {
+                            if evaluation.made.insert(allocation.classType) {
+                                newlyMade.append(allocation.classType)
+                                madeClass(allocation.classType, &wanted)
+                            }
+                        } else if let method = instruction as? ClassMethodInst {
+                            if evaluation.called.insert(method.method), let methods = evaluation.waiting.remove(method.method) {
+                                wanted.append(contentsOf: methods)
+                            }
                         }
                     }
                 }
             }
 
-            // A class's methods: a call may reach any of them through its vtable.
-            for (_, symbol) in classes {
-                for member in symbol.originalDefinition.members {
-                    if let method = member as? FunctionSymbol, let name = names[method] {
-                        wanted.append(name)
-                    }
-                }
-            }
-
-            for name in wanted {
+            for named in wanted {
+                // An initialiser's second half, which a subclass's calls
+                // ('super.init'), is lowered with the initialiser.
+                let half = SilGen.initializerName("")
+                let name = named.hasSuffix(half) && evaluation.byName[named] == none ? named.slice(from: 0, to: named.count - half.count) : named
                 if silModule.find(name) != none || !evaluation.demanded.insert(name) {
                     continue
                 }
@@ -529,14 +602,66 @@ extension SilGen {
                     progress = true
                 }
             }
-        }
 
-        for (type, _) in classes {
-            type.vTable = []
-        }
+            // A class's vtable is built once, when it is first made: each
+            // slot names its method whether or not it is lowered yet. A
+            // generic class's methods are instances, lowered with it.
+            for type in newlyMade {
+                buildVTable(type)
+            }
 
-        buildVTables()
+            newlyMade = []
+            if !pending.isEmpty {
+                progress = true
+            }
+        }
     }
+
+    /// A class the code lowered makes: of it and the classes it inherits
+    /// from, the deinits are wanted, and each method that takes a slot is
+    /// wanted if code lowered calls its slot, else waits for such a call.
+    /// An override hides what it overrides.
+    fn madeClass(_ type: ClassType, _ wanted: inout String[>..]) {
+        let evaluation = self.evaluation!
+        var slots: Set<String> = Set()
+        var at: ClassType? = type
+        while let level = at {
+            at = level.superclass
+            guard let symbol = classes[level] else {
+                continue
+            }
+
+            for method in vTableMethods(symbol) {
+                guard let name = names[method] else {
+                    continue
+                }
+
+                if method.functionKind == .Deinitializer {
+                    wanted.append(name)
+                    continue
+                }
+
+                if !SilGen.isVirtual(method) || SilGen.isGeneric(method) || !lowersOnDemand(method) {
+                    continue
+                }
+
+                let slot = SilGen.vTableSlot(method)
+                if !slots.insert(slot) {
+                    continue
+                }
+
+                if evaluation.called.contains(slot) {
+                    wanted.append(name)
+                } else {
+                    evaluation.waiting[slot, default: []].append(name)
+                }
+            }
+        }
+    }
+
+    /// Whether compile-time evaluation lowers the method when it is wanted:
+    /// one with a body of its own, which the compiler does not write.
+    fn lowersOnDemand(_ method: FunctionSymbol) -> Bool => !method.isAbstract && !SilGen.isCompilerWritten(method) && declarationsBySymbol[method] != none
 
     // ---- The program's side ---------------------------------------------
 

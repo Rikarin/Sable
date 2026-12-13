@@ -260,7 +260,32 @@ extension FunctionLowering {
         }
 
         if let given = bridgeSelf, let loweredSelf = lowerType(SilGen.selfType(symbol, substitution)) {
-            if given.type is AddressType {
+            // A template's witness for a struct with closures of its type
+            // parameters: its caller holds them in its types' convention,
+            // as any value of a type parameter's or existential holds them,
+            // and this code in the generic one (#894). One only read is
+            // converted in a copy of its own; one changed is converted
+            // where it is, and back as the witness leaves.
+            let selfType = SilGen.selfType(symbol, substitution)
+            if holdsClosuresHere(selfType) {
+                if given.type is AddressType {
+                    let changed = emit(BuiltinInst("opaque_cast", .address(loweredSelf), [given]))
+                    if !reconveneHere(changed, selfType, none, toKnown: false) {
+                        failed = true
+                    }
+
+                    reconvenedInPlace.append((address: changed, type: selfType))
+                    selfAddress = changed
+                } else {
+                    let slot = newSlot(loweredSelf, "self")
+                    _ = emit(StoreInst(emit(LoadInst(emit(BuiltinInst("opaque_address", .address(loweredSelf), [given])))), slot, .Init))
+                    if !reconveneHere(slot, selfType, none, toKnown: false) {
+                        failed = true
+                    }
+
+                    selfAddress = slot
+                }
+            } else if given.type is AddressType {
                 selfAddress = emit(BuiltinInst("opaque_cast", .address(loweredSelf), [given]))
             } else {
                 // A 'self' only read is read where the caller has it (an
@@ -277,14 +302,32 @@ extension FunctionLowering {
                 continue
             }
 
+            // A struct with closures of the type's parameters, held in its
+            // types' convention by the caller (#894).
+            let held = sub(parameter.type)
+            let reconvenes = holdsClosuresHere(held)
+
             // An inout one is changed where the caller has it.
             if FunctionLowering.isByAddress(parameter) {
-                parameters[parameter] = emit(BuiltinInst("opaque_cast", .address(type), [value]))
+                let changed = emit(BuiltinInst("opaque_cast", .address(type), [value]))
+                if reconvenes {
+                    if !reconveneHere(changed, held, none, toKnown: false) {
+                        failed = true
+                    }
+
+                    reconvenedInPlace.append((address: changed, type: held))
+                }
+
+                parameters[parameter] = changed
                 continue
             }
 
             let slot = newSlot(type, parameter.name)
             _ = emit(StoreInst(emit(LoadInst(emit(BuiltinInst("opaque_address", .address(type), [value])))), slot, .Init))
+            if reconvenes && !reconveneHere(slot, held, none, toKnown: false) {
+                failed = true
+            }
+
             spilled[parameter] = slot
             spilledArguments.insert(value)
             parameters.remove(parameter)
@@ -341,6 +384,14 @@ extension FunctionLowering {
         }
 
         _ = emit(StoreInst(held, into, .Init))
+
+        // A template's witness giving back a struct with closures of its
+        // type parameters: its caller takes it in its types' convention
+        // (#894).
+        if let bridge = bridged, bridge.opaqueResult, let selfType = bridge.selfType, holdsClosuresHere(selfType), lowerType(selfType) == given.type {
+            _ = reconveneHere(into, selfType, none, toKnown: true)
+        }
+
         return none
     }
 
@@ -514,8 +565,21 @@ extension FunctionLowering {
         }
 
         let slot = newSlot(type)
+
+        // A struct with closures of type parameters here, written as the
+        // callee's type parameter's value, in its types' convention (#894).
+        if address.pointee is OpaqueType && holdsClosuresHere(given) {
+            closuresOuts.append((slot: slot, type: given))
+        }
+
         if SilType.sameErasingOpaque(type, address.pointee) && SilType.isIndirect(type) {
             return (passed: slot, slot: slot)
+        }
+
+        // Its closures written in the callee's convention, converted when
+        // it is taken out (#867).
+        if FunctionLowering.reconvenes(type, address.pointee) {
+            reconvenedOuts.append((slot: slot, held: address.pointee))
         }
 
         return (passed: emit(BuiltinInst("opaque_cast", expected, [slot])), slot: slot)
@@ -525,6 +589,20 @@ extension FunctionLowering {
     fn takeOut(_ invoked: SilValue?, _ slot: AllocStackInst) -> SilValue? {
         if invoked == none || current == none {
             return invoked
+        }
+
+        if let at = reconvenedOuts.firstIndex(where: { $0.slot === slot }) {
+            let held = reconvenedOuts[at].held
+            reconvenedOuts.remove(at: at)
+            _ = reconvene(slot, slot.elementType, held, toGeneric: false)
+        }
+
+        if let at = closuresOuts.firstIndex(where: { $0.slot === slot }) {
+            let type = closuresOuts[at].type
+            closuresOuts.remove(at: at)
+            if !reconveneHere(slot, type, none, toKnown: false) {
+                return none
+            }
         }
 
         return emit(LoadInst(slot, slot.elementType.isTrivial ? .Trivial : .Take))
@@ -599,10 +677,28 @@ extension FunctionLowering {
                 // known here, in a slot of its own.
                 let passed = SilGen.passedAsItIs(call.arguments[i])
                 argument = genericArgument(passed, sub(passed.type), type.parameters[arguments.count], &borrows)
+            } else if let expected = type.parameters[arguments.count] as? ThickFunctionType {
+                // A function of the requirement's own type parameters'
+                // values, which its witness calls in the generic
+                // convention (#863).
+                argument = genericFunctionArgument(call.arguments[i], expected, &borrows)
             } else {
                 argument = borrow(call.arguments[i])
                 if let borrowed = argument {
                     borrows.append(borrowed)
+
+                    // A generic class's reference, or an array of the
+                    // requirement's own type parameters' values: the same
+                    // bits, seen as the witness's.
+                    let expected = type.parameters[arguments.count]
+                    if borrowed.type != expected && SilType.sameErasingOpaque(borrowed.type, expected, opaqueOnly: true) {
+                        argument = emit(BuiltinInst("opaque_borrow_as", expected, [borrowed]))
+                    } else if FunctionLowering.reconvenes(borrowed.type, expected) {
+                        // A generic struct with closures of them, which
+                        // the witness holds in the generic convention
+                        // (#867).
+                        argument = reconvenedLent(borrowed, borrowed.type, expected, &borrows)
+                    }
                 }
             }
 
@@ -749,11 +845,31 @@ extension FunctionLowering {
         return asSeen(invoked, call.type)
     }
 
-    /// An array of a type parameter's values a table's entry gives back,
-    /// seen as this code's array of them.
+    /// An array of a type parameter's values a table's entry gives back, or
+    /// a generic class's reference, seen as this code's; a function of
+    /// them, through a thunk that converts to this code's convention (#863).
     fn asSeen(_ result: SilValue?, _ wanted: TypeSymbol) -> SilValue? {
-        if let value = result, let given = value.type as? ArrayType, SilType.mentionsOpaque(given), let here = lowerType(wanted), here != given, current != none {
+        guard let value = result, current != none, SilType.mentionsOpaque(value.type), let here = lowerType(wanted), here != value.type else {
+            return result
+        }
+
+        var function = value.type is ThickFunctionType
+        if let optional = value.type as? EnumType {
+            function = FunctionLowering.wrappedFunction(optional) != none
+        }
+
+        if function {
+            return asFunction(value, here)
+        }
+
+        if !SilType.isIndirect(here) && SilType.sameErasingOpaque(value.type, here, opaqueOnly: true) {
             return emit(BuiltinInst("opaque_take_as", here, [value]))
+        }
+
+        // A generic struct with closures of them, which this code holds in
+        // its own convention (#867).
+        if FunctionLowering.reconvenes(here, value.type) {
+            return reconvenedTaken(value, here)
         }
 
         return result
@@ -970,6 +1086,12 @@ extension FunctionLowering {
     /// a slot that holds it without a copy, seen as the callee's type
     /// parameter, until the call is done.
     fn genericArgument(_ argument: BoundExpression, _ given: TypeSymbol, _ expected: SilType, _ borrows: inout SilValue[>..], inPlace: Bool = false) -> SilValue? {
+        // A struct with closures of type parameters here, which the
+        // callee's type parameter holds in its types' convention (#883).
+        if expected is OpaqueType && holdsClosuresHere(given), let type = lowerType(given) {
+            return closuresLent(argument, given, type, expected, &borrows)
+        }
+
         var indirect = isOpaqueHere(given)
         if !indirect, let held = lowerType(given), SilType.isIndirect(held) {
             indirect = true
@@ -1013,6 +1135,19 @@ extension FunctionLowering {
         }
 
         let handed = owned(value)
+
+        // A struct with closures of type parameters here, which the
+        // callee's type parameter holds in its types' convention (#883).
+        if expected is OpaqueType && holdsClosuresHere(given) {
+            let slot = newSlot(handed.type)
+            _ = emit(StoreInst(handed, slot, .Init))
+            if !reconveneHere(slot, given, none, toKnown: true) {
+                return none
+            }
+
+            return emit(LoadInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot])), .Take))
+        }
+
         if isOpaqueHere(given) || SilType.isIndirect(handed.type) {
             if SilType.sameErasingOpaque(handed.type, expected) {
                 return handed
@@ -1025,6 +1160,11 @@ extension FunctionLowering {
         // knows.
         let slot = newSlot(handed.type)
         _ = emit(StoreInst(handed, slot, .Init))
+        if FunctionLowering.reconvenes(handed.type, expected) {
+            // Its closures in the callee's convention (#867).
+            _ = reconvene(slot, handed.type, expected, toGeneric: true)
+        }
+
         return emit(LoadInst(emit(BuiltinInst("opaque_cast", .address(expected), [slot])), .Take))
     }
 }

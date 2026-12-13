@@ -163,11 +163,138 @@ extension FunctionLowering {
             }
         }
 
+        // What is evaluated already, before the reference is made, is only read.
+        let held = evaluated
         guard let named = root else {
-            return others.allSatisfy({ FunctionLowering.leavesAlone($0) })
+            return others.allSatisfy({ held[$0] != none || FunctionLowering.leavesAlone($0) })
         }
 
-        return others.allSatisfy({ !FunctionLowering.names($0, named) })
+        return others.allSatisfy({ held[$0] != none || !FunctionLowering.names($0, named) })
+    }
+
+    /// A mutating call on part of what a subscript's 'modify' gives, whose
+    /// arguments, or the indices along the place, could reach what the
+    /// reference refers into: those are evaluated first, in the order they
+    /// are written — an object the place is in, the indices from the root
+    /// out, then the arguments — and held in 'evaluated', so the access
+    /// begins once they are, as an inout argument's does, and nothing that
+    /// runs while it is held reaches it (#860). Nothing is evaluated where
+    /// an argument cannot be ahead of the call — one passed by reference,
+    /// a closure, which runs inside it — and the call reads the value out
+    /// and sets it back. False when what was evaluated failed.
+    fn evaluateBeforeModify(_ call: BoundCall, _ heldNodes: inout BoundExpression[>..]) -> Bool {
+        guard call.function.isMutating, let receiver = call.receiver, !(receiver is BoundSelfAccess), throughModify(receiver), !modifies(receiver, call.arguments) else {
+            return true
+        }
+
+        var parts: BoundExpression[>..] = []
+        if !formallyEvaluated(receiver, &parts) {
+            return true
+        }
+
+        let parameters = call.function.parameters
+        for (i, argument) in call.arguments.enumerated() {
+            if FunctionLowering.leavesAlone(argument) {
+                continue
+            }
+
+            let at = i < parameters.count ? i : parameters.count - 1
+            if at < 0 || parameters[at].isByReference || parameters[at].modifier == .InOut || parameters[at].modifier == .Out {
+                return true
+            }
+
+            if !FunctionLowering.evaluatesAhead(argument) {
+                return true
+            }
+
+            parts.append(argument)
+        }
+
+        var evaluating: BoundExpression[>..] = []
+        for part in parts {
+            if FunctionLowering.leavesAlone(part) || evaluated[part] != none {
+                continue
+            }
+
+            guard let type = lowerType(sub(part.type)), !SilType.isIndirect(type), !(type is AddressType) else {
+                return true
+            }
+
+            evaluating.append(part)
+        }
+
+        for part in evaluating {
+            if !evaluateOnce(part, &heldNodes) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a mutating call's argument, passed by value, can be
+    /// evaluated before the access to its receiver begins, as any argument
+    /// is before an inout one's: anything but a closure, which runs inside
+    /// the call, a variadic pack, and what throws, waits or takes an address
+    /// (#860).
+    static fn evaluatesAhead(_ argument: BoundExpression) -> Bool {
+        if FunctionLowering.unconverted(argument) is BoundClosure {
+            return false
+        }
+
+        if let pack = argument as? BoundArray, pack.isVariadicPack {
+            return false
+        }
+
+        if let address = FunctionLowering.unconverted(argument) as? BoundUnaryOperator, address.operatorKind == .AddressOf {
+            return false
+        }
+
+        for node in SilGen.descendants(argument) {
+            if node is BoundTry {
+                return false
+            }
+
+            if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Await {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// EvaluateBeforeModify's walk of the place, from its root out: the
+    /// indices along it, and an object it is in that is more than a
+    /// variable, in the order they are evaluated. False when its root is
+    /// more than a variable, and could not be evaluated ahead.
+    fn formallyEvaluated(_ place: BoundExpression, _ parts: inout BoundExpression[>..]) -> Bool {
+        if place.type.isReferenceType && !place.children.isEmpty {
+            parts.append(place)
+            return true
+        }
+
+        if let index = place as? BoundIndexAccess {
+            if !formallyEvaluated(index.receiver, &parts) {
+                return false
+            }
+
+            parts.append(contentsOf: index.indices)
+            return true
+        }
+
+        if let fieldAccess = place as? BoundFieldAccess, let receiver = fieldAccess.receiver {
+            return formallyEvaluated(receiver, &parts)
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            return formallyEvaluated(element.receiver, &parts)
+        }
+
+        if let conversion = place as? BoundConversion, conversion.conversionKind == .Identity || conversion.isForceUnwrap {
+            return formallyEvaluated(conversion.operand, &parts)
+        }
+
+        return place.children.isEmpty
     }
 
     /// A literal, or a plain read of a local or a parameter (LeavesAlone).
@@ -285,10 +412,16 @@ extension FunctionLowering {
             indices.append(BoundLocalAccess(index.syntax, indexLocal, narrowed: index.type))
         }
 
-        let read = BoundIndexAccess(subscripted.syntax, subscripted.type, subscripted.receiver, indices)
+        let receiver = subscripted.receiver
+        let opened = openedPlace(receiver, &borrows)
+        if opened.failed {
+            return none
+        }
+
+        let read = BoundIndexAccess(subscripted.syntax, subscripted.type, receiver, indices)
         read.subscriptFunction = subscripted.subscriptFunction
         read.substitution = subscripted.substitution
-        guard let currentValue = expression(read) else {
+        guard let currentValue = readOnOpened(receiver, opened.address, { self.expression(read) }) else {
             return none
         }
 
@@ -300,13 +433,13 @@ extension FunctionLowering {
         let taken = BoundUnaryOperator(subscripted.syntax, subscripted.type, .Move, BoundLocalAccess(subscripted.syntax, temporary, narrowed: subscripted.type))
         var setterArguments = indices
         setterArguments.append(taken)
-        let setterCall = BoundCall(subscripted.syntax, subscripted.receiver, setter, setterArguments)
+        let setterCall = BoundCall(subscripted.syntax, receiver, setter, setterArguments)
         setterCall.substitution = subscripted.substitution
         // The indices are copied into the read and the setter's call, so
         // their slots are emptied once it is made: a loop fills them again.
         let emptied = indexSlots
         borrows.append(WriteBack({
-            _ = self.expression(setterCall)
+            _ = self.writtenOnOpened(receiver, opened.address, { self.expression(setterCall) })
             for indexSlot in emptied {
                 _ = self.emit(DestroyAddrInst(indexSlot))
             }
@@ -687,6 +820,29 @@ extension FunctionLowering {
 
             let text = emit(BuiltinInst(format == none ? "generic_describe" : "generic_debug_describe", .string, [value, described]))
             end(value)
+            return text
+        }
+
+        // A struct, a union or a tuple made of them, laid out at run time:
+        // by its metadata too, from a slot of its own, a struct with
+        // closures of them converted there to its types' convention (#883).
+        if plainOrDebug && isHeldHere(part.type), let described = metadataOf(sub(part.type)), let held = lowerType(part.type) {
+            guard let value = expression(part) else {
+                return none
+            }
+
+            let slot = newSlot(held)
+            _ = emit(StoreInst(owned(value), slot, .Init))
+            if holdsClosuresHere(part.type) {
+                if !reconveneHere(slot, part.type, described, toKnown: true) {
+                    return none
+                }
+            }
+
+            let seen = emit(LoadBorrowInst(emit(BuiltinInst("opaque_cast", .address(SilGen.heldValue), [slot]))))
+            let text = emit(BuiltinInst(format == none ? "generic_describe" : "generic_debug_describe", .string, [seen, described]))
+            _ = emit(EndBorrowInst(seen))
+            _ = emit(DestroyAddrInst(slot))
             return text
         }
 
@@ -1152,15 +1308,11 @@ extension FunctionLowering {
         // whether what it holds is of a class that conforms.
         let kind = sub(operand.type).typeKind
         if kind == .Class || kind == .Actor {
-            guard let value = expression(operand), let classType = value.type as? ClassType else {
+            guard let value = expression(operand), value.type is ClassType else {
                 return none
             }
 
-            let box = emit(AllocRefInst(generator.existentialBox(classType)))
-            _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
-            let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
-            _ = emit(DestroyValueInst(box))
-            return asked
+            return castObject(value, cast)
         }
 
         guard let existential = borrow(operand) else {
@@ -1172,16 +1324,38 @@ extension FunctionLowering {
         return result
     }
 
-    /// 'shape as? Square', and 'as!', which traps where 'as?' gives none.
-    fn existentialDowncast(_ conversion: BoundConversion) -> SilValue? {
-        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
-        let target = castTarget(SilGen.asked(conversion, sub(conversion.type)))
-        guard let cast = castBox(conversion.operand, target, conversion), let result = cast.type as? EnumType else {
-            return none
+    /// An object, owned, asked by 'cast' whether its class conforms: put
+    /// in the box of its static class first, as castBox does.
+    fn castObject(_ value: SilValue, _ cast: (name: String, type: FunctionType)) -> SilValue {
+        let box = emit(AllocRefInst(generator.existentialBox(value.type as! ClassType)))
+        _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
+        let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
+        _ = emit(DestroyValueInst(box))
+        return asked
+    }
+
+    /// castBox of a value already lowered, owned, which it ends: an object
+    /// or an existential.
+    fn castHeld(_ value: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
+        guard let cast = generator.existentialCast(target, at.syntax) else {
+            destroy(value)
+            return missing(at, "the cast to '\(target.toDisplayString())'")
         }
 
-        if optional {
-            return cast
+        if value.type is ClassType {
+            return castObject(value, cast)
+        }
+
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(StructExtractInst(value, 0))]))
+        destroy(value)
+        return result
+    }
+
+    /// What a cast's optional result holds, which the code has said is
+    /// there: a trap, with 'message', where it is none.
+    fn forcedSome(_ cast: SilValue, _ message: String) -> SilValue? {
+        guard let result = cast.type as? EnumType else {
+            return none
         }
 
         let someIndex = result.caseIndex("Some")
@@ -1191,13 +1365,28 @@ extension FunctionLowering {
         jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: present)], absent))
 
         current = absent
-        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to '\(target.toDisplayString())' failed"))
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), message))
         jump(UnreachableInst())
 
         current = present
         let value = owned(payload)
         destroy(cast)
         return value
+    }
+
+    /// 'shape as? Square', and 'as!', which traps where 'as?' gives none.
+    fn existentialDowncast(_ conversion: BoundConversion) -> SilValue? {
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type))
+        let target = castTarget(SilGen.asked(conversion, sub(conversion.type)))
+        guard let cast = castBox(conversion.operand, target, conversion), cast.type is EnumType else {
+            return none
+        }
+
+        if optional {
+            return cast
+        }
+
+        return forcedSome(cast, "cast to '\(target.toDisplayString())' failed")
     }
 
     /// A call of the instance of a generic function that serves every type

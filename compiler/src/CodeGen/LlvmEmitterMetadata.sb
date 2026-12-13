@@ -276,7 +276,7 @@ extension LlvmEmitter {
             return "ptrtoint (ptr getelementptr (\(LlvmEmitter.objectType(classType)), ptr null, i32 0, i32 \(LlvmEmitter.objectSlot(classType, field))) to i64)"
         }
 
-        if let enumType = type as? EnumType, descriptor.type != none, !LlvmEmitter.isNullable(enumType), LlvmEmitter.niche(enumType) == none, LlvmEmitter.area(enumType).count > 0 {
+        if let enumType = type as? EnumType, descriptor.type != none, LlvmEmitter.isTagged(enumType), LlvmEmitter.area(enumType).count > 0 {
             return "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(enumType)), ptr null, i32 0, i32 1) to i64)"
         }
 
@@ -626,6 +626,33 @@ extension LlvmEmitter {
         body.append("  ret void\n}\n\n")
         helpers.append(body.build())
         return "@\"sable.boxers.register\""
+    }
+
+    /// A constructor that hands the runtime each reconvener the module
+    /// made, with its type's metadata ('sable_register_reconvener'): what
+    /// 'sable_reconvene' converts a generic struct's closures with where
+    /// code compiled once gives one away or takes one (#883). None for none
+    /// reached.
+    fn reconvenerRegistration(_ silModule: SilModule) -> String? {
+        var reconveners: (type: SilType, function: String)[>..] = []
+        for (_, d) in silModule.reconveners {
+            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
+                reconveners.append(d)
+            }
+        }
+
+        if reconveners.isEmpty {
+            return none
+        }
+
+        let body = TextBuilder("define internal void @\"sable.reconveners.register\"() {\nentry:\n")
+        for (type, function) in reconveners {
+            body.append("  call void @sable_register_reconvener(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
+        }
+
+        body.append("  ret void\n}\n\n")
+        helpers.append(body.build())
+        return "@\"sable.reconveners.register\""
     }
 
     /// A constructor that hands the runtime each type that asked for its
@@ -995,6 +1022,7 @@ extension LlvmEmitter {
         declare ptr @sable_slice_type(ptr, ptr)
         declare ptr @sable_aggregate_type(ptr, ptr, ptr)
         declare ptr @sable_tuple_type(ptr, i64, ptr)
+        declare ptr @sable_function_type(ptr, ptr, i64, ptr, i64, i64)
         declare ptr @sable_class_type(ptr, ptr, ptr)
         declare void @sable_register_generic_class(ptr, ptr)
         declare void @sable_opaque_share(ptr, ptr)
@@ -1022,6 +1050,8 @@ extension LlvmEmitter {
         declare ptr @sable_box_unique(ptr, ptr)
         declare void @sable_opaque_free(ptr)
         declare void @sable_register_boxer(ptr, ptr)
+        declare void @sable_register_reconvener(ptr, ptr)
+        declare void @sable_reconvene(ptr, ptr, i64)
         declare void @sable_register_callable(ptr, ptr)
         declare i64 @sable_callable_type_count()
         declare ptr @sable_callable_type(i64)
@@ -1359,6 +1389,12 @@ extension FunctionEmitter {
 
             case "existential_cast" => {
                 line("\(result()) = call zeroext i1 @sable_existential_cast(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]))")
+                return true
+            }
+
+            // A generic struct's closures converted where it is (#883).
+            case "reconvene_known", "reconvene_generic" => {
+                line("call void @sable_reconvene(ptr \(operands[0]), ptr \(operands[1]), i64 \(builtin.name == "reconvene_known" ? 1 : 0))")
                 return true
             }
 

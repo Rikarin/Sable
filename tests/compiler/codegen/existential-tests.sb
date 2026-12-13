@@ -1434,3 +1434,941 @@ async fn main() {
     print(await check(3))
     print(await check("text"))
 }
+//=== a-mutating-call-on-an-existentials-property-writes-it-back-through-the-witnesses
+// 'e.box.add(7)' on an 'inout any Holder': the property is read through
+// the getter's slot into a value of its own, changed there and handed to
+// the setter's slot, as Swift does — a stored conformer, a class, a
+// computed property whose getter and setter run once a change each, a
+// property of the property, a class-bound protocol, and a copy taken
+// before that keeps its value (#859).
+module Test
+
+struct Inner {
+    var values: Int[>..] = []
+    mutating fn add(_ x: Int) { values.append(x) }
+}
+
+struct Box {
+    var items: Int[>..] = []
+    var inner = Inner()
+    var label = "box"
+    mutating fn add(_ x: Int) { items.append(x) }
+}
+
+protocol Holder {
+    var box: Box { get set }
+}
+
+struct Stored: Holder {
+    var box = Box()
+}
+
+final class Shared: Holder {
+    var box = Box()
+}
+
+var gets = 0
+var sets = 0
+
+struct Computed: Holder {
+    var kept = Box()
+    var box: Box {
+        get {
+            gets += 1
+            return kept
+        }
+        set {
+            sets += 1
+            kept = newValue
+        }
+    }
+}
+
+protocol ClassHolder: AnyObject {
+    var box: Box { get set }
+}
+
+final class Owner: ClassHolder {
+    var box = Box()
+}
+
+fn change(_ e: inout any Holder) {
+    e.box.add(7)
+    e.box.items.append(8)
+    e.box.inner.add(1)
+}
+
+fn changeObject(_ o: any ClassHolder) {
+    o.box.add(3)
+    o.box.items.append(4)
+    o.box.inner.add(5)
+}
+
+fn show(_ e: any Holder) -> String => "\(e.box.items) \(e.box.inner.values) \(e.box.label)"
+
+@main
+fn main() {
+    var s: any Holder = Stored()
+    let before = s
+    change(&s)
+    s.box.label += "!"
+    print(show(s))
+    print(show(before))
+    s.box.add(9)
+    s.box.inner.values.removeAll()
+    print(show(s))
+
+    let object = Shared()
+    var c: any Holder = object
+    change(&c)
+    print(show(c))
+    print(object.box.items)
+
+    var d: any Holder = Computed()
+    change(&d)
+    print("gets \(gets) sets \(sets)")
+    print(show(d))
+
+    let owner = Owner()
+    changeObject(owner)
+    print("\(owner.box.items) \(owner.box.inner.values)")
+}
+//=== a-mutating-call-on-an-existentials-property-writes-it-back-through-the-witnesses-in-sil
+//@ source: a-mutating-call-on-an-existentials-property-writes-it-back-through-the-witnesses
+//@ run: dump sil --function Test.change
+//@ view: grep ^sil @|alloc_stack|"witness_generic|apply|load \[take\]|"box_project_unique"
+//=== a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Box<T> {
+    let value: T
+    let label: String
+}
+
+// A generic class laid out alike whatever T is: it holds T's values
+// behind a reference.
+final class Holder<T> {
+    let values: T[>..]
+
+    init(_ value: T) {
+        values = [value]
+    }
+
+    var value: T => values[0]
+}
+
+protocol Request {
+    associatedtype Response
+}
+
+struct Ask: Request {
+    alias Response = String
+    let question: String
+}
+
+protocol Runner {
+    fn make<T>(_ make: () -> T) -> T
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T
+    fn open<T>(_ box: Box<T>) -> T
+    fn hold<T>(_ value: T) -> Holder<T>
+    fn take<T>(_ holder: Holder<T>) -> T
+    fn later<T>(_ value: T) -> () -> T
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response
+    async fn wait<T>(_ next: async () throws -> T) throws -> T
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response
+}
+
+struct Plain: Runner {
+    let name: String
+
+    fn make<T>(_ make: () -> T) -> T { return make() }
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T { return step(step(value)) }
+    fn open<T>(_ box: Box<T>) -> T { return box.value }
+    fn hold<T>(_ value: T) -> Holder<T> { return Holder(value) }
+    fn take<T>(_ holder: Holder<T>) -> T { return holder.value }
+    fn later<T>(_ value: T) -> () -> T { return { value } }
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response { return try next() }
+    async fn wait<T>(_ next: async () throws -> T) throws -> T { return try await next() }
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        print("\(name) waits for \(type(of: request).name)")
+        return try await next()
+    }
+}
+
+final class Counting: Runner {
+    var calls = 0
+
+    fn make<T>(_ make: () -> T) -> T {
+        calls += 1
+        return make()
+    }
+
+    fn twice<T>(_ value: T, _ step: (T) -> T) -> T {
+        calls += 1
+        return step(step(value))
+    }
+
+    fn open<T>(_ box: Box<T>) -> T {
+        calls += 1
+        return box.value
+    }
+
+    fn hold<T>(_ value: T) -> Holder<T> {
+        calls += 1
+        return Holder(value)
+    }
+
+    fn take<T>(_ holder: Holder<T>) -> T {
+        calls += 1
+        return holder.value
+    }
+
+    fn later<T>(_ value: T) -> () -> T {
+        calls += 1
+        return { value }
+    }
+
+    fn answer<R: Request>(_ request: R, next: () throws -> R.Response) throws -> R.Response {
+        calls += 1
+        return try next()
+    }
+
+    async fn wait<T>(_ next: async () throws -> T) throws -> T {
+        calls += 1
+        return try await next()
+    }
+
+    async fn waitFor<R: Request>(_ request: R, next: async () throws -> R.Response) throws -> R.Response {
+        calls += 1
+        return try await next()
+    }
+}
+
+enum Failed: Error {
+    Once
+}
+
+async fn exercise(_ runner: any Runner) async {
+    let note = Note("held")
+    print(runner.make { 1 })
+    print(runner.make { "made " + note.text })
+    print(runner.twice(3) { $0 * 2 })
+    print(runner.twice("a") { $0 + note.text })
+    print(runner.open(Box(value: note.text + "!", label: "box")))
+    let held = runner.hold(note.text + " in a holder")
+    print(held.value)
+    print(runner.take(Holder(5)))
+    print(runner.take(held))
+    let later = runner.later(note.text + " later")
+    print(later())
+    print(runner.later(8)())
+    print(try! runner.answer(Ask(question: "q")) { "answered " + note.text })
+    print(try! await runner.wait { 7 })
+    print(try! await runner.wait { "waited " + note.text })
+    print(try! await runner.waitFor(Ask(question: "q")) { "awaited " + note.text })
+    do {
+        _ = try await runner.wait { () async throws -> String in throw Failed.Once }
+    } catch {
+        print("caught")
+    }
+}
+
+async fn generic<Q: Runner>(_ runner: Q) async {
+    let note = Note("given")
+    print(runner.make { "made " + note.text })
+    print(try! await runner.waitFor(Ask(question: "q")) { "awaited " + note.text })
+}
+
+@main
+async fn main() {
+    await exercise(Plain(name: "plain"))
+    let counting = Counting()
+    await exercise(counting)
+    print(counting.calls)
+    await generic(Plain(name: "generic"))
+    await generic(counting)
+    print(counting.calls)
+}
+//=== a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential-in-sil
+//@ source: a-requirement-generic-in-its-own-parameter-takes-closures-and-generic-structs-of-it-through-an-existential
+//@ run: dump sil
+//@ view: grep ^sil @\$generic\$witness\$Test\.Plain\$Test\.Runner\$\d\$\w+ :|witness_generic
+//=== a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Next<T> {
+    let run: () -> T
+}
+
+// A value of T beside its closure: held indirectly where T is opaque.
+struct Pair<T> {
+    let value: T
+    let step: (T) -> T
+}
+
+struct Step<T, U> {
+    let label: String
+    let run: async (T) throws -> U
+}
+
+protocol Runs {
+    fn go() -> String
+}
+
+extension Next: Runs {
+    fn go() -> String {
+        return "went \(run())"
+    }
+}
+
+protocol P {
+    fn g<T>(_ next: Next<T>) -> T
+    fn wrap<T>(_ value: T) -> Next<T>
+    fn twice<T>(_ pair: Pair<T>) -> T
+    fn pair<T>(_ value: T, _ step: @escaping (T) -> T) -> Pair<T>
+    async fn apply<T, U>(_ step: Step<T, U>, _ value: T) throws -> U
+}
+
+struct S: P {
+    fn g<T>(_ next: Next<T>) -> T { return next.run() }
+    fn wrap<T>(_ value: T) -> Next<T> { return Next(run: { value }) }
+    fn twice<T>(_ pair: Pair<T>) -> T { return pair.step(pair.step(pair.value)) }
+    fn pair<T>(_ value: T, _ step: @escaping (T) -> T) -> Pair<T> { return Pair(value: value, step: step) }
+    async fn apply<T, U>(_ step: Step<T, U>, _ value: T) throws -> U { return try await step.run(value) }
+}
+
+final class C: P {
+    var calls = 0
+
+    fn g<T>(_ next: Next<T>) -> T {
+        calls += 1
+        return next.run()
+    }
+
+    fn wrap<T>(_ value: T) -> Next<T> {
+        calls += 1
+        return Next(run: { value })
+    }
+
+    fn twice<T>(_ pair: Pair<T>) -> T {
+        calls += 1
+        return pair.step(pair.step(pair.value))
+    }
+
+    fn pair<T>(_ value: T, _ step: @escaping (T) -> T) -> Pair<T> {
+        calls += 1
+        return Pair(value: value, step: step)
+    }
+
+    async fn apply<T, U>(_ step: Step<T, U>, _ value: T) throws -> U {
+        calls += 1
+        return try await step.run(value)
+    }
+}
+
+enum Failed: Error {
+    Once
+}
+
+async fn exercise(_ p: any P) async {
+    let note = Note("held")
+    print(p.g(Next(run: { 1 })))
+    print(p.g(Next(run: { "two " + note.text })))
+    let wrapped = p.wrap(note.text + " wrapped")
+    print(wrapped.run())
+    print(p.wrap(3).run())
+    print(p.twice(Pair(value: 5, step: { $0 * 3 })))
+    print(p.twice(Pair(value: "a", step: { $0 + note.text })))
+    let made = p.pair(note.text, { $0 + "!" })
+    print(made.step(made.value))
+    print(try! await p.apply(Step(label: "count", run: { (s: String) async throws -> Int in s.count }), note.text))
+    print(try! await p.apply(Step(label: "join", run: { (n: Int) async throws -> String in "\(n) " + note.text }), 4))
+    do {
+        _ = try await p.apply(Step(label: "fail", run: { (n: Int) async throws -> Int in throw Failed.Once }), 1)
+    } catch {
+        print("caught")
+    }
+}
+
+async fn generic<Q: P>(_ q: Q) async {
+    let note = Note("given")
+    print(q.g(Next(run: { note.text })))
+    print(q.wrap(note.text).run())
+    print(q.twice(Pair(value: 2, step: { $0 + 1 })))
+    print(try! await q.apply(Step(label: "len", run: { (s: String) async throws -> Int in s.count + 1 }), note.text))
+}
+
+// Compiled once: it calls itself with Next of another type.
+fn nest<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return "\(next.run())"
+    }
+
+    return nest(Next(run: { (next.run(), depth) }), depth - 1)
+}
+
+// Compiled once, given a Next the caller made as a T of its own, and
+// giving it back as it is.
+fn carry<T, U>(_ value: T, _ extra: U, _ depth: Int) -> T {
+    if depth == 0 {
+        return value
+    }
+
+    return carry(value, [extra], depth - 1)
+}
+
+@main
+async fn main() {
+    await exercise(S())
+    let c = C()
+    await exercise(c)
+    print(c.calls)
+    await generic(S())
+    await generic(c)
+    let note = Note("nested")
+    print(nest(Next(run: { note.text }), 2))
+    let carried = carry(Next(run: { note.text + " carried" }), 1, 2)
+    print(carried.run())
+    let erased: any Any = carry(Next(run: { note.text + " erased" }), 1, 2)
+    if let back = erased as? Next<String> {
+        print(back.run())
+    }
+}
+//=== a-generic-struct-with-closures-made-in-code-compiled-once-is-erased-and-cast-back
+// A Next<T> made in code compiled once (each function recurses with a
+// larger type) holds its closure in the generic convention; an existential,
+// or a value of a type parameter's, holds it in the convention of its types.
+// Given to a generic function's or a requirement's type parameter, erased,
+// appended to an array of 'any Any', stored in a field of one or written
+// out, its closure is converted by the reconverter code that knows the type
+// registered (#883), so 'as? Next<Int[]>' there calls it; 'as? Next<T>' in
+// code compiled once converts it back, and erasing it again forth.
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Next<T> {
+    let run: () -> T
+}
+
+// One held indirectly where T is opaque, a value beside its closure.
+struct Pair<T> {
+    let value: T
+    let step: (T) -> T
+}
+
+final class Holder {
+    var value: any Any = 0
+}
+
+protocol Taker {
+    fn take<U>(_ value: U) -> any Any
+}
+
+struct Takes: Taker {
+    fn take<U>(_ value: U) -> any Any { return value }
+}
+
+fn hold<U>(_ value: U) -> any Any {
+    return value
+}
+
+fn viaGeneric<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return hold(next)
+    }
+
+    return viaGeneric(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaWitness<T>(_ next: Next<T>, _ taker: any Taker, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return taker.take(next)
+    }
+
+    return viaWitness(Next(run: { [next.run()] }), taker, depth - 1)
+}
+
+fn viaAny<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let erased: any Any = next
+        return erased
+    }
+
+    return viaAny(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaArray<T>(_ next: Next<T>, _ depth: Int, _ into: inout (any Any)[>..]) {
+    if depth == 0 {
+        into.append(next)
+        return
+    }
+
+    viaArray(Next(run: { [next.run()] }), depth - 1, &into)
+}
+
+fn viaField<T>(_ next: Next<T>, _ depth: Int, _ holder: Holder) {
+    if depth == 0 {
+        holder.value = next
+        return
+    }
+
+    viaField(Next(run: { [next.run()] }), depth - 1, holder)
+}
+
+fn viaText<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return "\(next) \(next.run())"
+    }
+
+    return viaText(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaPair<T>(_ pair: Pair<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return hold(pair)
+    }
+
+    return viaPair(Pair(value: [pair.value], step: { [pair.step($0[0])] }), depth - 1)
+}
+
+// 'as? Next<T>' where T is known only by its metadata: the closure called
+// here, and wrapped in another erased again.
+fn viaCast<T>(_ value: any Any, _ seed: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        if let next = value as? Next<T> {
+            print("cast \(next.run())")
+            let again: any Any = Next(run: { [next.run(), seed] })
+            return again
+        }
+
+        return 0
+    }
+
+    return viaCast(value, [seed], depth - 1)
+}
+
+@main
+fn main() {
+    let note = Note("held")
+    if let n = viaGeneric(Next(run: { 1 }), 1) as? Next<Int[]> {
+        print(n.run())
+    }
+
+    if let n = viaGeneric(Next(run: { note.text }), 2) as? Next<String[][]> {
+        print(n.run())
+    }
+
+    if let n = viaWitness(Next(run: { 2 }), Takes(), 1) as? Next<Int[]> {
+        print(n.run())
+    }
+
+    if let n = viaAny(Next(run: { 3 }), 2) as? Next<Int[][]> {
+        print(n.run())
+    }
+
+    var all: (any Any)[>..] = []
+    viaArray(Next(run: { 4 }), 1, &all)
+    viaArray(Next(run: { note.text + " too" }), 1, &all)
+    for each in all {
+        if let n = each as? Next<Int[]> {
+            print(n.run())
+        } else if let n = each as? Next<String[]> {
+            print(n.run())
+        }
+    }
+
+    let holder = Holder()
+    viaField(Next(run: { 5 }), 1, holder)
+    if let n = holder.value as? Next<Int[]> {
+        print(n.run())
+    }
+
+    print(viaText(Next(run: { 6 }), 1))
+
+    if let p = viaPair(Pair(value: 7, step: { $0 * 2 }), 1) as? Pair<Int[]> {
+        print(p.step(p.value))
+    }
+
+    let back = viaCast(Next(run: { [8] }) as any Any, 9, 1)
+    if let n = back as? Next<Int[][]> {
+        print(n.run())
+    }
+
+    let unknown = viaCast(Next(run: { 1 }) as any Any, 9, 1)
+    print(unknown is Next<Int[][]>)
+}
+//=== a-generic-struct-with-closures-made-in-code-compiled-once-reaches-an-existential-of-a-protocol-and-comes-back-from-a-type-parameter
+// A Next<T> or a Pair<T> of code compiled once (each function recurses with
+// a larger type) is erased to 'any Runs': the template's witnesses convert
+// Self, a parameter and a result of Self, and a self they change, from the
+// convention of its types (#894). Given to a callee that gives it back,
+// changes it inout, takes a variadic list of it or asks Runs of it, it is
+// converted for the call and back; 'case let n as Next<T>' converts as
+// 'as?' does. A type no code that knows it made is written with its
+// closure's real signature, and named as one known is.
+module Test
+
+final class Counter {
+    var count = 0
+}
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+protocol Runs {
+    fn go() -> String
+    fn again() -> Self
+    fn same(as other: Self) -> String
+    mutating fn twice()
+}
+
+struct Next<T>: Runs {
+    var run: () -> T
+
+    fn go() -> String { return "went \(run())" }
+
+    fn again() -> Self {
+        return Next(run: { self.run() })
+    }
+
+    fn same(as other: Self) -> String { return "\(run()) \(other.run())" }
+
+    mutating fn twice() {
+        let first = run
+        run = {
+            _ = first()
+            return first()
+        }
+    }
+}
+
+// One held indirectly where T is opaque, a value beside its closure.
+struct Pair<T>: Runs {
+    let value: T
+    let step: (T) -> T
+
+    fn go() -> String { return "stepped \(step(value))" }
+
+    fn again() -> Self { return Pair(value: step(value), step: step) }
+
+    fn same(as other: Self) -> String { return "\(value) \(other.value)" }
+
+    mutating fn twice() { }
+}
+
+fn same<U>(_ value: U) -> U {
+    return value
+}
+
+fn replace<U>(_ value: inout U, with other: U) {
+    value = other
+}
+
+fn last<U>(_ values: U...) -> U {
+    return values[values.count - 1]
+}
+
+fn went<U: Runs>(_ value: U) -> String {
+    var changed = value.again()
+    changed.twice()
+    return "\(value.go()); \(changed.go()); \(value.same(as: changed))"
+}
+
+fn viaRuns<T>(_ next: Next<T>, _ depth: Int) -> any Runs {
+    if depth == 0 {
+        return next
+    }
+
+    return viaRuns(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaPair<T>(_ pair: Pair<T>, _ depth: Int) -> any Runs {
+    if depth == 0 {
+        return pair
+    }
+
+    return viaPair(Pair(value: [pair.value], step: { [pair.step($0[0])] }), depth - 1)
+}
+
+fn viaSame<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let back = same(next)
+        print("same \(back.run())")
+        return back
+    }
+
+    return viaSame(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaInout<T>(_ next: Next<T>, _ seed: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        var changed = next
+        print("before \(changed.run())")
+        replace(&changed, with: Next(run: { seed }))
+        print("inout \(changed.run())")
+        return changed
+    }
+
+    return viaInout(Next(run: { [next.run()] }), [seed], depth - 1)
+}
+
+fn viaVariadic<T>(_ next: Next<T>, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let chosen = last(Next(run: { next.run() }), next)
+        print("variadic \(chosen.run())")
+        return chosen
+    }
+
+    return viaVariadic(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaProtocol<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return went(next)
+    }
+
+    return viaProtocol(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn viaMatch<T>(_ value: any Any, _ seed: T, _ depth: Int) -> String {
+    if depth == 0 {
+        match value {
+            case let n as Next<T> => return "matched \(n.run())"
+            default               => return "no match"
+        }
+    }
+
+    return viaMatch(value, [seed], depth - 1)
+}
+
+fn viaText<T>(_ next: Next<T>, _ depth: Int) -> String {
+    if depth == 0 {
+        return "\(next)"
+    }
+
+    return viaText(Next(run: { [next.run()] }), depth - 1)
+}
+
+fn boxOf<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return Next(run: { value })
+    }
+
+    return boxOf([value], depth - 1)
+}
+
+@main
+fn main() {
+    let note = Note("held")
+    let counter = Counter()
+    var runs = viaRuns(Next(run: {
+        counter.count += 1
+        return note.text
+    }), 1)
+    print(runs.go())
+    print(runs.again().go())
+    runs.twice()
+    print(runs.go())
+    print(counter.count)
+    if let n = runs as? Next<String[]> {
+        print(n.run())
+    }
+
+    print(viaRuns(Next(run: { 1 }), 2).go())
+    print(viaPair(Pair(value: 2, step: { $0 * 3 }), 1).go())
+
+    if let n = viaSame(Next(run: { note.text }), 1) as? Next<String[]> {
+        print(n.run())
+    }
+
+    if let n = viaInout(Next(run: { 1 }), 2, 1) as? Next<Int[]> {
+        print(n.run())
+    }
+
+    if let n = viaVariadic(Next(run: { note.text }), 1) as? Next<String[]> {
+        print(n.run())
+    }
+
+    print(viaProtocol(Next(run: { 3 }), 1))
+    print(viaProtocol(Next(run: { note.text }), 2))
+    print(viaMatch(Next(run: { [4] }) as any Any, 5, 1))
+    print(viaMatch(Next(run: { 4 }) as any Any, 5, 1))
+
+    // A type no code that knows it made: written by its metadata, its
+    // closure by its signature.
+    print(viaText(Next(run: { 6 }), 3))
+    print("\(type(of: boxOf(7, 2)))")
+    print("\(Next<Int[][]>.self)")
+    print("\(type(of: boxOf(7, 2)))" == "\(Next<Int[][]>.self)")
+}
+//=== a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once-in-sil
+//@ source: a-generic-struct-with-closures-of-its-parameters-is-laid-out-at-run-time-through-a-witness-table-and-in-code-compiled-once
+//@ run: dump sil
+//@ view: grep ^sil @\$generic\$witness\$Test\.S\$Test\.P\$\d\$\w+ :|^sil @Test\.nest\$generic :
+//=== a-generic-struct-union-or-tuple-made-in-code-compiled-once-is-erased-to-an-existential
+// Inside code compiled once (each function recurses with a larger type) a
+// Box<T>, an Either<T> and a (T, String), laid out at run time, are erased
+// as a value of a type known is (#883): to 'any Any', to 'any Sized'
+// through the table the registry makes of the template for the instance,
+// appended to an array of 'any Any' and stored in a field of one, and given
+// back by a witness compiled once; 'as?' and 'is' where the types are known
+// give them back.
+module Test
+
+protocol Sized {
+    fn size() -> Int
+}
+
+struct Box<T>: Sized {
+    let value: T
+    let tag: String
+
+    fn size() -> Int { return tag.count }
+}
+
+union Either<T> {
+    Left(value: T)
+    Right(text: String)
+}
+
+final class Holder {
+    var value: any Any = 0
+}
+
+fn asAny<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let e: any Any = Box(value: value, tag: "any")
+        return e
+    }
+
+    return asAny([value], depth - 1)
+}
+
+fn asSized<T>(_ value: T, _ depth: Int) -> any Sized {
+    if depth == 0 {
+        return Box(value: value, tag: "sized")
+    }
+
+    return asSized((value, depth), depth - 1)
+}
+
+fn asCase<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        let e: any Any = Either<T>.Left(value: value)
+        return e
+    }
+
+    return asCase([value], depth - 1)
+}
+
+fn asTuple<T>(_ value: T, _ depth: Int) -> any Any {
+    if depth == 0 {
+        return (value, "tuple")
+    }
+
+    return asTuple([value], depth - 1)
+}
+
+fn into<T>(_ value: T, _ depth: Int, _ all: inout (any Any)[>..]) {
+    if depth == 0 {
+        all.append(Box(value: value, tag: "array"))
+        all.append((value, 2))
+        return
+    }
+
+    into([value], depth - 1, &all)
+}
+
+fn store<T>(_ value: T, _ depth: Int, _ holder: Holder) {
+    if depth == 0 {
+        holder.value = Box(value: value, tag: "field")
+        return
+    }
+
+    store([value], depth - 1, holder)
+}
+
+protocol Maker {
+    fn make<T>(_ value: T) -> any Sized
+}
+
+struct Makes: Maker {
+    fn make<T>(_ value: T) -> any Sized { return Box(value: value, tag: "witness") }
+}
+
+@main
+fn main() {
+    let a = asAny("x", 2)
+    if let b = a as? Box<String[][]> {
+        print("\(b.value) \(b.tag)")
+    }
+    print(a is Box<String[][]>)
+    print(a is Box<String[]>)
+
+    let s = asSized(3, 1)
+    print(s.size())
+    if let b = s as? Box<(Int, Int)> {
+        print("\(b.value.0) \(b.value.1) \(b.tag)")
+    }
+
+    let c = asCase(7, 1)
+    if let e = c as? Either<Int[]> {
+        if case .Left(let v) = e {
+            print("left \(v)")
+        }
+    }
+
+    if let t = asTuple("t", 1) as? (String[], String) {
+        print("\(t.0) \(t.1)")
+    }
+
+    var all: (any Any)[>..] = []
+    into(5, 1, &all)
+    if let b = all[0] as? Box<Int[]> {
+        print("\(b.value) \(b.tag)")
+    }
+    if let t = all[1] as? (Int[], Int) {
+        print("\(t.0) \(t.1)")
+    }
+
+    let holder = Holder()
+    store("f", 2, holder)
+    if let b = holder.value as? Box<String[][]> {
+        print("\(b.value) \(b.tag)")
+    }
+
+    let maker: any Maker = Makes()
+    let made = maker.make("hi")
+    print(made.size())
+    if let b = made as? Box<String> {
+        print("\(b.value) \(b.tag)")
+    }
+}

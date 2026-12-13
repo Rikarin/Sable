@@ -226,7 +226,7 @@ fn matmul{n}() {{
 fn matmul{n}OfF64AndF32() {{
     let a = arange({shape_text(sa)}, from: 1).map {{ F64($0) / 8 }}
     let b = arange({shape_text(sb)}, from: -3).map {{ F64($0) / 4 }}
-    expectClose(Tensor.matmul(a, b), {shape_text(np.shape(fresult))}, {elements_text(fresult)})
+    expectClose(.matmul(a, b), {shape_text(np.shape(fresult))}, {elements_text(fresult)})
     let narrow = Tensor.matmul(a.map {{ F32($0) }}, b.map {{ F32($0) }}).map {{ F64($0) }}
     expectClose(narrow, {shape_text(np.shape(fresult))}, {elements_text(fresult)})
 }}

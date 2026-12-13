@@ -18,6 +18,11 @@ import Sable.Text
 
 extension FunctionEmitter {
     fn simd(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
+        if SimdBuiltins.instructionFamily(builtin.name) != none {
+            instruction(builtin, operands, result)
+            return
+        }
+
         let op = SimdBuiltins.op(builtin.name)
         let first = builtin.operands[0].type as? VectorType
         match op {
@@ -367,14 +372,49 @@ extension FunctionEmitter {
         return results[0]
     }
 
+    /// The mask of a shuffle that widens a vector of 'count' lanes to 16
+    /// with a vector of zeros beside it: its lanes, then the zeros' first.
+    static fn padded(_ count: Int) -> String {
+        var lanes: String[>..] = []
+        for i in 0..<16 {
+            lanes.append("i32 \(i < count ? i : count)")
+        }
+
+        return lanes.joined(separator: ", ")
+    }
+
     /// Each byte replaced by the table's entry it numbers, or zero where the
-    /// table has none: NEON's tbl of up to four registers, and elsewhere —
-    /// SSE2 has no such shuffle — a lane at a time.
+    /// table has none: NEON's tbl of up to four registers; on x86-64, in a
+    /// function that has SSSE3, its pshufb ('shuffleLookup'); and elsewhere
+    /// — SSE2, the baseline, has no such shuffle — a lane at a time.
     fn lookup(_ table: VectorType, _ resultType: VectorType, _ entries: String, _ indices: String) -> String {
+        if let found = shuffleLookup(table, resultType, entries, indices) {
+            return found
+        }
+
         let block = VectorType(.u8, 16)
-        let tableFits = table.count == 16 || table.count == 32 || table.count == 64
-        let resultFits = resultType.count == 16 || resultType.count == 32 || resultType.count == 64
+        let tableFits = table.count <= 16 || table.count == 32 || table.count == 64
+        let resultFits = resultType.count <= 16 || resultType.count == 32 || resultType.count == 64
         if emitter.arch == "arm64" && tableFits && resultFits {
+            if resultType.count < 16 {
+                // Fewer indices than a register's: looked up as 16, the
+                // lanes past them dropped.
+                let wide = fresh()
+                line("\(wide) = shufflevector \(LlvmEmitter.type(resultType)) \(indices), \(LlvmEmitter.type(resultType)) zeroinitializer, <16 x i32> <\(FunctionEmitter.padded(resultType.count))>")
+                let found = lookup(table, block, entries, wide)
+                let narrow = fresh()
+                line("\(narrow) = \(FunctionEmitter.shuffle(block, found, "poison", FunctionEmitter.lanes(0, resultType.count)))")
+                return narrow
+            }
+
+            if table.count < 16 {
+                // A smaller table is a register's with zeros past it: tbl
+                // gives zero there, as for an index past the register.
+                let wide = fresh()
+                line("\(wide) = shufflevector \(LlvmEmitter.type(table)) \(entries), \(LlvmEmitter.type(table)) zeroinitializer, <16 x i32> <\(FunctionEmitter.padded(table.count))>")
+                return lookup(block, resultType, wide, indices)
+            }
+
             if resultType.count > 16 {
                 // A wider vector of indices by halves.
                 let half = VectorType(.u8, resultType.count / 2)
@@ -434,6 +474,151 @@ extension FunctionEmitter {
         line("\(inside) = icmp ult \(LlvmEmitter.type(resultType)) \(indices), \(FunctionEmitter.constant(resultType, "\(table.count)"))")
         line("\(kept) = select <\(resultType.count) x i1> \(inside), \(LlvmEmitter.type(resultType)) \(built), \(LlvmEmitter.type(resultType)) zeroinitializer")
         return kept
+    }
+
+    /// Whether the function is compiled for SSSE3 on x86-64: a build of a
+    /// '@vectorised' function for AVX2 or AVX-512, or a function using the
+    /// processor's instructions, which is compiled for SSSE3 with them
+    /// ('featuresOf'), or a copy of a function for one (featureCopies) —
+    /// found before any of its instructions is written.
+    var hasSsse3: Bool {
+        get {
+            if let known = ssse3Known {
+                return known
+            }
+
+            var has = emitter.arch == "x86_64" && (LlvmEmitter.vectorBytes(suffix) > 16 || (emitter.buildFeatures(suffix) ?? "").contains("+ssse3"))
+            if emitter.arch == "x86_64" && !has {
+                for block in function.blocks {
+                    for instruction in block.instructions {
+                        if let builtin = instruction as? BuiltinInst, let family = SimdBuiltins.instructionFamily(builtin.name),
+                            (SimdBuiltins.instructionArch(builtin.name) ?? "x86_64") == "x86_64",
+                            let features = FunctionEmitter.featuresOf(family, "x86_64"), features.contains("+ssse3") {
+                            has = true
+                        }
+                    }
+                }
+            }
+
+            ssse3Known = has
+            return has
+        }
+    }
+
+    /// The lookup by SSSE3's pshufb, where the function has it, or none:
+    /// sixteen entries of the table at a time, each in every 128 bits of a
+    /// register of the function's (AVX2's vpshufb and AVX-512's look up
+    /// within each 128 bits), the indices moved down to that block's and
+    /// added to with saturation to 0x70 and more, so that one under 16
+    /// keeps its low four bits and the rest set the high bit, which pshufb
+    /// makes zero; the blocks' results or'ed. A table of fewer than sixteen
+    /// is made sixteen by zeros, and fewer indices than sixteen fill one
+    /// register. Without AVX-512's VBMI (which the AVX-512 build does not
+    /// promise) there is no vpermb to look up 64 at once.
+    fn shuffleLookup(_ table: VectorType, _ resultType: VectorType, _ entries: String, _ indices: String) -> String? {
+        let count = resultType.count
+        if !hasSsse3 || table.count > 64 || count > 64 || (count & (count - 1)) != 0 {
+            return none
+        }
+
+        let registers = LlvmEmitter.vectorBytes(suffix)
+        let width = count < 16 ? 16 : count < registers ? count : registers
+        if count > width {
+            // A register of indices at a time, the results side by side.
+            let part = VectorType(.u8, width)
+            var results: String[>..] = []
+            for p in 0..<(count / width) {
+                let piece = fresh()
+                line("\(piece) = \(FunctionEmitter.shuffle(resultType, indices, "poison", FunctionEmitter.lanes(p * width, width)))")
+                results.append(shuffleLookup(table, part, entries, piece)!)
+            }
+
+            var type = part
+            while results.count > 1 {
+                var joined: String[>..] = []
+                var i = 0
+                while i < results.count {
+                    let j = fresh()
+                    line("\(j) = \(FunctionEmitter.shuffle(type, results[i], results[i + 1], FunctionEmitter.lanes(0, type.count * 2)))")
+                    joined.append(j)
+                    i += 2
+                }
+
+                results = joined
+                type = VectorType(.u8, type.count * 2)
+            }
+
+            return results[0]
+        }
+
+        let register = VectorType(.u8, width)
+        let t = LlvmEmitter.type(register)
+        var wanted = indices
+        if count < width {
+            wanted = fresh()
+            var mask = FunctionEmitter.lanes(0, count)
+            for _ in count..<width {
+                mask.append(count)
+            }
+
+            line("\(wanted) = \(FunctionEmitter.shuffle(resultType, indices, "zeroinitializer", mask))")
+        }
+
+        let block = VectorType(.u8, 16)
+        let name = width == 16 ? "llvm.x86.ssse3.pshuf.b.128" : width == 32 ? "llvm.x86.avx2.pshuf.b" : "llvm.x86.avx512.pshuf.b.512"
+        let callee = intrinsic(name, t, [t, t])
+        var found: String? = none
+        for k in 0..<(table.count < 16 ? 1 : table.count / 16) {
+            var entriesOfBlock = entries
+            if table.count < 16 {
+                entriesOfBlock = fresh()
+                var mask = FunctionEmitter.lanes(0, table.count)
+                for _ in table.count..<16 {
+                    mask.append(table.count)
+                }
+
+                line("\(entriesOfBlock) = \(FunctionEmitter.shuffle(table, entries, "zeroinitializer", mask))")
+            } else if table.count > 16 {
+                entriesOfBlock = fresh()
+                line("\(entriesOfBlock) = \(FunctionEmitter.shuffle(table, entries, "poison", FunctionEmitter.lanes(k * 16, 16)))")
+            }
+
+            if width > 16 {
+                let copies = fresh()
+                var mask: Int[>..] = []
+                for _ in 0..<(width / 16) {
+                    mask.append(contentsOf: FunctionEmitter.lanes(0, 16))
+                }
+
+                line("\(copies) = \(FunctionEmitter.shuffle(block, entriesOfBlock, "poison", mask))")
+                entriesOfBlock = copies
+            }
+
+            var moved = wanted
+            if k > 0 {
+                moved = fresh()
+                line("\(moved) = sub \(t) \(wanted), \(FunctionEmitter.constant(register, "\(k * 16)"))")
+            }
+
+            let clamped = callLanes("llvm.uadd.sat", register, [moved, FunctionEmitter.constant(register, "112")])
+            let shuffled = fresh()
+            line("\(shuffled) = call \(t) \(callee)(\(t) \(entriesOfBlock), \(t) \(clamped))")
+            if let before = found {
+                let both = fresh()
+                line("\(both) = or \(t) \(before), \(shuffled)")
+                found = both
+            } else {
+                found = shuffled
+            }
+        }
+
+        if count < width {
+            let narrowed = fresh()
+            line("\(narrowed) = \(FunctionEmitter.shuffle(register, found!, "poison", FunctionEmitter.lanes(0, count)))")
+            return narrowed
+        }
+
+        return found!
     }
 
     /// A lane's index outside 0..<count traps.

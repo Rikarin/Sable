@@ -140,14 +140,90 @@ extension String {
         return offset >= 0 && offset < self.utf8Count && (self.utf8Byte(offset) & 0xC0) != 0x80
     }
 
-    @builtin("string_index_scalar")
-    fn scalar(at offset: Int) -> Char
+    // Reading and stepping at a byte offset. An offset is a plain number a
+    // program can carry from one string to another, so each checks that it
+    // is in the string and at a scalar's first byte, and traps if not,
+    // rather than decode from the middle of a scalar or past the end. The
+    // string's bytes are well-formed UTF-8, so a lead byte's continuation
+    // bytes are there. An ASCII byte, the common case, is read inline; a
+    // wider scalar is decoded out of line.
 
-    @builtin("string_index_after")
-    fn offsetAfter(_ offset: Int) -> Int
+    /// The scalar whose bytes start at the offset.
+    @inline(always)
+    fn scalar(at offset: Int) -> Char {
+        let lead = self.utf8Byte(offset)
+        if lead < 0x80 {
+            return Char.scalar(Int(lead)).1
+        }
 
-    @builtin("string_index_before")
-    fn offsetBefore(_ offset: Int) -> Int
+        return self.wideScalar(at: offset, lead)
+    }
+
+    /// The scalar of two to four bytes that starts at the offset with the
+    /// lead byte; a continuation byte there traps. Out of line, as the
+    /// rare case.
+    @inline(never)
+    fn wideScalar(at offset: Int, _ lead: U8) -> Char {
+        if lead < 0xC0 {
+            fatalError("string index not on a character boundary")
+        }
+
+        let second = Int(self.utf8Byte(offset &+ 1) & 0x3F)
+        if lead < 0xE0 {
+            return Char.scalar((Int(lead & 0x1F) << 6) | second).1
+        }
+
+        let third = Int(self.utf8Byte(offset &+ 2) & 0x3F)
+        if lead < 0xF0 {
+            return Char.scalar((Int(lead & 0x0F) << 12) | (second << 6) | third).1
+        }
+
+        let fourth = Int(self.utf8Byte(offset &+ 3) & 0x3F)
+        return Char.scalar((Int(lead & 0x07) << 18) | (second << 12) | (third << 6) | fourth).1
+    }
+
+    /// Where the scalar after the one that starts at the offset starts.
+    @inline(always)
+    fn offsetAfter(_ offset: Int) -> Int {
+        let lead = self.utf8Byte(offset)
+        if lead < 0x80 {
+            return offset &+ 1
+        }
+
+        return offset &+ String.wideLength(lead)
+    }
+
+    /// How many bytes the scalar a lead byte of two to four starts takes; a
+    /// continuation byte traps.
+    @inline(never)
+    static fn wideLength(_ lead: U8) -> Int {
+        if lead < 0xC0 {
+            fatalError("string index not on a character boundary")
+        }
+
+        return lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4
+    }
+
+    /// Where the scalar before the offset, a scalar's start or the end,
+    /// starts.
+    @inline(always)
+    fn offsetBefore(_ offset: Int) -> Int {
+        let count = self.utf8Count
+        if offset <= 0 || offset > count {
+            fatalError("string index out of range")
+        }
+
+        if offset < count && (self.utf8Byte(offset) & 0xC0) == 0x80 {
+            fatalError("string index not on a character boundary")
+        }
+
+        var before = offset &- 1
+        while (self.utf8Byte(before) & 0xC0) == 0x80 {
+            before = before &- 1
+        }
+
+        return before
+    }
 
     @builtin("string_utf8_slice")
     fn utf8Slice(_ from: Int, _ to: Int) -> String

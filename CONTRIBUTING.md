@@ -177,9 +177,10 @@ text a change alters still need a grep, and CI runs everything.
 Most of `tests/compiler/codegen` compiles a program and runs it, natively,
 and with `agree: interpret` in the interpreter too. What keeps it quicker:
 
-- **The standard library checked once.** Once a build has checked the
-  library's every body, and lowered and verified its every function, with a
-  program that could not change any of that, the next such build checks only
+- **The standard library checked once.** Once a build (or a `sable check`)
+  has checked the library's every body, and lowered and verified its every
+  function, with a program that could not change any of that, the next such
+  build checks only
   its own bodies and lowers only the library functions it reaches
   (`LibraryCheck`, `compiler/src/Driver/LibraryCheck.sb`): a small program
   binds a few of the library's files, not all of them. It is remembered for

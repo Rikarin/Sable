@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""runtime/checksums.c's CRC folding and reduction constants, worked out and checked.
+"""CrcFolding.sb's CRC folding and reduction constants, worked out and checked.
 
     python3 -I tools/conformance/hashing/constants.py
 
-Prints, for each CRC, the four folding constants checksums.c's table has and
-the three of its Barrett reduction, and checks what it does with them (four
-lanes of sixteen bytes, sixty-four bytes a step, then sixteen, or one lane
-sixteen bytes a step for fewer than sixty-four; the sixteen bytes left reduced
-to the register, then the bytes after them) against the CRC computed a bit at
-a time, at every length from 16 to 300 and some thousands. Exits with 1 if any
+Prints, for each CRC, the four folding constants of Sable.IO.Hashing's
+CrcFolding.sb (crcBy64, crcBy16) and the three of its Barrett reduction
+(crcBarrett), and checks what it does with them (four lanes of sixteen
+bytes, sixty-four bytes a step, then sixteen, or one lane sixteen bytes a
+step for fewer than sixty-four; the sixteen bytes left reduced to the
+register, then the bytes after them) against the CRC computed a bit at a
+time, at every length from 16 to 300 and some thousands. Exits with 1 if any
 differs.
 
 A reflected CRC's lane is its sixteen bytes as a little-endian number, whose
@@ -103,8 +104,8 @@ def barrett(polynomial, width, reflected):
 
 
 def reduced(lane, polynomial, width, reflected):
-    """The register the sixteen bytes of a lane leave, as checksums.c's
-    crc_reduce works it out."""
+    """The register the sixteen bytes of a lane leave, as CrcFolding.sb's
+    crcReduce works it out."""
     k = barrett(polynomial, width, reflected)
     low, high = lane & M64, lane >> 64
     t = clmul(low, k[0]) ^ clmul(high, k[1])
@@ -137,7 +138,7 @@ def crc_bits(data, polynomial, width, reflected, initial, final):
 
 
 def folded(data, polynomial, width, reflected, state):
-    """What checksums.c does: the sixteen bytes that stand for the whole
+    """What CrcFolding.sb does: the sixteen bytes that stand for the whole
     sixty-four and more, a multiple of sixteen, and how many bytes they are."""
     order = "little" if reflected else "big"
     k = constants(polynomial, width, reflected)

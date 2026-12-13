@@ -1,0 +1,184 @@
+module Main
+
+// Constants computed once per check (#880, SIL/SilGenConstantShare.sb): a
+// compilation takes what an earlier one of the same check computed where
+// nothing the constant depends on can differ — the files its module sees,
+// their text and the options they are parsed with, and the extensions of
+// their types from elsewhere — and computes it again where anything does.
+// Each compilation here is parsed afresh: what is the same is the text, not
+// the objects. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Testing
+
+/// The files, each of module M unless it says its own, with the library,
+/// parsed with the '#if' symbols given: a compilation that type-checks.
+fn compilationOf(_ texts: String[>..], defining: String[>..] = []) -> Compilation {
+    let host = NativeTarget.host
+    var symbols = Set<String>(["DEBUG"])
+    for symbol in defining {
+        symbols.insert(symbol)
+    }
+
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: symbols)
+    var program: SourceFile[>..] = []
+    for i in 0..<texts.count {
+        let text = texts[i].hasPrefix("module ") ? texts[i] : "module M\n\(texts[i])"
+        program.append(SourceFile("f\(i).sb", ParsedFile.parse(text, options)))
+    }
+
+    var files = program
+    files.append(contentsOf: Library.forProgram(program, options))
+    let compilation = Compilation(files, options)
+    for (diagnostic, _) in compilation.getAllDiagnosticsByFile() where diagnostic.severity == .Error {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    return compilation
+}
+
+/// The constants computed, and their errors, which must be none.
+fn evaluated(_ compilation: Compilation) -> Dictionary<String, U8[>..]> {
+    for (diagnostic, _) in SilGen.evaluateConstants(compilation) {
+        fail("error[\(diagnostic.id)]: \(diagnostic.message)")
+    }
+
+    return SilGen.constantValues(compilation)
+}
+
+/// The value of the one constant of f0.sb, as bytes.
+fn limitOf(_ values: Dictionary<String, U8[>..]>) -> U8[>..]? {
+    for (key, value) in values {
+        if key.hasPrefix("f0.sb\t") {
+            return value
+        }
+    }
+
+    return none
+}
+
+let measured = """
+    const fn grown(_ n: Int) -> Int => n * 10 + 1
+    #if WIDE
+    const Limit: Int = grown(7)
+    #else
+    const Limit: Int = grown(3)
+    #endif
+    fn main() { print(Limit) }
+    """
+
+/// The same files, parsed again: every constant the first computed is
+/// taken, none computed again.
+@test(collection: "constant-sharing")
+fn aSecondCompilationOfTheSameFilesTakesEveryConstant() {
+    let sharing = SilGen.beginSharingConstants()
+    require(sharing, "a sharing was under way already")
+    defer {
+        SilGen.endSharingConstants()
+    }
+
+    let share = SilGen.sharedConstants!
+    let first = evaluated(compilationOf([measured]))
+    let kept = share.kept
+    expect(kept >= 1, "kept \(kept)")
+    expect(share.taken == 0, "taken \(share.taken)")
+
+    let second = evaluated(compilationOf([measured]))
+    expect(share.taken == kept, "taken \(share.taken) of \(kept)")
+    expect(share.kept == kept, "kept \(share.kept), was \(kept)")
+    expect(limitOf(first) != none)
+    expect(limitOf(second) == limitOf(first))
+}
+
+/// Another '#if' symbol defined: every file is parsed otherwise, so
+/// nothing is taken, and the constant has the other branch's value.
+@test(collection: "constant-sharing")
+fn anotherSymbolDefinedComputesItAgain() {
+    let sharing = SilGen.beginSharingConstants()
+    require(sharing, "a sharing was under way already")
+    defer {
+        SilGen.endSharingConstants()
+    }
+
+    let share = SilGen.sharedConstants!
+    let narrow = evaluated(compilationOf([measured]))
+    let wide = evaluated(compilationOf([measured], defining: ["WIDE"]))
+    expect(share.taken == 0, "taken \(share.taken)")
+    expect(limitOf(narrow) != none)
+    expect(limitOf(wide) != none)
+    expect(limitOf(wide) != limitOf(narrow))
+}
+
+let tests = """
+    module T
+    import M
+    const Twice: Int = Limit * 2
+    """
+
+let extending = """
+    module T
+    import M
+    protocol Named { }
+    extension Box: Named { }
+    """
+
+let boxed = """
+    const fn grown(_ n: Int) -> Int => n * 10 + 1
+    public struct Box { let n: Int }
+    public const Limit: Int = grown(3)
+    fn main() { print(Limit) }
+    """
+
+/// A module that imports M, as a package's tests do, does not change what
+/// M's constants see: they are taken, and its own computed.
+@test(collection: "constant-sharing")
+fn aModuleImportingItLeavesItShared() {
+    let sharing = SilGen.beginSharingConstants()
+    require(sharing, "a sharing was under way already")
+    defer {
+        SilGen.endSharingConstants()
+    }
+
+    let share = SilGen.sharedConstants!
+    _ = evaluated(compilationOf([boxed]))
+    let kept = share.kept
+    _ = evaluated(compilationOf([boxed, tests]))
+    expect(share.taken == kept, "taken \(share.taken) of \(kept)")
+    expect(share.kept == kept + 1, "kept \(share.kept), was \(kept)")
+}
+
+/// A module that extends one of M's types — a conformance M's code may ask
+/// about — makes M's closure another: M's constant is computed again; the
+/// library's, which cannot see the extension, are taken.
+@test(collection: "constant-sharing")
+fn anExtensionOfItsTypesFromElsewhereComputesItAgain() {
+    let sharing = SilGen.beginSharingConstants()
+    require(sharing, "a sharing was under way already")
+    defer {
+        SilGen.endSharingConstants()
+    }
+
+    let share = SilGen.sharedConstants!
+    _ = evaluated(compilationOf([boxed]))
+    let kept = share.kept
+    _ = evaluated(compilationOf([boxed, extending]))
+    expect(share.taken == kept - 1, "taken \(share.taken) of \(kept)")
+}
+
+/// Without a sharing begun, each compilation computes its own.
+@test(collection: "constant-sharing")
+fn withoutASharingNothingIsKept() {
+    if SilGen.sharedConstants != none {
+        fail("a sharing is under way")
+    }
+
+    let first = evaluated(compilationOf([measured]))
+    let second = evaluated(compilationOf([measured]))
+    expect(limitOf(first) == limitOf(second))
+}

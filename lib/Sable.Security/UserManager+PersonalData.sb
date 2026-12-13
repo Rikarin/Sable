@@ -1,0 +1,117 @@
+module Sable.Security
+
+import Sable.Serialize
+import Sable.Text
+import Sable.Time
+
+/// What the GDPR gives a user of their data (articles 15, 17 and 20): what
+/// is kept of them, to download, and their account deleted. ASP.NET Core
+/// Identity's `DownloadPersonalData` and `DeletePersonalData` pages, with
+/// no HTTP in them.
+extension UserManager {
+    /// What the store keeps of the user, as JSON a person can read and a
+    /// program take: their id, name, address and phone number and whether
+    /// each is confirmed, their second factor, lockout, roles, claims and
+    /// passkeys (each one's id, name, authenticator, when it was made and
+    /// last used). Secrets are not in it: no password hash, security
+    /// stamp, authenticator key, recovery code or passkey's public key;
+    /// only whether there are any.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    /// let json = users.personalData(of: ada)
+    /// assert(json.contains("\"userName\":\"ada\"") && json.contains("\"hasPassword\":true"))
+    /// assert(!json.contains(ada.passwordHash!) && !json.contains(ada.securityStamp))
+    /// ```
+    public fn personalData(of user: User) -> String {
+        var claims: JsonValue[>..] = []
+        for claim in user.claims {
+            claims.append(object([member("type", text(claim.type.text)), member("value", text(claim.value)), member("issuer", text(claim.issuer))]))
+        }
+
+        var passkeys: JsonValue[>..] = []
+        for passkey in user.passkeys {
+            var transports: JsonValue[>..] = []
+            for transport in passkey.transports {
+                transports.append(text(transport))
+            }
+
+            passkeys.append(object([
+                member("credentialId", text(Base64.encode(passkey.credentialId, alphabet: .UrlSafe, padding: false))),
+                member("name", optionalText(passkey.name)),
+                member("authenticator", text(Hex.encode(passkey.aaguid))),
+                member("attestationFormat", text(passkey.attestationFormat)),
+                member("transports", array(transports)),
+                member("backedUp", boolean(passkey.isBackedUp)),
+                member("createdAt", text(passkey.createdAt.rfc3339())),
+                member("lastUsedAt", optionalText(passkey.lastUsedAt.map { $0.rfc3339() })),
+            ]))
+        }
+
+        var roles: JsonValue[>..] = []
+        for role in user.roles {
+            roles.append(text(role))
+        }
+
+        return render(object([
+            member("id", text(user.id)),
+            member("userName", text(user.userName)),
+            member("email", optionalText(user.email)),
+            member("emailConfirmed", boolean(user.emailConfirmed)),
+            member("phoneNumber", optionalText(user.phoneNumber)),
+            member("phoneNumberConfirmed", boolean(user.phoneNumberConfirmed)),
+            member("hasPassword", boolean(user.hasPassword)),
+            member("twoFactorEnabled", boolean(user.twoFactorEnabled)),
+            member("hasAuthenticator", boolean(user.authenticatorKey != none)),
+            member("recoveryCodesLeft", integer(user.recoveryCodes.count)),
+            member("lockoutEnabled", boolean(user.lockoutEnabled)),
+            member("lockoutEnd", optionalText(user.lockoutEnd.map { $0.rfc3339() })),
+            member("accessFailedCount", integer(user.accessFailedCount)),
+            member("roles", array(roles)),
+            member("claims", array(claims)),
+            member("passkeys", array(passkeys)),
+        ]))
+    }
+
+    /// The user's account deleted, and with it everything the store keeps
+    /// of them (`User` holds it all: their claims, roles, passkeys and
+    /// codes), given their password if they have one, as a user deleting
+    /// their own account is asked for it. Throws `PasswordMismatch` for a
+    /// password missing or wrong, which does not count as a failure to
+    /// sign in.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.create(userName: "ada", password: "correct horse")
+    /// do {
+    ///     try await users.deletePersonalData(ada, password: "wrong")
+    /// } catch {
+    ///     assert(error == .PasswordMismatch)
+    /// }
+    /// try! await users.deletePersonalData(ada, password: "correct horse")
+    /// assert(try! await users.findById(ada.id) == none)
+    /// ```
+    public fn deletePersonalData(_ user: User, password: String? = none) async throws(IdentityError) {
+        if user.hasPassword {
+            guard let given = password else {
+                throw .PasswordMismatch
+            }
+
+            if !(try await checkPassword(user, given)) {
+                throw .PasswordMismatch
+            }
+        }
+
+        try await store.delete(id: user.id)
+    }
+}
+
+// The text, or null.
+fn optionalText(_ value: String?) -> JsonValue {
+    guard let given = value else {
+        return null()
+    }
+
+    return text(given)
+}

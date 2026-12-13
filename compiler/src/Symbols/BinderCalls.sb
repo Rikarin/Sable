@@ -31,6 +31,55 @@ extension Binder {
         return ClosureExpressionSyntax.cast(node) != none || BraceClosureExpressionSyntax.cast(node) != none || KeyPathExpressionSyntax.cast(node) != none
     }
 
+    /// The type the argument at 'index' is bound to under 'substitution':
+    /// its parameter's, or a variadic parameter's element's.
+    static fn closureExpected(_ function: FunctionSymbol, _ slots: Int[>..], _ index: Int, _ substitution: TypeSubstitution) -> TypeSymbol? {
+        var expected: TypeSymbol? = none
+        if slots[index] < function.parameters.count {
+            expected = substitution.apply(function.parameters[slots[index]].type)
+        } else if let rest = function.parameters.last, rest.isVariadic {
+            expected = substitution.apply(rest.type)
+        }
+
+        // Each of a variadic parameter's arguments is one of its elements.
+        if let elements = expected as? ArrayTypeSymbol, slots[index] >= function.parameters.count || function.parameters[slots[index]].isVariadic {
+            expected = elements.elementType
+        }
+
+        return expected
+    }
+
+    /// Whether a closure's parameters wait for a type parameter still open:
+    /// '{ $0 == $1 }' for an '(R, R) -> Bool' before anything has said what
+    /// R is. A parameter whose type is written waits for nothing.
+    static fn closureWaits(_ syntax: ExpressionSyntax, _ expected: TypeSymbol?, _ unsettled: TypeParameterSymbol[>..]) -> Bool {
+        guard !unsettled.isEmpty, let function = Binder.expand(expected) as? FunctionTypeSymbol else {
+            return false
+        }
+
+        let node = Binder.unparenthesised(syntax).node
+        var declared: SeparatedSyntaxList<ClosureParameterSyntax>? = none
+        if let arrow = ClosureExpressionSyntax.cast(node) {
+            declared = arrow.signature.parameters
+        } else if let brace = BraceClosureExpressionSyntax.cast(node) {
+            declared = brace.header?.parameters
+        } else {
+            return false
+        }
+
+        for k in 0..<function.parameterTypes.count {
+            if let written = declared, k < written.count, written[k].type != none {
+                continue
+            }
+
+            if unsettled.contains(where: { TypeSubstitution.mentions(function.parameterTypes[k], $0) }) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     static fn isNoneSyntax(_ expression: ExpressionSyntax) -> Bool {
         guard let literal = LiteralExpressionSyntax.cast(Binder.unparenthesised(expression).node) else {
             return false
@@ -872,25 +921,57 @@ extension Binder {
         var untold: BoundExpression[>..] = []
 
         // Now that a signature is chosen, the closures have parameter types.
+        // One whose parameters' types are still open waits for the closures
+        // that settle them, in any order: '{ $0 == $1 }' for an '(R, R) ->
+        // Bool' is bound after '{ $0.abs() }' for a '(T) -> R' says what R
+        // is. And what a closure gives says what a parameter is before a
+        // literal does, where the literal converts to it: of 'check(x, 1.0,
+        // { $0.abs() })', x of F32s, R is F32, as in Swift (#911).
         if arguments.contains(where: { $0 is BoundUnboundClosure }) {
             let settled = substitution
             let saved = openTypeParameters
-            openTypeParameters = inferrable.filter { substitution.lookup($0) == none }
+            var strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
+            var pending: Int[>..] = []
             for i in 0..<arguments.count {
-                if !(arguments[i] is BoundUnboundClosure) {
-                    continue
+                if arguments[i] is BoundUnboundClosure {
+                    pending.append(i)
+                }
+            }
+
+            while !pending.isEmpty {
+                let strongOpen = inferrable.filter { strong.lookup($0) == none }
+                let fullOpen = inferrable.filter { substitution.lookup($0) == none }
+                var next = 0
+                var ready = false
+                if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, strong), strongOpen) }) {
+                    next = k
+                    ready = true
+                } else if let k = pending.firstIndex(where: { !Binder.closureWaits(syntaxes[$0], Binder.closureExpected(resolved, slots, $0, substitution), fullOpen) }) {
+                    next = k
                 }
 
-                var expected: TypeSymbol? = none
-                if slots[i] < resolved.parameters.count {
-                    expected = substitution.apply(resolved.parameters[slots[i]].type)
-                } else if let rest = resolved.parameters.last, rest.isVariadic {
-                    expected = substitution.apply(rest.type)
-                }
+                let i = pending.remove(at: next)
+                var expected = Binder.closureExpected(resolved, slots, i, substitution)
+                openTypeParameters = fullOpen
 
-                // Each of a variadic parameter's arguments is one of its elements.
-                if let elements = expected as? ArrayTypeSymbol, slots[i] >= resolved.parameters.count || resolved.parameters[slots[i]].isVariadic {
-                    expected = elements.elementType
+                // A closure whose result would settle what only a literal
+                // has: bound as a question with the literal left out, its
+                // result decides if the literals convert to what it says,
+                // as '1.0' does to an F32 and '2.5' does not to the Int of
+                // '{ 1 }'.
+                let deferred = slots[i] < resolved.parameters.count && resolved.parameters[slots[i]].isAutoclosure
+                if ready && !deferred && Binder.isFunctionSyntax(syntaxes[i]), let known = expected, let early = Binder.closureExpected(resolved, slots, i, strong), !early.equals(known) {
+                    openTypeParameters = strongOpen
+                    let before = diagnosticBag.suppressedErrors
+                    let trial = speculate(syntaxes[i], early)
+                    var tried = arguments
+                    tried[i] = trial
+                    if diagnosticBag.suppressedErrors == before && !TypeSubstitution.containsError(trial.type)
+                        && literalsFit(resolved, tried, labels, Binder.combine(outer, infer(resolved, tried, labels, outer, expectedType: expectedType)), inferrable) {
+                        expected = early
+                    } else {
+                        openTypeParameters = fullOpen
+                    }
                 }
 
                 // A literal is bound to what is known of its type.
@@ -910,11 +991,11 @@ extension Binder {
                     untold.append(arguments[i])
                 }
 
-                // A closure for a parameter of type 'F' says what F is for the
-                // closures after it too.
-                if let pending = expected as? TypeParameterSymbol, slots[i] < resolved.parameters.count, inferrable.contains(where: { $0 === pending }) {
+                // What a closure gives, for a parameter of type 'F' or a
+                // '(T) -> R', says what F or R is for the closures after it.
+                if !pending.isEmpty && inferrable.contains(where: { strong.lookup($0) == none }) {
                     substitution = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType))
-                    openTypeParameters = inferrable.filter { substitution.lookup($0) == none }
+                    strong = Binder.combine(outer, infer(resolved, arguments, labels, outer, expectedType: expectedType, literals: false))
                 }
             }
 

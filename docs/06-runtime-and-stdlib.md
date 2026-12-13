@@ -2897,8 +2897,11 @@ several starts, at every position:
   (`Array+VectorSearch.sb`), `reverse`, and the integers' `sum`, `min` and
   `max` (`Array+Aggregates.sb`); `==`, `<`, `commonPrefixLength`,
   `starts(with:)` and `ends(with:)` of any elements that are equal when
-  their bits are, which the runtime compares as bytes (`array_mismatch`: an
-  element's type is known as it is compiled, or by its metadata);
+  their bits are, compared as bytes (`Array.sb`'s `mismatch`, over
+  `RawMemory+Runs.sb`'s `firstDifference`: an element's type is known as
+  the call is compiled, `RawMemory.bitwiseEqualStride`; one known only by its
+  metadata is compared by its `==`), and `rotate`, which moves the
+  elements' bytes (`rotateBytes`);
 - `Hex`, `Base64` and Base64Url both ways, ASCII case mapping and
   comparison, UTF-8 to and from UTF-16;
 - in the runtime's C: substring search, UTF-8 validation, counting a

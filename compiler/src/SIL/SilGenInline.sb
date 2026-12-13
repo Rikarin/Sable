@@ -628,6 +628,52 @@ extension FunctionLowering {
         return bytes
     }
 
+    /// The layout of an '@inline_layout' struct, and of each it holds, as
+    /// the numbers Sable.Core's 'Bytes.invalidity' walks (InlineLayout.sb):
+    /// a record a layout, the struct's first — its fixed part's size, its
+    /// empty value's size, its count of slots, and eight numbers a slot:
+    /// offset, kind, width, whether it may be null, bound, element's kind,
+    /// element's width, and where its layout's record starts (-1 for none).
+    static fn layoutTable(_ type: StructType) -> Int[>..] {
+        var table: Int[>..] = []
+        var records: (type: StructType, at: Int)[>..] = []
+        var pending: (slot: Int, type: StructType)[>..] = []
+        var queue: StructType[>..] = [type]
+        var next = 0
+        while next < queue.count {
+            let layout = InlineLayout.of(queue[next])
+            records.append((type: queue[next], at: table.count))
+            next += 1
+            table.append(layout.prefixSize)
+            table.append(layout.emptySize)
+            table.append(layout.slots.count)
+            for slot in layout.slots {
+                table.append(slot.offset)
+                table.append(slot.kind)
+                table.append(slot.width)
+                table.append(slot.optional ? 1 : 0)
+                table.append(slot.capacity)
+                table.append(slot.elementKind)
+                table.append(slot.elementWidth)
+                table.append(-1)
+                if let nested = slot.layout {
+                    pending.append((slot: table.count - 1, type: nested))
+                    if !queue.contains(where: { $0 == nested }) {
+                        queue.append(nested)
+                    }
+                }
+            }
+        }
+
+        for link in pending {
+            for record in records where record.type == link.type {
+                table[link.slot] = record.at
+            }
+        }
+
+        return table
+    }
+
     /// 'T.fromBytes(bytes)': the bytes in a block, validated — '.Ok' with
     /// the block, or '.Invalid' with why.
     fn fromBytes(_ call: BoundCall) -> SilValue? {
@@ -635,13 +681,36 @@ extension FunctionLowering {
             return missing(call, "'\(FunctionLowering.describe(call.syntax))'")
         }
 
+        guard let invalidity = FunctionLowering.firstFunction(core.bytes, "invalidity") else {
+            return missing(call, "'\(FunctionLowering.describe(call.syntax))' without 'Bytes.invalidity'")
+        }
+
         guard let bytes = expression(call.arguments[0]) else {
             return none
         }
 
-        let block = builtin("inline_from", inline, bytes)
-        destroy(bytes)
-        let why = builtin("inline_invalid", .string, block)
+        // The bytes held in a slot of the call's, lent to Sable.Core's
+        // check of them against the layout's table (#919), and then made
+        // the block.
+        let slot = newSlot(bytes.type, "$bytes")
+        _ = emit(StoreInst(owned(bytes), slot, .Init))
+        let held = LocalSymbol("$bytes", core.unit, none, false)
+        slots[held] = slot
+        let at = call.syntax
+        let viewed = BoundConversion(at, ArrayTypeSymbol(core.u8, .Slice), BoundLocalAccess(at, held, narrowed: call.arguments[0].type), .Identity)
+        var numbers: BoundExpression[>..] = []
+        for number in FunctionLowering.layoutTable(inline) {
+            numbers.append(BoundLiteral(at, core.int, .Int64(number)))
+        }
+
+        let table = BoundConversion(at, ArrayTypeSymbol(core.int, .Slice), BoundArray(at, ArrayTypeSymbol(core.int, .Fixed), numbers), .Identity)
+        guard let why = expression(BoundCall(at, none, invalidity, [viewed, table], type: core.string)) else {
+            return none
+        }
+
+        let given = emit(LoadInst(slot, .Take))
+        let block = builtin("inline_from", inline, given)
+        destroy(given)
         let valid = builtin("cmp_eq_Int", .bool, builtin("string_count", .int, why), emit(IntegerLiteralInst(.int, 0)))
 
         let ok = function.addBlock()

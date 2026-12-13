@@ -23,7 +23,7 @@ December, after Adler-32 took `multiplyAddAdjacent` and
 
 | Vectorised | Benchmark | Sable | .NET | vs .NET |
 |:--|:--|--:|--:|--:|
-| `firstIndex(of:)`, `lastIndex(of:)`, `count(of:)`, `firstIndex(ofAny:)`, `contains`, `==` (`Array+VectorSearch.sb`; the runtime's `sable_array_mismatch`) | array-search | 29.7 ms | 53.6 ms | 0.55× |
+| `firstIndex(of:)`, `lastIndex(of:)`, `count(of:)`, `firstIndex(ofAny:)`, `contains`, `==` (`Array+VectorSearch.sb`; `Array.sb`'s `mismatch`, `RawMemory+Runs.sb`) | array-search | 29.7 ms | 53.6 ms | 0.55× |
 | `contains` of `Int` | array-contains | 12 ms | 20 ms | 0.60× |
 | `sum`, `min`, `max` (`Array+Aggregates.sb`) | array-aggregates | 49.5 ms | 74.2 ms | 0.67× |
 | a byte's search and count (the runtime's) | byte-search | 46.9 ms | 46.9 ms | 1.00× |

@@ -97,6 +97,19 @@ extension FunctionLowering {
             return binary.operatorKind == .Equal ? same : emit(BuiltinInst("not_Bool", .bool, [same]))
         }
 
+        // Two arrays of elements equal when their bits are: Sable.Core's '=='
+        // of slices (Array+Comparison.sb), which compares more than a few
+        // of them as bytes, a vector at a time (#919).
+        if binary.structural != none, let arrays = sub(binary.left.type) as? ArrayTypeSymbol, let element = lowerType(arrays.elementType), SilBuiltins.comparesByBits(element),
+            let equal = sliceEquality(arrays.elementType) {
+            let slices = BoundBinaryOperator(binary.syntax, core.bool, .Equal, asSlice(binary.left, arrays.elementType), asSlice(binary.right, arrays.elementType), method: equal)
+            guard let same = userBinary(slices, equal) else {
+                return none
+            }
+
+            return binary.operatorKind == .Equal ? same : emit(BuiltinInst("not_Bool", .bool, [same]))
+        }
+
         // '[1, 2] == [1, 2]': as many elements, each equal to the other's.
         if let byIndex = binary.structural, sub(binary.left.type) is ArrayTypeSymbol {
             guard let leftArray = borrow(binary.left) else {
@@ -536,14 +549,32 @@ extension FunctionLowering {
         return false
     }
 
-    /// How many elements it takes for the runtime's comparison of them all
-    /// to be quicker than comparing each: Array+Comparison.sb's
-    /// 'comparedByBits'.
-    static var comparedByBits: Int => 8
+    /// Sable.Core's '==' of two 'Element[:]' (Array+Comparison.sb), or none
+    /// where Sable.Core has none: not one of the program's own.
+    fn sliceEquality(_ element: TypeSymbol) -> FunctionSymbol? {
+        for member in generator.compilation.arrayMembersNamed(ArrayTypeSymbol(element, .Slice), "==") {
+            if let equal = member as? FunctionSymbol, equal.parameters.count == 2, let extended = equal.containingSymbol as? ExtensionSymbol,
+                let declaring = extended.extendedType.containingSymbol, declaring === core.unit {
+                return equal
+            }
+        }
+
+        return none
+    }
+
+    /// An array operand seen as a slice of its elements, as it is passed.
+    fn asSlice(_ operand: BoundExpression, _ element: TypeSymbol) -> BoundExpression {
+        if let array = sub(operand.type) as? ArrayTypeSymbol, array.arrayKind == .Slice {
+            return operand
+        }
+
+        return BoundConversion(operand.syntax, ArrayTypeSymbol(element, .Slice), operand, .Identity)
+    }
 
     /// Two arrays compared: unequal at once if their counts differ, and
     /// otherwise element by element, each pair bound to the comparison's
-    /// locals, until one pair differs.
+    /// locals, until one pair differs. Elements equal when their bits are
+    /// are Sable.Core's to compare (sliceEquality).
     fn arrayEquals(_ left: SilValue, _ right: SilValue, _ byIndex: StructuralComparison, _ at: BoundNode) -> SilValue? {
         guard let element = ArrayType.elementOf(left.type) else {
             return missing(at, "comparing arrays")
@@ -557,23 +588,7 @@ extension FunctionLowering {
         let after = function.addBlock()
         let result = after.addArgument(.bool)
         let differ = emit(IntegerLiteralInst(.bool, 0))
-        if SilBuiltins.comparesByBits(element) {
-            // More than a few elements that are equal when their bits are, as
-            // Array+Comparison.sb's '==' compares them: at once.
-            let sized = function.addBlock()
-            let atOnce = function.addBlock()
-            jump(CondBranchInst(sameCount, sized, [], after, [differ]))
-
-            current = sized
-            let many = emit(BuiltinInst("cmp_ge_Int", .bool, [count, emit(IntegerLiteralInst(.int, FunctionLowering.comparedByBits))]))
-            jump(CondBranchInst(many, atOnce, [], header, [emit(IntegerLiteralInst(.int, 0))]))
-
-            current = atOnce
-            let mismatch = emit(BuiltinInst("array_mismatch", .int, [left, right]))
-            branch(after, [emit(BuiltinInst("cmp_eq_Int", .bool, [mismatch, count]))])
-        } else {
-            jump(CondBranchInst(sameCount, header, [emit(IntegerLiteralInst(.int, 0))], after, [differ]))
-        }
+        jump(CondBranchInst(sameCount, header, [emit(IntegerLiteralInst(.int, 0))], after, [differ]))
 
         // Every index looked at, and every element equal: the arrays are.
         current = header

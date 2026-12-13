@@ -7,12 +7,11 @@
 // the bytes before it is used, and every relative reference must point at
 // the start of a value of its target's type, one the walk found.
 //
-// C rather than Sable (#872): the walk is over the compiler's layout
-// metadata (SableInlineLayout and its slots, inline_layout.c), the
-// runtime's own object model, which Sable code has no view of; the
-// compiler calls it itself ('inline_invalid', SilGenInline). In Sable it
-// would be a validator the compiler writes for each type from the layout
-// it knows, not this walk moved.
+// Only for the release that builds compiler/ (tools/bootstrap/release.txt),
+// whose own code calls sable_inline_invalid for 'T.fromBytes': the compiler
+// now gives Sable.Core's Bytes.invalidity (InlineLayout.sb) a table of the
+// layout instead (SilGenInline, #919). This is deleted once a release that
+// does is pinned.
 
 typedef struct InlinePlace {
     int64_t at;

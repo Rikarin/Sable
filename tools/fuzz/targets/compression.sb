@@ -98,6 +98,19 @@ fn lz4(_ data: U8[:]) {
     check(try? Lz4.decompress(data, limits: limits()), Lz4Decoder(limits: limits()), data, "lz4")
 }
 
+/// LZ4's blocks alone, without a dictionary and with one of the first bytes.
+@fuzz
+fn lz4Block(_ data: U8[:]) {
+    if let bytes = try? Lz4Block.decompress(data, maximumLength: 1 << 16) {
+        assert(bytes.count <= 1 << 16, "lz4 block: more than its most")
+    }
+
+    if data.count > 16 {
+        let made = try? Lz4Block.decompress(data[16...], maximumLength: Int(data[0]) << 4, dictionary: data[..<16])
+        assert((made?.count ?? 0) <= Int(data[0]) << 4, "lz4 block: more than its most, with a dictionary")
+    }
+}
+
 @fuzz
 fn snappy(_ data: U8[:]) {
     _ = try? Snappy.decompress(data, limits: limits())
@@ -174,6 +187,41 @@ fn zip(_ data: U8[:]) {
         if let bytes = try? archive.read(entry, limit: 1 << 18) {
             assert(bytes.count <= 1 << 18, "more was read than the limit")
         }
+    }
+}
+
+/// A zip archive whose entries are encrypted, by WinZip's AES or ZipCrypto:
+/// every entry read with the password its seeds were written with, whole and
+/// a few bytes at a time, and with another; or refused.
+@fuzz
+fn zipEncrypted(_ data: U8[:]) {
+    guard let archive = try? ZipArchive(data.toArray()) else {
+        return
+    }
+
+    for entry in archive.entries {
+        let whole = try? archive.read(entry, limit: 1 << 18, password: "sable")
+        if let bytes = whole {
+            assert(bytes.count == entry.size, "other than the archive says")
+        }
+
+        if var reader = try? archive.reader(for: entry, password: "sable") {
+            var parts: U8[>..] = []
+            var room = U8[>..](repeating: 0, count: data.count % 7 + 1)
+            do {
+                var got = try reader.read(into: &room[0...])
+                while got > 0 && parts.count < 1 << 18 {
+                    parts.append(contentsOf: room[..<got])
+                    got = try reader.read(into: &room[0...])
+                }
+
+                assert(whole == none || whole! == parts, "other bytes in parts")
+            } catch {
+                assert(whole == none, "refused in parts, and not whole")
+            }
+        }
+
+        _ = try? archive.read(entry, limit: 1 << 18, password: "Sable")
     }
 }
 

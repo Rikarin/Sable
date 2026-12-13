@@ -7,6 +7,7 @@ module ZipEncryptionTests
 import ArchiveData
 import Sable.IO
 import Sable.IO.Archives
+import Sable.IO.Hashing
 import Sable.Testing
 import Sable.Text
 
@@ -45,25 +46,101 @@ let sevenZipZipCrypto: String = [
     "060000000002000200b20000009b0000000000"
 ].joined(separator: "")
 
+/// What 7-Zip 24.08 wrote of the same text with the password "sable": stored
+/// by AES-256 and by ZipCrypto (`-mm=Copy`), and read from its standard input
+/// (`-si`), deflated by AES-192 and by ZipCrypto, whose sizes follow its
+/// bytes (a data descriptor, flag 8), so that its check byte is the time's.
+let sevenZipAes256Stored: String = [
+    "504b03043300010063000000210000000000570000003b00000005000b00612e74787401990700020041450300003c25",
+    "4a6b52ac0ebf53e51b876994e97861f9fb6d13b6a84ede81bbb81148d86195f734f31305e27de05533f9e10fc9b7cd15",
+    "a7799c320fcb9fed408b99956b3e37f33b064df0288ac2aa11c34ff03567d4db4fd30e449c504b01023f003300010063",
+    "000000210000000000570000003b00000005000b000000000000002000000000000000612e7478740199070002004145",
+    "030000504b050600000000010001003e000000850000000000"
+].joined(separator: "")
+
+let sevenZipZipCryptoStored: String = [
+    "504b03041400010000000000210005052cf4470000003b00000005000000612e7478744bfe37fec0b7dbfc8bf75f46fd",
+    "6d845c2aee35db43378cc2c447ad11e2a78578cc3a3fff6853f1bf2d9127ce2fd08c56ad62f6e17756d5880f2701b64e",
+    "1d98010b72b5a5c312b1504b01023f001400010000000000210005052cf4470000003b00000005000000000000000000",
+    "2000000000000000612e747874504b05060000000001000100330000006a0000000000"
+].joined(separator: "")
+
+let sevenZipAes192Streamed: String = [
+    "504b03043300010063002d468d5d00000000510000003b00000009000b00737464696e2e747874019907000200414502",
+    "08007c43b84c1732f16dc21a81a76bad6e5ebc00f88f52148a154d3e111b4b38b00808f64f5cb335059d28fbc0a7f3b3",
+    "f81444c05cb1af28f3232569c007554e2aa468597910ec6c18ff558bc36f879f0ef92f504b01023f003300010063002d",
+    "468d5d00000000510000003b00000009002f000000000000002000000000000000737464696e2e7478740a0020000000",
+    "000001001800ebb3a578d68add01000000000000000000000000000000000199070002004145020800504b0506000000",
+    "000100010066000000830000000000"
+].joined(separator: "")
+
+let sevenZipZipCryptoStreamed: String = [
+    "504b03041400090008002d468d5d00000000000000000000000009000000737464696e2e747874aeaee3fc01c4aac064",
+    "bb1ae0bc85c5c9038bc99725ca3e37d114590cd210a74ad748c2b148f7ac0a74b00e139e86522d68a8624e9647a0c944",
+    "e86d4e0190a3e13f0fb67977504b070805052cf4450000003b000000504b01023f001400090008002d468d5d05052cf4",
+    "450000003b000000090024000000000000002000000000000000737464696e2e7478740a0020000000000001001800eb",
+    "b3a578d68add0100000000000000000000000000000000504b050600000000010001005b0000007c0000000000"
+].joined(separator: "")
+
+/// Every archive 7-Zip wrote: its bytes, the entry's name, how it is
+/// encrypted and how compressed.
+let sevenZipArchives: (String, String, ZipEncryption, ZipMethod)[>..] = [
+    (sevenZipAes256, "a.txt", .Aes256, .Deflate),
+    (sevenZipAes128, "a.txt", .Aes128, .Store),
+    (sevenZipZipCrypto, "a.txt", .ZipCrypto, .Deflate),
+    (sevenZipAes256Stored, "a.txt", .Aes256, .Store),
+    (sevenZipZipCryptoStored, "a.txt", .ZipCrypto, .Store),
+    (sevenZipAes192Streamed, "stdin.txt", .Aes192, .Deflate),
+    (sevenZipZipCryptoStreamed, "stdin.txt", .ZipCrypto, .Deflate),
+]
+
 let text: U8[>..] = "Sable reads what 7-Zip encrypts, and 7-Zip what Sable does.".utf8Bytes()
 
 fn hex(_ text: String) -> U8[>..] {
     return try! Hex.decode(text)
 }
 
-@test(arguments: [0, 1, 2])
-fn whatSevenZipEncryptedIsRead(_ which: Int) throws {
-    let archive = try ZipArchive(hex([sevenZipAes256, sevenZipAes128, sevenZipZipCrypto][which]))
-    let expected = [ZipEncryption.Aes256, .Aes128, .ZipCrypto][which]
-    let entry = archive.entry(named: "a.txt")!
-    expect(entry.isEncrypted && entry.encryption == expected)
-    expect(entry.method == (which == 1 ? ZipMethod.Store : .Deflate))
-    expect((try archive.read(entry, password: "sable")) == text)
-    expectThrows(saying: "'\("a.txt")' may not be used so") { _ = try archive.read(entry, password: "Sable") }
-    expectThrows(saying: "'\("a.txt")' may not be used so") { _ = try archive.read(entry) }
+@test(arguments: sevenZipArchives)
+fn whatSevenZipEncryptedIsRead(_ written: (String, String, ZipEncryption, ZipMethod)) throws {
+    let (archiveHex, name, encryption, method) = written
+    let archive = try ZipArchive(hex(archiveHex))
+    let entry = archive.entry(named: name)!
+    expect(entry.isEncrypted && entry.encryption == encryption, name)
+    expect(entry.method == method, name)
+    expect((try archive.read(entry, password: "sable")) == text, name)
+    expectThrows(saying: "'\(name)' may not be used so") { _ = try archive.read(entry, password: "Sable") }
+    expectThrows(saying: "'\(name)' may not be used so") { _ = try archive.read(entry) }
     if let empty = archive.entry(named: "empty.txt") {
         expect((try archive.read(empty, password: "sable")).isEmpty)
     }
+}
+
+/// Of many wrong passwords, none reads anything: ZipCrypto's one check byte
+/// lets one in 256 by, and AES's two one in 65536, and what they decipher
+/// is then refused by its CRC, its decompressor or its authentication code,
+/// as an error, never bytes.
+@test(arguments: sevenZipArchives)
+fn noWrongPasswordReadsAnything(_ written: (String, String, ZipEncryption, ZipMethod)) {
+    let (archiveHex, name, encryption, _) = written
+    let archive = try! ZipArchive(hex(archiveHex))
+    let entry = archive.entry(named: name)!
+    let tries = encryption == .ZipCrypto ? 2000 : 200
+    var passed = 0
+    for i in 0..<tries {
+        let password = "wrong \(i)"
+        guard let error = expectThrows(IoError.self, password, { _ = try archive.read(entry, password: password) }) else {
+            continue
+        }
+
+        if case .PermissionDenied(_) = error {
+            continue
+        }
+
+        passed += 1
+    }
+
+    // ZipCrypto's check byte let some by, which were refused after it.
+    expect(encryption != .ZipCrypto || passed > 0, "\(passed) of \(tries)")
 }
 
 @test(arguments: [ZipEncryption.Aes128, .Aes192, .Aes256])
@@ -171,11 +248,128 @@ fn sevenZipReadsOurs() async throws {
     expect((listed ?? "").contains("Everything is Ok"))
 }
 
-@test(arguments: [0, 1, 2])
-fn whatIsEncryptedIsReadIntoABufferOfAnySize(_ which: Int) throws {
-    let archive = try ZipArchive(hex([sevenZipAes256, sevenZipAes128, sevenZipZipCrypto][which]))
+@test(arguments: sevenZipArchives)
+fn whatIsEncryptedIsReadIntoABufferOfAnySize(_ written: (String, String, ZipEncryption, ZipMethod)) throws {
+    let (archiveHex, name, _, _) = written
+    let archive = try ZipArchive(hex(archiveHex))
     for size in [1, 5, 4096] {
-        var reader = try archive.reader(for: archive.entry(named: "a.txt")!, password: "sable")
-        expect((try readInto(&reader, size)) == text, "\(which) \(size)")
+        var reader = try archive.reader(for: archive.entry(named: name)!, password: "sable")
+        expect((try readInto(&reader, size)) == text, "\(name) \(size)")
+    }
+}
+
+fn putU32(_ bytes: inout U8[>..], _ at: Int, _ value: U32) {
+    for k in 0..<4 {
+        bytes[at + k] = U8(value >> U32(8 * k) & 0xFF)
+    }
+}
+
+fn u32(_ bytes: U8[:], _ at: Int) -> U32 {
+    return U32(bytes[at]) | U32(bytes[at + 1]) << 8 | U32(bytes[at + 2]) << 16 | U32(bytes[at + 3]) << 24
+}
+
+/// The archive with the entry's version of WinZip's AES and its CRC, in both
+/// its headers, made so.
+fn withAes(_ archive: U8[>..], version: U16, crc: U32) -> U8[>..] {
+    var bytes = archive
+    var i = 0
+    while i + 11 <= bytes.count {
+        let signature = u32(bytes, i)
+        if signature == 0x0403_4B50 || signature == 0x0201_4B50 {
+            putU32(&bytes, i + (signature == 0x0403_4B50 ? 14 : 16), crc)
+        } else if bytes[i] == 0x01 && bytes[i + 1] == 0x99 && bytes[i + 2] == 7 && bytes[i + 6] == 0x41 && bytes[i + 7] == 0x45 {
+            bytes[i + 4] = U8(version & 0xFF)
+            bytes[i + 5] = U8(version >> 8)
+        }
+
+        i += 1
+    }
+
+    return bytes
+}
+
+/// WinZip's AE-1 keeps the CRC, which is checked; AE-2 has none, zero as
+/// WinZip and 7-Zip write it, and whatever is there is not looked at: its
+/// authentication code is the check (WinZip's "AES Encryption Information").
+/// WinZip itself is not at hand: these are 7-Zip's AE-2 made AE-1.
+@test(arguments: [0, 1, 3, 5])
+fn aesSaysWhetherTheCrcIsKept(_ which: Int) throws {
+    let (archiveHex, name, _, _) = sevenZipArchives[which]
+    var crc = Crc32()
+    crc.update(text)
+    let kept = try ZipArchive(withAes(hex(archiveHex), version: 1, crc: crc.value))
+    expect((try kept.read(kept.entry(named: name)!, password: "sable")) == text, "AE-1")
+    let zeroed = try ZipArchive(withAes(hex(archiveHex), version: 1, crc: 0))
+    expectThrows(saying: "'\(name)' has another checksum than the archive says") { _ = try zeroed.read(zeroed.entry(named: name)!, password: "sable") }
+    let other = try ZipArchive(withAes(hex(archiveHex), version: 2, crc: 0xDEAD_BEEF))
+    expect((try other.read(other.entry(named: name)!, password: "sable")) == text, "AE-2")
+}
+
+/// The archive with so many bytes put after its one entry's encrypted ones,
+/// before AES's authentication code: its sizes and offsets moved to match, as
+/// one who changed the archive would.
+fn withBytesBeforeTheCode(_ archive: U8[>..], _ count: Int) -> U8[>..] {
+    let compressed = Int(u32(archive, 18))
+    let start = 30 + Int(archive[26]) + (Int(archive[27]) << 8) + Int(archive[28]) + (Int(archive[29]) << 8)
+    let code = start + compressed - 10
+    var bytes = archive[..<code].toArray()
+    for k in 0..<count {
+        bytes.append(U8((k * 37 + 11) & 0xFF))
+    }
+
+    bytes.append(contentsOf: archive[code...])
+    putU32(&bytes, 18, U32(compressed + count))
+    var i = code + count
+    while i + 4 <= bytes.count {
+        let signature = u32(bytes, i)
+        if signature == 0x0201_4B50 {
+            putU32(&bytes, i + 20, U32(compressed + count))
+        } else if signature == 0x0605_4B50 {
+            putU32(&bytes, i + 16, u32(bytes, i + 16) + U32(count))
+        }
+
+        i += 1
+    }
+
+    return bytes
+}
+
+/// What a decompressor ends before is authenticated too: bytes put before
+/// the code, which deflate's end leaves unread, are found, whole and in
+/// parts. AE-2 has no CRC, so the code is all there is to find them by.
+@test(arguments: [10, 9000])
+fn whatTheDecompressorLeavesIsAuthenticated(_ count: Int) throws {
+    var options = ZipOptions()
+    options.password = "sable"
+    options.method = .Deflate
+    let writer = ZipWriter(MemoryStream())
+    try writer.add("big", bytes(50_000), options: options)
+    try writer.finish()
+    let made = writer.inner.bytes
+    let archive = try ZipArchive(withBytesBeforeTheCode(made, 0))
+    expect((try archive.read(archive.entries[0], password: "sable")) == bytes(50_000))
+    let changed = try ZipArchive(withBytesBeforeTheCode(made, count))
+    expectThrows(saying: "'big' is not what was encrypted: its authentication code is wrong") { _ = try changed.read(changed.entries[0], password: "sable") }
+    var reader = try changed.reader(for: changed.entries[0], password: "sable")
+    expectThrows(IoError.self) { _ = try readInto(&reader, 1000) }
+}
+
+/// Each byte of what 7-Zip encrypted by AES changed, and the archive cut
+/// short at each length: the text read, or an error, never other bytes nor
+/// a trap.
+@test(arguments: [0, 3, 5])
+fn damageIsNeverMoreThanAnError(_ which: Int) {
+    let (archiveHex, name, _, _) = sevenZipArchives[which]
+    let whole = hex(archiveHex)
+    for at in 0..<whole.count {
+        var changed = whole
+        changed[at] = changed[at] ^ 0x5A
+        if let archive = try? ZipArchive(changed), let entry = archive.entry(named: name), let read = try? archive.read(entry, password: "sable") {
+            expect(read == text, "\(at)")
+        }
+
+        if let archive = try? ZipArchive(whole[..<at].toArray()), let entry = archive.entry(named: name), let read = try? archive.read(entry, password: "sable") {
+            expect(read == text, "cut at \(at)")
+        }
     }
 }

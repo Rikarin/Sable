@@ -23,6 +23,7 @@ module Compiler.SIL
 // .NET's Dictionary has it while nothing is removed.
 
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 
 /// A pass left SIL the verifier rejects: a compiler bug, named by the pass.
@@ -560,7 +561,13 @@ public struct SilPassManager {
     /// 'finished' is called as each step ends, with its name — a pass's, or
     /// "verify", or "drop checks" — for 'sable build --timings' to time the
     /// steps by (BuildTimings.lap).
-    public static fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none, finished: ((String) -> ())? = none) throws(SilPassException) {
+    ///
+    /// 'jobs': how many threads a pass over each function on its own
+    /// (SilFunctionPass) runs on, 0 for as many as there are workers; the
+    /// result is the same for any number (docs/05 §5.4).
+    public static fn run(
+        _ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none, finished: ((String) -> ())? = none, jobs: Int = 1,
+    ) throws(SilPassException) {
         // A build without dynamic exclusivity checks loses them before the
         // passes, which then see the code as it runs.
         if !silModule.checkExclusivity {
@@ -570,24 +577,121 @@ public struct SilPassManager {
 
         let each = SilPassManager.verifiesEachPass
         for pass in passes {
-            pass.runModule(silModule)
+            if let each = pass as? any SilFunctionPass {
+                SilPassManager.runFunctions(each, silModule, jobs: jobs)
+            } else {
+                pass.runModule(silModule)
+            }
+
             finished?(pass.name)
             if let after = afterEach {
                 after(pass.name, silModule)
             }
 
             if each {
-                try SilPassManager.verify(silModule, "the '\(pass.name)' pass", finished)
+                try SilPassManager.verify(silModule, "the '\(pass.name)' pass", finished, jobs: jobs)
             }
         }
 
         if !each {
-            try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)", finished)
+            try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)", finished, jobs: jobs)
         }
     }
 
-    static fn verify(_ silModule: SilModule, _ after: String, _ finished: ((String) -> ())?) throws(SilPassException) {
-        let problems = SilVerifier.verify(silModule)
+    /// Runs a pass over each of the module's functions, after its
+    /// 'prepare': in the module's order on this thread, or with 'jobs' other
+    /// than 1 on that many threads (0 for as many as there are workers),
+    /// each taking the largest function not yet taken until none is left. A
+    /// function is one thread's alone while it is run; what the runs share
+    /// they only read, so any order gives the same result.
+    public static fn runFunctions(_ pass: any SilFunctionPass, _ silModule: SilModule, jobs: Int) {
+        pass.prepare(silModule)
+        let functions = silModule.functions
+        let threads = SilPassManager.threads(jobs, functions)
+        if threads == 1 {
+            pass.enter()
+            for function in functions {
+                pass.run(function)
+            }
+
+            pass.leave()
+            return
+        }
+
+        let order = SilPassManager.largestFirst(functions)
+        let next = Atomic(0)
+        // The target's pointer width, which a layout asks of its own thread.
+        let width = TypeLayout.pointerBytes
+        unsafe {
+            (0..<threads).parallel.withDegree(threads).forEach { _ in
+                TypeLayout.pointerBytes = width
+                pass.enter()
+                while true {
+                    let i = next.add(1, ordering: .Relaxed)
+                    if i >= order.count {
+                        break
+                    }
+
+                    pass.run(order[i])
+                }
+
+                pass.leave()
+            }
+        }
+    }
+
+    /// How many threads to run the functions on: 'jobs', 0 for as many as
+    /// there are workers, but at most one a function and one for each
+    /// 'instructionsPerThread' of their instructions, so that a small
+    /// program — a test's, of which many are compiled at once — keeps to
+    /// one.
+    static fn threads(_ jobs: Int, _ functions: SilFunction[>..]) -> Int {
+        if jobs == 1 || functions.count < 2 {
+            return 1
+        }
+
+        var size = 0
+        for function in functions {
+            for block in function.blocks {
+                size += block.instructions.count
+            }
+        }
+
+        var threads = jobs == 0 ? Thread.availableParallelism : jobs
+        if threads > functions.count {
+            threads = functions.count
+        }
+
+        if threads > size / SilPassManager.instructionsPerThread {
+            threads = size / SilPassManager.instructionsPerThread
+        }
+
+        return threads < 1 ? 1 : threads
+    }
+
+    /// The fewest instructions worth a thread of their own.
+    static var instructionsPerThread: Int => 10_000
+
+    /// The functions, those with the most instructions first, so that the
+    /// last a thread takes is a short one; in the module's order among
+    /// those of a size.
+    static fn largestFirst(_ functions: SilFunction[>..]) -> SilFunction[>..] {
+        var sized: (size: Int, at: Int)[>..] = []
+        for (at, function) in functions.enumerated() {
+            var size = 0
+            for block in function.blocks {
+                size += block.instructions.count
+            }
+
+            sized.append((size: size, at: at))
+        }
+
+        sized.sort(by: (a, b) => a.size > b.size || a.size == b.size && a.at < b.at)
+        return sized.map { functions[$0.at] }
+    }
+
+    static fn verify(_ silModule: SilModule, _ after: String, _ finished: ((String) -> ())?, jobs: Int = 1) throws(SilPassException) {
+        let problems = SilVerifier.verify(silModule, jobs: jobs)
         finished?("verify")
         if problems.isEmpty {
             return
@@ -630,7 +734,7 @@ public struct SilPassManager {
 /// BlockSlot; the blocks taking them, a HashSet in the C#, are a list in
 /// the order the C#'s set has them, which is the order the edges given a
 /// block of their own are added to the function in.
-public final class PromoteSlots: SilPass {
+public final class PromoteSlots: SilFunctionPass {
     public init() { }
 
     public var name: String => "promote-slots"

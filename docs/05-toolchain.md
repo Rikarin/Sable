@@ -2123,7 +2123,19 @@ type that units which do not depend on it can see — a conformance, or an
 overload that changes how the type's methods are named — so every unit,
 the standard library's too, is keyed by every unit's extensions'
 fingerprint. A body inside an extension is its unit's own, as any other.
-Clang runs on units in parallel; lowering is still one unit at a time.
+Clang runs on units in parallel; lowering is still one unit at a time,
+but within a unit the SIL passes that change one function at a time
+(`SilFunctionPass`: the ARC passes, `simplify`, the loop passes; #920) run
+on the build's jobs, each thread taking the largest function left, and the
+verifier checks functions the same way. Such a pass reads of other
+functions only what none of its runs changes — names, signatures, the
+module's tables, a summary made before its threads start — and the
+module's caches it fills give the same answer whoever asks first, so the
+IR is the same, to the byte, for any `-j`
+(`tests/compiler/cli/parallel-passes-tests.sb`). The passes that look
+across functions — specialisation, devirtualisation, the inliner,
+`promote-to-stack`, which reads its callees' bodies, `borrow-lets` and
+`borrow-captures` — run between them, on one thread.
 An unoptimised debug build is compiled this way, and so is an optimised one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —

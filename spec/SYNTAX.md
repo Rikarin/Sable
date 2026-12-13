@@ -505,6 +505,13 @@ fn outer() {
 }
 ```
 
+A function or type declared in a body takes the modifiers that apply there,
+after its attributes: `final`, `abstract` and `sealed` on a class, `unsafe`,
+`const` and `async` on a function (`final class Node { ... }`). An access
+level, `static`, a member's modifier (`override`, `mutating`, ...) or a
+stored property's (`lazy`, `weak`, `unowned`) does not apply to a local
+declaration (S1016); a local `let` or `var` takes none but `async`.
+
 ### Generators
 
 A function, method, computed property or closure whose result is

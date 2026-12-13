@@ -60,6 +60,13 @@ statement terminator when:
 `return`, `break`, `continue`, `throw` and `fallthrough` always terminate at the
 newline — a value must be on the same line. This avoids JavaScript's ASI hazard.
 
+A keyword that begins no expression, so is a name where one is wanted (the
+contextual ones, `open` and `any`), ends a statement at a newline as a name
+does: `open` alone on a line in a body is an expression, and a declaration on
+the next line is one of its own. Where only a declaration can follow (at the
+top level, among members), the parser reads past the newline, so `open` then
+`class C` there is one declaration.
+
 Three consequences are deliberate and worth stating:
 
 - **`}` is not a continuation token.** A closing brace ends the statement before

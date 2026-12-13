@@ -55,6 +55,7 @@ python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus dat
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
+python3 -I tools/conformance/quic/run.py self [case ...]   # the runner itself: quic/README.md
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 python3 -I tools/conformance/sparse/fetch.py data/suitesparse

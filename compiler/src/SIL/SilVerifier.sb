@@ -52,9 +52,17 @@ module Compiler.SIL
 // - Renamed, for keywords: Required is 'requiredFields'.
 
 import Sable.Collections
+import Sable.Concurrency
 
 public struct SilVerifier {
-    public static fn verify(_ silModule: SilModule) -> String[>..] {
+    /// The problems of each function, in the module's order, then of its
+    /// types. Each function is checked with a table of what initialisers
+    /// store of its own, so that what its check finds does not hang on
+    /// which were checked before it — an initialiser that calls itself is
+    /// worked out from where it is asked — and with 'jobs' other than 1 the
+    /// functions are checked on that many threads (0 for as many as there
+    /// are workers), which only read the module.
+    public static fn verify(_ silModule: SilModule, jobs: Int = 1) -> String[>..] {
         // Once its async functions are coroutines, a module holds values as
         // bits across their suspensions, which ownership does not describe.
         if silModule.asyncLowered {
@@ -62,9 +70,22 @@ public struct SilVerifier {
         }
 
         var errors: String[>..] = []
-        let initialised = InitialisedFields()
-        for function in silModule.functions {
-            errors.append(contentsOf: SilVerifier.verify(function, silModule, initialised))
+        let functions = silModule.functions
+        let threads = SilPassManager.threads(jobs, functions)
+        if threads == 1 {
+            for function in functions {
+                errors.append(contentsOf: SilVerifier.verify(function, silModule, InitialisedFields()))
+            }
+        } else {
+            let found = unsafe {
+                (0..<functions.count).parallel.withDegree(threads).map { i in
+                    return SilVerifier.verify(functions[i], silModule, InitialisedFields())
+                }
+            }
+
+            for each in found {
+                errors.append(contentsOf: each)
+            }
         }
 
         errors.append(contentsOf: SilVerifier.verifyTypes(silModule))

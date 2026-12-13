@@ -780,7 +780,9 @@ extension Binder {
     /// arguments, then the type the context wants back — 'let r: I8[>..] =
     /// wrap(3)' makes T an I8 — and only then the literals, where a float
     /// among them wins over an integer: 'pick(1, 2.5)' is a pick of F64s.
-    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none) -> TypeSubstitution {
+    /// Without 'literals', what the literals say is left out: what is known
+    /// before a closure's result is (bindResolvedCall).
+    fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true) -> TypeSubstitution {
         var inferrable: TypeParameterSymbol[>..] = []
         for parameter in function.typeParameters {
             inferrable.append(parameter)
@@ -813,6 +815,20 @@ extension Binder {
             if isNumericLiteral(arguments[i]) {
                 literalWanted.append(wanted)
                 literalArguments.append(arguments[i])
+                continue
+            }
+
+            // An array literal of numeric literals is as weak as they are:
+            // 'sin([0, 1], into: &f64s)' takes T from the F64s, and
+            // '[1, 0.5]' is of F64s. Each element is a literal argument of
+            // the element type.
+            if let array = arguments[i] as? BoundArray, let arrayType = wanted as? ArrayTypeSymbol, let written = array.asWritten, !written.isEmpty,
+                written.allSatisfy({ self.isNumericLiteral($0) }) {
+                for element in written {
+                    literalWanted.append(arrayType.elementType)
+                    literalArguments.append(element)
+                }
+
                 continue
             }
 
@@ -855,6 +871,10 @@ extension Binder {
         Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
         Binder.inferFromConformances(function, outer, inferrable, &map)
 
+        if !literals {
+            literalWanted = []
+        }
+
         for j in 0..<literalWanted.count {
             let wanted = literalWanted[j]
             let argument = literalArguments[j]
@@ -889,6 +909,45 @@ extension Binder {
         }
 
         return TypeSubstitution(map)
+    }
+
+    /// Whether each numeric literal of a call, alone or in an array literal,
+    /// converts to its parameter's type under 'substitution': '1.0' to an
+    /// R a closure's result made F32, '2.5' to no R a '{ 1 }' made Int.
+    /// A literal whose parameter's type is still open says nothing here.
+    fn literalsFit(_ function: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ substitution: TypeSubstitution, _ inferrable: TypeParameterSymbol[>..]) -> Bool {
+        let slots = Binder.align(function, labels, arguments.count)
+        for i in 0..<arguments.count {
+            guard let parameter = Binder.parameterFor(function, slots, i) else {
+                continue
+            }
+
+            var wanted = Binder.argumentTypeFor(parameter, substitution.apply(parameter.type), arguments[i])
+            if parameter.isVariadic, let variadic = wanted as? ArrayTypeSymbol {
+                wanted = variadic.elementType
+            }
+
+            var literals: BoundExpression[>..] = []
+            if isNumericLiteral(arguments[i]) {
+                literals.append(arguments[i])
+            } else if let array = arguments[i] as? BoundArray, let arrayType = wanted as? ArrayTypeSymbol, let written = array.asWritten, !written.isEmpty,
+                written.allSatisfy({ self.isNumericLiteral($0) }) {
+                literals = written
+                wanted = arrayType.elementType
+            }
+
+            if Binder.mentionsUnsettled(wanted, inferrable, substitution) {
+                continue
+            }
+
+            for literal in literals {
+                if conversions.classify(literal.type, wanted, true) == none {
+                    return false
+                }
+            }
+        }
+
+        return true
     }
 
     /// Unifies a parameter's type with its argument's, where a value

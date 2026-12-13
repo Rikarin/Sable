@@ -46,27 +46,23 @@ import Sable.Collections
 /// ('fixed_lend_mut', its count one): a write through the view changes the
 /// array where it is, and 'fixed_restore' has nothing to do but for what
 /// the callee put in the view's place.
-public final class LendInlineArrays: SilPass {
+public final class LendInlineArrays: SilFunctionPass {
     var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[>..]>)[>..] = []
 
     public init() { }
 
     public var name: String => "lend-inline-arrays"
 
-    public fn run(_ function: SilFunction) {
-        guard let silModule = function.owningModule, !function.type.isAsync else {
-            return
+    /// The escape summaries, made of the bodies as they are before any is
+    /// run — where a function has a view to lend.
+    public fn prepare(_ silModule: SilModule) {
+        if silModule.functions.contains(where: { LendInlineArrays.lends($0) }) {
+            _ = summariesOf(silModule)
         }
+    }
 
-        if !function.blocks.contains(where: { b in
-            b.instructions.contains(where: { i in
-                if let view = i as? BuiltinInst {
-                    return LendInlineArrays.isView(view)
-                }
-
-                return false
-            })
-        }) {
+    public fn run(_ function: SilFunction) {
+        guard let silModule = function.owningModule, LendInlineArrays.lends(function) else {
             return
         }
 
@@ -233,6 +229,23 @@ public final class LendInlineArrays: SilPass {
         return true
     }
 
+    /// Whether the function, not an async one, makes a view of an inline array.
+    static fn lends(_ function: SilFunction) -> Bool {
+        if function.type.isAsync {
+            return false
+        }
+
+        return function.blocks.contains(where: { b in
+            b.instructions.contains(where: { i in
+                if let view = i as? BuiltinInst {
+                    return LendInlineArrays.isView(view)
+                }
+
+                return false
+            })
+        })
+    }
+
     /// The escape summaries of the module, made once for this pass.
     fn summariesOf(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
         for known in cached {
@@ -248,7 +261,9 @@ public final class LendInlineArrays: SilPass {
 
     /// A view lent to change is the only reference to its header while
     /// nothing copies it: written through its slot in place, inline, as a
-    /// slice made unique is ('array_set_unique'), with no call.
+    /// slice made unique is ('array_set_unique'), with no call, and its
+    /// elements' address taken with no check ('array_address_unique', as an
+    /// inline array's 'rotate' takes it).
     static fn uniqueWrites(_ view: BuiltinInst, _ uses: Uses) {
         let viewUses = uses.of(view)
         guard viewUses.count == 1, let store = viewUses[0] as? StoreInst, let slot = store.address as? AllocStackInst else {
@@ -266,7 +281,7 @@ public final class LendInlineArrays: SilPass {
         }
 
         for user in uses.of(slot) {
-            if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr", write.operands[0] === slot {
+            if let write = user as? BuiltinInst, write.name == "array_set" || write.name == "array_element_addr" || write.name == "array_address", write.operands[0] === slot {
                 write.rename(write.name + "_unique")
             }
         }
@@ -334,9 +349,13 @@ public final class LendInlineArrays: SilPass {
     /// view, with 'change' — changes it there.
     static fn inPlace(_ name: String, _ change: Bool) -> Bool {
         match name {
-            case "array_count", "array_get", "array_get_borrowed", "array_make_unique" => return true
-            case "array_set", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_rotate", "array_store_slice", "bytes_secure_zero", "bytes_random",
-                "bytes_from_raw" => return change
+            // Where a slice's elements are, read where they are
+            // (RawMemory.sliceAddress, an array's 'mismatch').
+            case "array_count", "array_get", "array_get_borrowed", "array_make_unique", "slice_address", "slice_end" => return true
+            // Where a place's elements are, changed where they are through
+            // raw memory (RawMemory.arrayAddress, an array's 'rotate').
+            case "array_set", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_store_slice", "bytes_secure_zero", "bytes_random",
+                "bytes_from_raw", "array_address", "array_address_unique", "address_end" => return change
             default => {
                 return change && (name.hasPrefix("bytes_store_") || (SimdBuiltins.isSimd(name) && PromoteToStack.storesSimd(name)))
             }

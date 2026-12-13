@@ -1,0 +1,154 @@
+module Sable.Security
+
+import Sable.Concurrency
+import Sable.Text
+
+/// A role users are put in: ASP.NET Core Identity's `IdentityRole`. Its
+/// name is what a user's `roles` and a principal's role claims say; its
+/// claims are added to the principal of each user in it.
+///
+/// ```sable
+/// var admin = Role(name: "Admin")
+/// admin.claims.append(Claim("permission", "users.delete"))
+/// assert(admin.normalizedName == "ADMIN" && !admin.id.isEmpty)
+/// ```
+@derive(Debug)
+public struct Role: Sendable {
+    /// What the store knows it by.
+    public let id: String
+
+    /// Its name, as users' `roles` say it.
+    public var name: String
+
+    /// Changed each time it is saved: an `update` is of the copy read.
+    public var concurrencyStamp: String
+
+    /// The claims its users' principals have of it.
+    public var claims: Claim[>..] = []
+
+    /// A role of the name, of a new id unless one is given.
+    public init(id: String? = none, name: String) {
+        self.id = id ?? "\(UUID.random())"
+        self.name = name
+        concurrencyStamp = "\(UUID.random())"
+    }
+
+    /// Its name as roles are looked up by: users' names are compared so.
+    public var normalizedName: String => roleKey(name)
+}
+
+/// Where a `UserManager` keeps its roles: ASP.NET Core Identity's
+/// `IRoleStore`. Which users are in a role is the users' (`User.roles`,
+/// `UserStore.usersInRole`); `MemoryRoleStore` keeps roles in the process.
+///
+/// ```sable
+/// let roles: any RoleStore = MemoryRoleStore()
+/// try! await roles.create(Role(id: "r1", name: "Admin"))
+/// assert(try! await roles.findByName("ADMIN")?.id == "r1")
+/// assert(try! await roles.findById("r2") == none)
+/// ```
+public protocol RoleStore: Sendable {
+    /// Adds the role. Throws `DuplicateRoleName` if another role has its
+    /// name, and `ConcurrencyFailure` if one has its id.
+    async fn create(_ role: Role) throws(IdentityError)
+
+    /// Saves the role over the one of its id, if that one's concurrency
+    /// stamp is the stamp; throws `ConcurrencyFailure` if not, or if it is
+    /// not there, and as `create` does for a name taken.
+    async fn update(_ role: Role, expectedStamp: String) throws(IdentityError)
+
+    /// Takes the role of the id out, if one is there.
+    async fn delete(id: String) throws(IdentityError)
+
+    /// The role of the id.
+    async fn findById(_ id: String) throws(IdentityError) -> Role?
+
+    /// The role of the normalized name.
+    async fn findByName(_ normalized: String) throws(IdentityError) -> Role?
+}
+
+/// A `RoleStore` in the process's memory.
+///
+/// ```sable
+/// let roles = MemoryRoleStore()
+/// try! await roles.create(Role(name: "Admin"))
+/// do {
+///     try await roles.create(Role(name: "admin"))
+/// } catch {
+///     assert(error == .DuplicateRoleName(name: "admin"))
+/// }
+/// assert(roles.all.count == 1)
+/// ```
+@immutable
+public final class MemoryRoleStore: RoleStore {
+    let roles: Mutex<Role[>..]>
+
+    /// An empty store.
+    public init() {
+        roles = Mutex([])
+    }
+
+    /// Its roles, in the order they were made.
+    public var all: Role[>..] => roles.withLock { $0 }
+
+    public async fn create(_ role: Role) throws(IdentityError) {
+        try roles.withLock { (all: inout Role[>..]) throws(IdentityError) in
+            for other in all {
+                if other.id == role.id {
+                    throw .ConcurrencyFailure
+                }
+            }
+
+            try MemoryRoleStore.check(role, among: all)
+            all.append(role)
+        }
+    }
+
+    public async fn update(_ role: Role, expectedStamp: String) throws(IdentityError) {
+        try roles.withLock { (all: inout Role[>..]) throws(IdentityError) in
+            var at = -1
+            for i in 0..<all.count {
+                if all[i].id == role.id {
+                    at = i
+                }
+            }
+
+            if at < 0 || all[at].concurrencyStamp != expectedStamp {
+                throw .ConcurrencyFailure
+            }
+
+            try MemoryRoleStore.check(role, among: all)
+            all[at] = role
+        }
+    }
+
+    public async fn delete(id: String) throws(IdentityError) {
+        roles.withLock { (all: inout Role[>..]) in
+            all = all.filter { $0.id != id }
+        }
+    }
+
+    public async fn findById(_ id: String) throws(IdentityError) -> Role? {
+        return roles.withLock { (all: inout Role[>..]) in
+            all.first { $0.id == id }
+        }
+    }
+
+    public async fn findByName(_ normalized: String) throws(IdentityError) -> Role? {
+        return roles.withLock { (all: inout Role[>..]) in
+            all.first { $0.normalizedName == normalized }
+        }
+    }
+
+    // Throws if another role has the role's name.
+    static fn check(_ role: Role, among all: Role[:]) throws(IdentityError) {
+        for other in all {
+            if other.id != role.id && other.normalizedName == role.normalizedName {
+                throw .DuplicateRoleName(name: role.name)
+            }
+        }
+    }
+}
+
+// A name as roles are looked up by: as users' names are.
+fn roleKey(_ name: String) -> String => normalizedName(name)

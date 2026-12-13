@@ -1,0 +1,233 @@
+module Sable.Math
+
+// What the gamma, beta, binomial, Poisson and log-normal distributions draw
+// with. A seeded generator's draws must be the same on every platform
+// (Distribution.sb), and libm's exp and log differ between platforms in
+// their last bit, which can turn a rejection's test the other way: these are
+// sums, products and quotients alone, which do not, within 2 ulps.
+
+// ln 2 in two parts, the first with its low bits zero, so that an exponent
+// times it is exact.
+let LN2_HIGH = 0.6931471803691238
+let LN2_LOW = 1.9082149292705877e-10
+
+/// e to the power x, within 2 ulps, the same on every platform.
+fn portableExp(_ x: F64) -> F64 {
+    if x != x {
+        return x
+    }
+
+    if x > 709.8 {
+        return .infinity
+    }
+
+    if x < -745.2 {
+        return 0.0
+    }
+
+    // x = k ln 2 + r, with |r| at most ln 2 / 2, and e^r by its Taylor
+    // polynomial: the first term left out is under 2^-58 there.
+    let k = (x * 1.4426950408889634).rounded()
+    let r = x - k * LN2_HIGH - k * LN2_LOW
+    var sum = 1.0
+    var n = 15.0
+    while n > 0.0 {
+        sum = 1.0 + sum * r / n
+        n -= 1.0
+    }
+
+    return sum.scaled(byPowerOfTwo: .fromWideValue(k))
+}
+
+/// The natural logarithm of x, within 2 ulps, the same on every platform:
+/// NaN below 0, -inf of 0.
+fn portableLog(_ x: F64) -> F64 {
+    if !(x > 0.0) {
+        return x == 0.0 ? -F64.infinity : .nan
+    }
+
+    if x == .infinity {
+        return x
+    }
+
+    // x = 2^e m, m from √½ to √2, and ln m = 2 atanh(f / (2 + f)) for
+    // f = m - 1, by its series in s = f / (2 + f), |s| below 0.172.
+    var e = x.exponent
+    var m = x.significand
+    if m > 1.4142135623730951 {
+        m = m * 0.5
+        e += 1
+    }
+
+    let f = m - 1.0
+    let s = f / (2.0 + f)
+    let s2 = s * s
+    var series = 0.0
+    var n = 25.0
+    while n > 1.0 {
+        series = s2 * (1.0 / n + series)
+        n -= 2.0
+    }
+
+    let ln = 2.0 * s + 2.0 * s * series
+    let power = F64.converting(e)
+    return power * LN2_HIGH + (power * LN2_LOW + ln)
+}
+
+/// A fraction in (0, 1]: the top 53 bits of a draw, from 1 down.
+fn openFraction<G: RandomNumberGenerator>(_ generator: inout G) -> F64 => 1.0 - fraction(generator.next())
+
+/// A draw of the gamma distribution of the shape and a scale of 1
+/// (Marsaglia and Tsang, 2000): a normal draw cubed into place, kept or
+/// tried again by a squeeze and, rarely, a logarithm. A shape below 1 is
+/// one above it times a uniform draw to the power 1 / shape.
+fn standardGamma<G: RandomNumberGenerator>(_ shape: F64, _ generator: inout G) -> F64 {
+    if shape < 1.0 {
+        return standardGamma(shape + 1.0, &generator) * portableExp(portableLog(openFraction(&generator)) / shape)
+    }
+
+    let d = shape - 1.0 / 3.0
+    let c = 1.0 / (9.0 * d).squareRoot()
+    while true {
+        let x = standardNormal(&generator)
+        let root = 1.0 + c * x
+        if root <= 0.0 {
+            continue
+        }
+
+        let v = root * root * root
+        let u = openFraction(&generator)
+        let x2 = x * x
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return d * v
+        }
+
+        if portableLog(u) < 0.5 * x2 + d * (1.0 - v + portableLog(v)) {
+            return d * v
+        }
+    }
+}
+
+/// The logarithm of a draw of the gamma distribution of the shape and a
+/// scale of 1: for a shape below 1 found as a sum, so that a draw too small
+/// for an F64, as one of a shape of 0.01 often is, is still told apart.
+fn logStandardGamma<G: RandomNumberGenerator>(_ shape: F64, _ generator: inout G) -> F64 {
+    if shape < 1.0 {
+        return portableLog(standardGamma(shape + 1.0, &generator)) + portableLog(openFraction(&generator)) / shape
+    }
+
+    return portableLog(standardGamma(shape, &generator))
+}
+
+/// A draw of the beta distribution: X / (X + Y) of gamma draws of the two
+/// shapes, by their logarithms where a shape is below 1.
+fn betaDraw<G: RandomNumberGenerator>(_ alpha: F64, _ beta: F64, _ generator: inout G) -> F64 {
+    if alpha >= 1.0 && beta >= 1.0 {
+        let x = standardGamma(alpha, &generator)
+        let y = standardGamma(beta, &generator)
+        return x / (x + y)
+    }
+
+    let logX = logStandardGamma(alpha, &generator)
+    let logY = logStandardGamma(beta, &generator)
+    return 1.0 / (1.0 + portableExp(logY - logX))
+}
+
+/// Below this many trials a binomial draw is by inversion, above it split
+/// by a beta draw.
+let BINOMIAL_INVERSION_TRIALS = 64
+
+/// A draw of the binomial distribution: how many of 'trials' succeed, each
+/// with the probability. Many trials are split by the order statistics of
+/// uniform draws (Knuth, TAOCP 3.4.1): the i-th least of n is a beta draw X,
+/// and of the trials the i - 1 below it succeed with p / X, or the n - i
+/// above it with (p - X) / (1 - X); a few by inverting the distribution.
+fn binomialDraw<G: RandomNumberGenerator>(_ trials: Int, _ probability: F64, _ generator: inout G) -> Int {
+    var n = trials
+    var p = probability
+    var count = 0
+    var sign = 1
+    while true {
+        if n == 0 || p == 0.0 {
+            return count
+        }
+
+        if p == 1.0 {
+            return count + sign * n
+        }
+
+        // Of more than half, the failures: n less a draw of 1 - p.
+        if p > 0.5 {
+            count += sign * n
+            sign = -sign
+            p = 1.0 - p
+        }
+
+        if n <= BINOMIAL_INVERSION_TRIALS {
+            return count + sign * binomialInversion(n, p, &generator)
+        }
+
+        let i = 1 + n / 2
+        let x = betaDraw(F64.converting(i), F64.converting(n + 1 - i), &generator)
+        if x >= p {
+            n = i - 1
+            p = p / x
+        } else {
+            count += sign * i
+            n -= i
+            p = (p - x) / (1.0 - x)
+        }
+    }
+}
+
+/// A binomial draw of a few trials, each with a probability of at most a
+/// half, by inversion: the chances of 0, 1, 2... successes in turn, each
+/// from the last, taken from a uniform draw until it is spent.
+fn binomialInversion<G: RandomNumberGenerator>(_ trials: Int, _ probability: F64, _ generator: inout G) -> Int {
+    let q = 1.0 - probability
+    let ratio = probability / q
+    let n = F64.converting(trials)
+    var chance = portableExp(n * portableLog(q))
+    var u = openFraction(&generator)
+    var k = 0
+    while u > chance && k < trials {
+        u -= chance
+        k += 1
+        chance = chance * ratio * (n - F64.converting(k) + 1.0) / F64.converting(k)
+    }
+
+    return k
+}
+
+/// Above this mean a Poisson draw is split by a gamma draw.
+let POISSON_PRODUCT_MEAN = 16.0
+
+/// A draw of the Poisson distribution of the mean. A large mean is split
+/// (Ahrens and Dieter, 1974, as Knuth gives it): the m-th of the events
+/// comes at a gamma draw X of shape m; before the mean, m have come and the
+/// rest are a draw of the mean less X; past it, those before it are a
+/// binomial draw of m - 1 with mean / X. A small mean is by multiplying
+/// uniform draws until the product is below e^-mean.
+fn poissonDraw<G: RandomNumberGenerator>(_ mean: F64, _ generator: inout G) -> Int {
+    var rest = mean
+    var count = 0
+    while rest > POISSON_PRODUCT_MEAN {
+        let m = Int.fromWideValue((rest * 0.875).truncated())
+        let x = standardGamma(F64.converting(m), &generator)
+        if x >= rest {
+            return count + binomialDraw(m - 1, rest / x, &generator)
+        }
+
+        count += m
+        rest -= x
+    }
+
+    let limit = portableExp(-rest)
+    var product = openFraction(&generator)
+    while product > limit {
+        count += 1
+        product = product * openFraction(&generator)
+    }
+
+    return count
+}

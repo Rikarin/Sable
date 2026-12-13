@@ -127,6 +127,14 @@ what the sources are now: `TestContext.executable("name")` is its path (none
 for a name the package has no executable of, or for files named rather than
 a package). A package without executables builds nothing more.
 
+A package with no library and no `tests/` or `benches/` files (one of
+executables alone) has nothing to test: `sable test` says so, naming the
+package and its directory, and exits 0, as `cargo test` and `dotnet test`
+do with no tests (#915); only `--harness-out`, which asks for a harness
+there is none of, fails then. A library with no tests, `--doc` with no doc
+examples, and a filter that matches no test run a harness of none and
+pass as well: `test result: ok. 0 passed`.
+
 `sable test` runs tests in processes of their own, as many at once as there
 are processors (`-j`): a process for each, but one for
 those that share a fixture (docs/06 §6.4) and for the cases of a suite's
@@ -772,6 +780,23 @@ settings out, since a consumer has no workspace to take them from.
 
 A package that is also its workspace's root has both files in one directory.
 
+A command works on the nearest directory, from where it is run up, with a
+manifest. Above that, it looks for a workspace that lists it: each
+directory with a `workspace.sb`, nearest first, evaluated alone, until one
+of them lists it among its `members` (and does not `exclude` it); that one's
+root is the workspace's. A `package.sb` declares a `Package`, which has no
+members, so a package above another is never read, whatever is in it: the
+one inside builds on its own and takes nothing from it (#912). A
+`workspace.sb` above that does not evaluate is a warning that says it was
+read while looking for a workspace above the package, and is taken not to
+list it, unless the `members` it writes as string literals do: then its
+errors fail the build, as an error in a workspace that lists the package
+(in its `workspace.sb`, the `package.sb` beside it, or a member's) does,
+each followed by a note of why that file was read. `sable build`, `check`,
+`run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
+packages and `sable new`'s search for a workspace to join all look this
+one way.
+
 A command run in a member's directory works on that member. At the root
 (when the root is not itself a package), and with `-p <member>` to name one
 instead:
@@ -782,7 +807,7 @@ instead:
   `--bin` names.
 - `sable test` tests every member in turn, each with its own harness, and
   ends with a line per member: what passed and failed, or that it has
-  nothing to test (no library and no `tests/`). It exits 1 if any member's
+  nothing to test (no library and no `tests/`), which is no failure. It exits 1 if any member's
   tests failed. `--doc` runs each member's own doc examples, not its
   dependencies'; `--coverage` counts each member's own files, says each member's share as it goes, and
   writes one LCOV (and Cobertura) file of the whole, as `--junit`, `--trx`
@@ -1822,6 +1847,78 @@ summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
 and declarations as symbols rather than source — binding them is still the
 front end's work on each build, over the interfaces' shorter text.
 
+**What a rebuild lowers** (#921). The unit of reuse is the unit's object:
+a unit whose key is unchanged is neither checked, lowered, optimised nor
+emitted, and its object is linked as it was (ThinLTO's own cache, at the
+link, keeps what it can of the cross-unit optimisation). That is sound
+because nothing of another unit's lowering is in it: what several units
+need — a generic's instance (made where it is used, as C++ makes a
+template's), a witness thunk, a reflection function, a global's storage,
+class metadata — is made in each unit that needs it and linked
+`linkonce_odr`, so a unit's request is its own and is keyed by its own
+files and what it can see of others; a local type's tables, describer and
+boxer for the protocols another unit can name are made in the unit that
+declares it (#914), from its own files; the unit holding the entry point
+sets up every global, and depends on every unit. So the keys need not hold
+what other units ask of a unit: a new specialisation of A's generic asked
+for by B is B's change, made in B. Caching a unit's optimised SIL or IR
+instead would save less (the object is what clang makes of them) and buy
+nothing in soundness.
+
+What did not hold was the keys' precision. A rebuild of compiler/ after a
+line added in a body of an ARC pass lowered 6 of its 8 units (the entry
+file's, the package's six cuts, the standard library's): an interface
+holds the line and column of every token of code another unit may lower
+(a generic body, a default argument, an initial value, a body with an
+attribute), since that code's debug information and trap messages carry
+them — so a line added in a body moved the places of what came after it
+in the file, every unit sharing the file's module took the whole
+interface, and every unit took every extension's. Now an interface has a
+shape too, its tokens without their places, and its places are in prints
+by name: a top-level declaration's as before, and each member of a type
+or an extension whose code another unit lowers on its own
+(`FileInterface.placed`, `placedExtensions`), under the names a unit
+lowering it writes — a method's own; a property's and its type's; its
+type's for an initialiser, a deinit, a subscript or a case's raw value; an
+operator's, or anything not recognised, every unit's. A name is looked
+for where it was written: one the unit writes, in the modules the unit
+declares, imports or spells out (`visibleModules`, as `UnitGraph` finds
+dependencies); one a print the unit reaches mentions, in those the
+print's module sees, where code lowered from it names it. A member of a
+type under its own name is reached through a value, from any module, so
+it is a unit's only once its type's print is (a `build` of one type is
+not every `build`'s); a static field's is under its own name, which a
+unit reading it writes. A type's own print is without its members'
+places, and does not mention its methods with a body of their own unit
+and its stored fields (a unit reaching the type lowers one only where it
+names it); it still mentions its generic or attributed methods, which a
+witness made where the type is used as a protocol may specialise without
+naming them, and a protocol mentions its requirements. A unit sharing a
+module is keyed by the other's shape, and, as a unit of another module
+already was, by the prints of what it reaches: of its dependencies, and of
+their types' members; of every unit's extensions' members, which any unit
+may see, once it reaches the type they extend (when the program declares
+it). Every unit is keyed by the extensions' shape, and so are the
+standard library's and a dependency's archives, which lower none of the
+program's code. The unit holding the entry point still takes every place. That holds
+because code is lowered from another unit's file only where the unit reaches
+it by a name it writes, or one mentioned by what it names — the premise the
+keys by name of other modules (below, "Dependencies by name") rest on
+already; what a module shares beyond names (a subclass of a class that is
+not open, an overload) is a change of shape. So a line added in a body
+compiles again its own unit, the entry's, and the units that name what
+moved below it; the case `a-line-moved-compiles-again-only-the-units-that-lower-what-moved`
+of `tests/compiler/packages/incremental-tests.sb` holds both to it, and the
+program to printing the line moved. `--timings` names each unit lowered
+(`lowered: <unit>`). Measured on compiler/ (8 units, Windows, a loaded
+machine, `-j 6`): a line added in a body of `LanguageServer/Completion.sb`
+lowered 8 units before (SIL passes 125 s, 808 MB of IR, 320 s in all) and
+2 after (the entry's and its cut: 15 s, 115 MB, 142 s); a line added in
+`IncrementalBuild.sb` lowers 3 either way (its cut names `lower`, whose
+default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
+either way — what those name is named all over; no change is fresh in 2–3
+s.
+
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
 library's, 186 files and 15.7k lines of it imported; `sable` built Release,
@@ -2098,12 +2195,27 @@ type that units which do not depend on it can see — a conformance, or an
 overload that changes how the type's methods are named — so every unit,
 the standard library's too, is keyed by every unit's extensions'
 fingerprint. A body inside an extension is its unit's own, as any other.
-Clang runs on units in parallel; lowering is still one unit at a time.
+Clang runs on units in parallel; lowering is still one unit at a time,
+but within a unit the SIL passes that change one function at a time
+(`SilFunctionPass`: the ARC passes, `simplify`, the loop passes; #920) run
+on the build's jobs, each thread taking the largest function left, and the
+verifier checks functions the same way. Such a pass reads of other
+functions only what none of its runs changes — names, signatures, the
+module's tables, a summary made before its threads start — and the
+module's caches it fills give the same answer whoever asks first, so the
+IR is the same, to the byte, for any `-j`
+(`tests/compiler/cli/parallel-passes-tests.sb`). The passes that look
+across functions — specialisation, devirtualisation, the inliner,
+`promote-to-stack`, which reads its callees' bodies, `borrow-lets` and
+`borrow-captures` — run between them, on one thread.
 An unoptimised debug build is compiled this way, and so is an optimised one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —
 its object is LLVM bitcode, and the link optimises across units with
-ThinLTO, keeping ThinLTO's own cache beside the objects. `lto = "fat"`, and
+ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
+lld prunes it to as many entries as the build keeps objects, Apple's
+linker by its own policy). A unit changed links again with ThinLTO's
+backend run for it and for the units that import from it. `lto = "fat"`, and
 an optimised build with debug information, compile the program whole. A
 package's native library (`[lib] kind`) is built the same way, its own
 unit leading in place of an entry file (§5.2.2).

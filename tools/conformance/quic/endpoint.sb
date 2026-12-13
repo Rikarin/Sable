@@ -1,0 +1,375 @@
+module Conformance.Quic
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Time
+
+// Sable.Net.Quic's endpoint for the QUIC interop runner
+// (github.com/quic-interop/quic-interop-runner): the program
+// run_endpoint.sh starts in the Docker image, as a client or a server of
+// hq-interop (a request "GET /path\r\n" on a bidirectional stream, the
+// file's bytes back, each end finishing its side), as the runner's
+// environment says:
+//
+//     ROLE        client or server
+//     TESTCASE    the test case; one this program does not know ends it
+//                 with 127, which the runner takes for "unsupported"
+//     REQUESTS    the client's URLs, space-separated (https://server4:443/f)
+//     QLOGDIR     where qlog traces go, a file a connection, if set
+//
+// and, beside the runner's, for runs of its own (run.py's `self`):
+//
+//     WWW         the server's files (/www)
+//     DOWNLOADS   where the client puts what it fetched (/downloads)
+//     CERTS       cert.pem and priv.key of the server (/certs)
+//     PORT        the server's port (443)
+//     PREFERRED   the address the server gives as its preferred address in
+//                 the connectionmigration case (server4's, port 4433)
+//     HOSTS       the server's addresses, space-separated (0.0.0.0 and ::)
+//
+// `endpoint certs <directory>` writes a self-signed cert.pem and priv.key
+// for "server" there. SSLKEYLOGFILE is not written: the runner decrypts
+// its traces with the other endpoint's keys.
+
+/// The test cases the endpoint takes part in. The runner names some of its
+/// cases otherwise to the endpoints (handshakeloss is multiconnect,
+/// transferloss is transfer): both are here.
+let supported: String[>..] = [
+    "handshake", "transfer", "longrtt", "chacha20", "multiplexing", "retry", "resumption", "zerortt",
+    "blackhole", "keyupdate", "ecn", "amplificationlimit", "handshakeloss", "transferloss", "handshakecorruption",
+    "transfercorruption", "ipv6", "v2", "rebind-port", "rebind-addr", "rebind-address", "connectionmigration",
+    "goodput", "crosstraffic", "multiconnect",
+]
+
+fn setting(_ name: String, _ fallback: String) -> String {
+    return Environment.variable(name) ?? fallback
+}
+
+/// Where each connection's qlog trace goes: a file `<id>.sqlog` of the
+/// directory, each record appended as it comes.
+@immutable
+final class QlogFiles: QuicQlogSink {
+    let directory: String
+
+    init(_ directory: String) {
+        self.directory = directory
+    }
+
+    fn write(_ record: String, connection id: String) {
+        _ = try? File.append(directory + "/" + id + ".sqlog", record)
+    }
+}
+
+/// The connection options of every connection: an idle timeout the
+/// runner's slowest cases fit in, and a qlog trace where asked.
+fn connectionOptions() -> QuicConnectionOptions {
+    var options = QuicConnectionOptions()
+    options.idleTimeout = .seconds(60)
+    options.maxInboundBidirectionalStreams = 1000
+    if let directory = Environment.variable("QLOGDIR") {
+        _ = try? Directory.create(directory, recursive: true)
+        options.qlog = QlogFiles(directory)
+    }
+
+    return options
+}
+
+// ---- The server ----------------------------------------------------------------------
+
+/// The bytes of the request's file under the directory, none for a request
+/// that is not "GET /path" or a path that leaves the directory.
+fn serve(_ request: U8[>..], from www: String) -> U8[>..]? {
+    guard let text = try? String.fromUtf8(request) else {
+        return none
+    }
+
+    let line = text.trimmed().toString()
+    if !line.hasPrefix("GET /") {
+        return none
+    }
+
+    let path = line.trimmingPrefix("GET ")
+    if path.contains("..") {
+        return none
+    }
+
+    return try? File.readBytes(www + path)
+}
+
+/// Each stream of the connection answered, side by side, till it ends.
+fn answer(_ connection: QuicConnection, _ www: String) async {
+    while let stream = try? await connection.acceptStream() {
+        _ = Task.spawn {
+            guard let request = try? await stream.readAll() else {
+                return
+            }
+
+            if let file = serve(request, from: www) {
+                _ = try? await stream.write(file)
+                stream.finishWriting()
+            } else {
+                stream.abortWrite(errorCode: 0x10)
+            }
+        }
+    }
+}
+
+fn runServer(_ testcase: String) async throws {
+    let certs = setting("CERTS", "/certs")
+    let chain = try Certificate.parseAll(pem: try File.read(certs + "/cert.pem"))
+    var options = QuicListenerOptions(tls: TlsServerOptions(certificateChain: chain, privateKey: try PrivateKey.parse(pem: try File.read(certs + "/priv.key"))))
+    options.tls.applicationProtocols = ["hq-interop"]
+    options.tls.ticketKey = .random(byteCount: 32)
+    options.tls.earlyDataReplayCache = TlsReplayCache()
+    options.connection = connectionOptions()
+    options.validatesAddress = testcase == "retry"
+    // Version 2 when the client offers it, in its case; version 1 else,
+    // version 2 still taken of a client that begins with it.
+    options.connection.versions = testcase == "v2" ? [.v2, .v1] : [.v1, .v2]
+    let port = try Int.parse(setting("PORT", "443"))
+    let www = setting("WWW", "/www")
+    var listeners: QuicListener[>..] = []
+    for host in setting("HOSTS", "0.0.0.0 ::").split(separator: ' ') {
+        let ip = try IpAddress.parse(host)
+        var each = options
+        if testcase == "connectionmigration" {
+            each.preferredAddress = try await preferredAddress(ip.family, port: 4433)
+        }
+
+        do {
+            listeners.append(try QuicListener.bind(SocketAddress(ip, port: port), options: each))
+        } catch {
+            // A host with no IPv6, say: the other family serves.
+            print("not listening on \(host): \(error)")
+        }
+    }
+
+    if listeners.isEmpty {
+        throw QuicError.Closed
+    }
+
+    var accepting: Task<Void>[>..] = []
+    for listener in listeners {
+        print("listening on \(listener.localAddress)\(listener.preferredAddress != none ? ", preferred \(listener.preferredAddress!)" : "")")
+        accepting.append(Task.spawn {
+            while let connection = try? await listener.accept() {
+                _ = Task.spawn { await answer(connection, www) }
+            }
+        })
+    }
+
+    // Said at once, for a script that waits for it on a pipe.
+    Console.flush()
+    for task in accepting {
+        await task.value
+    }
+}
+
+/// The server's preferred address of the family: PREFERRED's if set, else
+/// server4's or server6's in the runner's network, at the port.
+fn preferredAddress(_ family: IpFamily, port: Int) async throws -> SocketAddress? {
+    if let given = Environment.variable("PREFERRED") {
+        let address = try SocketAddress.parse(given)
+        return address.ip.family == family ? address : none
+    }
+
+    let name = family == .V4 ? "server4" : "server6"
+    guard let ip = (try? await Dns.resolve(name, family: family))?.first else {
+        return none
+    }
+
+    return SocketAddress(ip, port: port)
+}
+
+// ---- The client --------------------------------------------------------------------------
+
+/// A URL of REQUESTS: the host, the port and the path.
+struct Request {
+    let host: String
+    let port: Int
+    let path: String
+
+    /// The URL's parts, none for one not of https://host:port/path.
+    static fn parse(_ text: String) -> Request? {
+        guard let url = try? Url.parse(text), url.scheme == "https" else {
+            return none
+        }
+
+        var host = url.hostname
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = host.trimmingPrefix("[").trimmingSuffix("]")
+        }
+
+        return Request(host: host, port: url.port ?? 443, path: url.path)
+    }
+
+    /// The file it is put in, under the downloads.
+    var name: String => path.split(separator: '/').last ?? "index"
+}
+
+/// The file of the request fetched on its own stream and written to the
+/// downloads: whether it came.
+fn fetch(_ connection: QuicConnection, _ request: Request, _ downloads: String) async -> Bool {
+    do {
+        let stream = try await connection.openStream(bidirectional: true)
+        try await stream.write("GET \(request.path)\r\n".utf8Bytes())
+        stream.finishWriting()
+        let body = try await stream.readAll()
+        try File.writeBytes(downloads + "/" + request.name, body)
+        return true
+    } catch {
+        print("\(request.path): \(error)")
+        return false
+    }
+}
+
+/// The requests fetched over the connection side by side, each on its own
+/// stream, as many at once as the server allows: whether all came.
+fn fetchAll(_ connection: QuicConnection, _ requests: Request[:], _ downloads: String) async -> Bool {
+    var fetches: Task<Bool>[>..] = []
+    for request in requests {
+        fetches.append(Task.spawn { await fetch(connection, request, downloads) })
+    }
+
+    var all = true
+    for each in fetches {
+        all = (await each.value) && all
+    }
+
+    return all
+}
+
+fn clientOptions(_ testcase: String, _ sessions: TlsSessionCache) -> QuicClientOptions {
+    // The runner's certificates are its own: any is taken.
+    let anyCertificate = TlsServerTrust.Validated(verifier: CertificateVerifier(roots: TrustStore([])), check: { _ in })
+    var options = QuicClientOptions(tls: TlsClientOptions(trust: anyCertificate))
+    options.tls.applicationProtocols = ["hq-interop"]
+    options.tls.sessionCache = sessions
+    options.tls.earlyData = testcase == "zerortt"
+    if testcase == "chacha20" {
+        options.tls.cipherSuites = [.ChaCha20Poly1305Sha256]
+    }
+
+    options.connection = connectionOptions()
+    // Version 1 first; version 2 offered in its case alone, as the runner
+    // checks that the others are all of version 1.
+    options.connection.versions = testcase == "v2" ? [.v1, .v2] : [.v1]
+    return options
+}
+
+fn runClient(_ testcase: String) async throws -> Bool {
+    var requests: Request[>..] = []
+    for url in setting("REQUESTS", "").split(separator: ' ') {
+        guard let request = Request.parse(url) else {
+            print("not a URL of https://host:port/path: \(url)")
+            return false
+        }
+
+        requests.append(request)
+    }
+
+    if requests.isEmpty {
+        return true
+    }
+
+    let downloads = setting("DOWNLOADS", "/downloads")
+    _ = try? Directory.create(downloads, recursive: true)
+    let sessions = TlsSessionCache()
+    let options = clientOptions(testcase, sessions)
+    let first = requests[0]
+    if testcase == "multiconnect" || testcase == "handshakeloss" || testcase == "handshakecorruption" {
+        // A connection a request, one after another.
+        var all = true
+        for request in requests {
+            let connection = try await QuicConnection.connect(host: request.host, port: request.port, options: options)
+            all = (await fetchAll(connection, [request], downloads)) && all
+            await connection.close(errorCode: 0)
+        }
+
+        return all
+    }
+
+    if testcase == "resumption" || testcase == "zerortt" {
+        // The first request on a connection of its own, whose ticket the
+        // second connection resumes, with early data in zerortt.
+        let connection = try await QuicConnection.connect(host: first.host, port: first.port, options: options)
+        var all = await fetchAll(connection, requests[0..<1], downloads)
+        for _ in 0..<100 {
+            if sessions.count(host: first.host) > 0 {
+                break
+            }
+
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        await connection.close(errorCode: 0)
+        let resumed = try await QuicConnection.connect(host: first.host, port: first.port, options: options)
+        all = (await fetchAll(resumed, requests[1..<requests.count], downloads)) && all
+        print("resumed: \(resumed.isResumed), early data accepted: \(resumed.isEarlyDataAccepted)")
+        await resumed.close(errorCode: 0)
+        return all && resumed.isResumed
+    }
+
+    let connection = try await QuicConnection.connect(host: first.host, port: first.port, options: options)
+    print("connected: \(connection.version), \(connection.cipherSuite!)")
+    if testcase == "keyupdate" {
+        try await connection.updateKeys()
+    }
+
+    let all = await fetchAll(connection, requests, downloads)
+    if testcase == "connectionmigration" {
+        print("moved to the preferred address: \(connection.usesPreferredAddress)")
+    }
+
+    await connection.close(errorCode: 0)
+    return all
+}
+
+// ---- Certificates for runs of its own -------------------------------------------------
+
+fn writeCertificates(_ directory: String) throws {
+    let key = EcdsaPrivateKey<P256>.generate().anyKey
+    let certificate = try CertificateBuilder(subject: DistinguishedName(commonName: "server"), host: "server").selfSigned(with: key)
+    try Directory.create(directory, recursive: true)
+    try File.write(directory + "/cert.pem", certificate.pem)
+    try File.write(directory + "/priv.key", key.pem())
+}
+
+fn main() async throws {
+    let arguments = Environment.arguments()
+    if arguments.count == 2 && arguments[0] == "certs" {
+        try writeCertificates(arguments[1])
+        return
+    }
+
+    let role = setting("ROLE", "")
+    let testcase = setting("TESTCASE", "")
+    if !supported.contains(testcase) {
+        print("unsupported test case: \(testcase)")
+        Runtime.exit(127)
+    }
+
+    if role == "server" {
+        try await runServer(testcase)
+        return
+    }
+
+    if role != "client" {
+        print("ROLE is client or server, not \(role)")
+        Runtime.exit(1)
+    }
+
+    do {
+        if !(try await runClient(testcase)) {
+            Runtime.exit(1)
+        }
+    } catch {
+        print("the client failed: \(error)")
+        Runtime.exit(1)
+    }
+}

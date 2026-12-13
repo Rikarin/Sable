@@ -60,6 +60,12 @@ statement terminator when:
 `return`, `break`, `continue`, `throw` and `fallthrough` always terminate at the
 newline — a value must be on the same line. This avoids JavaScript's ASI hazard.
 
+A soft keyword (§5) is a name wherever it is not in its keyword position, so
+it ends a statement at a newline as a name does: `open` alone on a line in a body is an expression, and a declaration on
+the next line is one of its own. Where only a declaration can follow (at the
+top level, among members), the parser reads past the newline, so `open` then
+`class C` there is one declaration.
+
 Three consequences are deliberate and worth stating:
 
 - **`}` is not a continuation token.** A closing brace ends the statement before
@@ -81,13 +87,13 @@ formatter removes redundant ones.
 ### Reserved
 
 ```
-abstract   actor      alias      any        as         async      await
+abstract   actor      alias      as         async      await
 borrowing  break      case       catch      class      const
 consuming  continue   default    defer      deinit     do         else
 enum       extension  fallthrough false     final      fn         for
 guard      if         import     in         init       inout      internal
 is         lazy       let        match      module     move       mutating
-none       nonisolated nonmutating open     operator   out        override
+none       nonisolated nonmutating operator out        override
 package    postfix    prefix     private    protocol   public
 ref        region     repeat     required   rethrows   return     sealed
 self
@@ -105,14 +111,45 @@ its type, `T&`, as a parameter's (`a: Node&`), a result's (`-> Node&`) or a
 variable's. They are reserved so that code written in either spelling is
 told so, and pointed at `T&` (S1013).
 
-### Contextual
+A reserved keyword is a name only in backticks (`` `class` ``, §3), after `.`
+(a member's), and as a function's own name or a parameter's external label.
+Written where another name is wanted it is refused with a message that says
+it is a keyword (S1017).
 
-Usable as identifiers except in their syntactic position:
+### Soft
+
+A soft keyword is a keyword only in the position that gives it its meaning,
+and a name everywhere else, as Swift's contextual keywords are:
 
 ```
-associatedtype  convenience  didSet  get  in (capture lists)
-set  willSet  comptime  unchecked
+get  set  willSet  didSet  open  any  convenience  associatedtype
+unchecked  comptime
 ```
+
+Its keyword positions:
+
+- `get`, `set`, `willSet`, `didSet` first in an accessor of a property's or a
+  subscript's block, and `set` in `private(set)`;
+- `open` and `convenience` among a declaration's modifiers, before the
+  declaration (a line break after one in a body ends the statement, §4);
+- `any` before a type where a type is written (`let x: any P`, `as any P`,
+  `Box<any P>`): there it is the existential;
+- `associatedtype` first in a member of a protocol, and `comptime` before a
+  block (`comptime { … }`); at the top level and among members, where a
+  declaration begins, a first `open`, `convenience`, `associatedtype` or
+  `comptime` is the keyword, except in an enum's or a union's body, where
+  one followed by what follows a case's name (`,`, `=`, `(`, `}`) or by the
+  end of its line names a case;
+- `unchecked` before `as` (`x unchecked as I32`).
+
+Everywhere else each one is a name, so it may be any of these: a `let` or
+`var`, local, global or a property's, and its uses (`self.open`, `x.any`);
+a pattern's binding (`case let open`, `if let any = …`, `let (get, set) =
+pair`, `for open in xs`); a parameter, its external label, or a closure's
+(`any => any + 1`); a function's or a method's name and its calls; an enum's
+or a union's case; an argument's label (`f(open: 1)`). `let any: Int` is a
+name and `let x: any P` the existential: what decides is whether a type is
+wanted where the word stands.
 
 `newValue` and `oldValue` are ordinary identifiers that a property's `set`,
 `willSet` and `didSet` bodies have implicitly bound; they are not keywords.

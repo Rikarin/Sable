@@ -1,0 +1,272 @@
+module QuicVersionTests
+
+// QUIC version 2 (RFC 9369) and compatible version negotiation (RFC 9368)
+// (Sable.Net.Quic): version 2's keys as its Appendix A says, a handshake
+// all of version 2, a client's version 1 Initial answered in version 2 by a
+// server that prefers it, version_information encoded and refused, and over
+// loopback a Retry of version 2 and a version a listener does not speak.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Rfc9001
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Net.Tls
+import Sable.Testing
+import Sable.Time
+
+fn padded(_ bytes: U8[>..], to count: Int) -> U8[>..] {
+    var all = bytes
+    all.append(repeating: 0, count: count - bytes.count)
+    return all
+}
+
+/// A client's options of the versions.
+fn clientSpeaking(_ identity: QuicTestIdentity, _ versions: QuicVersion[>..]) -> QuicClientOptions {
+    var options = identity.clientOptions()
+    options.connection.versions = versions
+    return options
+}
+
+/// A server's options of the versions.
+fn serverSpeaking(_ identity: QuicTestIdentity, _ versions: QuicVersion[>..]) -> QuicListenerOptions {
+    var options = identity.serverOptions()
+    options.connection.versions = versions
+    return options
+}
+
+/// The version a long header packet says it is of.
+fn versionOf(_ datagram: U8[>..]) -> Int {
+    return Int(datagram[1]) << 24 | Int(datagram[2]) << 16 | Int(datagram[3]) << 8 | Int(datagram[4])
+}
+
+// ---- RFC 9369's Appendix A ----------------------------------------------------------------
+
+@test
+fn version2sInitialKeysAreThoseOfRfc9369() {
+    let client = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: true, version: .v2)
+    expect(client.version == .v2)
+    expect(client.iv == hex("91f73e2351d8fa91660e909f"))
+    expect(client.headerMask(sample: hex("ffe67b6abcdb4298b485dd04de806071")) == hex("94a0c95e80"))
+    let server = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: false, version: .v2)
+    expect(server.iv == hex("dd13c276499c0249d3310652"))
+    expect(server.headerMask(sample: hex("6f05d8a4398c47089698baeea26b91eb")) == hex("4dd92e91ea"))
+}
+
+@test
+fn version2sInitialPacketsAreProtectedAsRfc9369Says() throws {
+    let client = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: true, version: .v2)
+    let header = hex("d36b3343cf088394c8f03e5157080000449e00000002")
+    let packet = client.protect(header: header, numberLength: 4, packetNumber: 2, payload: padded(Rfc9001.clientCrypto, to: 1162))
+    expect(packet.count == 1200)
+    expect(packet[0..<22].toArray() == hex("d76b3343cf088394c8f03e5157080000449ea0c95e82"))
+    expect(packet[22..<38].toArray() == hex("ffe67b6abcdb4298b485dd04de806071"))
+    let (opened, _) = require(client.unmaskHeader(packet, numberAt: 18))
+    expect(opened == header)
+    expect(client.open(header: opened, packetNumber: 2, payload: packet[22..<1200]) == padded(Rfc9001.clientCrypto, to: 1162))
+
+    let server = QuicPacketKeys.initial(connectionId: Rfc9001.connectionId, client: false, version: .v2)
+    let serverPacket = server.protect(header: hex("d16b3343cf0008f067a5502a4262b50040750001"), numberLength: 2, packetNumber: 1, payload: Rfc9001.serverPayload)
+    expect(serverPacket[0..<20].toArray() == hex("dc6b3343cf0008f067a5502a4262b5004075d92f"))
+    expect(serverPacket[22..<38].toArray() == hex("6f05d8a4398c47089698baeea26b91eb"))
+}
+
+@test
+fn version2sChaCha20ShortHeaderPacketIsProtectedAsRfc9369Says() throws {
+    let secret = SymmetricKey(hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"))
+    let keys = QuicPacketKeys(.ChaCha20Poly1305Sha256, secret: secret, version: .v2)
+    expect(keys.iv == hex("a6b5bc6ab7dafce30ffff5dd"))
+    let packet = keys.protect(header: [0x42, 0x00, 0xBF, 0xF4], numberLength: 3, packetNumber: 654360564, payload: [0x01])
+    expect(packet == hex("5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"))
+    // The next phase's keys are version 2's too, and seal otherwise.
+    let next = keys.next()
+    expect(next.version == .v2 && next.iv != keys.iv)
+    expect(QuicPacketKeys(.ChaCha20Poly1305Sha256, secret: secret).iv != keys.iv)
+}
+
+@test
+fn eachVersionSaysWhatItIs() {
+    expect(QuicVersion.v1.number == 1 && QuicVersion.v2.number == 0x6B3343CF)
+    expect("\(QuicVersion.v1)" == "QUICv1" && "\(QuicVersion(0x1A2A3A4A))" == "0x1a2a3a4a")
+    expect(!QuicVersion(0).isSupported && QuicVersion.v2.isSupported)
+    expect(QuicTransportError.versionNegotiationError.code == 0x11)
+    expect("\(QuicTransportError.versionNegotiationError)" == "VERSION_NEGOTIATION_ERROR")
+}
+
+// ---- version_information --------------------------------------------------------------
+
+@test
+fn versionInformationComesBackAsItWasEncoded() throws {
+    var parameters = QuicTransportParameters()
+    parameters.chosenVersion = .v1
+    parameters.availableVersions = [.v1, .v2]
+    let parsed = try QuicTransportParameters.parse(parameters.encoded(), fromServer: true)
+    expect(parsed.chosenVersion == .v1 && parsed.availableVersions == [.v1, .v2])
+    let bare = try QuicTransportParameters.parse(QuicTransportParameters().encoded(), fromServer: false)
+    expect(bare.chosenVersion == none && bare.availableVersions.isEmpty)
+}
+
+@test(arguments: [
+    // Three bytes; nothing; a chosen version of 0; an available one of 0.
+    "1103000000",
+    "1100",
+    "110400000000",
+    "1108000000010000000000",
+])
+fn versionInformationThatIsWrongIsATransportParameterError(_ text: String) {
+    let failure = expectThrows(QuicError.self) { _ = try QuicTransportParameters.parse(hex(text), fromServer: false) }
+    expect(failure?.code == QuicTransportError.transportParameterError.code)
+}
+
+// ---- Handshakes -----------------------------------------------------------------------
+
+@test
+fn aHandshakeAllOfVersion2CarriesAStream() throws {
+    let identity = QuicTestIdentity()
+    var pair = QuicPair(clientOptions: clientSpeaking(identity, [.v2]), serverOptions: serverSpeaking(identity, [.v1, .v2]))
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.version == .v2 && pair.server.version == .v2)
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, pattern(3000))
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10_000) == pattern(3000))
+    // Keys of version 2 update as version 1's do.
+    pair.advance(.milliseconds(100))
+    expect(pair.client.updateKeys())
+    try pair.server.write(accepted, [7])
+    try pair.client.write(id, [8])
+    pair.exchange()
+    expect(try pair.client.read(id, upTo: 10) == [7] && try pair.server.read(accepted, upTo: 10) == [8])
+    expect(pair.client.error == none && pair.server.error == none)
+}
+
+@test
+fn aServerThatPrefersVersion2AnswersAVersion1InitialInIt() throws {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: clientSpeaking(identity, [.v1, .v2]), now: .origin)
+    let first = require(client.poll(now: .origin))
+    expect(versionOf(first) == 1)
+    var server = require(QuicEngine.accepting(first, from: clientAddress, options: serverSpeaking(identity, [.v2, .v1]), now: .origin))
+    // A ClientHello of X25519MLKEM768's share takes two datagrams: the
+    // version is chosen once it is whole, and nothing, not even an ACK,
+    // is sent before, so that the client hears the version chosen first.
+    expect(server.poll(now: .origin) == none)
+    if let timeout = server.nextTimeout {
+        expect(Instant.origin < timeout)
+    }
+
+    while let more = client.poll(now: .origin) {
+        expect(versionOf(more) == 1)
+        server.receive(more, from: clientAddress, now: .origin)
+    }
+
+    expect(server.version == .v2)
+    let answer = require(server.poll(now: .origin))
+    expect(versionOf(answer) == 0x6B3343CF)
+    client.receive(answer, from: serverAddress, now: .origin)
+    expect(client.version == .v2)
+
+    var pair = QuicPair(clientOptions: clientSpeaking(identity, [.v1, .v2]), serverOptions: serverSpeaking(identity, [.v2, .v1]))
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.version == .v2 && pair.server.version == .v2)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [1, 2, 3])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10) == [1, 2, 3])
+}
+
+@test(arguments: [
+    // The client offers version 2 too, but the server prefers version 1;
+    // the client offers version 1 alone.
+    (false, true),
+    (true, false),
+])
+fn aVersion1ClientStaysInVersion1UnlessBothChooseOtherwise(_ serverPrefers2: Bool, _ clientOffers2: Bool) {
+    let identity = QuicTestIdentity()
+    let clientVersions: QuicVersion[>..] = clientOffers2 ? [.v1, .v2] : [.v1]
+    let serverVersions: QuicVersion[>..] = serverPrefers2 ? [.v2, .v1] : [.v1, .v2]
+    var pair = QuicPair(clientOptions: clientSpeaking(identity, clientVersions), serverOptions: serverSpeaking(identity, serverVersions))
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.version == .v1 && pair.server.version == .v1)
+}
+
+@test
+fn aServerOfVersion1AloneBeginsNoConnectionOfVersion2() {
+    let identity = QuicTestIdentity()
+    var client = QuicEngine(host: "localhost", address: serverAddress, options: clientSpeaking(identity, [.v2]), now: .origin)
+    let first = require(client.poll(now: .origin))
+    expect(versionOf(first) == 0x6B3343CF)
+    expect(QuicEngine.accepting(first, from: clientAddress, options: serverSpeaking(identity, [.v1]), now: .origin) == none)
+}
+
+@test
+fn earlyDataOfVersion1IsTakenByAServerThatMovesToVersion2() throws {
+    let identity = QuicTestIdentity()
+    let sessions = TlsSessionCache()
+    let replays = TlsReplayCache()
+    let ticketKey = SymmetricKey(pattern(32))
+    var clientOptions = clientSpeaking(identity, [.v1, .v2])
+    clientOptions.tls.sessionCache = sessions
+    clientOptions.tls.earlyData = true
+    clientOptions.tls.groups = [.X25519]
+    var serverOptions = serverSpeaking(identity, [.v2, .v1])
+    serverOptions.tls.ticketKey = ticketKey
+    serverOptions.tls.earlyDataReplayCache = replays
+    var first = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions)
+    require(first.run { pair in pair.client.isEstablished && sessions.count(host: "localhost") >= 1 })
+    expect(first.client.version == .v2)
+
+    var pair = QuicPair(clientOptions: clientOptions, serverOptions: serverOptions, prepare: { client in
+        if let id = try? client.openStream(bidirectional: false) {
+            _ = try? client.write(id ?? 0, [9, 9, 9])
+            _ = try? client.finish(id ?? 0)
+        }
+    })
+
+    expect(pair.server.isEarlyDataAccepted && pair.server.version == .v2)
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10) == [9, 9, 9])
+    expect(pair.run { pair in pair.client.isEstablished && pair.server.isEstablished })
+    expect(pair.client.isEarlyDataAccepted && pair.client.version == .v2)
+}
+
+// ---- Over loopback --------------------------------------------------------------------
+
+@test(arguments: [(false, false), (true, false), (false, true), (true, true)])
+fn overLoopbackAListenerThatPrefersVersion2MovesItsClientsToIt(_ validates: Bool, _ first2: Bool) async throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = serverSpeaking(identity, [.v2, .v1])
+    serverOptions.validatesAddress = validates
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+    let accepting = Task.spawn {
+        let connection = try! await listener.accept()
+        let stream = try! await connection.acceptStream()
+        return (connection.version, try! await stream.readAll())
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: clientSpeaking(identity, first2 ? [.v2, .v1] : [.v1, .v2]))
+    expect(connection.version == .v2)
+    let stream = try await connection.openStream(bidirectional: false)
+    try await stream.write([4, 5])
+    stream.finishWriting()
+    let (version, bytes) = await accepting.value
+    expect(version == .v2 && bytes == [4, 5])
+    await connection.close(errorCode: 0)
+    listener.close()
+}
+
+@test
+fn overLoopbackAClientOfAVersionTheListenerDoesNotSpeakIsToldWhichItDoes() async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverSpeaking(identity, [.v1]))
+    var options = clientSpeaking(identity, [.v2])
+    options.connection.idleTimeout = .seconds(20)
+    let failure = await expectThrows(QuicError.self) { _ = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: options) }
+    expect(failure?.description() == "the server speaks none of the versions offered, only QUICv1", "\(failure:?)")
+    listener.close()
+}

@@ -19,6 +19,7 @@ module Compiler.SIL
 // SilBlock.Outcome's Decision and Outcome 'decision' and 'outcome'.
 
 import Sable.Collections
+import Sable.Concurrency
 
 /// A block of a function: its arguments, then its instructions, the last
 /// of which ends it.
@@ -531,11 +532,17 @@ public final class SilModule {
     /// returns to it and is run on by the runtime as the page calls again.
     public var outlivesMain: Bool = false
 
-    var deinits: Dictionary<SilType, Bool>? = none
+    /// Whether destroying a value of each type asked about may run a deinit
+    /// ('mayRunDeinit'): answers that hold whoever asked first, which the
+    /// threads of a pass over each function share.
+    let deinits: Mutex<Dictionary<String, Bool>> = Mutex([:])
 
     /// The classes a weak or unowned reference anywhere in the module
-    /// refers to, once found ('mayBeHeldWeakly').
-    var weakReferents: ClassType[>..]? = none
+    /// refers to, once found ('mayBeHeldWeakly', 'findWeakReferents'):
+    /// found under the lock, then read without it once 'weakKnown' says so.
+    let weakReferents: Mutex<ClassType[>..]?> = Mutex(none)
+    var weakFound: ClassType[>..] = []
+    let weakKnown: Atomic<Bool> = Atomic(false)
 
     public init() { }
 
@@ -751,7 +758,24 @@ public final class SilModule {
     /// reference is to the class, a superclass or a subclass of it. Such an
     /// object's last release is seen: the reference reads none, or traps.
     public fn mayBeHeldWeakly(_ classType: ClassType) -> Bool {
-        if weakReferents == none {
+        return findWeakReferents().contains(where: { $0.isSubclassOf(classType) || classType.isSubclassOf($0) })
+    }
+
+    /// The classes a weak or unowned reference anywhere in the module refers
+    /// to, found from the bodies as they are the first time it is asked and
+    /// kept: a pass over each function that asks finds them before its
+    /// threads start, so that they are found from the same bodies whatever
+    /// the threads do.
+    public fn findWeakReferents() -> ClassType[>..] {
+        if weakKnown.load(ordering: .Acquire) {
+            return weakFound
+        }
+
+        return weakReferents.withLock({ (held: inout ClassType[>..]?) in
+            if let known = held {
+                return known
+            }
+
             var found: ClassType[>..] = []
             for t in types {
                 if let c = t as? ClassType {
@@ -773,10 +797,11 @@ public final class SilModule {
                 }
             }
 
-            weakReferents = found
-        }
-
-        return weakReferents!.contains(where: { $0.isSubclassOf(classType) || classType.isSubclassOf($0) })
+            held = found
+            weakFound = found
+            weakKnown.store(true, ordering: .Release)
+            return found
+        })
     }
 
     /// The class a weak or unowned reference of the type, or the address of
@@ -798,23 +823,51 @@ public final class SilModule {
     /// of the program's own, which could write any storage. A class may if
     /// it, a subclass, or anything its fields hold has one; a closure, an
     /// existential or an 'Object' may hold anything.
+    ///
+    /// The answer is the same whichever types were asked about before, on
+    /// whichever thread: a type that holds itself is taken to run none while
+    /// it is worked out, so that the question ends, and an answer that leant
+    /// on that is kept only once the type it leant on is worked out — one
+    /// worked out inside another's question is otherwise asked again.
     public fn mayRunDeinit(_ type: SilType) -> Bool {
-        if deinits == none {
-            deinits = Dictionary()
-        }
+        var asking = DeinitQuestion()
+        return mayRunDeinit(type, &asking)
+    }
 
-        if let known = deinits![type] {
+    fn mayRunDeinit(_ type: SilType, _ asking: inout DeinitQuestion) -> Bool {
+        // By its text, as a type is equal to another, worked out outside the lock.
+        let key = type.description
+        if let known = deinits.withLock({ $0[key] }) {
             return known
         }
 
-        // Assumed false while it is worked out, so that a type holding itself ends.
-        deinits![type] = false
-        let result = mayRunDeinitCore(type)
-        deinits![type] = result
-        return result
+        if let at = asking.working.firstIndex(of: key) {
+            if at < asking.lowest {
+                asking.lowest = at
+            }
+
+            return false
+        }
+
+        let depth = asking.working.count
+        let outer = asking.lowest
+        asking.lowest = .max
+        asking.working.append(key)
+        let runs = mayRunDeinitCore(type, &asking)
+        asking.working.removeLast()
+        // Running one holds whatever was assumed; running none, only when
+        // nothing further out was taken to run none.
+        if runs || asking.lowest >= depth {
+            deinits.withLock({ $0[key] = runs })
+            asking.lowest = outer
+        } else if outer < asking.lowest {
+            asking.lowest = outer
+        }
+
+        return runs
     }
 
-    fn mayRunDeinitCore(_ type: SilType) -> Bool {
+    fn mayRunDeinitCore(_ type: SilType, _ asking: inout DeinitQuestion) -> Bool {
         if type.isTrivial {
             return false
         }
@@ -834,8 +887,14 @@ public final class SilModule {
         if let classType = type as? ClassType {
             for c in types {
                 if let candidate = c as? ClassType, candidate.isSubclassOf(classType) {
-                    if candidate.deinitFunction != none || candidate.fields.contains(where: { self.mayRunDeinit($0.type) }) {
+                    if candidate.deinitFunction != none {
                         return true
+                    }
+
+                    for field in candidate.fields {
+                        if mayRunDeinit(field.type, &asking) {
+                            return true
+                        }
                     }
                 }
             }
@@ -844,35 +903,51 @@ public final class SilModule {
         }
 
         if let structType = type as? StructType {
-            return structType.deinitFunction != none || structType.fields.contains(where: { self.mayRunDeinit($0.type) })
+            if structType.deinitFunction != none {
+                return true
+            }
+
+            for field in structType.fields {
+                if mayRunDeinit(field.type, &asking) {
+                    return true
+                }
+            }
+
+            return false
         }
 
         if let tuple = type as? TupleType {
-            return tuple.elements.contains(where: { self.mayRunDeinit($0) })
+            for element in tuple.elements {
+                if mayRunDeinit(element, &asking) {
+                    return true
+                }
+            }
+
+            return false
         }
 
         if let enumType = type as? EnumType {
-            return enumType.cases.contains(where: { c in
-                if let payload = c.payload {
-                    return self.mayRunDeinit(payload)
+            for c in enumType.cases {
+                if let payload = c.payload, mayRunDeinit(payload, &asking) {
+                    return true
                 }
+            }
 
-                return false
-            })
+            return false
         }
 
         if let array = type as? ArrayType {
-            return mayRunDeinit(array.element)
+            return mayRunDeinit(array.element, &asking)
         }
 
         if let slice = type as? SliceType {
-            return mayRunDeinit(slice.element)
+            return mayRunDeinit(slice.element, &asking)
         }
 
         // An inline array runs what its elements run, never trivial though
         // its elements may be: 'F32[4]' runs nothing (#642).
         if let fixed = type as? FixedArrayType {
-            return mayRunDeinit(fixed.element)
+            return mayRunDeinit(fixed.element, &asking)
         }
 
         // Releasing a weak or unowned reference may free memory, but runs no deinit.
@@ -884,4 +959,12 @@ public final class SilModule {
     }
 
     public var description: String => SilPrinter.print(self)
+}
+
+/// A question of 'SilModule.mayRunDeinit' under way: the types being worked
+/// out, by their text, outermost first, and the outermost of them an answer so far was
+/// taken to run none for ('Int.max' when none was).
+struct DeinitQuestion {
+    var working: String[>..] = []
+    var lowest: Int = .max
 }

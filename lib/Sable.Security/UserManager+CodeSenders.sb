@@ -1,0 +1,85 @@
+module Sable.Security
+
+/// Codes sent: a second factor by email or SMS, and the code a new phone
+/// number is confirmed by, each by the options' sender of its channel
+/// (`IdentityOptions.emailSender`, `smsSender`).
+extension UserManager {
+    /// Sends the user whose password the `RequiresTwoFactor` challenge is
+    /// of a code to sign in by the method: to their confirmed address by
+    /// the email sender, or to their confirmed phone by the SMS sender.
+    /// Throws `InvalidToken` for a challenge that is not good, and
+    /// `CannotSend` for a method that is not sent, a channel of no sender,
+    /// or a user of no confirmed address or phone.
+    ///
+    /// ```sable
+    /// let outbox = MemoryCodeSender()
+    /// var options = IdentityOptions()
+    /// options.emailSender = outbox
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: options)
+    /// var ada = try! await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    /// ada = try! await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    /// ada.twoFactorEnabled = true
+    /// _ = try! await users.update(ada)
+    /// if case .RequiresTwoFactor(let challenge) = try! await users.signIn("ada", password: "correct horse") {
+    ///     try! await users.sendTwoFactorCode(challenge: challenge, method: .Email)
+    ///     let code = outbox.last(to: "ada@example.com")!.code
+    ///     assert(try! await users.signIn(challenge: challenge, code: code, method: .Email).succeeded)
+    /// } else {
+    ///     assert(false, "no second factor asked for")
+    /// }
+    /// ```
+    public fn sendTwoFactorCode(challenge: String, method: TwoFactorMethod) async throws(IdentityError) {
+        guard let user = try await twoFactorUser(challenge: challenge) else {
+            throw .InvalidToken
+        }
+
+        match method {
+            case .Email => {
+                guard let sender = options.emailSender, let email = user.email else {
+                    throw .CannotSend(channel: "email")
+                }
+
+                if !user.emailConfirmed {
+                    throw .CannotSend(channel: "email")
+                }
+
+                try await sender.send(twoFactorCode(for: user, method: .Email), to: email, purpose: .TwoFactorSignIn)
+            }
+            case .Phone => {
+                guard let sender = options.smsSender, let phone = user.phoneNumber else {
+                    throw .CannotSend(channel: "sms")
+                }
+
+                if !user.phoneNumberConfirmed {
+                    throw .CannotSend(channel: "sms")
+                }
+
+                try await sender.send(twoFactorCode(for: user, method: .Phone), to: phone, purpose: .TwoFactorSignIn)
+            }
+            case .Authenticator => throw .CannotSend(channel: "an authenticator app")
+            case .RecoveryCode  => throw .CannotSend(channel: "a recovery code")
+        }
+    }
+
+    /// Sends the code the user confirms the new phone number with
+    /// (`changePhoneNumber(_:to:code:)`) to it, by the SMS sender. Throws
+    /// `CannotSend` with no SMS sender.
+    ///
+    /// ```sable
+    /// let outbox = MemoryCodeSender()
+    /// var options = IdentityOptions()
+    /// options.smsSender = outbox
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: options)
+    /// let ada = try! await users.create(userName: "ada")
+    /// try! await users.sendChangePhoneNumberCode(ada, to: "+15555550100")
+    /// let code = outbox.last(to: "+15555550100")!.code
+    /// assert(try! await users.changePhoneNumber(ada, to: "+15555550100", code: code).phoneNumberConfirmed)
+    /// ```
+    public fn sendChangePhoneNumberCode(_ user: User, to phoneNumber: String) async throws(IdentityError) {
+        guard let sender = options.smsSender else {
+            throw .CannotSend(channel: "sms")
+        }
+
+        try await sender.send(changePhoneNumberCode(for: user, to: phoneNumber), to: phoneNumber, purpose: .PhoneNumberChange)
+    }
+}

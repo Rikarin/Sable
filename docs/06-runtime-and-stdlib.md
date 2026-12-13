@@ -1361,19 +1361,23 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     smootherStep; lerp is the floats' method), wrap,
                     pingPong, wrapAngle, deltaAngle, moveTowards, and
                     alignUp, alignDown, roundToMultiple; the
-                    vector kernels over F32[:] and F64[:] (sum, dot,
-                    cosineSimilarity, softmax, …: TensorPrimitives');
+                    vector kernels of every .NET TensorPrimitives
+                    operation, over any integer and float (sum, dot,
+                    softmax, sin, round, shifts, tests, conversions, …);
                     Decimal (.NET's layout and rounding, below);
                     BigInt (an I64 inline, limbs past it; schoolbook,
                     Karatsuba and Toom-3 products, Burnikel–Ziegler
                     division, text in any radix by halves; pow, powMod,
-                    gcd, isqrt, two's-complement bits, bytes),
+                    gcd, isqrt, modInverse, log, two's-complement bits,
+                    bytes into a buffer),
                     statistics generic over every number type (mean,
                     median, mode, quantiles, variance, covariance,
                     correlation, histogram; compensated and two-pass;
                     RunningStatistics by Welford, mergeable),
                     and distributions over any generator (uniform, normal,
-                    exponential, Bernoulli, weighted index): here rather
+                    exponential, Bernoulli, weighted index, gamma, beta,
+                    log-normal, binomial, Poisson; the same draws on every
+                    platform): here rather
                     than beside the generators, as the core has no
                     functions of them
 Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
@@ -2649,25 +2653,238 @@ System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). 
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
 two units in the last place rather than as libm's.
 
-Beyond those (`VectorKernels+Functions.sb`, `VectorKernels+Integers.sb`), each
-into a destination or to a number as .NET's: of each element `abs`, `negate`,
-`squareRoot`, `exp`, `log`, `tanh` and `sigmoid`; arithmetic with a number for
-the second operand; `multiplyAdd` of three arrays, or with a number for the
-multiplier or the addend (rounded twice, as .NET's, not fused); `product`,
-`sumOfSquares`, `sumOfMagnitudes`, `distance`, and `argmax` and `argmin`
-(.NET's `IndexOfMax`, the first NaN where there is one); over integers
-`bitwiseAnd`, `bitwiseOr`, `xor`, `onesComplement`, `popCount`,
-`hammingBitDistance`, and `hammingDistance` of any equatable elements; and
-`convert` between F32 and F16 or BF16. The logarithm, tangent and logistic
-function are Cephes' (`VectorFunctions.sb`), worked out in the lanes'
-arithmetic like the exponential, the last elements in a vector padded with
-zeros, so each is the same number on every processor and wherever it lies:
-within 2 units in the last place for `exp` and `log` and 3 for `tanh` and
-`sigmoid`, held to libm's F64 functions by `tests/lib/Sable.Math`. A
-`Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
+Beyond those, `TensorPrimitives` has every one of .NET's (System.Numerics.Tensors
+10's 171 names, and the two more of its build for .NET 9, `ConvertToInteger`
+and `ConvertToIntegerNative`: 173, counting as one the overloads that differ
+only in which operand is a number), under the 169 names of the table below,
+each into a destination or to a number as .NET's. Each is generic over the
+protocol its operation needs, as .NET's are over theirs, and excludes what
+theirs does: arithmetic and the folds over `SIMDScalar` (every integer of
+every width, F16, BF16, F32 and F64; `negate`, `abs` and `signum` the signed
+ones), rounding, reciprocals and IEEE 754's `minimum` and `maximum` over
+`BinaryFloatingPoint`, the bits over `FixedWidthInteger`, and the functions
+over `ElementaryFunctions`, which F16 and BF16 conform to through F64's, each
+rounded once. A generic kernel is a vector of 16 lanes a step where its
+operation is a lane's (`VectorKernels+Numbers.sb`, `+Floats.sb`,
+`+Integers.sb`, `+Predicates.sb`), and the scalar operation an element at a
+time where .NET's is too (the inverse trigonometric and hyperbolic
+functions, `cbrt`, `pow`, `rootN`, `exponent`, `remainder`); either way it
+is exactly the scalar operation's value. F32 and F64 keep their own
+`@vectorised` kernels, which a concrete call reaches before the generic one:
+`abs`, `negate`, `squareRoot`, `exp`, `log`, `tanh`, `sigmoid` and the
+arithmetic above, and `sin`, `cos`, `tan`, `sinCos`, `sinPi`, `cosPi`,
+`sinCosPi`, `sinh`, `cosh`, `exp2`, `exp10`, `expm1`, `log2`, `log10`,
+`log1p`, `hypot`, `degreesToRadians` and `radiansToDegrees`, worked out in
+F64 lanes from Cephes' polynomials (`VectorElementary.sb`; F32's in F64 and
+rounded once, an argument past 10^8 reduced by libm's): F64's within 2 units
+in the last place of libm's, and F32's within 1 (2 for `exp`, `log`, `tanh`
+and `sigmoid`). The logarithm, tangent and logistic function of `exp`, `log`,
+`tanh` and `sigmoid` are Cephes' too (`VectorFunctions.sb`), the last
+elements in a vector padded, so each is the same number on every processor
+and wherever it lies. `tests/lib/Sable.Math` (`KernelFloatTests.sb`,
+`KernelIntegerTests.sb`) holds every kernel to the scalar operation, or to
+libm's within those units, at every length to 70 and about 128 from two
+starts, over NaN, the infinities, both zeros, subnormals and the extremes;
+a sum of narrow floats, which lanes add in another order than one at a
+time, within 8 units of the type's precision of the scalar fold's. Those
+tests run on CI at each vector width (16, 32, and 64 bytes where the
+runner has AVX-512, the step
+"Vectorised library code at each width" of `ci.yml`), and the width is
+asked of the processor once, on first use (`runtime/processor.c`).
+`benchmarks/library/tensor-operations` measures some of each group (`sin`,
+`exp2`, `log2`, `round`, `floor`, `isNaN`, `anyInfinite`, `shiftLeft`,
+`bitwiseAnd`, `popCount`, `max`) against .NET's, with the same output and
+allocations.
+
+Where Sable's differ from .NET's, it is for Sable's own rules: integer
+arithmetic traps on overflow, as Sable's scalars do, where .NET's wraps; a
+conversion asked to be checked, a shift by a count outside the width, a
+divisor of zero and an empty array's extreme trap where .NET throws; `all`
+of no elements is true (.NET's `...All` gives false) and `any` false;
+`signum` writes the element type, NaN for NaN, as the scalar does (.NET's
+`Sign` writes `Int32`s and throws on NaN); the estimates are the exact
+operation on every processor, so that every processor gives the same bits;
+and one name stands for one operation, as the scalar's name for it is:
+
+| .NET | Sable | |
+|---|---|---|
+| `Abs` | `abs` |  |
+| `Acos` | `acos` |  |
+| `Acosh` | `acosh` |  |
+| `AcosPi` | `acosPi` |  |
+| `Add` | `add` |  |
+| `AddMultiply` | `addMultiply` |  |
+| `Asin` | `asin` |  |
+| `Asinh` | `asinh` |  |
+| `AsinPi` | `asinPi` |  |
+| `Atan` | `atan` |  |
+| `Atan2` | `atan2` |  |
+| `Atan2Pi` | `atan2Pi` |  |
+| `Atanh` | `atanh` |  |
+| `AtanPi` | `atanPi` |  |
+| `Average` | `mean` | as `Statistics`' `mean` |
+| `BitDecrement` | `nextDown` | as the scalar `nextDown` |
+| `BitIncrement` | `nextUp` | as the scalar `nextUp` |
+| `BitwiseAnd` | `bitwiseAnd` |  |
+| `BitwiseOr` | `bitwiseOr` |  |
+| `Cbrt` | `cbrt` |  |
+| `Ceiling` | `ceiling` |  |
+| `Clamp` | `clamp` |  |
+| `ConvertChecked` | `convertChecked` | traps where .NET throws |
+| `ConvertSaturating` | `convertClamping` | as the scalar `clamping` |
+| `ConvertToHalf` | `convert` | one name for a conversion that rounds |
+| `ConvertToInteger` | `convertClamping` | a float to an integer, held to its bounds |
+| `ConvertToIntegerNative` | `convertClamping` | the same bits on every processor |
+| `ConvertToSingle` | `convert` |  |
+| `ConvertTruncating` | `convert` | as `SIMD.converting` |
+| `CopySign` | `copySign` |  |
+| `Cos` | `cos` |  |
+| `Cosh` | `cosh` |  |
+| `CosineSimilarity` | `cosineSimilarity` |  |
+| `CosPi` | `cosPi` |  |
+| `Decrement` | `decrement` |  |
+| `DegreesToRadians` | `degreesToRadians` |  |
+| `Distance` | `distance` |  |
+| `Divide` | `divide` |  |
+| `DivRem` | `divRem` | two destinations, `quotients:` and `remainders:` |
+| `Dot` | `dot` |  |
+| `Exp` | `exp` |  |
+| `Exp10` | `exp10` |  |
+| `Exp10M1` | `exp10m1` |  |
+| `Exp2` | `exp2` |  |
+| `Exp2M1` | `exp2m1` |  |
+| `ExpM1` | `expm1` |  |
+| `Floor` | `floor` |  |
+| `FusedMultiplyAdd` | `fusedMultiplyAdd` |  |
+| `HammingBitDistance` | `hammingBitDistance` |  |
+| `HammingDistance` | `hammingDistance` |  |
+| `Hypot` | `hypot` |  |
+| `Ieee754Remainder` | `remainder` | as `remainder(dividingBy:)` |
+| `ILogB` | `exponent` | as the scalar `exponent`, into `Int`s |
+| `Increment` | `increment` |  |
+| `IndexOfMax` | `argmax` |  |
+| `IndexOfMaxMagnitude` | `argmaxMagnitude` |  |
+| `IndexOfMin` | `argmin` |  |
+| `IndexOfMinMagnitude` | `argminMagnitude` |  |
+| `IsCanonical` | `isCanonical` |  |
+| `IsCanonicalAll` | `allCanonical` | true of no elements |
+| `IsCanonicalAny` | `anyCanonical` |  |
+| `IsComplexNumber` | `isComplexNumber` |  |
+| `IsComplexNumberAll` | `allComplexNumbers` | true of no elements |
+| `IsComplexNumberAny` | `anyComplexNumber` |  |
+| `IsEvenInteger` | `isEvenInteger` |  |
+| `IsEvenIntegerAll` | `allEvenIntegers` | true of no elements |
+| `IsEvenIntegerAny` | `anyEvenInteger` |  |
+| `IsFinite` | `isFinite` |  |
+| `IsFiniteAll` | `allFinite` | true of no elements |
+| `IsFiniteAny` | `anyFinite` |  |
+| `IsImaginaryNumber` | `isImaginaryNumber` |  |
+| `IsImaginaryNumberAll` | `allImaginaryNumbers` | true of no elements |
+| `IsImaginaryNumberAny` | `anyImaginaryNumber` |  |
+| `IsInfinity` | `isInfinite` |  |
+| `IsInfinityAll` | `allInfinite` | true of no elements |
+| `IsInfinityAny` | `anyInfinite` |  |
+| `IsInteger` | `isInteger` |  |
+| `IsIntegerAll` | `allIntegers` | true of no elements |
+| `IsIntegerAny` | `anyInteger` |  |
+| `IsNaN` | `isNaN` |  |
+| `IsNaNAll` | `allNaN` | true of no elements |
+| `IsNaNAny` | `anyNaN` |  |
+| `IsNegative` | `isSignMinus` |  |
+| `IsNegativeAll` | `allSignMinus` | true of no elements |
+| `IsNegativeAny` | `anySignMinus` |  |
+| `IsNegativeInfinity` | `isNegativeInfinity` |  |
+| `IsNegativeInfinityAll` | `allNegativeInfinity` | true of no elements |
+| `IsNegativeInfinityAny` | `anyNegativeInfinity` |  |
+| `IsNormal` | `isNormal` |  |
+| `IsNormalAll` | `allNormal` | true of no elements |
+| `IsNormalAny` | `anyNormal` |  |
+| `IsOddInteger` | `isOddInteger` |  |
+| `IsOddIntegerAll` | `allOddIntegers` | true of no elements |
+| `IsOddIntegerAny` | `anyOddInteger` |  |
+| `IsPositive` | `isSignPlus` |  |
+| `IsPositiveAll` | `allSignPlus` | true of no elements |
+| `IsPositiveAny` | `anySignPlus` |  |
+| `IsPositiveInfinity` | `isPositiveInfinity` |  |
+| `IsPositiveInfinityAll` | `allPositiveInfinity` | true of no elements |
+| `IsPositiveInfinityAny` | `anyPositiveInfinity` |  |
+| `IsPow2` | `isPowerOfTwo` |  |
+| `IsPow2All` | `allPowersOfTwo` | true of no elements |
+| `IsPow2Any` | `anyPowerOfTwo` |  |
+| `IsRealNumber` | `isRealNumber` |  |
+| `IsRealNumberAll` | `allRealNumbers` | true of no elements |
+| `IsRealNumberAny` | `anyRealNumber` |  |
+| `IsSubnormal` | `isSubnormal` |  |
+| `IsSubnormalAll` | `allSubnormal` | true of no elements |
+| `IsSubnormalAny` | `anySubnormal` |  |
+| `IsZero` | `isZero` |  |
+| `IsZeroAll` | `allZero` | true of no elements |
+| `IsZeroAny` | `anyZero` |  |
+| `LeadingZeroCount` | `leadingZeroCount` |  |
+| `Lerp` | `lerp` |  |
+| `Log` | `log` | `log(_:base:into:)` with a base |
+| `Log10` | `log10` |  |
+| `Log10P1` | `log10p1` |  |
+| `Log2` | `log2` |  |
+| `Log2P1` | `log2p1` |  |
+| `LogP1` | `log1p` |  |
+| `Max` | `maximum` | IEEE 754's maximum: NaN if any is |
+| `MaxMagnitude` | `maximumMagnitude` |  |
+| `MaxMagnitudeNumber` | `maxMagnitude` | a NaN passed over |
+| `MaxNumber` | `max` | a NaN passed over, as the scalar `max` |
+| `Min` | `minimum` | IEEE 754's minimum: NaN if any is |
+| `MinMagnitude` | `minimumMagnitude` |  |
+| `MinMagnitudeNumber` | `minMagnitude` | a NaN passed over |
+| `MinNumber` | `min` | a NaN passed over, as the scalar `min` |
+| `Multiply` | `multiply` |  |
+| `MultiplyAdd` | `multiplyAdd` | rounded twice |
+| `MultiplyAddEstimate` | `multiplyAddEstimate` | rounded twice on every processor |
+| `Negate` | `negate` |  |
+| `Norm` | `norm` |  |
+| `OnesComplement` | `onesComplement` |  |
+| `PopCount` | `popCount` |  |
+| `Pow` | `pow` |  |
+| `Product` | `product` |  |
+| `ProductOfDifferences` | `productOfDifferences` |  |
+| `ProductOfSums` | `productOfSums` |  |
+| `RadiansToDegrees` | `radiansToDegrees` |  |
+| `Reciprocal` | `reciprocal` |  |
+| `ReciprocalEstimate` | `reciprocalEstimate` | 1 / x on every processor |
+| `ReciprocalSqrt` | `reciprocalSquareRoot` |  |
+| `ReciprocalSqrtEstimate` | `reciprocalSquareRootEstimate` | 1 / √x on every processor |
+| `Remainder` | `truncatingRemainder` | as `truncatingRemainder(dividingBy:)` and `%` |
+| `RootN` | `rootN` |  |
+| `RotateLeft` | `rotateLeft` |  |
+| `RotateRight` | `rotateRight` |  |
+| `Round` | `round` | a `RoundingRule` and `scale:` places |
+| `ScaleB` | `scale` | `scale(_:byPowerOfTwo:into:)` |
+| `ShiftLeft` | `shiftLeft` | a count out of range traps |
+| `ShiftRightArithmetic` | `shiftRightArithmetic` |  |
+| `ShiftRightLogical` | `shiftRightLogical` |  |
+| `Sigmoid` | `sigmoid` |  |
+| `Sign` | `signum` | of the element type, as the scalar `signum` |
+| `Sin` | `sin` |  |
+| `SinCos` | `sinCos` |  |
+| `SinCosPi` | `sinCosPi` |  |
+| `Sinh` | `sinh` |  |
+| `SinPi` | `sinPi` |  |
+| `SoftMax` | `softmax` |  |
+| `Sqrt` | `squareRoot` |  |
+| `StdDev` | `standardDeviation` | of the population, as .NET's |
+| `Subtract` | `subtract` |  |
+| `Sum` | `sum` |  |
+| `SumOfMagnitudes` | `sumOfMagnitudes` |  |
+| `SumOfSquares` | `sumOfSquares` |  |
+| `Tan` | `tan` |  |
+| `Tanh` | `tanh` |  |
+| `TanPi` | `tanPi` |  |
+| `TrailingZeroCount` | `trailingZeroCount` |  |
+| `Truncate` | `truncate` |  |
+| `Xor` | `xor` |  |
+
+A `Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
 `exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
-(`benchmarks/library/tensor-functions` against .NET's). Kernels of F16 and
-BF16 elements, rather than conversions to them, are still to come.
+(`benchmarks/library/tensor-functions` against .NET's).
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last
@@ -2680,8 +2897,11 @@ several starts, at every position:
   (`Array+VectorSearch.sb`), `reverse`, and the integers' `sum`, `min` and
   `max` (`Array+Aggregates.sb`); `==`, `<`, `commonPrefixLength`,
   `starts(with:)` and `ends(with:)` of any elements that are equal when
-  their bits are, which the runtime compares as bytes (`array_mismatch`: an
-  element's type is known as it is compiled, or by its metadata);
+  their bits are, compared as bytes (`Array.sb`'s `mismatch`, over
+  `RawMemory+Runs.sb`'s `firstDifference`: an element's type is known as
+  the call is compiled, `RawMemory.bitwiseEqualStride`; one known only by its
+  metadata is compared by its `==`), and `rotate`, which moves the
+  elements' bytes (`rotateBytes`);
 - `Hex`, `Base64` and Base64Url both ways, ASCII case mapping and
   comparison, UTF-8 to and from UTF-16;
 - in the runtime's C: substring search, UTF-8 validation, counting a
@@ -2816,9 +3036,8 @@ Sable.Crypto). Each is a struct that is a `NonCryptographicHash` — `init()`,
   sixteen and what is short of sixty-four instead; tables eight bytes a step
   do what is short of sixteen of the others.
   Elsewhere, and under `SABLE_PORTABLE=1`, the same tables alone; the
-  interpreter folds as the processor it runs on can. (Until the release
-  that builds compiler/ has the builtins, the folding is behind
-  `#if INSTRUCTION_BUILTINS`, which a compiler with them defines.) `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
+  interpreter folds as the processor it runs on can.
+  `tools/conformance/hashing/` holds every CRC, and Adler-32, to one
   computed a bit at a time from the catalogue's parameters at each length to
   4160, and the xxHashes to xxHash's sanity vectors (`README`).
 - **Adler-32** takes 32 bytes a step: their sum by `sumsOfAbsoluteDifferences`
@@ -2905,7 +3124,7 @@ as good as `zstd --train`'s.
 
 ### Archives
 
-`Sable.IO.Archives` reads and writes zip and tar.
+`Sable.IO.Archives` reads and writes zip and tar, and reads 7z.
 
 - **Extraction stays in its directory.** A name with "..", a root, a drive or
   a zero in it fails, with "/" between its parts or a backslash; on Windows,
@@ -2927,7 +3146,13 @@ as good as `zstd --train`'s.
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
-  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`).
+  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
+  authentication code is checked over all of an entry's encrypted bytes, those
+  its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
+- **7z** is read: LZMA, LZMA2, PPMd, deflate, bzip2 and stored, after the
+  branch filters (x86's BCJ and BCJ2, ARM's, ARM64's, PowerPC's, SPARC's) and
+  delta, headers so too. An archive encrypted with a password is refused
+  (`IoError.Unsupported`), and 7z is not written.
 - Not there: archives in parts, other methods of zip's, and zlib-wrapped or
   brotli tars known by their bytes.
 
@@ -4535,9 +4760,9 @@ share one model of who is calling.
   requirement of its `ResourceHandler`s of the resource's type (generic
   over it; any denial denies, else one allowing allows), and its
   `AuthorizationResult` says why access was denied.
-- **What is not here**: attribute-based (Cedar-style) policies, a
-  `BootstrapContext`, and the web layer's authentication middleware (#102),
-  which binds the principal and calls an authorizer.
+- **What is not here**: attribute-based (Cedar-style) policies and a
+  `BootstrapContext`. The web layer's schemes and middleware, which bind
+  the principal and call an authorizer, are `Sable.Web`'s (#102, below).
 
 ### Rate limiting
 
@@ -4996,6 +5221,71 @@ database's own health check (there is no database module: a
 `X-Forwarded-*` fields are read), multipart byte ranges, streaming a large
 file (a file is read whole as it is served), and output-cache stores
 other than memory.
+
+### Authentication and authorization
+
+`Sable.Web` authenticates requests and authorizes endpoints as ASP.NET
+Core does (#102), on Sable.Security's `Principal`, `Policy` and
+`Authorizer`, Sable.Crypto.Jose's `JwtValidator`, `OpenIdConfiguration`
+and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
+
+- **Schemes.** An `AuthenticationScheme` authenticates a request
+  (`AuthenticateResult`: nothing of its own, a principal, or credentials
+  that are not good), challenges one that must authenticate (401, or a
+  redirect), forbids one that may not (403), and, where it keeps a sign-in,
+  signs in and out; one that is a round trip elsewhere answers its own
+  callback (`handleRequest`). `Authentication` holds the schemes, the
+  default one (the first) and the challenge's and forbidding's, and a
+  `ClaimsTransformation` run on every principal a scheme authenticates.
+  `AuthenticationMiddleware` authenticates each request by the default,
+  sets `context.principal` and binds it as `Principal.current`; a handler
+  takes a `Principal` as a parameter.
+- **The schemes there are.** `JwtBearerScheme` (RFC 6750; `discover` reads
+  the issuer, its JWK Set and its algorithms from its OpenID
+  configuration, the keys fetched again when a token names one the set has
+  not, at most once each refetch interval), `CookieScheme` (the principal
+  in a cookie protected by a `DataProtector` of the scheme's purpose, its
+  lifetime protected with it, sliding), `CertificateScheme` (the client
+  certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
+  and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
+  and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
+  time, a `TestClock` in tests.
+- **Authorization of endpoints** is by conventions, as CORS and rate
+  limiting are: `requireAuthorization()` (the default policy, authenticated),
+  `requireAuthorization("name", …)` (the options' policies), and
+  `requireAuthorization(policy)` (a `Policy` value), on an endpoint or a
+  group, every one required; `allowAnonymous()` lets anyone through
+  whatever the groups or the fallback policy say. `AuthorizationMiddleware`
+  evaluates them by an `Authorizer`, a policy naming schemes
+  (`Policy.scheme`) of the principal those schemes authenticate; a handler
+  authorizes a resource it has read by `context.authorize(policy,
+  resource:)`, through the authorizer's `ResourceHandler`s. There is no
+  `@authorize` attribute: an attribute of the library's own would make
+  every program read the library from its source (docs/05 §5.4), and the
+  convention says the same where the route is made.
+
+The security review the issue asks for, each point a test of
+`tests/lib/Sable.Web/AuthenticationTests.sb`:
+
+| Concern | What is done |
+|---|---|
+| Algorithm confusion | A bearer scheme or an OpenID Connect scheme allows the algorithms named and no other, never "none" (a validator allowing it is a programming error), and the provider's asymmetric ones where none is named, never its HMACs; a key is used only by the algorithm of its type, so an RSA or EC public key is never taken as an HMAC secret, even where HS256 is allowed too. |
+| Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
+| Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. |
+| Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
+| Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
+| Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
+| CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
+| Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
+| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys; a 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+
+Not here: token acquisition as a client beyond the code flow's one token
+request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
+RP-initiated logout at the provider's `end_session_endpoint`, a
+`form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
+split into chunks or kept in a store, and a certificate forwarded by a
+proxy that ends TLS.
 
 ### Command line
 

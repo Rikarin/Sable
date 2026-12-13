@@ -641,3 +641,96 @@ fn hashesOfEqualValuesAreEqual() {
     assertEqual(counts.count, 2)
     assertEqual(counts[a] ?? 0, 2)
 }
+
+// ---- Inverses, logarithms, and writing into a caller's buffer ----
+
+@test(arguments: [(3, 11, 4), (-3, 11, 7), (10, 17, 12), (1, 1, 0), (5, 1, 0), (0, 7, -1), (6, 9, -1), (14, 21, -1)])
+fn anInverseTimesTheValueIsOne(_ shape: (Int, Int, Int)) {
+    let (value, modulus, expected) = shape
+    let inverse = BigInt(value).modInverse(BigInt(modulus))
+    if expected < 0 {
+        expect(inverse == none, "\(value) has no inverse modulo \(modulus)")
+        return
+    }
+
+    let found = require(inverse)
+    expect(found == BigInt(expected))
+    expect((BigInt(value) * found - BigInt.one) % BigInt(modulus) == .zero || modulus == 1)
+}
+
+@test
+fn anInverseOfLargeNumbersIsOneModuloTheModulus() {
+    // 2^127 - 1 is prime, so every value below it has an inverse.
+    let prime = BigInt(2).pow(127) - .one
+    let value = BigInt(3).pow(70) + BigInt(12345)
+    let inverse = require(value.modInverse(prime))
+    expect(inverse.sign > 0 && inverse < prime)
+    expect(value * inverse % prime == .one)
+    expect((-value).modInverse(prime) == prime - inverse)
+    expect((value * BigInt(2).pow(10)).modInverse(BigInt(2).pow(64)) == none)
+}
+
+@test(traps: "the modulus must be positive, not 0")
+fn anInverseModuloZeroTraps() {
+    _ = BigInt(3).modInverse(.zero)
+}
+
+@test(traps: "the modulus must be positive, not -5")
+fn anInverseModuloANegativeNumberTraps() {
+    _ = BigInt(3).modInverse(BigInt(-5))
+}
+
+@test
+fn aLogarithmIsF64sOfTheValue() {
+    for value in [1, 2, 3, 10, 1000, 123456789, I64.max] {
+        expect((BigInt(value).log() - F64.log(F64.converting(value))).abs() <= 1e-15 * F64.log(F64.converting(value)).abs(), "log of \(value)")
+    }
+
+    expect(BigInt.zero.log() == -F64.infinity)
+    expect(BigInt(-4).log().isNaN)
+    let huge = BigInt(10).pow(1000)
+    expect((huge.log() - 1000 * F64.ln10).abs() < 1e-12 * 1000 * F64.ln10)
+    expect((huge.log(base: 10) - 1000).abs() < 1e-12)
+}
+
+@test
+fn aLogarithmToABaseIsNaNWhereTheBaseHasNone() {
+    let value = BigInt(1000)
+    expect((value.log(base: 10) - 3).abs() < 1e-15)
+    expect(BigInt(2).pow(5000).log(base: 2) == 5000)
+    expect(BigInt(1).log(base: 2) == 0)
+    expect((BigInt(3).pow(200).log(base: 2) - 200 * F64.log2(3)).abs() < 1e-10)
+    for base in [1.0, 0.0, -2.0, F64.nan, F64.infinity] {
+        expect(value.log(base: base).isNaN, "the base \(base)")
+    }
+
+    expect(BigInt(-8).log(base: 2).isNaN)
+    expect(BigInt.zero.log(base: 2) == -F64.infinity)
+}
+
+@test(arguments: [0, 1, -1, 127, 128, -128, -129, 255, 256, 65535, -65536, I64.max, I64.min])
+fn bytesWrittenIntoABufferAreTheBytesMade(_ value: I64) {
+    for big in [BigInt(value), BigInt(value) * BigInt(2).pow(70) + BigInt(value), -(BigInt(value) * BigInt(2).pow(130)) - .one] {
+        for endian in [Endian.Little, Endian.Big] {
+            var bytes: U8[>..] = [7, 7]
+            big.writeBytes(into: &bytes, endian)
+            let made = big.toBytes(endian)
+            expect(made.count == big.byteCount, "\(big)'s byte count")
+            expect(bytes.count == 2 + made.count && bytes[0] == 7 && bytes[1] == 7)
+            expect((0..<made.count).allSatisfy({ bytes[2 + $0] == made[$0] }), "\(big)'s bytes")
+            expect(BigInt(bytes: made, endian: endian) == big)
+        }
+    }
+}
+
+@test(arguments: ["", "d", "x", "X", "o", "b", "+", "08", "#x"])
+fn formattingIntoABufferWritesWhatFormatMakes(_ text: String) throws {
+    let spec = try FormatSpec.parse(text)
+    for value in [.zero, BigInt(42), BigInt(-42), BigInt(3).pow(90), -BigInt(7).pow(60)] {
+        unsafe {
+            var buffer = StringWriter.allocate(capacity: 8)
+            value.format(spec, into: &buffer)
+            expect(buffer.finish() == value.format(spec), "\(value) as '\(text)'")
+        }
+    }
+}

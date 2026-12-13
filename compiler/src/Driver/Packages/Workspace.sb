@@ -8,7 +8,9 @@ module Main
 // GitCheckouts (GitSource.sb); without one, they are left out.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 
 /// A package on disk: a directory with a 'package.sb' that describes a
@@ -181,29 +183,124 @@ final class Workspace {
     }
 
     /// The workspace 'start' is in: the nearest manifest, or the workspace
-    /// above it that lists it as a member.
+    /// above it that lists it as a member (docs/05 §5.2.3).
     static fn load(_ start: String) throws(PackageError) -> Workspace {
         guard let nearest = Workspace.findManifestDirectory(start) else {
             throw PackageError("could not find \(ManifestFiles.packageFile) in '\(NativeBuild.fullPath(start))' or any directory above it; 'sable new' or 'sable init' makes one")
         }
 
-        var root = nearest
-        var previous = nearest
-        var directory = Path.directory(nearest)
-        while directory != previous {
-            if ManifestFiles.exists(directory) {
-                let manifest = try ManifestFiles.load(directory)
-                if let workspace = manifest.workspace, Workspace.memberDirectories(directory, workspace).contains(nearest) {
-                    root = directory
-                    break
-                }
-            }
-
-            previous = directory
-            directory = Path.directory(directory)
+        guard let root = try Workspace.enclosing(nearest) else {
+            return try .openAt(nearest, nearest)
         }
 
-        return try .openAt(root, nearest)
+        do {
+            return try .openAt(root, nearest)
+        } catch {
+            throw error.noting(Workspace.listedNote(root, nearest))
+        }
+    }
+
+    /// The directories above 'directory' with a 'workspace.sb', nearest
+    /// first: the only ones that can make it a member. A 'package.sb'
+    /// declares a 'Package', which has no members, so a package above is
+    /// passed by unread (#912).
+    static fn workspacesAbove(_ directory: String) -> String[>..] {
+        var found: String[>..] = []
+        var previous = NativeBuild.fullPath(directory)
+        var next = Path.directory(previous)
+        while !next.isEmpty && next != previous {
+            if ManifestFiles.has(next, ManifestFiles.workspaceFile) {
+                found.append(next)
+            }
+
+            previous = next
+            next = Path.directory(next)
+        }
+
+        return found
+    }
+
+    /// The root of the nearest workspace above the package in 'nearest'
+    /// that lists it as a member; none when none does. A 'workspace.sb'
+    /// that cannot be evaluated is passed by with a warning that says why
+    /// it was read, unless the members it writes as literals list
+    /// 'nearest': then its errors are this package's too.
+    static fn enclosing(_ nearest: String) throws(PackageError) -> String? {
+        for directory in Workspace.workspacesAbove(nearest) {
+            let file = Path.join(directory, ManifestFiles.workspaceFile)
+            do {
+                if Workspace.memberDirectories(directory, try ManifestFiles.loadWorkspace(directory)).contains(nearest) {
+                    return directory
+                }
+            } catch {
+                if let written = Workspace.writtenMembers(file), Workspace.memberDirectories(directory, written).contains(nearest) {
+                    throw error.noting(Workspace.listedNote(directory, nearest))
+                }
+
+                let detail = error.isManifest ? error.errors.map { $0.description }.joined(separator: "; ") : error.message
+                Workspace.warnOnce("warning: \(file), read while looking for a workspace above \(nearest), could not be evaluated, so it is taken not to list it: \(detail)")
+            }
+        }
+
+        return none
+    }
+
+    /// Why a workspace above a package was read, after an error of it.
+    static fn listedNote(_ root: String, _ nearest: String) -> String =>
+        "read while looking for a workspace above \(nearest): \(Path.join(root, ManifestFiles.workspaceFile)) lists it as a member"
+
+    /// The members and exclusions a 'workspace.sb' writes as lists of
+    /// string literals, read from its syntax alone; none where it does not
+    /// parse or computes either.
+    static fn writtenMembers(_ file: String) -> WorkspaceSpec? {
+        guard let found = try? SableManifestEditor.record(Library.source(file), file, "", "workspace", "Workspace") else {
+            return none
+        }
+
+        let record = found.1
+
+        guard let members = Workspace.literals(SableManifestEditor.field(record, "members")) else {
+            return none
+        }
+
+        if let field = SableManifestEditor.field(record, "exclude") {
+            guard let exclude = Workspace.literals(field) else {
+                return none
+            }
+
+            return WorkspaceSpec(members, exclude)
+        }
+
+        return WorkspaceSpec(members, [])
+    }
+
+    /// A field's value as a list of string literals; none for anything
+    /// else.
+    static fn literals(_ given: FieldInitializerSyntax?) -> String[>..]? {
+        guard let field = given, let expression = field.expression, let array = ArrayExpressionSyntax.cast(expression.node) else {
+            return none
+        }
+
+        var texts: String[>..] = []
+        for element in array.elements {
+            guard let text = ManifestEvaluator.textOf(element) else {
+                return none
+            }
+
+            texts.append(text)
+        }
+
+        return texts
+    }
+
+    /// The warnings already written: a search made again for another
+    /// command of the same process says nothing new.
+    static let warned: Mutex<Set<String>> = Mutex(Set())
+
+    static fn warnOnce(_ warning: String) {
+        if Workspace.warned.withLock({ $0.insert(warning) }) {
+            Lines.error(warning)
+        }
     }
 
     static fn openAt(_ root: String, _ current: String) throws(PackageError) -> Workspace {

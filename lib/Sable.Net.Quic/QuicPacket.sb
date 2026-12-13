@@ -60,9 +60,10 @@ struct QuicPacketHeader: Sendable {
 
         header.version = Int(datagram[at]) << 24 | Int(datagram[at + 1]) << 16 | Int(datagram[at + 2]) << 8 | Int(datagram[at + 3])
         at += 4
+        let version = QuicVersion(header.version)
         let destinationLength = Int(datagram[at])
         at += 1
-        if destinationLength > 20 && header.version == 1 || datagram.count < at + destinationLength + 1 {
+        if destinationLength > 20 && version.isSupported || datagram.count < at + destinationLength + 1 {
             return none
         }
 
@@ -70,7 +71,7 @@ struct QuicPacketHeader: Sendable {
         at += destinationLength
         let sourceLength = Int(datagram[at])
         at += 1
-        if sourceLength > 20 && header.version == 1 || datagram.count < at + sourceLength {
+        if sourceLength > 20 && version.isSupported || datagram.count < at + sourceLength {
             return none
         }
 
@@ -83,8 +84,8 @@ struct QuicPacketHeader: Sendable {
             return header
         }
 
-        header.kind = first >> 4 & 0x03
-        if header.version != 1 {
+        header.kind = version.kind(typeBits: first >> 4 & 0x03)
+        if !version.isSupported {
             // Of another version: nothing more is read of it.
             header.numberAt = at
             header.end = datagram.count
@@ -161,28 +162,32 @@ struct QuicPacketHeader: Sendable {
     }
 
     /// A Version Negotiation packet (RFC 9000 §17.2.1) answering a packet of
-    /// those connection ids: version 1 is the one offered.
-    static fn versionNegotiation(destination: U8[:], source: U8[:]) -> U8[>..] {
+    /// those connection ids, offering the versions.
+    static fn versionNegotiation(destination: U8[:], source: U8[:], versions: QuicVersion[:]) -> U8[>..] {
         var packet: U8[>..] = [U8(0x80 | Int(SecureRandom.bytes(1)[0]) & 0x7F), 0, 0, 0, 0]
         packet.append(U8(destination.count))
         packet.append(contentsOf: destination)
         packet.append(U8(source.count))
         packet.append(contentsOf: source)
-        packet.append(contentsOf: [0, 0, 0, 1])
+        for version in versions {
+            version.append(to: &packet)
+        }
+
         return packet
     }
 
-    /// A Retry packet (RFC 9000 §17.2.5) to a client of the Source
-    /// Connection ID, from the new id, with the token, its tag of the
-    /// client's original Destination Connection ID.
-    static fn retry(destination: U8[:], source: U8[:], token: U8[:], originalDestination: U8[:]) -> U8[>..] {
-        var packet: U8[>..] = [U8(0xF0 | Int(SecureRandom.bytes(1)[0]) & 0x0F), 0, 0, 0, 1]
+    /// A Retry packet (RFC 9000 §17.2.5) of the version to a client of the
+    /// Source Connection ID, from the new id, with the token, its tag of
+    /// the client's original Destination Connection ID.
+    static fn retry(destination: U8[:], source: U8[:], token: U8[:], originalDestination: U8[:], version: QuicVersion) -> U8[>..] {
+        var packet: U8[>..] = [U8(0xC0 | version.typeBits(QuicPacketHeader.retry) << 4 | Int(SecureRandom.bytes(1)[0]) & 0x0F)]
+        version.append(to: &packet)
         packet.append(U8(destination.count))
         packet.append(contentsOf: destination)
         packet.append(U8(source.count))
         packet.append(contentsOf: source)
         packet.append(contentsOf: token)
-        packet.append(contentsOf: retryIntegrityTag(originalConnectionId: originalDestination, retry: packet))
+        packet.append(contentsOf: retryIntegrityTag(originalConnectionId: originalDestination, retry: packet, version: version))
         return packet
     }
 

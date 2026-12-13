@@ -1,0 +1,78 @@
+module WebAuthnTests
+
+// UserManager's personal data (Sable.Security): what a user downloads of
+// theirs, and their account deleted. Of WebAuthnTests's module, for a
+// passkey of W3C's vectors.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Serialize
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+fn personalUsers(_ store: MemoryUserStore) -> UserManager {
+    return UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), clock: TestClock(at: start))
+}
+
+@test
+async fn aUsersPersonalDataIsAllTheStoreKeepsButSecrets() throws {
+    let users = personalUsers(MemoryUserStore())
+    var ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
+    ada = try await users.addToRole(ada, "Admin")
+    let setup = try await users.setUpAuthenticator(ada, issuer: "Example")
+    let enrolled = try await users.enableTwoFactor(setup.user, code: try Totp(secret: setup.secret).code(at: users.now))
+    ada = enrolled.user
+    let v = vector("none-es256")
+    var passkey = try site().verifyRegistration(registration(v), challenge: hex(v.registrationChallenge), at: start)
+    passkey.name = "Phone"
+    ada.passkeys = [passkey]
+    ada.claims = [Claim("tenant", "north")]
+    ada = try await users.update(ada)
+    let json = users.personalData(of: ada)
+    let data = try parse(json)
+    assertEqual(asText(field(data, "id")!), ada.id)
+    assertEqual(asText(field(data, "userName")!), "ada")
+    assertEqual(asText(field(data, "email")!), "ada@example.com")
+    assertEqual(asText(field(data, "phoneNumber")!), "+15555550100")
+    for name in ["phoneNumberConfirmed", "hasPassword", "twoFactorEnabled", "hasAuthenticator", "lockoutEnabled"] {
+        expect(render(field(data, name)!) == "true", name)
+    }
+
+    expect(render(field(data, "emailConfirmed")!) == "false" && render(field(data, "lockoutEnd")!) == "null")
+    assertEqual(render(field(data, "recoveryCodesLeft")!), "\(enrolled.codes.count)")
+    assertEqual(render(field(data, "roles")!), "[\"Admin\"]")
+    assertEqual(render(field(data, "claims")!), "[{\"type\":\"tenant\",\"value\":\"north\",\"issuer\":\"LOCAL AUTHORITY\"}]")
+    let kept = itemsOf(field(data, "passkeys")!)
+    expect(kept.count == 1 && asText(field(kept[0], "name")!) == "Phone" && asText(field(kept[0], "attestationFormat")!) == "none")
+    assertEqual(asText(field(kept[0], "credentialId")!), Base64.encode(passkey.credentialId, alphabet: .UrlSafe, padding: false))
+    assertEqual(asText(field(kept[0], "createdAt")!), start.rfc3339())
+    assertEqual(render(field(kept[0], "lastUsedAt")!), "null")
+    // No secret.
+    for secret in [ada.passwordHash!, ada.securityStamp, ada.authenticatorKey!, enrolled.codes[0], Base64.encode(passkey.publicKey, alphabet: .UrlSafe, padding: false)] {
+        expect(!json.contains(secret), secret)
+    }
+
+    // Of a user of nothing more.
+    let bob = try await users.create(userName: "bob")
+    let plain = try parse(users.personalData(of: bob))
+    expect(render(field(plain, "email")!) == "null" && render(field(plain, "passkeys")!) == "[]" && render(field(plain, "hasPassword")!) == "false")
+}
+
+@test
+async fn aUsersAccountIsDeletedGivenTheirPassword() throws {
+    let store = MemoryUserStore()
+    let users = personalUsers(store)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    await expectThrows(IdentityError.PasswordMismatch) { try await users.deletePersonalData(ada) }
+    await expectThrows(IdentityError.PasswordMismatch) { try await users.deletePersonalData(ada, password: "wrong") }
+    // A wrong password is not a failure to sign in.
+    assertEqual(try await users.findById(ada.id)?.accessFailedCount, 0)
+    try await users.deletePersonalData(ada, password: "correct horse")
+    assertEqual(store.count, 0)
+    // A user of no password, signed in by a passkey, say, is asked none.
+    let bob = try await users.create(userName: "bob")
+    try await users.deletePersonalData(bob)
+    assertEqual(try await users.findByName("bob"), none)
+}

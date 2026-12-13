@@ -1,0 +1,187 @@
+module Sable.Security
+
+import Sable.Text
+
+/// Roles: ASP.NET Core Identity's `RoleManager<TRole>` and the role methods
+/// of `UserManager<TUser>`. A user's roles are names in `User.roles`; where
+/// the manager has a `roleStore`, a name must be a role's, and that role's
+/// claims are its users' principals'. Putting a user in a role, or taking
+/// them out, gives them a new security stamp, so that the principals made
+/// before (`validate`) are no longer good.
+extension UserManager {
+    // ---- Roles -----------------------------------------------------------------------
+
+    /// A new role of the name, saved. Throws `InvalidRoleName` for an
+    /// empty name and `DuplicateRoleName` for one taken.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let admin = try! await users.createRole("Admin")
+    /// assert(try! await users.findRole("admin")?.id == admin.id)
+    /// ```
+    public fn createRole(_ name: String) async throws(IdentityError) -> Role {
+        let roles = roleStoreOrTrap()
+        if name.trimmed().isEmpty {
+            throw .InvalidRoleName(name: name)
+        }
+
+        let role = Role(name: name)
+        try await roles.create(role)
+        return role
+    }
+
+    /// The role of the name, compared as normalized.
+    public fn findRole(_ name: String) async throws(IdentityError) -> Role? {
+        return try await roleStoreOrTrap().findByName(normalizedName(name))
+    }
+
+    /// The role, changed, saved over the copy it was made from; if its name
+    /// changed, its users' `roles` say the new one. Throws as `createRole`
+    /// does, and `ConcurrencyFailure` if it was changed meanwhile.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var role = try! await users.createRole("Editor")
+    /// role.claims.append(Claim("permission", "posts.edit"))
+    /// role = try! await users.updateRole(role)
+    /// assert(try! await users.findRole("editor")?.claims.count == 1)
+    /// ```
+    public fn updateRole(_ role: Role) async throws(IdentityError) -> Role {
+        let roles = roleStoreOrTrap()
+        if role.name.trimmed().isEmpty {
+            throw .InvalidRoleName(name: role.name)
+        }
+
+        guard let before = try await roles.findById(role.id) else {
+            throw .ConcurrencyFailure
+        }
+
+        var saved = role
+        saved.concurrencyStamp = "\(UUID.random())"
+        try await roles.update(saved, expectedStamp: role.concurrencyStamp)
+        if before.normalizedName != saved.normalizedName {
+            for user in try await store.usersInRole(before.normalizedName) {
+                var changed = user
+                changed.roles = user.roles.map { normalizedName($0) == before.normalizedName ? saved.name : $0 }
+                _ = try await save(changed)
+            }
+        }
+
+        return saved
+    }
+
+    /// The role taken out of the store, and out of each of its users'
+    /// `roles` (each a new security stamp).
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let role = try! await users.createRole("Guest")
+    /// let ada = try! await users.addToRole(try! await users.create(userName: "ada"), "Guest")
+    /// try! await users.deleteRole(role)
+    /// assert(try! await users.findRole("Guest") == none && try! await users.findById(ada.id)!.roles.isEmpty)
+    /// ```
+    public fn deleteRole(_ role: Role) async throws(IdentityError) {
+        let roles = roleStoreOrTrap()
+        for user in try await store.usersInRole(role.normalizedName) {
+            _ = try await removeFromRole(user, role.name)
+        }
+
+        try await roles.delete(id: role.id)
+    }
+
+    // ---- Users in roles ----------------------------------------------------------------
+
+    /// The user in the role, saved, a new security stamp: the role as the
+    /// role store names it, where there is one. Throws `RoleNotFound` for a
+    /// role the store does not have, `InvalidRoleName` for an empty name,
+    /// and `UserAlreadyInRole`.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// _ = try! await users.createRole("Admin")
+    /// let ada = try! await users.addToRole(try! await users.create(userName: "ada"), "admin")
+    /// assert(ada.roles == ["Admin"] && ada.isInRole("ADMIN"))
+    /// assert(try! await users.usersInRole("Admin").count == 1)
+    /// ```
+    public fn addToRole(_ user: User, _ role: String) async throws(IdentityError) -> User {
+        var name = role
+        if let roles = roleStore {
+            guard let found = try await roles.findByName(normalizedName(role)) else {
+                throw .RoleNotFound(name: role)
+            }
+
+            name = found.name
+        } else if role.trimmed().isEmpty {
+            throw .InvalidRoleName(name: role)
+        }
+
+        if user.isInRole(name) {
+            throw .UserAlreadyInRole(role: name)
+        }
+
+        var changed = user
+        changed.roles.append(name)
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// The user out of the role, saved, a new security stamp. Throws
+    /// `UserNotInRole`.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// let ada = try! await users.addToRole(try! await users.create(userName: "ada"), "Admin")
+    /// assert(!(try! await users.removeFromRole(ada, "admin")).isInRole("Admin"))
+    /// ```
+    public fn removeFromRole(_ user: User, _ role: String) async throws(IdentityError) -> User {
+        if !user.isInRole(role) {
+            throw .UserNotInRole(role: role)
+        }
+
+        let wanted = normalizedName(role)
+        var changed = user
+        changed.roles = user.roles.filter { normalizedName($0) != wanted }
+        changed.securityStamp = newStamp()
+        return try await save(changed)
+    }
+
+    /// The users in the role, compared as normalized.
+    public fn usersInRole(_ role: String) async throws(IdentityError) -> User[>..] {
+        return try await store.usersInRole(normalizedName(role))
+    }
+
+    /// The claims of the user's roles, as the role store has them: none
+    /// without one. What a principal of a user signed in has of them.
+    ///
+    /// ```sable
+    /// let users = UserManager(store: MemoryUserStore(), roleStore: MemoryRoleStore(), hasher: .pbkdf2Sha256(iterations: 1000))
+    /// var admin = try! await users.createRole("Admin")
+    /// admin.claims = [Claim("permission", "users.delete")]
+    /// _ = try! await users.updateRole(admin)
+    /// let ada = try! await users.addToRole(try! await users.create(userName: "ada"), "Admin")
+    /// let principal = users.principal(for: ada, roleClaims: try! await users.roleClaims(of: ada))
+    /// assert(principal.isInRole("Admin") && principal.first(ClaimType("permission"))?.value == "users.delete")
+    /// ```
+    public fn roleClaims(of user: User) async throws(IdentityError) -> Claim[>..] {
+        guard let roles = roleStore else {
+            return []
+        }
+
+        var claims: Claim[>..] = []
+        for name in user.roles {
+            if let role = try await roles.findByName(normalizedName(name)) {
+                claims.append(contentsOf: role.claims)
+            }
+        }
+
+        return claims
+    }
+
+    fn roleStoreOrTrap() -> any RoleStore {
+        guard let roles = roleStore else {
+            preconditionFailure("roles need a UserManager of a roleStore")
+        }
+
+        return roles
+    }
+}

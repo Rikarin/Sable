@@ -1,0 +1,153 @@
+module InlineLayoutTests
+
+// An inline layout's bytes checked before 'fromBytes' hands out a value
+// (Sable.Core, InlineLayout.sb's Bytes.invalidity), tested with '@test':
+// run with
+//     tools/stdlib-coverage.sh Sable.Core
+
+import Sable.Testing
+
+@inline_layout
+struct Mark {
+    var flag: Bool
+    var letter: Char
+    var code: U16
+}
+
+@inline_layout
+struct Item {
+    var tag: U16
+    var mark: Mark
+    var next: Item&<u16>?
+    var near: Item&<u8>?
+}
+
+@inline_layout
+struct Box {
+    var id: U32
+    var name: U8[..4]
+    var marks: Mark[>..]
+    var items: Item[>..]
+    var first: Item&<u32>?
+    var codes: U16[>..]
+}
+
+fn sample() -> Box {
+    var box = Box { id: 7, name: "ab", marks: [], items: [], first: none, codes: [1, 2, 3] }
+    box.marks.append(Mark { flag: true, letter: 'é', code: 9 })
+    box.items.append(Item { tag: 1, mark: Mark { flag: false, letter: 'z', code: 1 }, next: none, near: none })
+    box.items.append(Item { tag: 2, mark: Mark { flag: true, letter: 'y', code: 2 }, next: none, near: none })
+    box.items[0].next = &box.items[1]
+    box.items[1].near = &box.items[0]
+    box.first = &box.items[0]
+    return box
+}
+
+fn why(_ bytes: U8[>..]) -> String {
+    return match Box.fromBytes(bytes) {
+        case .Ok(_)               => ""
+        case .Invalid(let reason) => reason
+    }
+}
+
+/// Every reason a change of one byte of the value, to each of 'values',
+/// gives, and how many of the changed bytes were still a value.
+fn reasons(_ bytes: U8[>..], _ values: U8[>..]) -> (reasons: String[>..], accepted: Int) {
+    var found: String[>..] = []
+    var accepted = 0
+    for at in 0..<bytes.count {
+        for value in values {
+            var changed = bytes
+            changed[at] = value
+            let reason = why(changed)
+            if reason.isEmpty {
+                accepted += 1
+            } else if !found.contains(reason) {
+                found.append(reason)
+            }
+        }
+    }
+
+    return (reasons: found, accepted: accepted)
+}
+
+@test
+fn aValueWrittenOutIsReadBack() {
+    let bytes = Bytes.of(sample())
+    expect(why(bytes) == "")
+    guard case .Ok(let read) = Box.fromBytes(bytes) else {
+        expect(false, "refused")
+        return
+    }
+
+    expect(read.id == 7)
+    expect(read.items.count == 2)
+    expect(read.first!.next!.tag == 2)
+    expect(read.name.toString() == "ab")
+    expect(read.items[1].near!.mark.letter == 'z')
+    for mark in read.marks {
+        expect(mark.letter == 'é')
+    }
+
+    var sum = 0
+    for code in read.codes {
+        sum += Int(code)
+    }
+
+    expect(sum == 6)
+}
+
+@test
+fn anEmptyValueIsAValue() {
+    let bytes = Bytes.of(Box { id: 0, name: "", marks: [], items: [], first: none, codes: [] })
+    expect(why(bytes) == "")
+}
+
+@test
+fn bytesCutShortAreTruncated() {
+    let bytes = Bytes.of(sample())
+    var count = 0
+    while count < bytes.count {
+        let reason = why(bytes[0..<count].toArray())
+        expect(!reason.isEmpty, "\(count) bytes")
+        count += 1
+    }
+
+    expect(why([]) == "truncated")
+}
+
+@test
+fn bytesAfterTheValueAreRefused() {
+    var bytes = Bytes.of(sample())
+    bytes.append(0)
+    expect(why(bytes) == "bytes after the value")
+}
+
+@test
+fn everyKindOfDamageIsFoundAndNamed() {
+    let bytes = Bytes.of(sample())
+    let found = reasons(bytes, [0x02, 0x7F, 0x80, 0xD8, 0xFF])
+    expect(found.reasons.contains("a Bool that is neither 0 nor 1"))
+    expect(found.reasons.contains("a Char that is not a Unicode scalar value"))
+    expect(found.reasons.contains("an inline array longer than its bound"))
+    expect(found.reasons.contains("a count longer than the bytes"))
+    expect(found.reasons.contains("a relative reference that does not point at a value of its type"))
+    expect(found.reasons.contains("bytes after the value") || found.reasons.contains("truncated"))
+}
+
+@test
+fn aCountOfMoreThanFiveBytesIsNoVarint() {
+    // Five bytes that each say another follows, at each place: one of them
+    // is where a count starts.
+    let bytes = Bytes.of(Box { id: 0, name: "", marks: [], items: [], first: none, codes: [] })
+    var found = false
+    for at in 0..<bytes.count {
+        var changed = bytes[0..<at].toArray()
+        changed.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01])
+        if why(changed) == "a count that is not a varint" {
+            found = true
+        }
+    }
+
+    expect(found)
+}

@@ -1,0 +1,123 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.X509
+import Sable.Net.Http
+import Sable.Security
+import Sable.Text
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+/// What a client certificate must be, besides verified: ASP.NET Core's
+/// `CertificateAuthenticationOptions` validation event, as a value.
+@immutable
+public final class CertificateCheck: Sendable {
+    let body: (Certificate) -> Bool
+
+    public init(_ body: @escaping @Sendable (Certificate) -> Bool) {
+        self.body = body
+    }
+}
+
+/// The scheme of mutual TLS: the client's certificate, which the server's
+/// TLS verified as its endpoint's `clientAuthentication` said, and which
+/// the request carries (`ConnectionInfo.clientCertificates`). ASP.NET
+/// Core's `CertificateAuthenticationHandler`.
+///
+/// The identity's claims: `sub` the certificate's subject as text, `name`
+/// its common name (or the subject, where it has none), `x5t#S256` its
+/// SHA-256 thumbprint in Base64url (RFC 8705 §3.1), `email`, `dns` and
+/// `uri` of its alternative names, each issued by the certificate's
+/// issuer.
+///
+/// Secure defaults: a certificate is read from the connection alone,
+/// never from a field a proxy could have set, so that no one can claim
+/// one; one not valid at the scheme's clock's time is refused, whatever
+/// the TLS said; the check given, if any, must accept it too (a pinned
+/// thumbprint, an issuer). A challenge is 403, as a client that did not
+/// send one cannot send it on this connection.
+///
+/// ```sable
+/// let key = Ed25519PrivateKey.generate().anyKey
+/// var builder = CertificateBuilder(subject: DistinguishedName(commonName: "device-7"))
+/// builder.notBefore = .fromUnix(0)
+/// builder.notAfter = .fromUnix(4000000000)
+/// let certificate = try! builder.selfSigned(with: key)
+/// let request = HttpServerRequest(.get, "/")
+/// var connection = request.connection
+/// connection.clientCertificates = [certificate]
+/// let context = RequestContext(request.replacing(connection: connection))
+/// let scheme = CertificateScheme(clock: TestClock(at: UtcDateTime.fromUnix(1700000000)))
+/// assert(try! await scheme.authenticate(context).principal?.name == "device-7")
+/// ```
+@immutable
+public final class CertificateScheme: AuthenticationScheme {
+    public let name: String
+
+    /// What a certificate must be too; none for any the TLS verified.
+    public let check: CertificateCheck?
+
+    let clock: AuthClock
+
+    public init<C: Clock>(name: String = "Certificate", check: CertificateCheck? = none, clock: C) where C.Instant == UtcDateTime {
+        self.name = name
+        self.check = check
+        self.clock = AuthClock(clock)
+    }
+
+    /// The scheme by the system's time.
+    public convenience init(name: String = "Certificate", check: CertificateCheck? = none) {
+        self.init(name: name, check: check, clock: SystemClock())
+    }
+
+    /// A certificate's SHA-256 thumbprint, in Base64url without padding:
+    /// RFC 8705's `x5t#S256`.
+    public static fn thumbprint(_ certificate: Certificate) -> String {
+        return Base64.encode(certificate.fingerprint(.Sha256).bytes, alphabet: .UrlSafe, padding: false)
+    }
+
+    public async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+        let chain = context.request.connection.clientCertificates
+        if chain.isEmpty {
+            return .NoResult
+        }
+
+        let leaf = chain[0]
+        let now = clock.now()
+        if now < leaf.notBefore || now >= leaf.notAfter {
+            return .Failure(reason: "the client certificate is not valid now")
+        }
+
+        if let accepting = check {
+            if !accepting.body(leaf) {
+                return .Failure(reason: "the client certificate is not one accepted")
+            }
+        }
+
+        let issuer = "\(leaf.issuer)"
+        let subject = "\(leaf.subject)"
+        var claims: Claim[>..] = [Claim(.subject, subject, issuer: issuer)]
+        claims.append(Claim(.name, leaf.subject.first(.commonName) ?? subject, issuer: issuer))
+        claims.append(Claim("x5t#S256", CertificateScheme.thumbprint(leaf), issuer: issuer))
+        for alternative in leaf.alternativeNames {
+            match alternative {
+                case .Email(let text) => claims.append(Claim(.email, text, issuer: issuer))
+                case .Dns(let text)   => claims.append(Claim("dns", text, issuer: issuer))
+                case .Uri(let text)   => claims.append(Claim("uri", text, issuer: issuer))
+                default               => { }
+            }
+        }
+
+        var properties = AuthenticationProperties()
+        properties.issuedAt = leaf.notBefore
+        properties.expiresAt = leaf.notAfter
+        return .Success(principal: Principal(Identity(scheme: name, claims: claims)), properties: properties)
+    }
+
+    /// 403: a certificate is asked for by the TLS, not by a response.
+    public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        return try ProblemDetails.of(.forbidden).response(in: context)
+    }
+}

@@ -3379,3 +3379,92 @@ fn main() {
 //@ source: a-locals-last-use-stored-by-an-inlined-initialiser-is-moved
 //@ run: dump sil -O --function Test.make
 //@ view: grep ^sil @|load \[|copy_value|destroy_addr|destroy_value
+//=== is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place
+// 'isEmpty' is a member of 'Element[:]': the array is viewed to ask it. The
+// view's release, before the copy read of the field is, could not run the
+// elements' deinit, which the copy still keeps alive, so the read is a
+// borrow, as 'count == 0''s is (#916). Each half copies 'other' into an
+// edge 100 times, and retains nothing else: 200. Was a retain and a release
+// of the array for each 'isEmpty' asked: 598.
+module Test
+struct Edge {
+    var node: Node?
+    var seen: Int
+    var twin: Int
+}
+
+class Node {
+    var consumers: Edge[>..] = []
+    var children: Node[>..] = []
+    var hits = 0
+
+    deinit {
+        print("bye \(hits)")
+    }
+
+    @inline(never)
+    fn emptyLive() -> Bool => !consumers.isEmpty
+
+    @inline(never)
+    fn countLive() -> Bool => consumers.count > 0
+
+    @inline(never)
+    fn emptyAdd(_ consumer: Node) -> Int {
+        if consumers.isEmpty && children.isEmpty {
+            hits += 1
+        }
+
+        consumers.append(Edge(node: consumer, seen: 0, twin: 0))
+        return consumers.count - 1
+    }
+
+    @inline(never)
+    fn countAdd(_ consumer: Node) -> Int {
+        if consumers.count == 0 && children.count == 0 {
+            hits += 1
+        }
+
+        consumers.append(Edge(node: consumer, seen: 0, twin: 0))
+        return consumers.count - 1
+    }
+
+    @inline(never)
+    fn emptyDrain() {
+        while !consumers.isEmpty {
+            consumers.removeLast()
+        }
+    }
+
+    @inline(never)
+    fn countDrain() {
+        while consumers.count > 0 {
+            consumers.removeLast()
+        }
+    }
+}
+
+@main
+fn main() {
+    let node = Node()
+    let other = Node()
+    var total = 0
+    for _ in 0..<100 {
+        total += node.emptyLive() ? 1 : 0
+        total += node.emptyAdd(other)
+        node.emptyDrain()
+        total += node.countLive() ? 1 : 0
+        total += node.countAdd(other)
+        node.countDrain()
+    }
+
+    print(total + node.hits)
+}
+//=== is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place-counted
+//@ source: is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place-in-optimised-sil
+//@ source: is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place
+//@ run: dump sil -O --function Test.Node.emptyLive --function Test.Node.countLive --function Test.Node.emptyAdd --function Test.Node.emptyDrain
+//@ view: grep ^sil @|load \[|load_borrow|slice_of|copy_value|destroy_value

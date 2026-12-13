@@ -1,0 +1,257 @@
+module KernelAssertions
+
+// What the tests of TensorPrimitives' kernels ask: that a kernel gives, for
+// every element, what the scalar operation of the same name gives it, at
+// every length from 0 to past four of the widest vector's steps and from
+// starts that are not aligned, so that each tail is reached, and writes
+// nothing past the elements. The operands are cycled from a pool of the
+// values that matter: NaN, the infinities, the zeros of each sign,
+// subnormals, the extremes and the ordinary.
+
+import Sable.Math
+import Sable.Testing
+
+/// The lengths each kernel is run at: every one to 70, past four 16-element
+/// steps, and some about 128.
+public fn kernelLengths() -> Int[>..] {
+    var lengths: Int[>..] = []
+    for count in 0...70 {
+        lengths.append(count)
+    }
+
+    lengths.append(127)
+    lengths.append(128)
+    lengths.append(131)
+    return lengths
+}
+
+/// 'count' of the pool's values, from the one at 'start' on, round again.
+public fn cycled<T>(_ pool: T[:], _ start: Int, _ count: Int) -> T[>..] {
+    var values: T[>..] = []
+    values.reserveCapacity(count)
+    for i in 0..<count {
+        values.append(pool[(start + i) % pool.count])
+    }
+
+    return values
+}
+
+/// Whether two floats are the same (NaN as NaN, a zero's sign counted), or
+/// within so many floats of each other.
+public fn sameFloat<T: BinaryFloatingPoint>(_ actual: T, _ expected: T, ulps: Int = 0) -> Bool {
+    if actual != actual || expected != expected {
+        return actual != actual && expected != expected
+    }
+
+    if actual == expected {
+        return actual.isSignMinus == expected.isSignMinus || ulps > 0
+    }
+
+    var low = expected
+    var high = expected
+    for _ in 0..<ulps {
+        low = low.nextDown
+        high = high.nextUp
+    }
+
+    return actual >= low && actual <= high
+}
+
+/// How many floats apart two are, up to 1,000,000; 0 of two NaNs, and
+/// 1,000,000 of a NaN and a number.
+public fn floatsApart<T: BinaryFloatingPoint>(_ actual: T, _ expected: T) -> Int {
+    if actual != actual || expected != expected {
+        return actual != actual && expected != expected ? 0 : 1000000
+    }
+
+    var low = actual < expected ? actual : expected
+    let high = actual < expected ? expected : actual
+    var steps = 0
+    while low < high && steps < 1000000 {
+        low = low.nextUp
+        steps += 1
+    }
+
+    return steps
+}
+
+/// Runs a kernel of one operand over each length from two starts, and
+/// fails at the first element that is not 'equal' to the reference's, or
+/// at a write past the elements.
+public fn checkUnary<T: SIMDScalar, R>(_ name: String, _ pool: T[:], _ fill: R, _ kernel: (T[:], inout R[>..]) -> Void, _ reference: (T) -> R, _ equal: (R, R) -> Bool, file: String = #file, line: Int = #line) {
+    for start in 0..<2 {
+        for count in kernelLengths() {
+            let x = cycled(pool, start, count)
+            var result = R[>..](repeating: fill, count: count + 1)
+            kernel(x, &result)
+            for i in 0..<count {
+                let expected = reference(x[i])
+                if !equal(result[i], expected) {
+                    recordFailure("\(name)(\(x[i])) is \(result[i]), not \(expected): element \(i) of \(count) from \(start)", file: file, line: line)
+                    return
+                }
+            }
+
+            if !equal(result[count], fill) {
+                recordFailure("\(name) wrote past \(count) elements", file: file, line: line)
+                return
+            }
+        }
+    }
+}
+
+/// Runs a kernel of two operands, as `checkUnary` does; the second operand
+/// is cycled from its own pool, a step on, so that each pairs with many.
+public fn checkBinary<T: SIMDScalar, R>(_ name: String, _ xs: T[:], _ ys: T[:], _ fill: R, _ kernel: (T[:], T[:], inout R[>..]) -> Void, _ reference: (T, T) -> R, _ equal: (R, R) -> Bool, file: String = #file, line: Int = #line) {
+    for start in 0..<2 {
+        for count in kernelLengths() {
+            let x = cycled(xs, start, count)
+            let y = cycled(ys, start * 3 + 1, count)
+            var result = R[>..](repeating: fill, count: count + 1)
+            kernel(x, y, &result)
+            for i in 0..<count {
+                let expected = reference(x[i], y[i])
+                if !equal(result[i], expected) {
+                    recordFailure("\(name)(\(x[i]), \(y[i])) is \(result[i]), not \(expected): element \(i) of \(count) from \(start)", file: file, line: line)
+                    return
+                }
+            }
+
+            if !equal(result[count], fill) {
+                recordFailure("\(name) wrote past \(count) elements", file: file, line: line)
+                return
+            }
+        }
+    }
+}
+
+/// Runs a kernel of three operands, as `checkBinary` does.
+public fn checkTernary<T: SIMDScalar>(_ name: String, _ xs: T[:], _ ys: T[:], _ zs: T[:], _ kernel: (T[:], T[:], T[:], inout T[>..]) -> Void, _ reference: (T, T, T) -> T, _ equal: (T, T) -> Bool, file: String = #file, line: Int = #line) {
+    for start in 0..<2 {
+        for count in kernelLengths() {
+            let x = cycled(xs, start, count)
+            let y = cycled(ys, start + 1, count)
+            let z = cycled(zs, start + 2, count)
+            var result = T[>..](repeating: T.one, count: count + 1)
+            kernel(x, y, z, &result)
+            for i in 0..<count {
+                let expected = reference(x[i], y[i], z[i])
+                if !equal(result[i], expected) {
+                    recordFailure("\(name)(\(x[i]), \(y[i]), \(z[i])) is \(result[i]), not \(expected): element \(i) of \(count)", file: file, line: line)
+                    return
+                }
+            }
+
+            if !equal(result[count], T.one) {
+                recordFailure("\(name) wrote past \(count) elements", file: file, line: line)
+                return
+            }
+        }
+    }
+}
+
+/// Runs a reduction over each length of at least 'least' from two starts,
+/// and fails where it is not 'equal' to the reference's fold.
+public fn checkFold<T: SIMDScalar, R>(_ name: String, _ pool: T[:], least: Int = 0, most: Int = Int.max, _ kernel: (T[:]) -> R, _ reference: (T[:]) -> R, _ equal: (R, R) -> Bool, file: String = #file, line: Int = #line) {
+    for start in 0..<2 {
+        for count in kernelLengths() {
+            if count < least || count > most {
+                continue
+            }
+
+            let x = cycled(pool, start, count)
+            let actual = kernel(x)
+            let expected = reference(x)
+            if !equal(actual, expected) {
+                recordFailure("\(name) of \(count) from \(start) is \(actual), not \(expected)", file: file, line: line)
+                return
+            }
+        }
+    }
+}
+
+/// Runs a test of each element into Bools, and the tests of all and of any,
+/// against the scalar test, over each length: all of none is true, any of
+/// none false.
+public fn checkTest<T: SIMDScalar>(_ name: String, _ pool: T[:], _ into: (T[:], inout Bool[>..]) -> Void, _ all: (T[:]) -> Bool, _ any: (T[:]) -> Bool, _ reference: (T) -> Bool, file: String = #file, line: Int = #line) {
+    checkUnary(name, pool, false, into, reference, { $0 == $1 }, file: file, line: line)
+    for start in 0..<pool.count {
+        for count in kernelLengths() {
+            let x = cycled(pool, start, count)
+            var every = true
+            var anyPass = false
+            for value in x {
+                every = every && reference(value)
+                anyPass = anyPass || reference(value)
+            }
+
+            if all(x) != every || any(x) != anyPass {
+                recordFailure("all and any of \(name) of \(count) from \(start) are \(all(x)) and \(any(x))", file: file, line: line)
+                return
+            }
+        }
+    }
+}
+
+/// The same float, or the same integer.
+public fn exactly<T: SIMDScalar & BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool => sameFloat(a, b)
+
+/// The same float, a zero of either sign for a zero: 'min' and 'max' are
+/// minimumNumber and maximumNumber as C's fmin and fmax give them (LLVM's
+/// minnum and maxnum), which of two zeros may give either, and do by target
+/// (AVX-512's F16 lanes gave +0 where the scalar gave -0).
+public fn exactlyButZeros<T: SIMDScalar & BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool => a == T.zero && b == T.zero || sameFloat(a, b)
+
+/// Within a float either way.
+public fn withinOne<T: SIMDScalar & BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool => sameFloat(a, b, ulps: 1)
+
+/// Within two floats either way.
+public fn withinTwo<T: SIMDScalar & BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool => sameFloat(a, b, ulps: 2)
+
+/// The elements, last first, as an array.
+public fn flipped<T>(_ x: T[:]) -> T[>..] {
+    var result: T[>..] = []
+    var i = x.count
+    while i > 0 {
+        i -= 1
+        result.append(x[i])
+    }
+
+    return result
+}
+
+/// The fold of the elements after the first, from the first.
+public fn foldFrom<T>(_ x: T[:], _ step: (T, T) -> T) -> T {
+    var result = x[0]
+    for i in 1..<x.count {
+        result = step(result, x[i])
+    }
+
+    return result
+}
+
+/// The fold of the pairs of elements, from a first value.
+public fn foldPairs<T>(_ x: T[:], _ y: T[:], _ first: T, _ step: (T, T, T) -> T) -> T {
+    var result = first
+    for i in 0..<x.count {
+        result = step(result, x[i], y[i])
+    }
+
+    return result
+}
+
+/// Whether a fold's floats agree as two orders of adding or multiplying
+/// can: within 8 units of the precision of the greater, or both under the
+/// least normal magnitude; NaN only with NaN.
+public fn nearly<T: SIMDScalar & BinaryFloatingPoint>(_ a: T, _ b: T) -> Bool {
+    if sameFloat(a, b) {
+        return true
+    }
+
+    if !a.isFinite || !b.isFinite {
+        return false
+    }
+
+    let scale = a.abs().max(b.abs()) * T.epsilon * T.converting(8)
+    return (a - b).abs() <= scale.max(T.leastNormalMagnitude)
+}

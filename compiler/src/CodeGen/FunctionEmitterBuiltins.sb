@@ -520,26 +520,57 @@ extension FunctionEmitter {
                 return
             }
 
+            // The slice made the only reference to its run first: the check
+            // inline (no buffer, or one of its own kind or lent from the
+            // frame with one reference, is unique already), the runtime's
+            // copy only for the rest.
             case "array_address" => {
                 let addressed = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(arrayMetadataOf(ArrayType(addressed.element))))")
+                let metadata = arrayMetadataOf(ArrayType(addressed.element))
+                let held = fresh()
+                let isNull = fresh()
+                let check = newLabel("shared")
+                let copy = newLabel("copy")
+                let done = newLabel("unique")
+                line("\(held) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+                line("\(isNull) = icmp eq ptr \(held), null")
+                line("br i1 \(isNull), label %\(done), label %\(check)")
+                continueAt(check)
+                let typeField = fresh()
+                let type = fresh()
+                let own = fresh()
+                let lent = fresh()
+                let either = fresh()
+                let strongField = fresh()
+                line("\(typeField) = getelementptr inbounds %SableObjectHeader, ptr \(held), i32 0, i32 0")
+                line("\(type) = load ptr, ptr \(typeField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(own) = icmp eq ptr \(type), \(metadata)")
+                line("\(lent) = icmp eq ptr \(type), @sable_lent_array_metadata")
+                line("\(either) = or i1 \(own), \(lent)")
+                line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(held), i32 0, i32 1")
+                branchIfSole(either, strongField, done, copy, false)
+                continueAt(copy)
+                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(metadata))")
+                line("br label %\(done)")
+                continueAt(done)
                 let slice = fresh()
-                let elements = fresh()
-                let first = fresh()
                 line("\(slice) = load \(LlvmEmitter.type(addressed)), ptr \(operands[0])")
-                line("\(elements) = call ptr @sable_buffer_elements(ptr \(slicePart(slice, addressed, 0)))")
-                line("\(first) = \(elementAt(addressed.element, elements, slicePart(slice, addressed, 1)))")
-                line("\(result()) = ptrtoint ptr \(first) to i64")
+                names[builtin] = runAddress(slice, addressed)
+                return
+            }
+
+            // An inline array's view lent to change: the only reference
+            // to its run already (LendInlineArrays.uniqueWrites).
+            case "array_address_unique" => {
+                let addressed = (builtin.operands[0].type as! AddressType).pointee as! SliceType
+                let slice = fresh()
+                line("\(slice) = load \(LlvmEmitter.type(addressed)), ptr \(operands[0])")
+                names[builtin] = runAddress(slice, addressed)
                 return
             }
 
             case "slice_address" => {
-                let addressed = builtin.operands[0].type as! SliceType
-                let elements = fresh()
-                let first = fresh()
-                line("\(elements) = call ptr @sable_buffer_elements(ptr \(slicePart(operands[0], addressed, 0)))")
-                line("\(first) = \(elementAt(addressed.element, elements, slicePart(operands[0], addressed, 1)))")
-                line("\(result()) = ptrtoint ptr \(first) to i64")
+                names[builtin] = runAddress(operands[0], builtin.operands[0].type as! SliceType)
                 return
             }
 

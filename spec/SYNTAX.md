@@ -116,6 +116,13 @@ static let MaxUsers = 10_000      // module-level, set once, as the program star
 const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 ```
 
+A name a binding, a declaration, a parameter, a pattern or a label writes is
+an identifier or a soft keyword: `let open = 1`, `var get: Int`, `case let
+any`. A soft keyword is a keyword only where it means something (`open class`,
+`any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
+keyword is not a name, except after `.` and as a function's name or a
+parameter's label.
+
 Definite-assignment analysis is enforced: reading `total` before assignment is
 an error, not a zero.
 
@@ -504,6 +511,13 @@ fn outer() {
     let f = (x: Int) => x + offset        // captures 'offset': a closure
 }
 ```
+
+A function or type declared in a body takes the modifiers that apply there,
+after its attributes: `final`, `abstract` and `sealed` on a class, `unsafe`,
+`const` and `async` on a function (`final class Node { ... }`). An access
+level, `static`, a member's modifier (`override`, `mutating`, ...) or a
+stored property's (`lazy`, `weak`, `unowned`) does not apply to a local
+declaration (S1016); a local `let` or `var` takes none but `async`.
 
 ### Generators
 

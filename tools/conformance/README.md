@@ -55,6 +55,7 @@ python3 -I tools/conformance/audio/run.py data/flac-test-files/subset --opus dat
 python3 -I tools/conformance/audio/mp3_tables.py data/dist10 data/minimp3/minimp3.h
 python3 -I tools/conformance/websocket/report.py reports/server
 python3 -I tools/conformance/grpc/run.py self | server <interop_client> | client <interop_server> [--tls <grpc testdata>] [--compression]
+python3 -I tools/conformance/quic/run.py self [case ...]   # the runner itself: quic/README.md
 python3 -I tools/conformance/otel/run.py path/to/otelcol-contrib [--bless]
 python3 -I tools/conformance/clef/run.py clef path/to/clef | seq http://127.0.0.1:5341
 python3 -I tools/conformance/sparse/fetch.py data/suitesparse
@@ -91,7 +92,10 @@ authentication of each example (none, packed of each algorithm, self, cross
 origin, a long credential id, TPM, Android Key, Apple and FIDO U2F).
 `webauthn/vectors.py` writes them to `tests/lib/Sable.Security/WebAuthnVectors.sb`,
 which is in the repository, and which `WebAuthnTests` checks: no program here
-answers. The FIDO Alliance's conformance tool is not run.
+answers. `webauthn/server.sb` is the server the FIDO Alliance's FIDO2
+conformance tool tests, which is run by hand, not here:
+[webauthn/README.md](webauthn/README.md) says how; `sable test
+tools/conformance/webauthn` plays the tool's part over loopback.
 
 ## crypto: NIST's CAVP and ACVP, and Wycheproof
 
@@ -235,7 +239,13 @@ https://github.com/golang/snappy/tree/master/testdata: BSD. Python's zlib is
 another. Corpus files (Silesia's, say) are compressed at every level and read by
 the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
 there, and theirs here; and 7-Zip's `7z` archives them by each method and
-filter, which are opened and extracted here.
+filter, which are opened and extracted here. 7-Zip also zips the script's data
+and the corpus files with a password, by WinZip's AES of each strength and by
+ZipCrypto, stored and deflated, from a file and from its standard input (the
+sizes after the bytes): each is read here with the password, and refused with
+another and with a byte of what is encrypted changed; and 7z archives
+encrypted, their names too, are refused as not supported. WinZip, which writes
+AE-1 where 7-Zip writes AE-2, is not checked against.
 
 Snappy is checked against snzip (https://github.com/kubo/snzip, 1.0.5 built
 from source), in both of the formats Sable has, framing2 (the stream format,

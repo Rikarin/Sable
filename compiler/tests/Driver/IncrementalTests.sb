@@ -204,6 +204,84 @@ fn whatOtherUnitsSeeIsInterface(_ old: String, _ replacement: String) {
     expect(fingerprintOf(changed) != fingerprintOf(interfaceSource))
 }
 
+let placedSource = """
+    module M
+
+    public struct Made {
+        public var line: Int = 1
+
+        fn plain() -> Int {
+            return 1
+        }
+
+        public fn generic<T>(_ x: T) -> T {
+            return x
+        }
+    }
+
+    extension Made {
+        @discardable
+        fn kept() -> Int {
+            return 2
+        }
+    }
+    """
+
+/// (#921) A line added moves the places of what follows it — the
+/// fingerprint, the extensions' — but not the shape, nor a type's own
+/// print. Each member whose code another unit lowers has its places in a
+/// print of its own, under the names a unit lowering it writes: a field's
+/// and its type's, a method's; an ordinary method has none. Only those
+/// below the line change.
+@test
+fn aLineMovesThePlacesOfWhatFollowsNotTheShape() {
+    let tree = parsedFile("f.sb", placedSource)
+    let face = InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteTypeNames([tree]))
+    let moved = parsedFile("f.sb", placedSource.replacing("fn plain() -> Int {\n", with: "fn plain() -> Int {\n\n"))
+    let after = InterfaceFingerprint.of(moved, InterfaceFingerprint.concreteTypeNames([moved]))
+
+    // A type's members are its units' dependents'; an extension's, any unit's.
+    var names: String[>..] = []
+    for print in face.placed {
+        if !names.contains(print.name) {
+            names.append(print.name)
+        }
+    }
+
+    names.sort()
+    expect(names == ["Made", "generic", "line"], "\(names)")
+    expect(face.placedExtensions.count == 1 && face.placedExtensions[0].name == "kept")
+    // A member under its own name waits on its type's; under the type's, on nothing more.
+    expect(face.placed.first(where: { $0.name == "line" })?.owner == "Made")
+    expect(face.placed.first(where: { $0.name == "Made" })?.owner == "")
+    expect(face.placedExtensions[0].owner == "Made")
+    // The type's print names its generic method, which a witness may
+    // specialise unnamed, not its stored field, made where the type is.
+    expect(face.declarations[0].mentions.contains("generic"))
+    expect(!face.declarations[0].mentions.contains("line"))
+    expect(!face.declarations[0].mentions.contains("plain"))
+
+    expect(after.fingerprint != face.fingerprint)
+    expect(after.extensions != face.extensions)
+    expect(after.shape == face.shape)
+    expect(after.extensionsShape == face.extensionsShape)
+    expect(after.declarations.count == 1 && face.declarations.count == 1)
+    expect(after.declarations[0].fingerprint == face.declarations[0].fingerprint, "a type's print has its members' places")
+
+    fn placedPrint(_ face: FileInterface, _ name: String) -> String {
+        let found = face.placed.first(where: { $0.name == name }) ?? face.placedExtensions.first(where: { $0.name == name })
+        return found?.fingerprint ?? ""
+    }
+
+    expect(placedPrint(after, "line") == placedPrint(face, "line"))
+    expect(placedPrint(after, "generic") != placedPrint(face, "generic"))
+    expect(placedPrint(after, "kept") != placedPrint(face, "kept"))
+
+    // A token changed is a change of shape.
+    let renamed = parsedFile("f.sb", placedSource.replacing("public var line: Int = 1", with: "public var line: Int = 2"))
+    expect(InterfaceFingerprint.of(renamed, InterfaceFingerprint.concreteTypeNames([renamed])).shape != face.shape)
+}
+
 // ---- Compile and link flags --------------------------------------------------
 
 /// A separate build's link takes what the whole program's build does on
@@ -443,6 +521,9 @@ fn eachUnitsInterfaceIsWrittenAndReadBack() throws {
         expect(shapes.declarations.contains(where: { $0.name == DeclarationPrint.everyone }))
         expect(shapes.uses.contains("scale"), "\(shapes.uses)")
         expect(shapes.fingerprint == face.fingerprint)
+        expect(shapes.shape == face.shape && !shapes.shape.isEmpty)
+        expect(shapes.extensionsShape == face.extensionsShape)
+        expect(shapes.placed.count == face.placed.count && shapes.placedExtensions.count == face.placedExtensions.count)
         expect(shapes.references == face.references)
         expect(shapes.uses == face.uses)
 

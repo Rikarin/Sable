@@ -85,6 +85,31 @@ public struct QuicEngine: Sendable {
     var sentTaken: SentPacket[>..] = []
     var phase: QuicPhase = .Handshaking
 
+    // ---- Versions (RFC 9368, RFC 9369) -----------------------------------------
+
+    /// The version of the packets sent now, and of those taken.
+    public private(set) var version: QuicVersion
+
+    /// The version of the client's first Initial: the one its 0-RTT
+    /// packets are of, and the one a server that chose another still
+    /// takes the client's Initial packets in.
+    var firstVersion: QuicVersion
+
+    /// The versions this end speaks, in its order of preference.
+    var versions: QuicVersion[>..]
+
+    /// Whether a server has chosen the connection's version, which it does
+    /// once the client's ClientHello is whole; the ClientHello's bytes till
+    /// then; what makes its TLS connection again with the parameters of
+    /// the version chosen; and the Initial keys of the client's first
+    /// version, kept when another is chosen.
+    var versionChosen: Bool = true
+    var helloStarted: Bool = false
+    var helloBytes: U8[>..] = []
+    var serverTls: TlsServerOptions? = none
+    var localParameters: QuicTransportParameters? = none
+    var firstInitialReadKeys: QuicPacketKeys? = none
+
     /// Why the connection ended, once it has.
     public private(set) var error: QuicError? = none
 
@@ -227,6 +252,15 @@ public struct QuicEngine: Sendable {
     /// server moves too.
     var pingPending: Bool = false
 
+    /// Whether the path in use is to the server's preferred address (RFC
+    /// 9000 §9.6): on a client, that it moved there; on a server, that what
+    /// it sends goes from there, as the client's last packets came there.
+    public private(set) var usesPreferredAddress: Bool = false
+
+    /// Whether the datagram being taken in came to the server's preferred
+    /// address.
+    var receivingViaPreferred: Bool = false
+
     /// How many packets were sent, received, and lost.
     public private(set) var packetsSent: Int = 0
     public private(set) var packetsReceived: Int = 0
@@ -270,8 +304,11 @@ public struct QuicEngine: Sendable {
     /// The length of the connection ids this end issues.
     static var idLength: Int => 8
 
-    init(isClient: Bool, remote: SocketAddress, options: QuicConnectionOptions, resetKey: SymmetricKey?, tls: QuicTls, originalDestination: U8[:], now: Instant) {
+    init(isClient: Bool, remote: SocketAddress, options: QuicConnectionOptions, resetKey: SymmetricKey?, tls: QuicTls, originalDestination: U8[:], version: QuicVersion, now: Instant) {
         self.isClient = isClient
+        self.version = version
+        self.firstVersion = version
+        self.versions = QuicEngine.spoken(options)
         self.remoteAddress = remote
         self.options = options
         self.resetKey = resetKey
@@ -296,9 +333,10 @@ public struct QuicEngine: Sendable {
     public init(host: String, address: SocketAddress, options: QuicClientOptions, now: Instant) {
         let source = SecureRandom.bytes(QuicEngine.idLength)
         let destination = SecureRandom.bytes(QuicEngine.idLength)
-        let parameters = QuicEngine.parameters(options.connection, source: source)
+        let first = QuicEngine.spoken(options.connection)[0]
+        let parameters = QuicEngine.parameters(options.connection, source: source, version: first)
         let tls = TlsClientConnection(host: host, options: options.tls, quicTransportParameters: parameters.encoded())
-        self.init(isClient: true, remote: address, options: options.connection, resetKey: none, tls: .Client(tls), originalDestination: destination, now: now)
+        self.init(isClient: true, remote: address, options: options.connection, resetKey: none, tls: .Client(tls), originalDestination: destination, version: first, now: now)
         localIds = [LocalConnectionId(sequence: 0, id: source, token: SecureRandom.bytes(16))]
         nextLocalSequence = 1
         peerIds = [PeerConnectionId(sequence: 0, id: destination, token: none)]
@@ -308,8 +346,8 @@ public struct QuicEngine: Sendable {
             initialToken = token
         }
 
-        spaces[0].readKeys = .initial(connectionId: destination, client: false)
-        spaces[0].writeKeys = .initial(connectionId: destination, client: true)
+        spaces[0].readKeys = .initial(connectionId: destination, client: false, version: first)
+        spaces[0].writeKeys = .initial(connectionId: destination, client: true, version: first)
         do {
             try pumpTls(now)
         } catch {
@@ -318,8 +356,8 @@ public struct QuicEngine: Sendable {
     }
 
     /// A server's end of the connection a client's first datagram begins:
-    /// none if it begins none, an Initial packet of version 1 at least 1200
-    /// bytes long. The datagram is received. Its Destination Connection ID
+    /// none if it begins none, an Initial packet at least 1200 bytes long of
+    /// a version the options speak. The datagram is received. Its Destination Connection ID
     /// is the one the Initial keys are of; a listener that sent a Retry
     /// says which the client used first, and what the Retry's source was,
     /// or that a token of NEW_TOKEN's validated the client's address. With
@@ -331,25 +369,42 @@ public struct QuicEngine: Sendable {
             return none
         }
 
-        if header.kind != QuicPacketHeader.initial || header.version != 1 || datagram.count < 1200 || header.destination.count < 8 {
+        let version = QuicVersion(header.version)
+        if header.kind != QuicPacketHeader.initial || !QuicEngine.spoken(options.connection).contains(version) || datagram.count < 1200 || header.destination.count < 8 {
             return none
         }
 
-        var engine = QuicEngine(server: options, address: address, destination: header.destination.toArray(), originalDestination: originalDestination ?? header.destination.toArray(), retrySource: retrySource, resetKey: resetKey, validated: addressValidated, now: now)
+        var engine = QuicEngine(server: options, address: address, destination: header.destination.toArray(), originalDestination: originalDestination ?? header.destination.toArray(), retrySource: retrySource, resetKey: resetKey, validated: addressValidated, version: version, now: now)
         engine.receive(datagram, from: address, now: now, ecn: ecn)
         return engine
     }
 
-    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[>..]?, resetKey: SymmetricKey?, validated: Bool, now: Instant) {
+    init(server options: QuicListenerOptions, address: SocketAddress, destination: U8[:], originalDestination: U8[:], retrySource: U8[>..]?, resetKey: SymmetricKey?, validated: Bool, version: QuicVersion, now: Instant) {
         let source = SecureRandom.bytes(QuicEngine.idLength)
         let token = QuicEngine.resetToken(source, key: resetKey)
-        var parameters = QuicEngine.parameters(options.connection, source: source)
+        var parameters = QuicEngine.parameters(options.connection, source: source, version: version)
         parameters.originalDestinationConnectionId = originalDestination.toArray()
         parameters.retrySourceConnectionId = retrySource
         parameters.statelessResetToken = token
+        // The preferred address's id is of sequence number 1, given in the
+        // parameter rather than in NEW_CONNECTION_ID.
+        var preferredId: U8[>..] = []
+        var preferredToken: U8[>..] = []
+        if let preferred = options.preferredAddress {
+            preferredId = SecureRandom.bytes(QuicEngine.idLength)
+            preferredToken = QuicEngine.resetToken(preferredId, key: resetKey)
+            parameters.preferredAddress = QuicPreferredAddress(v4: preferred.ip.isV4 ? preferred : none, v6: preferred.ip.isV4 ? none : preferred, connectionId: preferredId, statelessResetToken: preferredToken)
+        }
+
         let tls = TlsServerConnection(options: options.tls, quicTransportParameters: parameters.encoded(), earlyDataContext: QuicEngine.earlyDataContext(parameters))
-        self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, now: now)
+        self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, version: version, now: now)
         self.retrySource = retrySource
+        // The version is chosen once the ClientHello says which the client
+        // offers, its TLS connection made again if it changes; a server
+        // that prefers the client's first version above all keeps it.
+        versionChosen = versions[0] == version
+        serverTls = options.tls
+        localParameters = parameters
         // A client that came back with a Retry's token has its address
         // validated (RFC 9000 §8.1.2), as has one with a token of
         // NEW_TOKEN's.
@@ -357,8 +412,13 @@ public struct QuicEngine: Sendable {
         issuesTokens = resetKey != none && options.issuesTokens
         localIds = [LocalConnectionId(sequence: 0, id: source, token: token)]
         nextLocalSequence = 1
-        spaces[0].readKeys = .initial(connectionId: destination, client: true)
-        spaces[0].writeKeys = .initial(connectionId: destination, client: false)
+        if options.preferredAddress != none {
+            localIds.append(LocalConnectionId(sequence: 1, id: preferredId, token: preferredToken))
+            nextLocalSequence = 2
+        }
+
+        spaces[0].readKeys = .initial(connectionId: destination, client: true, version: version)
+        spaces[0].writeKeys = .initial(connectionId: destination, client: false, version: version)
         // The id the client chose first, until it has this end's.
         originalDestinationAlias = destination.toArray()
     }
@@ -382,9 +442,36 @@ public struct QuicEngine: Sendable {
         return context
     }
 
+    /// The versions of the options this library speaks, in their order;
+    /// version 1 if none.
+    static fn spoken(_ options: QuicConnectionOptions) -> QuicVersion[>..] {
+        // The options' own, where they are already: no copy made.
+        var plain = !options.versions.isEmpty
+        for i in 0..<options.versions.count {
+            let version = options.versions[i]
+            if !version.isSupported || options.versions[0..<i].contains(version) {
+                plain = false
+                break
+            }
+        }
+
+        if plain {
+            return options.versions
+        }
+
+        var spoken: QuicVersion[>..] = []
+        for version in options.versions {
+            if version.isSupported && !spoken.contains(version) {
+                spoken.append(version)
+            }
+        }
+
+        return spoken.isEmpty ? [.v1] : spoken
+    }
+
     /// The transport parameters of this end's options and Source
-    /// Connection ID.
-    static fn parameters(_ options: QuicConnectionOptions, source: U8[:]) -> QuicTransportParameters {
+    /// Connection ID, its packets of the version.
+    static fn parameters(_ options: QuicConnectionOptions, source: U8[:], version: QuicVersion) -> QuicTransportParameters {
         var parameters = QuicTransportParameters()
         parameters.maxIdleTimeout = options.idleTimeout.totalMilliseconds
         parameters.initialMaxData = options.connectionReceiveWindow
@@ -397,6 +484,8 @@ public struct QuicEngine: Sendable {
         parameters.initialSourceConnectionId = source.toArray()
         parameters.maxDatagramFrameSize = options.maxDatagramFrameSize
         parameters.disableActiveMigration = options.disableActiveMigration
+        parameters.chosenVersion = version
+        parameters.availableVersions = QuicEngine.spoken(options)
         return parameters
     }
 
@@ -414,6 +503,10 @@ public struct QuicEngine: Sendable {
     }
 
     // ---- What it is -------------------------------------------------------------
+
+    /// Whether a server waits for the rest of a ClientHello whose first
+    /// CRYPTO data has come, to choose its version of.
+    var isChoosingVersion: Bool => helloStarted && !versionChosen
 
     /// Whether the handshake is over: streams may be opened and used.
     public var isEstablished: Bool => phase == .Established
@@ -494,7 +587,7 @@ public struct QuicEngine: Sendable {
             QuicEngine.earliest(&earliest, idleDeadline)
             QuicEngine.earliest(&earliest, pathDeadline)
             for space in spaces {
-                if space.ackPending && !space.isDiscarded {
+                if space.ackPending && !space.isDiscarded && !isChoosingVersion {
                     QuicEngine.earliest(&earliest, space.ackDeadline)
                 }
             }

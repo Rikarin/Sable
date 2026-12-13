@@ -1,0 +1,306 @@
+module WebAuthnTests
+
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Crypto.X509
+import Sable.Security
+import Sable.Serialize
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+// Authenticators' metadata, and attestations held to it, as the FIDO
+// Alliance's conformance tool tests them: of keys and certificates made
+// here, about `start`.
+
+let metadataAaguid: U8[>..] = U8[>..](repeating: 0xAA, count: 16)
+
+fn metadataRejection(_ body: () throws(IdentityError) -> Void) -> String {
+    do {
+        try body()
+    } catch {
+        if case .InvalidMetadata(let reason) = error {
+            return reason
+        }
+
+        return error.description()
+    }
+
+    return "accepted"
+}
+
+struct Issuer {
+    let certificate: Certificate
+    let key: EcdsaPrivateKey<P256>
+}
+
+// A certificate in its time at `start`, of the key, by the issuer or by
+// itself.
+fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false, from: Int = -1, to: Int = 10) -> Certificate {
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: isAuthority)
+    builder.notBefore = start.adding(.days(from))
+    builder.notAfter = start.adding(.days(to))
+    if let issuer {
+        return try! builder.issued(to: key.publicKey.anyKey, by: issuer.certificate, signingKey: issuer.key.anyKey)
+    }
+
+    return try! builder.selfSigned(with: key.anyKey)
+}
+
+fn authority(_ name: String) -> Issuer {
+    let key = EcdsaPrivateKey<P256>.generate()
+    return Issuer(certificate: issued(name, key, isAuthority: true), key: key)
+}
+
+fn ecdsaWithSha256(_ writer: AsnWriter) {
+    try! writer.beginSequence()
+    try! writer.writeObjectIdentifier("1.2.840.10045.4.3.2")
+    try! writer.endSequence()
+}
+
+// A revocation list of the issuer's, in its time at `start`, revoking the
+// serial numbers.
+fn revocationList(_ issuer: Issuer, revoking serials: U8[>..][>..] = []) -> CertificateRevocationList {
+    let tbs = AsnWriter(rules: .Der)
+    try! tbs.beginSequence()
+    try! tbs.writeInt(1)
+    ecdsaWithSha256(tbs)
+    try! tbs.writeEncoded(issuer.certificate.subject.der)
+    try! tbs.writeUtcTime(start.adding(.days(-1)).withOffset(.utc))
+    try! tbs.writeUtcTime(start.adding(.days(10)).withOffset(.utc))
+    if !serials.isEmpty {
+        try! tbs.beginSequence()
+        for serial in serials {
+            try! tbs.beginSequence()
+            try! tbs.writeIntegerBytes(serial)
+            try! tbs.writeUtcTime(start.adding(.days(-1)).withOffset(.utc))
+            try! tbs.endSequence()
+        }
+
+        try! tbs.endSequence()
+    }
+
+    try! tbs.endSequence()
+    let signed = try! tbs.bytes()
+    let list = AsnWriter(rules: .Der)
+    try! list.beginSequence()
+    try! list.writeEncoded(signed)
+    ecdsaWithSha256(list)
+    try! list.writeBitString(AsnBitString(bytes: issuer.key.sign(signed).der))
+    try! list.endSequence()
+    return try! .parse(der: try! list.bytes())
+}
+
+// A BLOB of the payload, signed by the key, its header's x5c the items.
+fn blob(_ payload: String, _ key: EcdsaPrivateKey<P256>, _ x5c: JsonValue[>..]?) -> String {
+    var header: Member[>..] = []
+    if let items = x5c {
+        header.append(member("x5c", array(items)))
+    }
+
+    var jws = JsonWebSignature(payload: payload.utf8Bytes())
+    try! jws.sign(with: JsonWebKey(key.anyKey), algorithm: .Es256, protectedHeader: JoseHeader(members: header))
+    return try! jws.compact()
+}
+
+fn x5c(_ certificate: Certificate) -> JsonValue => text(Base64.encode(certificate.der))
+
+let blobEntry: String = "{\"aaguid\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"metadataStatement\":{\"description\":\"Blob Key\",\"aaguid\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"attestationTypes\":[\"basic_full\"],\"authenticatorVersion\":18446744073709551616},\"statusReports\":[{\"status\":\"FIDO_CERTIFIED\"}]}"
+
+@test
+fn aMetadataStatementIsReadAsTheToolGivesIt() throws {
+    let root = authority("Root")
+    let json = "{\"description\":\"Example Key\",\"aaguid\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"attestationTypes\":[\"basic_full\",\"attca\"],"
+        + "\"attestationCertificateKeyIdentifiers\":[\"ABCDEF\"],\"attestationRootCertificates\":[\"\(Base64.encode(root.certificate.der))\"]}"
+    let statement = try MetadataStatement.parse(json: json)
+    assertEqual(statement.description, "Example Key")
+    assertEqual(statement.aaguid, metadataAaguid)
+    assertEqual(statement.attestationCertificateKeyIdentifiers, ["abcdef"])
+    expect(statement.allows("attca") && !statement.allows("basic_surrogate"))
+    expect(statement.attestationRoots == [root.certificate] && statement.isTrusted && statement.statusReports.isEmpty)
+    // A BLOB's entry: the statement in it, and the statuses reported.
+    let entry = try MetadataStatement.parse(json: blobEntry.replacing("FIDO_CERTIFIED", with: "FIDO_CERTIFIED\"},{\"status\":\"REVOKED"))
+    assertEqual(entry.description, "Blob Key")
+    assertEqual(entry.statusReports, ["FIDO_CERTIFIED", "REVOKED"])
+    expect(!entry.isTrusted && entry.untrustedStatus == "REVOKED")
+    // A U2F authenticator's, of no AAGUID.
+    expect(try MetadataStatement.parse(json: "{\"attestationTypes\":[]}").aaguid == none)
+}
+
+@test(arguments: [
+    ("{", "the metadata statement is not JSON"),
+    ("[]", "the metadata statement is not an object"),
+    ("{\"metadataStatement\":3}", "the metadata statement is not an object"),
+    ("{\"aaguid\":\"zz\"}", "the metadata statement's AAGUID 'zz' is not one"),
+    ("{\"aaguid\":\"aaaa\"}", "the metadata statement's AAGUID 'aaaa' is not one"),
+    ("{\"attestationRootCertificates\":[1]}", "an attestation root of the metadata statement is not text"),
+    ("{\"attestationRootCertificates\":[\"AAAA\"]}", "an attestation root of the metadata statement is not a certificate"),
+])
+fn aMetadataStatementThatIsNotOneIsRefused(_ json: String, _ reason: String) {
+    assertEqual(metadataRejection { _ = try MetadataStatement.parse(json: json) }, reason)
+}
+
+@test
+fn aStatementIsFoundByItsAaguidOrItsKeysIdentifier() {
+    let key = EcdsaPrivateKey<P256>.generate()
+    let certificate = issued("U2F", key)
+    // An EC key's bits are its point.
+    let identifier = AuthenticatorMetadata.keyIdentifier(of: certificate)
+    assertEqual(identifier, Hex.encode(Insecure.Sha1.hash(key.publicKey.bytes).bytes))
+    var metadata = AuthenticatorMetadata([MetadataStatement(description: "Key", aaguid: metadataAaguid, attestationTypes: [], attestationRoots: [])])
+    metadata.add(MetadataStatement(description: "U2F", attestationCertificateKeyIdentifiers: [identifier.asciiUppercased()], attestationTypes: [], attestationRoots: []))
+    assertEqual(metadata.statement(aaguid: metadataAaguid)?.description, "Key")
+    assertEqual(metadata.statement(keyIdentifier: identifier)?.description, "U2F")
+    expect(metadata.statement(aaguid: U8[>..](repeating: 0xBB, count: 16)) == none && metadata.statement(keyIdentifier: "00") == none)
+    // The AAGUID of zeros names no model, whatever says it.
+    metadata.add(MetadataStatement(description: "Zeros", aaguid: U8[>..](repeating: 0, count: 16), attestationTypes: [], attestationRoots: []))
+    expect(metadata.statement(aaguid: U8[>..](repeating: 0, count: 16)) == none)
+}
+
+@test
+fn aBlobIsBelievedOnlyIfSignedByACertificateOfTheRootUnrevoked() {
+    let root = authority("MDS Root")
+    let signerKey = EcdsaPrivateKey<P256>.generate()
+    let signer = issued("MDS Signer", signerKey, by: root)
+    let lists: CertificateRevocationList[>..] = [revocationList(root)]
+    let payload = "{\"legalHeader\":\"Test\",\"no\":1,\"nextUpdate\":\"2026-12-20\",\"entries\":[\(blobEntry)]}"
+    let good = blob(payload, signerKey, [x5c(signer)])
+    var metadata = AuthenticatorMetadata()
+    let check = { (text: String, roots: TrustStore, lists: CertificateRevocationList[>..]) in
+        return metadataRejection { try metadata.add(blob: text, roots: roots, revocationLists: lists, at: start) }
+    }
+
+    let trusted = TrustStore([root.certificate])
+    assertEqual(check(good, trusted, lists), "accepted")
+    expect(metadata.statements.count == 1 && metadata.statement(aaguid: metadataAaguid)?.description == "Blob Key")
+    // Its issuer's list must be given, and not revoke it.
+    assertEqual(check(good, trusted, []), "no revocation list of the issuer of the BLOB's certificate 'CN=MDS Signer' was given")
+    expect(check(good, trusted, [revocationList(root, revoking: [signer.serialNumber.toArray()])]).hasPrefix("the BLOB's certificate does not chain to a root trusted"))
+    expect(check(good, TrustStore([authority("Other").certificate]), lists).hasPrefix("the BLOB's certificate does not chain to a root trusted"))
+    // Signed by another than its certificate.
+    expect(check(blob(payload, EcdsaPrivateKey<P256>.generate(), [x5c(signer)]), trusted, lists).hasPrefix("the BLOB's signature is not its certificate's"))
+    assertEqual(check(blob(payload, signerKey, none), trusted, lists), "the BLOB's header has no x5c")
+    assertEqual(check(blob(payload, signerKey, [text("AAAA")]), trusted, lists), "a certificate of the BLOB's x5c is not one")
+    assertEqual(check(blob("{", signerKey, [x5c(signer)]), trusted, lists), "the BLOB's payload is not JSON")
+    assertEqual(check(blob("{}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no entries")
+    assertEqual(check(blob("{\"entries\":[{\"metadataStatement\":[]}]}", signerKey, [x5c(signer)]), trusted, lists), "the metadata statement is not an object")
+    assertEqual(check("a.b", trusted, lists), "the BLOB is not a JWS: a JWS in compact form has three parts, not 2")
+    // None of those added any.
+    assertEqual(metadata.statements.count, 1)
+}
+
+// ---- Attestations held to metadata -----------------------------------------------------
+
+// The registration of a credential of example.org by the format's
+// statement, held to the metadata, at `start`.
+fn heldTo(_ metadata: AuthenticatorMetadata, _ format: String, _ data: U8[>..], _ entries: CborEntry[>..]) -> String {
+    var party = site()
+    party.metadata = metadata
+    let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject(format, data, .Map(entries: entries)))
+    return rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) }
+}
+
+fn statement(_ types: String[>..], _ roots: Certificate[>..], statuses: String[>..] = []) -> AuthenticatorMetadata {
+    return AuthenticatorMetadata([MetadataStatement(description: "Key", aaguid: metadataAaguid, attestationTypes: types, attestationRoots: roots, statusReports: statuses)])
+}
+
+@test
+fn aPackedAttestationIsHeldToItsAuthenticatorsStatement() {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let root = authority("Attestation Root")
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let leaf = issued("Batch", attesting, by: root)
+    let full: CborEntry[>..] = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: leaf.der)])]
+    let own: CborEntry[>..] = [algorithm(-7), signature(credential.sign(signedData(data)).der)]
+    assertEqual(heldTo(statement(["basic_full"], [root.certificate]), "packed", data, full), "accepted")
+    assertEqual(heldTo(statement(["basic_surrogate"], []), "packed", data, own), "accepted")
+    // No attestation asks nothing of the metadata.
+    assertEqual(heldTo(AuthenticatorMetadata(), "none", data, []), "accepted")
+    // The statement must name the authenticator, trust it, and list its type.
+    assertEqual(heldTo(AuthenticatorMetadata(), "packed", data, full), "no metadata statement names the authenticator")
+    assertEqual(heldTo(statement(["basic_full"], [root.certificate], statuses: ["FIDO_CERTIFIED", "USER_VERIFICATION_BYPASS"]), "packed", data, full), "the authenticator's metadata reports USER_VERIFICATION_BYPASS")
+    assertEqual(heldTo(statement(["basic_full"], [root.certificate]), "packed", data, own), "the authenticator's metadata does not list self (basic_surrogate) attestation")
+    assertEqual(heldTo(statement(["basic_surrogate"], [root.certificate]), "packed", data, full), "the authenticator's metadata does not list full (basic_full) attestation")
+    // The chain is to the statement's roots, and does not hold one.
+    expect(heldTo(statement(["basic_full"], [authority("Other").certificate]), "packed", data, full).hasPrefix("the attestation certificate does not chain to a root trusted"))
+    let rooted: CborEntry[>..] = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: leaf.der), .Bytes(value: root.certificate.der)])]
+    assertEqual(heldTo(statement(["basic_full"], [root.certificate]), "packed", data, rooted), "the attestation's certificates include a root")
+    // A batch certificate that is itself the statement's root, in its time.
+    let anchor = issued("Batch Anchor", attesting)
+    let anchored: CborEntry[>..] = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: anchor.der)])]
+    assertEqual(heldTo(statement(["basic_full"], [anchor]), "packed", data, anchored), "accepted")
+    let expired = issued("Batch Anchor", attesting, from: -10, to: -1)
+    let late: CborEntry[>..] = [algorithm(-7), signature(attesting.sign(signedData(data)).der), chain([.Bytes(value: expired.der)])]
+    assertEqual(heldTo(statement(["basic_full"], [expired]), "packed", data, late), "the attestation certificate is not of this time")
+}
+
+@test
+fn aFidoU2fAttestationsStatementIsFoundByItsCertificatesKey() {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    var data = attestedData(p256Key(credential))
+    for i in 37..<53 {
+        data[i] = 0
+    }
+
+    let root = authority("U2F Root")
+    let attesting = EcdsaPrivateKey<P256>.generate()
+    let leaf = issued("U2F Batch", attesting, by: root)
+    var u2f: U8[>..] = [0]
+    u2f.append(contentsOf: data[0..<32])
+    u2f.append(contentsOf: Sha256.hash(clientData("webauthn.create", [7])).bytes)
+    u2f.append(contentsOf: [9, 9])
+    u2f.append(contentsOf: credential.publicKey.bytes)
+    let entries: CborEntry[>..] = [signature(attesting.sign(u2f).der), chain([.Bytes(value: leaf.der)])]
+    let known = AuthenticatorMetadata([MetadataStatement(description: "U2F", attestationCertificateKeyIdentifiers: [AuthenticatorMetadata.keyIdentifier(of: leaf)], attestationTypes: ["basic_full"], attestationRoots: [root.certificate])])
+    assertEqual(heldTo(known, "fido-u2f", data, entries), "accepted")
+    assertEqual(heldTo(AuthenticatorMetadata(), "fido-u2f", data, entries), "no metadata statement names the authenticator")
+    // A U2F authenticator names no model.
+    let named = attestedData(p256Key(credential))
+    var signed: U8[>..] = [0]
+    signed.append(contentsOf: named[0..<32])
+    signed.append(contentsOf: Sha256.hash(clientData("webauthn.create", [7])).bytes)
+    signed.append(contentsOf: [9, 9])
+    signed.append(contentsOf: credential.publicKey.bytes)
+    assertEqual(heldTo(known, "fido-u2f", named, [signature(attesting.sign(signed).der), chain([.Bytes(value: leaf.der)])]), "a fido-u2f attestation of an AAGUID that is not zeros")
+}
+
+// ---- What the conformance tool sends besides ---------------------------------------------
+
+@test
+fn aCredentialOfRsaPssOfSha384OrSha512OrOfPkcs1OfSha1IsTaken() {
+    let rsa = RsaPrivateKey.generate(bits: 2048)
+    var party = site()
+    party.algorithms = [-38, -39, -65535]
+    for (cose, padding) in [(-38, RsaSignaturePadding.Pss(.Sha384)), (-39, .Pss(.Sha512)), (-65535, .Pkcs1(.Sha1))] {
+        let key = coseKey([(1, .integer(3)), (3, .integer(cose)), (-1, .Bytes(value: rsa.publicKey.modulus)), (-2, .Bytes(value: [1, 0, 1]))])
+        let data = attestedData(key)
+        let own: CborEntry[>..] = [algorithm(cose), signature(rsa.sign(signedData(data), padding: padding))]
+        let registration = PasskeyRegistration(clientDataJson: clientData("webauthn.create", [7]), attestationObject: attestationObject("packed", data, .Map(entries: own)))
+        expect(rejection { _ = try party.verifyRegistration(registration, challenge: [7], at: start) } == "accepted", "\(cose)")
+    }
+}
+
+@test(arguments: [
+    ("{\"status\":\"present\",\"id\":\"AA\"}", "accepted"),
+    ("{\"status\":\"supported\"}", "accepted"),
+    ("{\"status\":\"not-supported\"}", "accepted"),
+    ("{\"status\":\"absent\"}", "the client's data's token binding is not one"),
+    ("{}", "the client's data's token binding is not one"),
+    ("\"present\"", "the client's data's token binding is not one"),
+])
+fn whatTheClientSaysOfTokenBindingIsOneOfItsStates(_ binding: String, _ reason: String) {
+    let credential = EcdsaPrivateKey<P256>.generate()
+    let data = attestedData(p256Key(credential))
+    let json = "{\"type\":\"webauthn.create\",\"challenge\":\"Bw\",\"origin\":\"https://example.org\",\"tokenBinding\":\(binding)}".utf8Bytes()
+    let registration = PasskeyRegistration(clientDataJson: json, attestationObject: attestationObject("none", data))
+    assertEqual(rejection { _ = try site().verifyRegistration(registration, challenge: [7], at: start) }, reason)
+}
+
+@test
+fn anEmptyUserHandleIsNone() throws {
+    let json = "{\"id\":\"AQI\",\"rawId\":\"AQI\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"authenticatorData\":\"AA\",\"signature\":\"AQ\",\"userHandle\":\"\"}}"
+    expect(try PasskeyAssertion.parse(json: json).userHandle == none)
+    expect(try PasskeyAssertion.parse(json: json.replacing("\"userHandle\":\"\"", with: "\"userHandle\":null")).userHandle == none)
+}

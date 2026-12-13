@@ -1,0 +1,97 @@
+module SignInThrottleTests
+
+// SignInThrottle, MemorySignInThrottle and UserManager's sign-in of a
+// client (Sable.Security), tested with '@test'. Time is a TestClock's.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+@test
+fn aClientIsTurnedAwayAfterItsFailuresUntilTheWindowEnds() {
+    let throttle = MemorySignInThrottle(maximumFailures: 3, per: .minutes(10))
+    expect(throttle.maximumFailures == 3 && throttle.window == .minutes(10))
+    throttle.failed("a", at: start)
+    throttle.failed("a", at: start.adding(.minutes(1)))
+    assertEqual(throttle.retryAfter("a", at: start.adding(.minutes(2))), none)
+    throttle.failed("a", at: start.adding(.minutes(2)))
+    // The window is from the first failure.
+    assertEqual(throttle.retryAfter("a", at: start.adding(.minutes(2))), start.adding(.minutes(10)))
+    assertEqual(throttle.retryAfter("b", at: start.adding(.minutes(2))), none)
+    assertEqual(throttle.retryAfter("a", at: start.adding(.minutes(10))), none)
+    // After it, the count begins again.
+    throttle.failed("a", at: start.adding(.minutes(11)))
+    assertEqual(throttle.retryAfter("a", at: start.adding(.minutes(11))), none)
+    assertEqual(throttle.clientCount, 1)
+}
+
+@test
+fn clientsWhoseWindowsAreOverAreForgotten() {
+    let throttle = MemorySignInThrottle(maximumFailures: 1, per: .seconds(1))
+    for i in 0..<1024 {
+        throttle.failed("client \(i)", at: start)
+    }
+
+    assertEqual(throttle.clientCount, 1024)
+    throttle.failed("late", at: start.adding(.seconds(2)))
+    assertEqual(throttle.clientCount, 1)
+    expect(throttle.retryAfter("late", at: start.adding(.seconds(2))) != none)
+}
+
+fn manager(_ clock: TestClock<UtcDateTime>, _ throttle: MemorySignInThrottle) -> UserManager {
+    let options = IdentityOptions(lockout: .after(100, for: .minutes(5)), signInThrottle: throttle)
+    return UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 100), options: options, clock: clock)
+}
+
+@test
+async fn aClientThatGuessesAtManyAccountsIsThrottled() throws {
+    let clock = TestClock(at: start)
+    let throttle = MemorySignInThrottle(maximumFailures: 3, per: .minutes(15))
+    let users = manager(clock, throttle)
+    _ = try await users.create(userName: "ada", password: "correct horse")
+    _ = try await users.create(userName: "bob", password: "battery staple")
+    // A wrong password, a name of no one, each counted to the client.
+    assertEqual(try await users.signIn("ada", password: "guess", from: "203.0.113.9"), .Failed)
+    assertEqual(try await users.signIn("nobody", password: "guess", from: "203.0.113.9"), .Failed)
+    // Signing in to an account of its own does not reset it.
+    expect(try await users.signIn("bob", password: "battery staple", from: "203.0.113.9").succeeded)
+    assertEqual(try await users.signIn("bob", password: "guess", from: "203.0.113.9"), .Failed)
+    let until = start.adding(.minutes(15))
+    assertEqual(try await users.signIn("ada", password: "correct horse", from: "203.0.113.9"), .Throttled(until: until))
+    let ada = try await users.findByName("ada")!
+    assertEqual(try await users.signIn(ada, password: "correct horse", from: "203.0.113.9"), .Throttled(until: until))
+    // Another client, or none said, is not.
+    expect(try await users.signIn("ada", password: "correct horse", from: "198.51.100.7").succeeded)
+    expect(try await users.signIn("ada", password: "correct horse").succeeded)
+    // Nor a manager of no throttle.
+    let free = UserManager(store: users.store, hasher: .pbkdf2Sha256(iterations: 100), clock: clock)
+    expect(try await free.signIn("ada", password: "correct horse", from: "203.0.113.9").succeeded)
+    await clock.advance(by: .minutes(15))
+    expect(try await users.signIn("ada", password: "correct horse", from: "203.0.113.9").succeeded)
+}
+
+@test
+async fn aSecondFactorGuessedAtIsThrottled() throws {
+    let clock = TestClock(at: start)
+    let throttle = MemorySignInThrottle(maximumFailures: 2, per: .minutes(15))
+    let users = manager(clock, throttle)
+    let ada = try await users.create(userName: "ada", password: "correct horse")
+    let setup = try await users.setUpAuthenticator(ada, issuer: "Example")
+    let totp = try Totp(secret: setup.secret)
+    _ = try await users.enableTwoFactor(setup.user, code: totp.code(at: users.now))
+    guard case .RequiresTwoFactor(let challenge) = try await users.signIn("ada", password: "correct horse", from: "a") else {
+        fail("no second factor asked for")
+        return
+    }
+
+    assertEqual(try await users.signIn(challenge: challenge, code: "000000", from: "a"), .Failed)
+    assertEqual(try await users.signIn(challenge: "not one", code: "000000", from: "a"), .Failed)
+    // A code of the next step: that of enrolling is taken.
+    await clock.advance(by: .seconds(30))
+    assertEqual(try await users.signIn(challenge: challenge, code: totp.code(at: users.now), from: "a"), .Throttled(until: start.adding(.minutes(15))))
+    expect(try await users.signIn(challenge: challenge, code: totp.code(at: users.now), from: "b").succeeded)
+}

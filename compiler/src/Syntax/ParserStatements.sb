@@ -201,6 +201,10 @@ extension Parser {
                     return parseLocalDeclaration(attributes, asyncKeyword, none)
                 }
 
+                if let declared = localDeclarationAfterModifiers() {
+                    return parseModifiedLocalDeclaration(attributes, declared)
+                }
+
                 return DeclarationStatementSyntax.make(declaration: parseMemberDeclaration(attributes))
             }
             default => { }
@@ -210,6 +214,11 @@ extension Parser {
         if kind == .AsyncKeyword && (peekKind(1) == .LetKeyword || peekKind(1) == .VarKeyword) {
             let asyncKeyword = eatToken()
             return parseLocalDeclaration(.list([]), asyncKeyword, none)
+        }
+
+        // 'final class C', 'unsafe fn f()': a local declaration's modifiers.
+        if let declared = localDeclarationAfterModifiers() {
+            return parseModifiedLocalDeclaration(.list([]), declared)
         }
 
         // 'unsafe fn' in a body: a local function the caller must vouch for.
@@ -246,6 +255,101 @@ extension Parser {
 
         let expression = parseExpression()
         return ExpressionStatementSyntax.make(expression: expression, semicolonToken: tryEatToken(.SemicolonToken))
+    }
+
+    /// The keyword of the declaration a run of modifiers in a body leads to
+    /// ('final class', 'unsafe fn', 'public struct', 'weak var'), or none
+    /// where it leads to none. 'open' and 'convenience' are names too, and
+    /// end a statement at a line break as a name does: a run with one that
+    /// ends its line is an expression ('open(path)' above 'class C').
+    fn localDeclarationAfterModifiers() -> SableKind? {
+        var offset = 0
+        var soft = false
+        while true {
+            let kind = peekKind(offset)
+            if !Parser.isModifier(kind) && kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
+                break
+            }
+
+            soft = soft || SyntaxFacts.isSoftKeyword(kind)
+            // 'private(set)', as parseModifiers reads it.
+            if peekKind(offset + 1) == .OpenParenToken && peekKind(offset + 3) == .CloseParenToken {
+                offset += 3
+            }
+
+            // A soft keyword's line break ends the statement (the lexer's
+            // mark); once one is in the run, so does any later in it.
+            if soft && peek(offset).terminatesStatement {
+                return none
+            }
+
+            offset += 1
+        }
+
+        if offset == 0 {
+            return none
+        }
+
+        let declared = peekKind(offset)
+        return match declared {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => declared
+            case .AliasKeyword, .TypealiasKeyword, .ConstKeyword, .LetKeyword, .VarKeyword                                                  => declared
+            default                                                                                                                         => none
+        }
+    }
+
+    /// A local declaration with modifiers, which localDeclarationAfterModifiers
+    /// found lead to 'declared'. One that does not apply in a body (an access
+    /// level, 'static', what marks a member) is reported with a fix that
+    /// removes it, and skipped: the declaration is read without it. A local
+    /// 'let' or 'var' takes none but 'async' right before it.
+    fn parseModifiedLocalDeclaration(_ attributes: GreenNode, _ declared: SableKind) -> GreenNode {
+        let variable = declared == .LetKeyword || declared == .VarKeyword
+        var modifiers: GreenNode[>..] = []
+        var asyncKeyword: GreenNode? = none
+        while !at(declared) && !at(.EndOfFile) {
+            let kind = currentKind
+            if variable && kind == .AsyncKeyword && peekKind(1) == declared {
+                asyncKeyword = eatToken()
+                continue
+            }
+
+            let written = peekKind(1) == .OpenParenToken && peekKind(3) == .CloseParenToken ? 4 : 1
+            if let why = Parser.localModifierRefusal(kind, variable) {
+                let span = currentSpan
+                for _ in 0..<written {
+                    skipCurrentToken()
+                }
+
+                var diagnostic = SableDiagnostic.error(.ERR_ModifierOnLocalDeclaration, span, why)
+                diagnostic.fixes = [DiagnosticFix("Remove '\(kind.text ?? "\(kind)")'", [TextChange(TextSpan(start: span.start, length: tokenPosition - span.start), "")])]
+                diagnostics.add(diagnostic)
+                continue
+            }
+
+            for _ in 0..<written {
+                modifiers.append(eatToken())
+            }
+        }
+
+        if variable {
+            return parseLocalDeclaration(attributes, asyncKeyword, none)
+        }
+
+        return DeclarationStatementSyntax.make(declaration: parseDeclaration(attributes, .list(modifiers)))
+    }
+
+    /// Why a modifier does not apply to a local declaration, or none where it
+    /// does: 'final class', 'unsafe fn' and 'async fn' in a body.
+    static fn localModifierRefusal(_ kind: SableKind, _ variable: Bool) -> String? {
+        let word = kind.text ?? "\(kind)"
+        return match kind {
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword, .OpenKeyword                                    => "'\(word)' does not apply to a local declaration: one in a body is seen only there, so it has no access level"
+            case .StaticKeyword                                                                                                      => "'static' does not apply to a local declaration: it belongs to no type"
+            case .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword, .MutatingKeyword, .NonmutatingKeyword, .NonisolatedKeyword => "'\(word)' does not apply to a local declaration: it marks a member of a type"
+            case .LazyKeyword, .WeakKeyword, .UnownedKeyword                                                                         => "'\(word)' does not apply to a local declaration: it marks a stored property of a type"
+            default                                                                                                                  => variable ? "'\(word)' does not apply to a local variable" : none
+        }
     }
 
     /// Whether an expression statement can begin here.
@@ -784,7 +888,11 @@ extension Parser {
 
     fn parseMemberDeclaration(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        let modifiers = parseModifiers()
+        return parseDeclaration(attributes, parseModifiers())
+    }
+
+    /// A declaration whose attributes and modifiers are read.
+    fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
         match currentKind {
             case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
             case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
@@ -970,11 +1078,11 @@ extension Parser {
 
         // 'from source: T' has an external label; it may be a keyword.
         var label: GreenNode? = none
-        if (currentKind == .IdentifierToken || currentKind == .UnderscoreToken || current.isKeywordToken) && (peekKind(1) == .IdentifierToken || (Parser.isSoftKeyword(peekKind(1)) && peekKind(2) == .ColonToken)) {
+        if (currentKind == .IdentifierToken || currentKind == .UnderscoreToken || current.isKeywordToken) && (peekKind(1) == .IdentifierToken || (SyntaxFacts.isSoftKeyword(peekKind(1)) && peekKind(2) == .ColonToken)) {
             label = eatToken()
         }
 
-        let identifier = at(.UnderscoreToken) || Parser.isSoftKeyword(currentKind) ? eatToken() : eatIdentifier()
+        let identifier = at(.UnderscoreToken) || SyntaxFacts.isSoftKeyword(currentKind) ? eatToken() : eatIdentifier()
         let colon = eatToken(.ColonToken)
 
         // 'h: borrowing FileHandle' is not Sable either.
@@ -1211,8 +1319,8 @@ extension Parser {
     /// A union body holds cases first, then ordinary members.
     fn parseUnionMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if at(.IdentifierToken) {
-            let identifier = eatToken()
+        if at(.IdentifierToken) || atSoftKeywordCase() || atKeywordCase() {
+            let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
             var payload: GreenNode? = none
             if at(.OpenParenToken) {
                 let openToken = eatToken()
@@ -1226,6 +1334,33 @@ extension Parser {
         }
 
         return parseMemberDeclaration(attributes)
+    }
+
+    /// Whether a soft keyword here names an enum's or a union's case ('open',
+    /// 'any(Int)') rather than beginning a member ('open fn', 'comptime {'):
+    /// what follows a case's name follows it, or its line ends.
+    fn atSoftKeywordCase() -> Bool {
+        if !SyntaxFacts.isSoftKeyword(currentKind) {
+            return false
+        }
+
+        return match peekKind(1) {
+            case .CommaToken, .EqualsToken, .CloseBraceToken, .SemicolonToken => true
+            // 'open(set) var' is a modifier with its argument.
+            case .OpenParenToken => !(peekKind(2) == .SetKeyword && peekKind(3) == .CloseParenToken)
+            default              => peek(0).terminatesStatement
+        }
+    }
+
+    /// Whether a reserved keyword here is written as a case's name, as no
+    /// member's beginning is: 'default,' or 'default' closing the body.
+    fn atKeywordCase() -> Bool {
+        if !current.isKeywordToken || SyntaxFacts.isSoftKeyword(currentKind) {
+            return false
+        }
+
+        let next = peekKind(1)
+        return next == .CommaToken || next == .EqualsToken || next == .CloseBraceToken
     }
 
     fn parseUnionCaseField() -> GreenNode {
@@ -1260,11 +1395,11 @@ extension Parser {
 
     fn parseEnumMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if !at(.IdentifierToken) {
+        if !at(.IdentifierToken) && !atSoftKeywordCase() && !atKeywordCase() {
             return parseMemberDeclaration(attributes)
         }
 
-        let identifier = eatToken()
+        let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
         let equals = tryEatToken(.EqualsToken)
         let value = equals == none ? none : parseExpression()
         let comma = tryEatToken(.CommaToken)

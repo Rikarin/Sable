@@ -1,0 +1,503 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Net.Http
+import Sable.Security
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+// Authentication: ASP.NET Core's `AddAuthentication` and `UseAuthentication`.
+// A scheme reads who is calling from the request (a bearer token, a
+// cookie, a client certificate), says how to ask for it (a challenge: 401,
+// or a redirect to a sign-in page) and how to refuse one who has it (403);
+// a scheme that keeps the caller between requests signs in and out. The
+// middleware authenticates each request by the default scheme and sets the
+// principal on its context, and binds it as `Principal.current` for what
+// follows. Policies, and who decides them, are Sable.Security's.
+
+/// What a sign-in, a challenge or an authentication carries besides the
+/// principal: where to go after, whether the cookie outlives the
+/// browser's session, when it was issued and until when it holds, and
+/// anything else by name. ASP.NET Core's `AuthenticationProperties`.
+///
+/// ```sable
+/// var properties = AuthenticationProperties(redirectUri: "/orders")
+/// properties.isPersistent = true
+/// properties.items["tenant"] = "acme"
+/// assert(properties.redirectUri == "/orders" && properties.items["tenant"] == "acme")
+/// ```
+@derive(Equatable, Debug)
+public struct AuthenticationProperties: Sendable {
+    /// Where the user goes once the sign-in, or a challenge's round trip,
+    /// is done: a local path alone is followed (`TypedResults.isLocalUrl`).
+    public var redirectUri: String? = none
+
+    /// Whether what keeps the sign-in (a cookie) outlives the browser's
+    /// session.
+    public var isPersistent: Bool = false
+
+    /// When it was issued.
+    public var issuedAt: UtcDateTime? = none
+
+    /// Until when it holds.
+    public var expiresAt: UtcDateTime? = none
+
+    /// Anything else, by name.
+    public var items: [String: String] = [:]
+
+    public init(redirectUri: String? = none) {
+        self.redirectUri = redirectUri
+    }
+}
+
+/// What a scheme found of a request: nothing of its own (no token, no
+/// cookie), a principal, or credentials that are not good and why.
+/// ASP.NET Core's `AuthenticateResult`.
+///
+/// ```sable
+/// let result = AuthenticateResult.Success(principal: .authenticated("ada"), properties: AuthenticationProperties())
+/// assert(result.principal?.name == "ada" && result.failure == none)
+/// assert(AuthenticateResult.Failure(reason: "expired").failure == "expired")
+/// ```
+@derive(Equatable, Debug)
+public union AuthenticateResult: Sendable {
+    /// The request has nothing for the scheme.
+    NoResult
+
+    /// The request is of the principal.
+    Success(principal: Principal, properties: AuthenticationProperties)
+
+    /// The request has credentials for the scheme that are not good.
+    Failure(reason: String)
+
+    /// The principal, of a success.
+    public var principal: Principal? => match self {
+        case .Success(let principal, _) => principal
+        default                         => none
+    }
+
+    /// Why it failed, of a failure.
+    public var failure: String? => match self {
+        case .Failure(let reason) => reason
+        default                   => none
+    }
+}
+
+/// Why authentication could not do what was asked.
+@derive(Equatable, Debug)
+public union AuthenticationError: Error {
+    /// No scheme of the name is registered, or none at all.
+    UnknownScheme(name: String)
+
+    /// The scheme does not do it: a bearer scheme does not sign in.
+    NotSupported(scheme: String, operation: String)
+
+    /// The sign-in could not be kept: why.
+    SignInFailed(reason: String)
+
+    public fn description() -> String {
+        return match self {
+            case .UnknownScheme(let name)                 => "no authentication scheme '\(name)' is registered"
+            case .NotSupported(let scheme, let operation) => "the authentication scheme '\(scheme)' does not \(operation)"
+            case .SignInFailed(let reason)                => "the sign-in failed: \(reason)"
+        }
+    }
+}
+
+/// A way of telling who is calling: ASP.NET Core's authentication handler
+/// (`IAuthenticationHandler`, `IAuthenticationSignInHandler`,
+/// `IAuthenticationRequestHandler` in one). A scheme authenticates a
+/// request, answers one that must authenticate (a challenge) and one that
+/// may not have what it asked (forbid); a scheme that keeps a sign-in
+/// between requests (a cookie) signs in and out; one that is a round trip
+/// to somewhere else (OpenID Connect) answers its own callback in
+/// `handleRequest`. What it does not do, the defaults do: 403 to forbid,
+/// `NotSupported` to sign in or out, no request of its own.
+///
+/// ```sable
+/// // A scheme of an API key in a field, for a test.
+/// @immutable
+/// final class ApiKeyScheme: AuthenticationScheme {
+///     var name: String => "ApiKey"
+///
+///     async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+///         guard let key = context.header("X-Api-Key") else {
+///             return .NoResult
+///         }
+///
+///         if key != "secret" {
+///             return .Failure(reason: "the key is not known")
+///         }
+///
+///         return .Success(principal: .authenticated("robot", scheme: name), properties: AuthenticationProperties())
+///     }
+///
+///     async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+///         return HttpResponse(.unauthorized)
+///     }
+/// }
+///
+/// let app = WebApplication()
+/// app.use(AuthenticationMiddleware(Authentication([ApiKeyScheme()])))
+/// app.get("/me") { (principal: Principal) in principal.name ?? "nobody" }
+/// let response = await app.handle(HttpServerRequest(.get, "/me", headers: HttpHeaders([HttpField("X-Api-Key", "secret")])))
+/// assert(try! await response.body.text() == "robot")
+/// ```
+public protocol AuthenticationScheme: Sendable {
+    /// Its name: the scheme of the identities it authenticates
+    /// (`Identity.scheme`), what `Policy.scheme` and the context's methods
+    /// name it by.
+    var name: String { get }
+
+    /// Who the request is of, as the scheme reads it.
+    async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult
+
+    /// The response to a request that must authenticate and has not: 401,
+    /// or a redirect to where it can.
+    async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse
+
+    /// The response to a request whose principal may not have what it
+    /// asked: 403 unless the scheme says otherwise.
+    async fn forbid(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse
+
+    /// The principal kept for the requests that follow (a cookie set on
+    /// the response): `NotSupported` unless the scheme keeps one.
+    async fn signIn(_ principal: Principal, _ context: RequestContext, _ properties: AuthenticationProperties) throws
+
+    /// What `signIn` kept forgotten: `NotSupported` unless the scheme keeps
+    /// one.
+    async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws
+
+    /// The response to a request that is the scheme's own (a provider's
+    /// callback), before anything else answers it; none for any other.
+    async fn handleRequest(_ context: RequestContext) throws -> HttpResponse?
+}
+
+extension AuthenticationScheme {
+    public async fn forbid(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        return try ProblemDetails.of(.forbidden).response(in: context)
+    }
+
+    public async fn signIn(_ principal: Principal, _ context: RequestContext, _ properties: AuthenticationProperties) throws {
+        throw AuthenticationError.NotSupported(scheme: name, operation: "sign in")
+    }
+
+    public async fn signOut(_ context: RequestContext, _ properties: AuthenticationProperties) throws {
+        throw AuthenticationError.NotSupported(scheme: name, operation: "sign out")
+    }
+
+    public async fn handleRequest(_ context: RequestContext) throws -> HttpResponse? {
+        return none
+    }
+}
+
+/// The application's authentication schemes, and which of them is asked
+/// when none is named: ASP.NET Core's `AuthenticationOptions` with its
+/// `IAuthenticationService`. The default scheme is the first unless one is
+/// named; the challenge's and the forbidding's are the default's unless
+/// named (a cookie default, challenged by OpenID Connect). A
+/// transformation, if given, runs on every principal a scheme
+/// authenticates, before anything authorizes it.
+///
+/// ```sable
+/// let schemes = Authentication([CookieScheme(), CertificateScheme()], challengeScheme: "Certificate")
+/// assert(schemes.defaultScheme == "Cookies" && schemes.challengeScheme == "Certificate" && schemes.forbidScheme == "Certificate")
+/// assert(schemes.scheme(named: "Certificate") != none && schemes.scheme(named: "Bearer") == none)
+/// ```
+@immutable
+public final class Authentication: Sendable {
+    /// The schemes, by the order they were given.
+    public let schemes: (any AuthenticationScheme)[>..]
+
+    /// The scheme of `authenticate`, `signIn` and `signOut` where none is
+    /// named.
+    public let defaultScheme: String?
+
+    /// The scheme of `challenge` where none is named.
+    public let challengeScheme: String?
+
+    /// The scheme of `forbid` where none is named.
+    public let forbidScheme: String?
+
+    /// What each principal a scheme authenticates goes through.
+    public let transformation: (any ClaimsTransformation)?
+
+    /// The schemes, the defaults the first's unless named. Two of one name
+    /// are a programming error.
+    public init(
+        _ schemes: (any AuthenticationScheme)[>..], defaultScheme: String? = none, challengeScheme: String? = none, forbidScheme: String? = none,
+        transformation: (any ClaimsTransformation)? = none
+    ) {
+        var names: String[>..] = []
+        for scheme in schemes {
+            precondition(!names.contains(scheme.name), "two authentication schemes are named '\(scheme.name)'")
+            names.append(scheme.name)
+        }
+
+        self.schemes = schemes
+        let fallback = defaultScheme ?? (schemes.isEmpty ? none : schemes[0].name)
+        self.defaultScheme = fallback
+        self.challengeScheme = challengeScheme ?? fallback
+        self.forbidScheme = forbidScheme ?? challengeScheme ?? fallback
+        self.transformation = transformation
+    }
+
+    /// The scheme of the name.
+    public fn scheme(named name: String) -> (any AuthenticationScheme)? {
+        for scheme in schemes {
+            if scheme.name == name {
+                return scheme
+            }
+        }
+
+        return none
+    }
+
+    fn resolve(_ name: String?, _ fallback: String?) throws(AuthenticationError) -> any AuthenticationScheme {
+        guard let wanted = name ?? fallback else {
+            throw .UnknownScheme(name: "")
+        }
+
+        guard let found = scheme(named: wanted) else {
+            throw .UnknownScheme(name: wanted)
+        }
+
+        return found
+    }
+
+    static fn cacheKey(_ name: String) -> String {
+        return "Sable.Web.Authenticated:" + name
+    }
+
+    /// Who the request is of by the scheme (the default if none is named),
+    /// its principal transformed: once a request, what a scheme found
+    /// given again to whatever asks after.
+    public fn authenticate(_ context: RequestContext, scheme name: String? = none) async throws -> AuthenticateResult {
+        let scheme = try resolve(name, defaultScheme)
+        let key = Authentication.cacheKey(scheme.name)
+        if let found = context.item(key, as: AuthenticateResult.self) {
+            return found
+        }
+
+        var result = try await scheme.authenticate(context)
+        if case .Success(let principal, let properties) = result {
+            if let transforming = transformation {
+                result = .Success(principal: try await transforming.transform(principal), properties: properties)
+            }
+        }
+
+        context.setItem(key, result)
+        return result
+    }
+
+    /// The scheme's challenge (the challenge scheme's if none is named).
+    public fn challenge(_ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse {
+        return try await resolve(name, challengeScheme).challenge(context, properties)
+    }
+
+    /// The scheme's refusal (the forbid scheme's if none is named).
+    public fn forbid(_ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse {
+        return try await resolve(name, forbidScheme).forbid(context, properties)
+    }
+
+    /// The principal signed in by the scheme (the default if none is
+    /// named), and the context's principal from now on.
+    public fn signIn(_ principal: Principal, _ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
+        let scheme = try resolve(name, defaultScheme)
+        try await scheme.signIn(principal, context, properties)
+        context.items[Authentication.cacheKey(scheme.name)] = none
+        context.principal = principal
+    }
+
+    /// The scheme's sign-in forgotten (the default's if none is named), and
+    /// the context's principal anonymous from now on.
+    public fn signOut(_ context: RequestContext, scheme name: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
+        let scheme = try resolve(name, defaultScheme)
+        try await scheme.signOut(context, properties)
+        context.items[Authentication.cacheKey(scheme.name)] = none
+        context.principal = Principal()
+    }
+}
+
+/// The middleware that authenticates each request: it lets each scheme
+/// answer a request of its own first (a provider's callback), then
+/// authenticates by the default scheme, sets the principal on the context
+/// (`context.principal`, anonymous where there is none, and where the
+/// credentials are not good) and binds it as `Principal.current` for the
+/// middleware and the endpoint after it. It refuses nothing: that is the
+/// authorization's (`AuthorizationMiddleware`), which comes after it.
+/// ASP.NET Core's `UseAuthentication`.
+///
+/// ```sable
+/// let app = WebApplication()
+/// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+/// app.get("/who") { () in Principal.current.isAuthenticated ? "someone" : "anonymous" }
+/// assert(try! await (await app.handle(HttpServerRequest(.get, "/who"))).body.text() == "anonymous")
+/// ```
+@immutable
+public final class AuthenticationMiddleware: Middleware {
+    public let authentication: Authentication
+
+    public init(_ authentication: Authentication) {
+        self.authentication = authentication
+    }
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        context.setItem(AuthenticationMiddleware.itemKey, authentication)
+        for scheme in authentication.schemes {
+            if let answered = try await scheme.handleRequest(context) {
+                return answered
+            }
+        }
+
+        if authentication.defaultScheme != none {
+            if let principal = (try await authentication.authenticate(context)).principal {
+                context.principal = principal
+            }
+        }
+
+        let principal = context.principal
+        return try await principal.with { try await next.run(context) }
+    }
+
+    static var itemKey: String => "Sable.Web.Authentication"
+}
+
+extension RequestContext {
+    /// Who the request is of: what authentication found, or a principal of
+    /// no identity (anonymous) where it found nothing or authentication
+    /// did not run.
+    public var principal: Principal {
+        get {
+            return item("Sable.Web.Principal", as: Principal.self) ?? Principal()
+        }
+        set {
+            setItem("Sable.Web.Principal", newValue)
+        }
+    }
+
+    /// The application's authentication, once its middleware ran.
+    public var authentication: Authentication? => item(AuthenticationMiddleware.itemKey, as: Authentication.self)
+
+    fn requireAuthentication() throws(AuthenticationError) -> Authentication {
+        guard let found = authentication else {
+            throw .UnknownScheme(name: "")
+        }
+
+        return found
+    }
+
+    /// Who the request is of by the scheme (the default if none is named).
+    public fn authenticate(scheme: String? = none) async throws -> AuthenticateResult {
+        return try await requireAuthentication().authenticate(self, scheme: scheme)
+    }
+
+    /// The scheme's challenge: 401 where no authentication runs.
+    ///
+    /// ```sable
+    /// let context = RequestContext(HttpServerRequest(.get, "/"))
+    /// assert((try! await context.challenge()).status == .unauthorized)
+    /// assert((try! await context.forbid()).status == .forbidden)
+    /// ```
+    public fn challenge(scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse {
+        guard let found = authentication else {
+            return try ProblemDetails.of(.unauthorized).response(in: self)
+        }
+
+        return try await found.challenge(self, scheme: scheme, properties: properties)
+    }
+
+    /// The scheme's refusal: 403 where no authentication runs.
+    public fn forbid(scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws -> HttpResponse {
+        guard let found = authentication else {
+            return try ProblemDetails.of(.forbidden).response(in: self)
+        }
+
+        return try await found.forbid(self, scheme: scheme, properties: properties)
+    }
+
+    /// The principal signed in by the scheme (the default if none is
+    /// named).
+    public fn signIn(_ principal: Principal, scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
+        try await requireAuthentication().signIn(principal, self, scheme: scheme, properties: properties)
+    }
+
+    /// The scheme's sign-in forgotten (the default's if none is named).
+    public fn signOut(scheme: String? = none, properties: AuthenticationProperties = AuthenticationProperties()) async throws {
+        try await requireAuthentication().signOut(self, scheme: scheme, properties: properties)
+    }
+
+    /// The request's path and query: where a challenge comes back to.
+    var pathAndQuery: String => request.query.isEmpty ? request.path : request.path + "?" + request.query
+}
+
+extension Principal: FromRequest {
+    /// The request's principal (`context.principal`).
+    public static fn extract(from context: RequestContext) async throws -> Principal {
+        return context.principal
+    }
+}
+
+extension TypedResults {
+    /// Whether the URL is a path of this site, so that a redirect to it
+    /// cannot send the user elsewhere (an open redirect): it begins with a
+    /// single '/', has no '\' (which browsers read as '/'), and no control
+    /// character. ASP.NET Core's `IsLocalUrl`.
+    ///
+    /// ```sable
+    /// assert(TypedResults.isLocalUrl("/orders?page=2") && TypedResults.isLocalUrl("/"))
+    /// assert(!TypedResults.isLocalUrl("//evil.example") && !TypedResults.isLocalUrl("/\\evil.example"))
+    /// assert(!TypedResults.isLocalUrl("https://evil.example/") && !TypedResults.isLocalUrl("") && !TypedResults.isLocalUrl("orders"))
+    /// ```
+    public static fn isLocalUrl(_ url: String) -> Bool {
+        let bytes = url.utf8Bytes()
+        if bytes.isEmpty || bytes[0] != 0x2F {
+            return false
+        }
+
+        if bytes.count > 1 && bytes[1] == 0x2F {
+            return false
+        }
+
+        for byte in bytes {
+            if byte < 0x20 || byte == 0x7F || byte == 0x5C {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// 302 to the URL if it is a path of this site, else to the fallback:
+    /// how a sign-in sends the user back to the `returnUrl` it was given.
+    ///
+    /// ```sable
+    /// assert(TypedResults.localRedirect("/orders").headers["Location"] == "/orders")
+    /// assert(TypedResults.localRedirect("https://evil.example/").headers["Location"] == "/")
+    /// ```
+    public static fn localRedirect(_ url: String, fallback: String = "/") -> HttpResponse {
+        return redirect(isLocalUrl(url) ? url : fallback)
+    }
+}
+
+/// A clock of UTC time, of any kind, as the schemes keep it: what a token's
+/// or a cookie's lifetime is measured by.
+@immutable
+final class AuthClock: Clock {
+    let reading: () -> UtcDateTime
+    let sleeper: async (UtcDateTime) throws(CancellationError) -> ()
+
+    init<C: Clock>(_ clock: C) where C.Instant == UtcDateTime {
+        reading = { clock.now() }
+        sleeper = { deadline in try await clock.sleep(until: deadline) }
+    }
+
+    fn now() -> UtcDateTime {
+        return reading()
+    }
+
+    fn sleep(until deadline: UtcDateTime) async throws(CancellationError) {
+        try await sleeper(deadline)
+    }
+}

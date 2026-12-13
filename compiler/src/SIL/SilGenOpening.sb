@@ -111,8 +111,9 @@ extension SilGen {
     /// What a call that opens a Type as a type conforming to the protocol
     /// needs of each type of the program that conforms: its witness table,
     /// with its generic entries, which the registry finds; its boxer, for a
-    /// result erased to an existential; its describer, for a callee that
-    /// writes a value out.
+    /// result erased to an existential, and its describer with it
+    /// (describesBoxedOpened);
+    /// its describer, for a callee that writes a value out.
     fn openedProtocol(_ given: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool, _ at: SyntaxNode) {
         let protocolType = given.originalDefinition
         if !openedProtocols.insert(OpenedProtocolKey(protocolType, boxes, describes)) {
@@ -128,14 +129,125 @@ extension SilGen {
                 continue
             }
 
-            if describes {
+            if boxes {
+                describesBoxedOpened(conformer, value, at)
+                boxer(metadataType(conformer, value))
+            } else if describes {
                 describer(conformer, metadataType(conformer, value), at)
             }
+        }
+    }
 
-            if boxes {
-                boxer(metadataType(conformer, value))
+    /// A type an opened call may box a value of, where the type is not
+    /// known, has its describer with its boxer (#918): the box may be
+    /// written out wherever it goes, by the describer the runtime finds by
+    /// the metadata it holds. Its debug describer is made once this unit
+    /// writes a box out with '?' (describable); in a unit, at once, as
+    /// another unit may.
+    fn describesBoxedOpened(_ type: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        describer(type, metadataType(type, value), at, debug: silModule.unit != none)
+        describable(type, value, at)
+    }
+
+    /// What a call that opens a Type, or a cast to an existential, needs of
+    /// the types declared in this unit's bodies (#914): only this unit binds
+    /// those bodies, so no other unit knows the types, and an opened call
+    /// or a cast there makes nothing for them (openedProtocol, castTarget)
+    /// — it finds in the registry only what this unit made. So each local
+    /// type of a unit's own files that conforms to a protocol declared
+    /// outside a body, which another unit can name, has its table for it,
+    /// with their generic entries, and its describer and boxer, as a
+    /// top-level type has in the unit that opens or casts. A program
+    /// lowered whole needs none: there its opened calls and casts see every
+    /// local type (conformingTypes). Each type is visited once, those bound
+    /// on the way too.
+    fn exportLocalConformances() {
+        guard let owner = unit else {
+            return
+        }
+
+        while exportedLocalTypes < compilation.localTypes.count {
+            let declared = compilation.localTypes[exportedLocalTypes]
+            exportedLocalTypes += 1
+            guard let type = declared as? NamedTypeSymbol, !type.declarations.isEmpty, let tree = compilation.treeOf(type.declarations[0]), owner.owns(tree) else {
+                continue
+            }
+
+            exportConformances(type, type.declarations[0])
+            lowerReached()
+        }
+    }
+
+    /// A local type's tables for the protocols it conforms to that another
+    /// unit can name, its describer and boxer; then those of the types
+    /// declared in it.
+    fn exportConformances(_ type: NamedTypeSymbol, _ at: SyntaxNode) {
+        for member in type.members {
+            if let nested = member as? NamedTypeSymbol, !nested.declarations.isEmpty {
+                exportConformances(nested, nested.declarations[0])
             }
         }
+
+        let kind = type.typeKind
+        guard type.typeParameters.isEmpty, kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union, let value = lower(type),
+            !SilType.mentionsOpaque(value) else {
+            return
+        }
+
+        var exported = false
+        for supertype in Conversions.supertypes(type) {
+            guard let protocolType = supertype as? NamedTypeSymbol, protocolType.typeKind == .Protocol, SilGen.isTabledProtocol(protocolType.originalDefinition),
+                !SilGen.isMarker(protocolType), !SilGen.declaredInBody(protocolType.originalDefinition) else {
+                continue
+            }
+
+            if genericTable(type, protocolType.originalDefinition, at, describe: true) {
+                exported = true
+                associatedTables(type, protocolType.originalDefinition, at)
+            }
+        }
+
+        if exported {
+            describesBoxedOpened(type, value, at)
+            boxer(metadataType(type, value))
+        }
+    }
+
+    /// The tables of what a local type binds a protocol's associated types
+    /// to, for the protocols each must conform to: code compiled once in
+    /// another unit finds them in the registry, as genericTable makes them
+    /// where a unit opens a Type itself.
+    fn associatedTables(_ type: NamedTypeSymbol, _ protocolType: NamedTypeSymbol, _ at: SyntaxNode) {
+        for each in SilGen.protocolClosure([protocolType]) {
+            for associated in each.associatedTypes {
+                guard let bound = associatedBinding(type, associated), bound is NamedTypeSymbol || bound is ArrayTypeSymbol || bound is OptionalTypeSymbol else {
+                    continue
+                }
+
+                for constraint in associated.constraints {
+                    for part in CompositionTypeSymbol.partsOf(constraint) {
+                        if let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, SilGen.isTabledProtocol(named), Conversions.satisfies(bound, named) {
+                            _ = genericTable(bound, named.originalDefinition, at, describe: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a symbol is declared in a function's body, or in a type
+    /// that is: no other unit can name it.
+    static fn declaredInBody(_ symbol: Symbol) -> Bool {
+        var at = symbol.containingSymbol
+        while let container = at {
+            if container is FunctionSymbol {
+                return true
+            }
+
+            at = container.containingSymbol
+        }
+
+        return false
     }
 
     /// Boxes a value of a type code knows only by its metadata as an

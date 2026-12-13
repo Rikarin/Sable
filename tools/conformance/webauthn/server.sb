@@ -1,0 +1,830 @@
+module Conformance.WebAuthn
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Net.Tls
+import Sable.Security
+import Sable.Serialize
+import Sable.Serialize.Asn1
+import Sable.Text
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// The server the FIDO Alliance's conformance tool tests: the API of "FIDO2:
+// Server Requirements and Transport Binding Profile" §7 (POST
+// /attestation/options, /attestation/result, /assertion/options and
+// /assertion/result, each answered with a ServerResponse), over
+// Sable.Security's UserManager and RelyingParty, its users in memory. It
+// serves until it is ended; README.md says how the tool is pointed at it.
+//
+//     sable run tools/conformance/webauthn/server.sb -- --origin http://localhost:3000 \
+//         --metadata path/to/metadata --mds <url> … --mds-root MDS3ROOT.crt
+//
+// ServerTests.sb, beside it, plays the tool's part over loopback:
+//
+//     sable test tools/conformance/webauthn
+
+// ---- What a request is answered with ---------------------------------------
+
+/// A reply: its HTTP status and its JSON, a ServerResponse.
+@derive(Equatable, Debug)
+struct Reply: Sendable {
+    let status: Int
+    let json: String
+}
+
+/// Why a request failed: the ServerResponse's errorMessage.
+@derive(Equatable, Debug)
+struct Failure: Error {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    fn description() -> String => message
+}
+
+/// A ceremony an options request began, until its result comes, or it
+/// is refused: its challenge is taken once.
+struct Ceremony: Sendable {
+    let registration: Bool
+    let challenge: U8[>..]
+    let userId: String
+    let userVerification: UserVerification
+}
+
+// ---- The server ---------------------------------------------------------------
+
+/// The four endpoints, over one store of users. A ceremony's user
+/// verification is what its options request asked for: a UserManager of
+/// each, sharing the store and the key their challenges are made with.
+@immutable
+final class FidoServer: Sendable {
+    /// The relying party, as configured: its user verification each
+    /// ceremony's own.
+    let site: RelyingParty
+
+    let verifying: UserManager
+    let preferring: UserManager
+    let discouraging: UserManager
+
+    /// The ceremonies begun and not yet ended.
+    let pending: Mutex<Ceremony[>..]>
+
+    init<C: Clock>(site: RelyingParty, clock: C) where C.Instant == UtcDateTime {
+        self.site = site
+        let store = MemoryUserStore()
+        let key = SymmetricKey.random(byteCount: 32)
+        verifying = FidoServer.manager(site, .Required, store, key, clock)
+        preferring = FidoServer.manager(site, .Preferred, store, key, clock)
+        discouraging = FidoServer.manager(site, .Discouraged, store, key, clock)
+        pending = Mutex([])
+    }
+
+    static fn manager<C: Clock>(_ site: RelyingParty, _ verification: UserVerification, _ store: MemoryUserStore, _ key: SymmetricKey, _ clock: C) -> UserManager where C.Instant == UtcDateTime {
+        var party = site
+        party.userVerification = verification
+        // Any user name the tool sends; no lockout, as a test fails on purpose.
+        let options = IdentityOptions(lockout: .disabled, userNameCharacters: none, relyingParty: party)
+        return UserManager(store: store, options: options, tokenKey: key, clock: clock)
+    }
+
+    fn users(_ verification: UserVerification) -> UserManager {
+        return match verification {
+            case .Required    => verifying
+            case .Preferred   => preferring
+            case .Discouraged => discouraging
+        }
+    }
+
+    /// The reply to a POST of the body to the path.
+    async fn handle(_ path: String, _ body: String) -> Reply {
+        do {
+            let request = try requestObject(body)
+            if path == "/attestation/options" {
+                return Reply(status: 200, json: try await attestationOptions(request))
+            }
+
+            if path == "/attestation/result" {
+                try await attestationResult(request, body)
+                return Reply(status: 200, json: succeeded([]))
+            }
+
+            if path == "/assertion/options" {
+                return Reply(status: 200, json: try await assertionOptions(request))
+            }
+
+            if path == "/assertion/result" {
+                try await assertionResult(request, body)
+                return Reply(status: 200, json: succeeded([]))
+            }
+
+            return Reply(status: 404, json: failed("there is no endpoint \(path)"))
+        } catch {
+            return Reply(status: 400, json: failed(error.message))
+        }
+    }
+
+    // ---- Registration ---------------------------------------------------------
+
+    // ServerPublicKeyCredentialCreationOptionsRequest: a new challenge for
+    // the user of the name, made if there is none.
+    async fn attestationOptions(_ request: JsonValue) async throws(Failure) -> String {
+        let name = try requiredText(request, "username")
+        let displayName = try requiredText(request, "displayName")
+        var selection: JsonValue? = none
+        if let given = field(request, "authenticatorSelection") {
+            if kindOf(given) != "object" {
+                throw Failure("authenticatorSelection is not an object")
+            }
+
+            selection = given
+        }
+
+        let verification = try userVerification(selection.flatMap { field($0, "userVerification") })
+        let attestation = try conveyance(field(request, "attestation"))
+        let extensions = try extensionInputs(request)
+        let users = users(verification)
+        var user = try await identity { () async throws(IdentityError) in try await users.findByName(name) }
+        if user == none {
+            user = try await identity { () async throws(IdentityError) in try await users.create(userName: name) }
+        }
+
+        let options = users.passkeyCreationOptions(for: user!)
+        begin(Ceremony { registration: true, challenge: options.challenge, userId: user!.id, userVerification: verification })
+        var excluded: JsonValue[>..] = []
+        for passkey in user!.passkeys {
+            excluded.append(descriptor(passkey))
+        }
+
+        var parameters: JsonValue[>..] = []
+        for algorithm in site.algorithms {
+            parameters.append(object([member("type", text("public-key")), member("alg", integer(algorithm))]))
+        }
+
+        var members: Member[>..] = [
+            member("rp", object([member("id", text(site.id)), member("name", text(site.name))])),
+            member("user", object([member("id", text(base64Url(options.userHandle))), member("name", text(name)), member("displayName", text(displayName))])),
+            member("challenge", text(base64Url(options.challenge))),
+            member("pubKeyCredParams", array(parameters)),
+            member("timeout", integer(site.timeout.totalMilliseconds)),
+            member("excludeCredentials", array(excluded)),
+        ]
+        // The criteria as asked, of the user verification taken.
+        var criteria: Member[>..] = []
+        for given in membersOf(selection ?? object([])) {
+            if given.key != "userVerification" {
+                criteria.append(given)
+            }
+        }
+
+        criteria.append(member("userVerification", text(verification.name)))
+        members.append(member("authenticatorSelection", object(criteria)))
+        members.append(member("attestation", text(attestation)))
+        if let inputs = extensions {
+            members.append(member("extensions", inputs))
+        }
+
+        return succeeded(members)
+    }
+
+    // ServerPublicKeyCredential of a ServerAuthenticatorAttestationResponse:
+    // the passkey, of a challenge this server gave, added to its user.
+    async fn attestationResult(_ request: JsonValue, _ body: String) async throws(Failure) {
+        try checkCredential(request, ["clientDataJSON", "attestationObject"])
+        let registration = try identity { () throws(IdentityError) in try PasskeyRegistration.parse(json: body) }
+        let ceremony = try take(registration.clientDataJson, registration: true)
+        let users = users(ceremony.userVerification)
+        guard let user = try await identity({ () async throws(IdentityError) in try await users.findById(ceremony.userId) }) else {
+            throw Failure("the user of the ceremony is gone")
+        }
+
+        _ = try await identity { () async throws(IdentityError) in try await users.addPasskey(user, registration) }
+    }
+
+    // ---- Authentication -------------------------------------------------------
+
+    // ServerPublicKeyCredentialGetOptionsRequest: a new challenge for the
+    // user's passkeys.
+    async fn assertionOptions(_ request: JsonValue) async throws(Failure) -> String {
+        let name = try requiredText(request, "username")
+        let verification = try userVerification(field(request, "userVerification"))
+        let extensions = try extensionInputs(request)
+        let users = users(verification)
+        // As the profile's example has it: a name of no user is refused,
+        // which says who has an account. A site's own endpoint would give
+        // options of no credentials instead.
+        guard let user = try await identity({ () async throws(IdentityError) in try await users.findByName(name) }) else {
+            throw Failure("the user does not exist")
+        }
+
+        let options = users.passkeyRequestOptions(for: user)
+        begin(Ceremony { registration: false, challenge: options.challenge, userId: user.id, userVerification: verification })
+        var allowed: JsonValue[>..] = []
+        for passkey in user.passkeys {
+            allowed.append(descriptor(passkey))
+        }
+
+        var members: Member[>..] = [
+            member("challenge", text(base64Url(options.challenge))),
+            member("timeout", integer(site.timeout.totalMilliseconds)),
+            member("rpId", text(site.id)),
+            member("allowCredentials", array(allowed)),
+            member("userVerification", text(verification.name)),
+        ]
+        if let inputs = extensions {
+            members.append(member("extensions", inputs))
+        }
+
+        return succeeded(members)
+    }
+
+    // ServerPublicKeyCredential of a ServerAuthenticatorAssertionResponse:
+    // the user of the ceremony signed in by one of their passkeys.
+    async fn assertionResult(_ request: JsonValue, _ body: String) async throws(Failure) {
+        try checkCredential(request, ["clientDataJSON", "authenticatorData", "signature"])
+        if let response = field(request, "response") {
+            if let handle = field(response, "userHandle") {
+                if !isNull(handle) && asText(handle) == none {
+                    throw Failure("response.userHandle is not text")
+                }
+            }
+        }
+
+        let assertion = try identity { () throws(IdentityError) in try PasskeyAssertion.parse(json: body) }
+        let ceremony = try take(assertion.clientDataJson, registration: false)
+        let users = users(ceremony.userVerification)
+        guard let user = try await identity({ () async throws(IdentityError) in try await users.findById(ceremony.userId) }) else {
+            throw Failure("the user of the ceremony is gone")
+        }
+
+        guard let passkey = user.passkey(assertion.credentialId) else {
+            throw Failure("the credential is not one of the user's")
+        }
+
+        if let handle = assertion.userHandle {
+            if !constantTimeEquals(handle, user.id.utf8Bytes()) {
+                throw Failure("the user handle is not the user's")
+            }
+        }
+
+        // The relying party's reason, where it refuses: signing in says
+        // only that it failed, as it should to a stranger.
+        _ = try identity { () throws(IdentityError) in try users.options.relyingParty!.verifyAssertion(assertion, of: passkey, challenge: ceremony.challenge, at: users.now) }
+        let result = try await identity { () async throws(IdentityError) in try await users.signIn(passkey: assertion) }
+        if !result.succeeded {
+            throw Failure("signing in failed: \(result)")
+        }
+    }
+
+    // ---- What the endpoints share ----------------------------------------------
+
+    fn begin(_ ceremony: Ceremony) {
+        pending.withLock { (all: inout Ceremony[>..]) in
+            all.append(ceremony)
+        }
+    }
+
+    // The ceremony of the client's data's challenge, ended: a challenge is
+    // taken once, whatever becomes of the result.
+    fn take(_ clientDataJson: U8[:], registration: Bool) throws(Failure) -> Ceremony {
+        var value = JsonValue.Null
+        do {
+            value = try parse(bytes: clientDataJson)
+        } catch {
+            throw Failure("the client's data is not JSON")
+        }
+
+        guard let encoded = field(value, "challenge").flatMap({ asText($0) }) else {
+            throw Failure("the client's data has no challenge")
+        }
+
+        var challenge: U8[>..] = []
+        do {
+            challenge = try Base64.decode(encoded, alphabet: .UrlSafe, padding: .Either)
+        } catch {
+            throw Failure("the client's data's challenge is not Base64url")
+        }
+
+        let found = pending.withLock { (all: inout Ceremony[>..]) -> Ceremony? in
+            for i in 0..<all.count {
+                if all[i].registration == registration && constantTimeEquals(all[i].challenge, challenge) {
+                    return all.remove(at: i)
+                }
+            }
+
+            return none
+        }
+
+        guard let ceremony = found else {
+            throw Failure("the challenge is not one this server gave for a \(registration ? "registration" : "sign-in"), or it was taken")
+        }
+
+        return ceremony
+    }
+}
+
+// ---- The requests' JSON --------------------------------------------------------
+
+fn requestObject(_ body: String) throws(Failure) -> JsonValue {
+    var value = JsonValue.Null
+    do {
+        value = try parse(body)
+    } catch {
+        throw Failure("the request is not JSON")
+    }
+
+    if kindOf(value) != "object" {
+        throw Failure("the request is not a JSON object")
+    }
+
+    return value
+}
+
+fn requiredText(_ request: JsonValue, _ name: String) throws(Failure) -> String {
+    guard let value = field(request, name) else {
+        throw Failure("the request has no \(name)")
+    }
+
+    guard let text = asText(value) else {
+        throw Failure("\(name) is not text")
+    }
+
+    if text.isEmpty && name == "username" {
+        throw Failure("username is empty")
+    }
+
+    return text
+}
+
+fn userVerification(_ value: JsonValue?) throws(Failure) -> UserVerification {
+    guard let given = value else {
+        return .Preferred
+    }
+
+    return match asText(given) ?? "" {
+        case "required"    => .Required
+        case "preferred"   => .Preferred
+        case "discouraged" => .Discouraged
+        case _             => throw Failure("userVerification is not required, preferred or discouraged")
+    }
+}
+
+// The attestation conveyance preference asked for. It is said back; the
+// attestation is checked whatever it is.
+fn conveyance(_ value: JsonValue?) throws(Failure) -> String {
+    guard let given = value else {
+        return "none"
+    }
+
+    let name = asText(given) ?? ""
+    if name != "none" && name != "indirect" && name != "direct" && name != "enterprise" {
+        throw Failure("attestation is not none, indirect, direct or enterprise")
+    }
+
+    return name
+}
+
+// The extensions' inputs, said back as they came: none is acted on.
+fn extensionInputs(_ request: JsonValue) throws(Failure) -> JsonValue? {
+    guard let inputs = field(request, "extensions") else {
+        return none
+    }
+
+    if kindOf(inputs) != "object" {
+        throw Failure("extensions is not an object")
+    }
+
+    return inputs
+}
+
+// The ServerPublicKeyCredential's own members: an id of Base64url, the
+// rawId's, of the type "public-key", and a response of the members named,
+// each Base64url and not empty.
+fn checkCredential(_ request: JsonValue, _ members: String[>..]) throws(Failure) {
+    guard let id = field(request, "id") else {
+        throw Failure("the credential has no id")
+    }
+
+    guard let idText = asText(id) else {
+        throw Failure("the credential's id is not text")
+    }
+
+    let idBytes = try base64UrlBytes(idText, "the credential's id")
+    if let raw = field(request, "rawId") {
+        let rawBytes = try base64UrlBytes(asText(raw) ?? "!", "the credential's rawId")
+        if rawBytes != idBytes {
+            throw Failure("the credential's id is not its rawId")
+        }
+    }
+
+    guard let type = field(request, "type") else {
+        throw Failure("the credential has no type")
+    }
+
+    if asText(type) != "public-key" {
+        throw Failure("the credential's type is not public-key")
+    }
+
+    guard let response = field(request, "response") else {
+        throw Failure("the credential has no response")
+    }
+
+    if kindOf(response) != "object" {
+        throw Failure("the credential's response is not an object")
+    }
+
+    for name in members {
+        guard let value = field(response, name) else {
+            throw Failure("the response has no \(name)")
+        }
+
+        guard let encoded = asText(value) else {
+            throw Failure("response.\(name) is not text")
+        }
+
+        if try base64UrlBytes(encoded, "response.\(name)").isEmpty {
+            throw Failure("response.\(name) is empty")
+        }
+    }
+}
+
+fn base64UrlBytes(_ encoded: String, _ what: String) throws(Failure) -> U8[>..] {
+    do {
+        return try Base64.decode(encoded, alphabet: .UrlSafe, padding: .Either)
+    } catch {
+        throw Failure("\(what) is not Base64url")
+    }
+}
+
+fn base64Url(_ bytes: U8[:]) -> String => Base64.encode(bytes, alphabet: .UrlSafe, padding: false)
+
+// A ServerPublicKeyCredentialDescriptor of the passkey.
+fn descriptor(_ passkey: Passkey) -> JsonValue {
+    var members: Member[>..] = [member("type", text("public-key")), member("id", text(base64Url(passkey.credentialId)))]
+    if !passkey.transports.isEmpty {
+        var transports: JsonValue[>..] = []
+        for name in passkey.transports {
+            transports.append(text(name))
+        }
+
+        members.append(member("transports", array(transports)))
+    }
+
+    return object(members)
+}
+
+// A ServerResponse that succeeded, of the members.
+fn succeeded(_ members: Member[>..]) -> String {
+    var all: Member[>..] = [member("status", text("ok")), member("errorMessage", text(""))]
+    all.append(contentsOf: members)
+    return render(object(all))
+}
+
+fn failed(_ message: String) -> String {
+    return render(object([member("status", text("failed")), member("errorMessage", text(message.isEmpty ? "failed" : message))]))
+}
+
+// What the body gives, or its IdentityError's description as a Failure.
+fn identity<T>(_ body: () throws(IdentityError) -> T) throws(Failure) -> T {
+    do {
+        return try body()
+    } catch {
+        throw Failure(error.description())
+    }
+}
+
+async fn identity<T>(_ body: async () throws(IdentityError) -> T) async throws(Failure) -> T {
+    do {
+        return try await body()
+    } catch {
+        throw Failure(error.description())
+    }
+}
+
+// ---- Metadata ----------------------------------------------------------------------
+
+/// What a metadata source is read by: a file's path, or an http(s) URL
+/// fetched.
+protocol Fetcher: Sendable {
+    async fn fetch(_ source: String) async throws(Failure) -> U8[>..]
+}
+
+/// Files by path, URLs by an HTTP client.
+@immutable
+final class WebFetcher: Fetcher {
+    let client: HttpClient
+
+    init() {
+        client = HttpClient()
+    }
+
+    async fn fetch(_ source: String) async throws(Failure) -> U8[>..] {
+        if source.hasPrefix("http://") || source.hasPrefix("https://") {
+            var response: HttpResponse? = none
+            do {
+                response = try await client.get(source)
+            } catch {
+                throw Failure("\(source) could not be fetched: \(error.description())")
+            }
+
+            if response!.status.code != 200 {
+                throw Failure("\(source) answered \(response!.status.code)")
+            }
+
+            do {
+                return try await response!.body.bytes()
+            } catch {
+                throw Failure("\(source) could not be fetched: \(error.description())")
+            }
+        }
+
+        do {
+            return try File.readBytes(source)
+        } catch {
+            throw Failure("\(source) could not be read: \(error.description())")
+        }
+    }
+}
+
+/// The metadata the relying party holds attestations to: the statements of
+/// the files (a directory's .json files, each a statement, as the tool's
+/// "DOWNLOAD SERVER METADATA" gives them, unpacked), and the entries of the
+/// Metadata Service BLOBs believed, each fetched with the revocation lists
+/// its certificates name. What was loaded and refused is in the log.
+async fn loadMetadata(files: String[>..], blobs: String[>..], root: TrustStore, fetcher: any Fetcher, at time: UtcDateTime, log: (String) -> ()) async -> AuthenticatorMetadata {
+    var metadata = AuthenticatorMetadata()
+    for path in files {
+        for file in statementFiles(path, log) {
+            do {
+                let json = try utf8(try read(file))
+                let statement = try identity { () throws(IdentityError) in try MetadataStatement.parse(json: json) }
+                metadata.add(statement)
+                log("metadata: \(statement.description) from \(file)")
+            } catch {
+                log("metadata: \(file) refused: \(error.message)")
+            }
+        }
+    }
+
+    for source in blobs {
+        do {
+            let text = try utf8(try await fetcher.fetch(source))
+            var lists: CertificateRevocationList[>..] = []
+            for url in try blobRevocationListUrls(text) {
+                let bytes = try await fetcher.fetch(url)
+                let pem = !bytes.isEmpty && bytes[0] == 0x30 ? "" : try utf8(bytes)
+                do {
+                    lists.append(pem.isEmpty ? try .parse(der: bytes) : try .parse(pem: pem))
+                } catch {
+                    throw Failure("the revocation list at \(url) is not one")
+                }
+            }
+
+            let added = try identity { () throws(IdentityError) in try metadata.add(blob: text, roots: root, revocationLists: lists, at: time) }
+            log("metadata: \(added) entries of the BLOB \(source)")
+        } catch {
+            // The tool serves BLOBs that are to be refused.
+            log("metadata: the BLOB \(source) refused: \(error.message)")
+        }
+    }
+
+    return metadata
+}
+
+// The .json files of the path: itself, or those under the directory.
+fn statementFiles(_ path: String, _ log: (String) -> ()) -> String[>..] {
+    if !Directory.exists(path) {
+        return [path]
+    }
+
+    var files: String[>..] = []
+    do {
+        for try entry in try Directory.walk(path) {
+            if entry.isFile && entry.name.asciiLowercased().hasSuffix(".json") {
+                files.append("\(entry.path)")
+            }
+        }
+    } catch {
+        log("metadata: \(path) could not be read: \(error.description())")
+    }
+
+    files.sort()
+    return files
+}
+
+// The URLs of the revocation lists the certificates of a BLOB's header
+// name (their CRL distribution points), each once.
+fn blobRevocationListUrls(_ blob: String) throws(Failure) -> String[>..] {
+    var jws = JsonWebSignature(payload: [])
+    do {
+        jws = try .parse(compact: blob.trimmed().toString())
+    } catch {
+        throw Failure("the BLOB is not a JWS: \(error.description())")
+    }
+
+    var urls: String[>..] = []
+    for item in itemsOf(jws.signatures[0].header["x5c"] ?? .Null) {
+        do {
+            let certificate = try Certificate.parse(der: try Base64.decode(asText(item) ?? "", padding: .Either))
+            for url in revocationListUrls(certificate) {
+                if !urls.contains(url) {
+                    urls.append(url)
+                }
+            }
+        } catch {
+            throw Failure("a certificate of the BLOB's x5c is not one")
+        }
+    }
+
+    return urls
+}
+
+// The URIs of a certificate's CRL distribution points (RFC 5280
+// §4.2.1.13): SEQUENCE OF DistributionPoint, each of a [0] name whose [0]
+// full name is GeneralNames, of which [6] is a URI.
+fn revocationListUrls(_ certificate: Certificate) -> String[>..] {
+    guard let points = certificate.extension(ObjectIdentifier([2, 5, 29, 31])) else {
+        return []
+    }
+
+    var urls: String[>..] = []
+    do {
+        var reader = AsnReader(points.value, rules: .Der)
+        var all = try reader.readSequence()
+        while !all.isAtEnd {
+            var point = try all.readSequence()
+            while !point.isAtEnd {
+                let tag = try point.peekTag()
+                if tag.tagClass == .ContextSpecific && tag.number == 0 {
+                    var name = try point.readExplicit(.context(0))
+                    if try name.peekTag().number == 0 {
+                        var names = try name.readExplicit(.context(0))
+                        while !names.isAtEnd {
+                            if try names.peekTag().number == 6 {
+                                urls.append(try names.readString(.Ia5, tag: .context(6)))
+                            } else {
+                                _ = try names.readEncoded()
+                            }
+                        }
+                    } else {
+                        _ = try name.readEncoded()
+                    }
+                } else {
+                    _ = try point.readEncoded()
+                }
+            }
+        }
+    } catch {
+        return urls
+    }
+
+    return urls
+}
+
+// The text of UTF-8 bytes.
+fn utf8(_ bytes: U8[:]) throws(Failure) -> String {
+    do {
+        return try .fromUtf8(bytes)
+    } catch {
+        throw Failure("the text is not UTF-8")
+    }
+}
+
+// The bytes of a file.
+fn read(_ path: String) throws(Failure) -> U8[>..] {
+    do {
+        return try File.readBytes(path)
+    } catch {
+        throw Failure("\(path) could not be read: \(error.description())")
+    }
+}
+
+// ---- Running it ------------------------------------------------------------------
+
+/// What the command line says.
+struct Settings {
+    var origin: String = "http://localhost:3000"
+    var rpId: String? = none
+    var rpName: String = "Sable FIDO2 conformance server"
+    var listen: String? = none
+    var metadata: String[>..] = []
+    var blobs: String[>..] = []
+    var blobRoot: String? = none
+    var tlsCertificate: String? = none
+    var tlsKey: String? = none
+}
+
+fn usage() -> String {
+    return "usage: server.sb [--origin <url>] [--rp-id <id>] [--rp-name <name>] [--listen <address:port>]\n"
+        + "                 [--metadata <file or directory>]... [--mds <url or file>]... [--mds-root <certificate>]\n"
+        + "                 [--tls-certificate <pem> --tls-key <pem>]"
+}
+
+fn settings(_ arguments: String[>..]) throws(Failure) -> Settings {
+    var read = Settings()
+    var i = 0
+    while i < arguments.count {
+        let name = arguments[i]
+        if i + 1 >= arguments.count {
+            throw Failure("\(name) wants a value\n\(usage())")
+        }
+
+        let value = arguments[i + 1]
+        match name {
+            case "--origin"          => read.origin = value
+            case "--rp-id"           => read.rpId = value
+            case "--rp-name"         => read.rpName = value
+            case "--listen"          => read.listen = value
+            case "--metadata"        => read.metadata.append(value)
+            case "--mds"             => read.blobs.append(value)
+            case "--mds-root"        => read.blobRoot = value
+            case "--tls-certificate" => read.tlsCertificate = value
+            case "--tls-key"         => read.tlsKey = value
+            case _                   => throw Failure("\(name) is not an option\n\(usage())")
+        }
+
+        i += 2
+    }
+
+    return read
+}
+
+// The certificates of a file, PEM or DER.
+fn certificates(_ path: String) throws(Failure) -> Certificate[>..] {
+    let bytes = try read(path)
+    let pem = !bytes.isEmpty && bytes[0] == 0x30 ? "" : try utf8(bytes)
+    do {
+        return pem.isEmpty ? [try .parse(der: bytes)] : try Certificate.parseAll(pem: pem)
+    } catch {
+        throw Failure("\(path) is not a certificate: \(error.description())")
+    }
+}
+
+/// The relying party of the id and name, its pages of the origin, of
+/// every algorithm the library has, those the profile requires first.
+fn relyingParty(_ id: String, _ name: String, _ origin: String) -> RelyingParty {
+    var site = RelyingParty(id: id, name: name, origins: [origin.trimmingSuffix("/")])
+    site.algorithms = [-7, -257, -65535, -35, -36, -8, -258, -259, -37, -38, -39]
+    return site
+}
+
+/// An application of the server's four endpoints, at the endpoints given.
+async fn application(_ server: FidoServer, _ endpoints: ServerEndpoint[>..]) async throws -> WebApplication {
+    let builder = WebApplication.builder()
+    builder.host.options.handleSignals = false
+    builder.server.endpoints = endpoints
+    let app = try await builder.build()
+    for path in ["/attestation/options", "/attestation/result", "/assertion/options", "/assertion/result"] {
+        app.post(path) { (context: RequestContext) in
+            let body = try String.fromUtf8(try await context.request.body.bytes())
+            let reply = await server.handle(path, body)
+            return TypedResults.text(reply.json, contentType: "application/json", status: HttpStatus(code: reply.status))
+        }
+    }
+
+    return app
+}
+
+fn main() async throws {
+    let given = try settings(Environment.arguments())
+    let origin = try Url.parse(given.origin)
+    let id = given.rpId ?? origin.hostname
+    var site = relyingParty(id, given.rpName, given.origin)
+    if !given.metadata.isEmpty || !given.blobs.isEmpty {
+        var root = TrustStore([])
+        if let path = given.blobRoot {
+            root = TrustStore(try certificates(path))
+        } else if !given.blobs.isEmpty {
+            throw Failure("--mds wants --mds-root: the Metadata Service's root certificate")
+        }
+
+        site.metadata = await loadMetadata(files: given.metadata, blobs: given.blobs, root: root, fetcher: WebFetcher(), at: .now(), log: { print($0) })
+        print("metadata: \(site.metadata!.statements.count) statements in all")
+    } else {
+        print("no metadata given: attestations are checked, but not held to any authenticator's statement")
+    }
+
+    let server = FidoServer(site: site, clock: SystemClock())
+    let port = origin.port ?? (origin.scheme == "https" ? 443 : 80)
+    var endpoint = ServerEndpoint(try SocketAddress.parse(given.listen ?? "127.0.0.1:\(port)"))
+    if let certificatePath = given.tlsCertificate {
+        guard let keyPath = given.tlsKey else {
+            throw Failure("--tls-certificate wants --tls-key")
+        }
+
+        let key = try PrivateKey.parse(pem: try File.read(keyPath))
+        endpoint = endpoint.tls(TlsServerOptions(certificateChain: try certificates(certificatePath), privateKey: key))
+    }
+
+    let app = try await application(server, [endpoint])
+    print("serving the relying party \(id) for \(given.origin): give the tool that URL")
+    try await app.run()
+}

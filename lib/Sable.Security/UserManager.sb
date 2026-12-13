@@ -33,22 +33,29 @@ public final class UserManager: Sendable {
 
     public let options: IdentityOptions
 
+    /// Where its roles are, if it has any: what `addToRole` holds a role's
+    /// name to, and where its users' principals' role claims come from.
+    public let roleStore: (any RoleStore)?
+
     // What its tokens are signed with.
     let tokenKey: SymmetricKey
 
     let clock: IdentityClock
 
-    /// A manager of the store's users, whose tokens are signed with the
-    /// key (a new one, for this manager alone, unless told), on the clock:
-    /// `TestClock(at: UtcDateTime…)` in a test.
+    /// A manager of the store's users, and of the role store's roles if
+    /// one is given, whose tokens are signed with the key (a new one, for
+    /// this manager alone, unless told), on the clock: `TestClock(at:
+    /// UtcDateTime…)` in a test.
     public init<C: Clock>(
         store: any UserStore,
+        roleStore: (any RoleStore)? = none,
         hasher: PasswordHasher = PasswordHasher(),
         options: IdentityOptions = IdentityOptions(),
         tokenKey: SymmetricKey = SymmetricKey.random(byteCount: 32),
         clock: C
     ) where C.Instant == UtcDateTime {
         self.store = store
+        self.roleStore = roleStore
         self.hasher = hasher
         self.options = options
         self.tokenKey = tokenKey
@@ -58,11 +65,12 @@ public final class UserManager: Sendable {
     /// A manager of the store's users, on the system's clock.
     public convenience init(
         store: any UserStore,
+        roleStore: (any RoleStore)? = none,
         hasher: PasswordHasher = PasswordHasher(),
         options: IdentityOptions = IdentityOptions(),
         tokenKey: SymmetricKey = SymmetricKey.random(byteCount: 32)
     ) {
-        self.init(store: store, hasher: hasher, options: options, tokenKey: tokenKey, clock: SystemClock())
+        self.init(store: store, roleStore: roleStore, hasher: hasher, options: options, tokenKey: tokenKey, clock: SystemClock())
     }
 
     /// The time now, on its clock.
@@ -333,8 +341,9 @@ public final class UserManager: Sendable {
     }
 
     /// A principal of the user: their id the subject, their name, address,
-    /// roles and claims, and their security stamp, by which `validate`
-    /// knows it is still good. Authenticated by the scheme.
+    /// roles and claims, the claims of their roles given (`roleClaims(of:)`;
+    /// signing in gives them), and their security stamp, by which
+    /// `validate` knows it is still good. Authenticated by the scheme.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -343,7 +352,7 @@ public final class UserManager: Sendable {
     /// let principal = users.principal(for: ada)
     /// assert(principal.name == "ada" && principal.isInRole("admin") && principal.identity?.scheme == "Identity")
     /// ```
-    public fn principal(for user: User, scheme: String = "Identity") -> Principal {
+    public fn principal(for user: User, roleClaims: Claim[>..] = [], scheme: String = "Identity") -> Principal {
         var claims: Claim[>..] = [Claim(.subject, user.id), Claim(.name, user.userName)]
         if let email = user.email {
             claims.append(Claim(.email, email))
@@ -354,6 +363,7 @@ public final class UserManager: Sendable {
         }
 
         claims.append(contentsOf: user.claims)
+        claims.append(contentsOf: roleClaims)
         claims.append(Claim(UserManager.securityStampClaim, user.securityStamp))
         return Principal(Identity(scheme: scheme, claims: claims))
     }
@@ -446,6 +456,9 @@ public final class UserManager: Sendable {
     /// factor; `LockedOut` without the password checked; `NotAllowed` for
     /// an address not confirmed where the options require one; `Failed`
     /// for no such user or a wrong password, which counts to a lockout.
+    /// Of a client, where the options have a `signInThrottle`: `Throttled`,
+    /// with nothing checked, for one that failed too often, and a failure
+    /// counted to it.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000), options: IdentityOptions(lockout: .after(2, for: .minutes(5))))
@@ -454,7 +467,11 @@ public final class UserManager: Sendable {
     /// let locked = try! await users.signIn("ada", password: "wrong again")
     /// assert(try! await users.signIn("ada", password: "correct horse") == locked)
     /// ```
-    public fn signIn(_ name: String, password: String) async throws(IdentityError) -> SignInResult {
+    public fn signIn(_ name: String, password: String, from client: String? = none) async throws(IdentityError) -> SignInResult {
+        if let refused = throttled(client) {
+            return refused
+        }
+
         var found = try await findByName(name)
         if found == none {
             found = try await findByEmail(name)
@@ -464,23 +481,48 @@ public final class UserManager: Sendable {
             // As long as a user's password would take, so as not to say
             // who has an account.
             _ = hasher.hash(password: password)
+            countFailure(client)
             return .Failed
         }
 
-        return try await signIn(user, password: password)
+        return try await signIn(user, password: password, from: client)
     }
 
-    /// The user signed in by the password, as `signIn(_:password:)` has it.
-    public fn signIn(_ user: User, password: String) async throws(IdentityError) -> SignInResult {
+    /// The user signed in by the password, as `signIn(_:password:from:)`
+    /// has it.
+    public fn signIn(_ user: User, password: String, from client: String? = none) async throws(IdentityError) -> SignInResult {
+        if let refused = throttled(client) {
+            return refused
+        }
+
         if let refused = refusal(user) {
             return refused
         }
 
         guard let checked = try await verifyPassword(user, password) else {
+            countFailure(client)
             return try await failed(user)
         }
 
         return try await passwordSucceeded(checked)
+    }
+
+    // A client turned away by the options' throttle.
+    fn throttled(_ client: String?) -> SignInResult? {
+        if let throttle = options.signInThrottle, let given = client {
+            if let until = throttle.retryAfter(given, at: now) {
+                return .Throttled(until: until)
+            }
+        }
+
+        return none
+    }
+
+    // A failure of the client, counted by the options' throttle.
+    fn countFailure(_ client: String?) {
+        if let throttle = options.signInThrottle, let given = client {
+            throttle.failed(given, at: now)
+        }
     }
 
     // What a user is refused before anything is checked: a lockout, or an
@@ -512,7 +554,7 @@ public final class UserManager: Sendable {
         changed.accessFailedCount = 0
         changed.lockoutEnd = none
         let saved = user.accessFailedCount == 0 && user.lockoutEnd == none ? user : try await save(changed)
-        return .Success(user: saved, principal: principal(for: saved))
+        return .Success(user: saved, principal: principal(for: saved, roleClaims: try await roleClaims(of: saved)))
     }
 
     // A failure counted: locked out, if that was the last.

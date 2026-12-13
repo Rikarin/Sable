@@ -29,3 +29,256 @@ public struct Bytes {
     @builtin
     public static fn of<T: InlineLayout>(_ value: T) -> U8[>..]
 }
+
+#if KERNELS_IN_SABLE
+extension Bytes {
+    /// Why the bytes are not a value of the layout, or "" when they are one:
+    /// what 'T.fromBytes' asks before it hands out a value. Nothing is
+    /// trusted: every count, tag and length is checked against the end of
+    /// the bytes before it is used, and every relative reference must point
+    /// at the start of a value of its target's type, one the walk found.
+    ///
+    /// 'layouts' is the compiler's description of T's layout and of each
+    /// layout it holds (SilGenInline's 'layoutTable'): from where a
+    /// layout's record starts, its fixed part's size, its empty value's size
+    /// and its count of slots, then eight numbers a slot — its offset in the
+    /// fixed part (-1 in the variable part), kind, width, whether it may be
+    /// null, bound, element's kind, element's width, and where its layout's
+    /// record is (-1 for none). T's record is first.
+    static fn invalidity(of bytes: U8[:], layouts: Int[:]) -> String {
+        var check = InlineCheck(bytes, layouts)
+        var end = 0
+        if check.value(0, 0, &end, 0) && end != bytes.count {
+            check.fail("bytes after the value")
+        }
+
+        if check.why.isEmpty {
+            check.places.sort()
+            var i = 0
+            while i < check.links.count {
+                let target = check.links[i]
+                let key = target * layouts.count + check.targets[i]
+                let found = check.places.partitionPoint(where: (place) => place < key)
+                if target < 0 || target >= bytes.count || found == check.places.count || check.places[found] != key {
+                    check.fail("a relative reference that does not point at a value of its type")
+                    break
+                }
+
+                i += 1
+            }
+        }
+
+        return check.why
+    }
+}
+
+/// A validation under way (Bytes.invalidity): where each value found starts,
+/// with its layout's record (as 'at × the table's count + the record'), the
+/// relative references to check once all are known, and why the first
+/// failure failed.
+struct InlineCheck {
+    let bytes: U8[:]
+    let layouts: Int[:]
+    var places: Int[>..] = []
+    var links: Int[>..] = []
+    var targets: Int[>..] = []
+    var why: String = ""
+
+    init(_ bytes: U8[:], _ layouts: Int[:]) {
+        self.bytes = bytes
+        self.layouts = layouts
+    }
+
+    /// The first failure's reason kept: false, to return.
+    @discardable
+    mutating fn fail(_ reason: String) -> Bool {
+        if why.isEmpty {
+            why = reason
+        }
+
+        return false
+    }
+
+    /// The 'width' bytes at 'at', little-endian, unsigned.
+    fn unsigned(_ at: Int, _ width: Int) -> Int {
+        var value = 0
+        var i = 0
+        while i < width {
+            value |= Int.truncating(bytes[at + i]) << (8 * i)
+            i += 1
+        }
+
+        return value
+    }
+
+    mutating fn scalar(_ kind: Int, _ width: Int, _ at: Int) -> Bool {
+        if bytes.count - at < width {
+            return fail("truncated")
+        }
+
+        if kind == inlineBool && bytes[at] > 1 {
+            return fail("a Bool that is neither 0 nor 1")
+        }
+
+        if kind == inlineChar {
+            let c = unsigned(at, 4)
+            if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) {
+                return fail("a Char that is not a Unicode scalar value")
+            }
+        }
+
+        return true
+    }
+
+    /// The value of the layout whose record is at 'record', from 'at':
+    /// 'end' set to where it ends.
+    mutating fn value(_ record: Int, _ at: Int, _ end: inout Int, _ depth: Int) -> Bool {
+        end = at
+        if depth > 64 {
+            return fail("nested too deeply")
+        }
+
+        if bytes.count - at < layouts[record] {
+            return fail("truncated")
+        }
+
+        places.append(at * layouts.count + record)
+        var q = at + layouts[record]
+        var i = 0
+        while i < layouts[record + 2] {
+            let slot = record + 3 + 8 * i
+            if layouts[slot] >= 0 {
+                var ignored = 0
+                if !field(slot, at + layouts[slot], &ignored, depth) {
+                    return false
+                }
+            } else {
+                var next = q
+                if !field(slot, q, &next, depth) {
+                    return false
+                }
+
+                q = next
+            }
+
+            i += 1
+        }
+
+        end = q
+        return true
+    }
+
+    /// The field the slot at 'slot' of the table describes, from 'at'.
+    mutating fn field(_ slot: Int, _ at: Int, _ end: inout Int, _ depth: Int) -> Bool {
+        let kind = layouts[slot + 1]
+        let width = layouts[slot + 2]
+        end = at
+        if kind == inlineScalar || kind == inlineBool || kind == inlineChar {
+            end = at + width
+            return scalar(kind, width, at)
+        }
+
+        if kind == inlineReference {
+            if bytes.count - at < width {
+                return fail("truncated")
+            }
+
+            let raw = unsigned(at, width)
+            let offset: Int = width == 1 ? .truncating(I8.truncating(raw)) : width == 2 ? .truncating(I16.truncating(raw)) : .truncating(I32.truncating(raw))
+            if offset == 0 && layouts[slot + 3] == 0 {
+                return fail("a relative reference that may not be null is null")
+            }
+
+            if offset != 0 {
+                links.append(at + offset)
+                targets.append(layouts[slot + 7])
+            }
+
+            end = at + width
+            return true
+        }
+
+        if kind == inlineStruct {
+            return value(layouts[slot + 7], at, &end, depth + 1)
+        }
+
+        var count = 0
+        var element = 0
+        if kind == inlineBounded {
+            if bytes.count - at < width {
+                return fail("truncated")
+            }
+
+            count = unsigned(at, width)
+            if count > layouts[slot + 4] {
+                return fail("an inline array longer than its bound")
+            }
+
+            element = at + width
+        } else {
+            var i = 0
+            while true {
+                if i == 5 {
+                    return fail("a count that is not a varint")
+                }
+
+                if at + i >= bytes.count {
+                    return fail("truncated")
+                }
+
+                count |= Int.truncating(bytes[at + i] & 0x7F) << (7 * i)
+                if (bytes[at + i] & 0x80) == 0 {
+                    break
+                }
+
+                i += 1
+            }
+
+            if count > 2_147_483_647 {
+                return fail("a count that is not a varint")
+            }
+
+            element = at + i + 1
+        }
+
+        // Every element takes a byte at least, or the count is a lie.
+        let elementKind = layouts[slot + 5]
+        let elementWidth = layouts[slot + 6]
+        let least = elementKind == inlineStruct ? layouts[layouts[slot + 7] + 1] : elementWidth
+        if least > 0 ? count > (bytes.count - element) / least : count > 65536 {
+            return fail("a count longer than the bytes")
+        }
+
+        var i = 0
+        while i < count {
+            if elementKind == inlineStruct {
+                var next = element
+                if !value(layouts[slot + 7], element, &next, depth + 1) {
+                    return false
+                }
+
+                element = next
+            } else {
+                if !scalar(elementKind, elementWidth, element) {
+                    return false
+                }
+
+                element += elementWidth
+            }
+
+            i += 1
+        }
+
+        end = element
+        return true
+    }
+}
+
+// A slot's kinds, as the compiler numbers them (InlineLayout, SilTypes.sb).
+const inlineScalar = 0
+const inlineBool = 1
+const inlineChar = 2
+const inlineReference = 3
+const inlineStruct = 4
+const inlineBounded = 5
+#endif

@@ -1,0 +1,124 @@
+module RoleTests
+
+// Role, RoleStore, MemoryRoleStore and UserManager's roles
+// (Sable.Security), tested with '@test'.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+fn manager(roles: (any RoleStore)? = MemoryRoleStore(), store: MemoryUserStore = MemoryUserStore()) -> UserManager {
+    return UserManager(store: store, roleStore: roles, hasher: .pbkdf2Sha256(iterations: 100), clock: TestClock(at: start))
+}
+
+@test
+async fn aRoleStoreKeepsRolesByIdAndName() throws {
+    let roles = MemoryRoleStore()
+    let admin = Role(id: "r1", name: "Admin")
+    try await roles.create(admin)
+    expect(try await roles.findById("r1")?.name == "Admin" && try await roles.findByName("ADMIN")?.id == "r1")
+    expect(try await roles.findById("r2") == none && try await roles.findByName("EDITOR") == none)
+    await expectThrows(IdentityError.DuplicateRoleName(name: "admin")) { try await roles.create(Role(name: "admin")) }
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await roles.create(Role(id: "r1", name: "Other")) }
+    // An update is of the copy read.
+    var renamed = admin
+    renamed.name = "Administrator"
+    renamed.concurrencyStamp = "next"
+    try await roles.update(renamed, expectedStamp: admin.concurrencyStamp)
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await roles.update(renamed, expectedStamp: admin.concurrencyStamp) }
+    await expectThrows(IdentityError.ConcurrencyFailure) { try await roles.update(Role(id: "r9", name: "Gone"), expectedStamp: "x") }
+    try await roles.create(Role(id: "r2", name: "Editor"))
+    var clash = renamed
+    clash.name = "editor"
+    await expectThrows(IdentityError.DuplicateRoleName(name: "editor")) { try await roles.update(clash, expectedStamp: "next") }
+    try await roles.delete(id: "r1")
+    try await roles.delete(id: "r1")
+    assertEqual(roles.all.map { $0.name }, ["Editor"])
+}
+
+@test
+async fn aManagersRolesAreMadeChangedAndDeleted() throws {
+    let store = MemoryUserStore()
+    let users = manager(store: store)
+    let editor = try await users.createRole("Editor")
+    await expectThrows(IdentityError.InvalidRoleName(name: " ")) { _ = try await users.createRole(" ") }
+    await expectThrows(IdentityError.DuplicateRoleName(name: "EDITOR")) { _ = try await users.createRole("EDITOR") }
+    let ada = try await users.addToRole(try await users.create(userName: "ada"), "editor")
+    assertEqual(ada.roles, ["Editor"])
+    // Renamed, its users' roles say the new name.
+    var renamed = editor
+    renamed.name = "Writer"
+    renamed = try await users.updateRole(renamed)
+    assertEqual(try await users.findById(ada.id)!.roles, ["Writer"])
+    assertEqual(try await users.findRole("writer")?.id, editor.id)
+    expect(try await users.findRole("editor") == none)
+    // Of a copy that is not the store's, or of no name.
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateRole(editor) }
+    var unnamed = renamed
+    unnamed.name = ""
+    await expectThrows(IdentityError.InvalidRoleName(name: "")) { _ = try await users.updateRole(unnamed) }
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.updateRole(Role(name: "Never saved")) }
+    // A change of its claims alone touches no user.
+    let stamp = try await users.findById(ada.id)!.concurrencyStamp
+    renamed.claims = [Claim("permission", "posts.write")]
+    renamed = try await users.updateRole(renamed)
+    assertEqual(try await users.findById(ada.id)!.concurrencyStamp, stamp)
+    // Deleted, it is no one's.
+    try await users.deleteRole(renamed)
+    expect(try await users.findRole("Writer") == none && try await users.findById(ada.id)!.roles.isEmpty)
+}
+
+@test
+async fn aUserIsPutInARoleAndTakenOut() throws {
+    let users = manager()
+    _ = try await users.createRole("Admin")
+    let created = try await users.create(userName: "ada")
+    let ada = try await users.addToRole(created, "ADMIN")
+    expect(ada.isInRole("admin") && ada.roles == ["Admin"] && ada.securityStamp != created.securityStamp)
+    await expectThrows(IdentityError.UserAlreadyInRole(role: "Admin")) { _ = try await users.addToRole(ada, "admin") }
+    await expectThrows(IdentityError.RoleNotFound(name: "Auditor")) { _ = try await users.addToRole(ada, "Auditor") }
+    let bob = try await users.addToRole(try await users.create(userName: "bob"), "Admin")
+    assertEqual(try await users.usersInRole("admin").map { $0.userName }, ["ada", "bob"])
+    assertEqual(try await users.usersInRole("Auditor").count, 0)
+    let taken = try await users.removeFromRole(bob, "admin")
+    expect(!taken.isInRole("Admin") && taken.securityStamp != bob.securityStamp)
+    await expectThrows(IdentityError.UserNotInRole(role: "Admin")) { _ = try await users.removeFromRole(taken, "Admin") }
+    assertEqual(try await users.usersInRole("Admin").map { $0.userName }, ["ada"])
+}
+
+@test
+async fn withoutARoleStoreAnyNameIsARole() throws {
+    let users = manager(roles: none)
+    let ada = try await users.addToRole(try await users.create(userName: "ada"), "anything")
+    assertEqual(ada.roles, ["anything"])
+    await expectThrows(IdentityError.InvalidRoleName(name: "")) { _ = try await users.addToRole(ada, "") }
+    assertEqual(try await users.roleClaims(of: ada).count, 0)
+}
+
+@test
+async fn aPrincipalOfAUserSignedInHasItsRolesAndTheirClaims() throws {
+    let users = manager()
+    var admin = try await users.createRole("Admin")
+    admin.claims = [Claim("permission", "users.delete"), Claim("permission", "users.read")]
+    admin = try await users.updateRole(admin)
+    _ = try await users.createRole("Reader")
+    var ada = try await users.create(userName: "ada", password: "correct horse")
+    ada = try await users.addToRole(ada, "Admin")
+    ada = try await users.addToRole(ada, "Reader")
+    // A role the store no longer has gives no claims.
+    var stale = ada
+    stale.roles.append("Gone")
+    assertEqual(try await users.roleClaims(of: stale).map { $0.value }, ["users.delete", "users.read"])
+    let result = try await users.signIn("ada", password: "correct horse")
+    let principal = result.principal!
+    expect(principal.isInRole("Admin") && principal.isInRole("Reader"))
+    assertEqual(principal.all(ClaimType("permission")).map { $0.value }, ["users.delete", "users.read"])
+    // Taken out of a role, the principal made before is no longer good.
+    expect(try await users.validate(principal) != none)
+    _ = try await users.removeFromRole(try await users.findById(ada.id)!, "Admin")
+    expect(try await users.validate(principal) == none)
+}

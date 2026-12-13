@@ -772,6 +772,23 @@ settings out, since a consumer has no workspace to take them from.
 
 A package that is also its workspace's root has both files in one directory.
 
+A command works on the nearest directory, from where it is run up, with a
+manifest. Above that, it looks for a workspace that lists it: each
+directory with a `workspace.sb`, nearest first, evaluated alone, until one
+of them lists it among its `members` (and does not `exclude` it); that one's
+root is the workspace's. A `package.sb` declares a `Package`, which has no
+members, so a package above another is never read, whatever is in it: the
+one inside builds on its own and takes nothing from it (#912). A
+`workspace.sb` above that does not evaluate is a warning that says it was
+read while looking for a workspace above the package, and is taken not to
+list it, unless the `members` it writes as string literals do: then its
+errors fail the build, as an error in a workspace that lists the package
+(in its `workspace.sb`, the `package.sb` beside it, or a member's) does,
+each followed by a note of why that file was read. `sable build`, `check`,
+`run`, `test`, `fmt`, `lint`, `bench` and the rest, the language server's
+packages and `sable new`'s search for a workspace to join all look this
+one way.
+
 A command run in a member's directory works on that member. At the root
 (when the root is not itself a package), and with `-p <member>` to name one
 instead:

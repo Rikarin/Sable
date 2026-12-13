@@ -2128,7 +2128,10 @@ An unoptimised debug build is compiled this way, and so is an optimised one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
 passes run on the unit — assuming the worst of what another unit defines —
 its object is LLVM bitcode, and the link optimises across units with
-ThinLTO, keeping ThinLTO's own cache beside the objects. `lto = "fat"`, and
+ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
+lld prunes it to as many entries as the build keeps objects, Apple's
+linker by its own policy). A unit changed links again with ThinLTO's
+backend run for it and for the units that import from it. `lto = "fat"`, and
 an optimised build with debug information, compile the program whole. A
 package's native library (`[lib] kind`) is built the same way, its own
 unit leading in place of an entry file (§5.2.2).

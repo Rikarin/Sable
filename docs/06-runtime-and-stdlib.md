@@ -4535,9 +4535,9 @@ share one model of who is calling.
   requirement of its `ResourceHandler`s of the resource's type (generic
   over it; any denial denies, else one allowing allows), and its
   `AuthorizationResult` says why access was denied.
-- **What is not here**: attribute-based (Cedar-style) policies, a
-  `BootstrapContext`, and the web layer's authentication middleware (#102),
-  which binds the principal and calls an authorizer.
+- **What is not here**: attribute-based (Cedar-style) policies and a
+  `BootstrapContext`. The web layer's schemes and middleware, which bind
+  the principal and call an authorizer, are `Sable.Web`'s (#102, below).
 
 ### Rate limiting
 
@@ -4996,6 +4996,71 @@ database's own health check (there is no database module: a
 `X-Forwarded-*` fields are read), multipart byte ranges, streaming a large
 file (a file is read whole as it is served), and output-cache stores
 other than memory.
+
+### Authentication and authorization
+
+`Sable.Web` authenticates requests and authorizes endpoints as ASP.NET
+Core does (#102), on Sable.Security's `Principal`, `Policy` and
+`Authorizer`, Sable.Crypto.Jose's `JwtValidator`, `OpenIdConfiguration`
+and `JsonWebKeySetCache`, and Sable.Crypto.DataProtection's `DataProtector`.
+
+- **Schemes.** An `AuthenticationScheme` authenticates a request
+  (`AuthenticateResult`: nothing of its own, a principal, or credentials
+  that are not good), challenges one that must authenticate (401, or a
+  redirect), forbids one that may not (403), and, where it keeps a sign-in,
+  signs in and out; one that is a round trip elsewhere answers its own
+  callback (`handleRequest`). `Authentication` holds the schemes, the
+  default one (the first) and the challenge's and forbidding's, and a
+  `ClaimsTransformation` run on every principal a scheme authenticates.
+  `AuthenticationMiddleware` authenticates each request by the default,
+  sets `context.principal` and binds it as `Principal.current`; a handler
+  takes a `Principal` as a parameter.
+- **The schemes there are.** `JwtBearerScheme` (RFC 6750; `discover` reads
+  the issuer, its JWK Set and its algorithms from its OpenID
+  configuration, the keys fetched again when a token names one the set has
+  not, at most once each refetch interval), `CookieScheme` (the principal
+  in a cookie protected by a `DataProtector` of the scheme's purpose, its
+  lifetime protected with it, sliding), `CertificateScheme` (the client
+  certificate the server's TLS verified, `ConnectionInfo.clientCertificates`)
+  and `OpenIdConnectScheme` (the authorization code flow with PKCE, the state
+  and the nonce, signing in by a cookie scheme). Each takes a `Clock` of UTC
+  time, a `TestClock` in tests.
+- **Authorization of endpoints** is by conventions, as CORS and rate
+  limiting are: `requireAuthorization()` (the default policy, authenticated),
+  `requireAuthorization("name", …)` (the options' policies), and
+  `requireAuthorization(policy)` (a `Policy` value), on an endpoint or a
+  group, every one required; `allowAnonymous()` lets anyone through
+  whatever the groups or the fallback policy say. `AuthorizationMiddleware`
+  evaluates them by an `Authorizer`, a policy naming schemes
+  (`Policy.scheme`) of the principal those schemes authenticate; a handler
+  authorizes a resource it has read by `context.authorize(policy,
+  resource:)`, through the authorizer's `ResourceHandler`s. There is no
+  `@authorize` attribute: an attribute of the library's own would make
+  every program read the library from its source (docs/05 §5.4), and the
+  convention says the same where the route is made.
+
+The security review the issue asks for, each point a test of
+`tests/lib/Sable.Web/AuthenticationTests.sb`:
+
+| Concern | What is done |
+|---|---|
+| Algorithm confusion | A bearer scheme or an OpenID Connect scheme allows the algorithms named and no other, never "none" (a validator allowing it is a programming error), and the provider's asymmetric ones where none is named, never its HMACs; a key is used only by the algorithm of its type, so an RSA or EC public key is never taken as an HMAC secret, even where HS256 is allowed too. |
+| Clock skew | A token's `exp`, `nbf` and `iat` are held to the scheme's clock, a minute of skew allowed (`JwtValidator.clockSkew`); a cookie's and a correlation's lifetimes are protected with them and read by the scheme's clock, with no skew. |
+| Keys | The JWK Set is fetched over https unless told, kept as its `Cache-Control` says (a day at most), fetched again for a key id it has not at most once each five minutes, so a flood of made-up key ids cannot hammer the issuer. |
+| Tokens elsewhere | A bearer token is read from `Authorization` alone, never from the query; a client certificate from the connection alone, never from a field a proxy could set. |
+| Tampered cookies | A sign-in cookie is AES-256-GCM under a key of the scheme's purposes (`DataProtector`): a changed byte, or a cookie of another scheme or application, is refused. |
+| Cookie flags | `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, of the browser's session unless persistent; a sign-in cookie over 4096 bytes is refused at sign-in rather than dropped by the browser; the correlation cookie of OpenID Connect is `HttpOnly`, `SameSite=Lax`, of the callback path and of 15 minutes. |
+| CSRF | `SameSite=Lax` keeps the sign-in cookie from a cross-site POST, and `AntiforgeryMiddleware` still refuses an unsafe form request without the page's token, and any unsafe request of an endpoint that `requireAntiforgery()`; OpenID Connect's state is 32 random bytes kept in the correlation cookie and compared in constant time, so a callback started in another browser (login CSRF) is refused, and the cookie is removed whatever the outcome, so a callback is answered once. |
+| Replay and injection | The ID token's nonce must be the one sent; the code is exchanged with the PKCE verifier (S256); an ID token of several audiences must name the client as `azp`. |
+| Open redirects | A challenge's return URL is the request's own path; after a sign-in, only a path of this site is followed (`TypedResults.isLocalUrl`: a single leading `/`, no `\`, no control character), else `/`. |
+| What is said | A challenge says `invalid_token` and why the token was refused, nothing of the keys; a 403 says nothing of the policy. A policy named and not in the options is answered 500, never let through. |
+
+Not here: token acquisition as a client beyond the code flow's one token
+request (#280; refresh tokens, `private_key_jwt`, `client_secret_basic`),
+RP-initiated logout at the provider's `end_session_endpoint`, a
+`form_post` response mode, issuing tokens (#282), SAML (#283), a cookie
+split into chunks or kept in a store, and a certificate forwarded by a
+proxy that ends TLS.
 
 ### Command line
 

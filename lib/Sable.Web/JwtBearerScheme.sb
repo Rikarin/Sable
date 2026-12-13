@@ -1,0 +1,224 @@
+module Sable.Web
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Net.Http
+import Sable.Security
+import Sable.Serialize
+import Sable.Time
+import Sable.Validation
+import Sable.Web.Server
+
+/// The scheme of a JWT sent as a bearer token (`Authorization: Bearer
+/// <token>`, RFC 6750): validated by Sable.Crypto.Jose's `JwtValidator`
+/// (the algorithms allowed and no other, the issuer, the audience, the
+/// lifetime give or take its clock skew) with the validator's keys, or an
+/// issuer's JWK Set kept by a `JsonWebKeySetCache`, and its claims made an
+/// identity by a `ClaimMapping`. ASP.NET Core's `JwtBearerHandler`.
+///
+/// Secure defaults: no algorithm unless named, and never "none" (a scheme
+/// of an allow-list with it is a programming error); a token of an
+/// algorithm another than the one its key is for is refused (an RSA public
+/// key is never taken for an HMAC secret); the token is read from the
+/// `Authorization` field alone, never from the query; a challenge says
+/// `invalid_token` and why, nothing of the keys. `discover` takes the
+/// issuer, its keys and its algorithms from its OpenID configuration,
+/// over https alone unless told, and the asymmetric algorithms alone of
+/// those it names.
+///
+/// ```sable
+/// let key = JsonWebKey(EcdsaPrivateKey<P256>.generate().anyKey, keyId: "k1")
+/// let clock = TestClock(at: UtcDateTime.fromUnix(1000))
+/// var validator = JwtValidator(algorithms: [.Es256], keys: JsonWebKeySet([key.publicJwk!]))
+/// validator.issuers = ["https://id.example.com"]
+/// validator.audiences = ["orders"]
+/// let bearer = JwtBearerScheme(validator, clock: clock)
+///
+/// var claims = JwtClaims()
+/// claims.issuer = "https://id.example.com"
+/// claims.audiences = ["orders"]
+/// claims.subject = "ada"
+/// claims.expiration = .fromUnix(1600)
+/// let token = try! JsonWebToken.sign(claims, with: key, algorithm: .Es256)
+/// let context = RequestContext(HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Authorization", "Bearer " + token)])))
+/// let result = try! await bearer.authenticate(context)
+/// assert(result.principal?.first(.subject)?.value == "ada")
+/// ```
+@immutable
+public final class JwtBearerScheme: AuthenticationScheme {
+    public let name: String
+
+    /// What a token must be.
+    public let validator: JwtValidator
+
+    /// The issuer's keys, fetched and kept; none for the validator's own.
+    public let keys: JsonWebKeySetCache?
+
+    /// How a token's claims become an identity.
+    public let mapping: ClaimMapping
+
+    let clock: AuthClock
+
+    /// The scheme of tokens the validator takes, verified with the keys of
+    /// the cache if one is given, else the validator's, by the clock's
+    /// time. A validator of no algorithm, or of "none", is a programming
+    /// error.
+    public init<C: Clock>(_ validator: JwtValidator, keys: JsonWebKeySetCache? = none, mapping: ClaimMapping = .standard, name: String = "Bearer", clock: C)
+        where C.Instant == UtcDateTime {
+        precondition(!validator.algorithms.isEmpty, "a bearer scheme allows at least one algorithm")
+        precondition(!validator.algorithms.contains(.Unsecured), "a bearer scheme never allows unsigned tokens")
+        self.name = name
+        self.validator = validator
+        self.keys = keys
+        self.mapping = mapping
+        self.clock = AuthClock(clock)
+    }
+
+    /// The scheme by the system's time.
+    public convenience init(_ validator: JwtValidator, keys: JsonWebKeySetCache? = none, mapping: ClaimMapping = .standard, name: String = "Bearer") {
+        self.init(validator, keys: keys, mapping: mapping, name: name, clock: SystemClock())
+    }
+
+    /// The scheme of the tokens an OpenID Provider issues for the audience:
+    /// its configuration fetched from the authority (`OpenIdConfiguration.fetch`),
+    /// its 'iss' the issuer required, its JWK Set the keys, fetched as
+    /// needed and kept (`JsonWebKeySetCache`), and the algorithms those
+    /// given or, if none is, the asymmetric ones it names. `Unavailable` if
+    /// the configuration cannot be fetched, `Unsupported` if no algorithm
+    /// is left.
+    ///
+    /// ```sable
+    /// let fake = FakeHttpHandler()
+    /// fake.respond(.ok, text: "{\"issuer\":\"https://id.example.com\",\"jwks_uri\":\"https://id.example.com/keys\",\"id_token_signing_alg_values_supported\":[\"RS256\",\"HS256\",\"none\"]}")
+    /// let bearer = try! await JwtBearerScheme.discover(authority: "https://id.example.com", audience: "orders", client: HttpClient(fake), clock: TestClock(at: UtcDateTime.unixEpoch))
+    /// assert(bearer.validator.algorithms == [.Rs256] && bearer.validator.issuers == ["https://id.example.com"])
+    /// assert(bearer.keys?.uri == "https://id.example.com/keys")
+    /// ```
+    public static fn discover<C: Clock>(
+        authority: String, audience: String, algorithms: JwsAlgorithm[>..] = [], client: HttpClient = HttpClient(), requiresHttps: Bool = true,
+        mapping: ClaimMapping = .standard, name: String = "Bearer", clock: C
+    ) async throws(JoseError) -> JwtBearerScheme where C.Instant == UtcDateTime {
+        let configuration = try await OpenIdConfiguration.fetch(issuer: authority, client: client, requiresHttps: requiresHttps)
+        var validator = JwtValidator(algorithms: try JwtBearerScheme.allowed(algorithms, configuration))
+        validator.issuers = [configuration.issuer]
+        validator.audiences = [audience]
+        let cache = JsonWebKeySetCache(uri: configuration.jwksUri, client: client, clock: clock)
+        return JwtBearerScheme(validator, keys: cache, mapping: mapping, name: name, clock: clock)
+    }
+
+    /// The algorithms given, or the provider's asymmetric ones: `none`
+    /// and the HMACs (whose secret a provider's JWK Set never has) left
+    /// out.
+    static fn allowed(_ given: JwsAlgorithm[>..], _ configuration: OpenIdConfiguration) throws(JoseError) -> JwsAlgorithm[>..] {
+        var found: JwsAlgorithm[>..] = []
+        if !given.isEmpty {
+            for algorithm in given {
+                if algorithm != .Unsecured {
+                    found.append(algorithm)
+                }
+            }
+        } else {
+            for algorithm in configuration.signingAlgorithms {
+                if algorithm != .Hs256 && algorithm != .Hs384 && algorithm != .Hs512 {
+                    found.append(algorithm)
+                }
+            }
+        }
+
+        if found.isEmpty {
+            throw .Unsupported(reason: "'\(configuration.issuer)' names no signing algorithm that may be allowed")
+        }
+
+        return found
+    }
+
+    var errorKey: String => "Sable.Web.BearerError:" + name
+
+    /// The token of an `Authorization` field of the Bearer scheme; none for
+    /// another scheme, or an empty token.
+    ///
+    /// ```sable
+    /// assert(JwtBearerScheme.token(of: "Bearer abc.def.ghi") == "abc.def.ghi")
+    /// assert(JwtBearerScheme.token(of: "bearer   abc") == "abc")
+    /// assert(JwtBearerScheme.token(of: "Basic YWRhOnB3") == none && JwtBearerScheme.token(of: "Bearer ") == none)
+    /// ```
+    public static fn token(of field: String) -> String? {
+        let text = field.trimmed().toString()
+        if text.utf8Count < 8 {
+            return none
+        }
+
+        if text.slice(from: 0, to: 6).asciiLowercased() != "bearer" || text.slice(from: 6, to: 7) != " " {
+            return none
+        }
+
+        let token = text.slice(from: 7, to: text.count).trimmed().toString()
+        return token.isEmpty ? none : token
+    }
+
+    public async fn authenticate(_ context: RequestContext) throws -> AuthenticateResult {
+        guard let field = context.header("Authorization") else {
+            return .NoResult
+        }
+
+        guard let token = JwtBearerScheme.token(of: field) else {
+            return .NoResult
+        }
+
+        var read: JsonWebToken? = none
+        do {
+            if let cache = keys {
+                read = try await validator.validate(token, keys: cache, clock: clock)
+            } else {
+                read = try validator.validate(token, clock: clock)
+            }
+        } catch {
+            let reason = error.description()
+            context.setItem(errorKey, reason)
+            return .Failure(reason: reason)
+        }
+
+        let valid = read!
+        // A JWT's claims are an object.
+        let identity = mapping.identity(from: object(valid.claims.members), scheme: name)!
+        var properties = AuthenticationProperties()
+        properties.issuedAt = valid.claims.issuedAt
+        properties.expiresAt = valid.claims.expiration
+        return .Success(principal: Principal(identity), properties: properties)
+    }
+
+    /// 401 with `WWW-Authenticate: Bearer`, and `error="invalid_token"`
+    /// and why where the request's token was not good (RFC 6750 §3).
+    public async fn challenge(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        var value = "Bearer"
+        if let reason = context.item(errorKey, as: String.self) {
+            value += " error=\"invalid_token\", error_description=\"" + JwtBearerScheme.quotable(reason) + "\""
+        }
+
+        var response = try ProblemDetails.of(.unauthorized).response(in: context)
+        response.headers.set("WWW-Authenticate", value)
+        return response
+    }
+
+    /// 403 with `WWW-Authenticate: Bearer error="insufficient_scope"`
+    /// (RFC 6750 §3.1).
+    public async fn forbid(_ context: RequestContext, _ properties: AuthenticationProperties) throws -> HttpResponse {
+        var response = try ProblemDetails.of(.forbidden).response(in: context)
+        response.headers.set("WWW-Authenticate", "Bearer error=\"insufficient_scope\"")
+        return response
+    }
+
+    /// The text as an `error_description` may have it: printable ASCII,
+    /// no '"' or '\' (RFC 6750 §3).
+    static fn quotable(_ text: String) -> String {
+        var kept: U8[>..] = []
+        for byte in text.utf8Bytes() {
+            if byte >= 0x20 && byte < 0x7F && byte != 0x22 && byte != 0x5C {
+                kept.append(byte)
+            }
+        }
+
+        return (try? String.fromUtf8(kept)) ?? ""
+    }
+}

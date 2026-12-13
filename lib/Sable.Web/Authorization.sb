@@ -1,0 +1,349 @@
+module Sable.Web
+
+import Sable.Net.Http
+import Sable.Security
+import Sable.Validation
+import Sable.Web.Server
+
+// Authorization of endpoints: ASP.NET Core's `RequireAuthorization`,
+// `AllowAnonymous` and `UseAuthorization`. An endpoint, or a group of
+// them, says which policies it requires; the middleware evaluates them by
+// Sable.Security's `Authorizer`, and answers one who has not authenticated
+// with the scheme's challenge (401), one who has and may not with its
+// refusal (403). A policy is a value, or the name of one in the options;
+// there is no attribute for it: an attribute of the library's own would
+// make every program read the library from its source (docs/05 §5.4), and
+// a convention on the endpoint says the same where the route is made.
+
+/// What an endpoint or a group requires.
+union AuthorizeData {
+    /// The options' default policy.
+    Default
+
+    /// The options' policy of the name.
+    Named(name: String)
+
+    /// The policy itself.
+    Required(policy: Policy)
+}
+
+/// The policies endpoints name, the one `requireAuthorization()` with no
+/// name requires, and the one an endpoint that requires none is held to.
+/// ASP.NET Core's `AuthorizationOptions`.
+///
+/// ```sable
+/// var options = AuthorizationOptions()
+/// options.addPolicy("admins", Policy.authenticated.requireRole("admin"))
+/// options.fallbackPolicy = .authenticated
+/// assert(options.policies["admins"] != none && options.defaultPolicy.description == "authenticated")
+/// ```
+public struct AuthorizationOptions: Sendable {
+    /// The policies, by name.
+    public var policies: [String: Policy] = [:]
+
+    /// What `requireAuthorization()` with no name requires: an
+    /// authenticated principal.
+    public var defaultPolicy: Policy = .Authenticated
+
+    /// What an endpoint that requires no policy and does not allow
+    /// anonymous callers is held to: none, so that such an endpoint is
+    /// open, unless one is given (`.authenticated` closes every endpoint
+    /// that does not say otherwise).
+    public var fallbackPolicy: Policy? = none
+
+    public init() { }
+
+    /// The policy, by the name.
+    public mutating fn addPolicy(_ name: String, _ policy: Policy) {
+        policies[name] = policy
+    }
+}
+
+extension Endpoint {
+    /// Its requests held to the options' policies of the names, every one;
+    /// to the default policy (authenticated) where no name is given.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+    /// app.use(AuthorizationMiddleware())
+    /// app.get("/account") { () in "mine" }.requireAuthorization()
+    /// app.get("/") { () in "open" }
+    /// assert((await app.handle(HttpServerRequest(.get, "/account"))).status == .unauthorized)
+    /// assert((await app.handle(HttpServerRequest(.get, "/"))).status == .ok)
+    /// ```
+    @discardable
+    public fn requireAuthorization(_ policies: String...) -> Endpoint {
+        settings.withLock { (all: inout EndpointSettings) in
+            if policies.isEmpty {
+                all.authorization.append(.Default)
+            }
+
+            for name in policies {
+                all.authorization.append(.Named(name: name))
+            }
+        }
+
+        return self
+    }
+
+    /// Its requests held to the policy: a role, a claim, a named
+    /// requirement of Sable.Security's.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+    /// app.use(AuthorizationMiddleware())
+    /// app.get("/admin") { () in "admin" }.requireAuthorization(Policy.role("admin"))
+    /// assert((await app.handle(HttpServerRequest(.get, "/admin"))).status == .unauthorized)
+    /// ```
+    @discardable
+    public fn requireAuthorization(_ policy: Policy) -> Endpoint {
+        settings.withLock { $0.authorization.append(.Required(policy: policy)) }
+        return self
+    }
+
+    /// Its requests let through whoever makes them, whatever its groups or
+    /// the fallback policy require.
+    @discardable
+    public fn allowAnonymous() -> Endpoint {
+        return with(AuthorizationMiddleware.metadataKey, "anonymous")
+    }
+
+    /// What its groups require, the outermost first, then what it does.
+    var authorizationData: AuthorizeData[>..] {
+        get {
+            var all: AuthorizeData[>..] = []
+            for group in groups.withLock({ $0 }) {
+                all.append(contentsOf: group.withLock { $0.authorization })
+            }
+
+            all.append(contentsOf: settings.withLock { $0.authorization })
+            return all
+        }
+    }
+}
+
+extension RouteGroup {
+    /// Its endpoints' requests held to the options' policies of the names;
+    /// to the default policy where no name is given.
+    ///
+    /// ```sable
+    /// let app = WebApplication()
+    /// app.use(AuthenticationMiddleware(Authentication([CookieScheme()])))
+    /// app.use(AuthorizationMiddleware())
+    /// let admin = app.group("/admin").requireAuthorization()
+    /// admin.get("/users") { () in "users" }
+    /// admin.get("/health") { () in "up" }.allowAnonymous()
+    /// assert((await app.handle(HttpServerRequest(.get, "/admin/users"))).status == .unauthorized)
+    /// assert((await app.handle(HttpServerRequest(.get, "/admin/health"))).status == .ok)
+    /// ```
+    @discardable
+    public fn requireAuthorization(_ policies: String...) -> RouteGroup {
+        settings.withLock { (all: inout GroupSettings) in
+            if policies.isEmpty {
+                all.authorization.append(.Default)
+            }
+
+            for name in policies {
+                all.authorization.append(.Named(name: name))
+            }
+        }
+
+        return self
+    }
+
+    /// Its endpoints' requests held to the policy.
+    @discardable
+    public fn requireAuthorization(_ policy: Policy) -> RouteGroup {
+        settings.withLock { $0.authorization.append(.Required(policy: policy)) }
+        return self
+    }
+
+    /// Its endpoints' requests let through whoever makes them.
+    @discardable
+    public fn allowAnonymous() -> RouteGroup {
+        return with(AuthorizationMiddleware.metadataKey, "anonymous")
+    }
+}
+
+/// The middleware that holds each request to what its endpoint requires
+/// (`requireAuthorization`, its groups' too, every one), or to the
+/// fallback policy where it requires nothing; an endpoint that allows
+/// anonymous callers (`allowAnonymous`) is not held to anything. A policy
+/// that names schemes (`Policy.scheme`) is evaluated of the principal
+/// those schemes authenticate, not the default's. A principal not
+/// authenticated is answered with the scheme's challenge, one authenticated
+/// with its refusal; the reasons are not sent. A policy named and not in
+/// the options is a mistake of the program's, answered 500, never let
+/// through. It comes after `AuthenticationMiddleware`. ASP.NET Core's
+/// `UseAuthorization`.
+///
+/// ```sable
+/// var options = AuthorizationOptions()
+/// options.addPolicy("writers", Policy.claim("scope", "orders:write"))
+/// let app = WebApplication()
+/// app.use { context, next in
+///     // A scheme of a test's: everyone is Ada.
+///     context.principal = Principal.authenticated("ada", claims: [Claim(.scope, "orders:read")])
+///     return try await next.run(context)
+/// }
+/// app.use(AuthorizationMiddleware(options))
+/// app.get("/orders") { () in "orders" }.requireAuthorization(Policy.claim("scope", "orders:read"))
+/// app.post("/orders") { () in "made" }.requireAuthorization("writers")
+/// assert((await app.handle(HttpServerRequest(.get, "/orders"))).status == .ok)
+/// assert((await app.handle(HttpServerRequest(.post, "/orders"))).status == .forbidden)
+/// ```
+@immutable
+public final class AuthorizationMiddleware: Middleware {
+    public let options: AuthorizationOptions
+
+    /// What evaluates the policies, and the handlers of their named
+    /// requirements.
+    public let authorizer: Authorizer
+
+    public init(_ options: AuthorizationOptions = AuthorizationOptions(), authorizer: Authorizer = Authorizer.shared) {
+        self.options = options
+        self.authorizer = authorizer
+    }
+
+    /// The metadata key of an endpoint that allows anonymous callers
+    /// ("anonymous").
+    public static var metadataKey: String => "authorization"
+
+    static var itemKey: String => "Sable.Web.Authorizer"
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        context.setItem(AuthorizationMiddleware.itemKey, authorizer)
+        if context.endpointMetadata(AuthorizationMiddleware.metadataKey) == "anonymous" {
+            return try await next.run(context)
+        }
+
+        var parts: Policy[>..] = []
+        if let endpoint = context.endpoint {
+            for data in endpoint.authorizationData {
+                match data {
+                    case .Default => parts.append(options.defaultPolicy)
+                    case .Named(let name) => {
+                        guard let policy = options.policies[name] else {
+                            return try ProblemDetails.of(.internalServerError).response(in: context)
+                        }
+
+                        parts.append(policy)
+                    }
+                    case .Required(let policy) => parts.append(policy)
+                }
+            }
+        }
+
+        if parts.isEmpty {
+            guard let fallback = options.fallbackPolicy else {
+                return try await next.run(context)
+            }
+
+            parts.append(fallback)
+        }
+
+        let policy = parts.count == 1 ? parts[0] : .all(parts)
+        var principal = context.principal
+        var schemes: String[>..] = []
+        AuthorizationMiddleware.schemes(of: policy, into: &schemes)
+        if !schemes.isEmpty {
+            if let authentication = context.authentication {
+                var identities: Identity[>..] = []
+                for name in schemes {
+                    if let found = (try await authentication.authenticate(context, scheme: name)).principal {
+                        identities.append(contentsOf: found.identities)
+                    }
+                }
+
+                principal = Principal(identities: identities)
+                context.principal = principal
+            }
+        }
+
+        let result = try await authorizer.check(principal, policy)
+        if result.allowed {
+            return try await principal.with { try await next.run(context) }
+        }
+
+        context.setItem("Sable.Web.AuthorizationResult", result)
+        let scheme = schemes.isEmpty ? none : schemes[0]
+        if !principal.isAuthenticated {
+            return try await context.challenge(scheme: scheme)
+        }
+
+        return try await context.forbid(scheme: scheme)
+    }
+
+    /// The schemes the policy names, each once, in order.
+    static fn schemes(of policy: Policy, into found: inout String[>..]) {
+        match policy {
+            case .Scheme(let schemes) => {
+                for scheme in schemes {
+                    if !found.contains(scheme) {
+                        found.append(scheme)
+                    }
+                }
+            }
+            case .All(let policies) => {
+                for part in policies {
+                    AuthorizationMiddleware.schemes(of: part, into: &found)
+                }
+            }
+            case .AnyOf(let policies) => {
+                for part in policies {
+                    AuthorizationMiddleware.schemes(of: part, into: &found)
+                }
+            }
+            case .Not(let inner) => AuthorizationMiddleware.schemes(of: inner, into: &found)
+            default              => { }
+        }
+    }
+}
+
+extension RequestContext {
+    /// Whether the request's principal meets the policy for the resource,
+    /// and if not why not, by the authorization middleware's authorizer
+    /// (`Authorizer.shared` where none ran): what a handler asks of a
+    /// resource it has read, the order a principal may change only if it
+    /// is its owner. ASP.NET Core's `IAuthorizationService.AuthorizeAsync`.
+    ///
+    /// ```sable
+    /// struct Order: Sendable { let owner: String }
+    /// struct OwnsOrder: ResourceHandler {
+    ///     var requirement: String => "owner"
+    ///     async fn decide(_ principal: Principal, _ order: Order) throws -> AuthorizationDecision {
+    ///         return principal.name == order.owner ? .Allow : .Deny(reason: "not the owner")
+    ///     }
+    /// }
+    /// let authorizer = Authorizer()
+    /// authorizer.add(OwnsOrder())
+    /// let app = WebApplication()
+    /// app.use { context, next in
+    ///     context.principal = Principal.authenticated("ada")
+    ///     return try await next.run(context)
+    /// }
+    /// app.use(AuthorizationMiddleware(authorizer: authorizer))
+    /// app.put("/orders/{owner}") { (context: RequestContext) -> HttpResponse in
+    ///     let order = Order(owner: context.route("owner")!)
+    ///     if !(try await context.authorize(.requirement("owner"), resource: order)).allowed {
+    ///         return try await context.forbid()
+    ///     }
+    ///     return HttpResponse(.noContent)
+    /// }
+    /// assert((await app.handle(HttpServerRequest(.put, "/orders/ada"))).status == .noContent)
+    /// assert((await app.handle(HttpServerRequest(.put, "/orders/bob"))).status == .forbidden)
+    /// ```
+    public fn authorize<R: Sendable>(_ policy: Policy, resource: R) async throws -> AuthorizationResult {
+        let authorizer = item(AuthorizationMiddleware.itemKey, as: Authorizer.self) ?? Authorizer.shared
+        return try await authorizer.check(principal, policy, resource: resource)
+    }
+
+    /// Whether the request's principal meets the policy, its named
+    /// requirements decided by their handlers of no resource.
+    public fn authorize(_ policy: Policy) async throws -> AuthorizationResult {
+        let authorizer = item(AuthorizationMiddleware.itemKey, as: Authorizer.self) ?? Authorizer.shared
+        return try await authorizer.check(principal, policy)
+    }
+}

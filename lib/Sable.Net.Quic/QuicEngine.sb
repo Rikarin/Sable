@@ -252,6 +252,15 @@ public struct QuicEngine: Sendable {
     /// server moves too.
     var pingPending: Bool = false
 
+    /// Whether the path in use is to the server's preferred address (RFC
+    /// 9000 §9.6): on a client, that it moved there; on a server, that what
+    /// it sends goes from there, as the client's last packets came there.
+    public private(set) var usesPreferredAddress: Bool = false
+
+    /// Whether the datagram being taken in came to the server's preferred
+    /// address.
+    var receivingViaPreferred: Bool = false
+
     /// How many packets were sent, received, and lost.
     public private(set) var packetsSent: Int = 0
     public private(set) var packetsReceived: Int = 0
@@ -377,6 +386,16 @@ public struct QuicEngine: Sendable {
         parameters.originalDestinationConnectionId = originalDestination.toArray()
         parameters.retrySourceConnectionId = retrySource
         parameters.statelessResetToken = token
+        // The preferred address's id is of sequence number 1, given in the
+        // parameter rather than in NEW_CONNECTION_ID.
+        var preferredId: U8[>..] = []
+        var preferredToken: U8[>..] = []
+        if let preferred = options.preferredAddress {
+            preferredId = SecureRandom.bytes(QuicEngine.idLength)
+            preferredToken = QuicEngine.resetToken(preferredId, key: resetKey)
+            parameters.preferredAddress = QuicPreferredAddress(v4: preferred.ip.isV4 ? preferred : none, v6: preferred.ip.isV4 ? none : preferred, connectionId: preferredId, statelessResetToken: preferredToken)
+        }
+
         let tls = TlsServerConnection(options: options.tls, quicTransportParameters: parameters.encoded(), earlyDataContext: QuicEngine.earlyDataContext(parameters))
         self.init(isClient: false, remote: address, options: options.connection, resetKey: resetKey, tls: .Server(tls), originalDestination: originalDestination, version: version, now: now)
         self.retrySource = retrySource
@@ -392,6 +411,11 @@ public struct QuicEngine: Sendable {
         issuesTokens = resetKey != none && options.issuesTokens
         localIds = [LocalConnectionId(sequence: 0, id: source, token: token)]
         nextLocalSequence = 1
+        if options.preferredAddress != none {
+            localIds.append(LocalConnectionId(sequence: 1, id: preferredId, token: preferredToken))
+            nextLocalSequence = 2
+        }
+
         spaces[0].readKeys = .initial(connectionId: destination, client: true, version: version)
         spaces[0].writeKeys = .initial(connectionId: destination, client: false, version: version)
         // The id the client chose first, until it has this end's.

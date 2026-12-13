@@ -68,26 +68,51 @@ public final class QuicListener {
     /// system chose.
     public let localAddress: SocketAddress
 
-    init(_ socket: UdpSocket, _ options: QuicListenerOptions) {
+    /// The socket of the preferred address its clients are given, if the
+    /// options have one, and the ECN mark it is set to.
+    let preferredSocket: UdpSocket?
+    let preferredEcnMark: Mutex<Int>
+
+    /// The preferred address its clients move to, if the options have one
+    /// (`QuicListenerOptions.preferredAddress`): with port 0 asked for, the
+    /// port the system chose.
+    public let preferredAddress: SocketAddress?
+
+    init(_ socket: UdpSocket, _ preferred: UdpSocket?, _ options: QuicListenerOptions) {
         self.socket = socket
-        self.options = options
+        preferredSocket = preferred
         ecnMark = Mutex(QuicConnection.socketReady(socket))
+        preferredEcnMark = Mutex(preferred != none ? QuicConnection.socketReady(preferred!) : -2)
         localAddress = socket.localAddress
+        preferredAddress = preferred?.localAddress
+        var given = options
+        given.preferredAddress = preferredAddress
+        self.options = given
     }
 
-    /// A listener on the address, reading at once.
+    /// A listener on the address, reading at once; and on the preferred
+    /// address too, if the options have one.
     public static fn bind(_ address: SocketAddress, options: QuicListenerOptions) throws(QuicError) -> QuicListener {
         var socket: UdpSocket? = none
+        var preferred: UdpSocket? = none
         do {
             socket = try .bind(address)
+            if let other = options.preferredAddress {
+                preferred = try .bind(other)
+            }
         } catch {
+            socket?.close()
             throw .Io(error)
         }
 
         _ = try? socket!.setDontFragment(true)
-        let listener = QuicListener(socket!, options)
+        _ = try? preferred?.setDontFragment(true)
+        let listener = QuicListener(socket!, preferred, options)
         unsafe {
-            _ = Task.detached { await listener.receive() }
+            _ = Task.detached { await listener.receive(from: socket!, preferred: false) }
+            if let other = preferred {
+                _ = Task.detached { await listener.receive(from: other, preferred: true) }
+            }
         }
 
         return listener
@@ -116,6 +141,7 @@ public final class QuicListener {
 
         accepted.close()
         socket.close()
+        preferredSocket?.close()
         for (_, connection) in all {
             connection.abandon()
         }
@@ -123,9 +149,9 @@ public final class QuicListener {
 
     // ---- Routing --------------------------------------------------------------------
 
-    /// The socket read, each datagram handed to its connection or answered,
-    /// until it closes.
-    fn receive() async {
+    /// A socket read, each datagram handed to its connection or answered,
+    /// until it closes: the listener's, or that of its preferred address.
+    fn receive(from socket: UdpSocket, preferred: Bool) async {
         // A datagram of a connection's, short headers all of its id, is
         // handed over as it came, in a buffer kept for that.
         var buffer = QuicConnection.receiveBuffer()
@@ -148,7 +174,7 @@ public final class QuicListener {
                 id.copy(from: buffer[1..<1 + QuicEngine.idLength])
                 let found = routes.withLock { $0.connections[id] }
                 if let connection = QuicListener.sameConnection(buffer[0..<got.count], size, found) {
-                    _ = connection.deliver(QuicConnection.handed(buffer[0..<got.count]), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize)
+                    _ = connection.deliver(QuicConnection.handed(buffer[0..<got.count]), count: got.count, from: got.source, ecn: got.ecn, segmentSize: got.segmentSize, preferred: preferred)
                     continue
                 }
             }
@@ -156,7 +182,7 @@ public final class QuicListener {
             var at = 0
             while at < got.count {
                 let end = got.count - at < size ? got.count : at + size
-                await route(buffer[at..<end].toArray(), from: got.source, ecn: got.ecn)
+                await route(buffer[at..<end].toArray(), from: got.source, ecn: got.ecn, via: socket, preferred: preferred)
                 at = end
             }
         }
@@ -188,14 +214,17 @@ public final class QuicListener {
         return connection
     }
 
-    fn route(_ bytes: U8[>..], from source: SocketAddress, ecn: EcnCodepoint) async {
+    /// A datagram that came to the socket handed to its connection, or
+    /// answered from the socket. Connections begin at the listener's own
+    /// address alone, not at its preferred one.
+    fn route(_ bytes: U8[>..], from source: SocketAddress, ecn: EcnCodepoint, via socket: UdpSocket, preferred: Bool) async {
         guard let header = QuicPacketHeader.parse(bytes, at: 0, idLength: QuicEngine.idLength) else {
             return
         }
 
         let found = routes.withLock { $0.connections[header.destination.toArray()] }
         if let connection = found {
-            _ = connection.deliver(bytes, count: bytes.count, from: source, ecn: ecn)
+            _ = connection.deliver(bytes, count: bytes.count, from: source, ecn: ecn, preferred: preferred)
             return
         }
 
@@ -204,20 +233,20 @@ public final class QuicListener {
             // reset, as the id's token says.
             let token = QuicEngine.resetToken(header.destination, key: key)
             if let reset = QuicPacketHeader.statelessReset(token: token, answering: bytes.count) {
-                await send(reset, to: source)
+                await send(reset, to: source, via: socket)
             }
 
             return
         }
 
-        if header.kind == QuicPacketHeader.versionNegotiation {
+        if header.kind == QuicPacketHeader.versionNegotiation || preferred {
             return
         }
 
         let spoken = QuicEngine.spoken(options.connection)
         if !spoken.contains(QuicVersion(header.version)) {
             if bytes.count >= 1200 {
-                await send(QuicPacketHeader.versionNegotiation(destination: header.source, source: header.destination, versions: spoken), to: source)
+                await send(QuicPacketHeader.versionNegotiation(destination: header.source, source: header.destination, versions: spoken), to: source, via: socket)
             }
 
             return
@@ -239,7 +268,7 @@ public final class QuicListener {
             if header.token.isEmpty || isAddressToken {
                 let id = SecureRandom.bytes(QuicEngine.idLength)
                 let token = retryToken(original: header.destination, retrySource: id, address: source)
-                await send(QuicPacketHeader.retry(destination: header.source, source: id, token: token, originalDestination: header.destination, version: QuicVersion(header.version)), to: source)
+                await send(QuicPacketHeader.retry(destination: header.source, source: id, token: token, originalDestination: header.destination, version: QuicVersion(header.version)), to: source, via: socket)
                 return
             }
 
@@ -276,7 +305,7 @@ public final class QuicListener {
         connection.start(receiving: false)
     }
 
-    fn send(_ bytes: U8[>..], to address: SocketAddress) async {
+    fn send(_ bytes: U8[>..], to address: SocketAddress, via socket: UdpSocket) async {
         do {
             try await socket.send(bytes, to: address)
         } catch {

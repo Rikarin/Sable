@@ -11,13 +11,16 @@ extension QuicEngine {
     /// dropped, as RFC 9000 says; a fault of the peer's closes the
     /// connection, and `error` says why.
     /// The ECN codepoint it came with, where its socket tells it, is
-    /// counted for the peer to hear of (RFC 9000 §13.4.1).
-    public mutating fn receive(_ datagram: U8[:], from address: SocketAddress, now: Instant, ecn: EcnCodepoint = .NotEct) {
+    /// counted for the peer to hear of (RFC 9000 §13.4.1). A server's
+    /// datagram that came to its preferred address says so: what it sends
+    /// goes from there once the client's packets do.
+    public mutating fn receive(_ datagram: U8[:], from address: SocketAddress, now: Instant, ecn: EcnCodepoint = .NotEct, viaPreferredAddress: Bool = false) {
         if phase == .Closed || phase == .Draining {
             return
         }
 
         receivingEcn = ecn
+        receivingViaPreferred = viaPreferredAddress
         bytesReceived += datagram.count
         var at = 0
         var openedAny = false
@@ -289,8 +292,13 @@ extension QuicEngine {
 
         lastActivity = now
         elicitingSentSinceReceive = false
-        if space == 2 && !isClient && !probing && address != remoteAddress && number == spaces[2].largestReceived {
-            migrate(to: address, now)
+        if space == 2 && !isClient && !probing && number == spaces[2].largestReceived {
+            if address != remoteAddress {
+                migrate(to: address, now)
+            }
+
+            // The client moved to the preferred address, or back.
+            usesPreferredAddress = receivingViaPreferred
         }
 
         return true
@@ -732,6 +740,18 @@ extension QuicEngine {
             }
 
             peerIds[0].token = parameters.statelessResetToken
+            if let preferred = parameters.preferredAddress {
+                // The id to send with at the preferred address, sequence
+                // number 1.
+                var known = false
+                for each in peerIds {
+                    known = known || each.sequence == 1
+                }
+
+                if !known {
+                    peerIds.append(PeerConnectionId(sequence: 1, id: preferred.connectionId, token: preferred.statelessResetToken))
+                }
+            }
         }
 
         peerParameters = parameters
@@ -766,6 +786,51 @@ extension QuicEngine {
         }
 
         discardSpace(1, now)
+        if isClient {
+            moveToPreferredAddress(now)
+        }
+    }
+
+    /// A client whose server gave a preferred address of the family it
+    /// speaks moves there once the handshake is confirmed (RFC 9000 §9.6.1):
+    /// its datagrams go to the address with the id given for it, the old id
+    /// retired, and the path is challenged, with a PING the server moves
+    /// for. If the path does not answer, datagrams go back to the address
+    /// the handshake was with.
+    mutating fn moveToPreferredAddress(_ now: Instant) {
+        guard let parameters = peerParameters, let preferred = parameters.preferredAddress, let address = preferred.address(for: remoteAddress.ip.family) else {
+            return
+        }
+
+        if address == remoteAddress || isClosing {
+            return
+        }
+
+        var kept: PeerConnectionId[>..] = []
+        var found = false
+        for each in peerIds {
+            if each.sequence == 1 {
+                found = true
+            }
+
+            if each.sequence != peerIdInUse {
+                kept.append(each)
+            }
+        }
+
+        if !found {
+            return
+        }
+
+        retirePending.append(peerIdInUse)
+        peerIds = kept
+        peerIdInUse = 1
+        previousAddress = remoteAddress
+        remoteAddress = address
+        usesPreferredAddress = true
+        challengePath(now)
+        pingPending = true
+        congestion = QuicCongestion(options.congestionControl, datagramSize: QuicEngine.datagramSize)
     }
 
     /// A space's keys discarded, and its packets in flight forgotten.
@@ -969,6 +1034,9 @@ extension QuicEngine {
     mutating fn pathFailed() {
         if let address = previousAddress {
             remoteAddress = address
+            if isClient {
+                usesPreferredAddress = false
+            }
         }
 
         previousAddress = none

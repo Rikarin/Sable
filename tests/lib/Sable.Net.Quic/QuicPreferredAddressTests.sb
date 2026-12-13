@@ -1,0 +1,179 @@
+module QuicPreferredAddressTests
+
+// A server's preferred address (RFC 9000 §9.6) (Sable.Net.Quic): the
+// client moves there once the handshake is confirmed, with the connection
+// id given for it, and the server sends from there once the client's
+// packets come there; a preferred address that does not answer is given
+// up; one of another family is not moved to; the parameter encoded and
+// refused; and over loopback a listener with a second address, and keys
+// updated by the client's call.
+// Run with
+//     tools/stdlib-coverage.sh Sable.Net.Quic
+
+import QuicSupport
+import Rfc9001
+import Sable.Concurrency
+import Sable.Net
+import Sable.Net.Quic
+import Sable.Testing
+import Sable.Time
+
+let preferred = SocketAddress(.v4Loopback, port: 4434)
+
+/// Both ends of the identity's, the server's options giving the address
+/// as its preferred one, handshaken.
+fn pairPreferring(_ address: SocketAddress, reachable: Bool = true) -> QuicPair {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.preferredAddress = address
+    var pair = QuicPair(clientOptions: identity.clientOptions(), serverOptions: serverOptions)
+    pair.preferredAddress = address
+    pair.preferredReachable = reachable
+    pair.exchange()
+    return pair
+}
+
+@test
+fn aClientMovesToTheServersPreferredAddressOnceTheHandshakeIsConfirmed() throws {
+    var pair = pairPreferring(preferred)
+    expect(pair.run { pair in pair.client.isPathValidated == true })
+    expect(pair.client.remoteAddress == preferred && pair.client.usesPreferredAddress)
+    expect(pair.server.usesPreferredAddress && pair.server.remoteAddress == clientAddress)
+    // The handshake's id is retired, and the preferred address's routes.
+    expect(pair.server.localConnectionIds.count >= 2)
+    let id = try require(pair.client.openStream(bidirectional: true))
+    try pair.client.write(id, pattern(5000))
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10_000) == pattern(5000))
+    try pair.server.write(accepted, [1])
+    pair.exchange()
+    expect(try pair.client.read(id, upTo: 10) == [1])
+    expect(pair.client.error == none && pair.server.error == none)
+}
+
+@test
+fn aPreferredAddressThatDoesNotAnswerIsGivenUp() throws {
+    var pair = pairPreferring(preferred, reachable: false)
+    expect(pair.client.usesPreferredAddress)
+    pair.advance(.seconds(2))
+    expect(pair.client.isPathValidated == false)
+    expect(pair.client.remoteAddress == serverAddress && !pair.client.usesPreferredAddress)
+    let id = try require(pair.client.openStream(bidirectional: false))
+    try pair.client.write(id, [4, 5, 6])
+    pair.exchange()
+    let accepted = require(pair.server.acceptStream())
+    expect(try pair.server.read(accepted, upTo: 10) == [4, 5, 6])
+    expect(!pair.server.usesPreferredAddress)
+}
+
+@test
+fn aPreferredAddressOfAnotherFamilyIsNotMovedTo() {
+    var pair = pairPreferring(SocketAddress(.v6Loopback, port: 4434))
+    expect(pair.run { pair in pair.client.isEstablished })
+    pair.advance(.milliseconds(100))
+    expect(pair.client.remoteAddress == serverAddress && !pair.client.usesPreferredAddress)
+    expect(pair.client.isPathValidated == none)
+}
+
+@test
+fn thePreferredAddressComesBackAsItWasEncoded() throws {
+    var parameters = QuicTransportParameters()
+    let v6 = SocketAddress(.v6Loopback, port: 443)
+    parameters.preferredAddress = QuicPreferredAddress(v4: none, v6: v6, connectionId: [9, 8, 7], statelessResetToken: pattern(16))
+    let parsed = try QuicTransportParameters.parse(parameters.encoded(), fromServer: true)
+    let address = require(parsed.preferredAddress)
+    expect(address.v4 == none && address.v6 == v6 && address.address(for: .V6) == v6)
+    expect(address.connectionId == [9, 8, 7] && address.statelessResetToken == pattern(16))
+    // A client may not send it.
+    let failure = expectThrows(QuicError.self) { _ = try QuicTransportParameters.parse(parameters.encoded(), fromServer: false) }
+    expect(failure?.code == QuicTransportError.transportParameterError.code)
+}
+
+@test(arguments: [
+    // Too short; a connection id of 0 bytes; a token one byte short.
+    "0d0400000000",
+    "0d29" + "000000000000" + "000000000000000000000000000000000000" + "00" + "00000000000000000000000000000000",
+    "0d29" + "7f00000101bb" + "000000000000000000000000000000000000" + "0101" + "000000000000000000000000000000",
+])
+fn aPreferredAddressThatIsWrongIsATransportParameterError(_ text: String) {
+    let failure = expectThrows(QuicError.self) { _ = try QuicTransportParameters.parse(hex(text), fromServer: true) }
+    expect(failure?.code == QuicTransportError.transportParameterError.code)
+}
+
+// ---- Over loopback --------------------------------------------------------------------
+
+@test
+fn overLoopbackAClientMovesToTheListenersPreferredAddress() async throws {
+    let identity = QuicTestIdentity()
+    var serverOptions = identity.serverOptions()
+    serverOptions.preferredAddress = SocketAddress(.v4Loopback, port: 0)
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: serverOptions)
+    let moved = try require(listener.preferredAddress)
+    expect(moved.port != 0 && moved != listener.localAddress)
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        // Each stream echoed, till the client closes the connection.
+        while let stream = try? await connection.acceptStream() {
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+        }
+
+        return connection.usesPreferredAddress
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    // The client moves once the server's HANDSHAKE_DONE has come, a round
+    // trip or so after: a bounded number of looks, a stream each.
+    var echoed = true
+    for round in 0..<50 {
+        let stream = try await connection.openStream(bidirectional: true)
+        try await stream.write(pattern(100 + round))
+        stream.finishWriting()
+        echoed = echoed && (try await stream.readAll()) == pattern(100 + round)
+        if connection.remoteAddress == moved {
+            break
+        }
+    }
+
+    expect(echoed)
+    expect(connection.remoteAddress == moved && connection.usesPreferredAddress)
+    await connection.close(errorCode: 0)
+    // The server sent from the preferred address once the client's
+    // datagrams came there.
+    expect(await server.value)
+    listener.close()
+}
+
+@test
+fn overLoopbackKeysUpdatedByTheClientStillCarryTheStreams() async throws {
+    let identity = QuicTestIdentity()
+    let listener = try QuicListener.bind(SocketAddress(.v4Loopback, port: 0), options: identity.serverOptions())
+    let server = Task.spawn {
+        let connection = try! await listener.accept()
+        for _ in 0..<2 {
+            let stream = try! await connection.acceptStream()
+            let bytes = try! await stream.readAll()
+            try! await stream.write(bytes)
+            stream.finishWriting()
+            try! await stream.flush()
+        }
+    }
+
+    let connection = try await QuicConnection.connect(to: listener.localAddress, host: "localhost", options: identity.clientOptions())
+    for round in 0..<2 {
+        // Once confirmed, the keys are updated, and again once the server
+        // has answered.
+        try await connection.updateKeys()
+        let stream = try await connection.openStream(bidirectional: true)
+        try await stream.write(pattern(30_000 + round))
+        stream.finishWriting()
+        expect(try await stream.readAll() == pattern(30_000 + round))
+    }
+
+    await server.value
+    expect(connection.error == none)
+    await connection.close(errorCode: 0)
+    listener.close()
+}

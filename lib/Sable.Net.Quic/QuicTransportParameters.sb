@@ -1,5 +1,7 @@
 module Sable.Net.Quic
 
+import Sable.Net
+
 /// The transport parameters an end of a QUIC connection declares in its
 /// handshake (RFC 9000 §18): the limits it sets the other end, and the
 /// connection ids that tie the handshake to its packets. What is not
@@ -69,6 +71,10 @@ public struct QuicTransportParameters: Sendable {
     /// The largest DATAGRAM frame this end takes (RFC 9221); none for none.
     public var maxDatagramFrameSize: Int? = none
 
+    /// Another address of the server's, which the client moves to once the
+    /// handshake is confirmed (RFC 9000 §9.6): the server's alone.
+    public var preferredAddress: QuicPreferredAddress? = none
+
     /// The version this end's packets are of, of version_information (RFC
     /// 9368 §3): the client's first Initial's, or the one the server chose.
     /// None if the parameter is not sent.
@@ -116,6 +122,10 @@ public struct QuicTransportParameters: Sendable {
 
         if disableActiveMigration {
             QuicTransportParameters.append(&bytes, 0x0C, [])
+        }
+
+        if let preferred = preferredAddress {
+            QuicTransportParameters.append(&bytes, 0x0D, preferred.encoded())
         }
 
         if activeConnectionIdLimit != 2 {
@@ -244,6 +254,9 @@ public struct QuicTransportParameters: Sendable {
 
                         parameters.disableActiveMigration = true
                     }
+                    case 0x0D => {
+                        parameters.preferredAddress = try .parse(value)
+                    }
                     case 0x0E => {
                         parameters.activeConnectionIdLimit = try QuicTransportParameters.number(value)
                         if parameters.activeConnectionIdLimit < 2 {
@@ -315,5 +328,98 @@ public struct QuicTransportParameters: Sendable {
         }
 
         return value
+    }
+}
+
+/// A server's preferred_address (RFC 9000 §18.2): an address of each
+/// family the client may move to once the handshake is confirmed, and the
+/// connection id, sequence number 1, and its stateless reset token, that
+/// the client sends with there.
+///
+/// ```sable
+/// let preferred = QuicPreferredAddress(v4: SocketAddress(IpAddress(192, 0, 2, 1), port: 4433), v6: none, connectionId: [1, 2, 3, 4], statelessResetToken: U8[>..](repeating: 7, count: 16))
+/// var parameters = QuicTransportParameters()
+/// parameters.preferredAddress = preferred
+/// let read = try! QuicTransportParameters.parse(parameters.encoded(), fromServer: true)
+/// assert(read.preferredAddress!.v4!.port == 4433 && read.preferredAddress!.v6 == none)
+/// assert(read.preferredAddress!.address(for: .V4) == SocketAddress(IpAddress(192, 0, 2, 1), port: 4433))
+/// ```
+public struct QuicPreferredAddress: Sendable {
+    /// The IPv4 address, if the server has one to give.
+    public var v4: SocketAddress?
+
+    /// The IPv6 address, if the server has one to give.
+    public var v6: SocketAddress?
+
+    /// The connection id to send with at the address, of sequence number 1.
+    public var connectionId: U8[>..]
+
+    /// The stateless reset token of that connection id.
+    public var statelessResetToken: U8[>..]
+
+    public init(v4: SocketAddress?, v6: SocketAddress?, connectionId: U8[:], statelessResetToken: U8[:]) {
+        self.v4 = v4
+        self.v6 = v6
+        self.connectionId = connectionId.toArray()
+        self.statelessResetToken = statelessResetToken.toArray()
+    }
+
+    /// The address of the family, if there is one.
+    public fn address(for family: IpFamily) -> SocketAddress? {
+        return family == .V4 ? v4 : v6
+    }
+
+    /// The parameter's value: the IPv4 address and port, the IPv6 address
+    /// and port, zeros where there is none, then the connection id with its
+    /// length, then the token.
+    fn encoded() -> U8[>..] {
+        var bytes: U8[>..] = []
+        QuicPreferredAddress.append(&bytes, v4, count: 4)
+        QuicPreferredAddress.append(&bytes, v6, count: 16)
+        bytes.append(U8(connectionId.count))
+        bytes.append(contentsOf: connectionId)
+        bytes.append(contentsOf: statelessResetToken)
+        return bytes
+    }
+
+    static fn append(_ bytes: inout U8[>..], _ address: SocketAddress?, count: Int) {
+        if let given = address {
+            bytes.append(contentsOf: given.ip.bytes)
+            bytes.append(U8(given.port >> 8))
+            bytes.append(U8(given.port & 0xFF))
+        } else {
+            bytes.append(repeating: 0, count: count + 2)
+        }
+    }
+
+    /// The parameter read: TRANSPORT_PARAMETER_ERROR for one whose length is
+    /// wrong, or whose connection id is empty (RFC 9000 §18.2).
+    static fn parse(_ value: U8[:]) throws(QuicError) -> QuicPreferredAddress {
+        if value.count < 4 + 2 + 16 + 2 + 1 {
+            throw QuicTransportParameters.error("a preferred_address of \(value.count) bytes")
+        }
+
+        let length = Int(value[24])
+        if length == 0 || length > 20 || value.count != 25 + length + 16 {
+            throw QuicTransportParameters.error("a preferred_address of a connection id of \(length) bytes")
+        }
+
+        return QuicPreferredAddress(v4: QuicPreferredAddress.address(value[0..<6]), v6: QuicPreferredAddress.address(value[6..<24]), connectionId: value[25..<25 + length], statelessResetToken: value[25 + length..<value.count])
+    }
+
+    /// The address and port of the bytes, none if both are zero.
+    static fn address(_ bytes: U8[:]) -> SocketAddress? {
+        let count = bytes.count - 2
+        let port = Int(bytes[count]) << 8 | Int(bytes[count + 1])
+        var zero = port == 0
+        for i in 0..<count {
+            zero = zero && bytes[i] == 0
+        }
+
+        if zero {
+            return none
+        }
+
+        return SocketAddress(IpAddress.fromBytes(bytes[0..<count])!, port: port)
     }
 }

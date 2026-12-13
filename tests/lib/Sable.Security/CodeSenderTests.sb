@@ -1,0 +1,102 @@
+module CodeSenderTests
+
+// CodeSender, MemoryCodeSender and UserManager's codes sent
+// (Sable.Security), tested with '@test'. Time is a TestClock's.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+/// A sender whose gateway is down.
+@immutable
+final class DownSender: CodeSender {
+    async fn send(_ code: String, to destination: String, purpose: CodePurpose) throws(IdentityError) {
+        throw .CannotSend(channel: "the gateway")
+    }
+}
+
+fn manager(email: (any CodeSender)?, sms: (any CodeSender)?) -> UserManager {
+    var options = IdentityOptions()
+    options.emailSender = email
+    options.smsSender = sms
+    return UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 100), options: options, clock: TestClock(at: start))
+}
+
+// Ada, of a second factor, her address and phone confirmed as told, and
+// the challenge her password gives.
+fn signedInByPassword(_ users: UserManager, emailConfirmed: Bool = true, phone: Bool = true) async throws -> String {
+    var ada = try await users.create(userName: "ada", email: "ada@example.com", password: "correct horse")
+    if emailConfirmed {
+        ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    }
+
+    if phone {
+        ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
+    }
+
+    ada.twoFactorEnabled = true
+    _ = try await users.update(ada)
+    guard case .RequiresTwoFactor(let challenge) = try await users.signIn("ada", password: "correct horse") else {
+        fail("no second factor asked for")
+        return ""
+    }
+
+    return challenge
+}
+
+@test
+async fn aSecondFactorIsSentByEmailOrSms() throws {
+    let mail = MemoryCodeSender()
+    let sms = MemoryCodeSender()
+    let users = manager(email: mail, sms: sms)
+    let challenge = try await signedInByPassword(users)
+    try await users.sendTwoFactorCode(challenge: challenge, method: .Email)
+    try await users.sendTwoFactorCode(challenge: challenge, method: .Phone)
+    let mailed = mail.last(to: "ada@example.com")!
+    let texted = sms.last(to: "+15555550100")!
+    expect(mailed.purpose == .TwoFactorSignIn && texted.purpose == .TwoFactorSignIn && mailed.code.count == 6)
+    expect(mail.sent.count == 1 && sms.sent.count == 1 && mail.last(to: "+15555550100") == none)
+    expect(try await users.signIn(challenge: challenge, code: texted.code, method: .Phone).succeeded)
+    expect(try await users.signIn(challenge: challenge, code: mailed.code, method: .Email).succeeded)
+}
+
+@test
+async fn aCodeIsNotSentWhereItCannotBe() throws {
+    let users = manager(email: MemoryCodeSender(), sms: none)
+    let challenge = try await signedInByPassword(users, emailConfirmed: false)
+    await expectThrows(IdentityError.InvalidToken) { try await users.sendTwoFactorCode(challenge: "not one", method: .Email) }
+    // An address not confirmed; no SMS sender.
+    await expectThrows(IdentityError.CannotSend(channel: "email")) { try await users.sendTwoFactorCode(challenge: challenge, method: .Email) }
+    await expectThrows(IdentityError.CannotSend(channel: "sms")) { try await users.sendTwoFactorCode(challenge: challenge, method: .Phone) }
+    await expectThrows(IdentityError.CannotSend(channel: "an authenticator app")) { try await users.sendTwoFactorCode(challenge: challenge, method: .Authenticator) }
+    await expectThrows(IdentityError.CannotSend(channel: "a recovery code")) { try await users.sendTwoFactorCode(challenge: challenge, method: .RecoveryCode) }
+    // No phone, or no email sender.
+    let other = manager(email: none, sms: MemoryCodeSender())
+    let unphoned = try await signedInByPassword(other, phone: false)
+    await expectThrows(IdentityError.CannotSend(channel: "sms")) { try await other.sendTwoFactorCode(challenge: unphoned, method: .Phone) }
+    await expectThrows(IdentityError.CannotSend(channel: "email")) { try await other.sendTwoFactorCode(challenge: unphoned, method: .Email) }
+    // A sender that fails says so.
+    let down = manager(email: DownSender(), sms: none)
+    let failing = try await signedInByPassword(down)
+    await expectThrows(IdentityError.CannotSend(channel: "the gateway")) { try await down.sendTwoFactorCode(challenge: failing, method: .Email) }
+}
+
+@test
+async fn aNewPhoneNumbersCodeIsSentToIt() throws {
+    let sms = MemoryCodeSender()
+    let users = manager(email: none, sms: sms)
+    let ada = try await users.create(userName: "ada")
+    try await users.sendChangePhoneNumberCode(ada, to: "+15555550199")
+    let sent = sms.sent[0]
+    expect(sent.destination == "+15555550199" && sent.purpose == .PhoneNumberChange)
+    // Good for that number alone.
+    await expectThrows(IdentityError.InvalidCode) { _ = try await users.changePhoneNumber(ada, to: "+15555550100", code: sent.code) }
+    let changed = try await users.changePhoneNumber(ada, to: "+15555550199", code: sent.code)
+    expect(changed.phoneNumber == "+15555550199" && changed.phoneNumberConfirmed)
+    let silent = manager(email: none, sms: none)
+    await expectThrows(IdentityError.CannotSend(channel: "sms")) { try await silent.sendChangePhoneNumberCode(ada, to: "+15555550199") }
+}

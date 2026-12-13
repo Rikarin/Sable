@@ -1,0 +1,74 @@
+module Sable.Security
+
+import Sable.Concurrency
+
+/// Why a code is sent: what the message says it is for.
+@derive(Equatable, Debug)
+public enum CodePurpose: Sendable {
+    /// The second factor of signing in (`TwoFactorMethod.Email`, `.Phone`).
+    TwoFactorSignIn
+
+    /// A new phone number, confirmed by the code sent to it.
+    PhoneNumberChange
+}
+
+/// What sends a user a code, by email or by SMS: ASP.NET Core Identity's
+/// `IEmailSender` and the SMS sender its pages leave to the application.
+/// An application's is of its mail server or SMS gateway;
+/// `IdentityOptions.emailSender` and `smsSender` hold them, and
+/// `UserManager.sendTwoFactorCode(challenge:method:)` and
+/// `sendChangePhoneNumberCode(_:to:)` send by them. `MemoryCodeSender`
+/// keeps what it is given, for a test.
+///
+/// ```sable
+/// let sender: any CodeSender = MemoryCodeSender()
+/// try! await sender.send("123456", to: "+15555550100", purpose: .PhoneNumberChange)
+/// ```
+public protocol CodeSender: Sendable {
+    /// Sends the code to the address or phone number, saying what it is
+    /// for. Throws `CannotSend` if it could not.
+    async fn send(_ code: String, to destination: String, purpose: CodePurpose) throws(IdentityError)
+}
+
+/// A code a `MemoryCodeSender` was given.
+@derive(Equatable, Debug)
+public struct SentCode: Sendable {
+    public let code: String
+    public let destination: String
+    public let purpose: CodePurpose
+}
+
+/// A `CodeSender` that keeps the codes it is given instead of sending
+/// them: what a test reads them from.
+///
+/// ```sable
+/// let outbox = MemoryCodeSender()
+/// try! await outbox.send("123456", to: "ada@example.com", purpose: .TwoFactorSignIn)
+/// assert(outbox.last(to: "ada@example.com")?.code == "123456" && outbox.sent.count == 1)
+/// assert(outbox.last(to: "bob@example.com") == none)
+/// ```
+@immutable
+public final class MemoryCodeSender: CodeSender {
+    let codes: Mutex<SentCode[>..]>
+
+    /// One that has sent nothing.
+    public init() {
+        codes = Mutex([])
+    }
+
+    /// What it was given, in order.
+    public var sent: SentCode[>..] => codes.withLock { $0 }
+
+    /// The last code it was given for the destination.
+    public fn last(to destination: String) -> SentCode? {
+        return codes.withLock { (all: inout SentCode[>..]) in
+            all.last { $0.destination == destination }
+        }
+    }
+
+    public async fn send(_ code: String, to destination: String, purpose: CodePurpose) throws(IdentityError) {
+        codes.withLock { (all: inout SentCode[>..]) in
+            all.append(SentCode { code: code, destination: destination, purpose: purpose })
+        }
+    }
+}

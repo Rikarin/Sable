@@ -1,0 +1,113 @@
+module Sable.Security
+
+import Sable.Concurrency
+import Sable.Time
+
+/// What slows down one client that tries many passwords or codes, of many
+/// accounts, where a lockout (`Lockout`) slows down the tries at one: a
+/// client's failures to sign in are counted, and too many in a while turn
+/// it away (`SignInResult.Throttled`) until the while is over, before any
+/// password is checked. A client is what the caller says it is, its
+/// address, say; `IdentityOptions.signInThrottle` holds one, and
+/// `MemorySignInThrottle` is one in the process.
+///
+/// Sable.Web's rate limiting is not used: it is a library of its own that
+/// Sable.Security, which a web framework's endpoints are built on, does not
+/// import. An endpoint may limit its requests by it besides.
+///
+/// ```sable
+/// let throttle = MemorySignInThrottle(maximumFailures: 2, per: .minutes(1))
+/// let now = UtcDateTime.unixEpoch
+/// throttle.failed("203.0.113.9", at: now)
+/// assert(throttle.retryAfter("203.0.113.9", at: now) == none)
+/// throttle.failed("203.0.113.9", at: now)
+/// assert(throttle.retryAfter("203.0.113.9", at: now) == now.adding(.minutes(1)))
+/// assert(throttle.retryAfter("198.51.100.7", at: now) == none)
+/// ```
+public protocol SignInThrottle: Sendable {
+    /// When the client may try to sign in again, if it may not at the time.
+    fn retryAfter(_ client: String, at now: UtcDateTime) -> UtcDateTime?
+
+    /// A failure of the client to sign in, at the time: a password or code
+    /// that was not right, or a name of no user.
+    fn failed(_ client: String, at now: UtcDateTime)
+}
+
+/// A `SignInThrottle` in the process's memory: a client that fails the
+/// most times in a window, from its first failure, is turned away until
+/// the window ends, and its count begins again after. Signing in does not
+/// reset it, so that a client cannot sign in to an account of its own
+/// between guesses at others. A client's count is forgotten once its
+/// window is over.
+///
+/// ```sable
+/// let throttle = MemorySignInThrottle(maximumFailures: 1, per: .seconds(30))
+/// let now = UtcDateTime.unixEpoch
+/// throttle.failed("a", at: now)
+/// assert(throttle.retryAfter("a", at: now.adding(.seconds(29))) != none)
+/// assert(throttle.retryAfter("a", at: now.adding(.seconds(30))) == none)
+/// ```
+@immutable
+public final class MemorySignInThrottle: SignInThrottle {
+    /// How many failures a client may have in a window.
+    public let maximumFailures: Int
+
+    /// How long a window is.
+    public let window: Duration
+
+    let counts: Mutex<ThrottleCounts>
+
+    /// A throttle of the most failures, 20 unless told, in a window of a
+    /// quarter of an hour unless told.
+    public init(maximumFailures: Int = 20, per window: Duration = .minutes(15)) {
+        precondition(maximumFailures > 0, "a throttle lets a client fail once at least")
+        self.maximumFailures = maximumFailures
+        self.window = window
+        counts = Mutex(ThrottleCounts())
+    }
+
+    /// How many clients it counts the failures of now.
+    public var clientCount: Int => counts.withLock { $0.clients.count }
+
+    public fn retryAfter(_ client: String, at now: UtcDateTime) -> UtcDateTime? {
+        return counts.withLock { (all: inout ThrottleCounts) in
+            guard let count = all.clients[client] else {
+                return none
+            }
+
+            let end = count.since.adding(window)
+            return count.failures >= maximumFailures && now < end ? end : none
+        }
+    }
+
+    public fn failed(_ client: String, at now: UtcDateTime) {
+        let window = window
+        counts.withLock { (all: inout ThrottleCounts) in
+            // Those whose windows are over are forgotten now and then: when
+            // there are twice as many as the last time.
+            if all.clients.count >= all.nextPrune {
+                all.clients.retain { (_, count) in now < count.since.adding(window) }
+                all.nextPrune = all.clients.count < 512 ? 1024 : all.clients.count * 2
+            }
+
+            if let count = all.clients[client] {
+                if now < count.since.adding(window) {
+                    all.clients[client] = ThrottleCount(since: count.since, failures: count.failures + 1)
+                    return
+                }
+            }
+
+            all.clients[client] = ThrottleCount(since: now, failures: 1)
+        }
+    }
+}
+
+struct ThrottleCount: Sendable {
+    let since: UtcDateTime
+    let failures: Int
+}
+
+struct ThrottleCounts: Sendable {
+    var clients: [String: ThrottleCount] = [:]
+    var nextPrune: Int = 1024
+}

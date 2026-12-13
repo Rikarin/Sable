@@ -2905,7 +2905,7 @@ as good as `zstd --train`'s.
 
 ### Archives
 
-`Sable.IO.Archives` reads and writes zip and tar.
+`Sable.IO.Archives` reads and writes zip and tar, and reads 7z.
 
 - **Extraction stays in its directory.** A name with "..", a root, a drive or
   a zero in it fails, with "/" between its parts or a backslash; on Windows,
@@ -2927,7 +2927,13 @@ as good as `zstd --train`'s.
   megabyte. What ustar has no room for is written as pax's records, or as GNU
   tar's, as the format asks. Nothing is said of owners as files are made.
 - **Zip encryption** is WinZip's AES (128, 192 or 256 bits), read and
-  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`).
+  written, and PKWARE's ZipCrypto, read only (`ZipEncryption`). AES's
+  authentication code is checked over all of an entry's encrypted bytes, those
+  its decompressor ends before too; AE-1's CRC is checked, AE-2's is none.
+- **7z** is read: LZMA, LZMA2, PPMd, deflate, bzip2 and stored, after the
+  branch filters (x86's BCJ and BCJ2, ARM's, ARM64's, PowerPC's, SPARC's) and
+  delta, headers so too. An archive encrypted with a password is refused
+  (`IoError.Unsupported`), and 7z is not written.
 - Not there: archives in parts, other methods of zip's, and zlib-wrapped or
   brotli tars known by their bytes.
 

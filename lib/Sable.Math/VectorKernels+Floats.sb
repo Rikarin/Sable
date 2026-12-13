@@ -1,0 +1,966 @@
+module Sable.Math
+
+// TensorPrimitives' operations of floats (F16, BF16, F32, F64) and those of
+// integers that are the same thing: rounding by each rule, the square root
+// and reciprocals, fused multiply-add and interpolation, the IEEE 754
+// minimum and maximum and those by magnitude, the sign, the next float up
+// and down, scaling by a power of 2, the exponent, and the remainders. Those
+// .NET works out a vector at a time are so here, sixteen elements a step;
+// the rest are the scalar operation of the same name an element at a time,
+// exactly what that gives.
+
+extension TensorPrimitives {
+    // ---- Rounding ----
+
+    /// Writes each 'x[i]' rounded down, to the integer at or below it, to
+    /// 'destination[i]'. Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0, 0]
+    /// TensorPrimitives.floor([1.5, -1.5, -0.0], into: &result)
+    /// assert(result == [1, -2, 0])
+    /// ```
+    @vectorised
+    public static fn floor<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .Floor)
+
+    /// Writes each 'x[i]' rounded up, to the integer at or above it, to
+    /// 'destination[i]'. Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F32[>..] = [0, 0]
+    /// TensorPrimitives.ceiling([1.5, -1.5], into: &result)
+    /// assert(result == [2, -1])
+    /// ```
+    @vectorised
+    public static fn ceiling<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .Ceiling)
+
+    /// Writes each 'x[i]' rounded toward zero to 'destination[i]' (.NET's
+    /// `Truncate`). Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.truncate([1.9, -1.9], into: &result)
+    /// assert(result == [1, -1])
+    /// ```
+    @vectorised
+    public static fn truncate<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .Truncate)
+
+    /// Writes each 'x[i]' rounded to an integer by the rule to
+    /// 'destination[i]', as `rounded(_:)` rounds it: by default to the
+    /// nearest, a half to even, as .NET's `Round`. Traps unless the
+    /// destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0, 0]
+    /// TensorPrimitives.round([0.5, 1.5, -2.5], into: &result)
+    /// assert(result == [0, 2, -2])
+    /// TensorPrimitives.round([0.5, 1.5, -2.5], .ToNearestOrAwayFromZero, into: &result)
+    /// assert(result == [1, 2, -3])
+    /// ```
+    @vectorised
+    public static fn round<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ rule: RoundingRule = .ToNearestOrEven, into destination: inout T[>..]) {
+        switch rule {
+            case .ToNearestOrEven: floatLanesOf(x, &destination, .RoundToEven)
+            case .ToNearestOrAwayFromZero: floatLanesOf(x, &destination, .RoundAway)
+            case .Up: floatLanesOf(x, &destination, .Ceiling)
+            case .Down: floatLanesOf(x, &destination, .Floor)
+            case .TowardZero: floatLanesOf(x, &destination, .Truncate)
+            case .AwayFromZero: floatLanesOf(x, &destination, .AwayFromZero)
+        }
+    }
+
+    /// Writes each 'x[i]' rounded to a number of decimal places by the rule
+    /// to 'destination[i]', as `rounded(scale:_:)` rounds it, from the exact
+    /// value (.NET's `Round` with digits). Traps unless the destination is at
+    /// least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.round([3.14159, 2.675], scale: 2, into: &result)
+    /// assert(result == [3.14, 2.67])
+    /// ```
+    public static fn round<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], scale places: Int, _ rule: RoundingRule = .ToNearestOrEven, into destination: inout T[>..]) {
+        let count = x.count
+        checkRoom(destination.count, count)
+        for i in 0..<count {
+            destination[i] = x[i].rounded(scale: places, rule)
+        }
+    }
+
+    // ---- Roots and reciprocals ----
+
+    /// Writes each '√x[i]', correctly rounded, to 'destination[i]': NaN of
+    /// less than 0. Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result = F16[>..](repeating: 0, count: 2)
+    /// TensorPrimitives.squareRoot([4, 9] as F16[:], into: &result)
+    /// assert(result == [2, 3])
+    /// ```
+    @vectorised
+    public static fn squareRoot<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .SquareRoot)
+
+    /// Writes each '1 / x[i]' to 'destination[i]', correctly rounded. Traps
+    /// unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.reciprocal([4, -0.0], into: &result)
+    /// assert(result == [0.25, -F64.infinity])
+    /// ```
+    @vectorised
+    public static fn reciprocal<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .Reciprocal)
+
+    /// Writes an estimate of each '1 / x[i]' to 'destination[i]': as
+    /// `reciprocalEstimate`, on every target Sable has 1 / x itself, so that
+    /// every processor gives the same bits. Traps unless the destination is
+    /// at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F32[>..] = [0]
+    /// TensorPrimitives.reciprocalEstimate([8], into: &result)
+    /// assert(result == [0.125])
+    /// ```
+    @vectorised
+    public static fn reciprocalEstimate<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .Reciprocal)
+
+    /// Writes each '1 / √x[i]' to 'destination[i]' (.NET's
+    /// `ReciprocalSqrt`), the root and the quotient each correctly rounded.
+    /// Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.reciprocalSquareRoot([4, 0], into: &result)
+    /// assert(result == [0.5, F64.infinity])
+    /// ```
+    @vectorised
+    public static fn reciprocalSquareRoot<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .ReciprocalSquareRoot)
+
+    /// Writes an estimate of each '1 / √x[i]' to 'destination[i]' (.NET's
+    /// `ReciprocalSqrtEstimate`): as `reciprocalSquareRootEstimate`, 1 / √x
+    /// itself on every target Sable has. Traps unless the destination is at
+    /// least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0]
+    /// TensorPrimitives.reciprocalSquareRootEstimate([16], into: &result)
+    /// assert(result == [0.25])
+    /// ```
+    @vectorised
+    public static fn reciprocalSquareRootEstimate<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatLanesOf(x, &destination, .ReciprocalSquareRoot)
+
+    // ---- Fused multiply-add and interpolation ----
+
+    /// Writes each '(x[i] × y[i]) + addend[i]', rounded once, to
+    /// 'destination[i]': the instruction where the processor has one (the
+    /// builds for AVX2 and AVX-512, arm64), libm's 'fma' an element at a
+    /// time where it has not — the same bits either way. Traps unless the
+    /// three are the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0]
+    /// TensorPrimitives.fusedMultiplyAdd([0.1], [10], [-1], into: &result)
+    /// assert(result == [5.551115123125783e-17])
+    /// ```
+    @vectorised
+    public static fn fusedMultiplyAdd<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ addend: T[:], into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, y, T.zero, addend, T.zero, &destination, numbers: 0, .FusedMultiplyAdd)
+    }
+
+    /// Writes each '(x[i] × y[i]) + addend', rounded once, to 'destination[i]'.
+    @vectorised
+    public static fn fusedMultiplyAdd<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ addend: T, into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, y, T.zero, x, addend, &destination, numbers: 4, .FusedMultiplyAdd)
+    }
+
+    /// Writes each '(x[i] × y) + addend[i]', rounded once, to 'destination[i]'.
+    @vectorised
+    public static fn fusedMultiplyAdd<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, _ addend: T[:], into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, x, y, addend, T.zero, &destination, numbers: 2, .FusedMultiplyAdd)
+    }
+
+    /// Writes each linear interpolation from x[i] to y[i] by amount[i],
+    /// 'x[i] (1 - amount[i]) + y[i] amount[i]', to 'destination[i]', as
+    /// `lerp(to:by:)` gives it. Traps unless the three are the same length
+    /// and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.lerp([0, 10], to: [10, 20], by: [0.5, 0.25], into: &result)
+    /// assert(result == [5, 12.5])
+    /// ```
+    @vectorised
+    public static fn lerp<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], to y: T[:], by amount: T[:], into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, y, T.zero, amount, T.zero, &destination, numbers: 0, .Lerp)
+    }
+
+    /// Writes each interpolation from x[i] to y[i] by the amount to 'destination[i]'.
+    @vectorised
+    public static fn lerp<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], to y: T[:], by amount: T, into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, y, T.zero, x, amount, &destination, numbers: 4, .Lerp)
+    }
+
+    /// Writes each interpolation from x[i] to y by amount[i] to 'destination[i]'.
+    @vectorised
+    public static fn lerp<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], to y: T, by amount: T[:], into destination: inout T[>..]) {
+        floatTripleOf(x, T.zero, x, y, amount, T.zero, &destination, numbers: 2, .Lerp)
+    }
+
+    // ---- Minimum and maximum, IEEE 754's ----
+
+    /// Writes the lesser of each pair to 'destination[i]' as IEEE 754-2019's
+    /// minimum is (.NET's `Min`): a NaN in either gives NaN, and -0 is below
+    /// +0. Traps unless x and y are the same length and the destination at
+    /// least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.minimum([1, F64.nan], [2, 5], into: &result)
+    /// assert(result[0] == 1 && result[1].isNaN)
+    /// ```
+    @vectorised
+    public static fn minimum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairLanesOf(x, y, T.zero, &destination, .Arrays, least: true)
+
+    /// Writes the lesser of each 'x[i]' and y as IEEE 754's minimum to 'destination[i]'.
+    @vectorised
+    public static fn minimum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairLanesOf(x, x, y, &destination, .NumberSecond, least: true)
+
+    /// Writes the lesser of each pair to 'destination[i]': of integers, as `min`.
+    @vectorised
+    public static fn minimum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => pairOf(x, T.zero, y, T.zero, &destination, .Arrays, .Min)
+
+    /// Writes the lesser of each 'x[i]' and y to 'destination[i]'.
+    @vectorised
+    public static fn minimum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => pairOf(x, T.zero, x, y, &destination, .NumberSecond, .Min)
+
+    /// Writes the greater of each pair to 'destination[i]' as IEEE 754-2019's
+    /// maximum is (.NET's `Max`): a NaN in either gives NaN, and +0 is above
+    /// -0. 'maximum(x, 0, into:)' is the rectifier, ReLU. Traps unless x and
+    /// y are the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F32[>..] = [0, 0, 0]
+    /// TensorPrimitives.maximum([-1, 2, -0.0], 0, into: &result)
+    /// assert(result == [0, 2, 0])
+    /// ```
+    @vectorised
+    public static fn maximum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairLanesOf(x, y, T.zero, &destination, .Arrays, least: false)
+
+    /// Writes the greater of each 'x[i]' and y as IEEE 754's maximum to 'destination[i]'.
+    @vectorised
+    public static fn maximum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairLanesOf(x, x, y, &destination, .NumberSecond, least: false)
+
+    /// Writes the greater of each pair to 'destination[i]': of integers, as `max`.
+    @vectorised
+    public static fn maximum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => pairOf(x, T.zero, y, T.zero, &destination, .Arrays, .Max)
+
+    /// Writes the greater of each 'x[i]' and y to 'destination[i]'.
+    @vectorised
+    public static fn maximum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => pairOf(x, T.zero, x, y, &destination, .NumberSecond, .Max)
+
+    /// The least element as IEEE 754-2019's minimum is (.NET's `Min`): NaN if
+    /// any is, and -0 below +0. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.minimum([3.0, -1.0, 2.0] as F64[:]) == -1)
+    /// assert(TensorPrimitives.minimum([3.0, F64.nan] as F64[:]).isNaN)
+    /// ```
+    @vectorised
+    public static fn minimum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatExtremeOf(x, least: true)
+
+    /// The least element: of integers, as `min`. Traps on none.
+    @vectorised
+    public static fn minimum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => min(x)
+
+    /// The greatest element as IEEE 754-2019's maximum is (.NET's `Max`): NaN
+    /// if any is, and +0 above -0. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.maximum([-0.0, 0.0] as F64[:]).bits == 0)
+    /// ```
+    @vectorised
+    public static fn maximum<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatExtremeOf(x, least: false)
+
+    /// The greatest element: of integers, as `max`. Traps on none.
+    @vectorised
+    public static fn maximum<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => max(x)
+
+    // ---- By magnitude ----
+
+    /// Writes whichever of each pair has the lesser magnitude to
+    /// 'destination[i]' (.NET's `MinMagnitude`): NaN if either is; of equal
+    /// magnitudes the negative. Traps unless x and y are the same length and
+    /// the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.minimumMagnitude([-1, 3], [2, -3], into: &result)
+    /// assert(result == [-1, -3])
+    /// ```
+    public static fn minimumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .MinimumMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the lesser magnitude to 'destination[i]'.
+    public static fn minimumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .MinimumMagnitude)
+
+    /// Writes whichever of each pair has the lesser magnitude to
+    /// 'destination[i]': of equal magnitudes the negative.
+    public static fn minimumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => integerPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .LesserMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the lesser magnitude to 'destination[i]'.
+    public static fn minimumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => integerPairOf(x, T.zero, x, y, &destination, .NumberSecond, .LesserMagnitude)
+
+    /// Writes whichever of each pair has the greater magnitude to
+    /// 'destination[i]' (.NET's `MaxMagnitude`): NaN if either is; of equal
+    /// magnitudes the positive. Traps unless x and y are the same length and
+    /// the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: I32[>..] = [0, 0]
+    /// TensorPrimitives.maximumMagnitude([-5, 3] as I32[:], [2, -3], into: &result)
+    /// assert(result == [-5, 3])
+    /// ```
+    public static fn maximumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .MaximumMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the greater magnitude to 'destination[i]'.
+    public static fn maximumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .MaximumMagnitude)
+
+    /// Writes whichever of each pair has the greater magnitude to
+    /// 'destination[i]': of equal magnitudes the positive.
+    public static fn maximumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => integerPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .GreaterMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the greater magnitude to 'destination[i]'.
+    public static fn maximumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => integerPairOf(x, T.zero, x, y, &destination, .NumberSecond, .GreaterMagnitude)
+
+    /// Writes whichever of each pair has the lesser magnitude to
+    /// 'destination[i]' (.NET's `MinMagnitudeNumber`): a NaN is passed over
+    /// for the other, as `min` passes it. Traps unless x and y are the same
+    /// length and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.minMagnitude([F64.nan, 3], [-2, -4], into: &result)
+    /// assert(result == [-2, 3])
+    /// ```
+    public static fn minMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .MinMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the lesser magnitude, a NaN passed over, to 'destination[i]'.
+    public static fn minMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .MinMagnitude)
+
+    /// Writes whichever of each pair has the lesser magnitude to
+    /// 'destination[i]': of integers, as `minimumMagnitude`.
+    public static fn minMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => integerPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .LesserMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the lesser magnitude to 'destination[i]'.
+    public static fn minMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => integerPairOf(x, T.zero, x, y, &destination, .NumberSecond, .LesserMagnitude)
+
+    /// Writes whichever of each pair has the greater magnitude to
+    /// 'destination[i]' (.NET's `MaxMagnitudeNumber`): a NaN is passed over
+    /// for the other. Traps unless x and y are the same length and the
+    /// destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.maxMagnitude([F64.nan, 3], [-2, -4], into: &result)
+    /// assert(result == [-2, -4])
+    /// ```
+    public static fn maxMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .MaxMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the greater magnitude, a NaN passed over, to 'destination[i]'.
+    public static fn maxMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .MaxMagnitude)
+
+    /// Writes whichever of each pair has the greater magnitude to
+    /// 'destination[i]': of integers, as `maximumMagnitude`.
+    public static fn maxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => integerPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .GreaterMagnitude)
+
+    /// Writes whichever of each 'x[i]' and y has the greater magnitude to 'destination[i]'.
+    public static fn maxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => integerPairOf(x, T.zero, x, y, &destination, .NumberSecond, .GreaterMagnitude)
+
+    /// The element of the least magnitude (.NET's `MinMagnitude`): NaN if any
+    /// is; of equal magnitudes the negative. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.minimumMagnitude([3.0, -1.0, 1.0] as F64[:]) == -1)
+    /// ```
+    public static fn minimumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatFoldOf(x, .MinimumMagnitude)
+
+    /// The element of the least magnitude; of equal magnitudes the negative. Traps on none.
+    public static fn minimumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => integerFoldOf(x, .LesserMagnitude)
+
+    /// The element of the greatest magnitude (.NET's `MaxMagnitude`): NaN if
+    /// any is; of equal magnitudes the positive. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.maximumMagnitude([3, -7, 7] as I32[:]) == 7)
+    /// ```
+    public static fn maximumMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatFoldOf(x, .MaximumMagnitude)
+
+    /// The element of the greatest magnitude; of equal magnitudes the positive. Traps on none.
+    public static fn maximumMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => integerFoldOf(x, .GreaterMagnitude)
+
+    /// The element of the least magnitude, a NaN passed over unless every
+    /// element is one (.NET's `MinMagnitudeNumber`). Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.minMagnitude([F64.nan, -2.0, 4.0] as F64[:]) == -2)
+    /// ```
+    public static fn minMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatFoldOf(x, .MinMagnitude)
+
+    /// The element of the least magnitude: of integers, as `minimumMagnitude`. Traps on none.
+    public static fn minMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => integerFoldOf(x, .LesserMagnitude)
+
+    /// The element of the greatest magnitude, a NaN passed over unless every
+    /// element is one (.NET's `MaxMagnitudeNumber`). Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.maxMagnitude([F64.nan, -2.0, 1.0] as F64[:]) == -2)
+    /// ```
+    public static fn maxMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => floatFoldOf(x, .MaxMagnitude)
+
+    /// The element of the greatest magnitude: of integers, as `maximumMagnitude`. Traps on none.
+    public static fn maxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> T => integerFoldOf(x, .GreaterMagnitude)
+
+    /// The index of the element of the greatest magnitude, the first of equal
+    /// elements (.NET's `IndexOfMaxMagnitude`); of equal magnitudes the
+    /// positive's; of the first NaN if there is one. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.argmaxMagnitude([3.0, -7.0, 7.0] as F64[:]) == 2)
+    /// ```
+    public static fn argmaxMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, maximumMagnitude(x))
+
+    /// The index of the element of the greatest magnitude; of equal magnitudes the positive's. Traps on none.
+    public static fn argmaxMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => integerPlaceOf(x, maximumMagnitude(x))
+
+    /// The index of the element of the least magnitude, the first of equal
+    /// elements (.NET's `IndexOfMinMagnitude`); of equal magnitudes the
+    /// negative's; of the first NaN if there is one. Traps on none.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.argminMagnitude([3, 1, -1] as I32[:]) == 2)
+    /// ```
+    public static fn argminMagnitude<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> Int => floatPlaceOf(x, minimumMagnitude(x))
+
+    /// The index of the element of the least magnitude; of equal magnitudes the negative's. Traps on none.
+    public static fn argminMagnitude<T: SIMDScalar & FixedWidthInteger>(_ x: T[:]) -> Int => integerPlaceOf(x, minimumMagnitude(x))
+
+    // ---- Signs ----
+
+    /// Writes each 'x[i]' with the sign of 'sign[i]' to 'destination[i]', as
+    /// `copySign` gives it: the sign bit's, so -0 and a NaN's sign count.
+    /// Traps unless the two are the same length and the destination at least
+    /// as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.copySign([1, -2], [-0.0, 3], into: &result)
+    /// assert(result == [-1, 2])
+    /// ```
+    public static fn copySign<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ sign: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, sign, T.zero, &destination, .Arrays, .CopySign)
+
+    /// Writes each 'x[i]' with the sign of 'sign' to 'destination[i]'.
+    public static fn copySign<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ sign: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, sign, &destination, .NumberSecond, .CopySign)
+
+    /// Writes each 'x[i]''s magnitude with the sign of 'sign[i]' to
+    /// 'destination[i]': negative where the sign is below 0. Traps on a
+    /// least value made positive, and unless the two are the same length and
+    /// the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: I32[>..] = [0, 0]
+    /// TensorPrimitives.copySign([1, -2] as I32[:], [-5, 0], into: &result)
+    /// assert(result == [-1, 2])
+    /// ```
+    public static fn copySign<T: SIMDScalar & SignedInteger>(_ x: T[:], _ sign: T[:], into destination: inout T[>..]) => signedPairOf(x, sign, T.zero, &destination, .Arrays)
+
+    /// Writes each 'x[i]''s magnitude with the sign of 'sign' to 'destination[i]'.
+    public static fn copySign<T: SIMDScalar & SignedInteger>(_ x: T[:], _ sign: T, into destination: inout T[>..]) => signedPairOf(x, x, sign, &destination, .NumberSecond)
+
+    /// Writes each element's sign, as `signum` gives it — -1, 0 or 1 of its
+    /// type, a float's zero its own and NaN NaN — to 'destination[i]' (.NET's
+    /// `Sign`, which writes Int32s and throws on a NaN). Traps unless the
+    /// destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: I32[>..] = [0, 0, 0]
+    /// TensorPrimitives.signum([-7, 0, 9] as I32[:], into: &result)
+    /// assert(result == [-1, 0, 1])
+    /// ```
+    @vectorised
+    public static fn signum<T: SIMDScalar & SignedNumeric>(_ x: T[:], into destination: inout T[>..]) {
+        let count = x.count
+        checkRoom(destination.count, count)
+        let zero = SIMD<T, 16>()
+        let one = SIMD<T, 16>(repeating: T.one)
+        var i = 0
+        while i < count {
+            let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+            let result = SIMD.select(a.lanesGreater(than: zero), one, .select(a.lanesLess(than: zero), zero - one, a))
+            storeLanes(result, &destination, i, count)
+            i += 16
+        }
+    }
+
+    // ---- The float's bits ----
+
+    /// Writes the float after each x[i], toward +inf (.NET's `BitIncrement`),
+    /// to 'destination[i]', as `nextUp` gives it. Traps unless the destination
+    /// is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.nextUp([1, -0.0], into: &result)
+    /// assert(result == [1 + F64.epsilon, 5e-324])
+    /// ```
+    public static fn nextUp<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatEachOf(x, &destination, .NextUp)
+
+    /// Writes the float before each x[i], toward -inf (.NET's
+    /// `BitDecrement`), to 'destination[i]', as `nextDown` gives it. Traps
+    /// unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F32[>..] = [0]
+    /// TensorPrimitives.nextDown([0], into: &result)
+    /// assert(result == [-F32.leastNonzeroMagnitude])
+    /// ```
+    public static fn nextDown<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout T[>..]) => floatEachOf(x, &destination, .NextDown)
+
+    /// Writes each 'x[i] × 2^power' to 'destination[i]' (.NET's `ScaleB`), as
+    /// `scaled(byPowerOfTwo:)` gives it: rounded once where it falls below
+    /// the normal floats. Traps unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.scale([3, 1], byPowerOfTwo: 4, into: &result)
+    /// assert(result == [48, 16])
+    /// ```
+    public static fn scale<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], byPowerOfTwo power: Int, into destination: inout T[>..]) {
+        let count = x.count
+        checkRoom(destination.count, count)
+        for i in 0..<count {
+            destination[i] = x[i].scaled(byPowerOfTwo: power)
+        }
+    }
+
+    /// Writes each x[i]'s exponent, as `exponent` gives it — the power of 2
+    /// of its leading digit (.NET's `ILogB`) — to 'destination[i]'. Traps
+    /// unless the destination is at least as long as x.
+    ///
+    /// ```sable
+    /// var result: Int[>..] = [0, 0]
+    /// TensorPrimitives.exponent([8, 0.75] as F64[:], into: &result)
+    /// assert(result == [3, -1])
+    /// ```
+    public static fn exponent<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], into destination: inout Int[>..]) {
+        let count = x.count
+        checkRoom(destination.count, count)
+        for i in 0..<count {
+            destination[i] = x[i].exponent
+        }
+    }
+
+    // ---- Remainders ----
+
+    /// Writes IEEE 754's remainder of each 'x[i] / y[i]' to 'destination[i]'
+    /// (.NET's `Ieee754Remainder`), as `remainder(dividingBy:)` gives it: x
+    /// less the nearest multiple of y, a half to even. Traps unless the two
+    /// are the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.remainder([5, 7], [2, 2], into: &result)
+    /// assert(result == [1, -1])
+    /// ```
+    public static fn remainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .Remainder)
+
+    /// Writes IEEE 754's remainder of each 'x[i] / y' to 'destination[i]'.
+    public static fn remainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .Remainder)
+
+    /// Writes IEEE 754's remainder of each 'x / y[i]' to 'destination[i]'.
+    public static fn remainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T, _ y: T[:], into destination: inout T[>..]) => floatPairOf(y, x, y, T.zero, &destination, .NumberFirst, .Remainder)
+
+    /// Writes the remainder of each 'x[i] / y[i]' toward zero, with x's sign,
+    /// to 'destination[i]' (.NET's `Remainder`, C's '%' and 'fmod'), as
+    /// `truncatingRemainder(dividingBy:)` gives it. Traps unless the two are
+    /// the same length and the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: F64[>..] = [0, 0]
+    /// TensorPrimitives.truncatingRemainder([5, -7], [2, 2], into: &result)
+    /// assert(result == [1, -1])
+    /// ```
+    public static fn truncatingRemainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => floatPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .TruncatingRemainder)
+
+    /// Writes the remainder of each 'x[i] / y' toward zero to 'destination[i]'.
+    public static fn truncatingRemainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T, into destination: inout T[>..]) => floatPairOf(x, T.zero, x, y, &destination, .NumberSecond, .TruncatingRemainder)
+
+    /// Writes the remainder of each 'x / y[i]' toward zero to 'destination[i]'.
+    public static fn truncatingRemainder<T: SIMDScalar & BinaryFloatingPoint>(_ x: T, _ y: T[:], into destination: inout T[>..]) => floatPairOf(y, x, y, T.zero, &destination, .NumberFirst, .TruncatingRemainder)
+
+    /// Writes each 'x[i] % y[i]', with x's sign, to 'destination[i]';
+    /// traps on a zero divisor. Traps unless the two are the same length and
+    /// the destination at least as long.
+    ///
+    /// ```sable
+    /// var result: I32[>..] = [0, 0]
+    /// TensorPrimitives.truncatingRemainder([7, -7] as I32[:], [3, 3], into: &result)
+    /// assert(result == [1, -1])
+    /// ```
+    public static fn truncatingRemainder<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T[:], into destination: inout T[>..]) => integerPairOf(x, T.zero, y, T.zero, &destination, .Arrays, .Remainder)
+
+    /// Writes each 'x[i] % y' to 'destination[i]'.
+    public static fn truncatingRemainder<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ y: T, into destination: inout T[>..]) => integerPairOf(x, T.zero, x, y, &destination, .NumberSecond, .Remainder)
+
+    /// Writes each 'x % y[i]' to 'destination[i]'.
+    public static fn truncatingRemainder<T: SIMDScalar & FixedWidthInteger>(_ x: T, _ y: T[:], into destination: inout T[>..]) => integerPairOf(y, x, y, T.zero, &destination, .NumberFirst, .Remainder)
+
+    // ---- Distances, of any float ----
+
+    /// The Euclidean norm, √(Σ xᵢ²), in the type's arithmetic.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.norm([3, 4] as F16[:]) == 5)
+    /// ```
+    public static fn norm<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:]) -> T => foldOf(x, x, .Dot).squareRoot()
+
+    /// The Euclidean distance between two points, √(Σ (xᵢ - yᵢ)²), in the
+    /// type's arithmetic. Traps unless the two are the same length.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.distance([1, 1] as BF16[:], [4, 5]) == 5)
+    /// ```
+    public static fn distance<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:]) -> T {
+        var differences = x.toArray()
+        pairOf(x, T.zero, y, T.zero, &differences, .Arrays, .Subtract)
+        return foldOf(differences, differences, .Dot).squareRoot()
+    }
+
+    /// The cosine of the angle between two vectors, x·y / (|x| |y|), in the
+    /// type's arithmetic. Traps unless the two are the same length.
+    ///
+    /// ```sable
+    /// assert(TensorPrimitives.cosineSimilarity([1, 0] as F16[:], [0, 2]) == 0)
+    /// ```
+    public static fn cosineSimilarity<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:]) -> T {
+        checkSameLength(x.count, y.count)
+        return foldOf(x, y, .Dot) / (foldOf(x, x, .Dot).squareRoot() * foldOf(y, y, .Dot).squareRoot())
+    }
+}
+
+// ---- The drivers ----
+
+/// What a float kernel of one operand does to each lane.
+enum FloatLanes {
+    Floor
+    Ceiling
+    Truncate
+    RoundToEven
+    RoundAway
+    AwayFromZero
+    SquareRoot
+    Reciprocal
+    ReciprocalSquareRoot
+}
+
+@inline(always)
+fn floatLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ destination: inout T[>..], _ op: FloatLanes) {
+    let count = x.count
+    checkRoom(destination.count, count)
+    let zero = SIMD<T, 16>()
+    let one = SIMD<T, 16>(repeating: T.one)
+    var i = 0
+    while i < count {
+        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let result = match op {
+            case .Floor                => a.floor()
+            case .Ceiling              => a.ceil()
+            case .Truncate             => a.truncated()
+            case .RoundToEven          => a.rounded()
+            case .RoundAway            => awayRounded(a)
+            case .AwayFromZero         => .select(a.lanesLess(than: zero), a.floor(), a.ceil())
+            case .SquareRoot           => a.squareRoot()
+            case .Reciprocal           => one / a
+            case .ReciprocalSquareRoot => one / a.squareRoot()
+        }
+
+        storeLanes(result, &destination, i, count)
+        i += 16
+    }
+}
+
+/// Each lane to the nearest integer, a half away from zero, as `rounded()`:
+/// the integer part, and one more away from zero where what is left is a
+/// half or more; a zero keeps the lane's sign.
+@inline(always)
+fn awayRounded<T: SIMDScalar & BinaryFloatingPoint, N: Int>(_ a: SIMD<T, N>) -> SIMD<T, N> {
+    let whole = a.truncated()
+    let left = a - whole
+    let half = T.one / (T.one + T.one)
+    let one = SIMD<T, N>(repeating: T.one)
+    var result = SIMD.select(left.lanesGreaterOrEqual(to: SIMD<T, N>(repeating: half)), whole + one, whole)
+    result = .select(left.lanesLessOrEqual(to: SIMD<T, N>(repeating: T.zero - half)), whole - one, result)
+    return .select(result.lanesEqual(SIMD<T, N>()), a * T.zero, result)
+}
+
+/// What a float kernel of three operands does to each lane.
+enum FloatTriple {
+    FusedMultiplyAdd
+    Lerp
+}
+
+@inline(always)
+fn floatTripleOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ z: T[:], _ zNumber: T, _ destination: inout T[>..], numbers: Int, _ op: FloatTriple) {
+    let yIsNumber = (numbers & 2) != 0
+    let zIsNumber = (numbers & 4) != 0
+    let count = x.count
+    if !yIsNumber {
+        checkSameLength(count, y.count)
+    }
+
+    if !zIsNumber {
+        checkSameLength(count, z.count)
+    }
+
+    checkRoom(destination.count, count)
+    let one = SIMD<T, 16>(repeating: T.one)
+    var i = 0
+    while i < count {
+        let a: SIMD<T, 16> = lanesFrom(x, xNumber, false, i, count)
+        let b: SIMD<T, 16> = lanesFrom(y, yNumber, yIsNumber, i, count)
+        let c: SIMD<T, 16> = lanesFrom(z, zNumber, zIsNumber, i, count)
+        let result = match op {
+            case .FusedMultiplyAdd => a.fusedMultiplyAdd(b, c)
+            case .Lerp             => a * (one - c) + b * c
+        }
+
+        storeLanes(result, &destination, i, count)
+        i += 16
+    }
+}
+
+@inline(always)
+fn floatPairLanesOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ y: T[:], _ yNumber: T, _ destination: inout T[>..], _ form: Operands, least: Bool) {
+    let count = x.count
+    if form == .Arrays {
+        checkSameLength(count, y.count)
+    }
+
+    checkRoom(destination.count, count)
+    var i = 0
+    while i < count {
+        let a: SIMD<T, 16> = lanesFrom(x, T.zero, false, i, count)
+        let b: SIMD<T, 16> = lanesFrom(y, yNumber, form == .NumberSecond, i, count)
+        storeLanes(least ? a.minimum(b) : a.maximum(b), &destination, i, count)
+        i += 16
+    }
+}
+
+/// The least or greatest element as IEEE 754-2019's minimum and maximum are.
+@inline(always)
+fn floatExtremeOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], least: Bool) -> T {
+    checkSome(x.count)
+    let count = x.count
+    var lanes = SIMD<T, 16>(repeating: x[0])
+    var i = 0
+    while i < count {
+        var a = SIMD<T, 16>(repeating: x[0])
+        if i + 16 <= count {
+            a = .load(from: x, at: i)
+        } else {
+            for j in i..<count {
+                a[j - i] = x[j]
+            }
+        }
+
+        lanes = least ? lanes.minimum(a) : lanes.maximum(a)
+        i += 16
+    }
+
+    var best = lanes[0]
+    for lane in 1..<16 {
+        best = least ? best.minimum(lanes[lane]) : best.maximum(lanes[lane])
+    }
+
+    return best
+}
+
+/// What a float kernel of two operands does to each pair, an element at a time.
+enum FloatPair {
+    MinimumMagnitude
+    MaximumMagnitude
+    MinMagnitude
+    MaxMagnitude
+    CopySign
+    Remainder
+    TruncatingRemainder
+}
+
+@inline(always)
+fn floatPair<T: BinaryFloatingPoint>(_ a: T, _ b: T, _ op: FloatPair) -> T {
+    return match op {
+        case .MinimumMagnitude    => lesserMagnitude(a, b, passingNaN: false)
+        case .MaximumMagnitude    => greaterMagnitude(a, b, passingNaN: false)
+        case .MinMagnitude        => lesserMagnitude(a, b, passingNaN: true)
+        case .MaxMagnitude        => greaterMagnitude(a, b, passingNaN: true)
+        case .CopySign            => a.copySign(b)
+        case .Remainder           => a.remainder(dividingBy: b)
+        case .TruncatingRemainder => a.truncatingRemainder(dividingBy: b)
+    }
+}
+
+/// Of the two, the one of the greater magnitude, of equal ones the
+/// positive; a NaN gives NaN, or is passed over for the other.
+fn greaterMagnitude<T: BinaryFloatingPoint>(_ a: T, _ b: T, passingNaN: Bool) -> T {
+    if a != a {
+        return passingNaN ? b : a
+    }
+
+    if b != b {
+        return passingNaN ? a : b
+    }
+
+    let ma = a.abs()
+    let mb = b.abs()
+    if ma != mb {
+        return ma > mb ? a : b
+    }
+
+    return a.isSignMinus ? b : a
+}
+
+/// Of the two, the one of the lesser magnitude, of equal ones the negative;
+/// a NaN gives NaN, or is passed over for the other.
+fn lesserMagnitude<T: BinaryFloatingPoint>(_ a: T, _ b: T, passingNaN: Bool) -> T {
+    if a != a {
+        return passingNaN ? b : a
+    }
+
+    if b != b {
+        return passingNaN ? a : b
+    }
+
+    let ma = a.abs()
+    let mb = b.abs()
+    if ma != mb {
+        return ma < mb ? a : b
+    }
+
+    return a.isSignMinus ? a : b
+}
+
+@inline(always)
+fn floatPairOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ destination: inout T[>..], _ form: Operands, _ op: FloatPair) {
+    let count = form == .NumberFirst ? y.count : x.count
+    if form == .Arrays {
+        checkSameLength(count, y.count)
+    }
+
+    checkRoom(destination.count, count)
+    for i in 0..<count {
+        destination[i] = floatPair(form == .NumberFirst ? xNumber : x[i], form == .NumberSecond ? yNumber : y[i], op)
+    }
+}
+
+@inline(always)
+fn floatFoldOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ op: FloatPair) -> T {
+    checkSome(x.count)
+    var best = x[0]
+    for i in 1..<x.count {
+        best = floatPair(best, x[i], op)
+    }
+
+    return best
+}
+
+/// The index of the first NaN, or else of the first element that is the
+/// extreme, its sign included.
+fn floatPlaceOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ best: T) -> Int {
+    for i in 0..<x.count {
+        if best != best ? x[i] != x[i] : x[i] == best && x[i].isSignMinus == best.isSignMinus {
+            return i
+        }
+    }
+
+    return 0
+}
+
+/// What a float kernel of one operand does to each element, an element at a time.
+enum FloatEach {
+    NextUp
+    NextDown
+}
+
+@inline(always)
+fn floatEachOf<T: SIMDScalar & BinaryFloatingPoint>(_ x: T[:], _ destination: inout T[>..], _ op: FloatEach) {
+    let count = x.count
+    checkRoom(destination.count, count)
+    for i in 0..<count {
+        destination[i] = op == .NextUp ? x[i].nextUp : x[i].nextDown
+    }
+}
+
+/// What an integer kernel of two operands does to each pair, an element at a time.
+enum IntegerPair {
+    LesserMagnitude
+    GreaterMagnitude
+    Remainder
+}
+
+@inline(always)
+fn integerPair<T: FixedWidthInteger>(_ a: T, _ b: T, _ op: IntegerPair) -> T {
+    return match op {
+        case .LesserMagnitude  => a.magnitude != b.magnitude ? (a.magnitude < b.magnitude ? a : b) : (a < b ? a : b)
+        case .GreaterMagnitude => a.magnitude != b.magnitude ? (a.magnitude > b.magnitude ? a : b) : (a > b ? a : b)
+        case .Remainder        => a % b
+    }
+}
+
+@inline(always)
+fn integerPairOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ xNumber: T, _ y: T[:], _ yNumber: T, _ destination: inout T[>..], _ form: Operands, _ op: IntegerPair) {
+    let count = form == .NumberFirst ? y.count : x.count
+    if form == .Arrays {
+        checkSameLength(count, y.count)
+    }
+
+    checkRoom(destination.count, count)
+    for i in 0..<count {
+        destination[i] = integerPair(form == .NumberFirst ? xNumber : x[i], form == .NumberSecond ? yNumber : y[i], op)
+    }
+}
+
+@inline(always)
+fn integerFoldOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ op: IntegerPair) -> T {
+    checkSome(x.count)
+    var best = x[0]
+    for i in 1..<x.count {
+        best = integerPair(best, x[i], op)
+    }
+
+    return best
+}
+
+fn integerPlaceOf<T: SIMDScalar & FixedWidthInteger>(_ x: T[:], _ best: T) -> Int {
+    for i in 0..<x.count {
+        if x[i] == best {
+            return i
+        }
+    }
+
+    return 0
+}
+
+/// Each x[i]'s magnitude with the sign of sign[i], or of the number.
+@inline(always)
+fn signedPairOf<T: SIMDScalar & SignedInteger>(_ x: T[:], _ sign: T[:], _ signNumber: T, _ destination: inout T[>..], _ form: Operands) {
+    let count = x.count
+    if form == .Arrays {
+        checkSameLength(count, sign.count)
+    }
+
+    checkRoom(destination.count, count)
+    for i in 0..<count {
+        let s = form == .NumberSecond ? signNumber : sign[i]
+        let value = x[i]
+        let negative = value < T.zero
+        destination[i] = (s < T.zero) == negative ? value : T.zero - value
+    }
+}

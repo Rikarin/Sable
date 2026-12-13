@@ -1,0 +1,274 @@
+module Sable.Math
+
+// The sine, cosine and tangent, the same of an angle in half-turns, the
+// exponentials to bases 2 and 10 and less 1, the logarithms to bases 2 and
+// 10 and of 1 + x, the hyperbolic sine and cosine and the hypotenuse of a
+// vector's F64 lanes, for TensorPrimitives' kernels (VectorKernels+Elementary.sb).
+// As the exponential and the logarithm (VectorExponential.sb,
+// VectorFunctions.sb) each is worked out in the lanes' own arithmetic, the
+// same number on every processor, natively and interpreted, within a few
+// units in the last place: not always what libm gives. An F32 kernel works
+// its lanes out as F64s and rounds them, as .NET's does for the sine.
+//
+// The sine and cosine are S. Moshier's polynomials (Cephes) of x less the
+// nearest multiple of π/2, π/2 in three parts so that the multiple is taken
+// off exactly; past 10^8 a lane is libm's, worked out on its own. An angle in
+// half-turns is reduced exactly (x - 2 round(x / 2), then the nearest
+// quarter), so that sinPi of a whole number is a zero. The exponentials take
+// the whole power of 2 out first and the rest by the exponential's own
+// polynomial; e^x - 1 near 0 is Cephes' rational function, which needs no
+// subtraction. The logarithms take the exponent out, as the natural one does,
+// so that the base-2 logarithm of a power of 2 is exact; that of 1 + x is
+// corrected for the rounding of 1 + x.
+
+/// The sine and cosine of each lane, from -π/4 to π/4.
+@inline(always)
+fn sineCosineNear<N: Int>(_ z: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
+    let zz = z * z
+    var s = zz * 1.58962301576546568060e-10 - 2.50507477628578072866e-8
+    s = s * zz + 2.75573136213857245213e-6
+    s = s * zz - 1.98412698295895385996e-4
+    s = s * zz + 8.33333333332211858878e-3
+    s = s * zz - 1.66666666666666307295e-1
+    var c = zz * -1.13585365213876817300e-11 + 2.08757008419747316778e-9
+    c = c * zz - 2.75573141792967388112e-7
+    c = c * zz + 2.48015872888517045348e-5
+    c = c * zz - 1.38888888888730564116e-3
+    c = c * zz + 4.16666666666665929218e-2
+    return (sin: z + z * zz * s, cos: SIMD<F64, N>(repeating: 1.0) - zz * 0.5 + zz * zz * c)
+}
+
+/// The sine and cosine of z plus q quarter-turns, q a whole number: the
+/// quarter's place, q mod 4, says which of the two and which sign.
+@inline(always)
+fn sineCosineTurned<N: Int>(_ z: SIMD<F64, N>, _ q: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
+    let (s, c) = sineCosineNear(z)
+    let one = SIMD<F64, N>(repeating: 1.0)
+    let place = q - (q * 0.25).floor() * 4.0
+    let upper = (place * 0.5).floor()
+    let odd = (place - upper * 2.0).lanesEqual(one)
+    let sine = SIMD.select(odd, c, s)
+    let cosine = SIMD.select(odd, s, c)
+    let sineNegative = upper.lanesEqual(one)
+    let cosineNegative = place.lanesEqual(one) | place.lanesEqual(SIMD<F64, N>(repeating: 2.0))
+    return (sin: .select(sineNegative, -sine, sine), cos: .select(cosineNegative, -cosine, cosine))
+}
+
+/// The sine and cosine of each lane, an angle in radians: NaN of an
+/// infinity or a NaN, and a zero's sine the zero.
+@inline(always)
+fn sineCosine<N: Int>(_ x: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
+    let q = (x * 0.63661977236758134308).rounded()
+    let z = ((x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8) - q * 5.39030285815811905290e-15
+    var (s, c) = sineCosineTurned(z, q)
+    s = .select(x.lanesEqual(SIMD<F64, N>()), x, s)
+    // Past 10^8 the multiple of π/2 is not taken off exactly: libm's.
+    let far = x.abs().lanesGreater(than: SIMD<F64, N>(repeating: 1e8))
+    if far.anyTrue {
+        for lane in 0..<N {
+            if far[lane] {
+                s[lane] = .sin(x[lane])
+                c[lane] = .cos(x[lane])
+            }
+        }
+    }
+
+    return (sin: s, cos: c)
+}
+
+/// The tangent of each lane, an angle in radians.
+@inline(always)
+fn tangent<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+    let q = (x * 0.63661977236758134308).rounded()
+    let z = ((x - q * 1.57079625129699707031) - q * 7.54978941586159635335e-8) - q * 5.39030285815811905290e-15
+    let (s, c) = sineCosineNear(z)
+    let odd = (q - (q * 0.5).floor() * 2.0).lanesEqual(SIMD<F64, N>(repeating: 1.0))
+    var t = SIMD.select(odd, -c / s, s / c)
+    t = .select(x.lanesEqual(SIMD<F64, N>()), x, t)
+    let far = x.abs().lanesGreater(than: SIMD<F64, N>(repeating: 1e8))
+    if far.anyTrue {
+        for lane in 0..<N {
+            if far[lane] {
+                t[lane] = .tan(x[lane])
+            }
+        }
+    }
+
+    return t
+}
+
+/// sin(πx) and cos(πx) of each lane: x less the nearest even number, then
+/// the nearest quarter-turn, each exact. A whole number's sine is a zero
+/// with its sign, and the cosine of a half a +0, as IEEE 754's sinPi and
+/// cosPi are.
+@inline(always)
+fn sineCosinePi<N: Int>(_ x: SIMD<F64, N>) -> (sin: SIMD<F64, N>, cos: SIMD<F64, N>) {
+    let zero = SIMD<F64, N>()
+    let r = x - (x * 0.5).rounded() * 2.0
+    let k = (r * 2.0).rounded()
+    let t = r - k * 0.5
+    let (s, c) = sineCosineTurned(t * 3.14159265358979323846, k)
+    return (sin: .select(s.lanesEqual(zero), x * 0.0, s), cos: .select(c.lanesEqual(zero), zero, c))
+}
+
+/// 2^n times each lane, n each a whole number from -2100 to 2100 in the
+/// low bits of the magic sum it was rounded by: by two halves, as one may
+/// be past an exponent's range.
+@inline(always)
+fn scaledByPowers<N: Int>(_ v: SIMD<F64, N>, _ magicSum: SIMD<F64, N>) -> SIMD<F64, N> {
+    let n = SIMD<I64, N>.reinterpreting(magicSum) &- SIMD(repeating: 0x4338000000000000)
+    let half = n >> SIMD(repeating: 1)
+    let bias = SIMD<I64, N>(repeating: 1023)
+    let place = SIMD<I64, N>(repeating: 52)
+    return v * SIMD.reinterpreting((half &+ bias) << place) * SIMD.reinterpreting((n &- half &+ bias) << place)
+}
+
+/// Each lane held from low to high, a NaN kept.
+@inline(always)
+fn heldWithin<N: Int>(_ x: SIMD<F64, N>, _ low: F64, _ high: F64) -> SIMD<F64, N> {
+    let least = SIMD<F64, N>(repeating: low)
+    let most = SIMD<F64, N>(repeating: high)
+    return .select(x.lanesLess(than: least), least, .select(x.lanesGreater(than: most), most, x))
+}
+
+/// 2 to each lane: +inf past 1024, 0 past -1075.
+@inline(always)
+fn exponential2<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
+    let x = heldWithin(lanes, -1100.0, 1100.0)
+    let shifted = x + 6755399441055744.0
+    let r = x - (shifted - 6755399441055744.0)
+    return scaledByPowers(exponential(r * 0.6931471805599453), shifted)
+}
+
+/// 10 to each lane: +inf past 308.25, 0 past -323.3.
+@inline(always)
+fn exponential10<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
+    let x = heldWithin(lanes, -350.0, 350.0)
+    let shifted = x * 3.321928094887362 + 6755399441055744.0
+    let n = shifted - 6755399441055744.0
+    let r = (x - n * 0.3010299955494702) - n * 1.1451100898021838e-10
+    return scaledByPowers(exponential(r * 2.302585092994046), shifted)
+}
+
+/// e to each lane less 1, without the loss of the subtraction near 0:
+/// -1 far below 0, +inf past 709.78.
+@inline(always)
+fn exponentialLessOne<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+    let xx = x * x
+    let odd = x * ((xx * 1.2617719307481059087798e-4 + 3.0299440770744196129956e-2) * xx + 9.9999999999999999991025e-1)
+    let even = ((xx * 3.0019850513866445504159e-6 + 2.5244834034968410419224e-3) * xx + 2.2726554820815502876593e-1) * xx + 2.0000000000000000000897
+    let r = odd / (even - odd)
+    let far = exponentialOfAny(x) - 1.0
+    let near = x.abs().lanesLessOrEqual(to: SIMD<F64, N>(repeating: 0.5))
+    let result = SIMD.select(near, r + r, far)
+    return .select(x.lanesEqual(SIMD<F64, N>()), x, result)
+}
+
+/// Each lane as 2^e m, m from √½ to √2, and ln m: the exponent and the
+/// logarithm of what is left, apart, so that the exponent is not rounded
+/// into it. A lane that is 0, less, +inf or NaN is the caller's to mend.
+@inline(always)
+fn logarithmParts<N: Int>(_ lanes: SIMD<F64, N>) -> (exponent: SIMD<F64, N>, rest: SIMD<F64, N>) {
+    let zero = SIMD<F64, N>()
+    let tiny = lanes.lanesLess(than: SIMD<F64, N>(repeating: 2.2250738585072014e-308))
+    let x = SIMD.select(tiny, lanes * 4503599627370496.0, lanes)
+    let bits = SIMD<I64, N>.reinterpreting(x)
+    var e = SIMD<F64, N>.converting((bits >> SIMD(repeating: 52)) &- SIMD(repeating: 1022)) - SIMD.select(tiny, SIMD<F64, N>(repeating: 52.0), zero)
+    var m = SIMD<F64, N>.reinterpreting((bits & SIMD(repeating: 0x000F_FFFF_FFFF_FFFF)) | SIMD(repeating: 0x3FE0_0000_0000_0000))
+    let low = m.lanesLess(than: SIMD<F64, N>(repeating: 0.70710678118654752440))
+    e = e - SIMD.select(low, SIMD<F64, N>(repeating: 1.0), zero)
+    m = SIMD.select(low, m + m, m) - 1.0
+    let z = m * m
+    var p = m * 1.01875663804580931796e-4 + 4.97494994976747001425e-1
+    p = p * m + 4.70579119878881725854e0
+    p = p * m + 1.44989225341610930846e1
+    p = p * m + 1.79368678507819816313e1
+    p = p * m + 7.70838733755885391666e0
+    var q = m + 1.12873587189167450590e1
+    q = q * m + 4.52279145837532221105e1
+    q = q * m + 8.29875266912776603211e1
+    q = q * m + 7.11544750618563894466e1
+    q = q * m + 2.31251620126765340583e1
+    let y = m * (z * p / q) - z * 0.5
+    return (exponent: e, rest: m + y)
+}
+
+/// The logarithm's special lanes mended: -inf of ±0, NaN below 0, and +inf
+/// and NaN their own.
+@inline(always)
+fn mendedLogarithm<N: Int>(_ lanes: SIMD<F64, N>, _ result: SIMD<F64, N>) -> SIMD<F64, N> {
+    let zero = SIMD<F64, N>()
+    var mended = SIMD.select(lanes.lanesEqual(zero), SIMD<F64, N>(repeating: -F64.infinity), result)
+    mended = .select(lanes.lanesLess(than: zero), SIMD<F64, N>(repeating: .nan), mended)
+    let own = lanes.lanesEqual(SIMD<F64, N>(repeating: .infinity)) | lanes.lanesNotEqual(lanes)
+    return .select(own, lanes, mended)
+}
+
+/// The base-2 logarithm of each lane: exact for a power of 2.
+@inline(always)
+fn logarithm2<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
+    let (e, rest) = logarithmParts(lanes)
+    return mendedLogarithm(lanes, e + rest * 1.4426950408889634)
+}
+
+/// The base-10 logarithm of each lane.
+@inline(always)
+fn logarithm10<N: Int>(_ lanes: SIMD<F64, N>) -> SIMD<F64, N> {
+    let (e, rest) = logarithmParts(lanes)
+    return mendedLogarithm(lanes, e * 0.3010299955494702 + (e * 1.1451100898021838e-10 + rest * 0.4342944819032518))
+}
+
+/// The natural logarithm of 1 + each lane, corrected for the rounding of
+/// 1 + x: -inf at -1, NaN below.
+@inline(always)
+fn logarithmOnePlus<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+    let u = x + 1.0
+    let (e, rest) = logarithmParts(u)
+    let ln = e * 1.9082149292705877e-10 + rest + e * 0.6931471803691238
+    let corrected = mendedLogarithm(u, ln - ((u - 1.0) - x) / u)
+    // A zero keeps its sign, and +inf is its own.
+    let own = x.lanesEqual(SIMD<F64, N>()) | x.lanesEqual(SIMD<F64, N>(repeating: .infinity))
+    return .select(own, x, corrected)
+}
+
+/// The hyperbolic cosine of each lane: +inf past 710.47.
+@inline(always)
+fn hyperbolicCosine<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+    let a = x.abs()
+    let e = exponentialOfAny(a)
+    let near = e * 0.5 + SIMD<F64, N>(repeating: 0.5) / e
+    // e^a would overflow before cosh does: (e^(a/2) / 2) e^(a/2).
+    let h = exponentialOfAny(a * 0.5)
+    return .select(a.lanesGreater(than: SIMD<F64, N>(repeating: 709.0)), h * 0.5 * h, near)
+}
+
+/// The hyperbolic sine of each lane: ±inf past ±710.47, a zero its own.
+@inline(always)
+fn hyperbolicSine<N: Int>(_ x: SIMD<F64, N>) -> SIMD<F64, N> {
+    let a = x.abs()
+    let m = exponentialLessOne(a)
+    let small = (m + m / (m + 1.0)) * 0.5
+    let e = exponentialOfAny(a)
+    let middle = e * 0.5 - SIMD<F64, N>(repeating: 0.5) / e
+    let h = exponentialOfAny(a * 0.5)
+    var s = SIMD.select(a.lanesLess(than: SIMD<F64, N>(repeating: 1.0)), small, middle)
+    s = .select(a.lanesGreater(than: SIMD<F64, N>(repeating: 709.0)), h * 0.5 * h, s)
+    s = .select(x.lanesLess(than: SIMD<F64, N>()), -s, s)
+    return .select(x.lanesEqual(SIMD<F64, N>()), x, s)
+}
+
+/// √(x² + y²) of each pair of lanes without overflow or underflow on the
+/// way: +inf if either is infinite, even with a NaN.
+@inline(always)
+fn hypotenuse<N: Int>(_ x: SIMD<F64, N>, _ y: SIMD<F64, N>) -> SIMD<F64, N> {
+    let a = x.abs()
+    let b = y.abs()
+    let big = a.max(b)
+    let small = a.min(b)
+    let ratio = small / big
+    var h = big * (ratio * ratio + 1.0).squareRoot()
+    h = .select(big.lanesEqual(SIMD<F64, N>()), SIMD<F64, N>(), h)
+    h = .select(a.lanesNotEqual(a) | b.lanesNotEqual(b), SIMD<F64, N>(repeating: .nan), h)
+    let infinity = SIMD<F64, N>(repeating: .infinity)
+    return .select(a.lanesEqual(infinity) | b.lanesEqual(infinity), infinity, h)
+}

@@ -1361,19 +1361,23 @@ Sable.Math          the elementary functions (sin, exp, pow, gamma, …),
                     smootherStep; lerp is the floats' method), wrap,
                     pingPong, wrapAngle, deltaAngle, moveTowards, and
                     alignUp, alignDown, roundToMultiple; the
-                    vector kernels over F32[:] and F64[:] (sum, dot,
-                    cosineSimilarity, softmax, …: TensorPrimitives');
+                    vector kernels of every .NET TensorPrimitives
+                    operation, over any integer and float (sum, dot,
+                    softmax, sin, round, shifts, tests, conversions, …);
                     Decimal (.NET's layout and rounding, below);
                     BigInt (an I64 inline, limbs past it; schoolbook,
                     Karatsuba and Toom-3 products, Burnikel–Ziegler
                     division, text in any radix by halves; pow, powMod,
-                    gcd, isqrt, two's-complement bits, bytes),
+                    gcd, isqrt, modInverse, log, two's-complement bits,
+                    bytes into a buffer),
                     statistics generic over every number type (mean,
                     median, mode, quantiles, variance, covariance,
                     correlation, histogram; compensated and two-pass;
                     RunningStatistics by Welford, mergeable),
                     and distributions over any generator (uniform, normal,
-                    exponential, Bernoulli, weighted index): here rather
+                    exponential, Bernoulli, weighted index, gamma, beta,
+                    log-normal, binomial, Poisson; the same draws on every
+                    platform): here rather
                     than beside the generators, as the core has no
                     functions of them
 Sable.Math.Tensors  Tensor<T> (n-dimensional, row- or column-major), TensorView
@@ -2649,25 +2653,238 @@ System.Numerics.Tensors 11.0's TensorPrimitives, steady state (87 ms with 9.0). 
 its exponentials out a vector at a time too (`VectorExponential.sb`), within
 two units in the last place rather than as libm's.
 
-Beyond those (`VectorKernels+Functions.sb`, `VectorKernels+Integers.sb`), each
-into a destination or to a number as .NET's: of each element `abs`, `negate`,
-`squareRoot`, `exp`, `log`, `tanh` and `sigmoid`; arithmetic with a number for
-the second operand; `multiplyAdd` of three arrays, or with a number for the
-multiplier or the addend (rounded twice, as .NET's, not fused); `product`,
-`sumOfSquares`, `sumOfMagnitudes`, `distance`, and `argmax` and `argmin`
-(.NET's `IndexOfMax`, the first NaN where there is one); over integers
-`bitwiseAnd`, `bitwiseOr`, `xor`, `onesComplement`, `popCount`,
-`hammingBitDistance`, and `hammingDistance` of any equatable elements; and
-`convert` between F32 and F16 or BF16. The logarithm, tangent and logistic
-function are Cephes' (`VectorFunctions.sb`), worked out in the lanes'
-arithmetic like the exponential, the last elements in a vector padded with
-zeros, so each is the same number on every processor and wherever it lies:
-within 2 units in the last place for `exp` and `log` and 3 for `tanh` and
-`sigmoid`, held to libm's F64 functions by `tests/lib/Sable.Math`. A
-`Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
+Beyond those, `TensorPrimitives` has every one of .NET's (System.Numerics.Tensors
+10's 171 names, and the two more of its build for .NET 9, `ConvertToInteger`
+and `ConvertToIntegerNative`: 173, counting as one the overloads that differ
+only in which operand is a number), under the 169 names of the table below,
+each into a destination or to a number as .NET's. Each is generic over the
+protocol its operation needs, as .NET's are over theirs, and excludes what
+theirs does: arithmetic and the folds over `SIMDScalar` (every integer of
+every width, F16, BF16, F32 and F64; `negate`, `abs` and `signum` the signed
+ones), rounding, reciprocals and IEEE 754's `minimum` and `maximum` over
+`BinaryFloatingPoint`, the bits over `FixedWidthInteger`, and the functions
+over `ElementaryFunctions`, which F16 and BF16 conform to through F64's, each
+rounded once. A generic kernel is a vector of 16 lanes a step where its
+operation is a lane's (`VectorKernels+Numbers.sb`, `+Floats.sb`,
+`+Integers.sb`, `+Predicates.sb`), and the scalar operation an element at a
+time where .NET's is too (the inverse trigonometric and hyperbolic
+functions, `cbrt`, `pow`, `rootN`, `exponent`, `remainder`); either way it
+is exactly the scalar operation's value. F32 and F64 keep their own
+`@vectorised` kernels, which a concrete call reaches before the generic one:
+`abs`, `negate`, `squareRoot`, `exp`, `log`, `tanh`, `sigmoid` and the
+arithmetic above, and `sin`, `cos`, `tan`, `sinCos`, `sinPi`, `cosPi`,
+`sinCosPi`, `sinh`, `cosh`, `exp2`, `exp10`, `expm1`, `log2`, `log10`,
+`log1p`, `hypot`, `degreesToRadians` and `radiansToDegrees`, worked out in
+F64 lanes from Cephes' polynomials (`VectorElementary.sb`; F32's in F64 and
+rounded once, an argument past 10^8 reduced by libm's): F64's within 2 units
+in the last place of libm's, and F32's within 1 (2 for `exp`, `log`, `tanh`
+and `sigmoid`). The logarithm, tangent and logistic function of `exp`, `log`,
+`tanh` and `sigmoid` are Cephes' too (`VectorFunctions.sb`), the last
+elements in a vector padded, so each is the same number on every processor
+and wherever it lies. `tests/lib/Sable.Math` (`KernelFloatTests.sb`,
+`KernelIntegerTests.sb`) holds every kernel to the scalar operation, or to
+libm's within those units, at every length to 70 and about 128 from two
+starts, over NaN, the infinities, both zeros, subnormals and the extremes;
+a sum of narrow floats, which lanes add in another order than one at a
+time, within 8 units of the type's precision of the scalar fold's. Those
+tests run on CI at each vector width (16, 32, and 64 bytes where the
+runner has AVX-512, the step
+"Vectorised library code at each width" of `ci.yml`), and the width is
+asked of the processor once, on first use (`runtime/processor.c`).
+`benchmarks/library/tensor-operations` measures some of each group (`sin`,
+`exp2`, `log2`, `round`, `floor`, `isNaN`, `anyInfinite`, `shiftLeft`,
+`bitwiseAnd`, `popCount`, `max`) against .NET's, with the same output and
+allocations.
+
+Where Sable's differ from .NET's, it is for Sable's own rules: integer
+arithmetic traps on overflow, as Sable's scalars do, where .NET's wraps; a
+conversion asked to be checked, a shift by a count outside the width, a
+divisor of zero and an empty array's extreme trap where .NET throws; `all`
+of no elements is true (.NET's `...All` gives false) and `any` false;
+`signum` writes the element type, NaN for NaN, as the scalar does (.NET's
+`Sign` writes `Int32`s and throws on NaN); the estimates are the exact
+operation on every processor, so that every processor gives the same bits;
+and one name stands for one operation, as the scalar's name for it is:
+
+| .NET | Sable | |
+|---|---|---|
+| `Abs` | `abs` |  |
+| `Acos` | `acos` |  |
+| `Acosh` | `acosh` |  |
+| `AcosPi` | `acosPi` |  |
+| `Add` | `add` |  |
+| `AddMultiply` | `addMultiply` |  |
+| `Asin` | `asin` |  |
+| `Asinh` | `asinh` |  |
+| `AsinPi` | `asinPi` |  |
+| `Atan` | `atan` |  |
+| `Atan2` | `atan2` |  |
+| `Atan2Pi` | `atan2Pi` |  |
+| `Atanh` | `atanh` |  |
+| `AtanPi` | `atanPi` |  |
+| `Average` | `mean` | as `Statistics`' `mean` |
+| `BitDecrement` | `nextDown` | as the scalar `nextDown` |
+| `BitIncrement` | `nextUp` | as the scalar `nextUp` |
+| `BitwiseAnd` | `bitwiseAnd` |  |
+| `BitwiseOr` | `bitwiseOr` |  |
+| `Cbrt` | `cbrt` |  |
+| `Ceiling` | `ceiling` |  |
+| `Clamp` | `clamp` |  |
+| `ConvertChecked` | `convertChecked` | traps where .NET throws |
+| `ConvertSaturating` | `convertClamping` | as the scalar `clamping` |
+| `ConvertToHalf` | `convert` | one name for a conversion that rounds |
+| `ConvertToInteger` | `convertClamping` | a float to an integer, held to its bounds |
+| `ConvertToIntegerNative` | `convertClamping` | the same bits on every processor |
+| `ConvertToSingle` | `convert` |  |
+| `ConvertTruncating` | `convert` | as `SIMD.converting` |
+| `CopySign` | `copySign` |  |
+| `Cos` | `cos` |  |
+| `Cosh` | `cosh` |  |
+| `CosineSimilarity` | `cosineSimilarity` |  |
+| `CosPi` | `cosPi` |  |
+| `Decrement` | `decrement` |  |
+| `DegreesToRadians` | `degreesToRadians` |  |
+| `Distance` | `distance` |  |
+| `Divide` | `divide` |  |
+| `DivRem` | `divRem` | two destinations, `quotients:` and `remainders:` |
+| `Dot` | `dot` |  |
+| `Exp` | `exp` |  |
+| `Exp10` | `exp10` |  |
+| `Exp10M1` | `exp10m1` |  |
+| `Exp2` | `exp2` |  |
+| `Exp2M1` | `exp2m1` |  |
+| `ExpM1` | `expm1` |  |
+| `Floor` | `floor` |  |
+| `FusedMultiplyAdd` | `fusedMultiplyAdd` |  |
+| `HammingBitDistance` | `hammingBitDistance` |  |
+| `HammingDistance` | `hammingDistance` |  |
+| `Hypot` | `hypot` |  |
+| `Ieee754Remainder` | `remainder` | as `remainder(dividingBy:)` |
+| `ILogB` | `exponent` | as the scalar `exponent`, into `Int`s |
+| `Increment` | `increment` |  |
+| `IndexOfMax` | `argmax` |  |
+| `IndexOfMaxMagnitude` | `argmaxMagnitude` |  |
+| `IndexOfMin` | `argmin` |  |
+| `IndexOfMinMagnitude` | `argminMagnitude` |  |
+| `IsCanonical` | `isCanonical` |  |
+| `IsCanonicalAll` | `allCanonical` | true of no elements |
+| `IsCanonicalAny` | `anyCanonical` |  |
+| `IsComplexNumber` | `isComplexNumber` |  |
+| `IsComplexNumberAll` | `allComplexNumbers` | true of no elements |
+| `IsComplexNumberAny` | `anyComplexNumber` |  |
+| `IsEvenInteger` | `isEvenInteger` |  |
+| `IsEvenIntegerAll` | `allEvenIntegers` | true of no elements |
+| `IsEvenIntegerAny` | `anyEvenInteger` |  |
+| `IsFinite` | `isFinite` |  |
+| `IsFiniteAll` | `allFinite` | true of no elements |
+| `IsFiniteAny` | `anyFinite` |  |
+| `IsImaginaryNumber` | `isImaginaryNumber` |  |
+| `IsImaginaryNumberAll` | `allImaginaryNumbers` | true of no elements |
+| `IsImaginaryNumberAny` | `anyImaginaryNumber` |  |
+| `IsInfinity` | `isInfinite` |  |
+| `IsInfinityAll` | `allInfinite` | true of no elements |
+| `IsInfinityAny` | `anyInfinite` |  |
+| `IsInteger` | `isInteger` |  |
+| `IsIntegerAll` | `allIntegers` | true of no elements |
+| `IsIntegerAny` | `anyInteger` |  |
+| `IsNaN` | `isNaN` |  |
+| `IsNaNAll` | `allNaN` | true of no elements |
+| `IsNaNAny` | `anyNaN` |  |
+| `IsNegative` | `isSignMinus` |  |
+| `IsNegativeAll` | `allSignMinus` | true of no elements |
+| `IsNegativeAny` | `anySignMinus` |  |
+| `IsNegativeInfinity` | `isNegativeInfinity` |  |
+| `IsNegativeInfinityAll` | `allNegativeInfinity` | true of no elements |
+| `IsNegativeInfinityAny` | `anyNegativeInfinity` |  |
+| `IsNormal` | `isNormal` |  |
+| `IsNormalAll` | `allNormal` | true of no elements |
+| `IsNormalAny` | `anyNormal` |  |
+| `IsOddInteger` | `isOddInteger` |  |
+| `IsOddIntegerAll` | `allOddIntegers` | true of no elements |
+| `IsOddIntegerAny` | `anyOddInteger` |  |
+| `IsPositive` | `isSignPlus` |  |
+| `IsPositiveAll` | `allSignPlus` | true of no elements |
+| `IsPositiveAny` | `anySignPlus` |  |
+| `IsPositiveInfinity` | `isPositiveInfinity` |  |
+| `IsPositiveInfinityAll` | `allPositiveInfinity` | true of no elements |
+| `IsPositiveInfinityAny` | `anyPositiveInfinity` |  |
+| `IsPow2` | `isPowerOfTwo` |  |
+| `IsPow2All` | `allPowersOfTwo` | true of no elements |
+| `IsPow2Any` | `anyPowerOfTwo` |  |
+| `IsRealNumber` | `isRealNumber` |  |
+| `IsRealNumberAll` | `allRealNumbers` | true of no elements |
+| `IsRealNumberAny` | `anyRealNumber` |  |
+| `IsSubnormal` | `isSubnormal` |  |
+| `IsSubnormalAll` | `allSubnormal` | true of no elements |
+| `IsSubnormalAny` | `anySubnormal` |  |
+| `IsZero` | `isZero` |  |
+| `IsZeroAll` | `allZero` | true of no elements |
+| `IsZeroAny` | `anyZero` |  |
+| `LeadingZeroCount` | `leadingZeroCount` |  |
+| `Lerp` | `lerp` |  |
+| `Log` | `log` | `log(_:base:into:)` with a base |
+| `Log10` | `log10` |  |
+| `Log10P1` | `log10p1` |  |
+| `Log2` | `log2` |  |
+| `Log2P1` | `log2p1` |  |
+| `LogP1` | `log1p` |  |
+| `Max` | `maximum` | IEEE 754's maximum: NaN if any is |
+| `MaxMagnitude` | `maximumMagnitude` |  |
+| `MaxMagnitudeNumber` | `maxMagnitude` | a NaN passed over |
+| `MaxNumber` | `max` | a NaN passed over, as the scalar `max` |
+| `Min` | `minimum` | IEEE 754's minimum: NaN if any is |
+| `MinMagnitude` | `minimumMagnitude` |  |
+| `MinMagnitudeNumber` | `minMagnitude` | a NaN passed over |
+| `MinNumber` | `min` | a NaN passed over, as the scalar `min` |
+| `Multiply` | `multiply` |  |
+| `MultiplyAdd` | `multiplyAdd` | rounded twice |
+| `MultiplyAddEstimate` | `multiplyAddEstimate` | rounded twice on every processor |
+| `Negate` | `negate` |  |
+| `Norm` | `norm` |  |
+| `OnesComplement` | `onesComplement` |  |
+| `PopCount` | `popCount` |  |
+| `Pow` | `pow` |  |
+| `Product` | `product` |  |
+| `ProductOfDifferences` | `productOfDifferences` |  |
+| `ProductOfSums` | `productOfSums` |  |
+| `RadiansToDegrees` | `radiansToDegrees` |  |
+| `Reciprocal` | `reciprocal` |  |
+| `ReciprocalEstimate` | `reciprocalEstimate` | 1 / x on every processor |
+| `ReciprocalSqrt` | `reciprocalSquareRoot` |  |
+| `ReciprocalSqrtEstimate` | `reciprocalSquareRootEstimate` | 1 / √x on every processor |
+| `Remainder` | `truncatingRemainder` | as `truncatingRemainder(dividingBy:)` and `%` |
+| `RootN` | `rootN` |  |
+| `RotateLeft` | `rotateLeft` |  |
+| `RotateRight` | `rotateRight` |  |
+| `Round` | `round` | a `RoundingRule` and `scale:` places |
+| `ScaleB` | `scale` | `scale(_:byPowerOfTwo:into:)` |
+| `ShiftLeft` | `shiftLeft` | a count out of range traps |
+| `ShiftRightArithmetic` | `shiftRightArithmetic` |  |
+| `ShiftRightLogical` | `shiftRightLogical` |  |
+| `Sigmoid` | `sigmoid` |  |
+| `Sign` | `signum` | of the element type, as the scalar `signum` |
+| `Sin` | `sin` |  |
+| `SinCos` | `sinCos` |  |
+| `SinCosPi` | `sinCosPi` |  |
+| `Sinh` | `sinh` |  |
+| `SinPi` | `sinPi` |  |
+| `SoftMax` | `softmax` |  |
+| `Sqrt` | `squareRoot` |  |
+| `StdDev` | `standardDeviation` | of the population, as .NET's |
+| `Subtract` | `subtract` |  |
+| `Sum` | `sum` |  |
+| `SumOfMagnitudes` | `sumOfMagnitudes` |  |
+| `SumOfSquares` | `sumOfSquares` |  |
+| `Tan` | `tan` |  |
+| `Tanh` | `tanh` |  |
+| `TanPi` | `tanPi` |  |
+| `TrailingZeroCount` | `trailingZeroCount` |  |
+| `Truncate` | `truncate` |  |
+| `Xor` | `xor` |  |
+
+A `Tensor<F32>` or `Tensor<F64>` has them by name (`abs()`, `squareRoot()`,
 `exp()`, `log()`, `tanh()`, `sigmoid()`), over its elements as they lie
-(`benchmarks/library/tensor-functions` against .NET's). Kernels of F16 and
-BF16 elements, rather than conversions to them, are still to come.
+(`benchmarks/library/tensor-functions` against .NET's).
 
 **The library's own hot paths** (#229) are loops over `SIMD` too, each with
 its scalar loop for what is left — the last step taken over the last

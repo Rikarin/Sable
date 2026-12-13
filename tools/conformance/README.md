@@ -239,7 +239,13 @@ https://github.com/golang/snappy/tree/master/testdata: BSD. Python's zlib is
 another. Corpus files (Silesia's, say) are compressed at every level and read by
 the `gzip`, `zstd`, `brotli`, `lz4`, `xz`, `bzip2` and `lzip` commands that are
 there, and theirs here; and 7-Zip's `7z` archives them by each method and
-filter, which are opened and extracted here.
+filter, which are opened and extracted here. 7-Zip also zips the script's data
+and the corpus files with a password, by WinZip's AES of each strength and by
+ZipCrypto, stored and deflated, from a file and from its standard input (the
+sizes after the bytes): each is read here with the password, and refused with
+another and with a byte of what is encrypted changed; and 7z archives
+encrypted, their names too, are refused as not supported. WinZip, which writes
+AE-1 where 7-Zip writes AE-2, is not checked against.
 
 Snappy is checked against snzip (https://github.com/kubo/snzip, 1.0.5 built
 from source), in both of the formats Sable has, framing2 (the stream format,

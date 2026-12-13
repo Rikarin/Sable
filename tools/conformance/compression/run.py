@@ -15,7 +15,9 @@ by the gzip, zstd, brotli, lz4, xz, bzip2 and lzip commands, where there are
 such, and what those make is read here; and 7-Zip's archives of them, by each
 method, are opened and extracted. Snappy, framed and raw, and snzip read what
 each other write, of sizes about its blocks and the corpus files (on Windows,
-snzip in WSL)."""
+snzip in WSL). Zips 7-Zip encrypts, by AES and ZipCrypto, of the samples and
+the corpus files, are read with the password, and refused with another and
+where what is encrypted is changed; 7z archives encrypted are refused."""
 
 import os
 import pathlib
@@ -152,6 +154,79 @@ def check_snzip(question, scratch, tally, corpus):
                 tally.check(f"snzip {format} writes", reply.isdigit() and back.read_bytes() == content, f"{name} {' '.join(switches)}: {reply}")
 
 
+def zip_entry_data(archive):
+    """Where the first entry's bytes start in a zip, and how many there are,
+    as its central directory says."""
+    data = archive.read_bytes()
+    end = data.rfind(b"PK\x05\x06")
+    central = int.from_bytes(data[end + 16:end + 20], "little")
+    compressed = int.from_bytes(data[central + 20:central + 24], "little")
+    local = int.from_bytes(data[central + 42:central + 46], "little")
+    names = int.from_bytes(data[local + 26:local + 28], "little") + int.from_bytes(data[local + 28:local + 30], "little")
+    return local + 30 + names, compressed
+
+
+def check_encrypted_zips(question, scratch, tally, corpus):
+    """Zips 7-Zip encrypts with a password, by each of its ways (WinZip's AES
+    of 128, 192 and 256 bits, and ZipCrypto), stored and deflated, of a file
+    and of its standard input (whose sizes follow the bytes): read with the
+    password, the same bytes; refused with another; and refused where a byte
+    of what AES encrypted, or of what ZipCrypto encrypted after its header,
+    is changed. And 7z archives encrypted, their names too (-mhe), refused as
+    not supported."""
+    if shutil.which("7z") is None:
+        tally.skip("encrypted zips", "no 7z command")
+        return
+    plain = scratch / "secret.bin"
+    archive = scratch / "secret.zip"
+    out = scratch / "secret"
+    inputs = [*samples().items(), *((path, pathlib.Path(path).read_bytes()) for path in corpus)]
+    for name, content in inputs:
+        plain.write_bytes(content)
+        for encryption in ("AES128", "AES192", "AES256", "ZipCrypto"):
+            for method in ("Copy", "Deflate"):
+                # 7-Zip stores what it reads from its standard input by AES
+                # alone.
+                for streamed in (False, True) if method == "Deflate" or encryption != "ZipCrypto" else (False,):
+                    archive.unlink(missing_ok=True)
+                    command = ["7z", "a", "-bd", "-y", "-tzip", "-psable", f"-mem={encryption}", f"-mm={method}"]
+                    with plain.open("rb") as source:
+                        if streamed:
+                            subprocess.run([*command, "-sisecret.bin", str(archive)], stdin=source, stdout=subprocess.DEVNULL, check=True)
+                        else:
+                            subprocess.run([*command, str(archive), str(plain)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+                    what = f"{name} by {encryption}, {method}{', streamed' if streamed else ''}"
+                    shutil.rmtree(out, ignore_errors=True)
+                    reply = question("unzip", archive, out, "sable")
+                    read = reply == "1" and (out / "secret.bin").read_bytes() == content
+                    tally.check("encrypted zips read", read, f"{what}: {reply}")
+                    shutil.rmtree(out, ignore_errors=True)
+                    reply = question("unzip", archive, out, "Sable")
+                    tally.check("encrypted zips, another password", reply.startswith("error"), f"{what}: {reply}")
+                    start, count = zip_entry_data(archive)
+                    if encryption == "ZipCrypto" and count <= 12:
+                        continue
+                    changed = bytearray(archive.read_bytes())
+                    header = 12 if encryption == "ZipCrypto" else 0
+                    changed[start + header + (count - header) // 2] ^= 0x5A
+                    archive.write_bytes(changed)
+                    shutil.rmtree(out, ignore_errors=True)
+                    reply = question("unzip", archive, out, "sable")
+                    tally.check("encrypted zips changed", reply.startswith("error"), f"{what}: {reply}")
+        for switches in (["-psable"], ["-psable", "-mhe=on"]):
+            made = scratch / "secret.7z"
+            made.unlink(missing_ok=True)
+            subprocess.run(["7z", "a", "-bd", "-y", *switches, str(made), str(plain)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+            shutil.rmtree(out, ignore_errors=True)
+            reply = question("archive", made, out)
+            # An empty file has no stream to encrypt: only its name, with -mhe.
+            if not content and len(switches) == 1:
+                tally.check("encrypted 7z refused", reply == "1", f"{name} by {' '.join(switches)}, nothing encrypted: {reply}")
+            else:
+                tally.check("encrypted 7z refused", reply.startswith("error") and "not supported" in reply, f"{name} by {' '.join(switches)}: {reply}")
+    shutil.rmtree(out, ignore_errors=True)
+
+
 def main():
     data = pathlib.Path(sys.argv[1])
     program = build(pathlib.Path(__file__).with_name("answer.sb"))
@@ -253,6 +328,7 @@ def main():
                     tally.check(f"{codec} to zlib", reply.isdigit() and zlib.decompress(made.read_bytes(), window) == content, f"{name} at {level}: {reply}")
 
         check_snzip(question, scratch, tally, sys.argv[2:])
+        check_encrypted_zips(question, scratch, tally, sys.argv[2:])
 
         # The commands.
         for path in sys.argv[2:]:

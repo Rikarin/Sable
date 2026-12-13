@@ -1,0 +1,358 @@
+module Sable.Security
+
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Crypto.X509
+import Sable.Serialize
+import Sable.Serialize.Asn1
+import Sable.Text
+import Sable.Time
+
+/// What the FIDO Alliance's Metadata Service (MDS3) says of a model of
+/// authenticator: the AAGUID it names itself by (a FIDO2 authenticator's),
+/// or the key identifiers of its attestation certificates (a U2F one's),
+/// the kinds of attestation it makes, the roots its attestation
+/// certificates chain to, and what has been reported of it since
+/// (compromised keys, a way past user verification…).
+///
+/// ```sable
+/// let json = "{\"description\":\"Example Key\",\"aaguid\":\"00112233-4455-6677-8899-aabbccddeeff\",\"attestationTypes\":[\"basic_full\"],\"attestationRootCertificates\":[]}"
+/// let statement = try! MetadataStatement.parse(json: json)
+/// assert(statement.description == "Example Key" && statement.aaguid?.count == 16)
+/// assert(statement.allows("basic_full") && !statement.allows("basic_surrogate") && statement.isTrusted)
+/// ```
+@derive(Equatable, Debug)
+public struct MetadataStatement: Sendable {
+    /// What the authenticator is called.
+    public let description: String
+
+    /// The AAGUID of a FIDO2 authenticator, 16 bytes; none for U2F's.
+    public let aaguid: U8[>..]?
+
+    /// A U2F authenticator's attestation certificates' key identifiers:
+    /// the SHA-1 of each one's public key, in lower-case hexadecimal.
+    public let attestationCertificateKeyIdentifiers: String[>..]
+
+    /// The attestation it makes, as the Metadata Statement names them:
+    /// "basic_full", "basic_surrogate" (self), "attca", "anonca", "none".
+    public let attestationTypes: String[>..]
+
+    /// The roots its attestation certificates chain to.
+    public let attestationRoots: Certificate[>..]
+
+    /// The statuses reported of it, as the Metadata Service names them
+    /// ("FIDO_CERTIFIED", "REVOKED"…), in the order given.
+    public let statusReports: String[>..]
+
+    public init(
+        description: String,
+        aaguid: U8[>..]? = none,
+        attestationCertificateKeyIdentifiers: String[>..] = [],
+        attestationTypes: String[>..],
+        attestationRoots: Certificate[>..],
+        statusReports: String[>..] = []
+    ) {
+        self.description = description
+        self.aaguid = aaguid
+        self.attestationCertificateKeyIdentifiers = attestationCertificateKeyIdentifiers.map { $0.asciiLowercased() }
+        self.attestationTypes = attestationTypes
+        self.attestationRoots = attestationRoots
+        self.statusReports = statusReports
+    }
+
+    /// The statuses that say an authenticator of the model is not to be
+    /// trusted: a way past its user verification, its attestation or a
+    /// user's key compromised, or its certification revoked.
+    public static let untrustedStatuses: String[>..] = [
+        "USER_VERIFICATION_BYPASS",
+        "ATTESTATION_KEY_COMPROMISE",
+        "USER_KEY_REMOTE_COMPROMISE",
+        "USER_KEY_PHYSICAL_COMPROMISE",
+        "REVOKED",
+    ]
+
+    /// Whether nothing reported of it says it is not to be trusted.
+    public var isTrusted: Bool => untrustedStatus == none
+
+    /// The first status reported of it that says it is not to be trusted.
+    public var untrustedStatus: String? {
+        get {
+            for status in statusReports {
+                if MetadataStatement.untrustedStatuses.contains(status) {
+                    return status
+                }
+            }
+
+            return none
+        }
+    }
+
+    /// Whether it makes attestation of the type, as the statement names it.
+    public fn allows(_ attestationType: String) -> Bool => attestationTypes.contains(attestationType)
+
+    /// The statement of the JSON: a Metadata Statement, as the conformance
+    /// tool hands them out, or an entry of a Metadata Service BLOB (its
+    /// `metadataStatement` and `statusReports`). Throws `InvalidMetadata`
+    /// for JSON that is not one; numbers of any size are taken.
+    public static fn parse(json: String) throws(IdentityError) -> MetadataStatement {
+        guard let value = metadataJson(json) else {
+            throw .InvalidMetadata(reason: "the metadata statement is not JSON")
+        }
+
+        return try .read(value)
+    }
+
+    // A statement, or a BLOB's entry of one.
+    static fn read(_ value: JsonValue) throws(IdentityError) -> MetadataStatement {
+        var statement = value
+        var statuses: String[>..] = []
+        if let inner = field(value, "metadataStatement") {
+            statement = inner
+            for report in itemsOf(field(value, "statusReports") ?? .Null) {
+                if let status = field(report, "status").flatMap({ asText($0) }) {
+                    statuses.append(status)
+                }
+            }
+        }
+
+        if kindOf(statement) != "object" {
+            throw .InvalidMetadata(reason: "the metadata statement is not an object")
+        }
+
+        var aaguid: U8[>..]? = none
+        if let text = field(statement, "aaguid").flatMap({ asText($0) }) {
+            do {
+                aaguid = try Hex.decode(text.replacing(where: { $0 == '-' }, with: ""))
+            } catch {
+                throw .InvalidMetadata(reason: "the metadata statement's AAGUID '\(text)' is not one")
+            }
+
+            if aaguid!.count != 16 {
+                throw .InvalidMetadata(reason: "the metadata statement's AAGUID '\(text)' is not one")
+            }
+        }
+
+        var roots: Certificate[>..] = []
+        for item in itemsOf(field(statement, "attestationRootCertificates") ?? .Null) {
+            guard let encoded = asText(item) else {
+                throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not text")
+            }
+
+            do {
+                roots.append(try Certificate.parse(der: try Base64.decode(encoded, padding: .Either)))
+            } catch {
+                throw .InvalidMetadata(reason: "an attestation root of the metadata statement is not a certificate")
+            }
+        }
+
+        return MetadataStatement(
+            description: field(statement, "description").flatMap({ asText($0) }) ?? "",
+            aaguid: aaguid,
+            attestationCertificateKeyIdentifiers: jsonTexts(field(statement, "attestationCertificateKeyIdentifiers")),
+            attestationTypes: jsonTexts(field(statement, "attestationTypes")),
+            attestationRoots: roots,
+            statusReports: statuses
+        )
+    }
+}
+
+/// What a relying party knows of the models of authenticator, by their
+/// Metadata Statements: what `RelyingParty.metadata` holds an attestation
+/// to. Statements are added one at a time (as the FIDO conformance tool
+/// hands them out) or by a Metadata Service BLOB, which is believed only
+/// if it is signed by a certificate that chains to one of the roots given,
+/// none of whose certificates the revocation lists given revoke.
+///
+/// ```sable
+/// let aaguid = U8[>..](repeating: 0x11, count: 16)
+/// var metadata = AuthenticatorMetadata()
+/// metadata.add(MetadataStatement(description: "Example Key", aaguid: aaguid, attestationTypes: ["basic_surrogate"], attestationRoots: []))
+/// assert(metadata.statement(aaguid: aaguid)?.description == "Example Key")
+/// assert(metadata.statement(aaguid: U8[>..](repeating: 0, count: 16)) == none)
+/// ```
+public struct AuthenticatorMetadata: Sendable {
+    /// The statements, in the order they were added.
+    public var statements: MetadataStatement[>..]
+
+    /// Metadata of the statements.
+    public init(_ statements: MetadataStatement[>..] = []) {
+        self.statements = statements
+    }
+
+    /// Adds the statement, after those there are: an AAGUID or key
+    /// identifier found in an earlier one is found there first.
+    public mutating fn add(_ statement: MetadataStatement) {
+        statements.append(statement)
+    }
+
+    /// The statement of the AAGUID; none for the AAGUID of zeros, which
+    /// names no model.
+    public fn statement(aaguid: U8[:]) -> MetadataStatement? {
+        var zero = true
+        for byte in aaguid {
+            zero = zero && byte == 0
+        }
+
+        if zero {
+            return none
+        }
+
+        for statement in statements {
+            if let own = statement.aaguid {
+                if own == aaguid {
+                    return statement
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// The statement of a U2F authenticator one of whose attestation
+    /// certificates' keys has the identifier, in hexadecimal.
+    public fn statement(keyIdentifier: String) -> MetadataStatement? {
+        let wanted = keyIdentifier.asciiLowercased()
+        for statement in statements {
+            if statement.attestationCertificateKeyIdentifiers.contains(wanted) {
+                return statement
+            }
+        }
+
+        return none
+    }
+
+    /// A certificate's key identifier, as a statement lists them: the
+    /// SHA-1 of its public key's bits, in lower-case hexadecimal.
+    ///
+    /// ```sable
+    /// let key = EcdsaPrivateKey<P256>.generate().anyKey
+    /// let certificate = try! CertificateBuilder(subject: DistinguishedName(commonName: "Key")).selfSigned(with: key)
+    /// assert(AuthenticatorMetadata.keyIdentifier(of: certificate).count == 40)
+    /// ```
+    public static fn keyIdentifier(of certificate: Certificate) -> String {
+        // SubjectPublicKeyInfo: SEQUENCE { algorithm, BIT STRING }
+        var reader = AsnReader(certificate.spki, rules: .Der)
+        do {
+            var info = try reader.readSequence()
+            _ = try info.readEncoded()
+            let bits = try info.readBitString()
+            return Hex.encode(Insecure.Sha1.hash(bits.bytes).bytes)
+        } catch {
+            // A certificate parsed has a key of this shape.
+            preconditionFailure("a certificate's public key is not a SubjectPublicKeyInfo")
+        }
+    }
+
+    /// Adds the entries of a Metadata Service BLOB (MDS3 §3.1.7): a JWS in
+    /// compact form whose header's x5c is the certificate that signed it
+    /// and those up to one of the roots, none revoked by its issuer's list
+    /// of those given; each certificate of the path but the root must have
+    /// one. The number of entries added; throws `InvalidMetadata`, adding
+    /// none, if the BLOB is not to be believed.
+    ///
+    /// ```sable
+    /// var metadata = AuthenticatorMetadata()
+    /// do {
+    ///     try metadata.add(blob: "a.b", roots: TrustStore([]), revocationLists: [], at: .unixEpoch)
+    /// } catch {
+    ///     assert(error == .InvalidMetadata(reason: "the BLOB is not a JWS: a JWS in compact form has three parts, not 2"))
+    /// }
+    /// ```
+    @discardable
+    public mutating fn add(blob: String, roots: TrustStore, revocationLists: CertificateRevocationList[>..], at time: UtcDateTime) throws(IdentityError) -> Int {
+        var jws = JsonWebSignature(payload: [])
+        do {
+            jws = try .parse(compact: blob.trimmed().toString())
+        } catch {
+            throw .InvalidMetadata(reason: "the BLOB is not a JWS: \(error.description())")
+        }
+
+        let header = jws.signatures[0].header
+        var chain: Certificate[>..] = []
+        for item in itemsOf(header["x5c"] ?? .Null) {
+            do {
+                chain.append(try Certificate.parse(der: try Base64.decode(asText(item) ?? "", padding: .Either)))
+            } catch {
+                throw .InvalidMetadata(reason: "a certificate of the BLOB's x5c is not one")
+            }
+        }
+
+        if chain.isEmpty {
+            throw .InvalidMetadata(reason: "the BLOB's header has no x5c")
+        }
+
+        var signer: PublicKey? = none
+        do {
+            signer = try chain[0].publicKey()
+        } catch {
+            throw .InvalidMetadata(reason: "the key of the BLOB's certificate is not one known")
+        }
+
+        do {
+            _ = try jws.verify(with: JsonWebKey(signer!), algorithms: [.Es256, .Es384, .Es512, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa])
+        } catch {
+            throw .InvalidMetadata(reason: "the BLOB's signature is not its certificate's: \(error.description())")
+        }
+
+        var verifier = CertificateVerifier(roots: roots)
+        verifier.revocationLists = revocationLists
+        var path: Certificate[>..] = []
+        do {
+            path = try verifier.verify(chain[0], intermediates: chain[1...], purpose: none, at: time)
+        } catch {
+            throw .InvalidMetadata(reason: "the BLOB's certificate does not chain to a root trusted: \(error.description())")
+        }
+
+        // Each certificate's issuer must have said it still holds.
+        for i in 0..<path.count - 1 {
+            var listed = false
+            for list in revocationLists {
+                listed = listed || list.issuer == path[i + 1].subject
+            }
+
+            if !listed {
+                throw .InvalidMetadata(reason: "no revocation list of the issuer of the BLOB's certificate '\(path[i].subject)' was given")
+            }
+        }
+
+        var payload = JsonValue.Null
+        do {
+            payload = try parse(bytes: jws.payload)
+        } catch {
+            throw .InvalidMetadata(reason: "the BLOB's payload is not JSON")
+        }
+
+        guard let entries = field(payload, "entries") else {
+            throw .InvalidMetadata(reason: "the BLOB has no entries")
+        }
+
+        var read: MetadataStatement[>..] = []
+        for entry in itemsOf(entries) {
+            read.append(try MetadataStatement.read(entry))
+        }
+
+        statements.append(contentsOf: read)
+        return read.count
+    }
+}
+
+// The JSON of the text, if it is JSON.
+fn metadataJson(_ json: String) -> JsonValue? {
+    do {
+        return try parse(json)
+    } catch {
+        return none
+    }
+}
+
+// The texts of a JSON array; none of another value.
+fn jsonTexts(_ value: JsonValue?) -> String[>..] {
+    var all: String[>..] = []
+    for item in itemsOf(value ?? .Null) {
+        if let text = asText(item) {
+            all.append(text)
+        }
+    }
+
+    return all
+}

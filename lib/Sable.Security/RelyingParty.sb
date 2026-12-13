@@ -20,10 +20,16 @@ import Sable.Time
 /// chain against `attestationRoots` where they are given; another format is
 /// refused. A TPM's key may be RSA or ECC (P-256, P-384, P-521), its
 /// attestation signed by any algorithm a credential's key may be of but
-/// EdDSA, or by RS1 (RSA and SHA-1, as older TPMs sign). An Android key's
-/// origin and purpose are taken from its software and secure hardware
-/// lists alike. Credential keys of ES256, ES384, ES512, EdDSA (Ed25519),
-/// RS256 and PS256.
+/// EdDSA. An Android key's origin and purpose are taken from its software
+/// and secure hardware lists alike. Credential keys of ES256, ES384, ES512,
+/// EdDSA (Ed25519), RS256, RS384, RS512, PS256, PS384, PS512 and RS1 (RSA
+/// and SHA-1, as older TPMs sign), as `algorithms` allows.
+///
+/// Where `metadata` is given, an attestation is held to the Metadata
+/// Statement of its authenticator, as the FIDO Alliance's server
+/// requirements have it: of a model it names, of a kind of attestation the
+/// statement lists, chaining to one of its roots, of no status that says
+/// it is not to be trusted. Else, where `attestationRoots` are, to them.
 ///
 /// ```sable
 /// let site = RelyingParty(id: "example.org", name: "Example")
@@ -48,8 +54,20 @@ public struct RelyingParty: Sendable {
 
     /// The roots an attestation's certificates must chain to; none, to take
     /// any attestation, and none at all. Where given, a passkey of no
-    /// attestation, or of self attestation, is refused.
+    /// attestation, or of self attestation, is refused. Not asked where
+    /// `metadata` is given.
     public var attestationRoots: TrustStore? = none
+
+    /// The Metadata Statements an attestation is held to; none, to hold it
+    /// to `attestationRoots` instead. Where given, an attestation of
+    /// "none" is taken, as saying nothing; any other must be of a model a
+    /// statement names (by its AAGUID, or a U2F one's by its certificate's
+    /// key), of a kind of attestation the statement lists ("basic_full" or
+    /// "attca" for a certificate's, "basic_surrogate" for the credential's
+    /// own, "anonca" for Apple's), whose certificates chain to one of its
+    /// roots without including one (but for a lone certificate that is one
+    /// of them), and of no status that says it is not to be trusted.
+    public var metadata: AuthenticatorMetadata? = none
 
     /// The COSE algorithms a credential's key may be of, preferred first.
     public var algorithms: Int[>..] = [-8, -7, -257]
@@ -201,6 +219,15 @@ public struct RelyingParty: Sendable {
         if field(value, "crossOrigin").flatMap({ asBool($0) }) == true && !allowCrossOrigin {
             throw rejected("the ceremony was in a frame of another origin")
         }
+
+        // Token Binding (Level 2's) is not used, but what is said of it
+        // must be one of the states it may be in.
+        if let binding = field(value, "tokenBinding") {
+            let status = field(binding, "status").flatMap({ asText($0) }) ?? ""
+            if status != "present" && status != "supported" && status != "not-supported" {
+                throw rejected("the client's data's token binding is not one")
+            }
+        }
     }
 
     // The authenticator's data: of this relying party's id, of a user
@@ -222,34 +249,113 @@ public struct RelyingParty: Sendable {
     // The attestation statement of the format, of the signed data (the
     // authenticator's data and the client's data's hash).
     fn checkAttestation(_ format: String, _ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
+        var attested = Attested { kind: .None, certificates: [] }
         if format == "none" {
+            var empty = false
             if case .Map(let entries) = statement {
-                if entries.isEmpty && attestationRoots == none {
-                    return
-                }
+                empty = entries.isEmpty
             }
 
-            throw rejected(attestationRoots == none ? "an attestation of none that says something" : "the credential has no attestation")
-        }
-
-        if format == "packed" {
-            try checkPacked(statement, signed, key, credential.aaguid, time)
+            if !empty {
+                throw rejected("an attestation of none that says something")
+            }
+        } else if format == "packed" {
+            attested = try checkPacked(statement, signed, key, credential.aaguid)
         } else if format == "fido-u2f" {
-            try checkFidoU2f(statement, signed, key, credential, time)
+            attested = try checkFidoU2f(statement, signed, key, credential)
         } else if format == "apple" {
-            try checkApple(statement, signed, key, time)
+            attested = try checkApple(statement, signed, key)
         } else if format == "android-key" {
-            try checkAndroidKey(statement, signed, key, time)
+            attested = try checkAndroidKey(statement, signed, key)
         } else if format == "tpm" {
-            try checkTpm(statement, signed, key, credential.aaguid, time)
+            attested = try checkTpm(statement, signed, key, credential.aaguid)
         } else {
             throw rejected("the attestation format '\(format)' is not one checked")
         }
+
+        try checkTrust(attested, format, credential, time)
+    }
+
+    // Whether the attestation is to be believed: by the metadata, where it
+    // is given, else by the attestation roots, where they are.
+    fn checkTrust(_ attested: Attested, _ format: String, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
+        if let known = metadata {
+            if attested.kind == .None {
+                return
+            }
+
+            // A U2F authenticator names no model: the client writes zeros
+            // (CTAP 2's U2F interoperation), and its statement is found by
+            // its certificate's key. W3C's vector of fido-u2f names one, so
+            // this is asked only here, as the FIDO Alliance asks it.
+            if format == "fido-u2f" {
+                for byte in credential.aaguid {
+                    if byte != 0 {
+                        throw rejected("a fido-u2f attestation of an AAGUID that is not zeros")
+                    }
+                }
+            }
+
+            let found = format == "fido-u2f" ? known.statement(keyIdentifier: AuthenticatorMetadata.keyIdentifier(of: attested.certificates[0])) : known.statement(aaguid: credential.aaguid)
+            guard let statement = found else {
+                throw rejected("no metadata statement names the authenticator")
+            }
+
+            if let status = statement.untrustedStatus {
+                throw rejected("the authenticator's metadata reports \(status)")
+            }
+
+            if !attested.kind.allowed(by: statement) {
+                throw rejected("the authenticator's metadata does not list \(attested.kind.name) attestation")
+            }
+
+            if attested.kind != .Own {
+                try checkMetadataChain(attested.certificates, TrustStore(statement.attestationRoots), time)
+            }
+
+            return
+        }
+
+        guard let roots = attestationRoots else {
+            return
+        }
+
+        if attested.kind == .None {
+            throw rejected("the credential has no attestation")
+        }
+
+        if attested.kind == .Own {
+            throw rejected("the credential's attestation is its own")
+        }
+
+        try checkChain(attested.certificates, roots, time)
+    }
+
+    // A chain held to a metadata statement's roots: a lone certificate that
+    // is one of them, in its time, or else certificates none of which is a
+    // root (one of the roots, or of itself) that chain to one of them.
+    fn checkMetadataChain(_ certificates: Certificate[>..], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+        let leaf = certificates[0]
+        if certificates.count == 1 && roots.contains(leaf) {
+            if time < leaf.notBefore || time > leaf.notAfter {
+                throw rejected("the attestation certificate is not of this time")
+            }
+
+            return
+        }
+
+        for certificate in certificates {
+            if roots.contains(certificate) || certificate.isSelfIssued {
+                throw rejected("the attestation's certificates include a root")
+            }
+        }
+
+        try checkChain(certificates, roots, time)
     }
 
     // §8.2: a signature of the signed data by the credential's own key (self
     // attestation), or by an attestation certificate's.
-    fn checkPacked(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
+    fn checkPacked(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:]) throws(IdentityError) -> Attested {
         guard let algorithm = statement["alg"]?.int else {
             throw rejected("a packed attestation has no algorithm")
         }
@@ -260,15 +366,11 @@ public struct RelyingParty: Sendable {
 
         if statement["x5c"] == none {
             // Self attestation: the credential's own key signs.
-            if attestationRoots != none {
-                throw rejected("the credential's attestation is its own")
-            }
-
             if algorithm != key.algorithm || !key.isValid(signature, for: signed) {
                 throw rejected("the self attestation's signature is not the credential's")
             }
 
-            return
+            return Attested { kind: .Own, certificates: [] }
         }
 
         let certificates = try attestationCertificates("packed", statement)
@@ -288,7 +390,7 @@ public struct RelyingParty: Sendable {
         }
 
         try checkAaguid(leaf, aaguid)
-        try checkChain(certificates, time)
+        return Attested { kind: .Basic, certificates: certificates }
     }
 
     // §8.3: a TPM's attestation, of version 2.0. The public area is of the
@@ -298,7 +400,7 @@ public struct RelyingParty: Sendable {
     // signs it, and is of version 3, of no subject, names the TPM, is an
     // AIK's and no authority's, and of the authenticator's AAGUID where it
     // says one.
-    fn checkTpm(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:], _ time: UtcDateTime) throws(IdentityError) {
+    fn checkTpm(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ aaguid: U8[:]) throws(IdentityError) -> Attested {
         guard let version = cborText(statement["ver"]) else {
             throw rejected("a tpm attestation has no version")
         }
@@ -311,9 +413,7 @@ public struct RelyingParty: Sendable {
             throw rejected("a tpm attestation has no algorithm")
         }
 
-        // RS1 too, which TPMs of before SHA-256 sign with.
-        let found = algorithm == -65535 ? .RsaPkcs1(.Sha1) : signatureAlgorithm(algorithm)
-        guard let scheme = found, let hash = signatureHash(scheme) else {
+        guard let scheme = signatureAlgorithm(algorithm), let hash = signatureHash(scheme) else {
             throw rejected("a tpm attestation of the COSE algorithm \(algorithm)")
         }
 
@@ -376,7 +476,7 @@ public struct RelyingParty: Sendable {
         }
 
         try checkAaguid(leaf, aaguid)
-        try checkChain(certificates, time)
+        return Attested { kind: .AttestationCa, certificates: certificates }
     }
 
     // The FIDO extension of the AAGUID, where an attestation certificate has
@@ -392,7 +492,7 @@ public struct RelyingParty: Sendable {
     // §8.6: a U2F authenticator's signature, by its one certificate's P-256
     // key, of a byte 0, the relying party id's hash, the client's data's
     // hash, the credential's id and its P-256 key, uncompressed.
-    fn checkFidoU2f(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ credential: AttestedCredential, _ time: UtcDateTime) throws(IdentityError) {
+    fn checkFidoU2f(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ credential: AttestedCredential) throws(IdentityError) -> Attested {
         guard let signature = cborBytes(statement["sig"]) else {
             throw rejected("a fido-u2f attestation has no signature")
         }
@@ -426,13 +526,13 @@ public struct RelyingParty: Sendable {
             throw rejected("the fido-u2f attestation's signature is not its certificate's")
         }
 
-        try checkChain(certificates, time)
+        return Attested { kind: .Basic, certificates: certificates }
     }
 
     // §8.8: Apple's anonymous attestation, of no signature: the leaf
     // certificate's key is the credential's, and its extension holds the
     // nonce, the hash of the signed data.
-    fn checkApple(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ time: UtcDateTime) throws(IdentityError) {
+    fn checkApple(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey) throws(IdentityError) -> Attested {
         let certificates = try attestationCertificates("apple", statement)
         let leaf = certificates[0]
         guard let named = leaf.extension(appleNonceExtension) else {
@@ -461,14 +561,14 @@ public struct RelyingParty: Sendable {
             throw rejected("the apple attestation certificate is of another key")
         }
 
-        try checkChain(certificates, time)
+        return Attested { kind: .AnonymousCa, certificates: certificates }
     }
 
     // §8.4: a signature of the signed data by the leaf certificate's key,
     // which is the credential's; the certificate's key description is of
     // the client's data's hash, of a key the Keystore made, to sign, and
     // not of every application.
-    fn checkAndroidKey(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey, _ time: UtcDateTime) throws(IdentityError) {
+    fn checkAndroidKey(_ statement: CborValue, _ signed: U8[:], _ key: CoseKey) throws(IdentityError) -> Attested {
         guard let algorithm = statement["alg"]?.int else {
             throw rejected("an android-key attestation has no algorithm")
         }
@@ -509,7 +609,7 @@ public struct RelyingParty: Sendable {
             throw rejected("the android-key attestation is not of a key the Keystore made to sign")
         }
 
-        try checkChain(certificates, time)
+        return Attested { kind: .Basic, certificates: certificates }
     }
 
     // The certificates of a statement's x5c, the leaf first: one at least.
@@ -539,14 +639,12 @@ public struct RelyingParty: Sendable {
         return certificates
     }
 
-    // The leaf and the rest chain to one of the roots, where they are given.
-    fn checkChain(_ certificates: Certificate[>..], _ time: UtcDateTime) throws(IdentityError) {
-        if let roots = attestationRoots {
-            do {
-                _ = try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
-            } catch {
-                throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
-            }
+    // The leaf and the rest chain to one of the roots.
+    fn checkChain(_ certificates: Certificate[>..], _ roots: TrustStore, _ time: UtcDateTime) throws(IdentityError) {
+        do {
+            _ = try CertificateVerifier(roots: roots).verify(certificates[0], intermediates: certificates[1...], purpose: none, at: time)
+        } catch {
+            throw rejected("the attestation certificate does not chain to a root trusted: \(error.description())")
         }
     }
 }
@@ -764,9 +862,17 @@ fn signatureAlgorithm(_ cose: Int) -> SignatureAlgorithm? {
         case -258 => .RsaPkcs1(.Sha384)
         case -259 => .RsaPkcs1(.Sha512)
         case -37  => .RsaPss(.Sha256, maskHash: .Sha256, saltByteCount: 32)
-        case _    => none
+        case -38  => .RsaPss(.Sha384, maskHash: .Sha384, saltByteCount: 48)
+        case -39  => .RsaPss(.Sha512, maskHash: .Sha512, saltByteCount: 64)
+        // RS1, which TPMs of before SHA-256 sign with.
+        case -65535 => .RsaPkcs1(.Sha1)
+        case _      => none
     }
 }
+
+// The COSE algorithms of an RSA key: RS256, RS384, RS512, PS256, PS384,
+// PS512, RS1.
+let rsaAlgorithms: Int[>..] = [-257, -258, -259, -37, -38, -39, -65535]
 
 // The hash a signature algorithm signs the digest of; none for Ed25519's.
 fn signatureHash(_ scheme: SignatureAlgorithm) -> HashAlgorithm? {
@@ -847,7 +953,7 @@ struct CoseKey {
                 throw rejected("an RSA key has no exponent")
             }
 
-            if exponent.isEmpty || exponent.count > 8 || algorithm != -257 && algorithm != -258 && algorithm != -259 && algorithm != -37 {
+            if exponent.isEmpty || exponent.count > 8 || !rsaAlgorithms.contains(algorithm) {
                 throw rejected("an RSA key of an exponent or algorithm not taken")
             }
 
@@ -889,4 +995,50 @@ fn entry(_ map: CborValue, _ key: Int) -> CborValue? {
     }
 
     return none
+}
+
+// What an attestation statement's format says: the kind of attestation
+// it is, and its certificates, the leaf first.
+struct Attested {
+    let kind: AttestationKind
+    let certificates: Certificate[>..]
+}
+
+// WebAuthn's attestation types (§6.5.4).
+@derive(Equatable)
+enum AttestationKind {
+    // Of no statement.
+    None
+
+    // Self attestation: the credential's own key signs.
+    Own
+
+    // Basic, or of an attestation CA: a certificate of the model's.
+    Basic
+
+    // Of an attestation CA (a TPM's).
+    AttestationCa
+
+    // Anonymous, of a CA that certifies each credential (Apple's).
+    AnonymousCa
+
+    var name: String => match self {
+        case .None          => "no"
+        case .Own           => "self (basic_surrogate)"
+        case .Basic         => "full (basic_full)"
+        case .AttestationCa => "attestation CA (attca)"
+        case .AnonymousCa   => "anonymous CA (anonca)"
+    }
+
+    // Whether the statement lists it: a certificate's attestation may be
+    // basic or of an attestation CA, which a format does not tell apart.
+    fn allowed(by statement: MetadataStatement) -> Bool {
+        return match self {
+            case .None          => true
+            case .Own           => statement.allows("basic_surrogate")
+            case .Basic         => statement.allows("basic_full") || statement.allows("attca")
+            case .AttestationCa => statement.allows("attca") || statement.allows("basic_full")
+            case .AnonymousCa   => statement.allows("anonca")
+        }
+    }
 }

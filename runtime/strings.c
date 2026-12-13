@@ -1262,20 +1262,6 @@ int64_t sable_char_to_int(int32_t c) {
     return c;
 }
 
-// The scalar for a code point, if it is one: not a surrogate, not past U+10FFFF.
-// The compiler tests this inline now; the pinned release (0.14.0), which
-// builds compiler/ against this runtime, still calls it. Goes when the pin
-// is past it.
-bool sable_char_from_int(int64_t code, int32_t *out) {
-    if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-        *out = 0;
-        return false;
-    }
-
-    *out = (int32_t)code;
-    return true;
-}
-
 bool sable_char_is_digit(int32_t c) {
     return c >= '0' && c <= '9';
 }

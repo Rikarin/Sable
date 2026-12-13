@@ -814,6 +814,13 @@ public final class BorrowLoads: SilPass {
         }
 
         if let destroy = instruction as? DestroyValueInst {
+            // A copy or a view of the value read, released while the read
+            // copy still holds what it does, frees nothing: 'items.isEmpty',
+            // a member of 'Element[:]', views the array to ask (#916).
+            if let read = borrowed, BorrowLoads.sharesWith(destroy.value, read) {
+                return false
+            }
+
             guard let known = silModule else {
                 return true
             }
@@ -891,6 +898,31 @@ public final class BorrowLoads: SilPass {
         }
 
         return instruction is LoadBorrowInst || instruction is StructElementAddrInst || instruction is TupleElementAddrInst || instruction is EnumPayloadAddrInst
+    }
+
+    /// Whether a value holds what 'read' holds, a count of its own on it:
+    /// a copy of it, or the array viewed whole or in part ('slice_of',
+    /// 'array_slice'), which shares its buffer.
+    static fn sharesWith(_ value: SilValue, _ read: SilValue) -> Bool {
+        var current = value
+        var depth = 0
+        while depth < 8 {
+            if current === read {
+                return depth > 0
+            }
+
+            if let copy = current as? CopyValueInst {
+                current = copy.value
+            } else if let view = current as? BuiltinInst, view.name == "slice_of" || view.name == "array_slice", view.operands.count >= 1, !(view.operands[0].type is FixedArrayType) {
+                current = view.operands[0]
+            } else {
+                return false
+            }
+
+            depth += 1
+        }
+
+        return false
     }
 
     /// Whether a call of a function that may write could change or free

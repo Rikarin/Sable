@@ -27,6 +27,15 @@ import Sable.Text
 /// on are found; each of its top-level declarations' own part of the
 /// interface, in order; and the names it writes anywhere, bodies included:
 /// what of other units' declarations it may use.
+///
+/// Its shape is the interface without its tokens' places, and the
+/// extensions' shape theirs: what a unit sharing a module with it is keyed
+/// by whole, and every unit by the extensions (#921). Where a place matters
+/// — code another unit lowers, whose debug information and trap messages
+/// carry it — it is in the declarations' prints and in 'placed': each
+/// member of its types and extensions that has such code, under the names
+/// a unit lowering it writes. So a line added above them compiles again the
+/// units that name them, not every unit of the module.
 final class FileInterface {
     let fingerprint: String
     let source: String
@@ -34,6 +43,13 @@ final class FileInterface {
     let references: String[>..]
     let declarations: DeclarationPrint[>..]
     let uses: String[>..]
+    var shape: String = ""
+    var extensionsShape: String = ""
+
+    /// The members of its types placed, which a unit that depends on its
+    /// unit can use, and of its extensions, which any unit can.
+    var placed: DeclarationPrint[>..] = []
+    var placedExtensions: DeclarationPrint[>..] = []
 
     init(_ fingerprint: String, _ source: String, _ extensions: String, _ references: String[>..], _ declarations: DeclarationPrint[>..], _ uses: String[>..]) {
         self.fingerprint = fingerprint
@@ -56,6 +72,12 @@ struct DeclarationPrint {
     let name: String
     let fingerprint: String
     let mentions: String[>..]
+
+    /// For a member of a type or an extension placed under its own name,
+    /// the type's, or the one extended: a unit lowers the member's code only
+    /// where it reaches the type too, so the print is a unit's only once
+    /// the type's is (#921). Empty for any other print.
+    var owner: String = ""
 
     /// The name of a declaration every dependent unit depends on.
     static var everyone: String => "*"
@@ -401,16 +423,79 @@ struct InterfaceFingerprint {
         let references = InterfaceFingerprint.sorted(found)
 
         // Each declaration on its own, for the units that use it by name;
-        // extensions reach every unit through the extensions' fingerprint.
+        // extensions reach every unit through the extensions' shape. A
+        // type's print is without its members' places: each member of a
+        // type or an extension with code another unit lowers is placed on
+        // its own, under the names a unit lowering it writes (#921).
         var declarations: DeclarationPrint[>..] = []
+        var placed: DeclarationPrint[>..] = []
+        var placedExtensions: DeclarationPrint[>..] = []
         for member in InterfaceFingerprint.members(tree.root) {
-            if ExtensionDeclarationSyntax.cast(member) != none {
-                continue
+            var owner: String? = none
+            let extending = ExtensionDeclarationSyntax.cast(member)
+            if let extended = extending {
+                owner = InterfaceFingerprint.extendedName(extended)
+            } else {
+                let name = InterfaceFingerprint.declaredName(member)
+                let one = FingerprintWriter(places, concreteTypes, embedded)
+                if !InterfaceFingerprint.membersOf(member).isEmpty {
+                    owner = name == DeclarationPrint.everyone ? none : name
+                    one.writesPlaces = false
+                }
+
+                one.node(member, positional: false)
+                // A type's own methods and fields are not what it mentions: a
+                // unit reaching the type lowers one only where it names it,
+                // and what their code names is in their own prints (#921). A
+                // protocol's requirements are: a witness made where a type is
+                // used as the protocol calls the type's member of that name.
+                // An overload that is not such keeps the name.
+                var mentions = one.mentions
+                var dropped = Set<String>()
+                var kept = Set<String>()
+                for inner in ProtocolDeclarationSyntax.cast(member) != none ? [] : InterfaceFingerprint.membersOf(member) {
+                    if let own = InterfaceFingerprint.ownMemberName(inner, one) {
+                        dropped.insert(own)
+                    } else {
+                        for other in InterfaceFingerprint.memberNames(inner, owner) {
+                            kept.insert(other)
+                        }
+                    }
+                }
+
+                for own in dropped {
+                    if own != name && !kept.contains(own) {
+                        mentions.remove(own)
+                    }
+                }
+
+                declarations.append(DeclarationPrint(name: name, fingerprint: CacheKey.checksum(one.text.build()), mentions: InterfaceFingerprint.sorted(mentions)))
             }
 
-            let one = FingerprintWriter(places, concreteTypes, embedded)
-            one.node(member, positional: false)
-            declarations.append(DeclarationPrint(name: InterfaceFingerprint.declaredName(member), fingerprint: CacheKey.checksum(one.text.build()), mentions: InterfaceFingerprint.sorted(one.mentions)))
+            for inner in InterfaceFingerprint.membersOf(member) {
+                let one = FingerprintWriter(places, concreteTypes, embedded)
+                one.node(inner, positional: false)
+                if !one.placedAny {
+                    continue
+                }
+
+                let print = CacheKey.checksum(one.text.build())
+                let mentions = InterfaceFingerprint.sorted(one.mentions)
+                for name in InterfaceFingerprint.memberNames(inner, owner) {
+                    var one = DeclarationPrint(name: name, fingerprint: print, mentions: mentions)
+                    // A member under its own name is reached through a
+                    // value of its type, or the type it extends.
+                    if let type = owner, name != type, name != DeclarationPrint.everyone {
+                        one.owner = type
+                    }
+
+                    if extending != none {
+                        placedExtensions.append(one)
+                    } else {
+                        placed.append(one)
+                    }
+                }
+            }
         }
 
         var identifiers = Set<String>()
@@ -420,7 +505,101 @@ struct InterfaceFingerprint {
             }
         }
 
-        return FileInterface(CacheKey.checksum(writer.text.build()), source, CacheKey.checksum(writer.extensions.build()), references, declarations, InterfaceFingerprint.sorted(identifiers))
+        let face = FileInterface(CacheKey.checksum(writer.text.build()), source, CacheKey.checksum(writer.extensions.build()), references, declarations, InterfaceFingerprint.sorted(identifiers))
+        face.shape = CacheKey.checksum(writer.shape.build())
+        face.extensionsShape = CacheKey.checksum(writer.extensionsShape.build())
+        face.placed = placed
+        face.placedExtensions = placedExtensions
+        return face
+    }
+
+    /// The simple name of the type an extension extends ('Outer.Inner' is
+    /// 'Inner'); none where it is written otherwise.
+    static fn extendedName(_ extended: ExtensionDeclarationSyntax) -> String? {
+        var tokens: SyntaxToken[>..] = []
+        FingerprintWriter.collect(extended.type.node, &tokens)
+        for token in tokens {
+            if !InterfaceFingerprint.isName(token) && token.kind != SableKind.DotToken.raw {
+                return none
+            }
+        }
+
+        guard let last = tokens.last, InterfaceFingerprint.isName(last) else {
+            return none
+        }
+
+        return last.text
+    }
+
+    /// The names a unit writes that lowers the code of a member of a type
+    /// or an extension ('owner': the type's name, none where it has none):
+    /// a method's own name; a property's, and the type's, whose
+    /// initialisers lower its initial value; the type's for what is lowered
+    /// where a value of it is made or a member of it reached without its
+    /// name — an initialiser, a deinit, a subscript, a case's raw value; a
+    /// nested type's and the type's. An operator, or what is not
+    /// recognised, is every unit's.
+    static fn memberNames(_ member: SyntaxNode, _ owner: String?) -> String[>..] {
+        let everyone: String[>..] = [DeclarationPrint.everyone]
+        if let f = FunctionDeclarationSyntax.cast(member) {
+            return f.dotToken == none && InterfaceFingerprint.isName(f.identifier) ? [f.identifier.text] : everyone
+        }
+
+        guard let type = owner else {
+            return everyone
+        }
+
+        let kind = member.kind
+        if kind == SableKind.InitDeclaration.raw || kind == SableKind.DeinitDeclaration.raw || kind == SableKind.SubscriptDeclaration.raw || kind == SableKind.UnionCaseDeclaration.raw
+            || kind == SableKind.EnumCaseDeclaration.raw {
+            return [type]
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member) {
+            guard let binding = BindingPatternSyntax.cast(field.declarator.pattern.node), InterfaceFingerprint.isName(binding.identifier) else {
+                return everyone
+            }
+
+            // A static one's initial value is lowered by a unit reading it,
+            // which writes its name, or by the entry's, which takes every
+            // place: its type's name is not needed.
+            if FingerprintWriter.hasModifier(field.modifiers, SableKind.StaticKeyword.raw) {
+                return [binding.identifier.text]
+            }
+
+            return [binding.identifier.text, type]
+        }
+
+        let nested = InterfaceFingerprint.declaredName(member)
+        if nested != DeclarationPrint.everyone && (!InterfaceFingerprint.membersOf(member).isEmpty || AliasDeclarationSyntax.cast(member) != none) {
+            return [nested, type]
+        }
+
+        return everyone
+    }
+
+    /// The name a method or a stored field of a type declares, if it is one
+    /// whose code another unit lowers only where it names it: a method
+    /// whose body is its unit's own (only its default arguments are made at
+    /// a call), a field without accessors (its initial value is made where
+    /// the value is, which names the type). Not one with a body another unit
+    /// may lower without writing its name — generic, with an attribute or
+    /// 'const', a witness's specialisation calling it.
+    static fn ownMemberName(_ member: SyntaxNode, _ writer: FingerprintWriter) -> String? {
+        if let f = FunctionDeclarationSyntax.cast(member) {
+            guard f.dotToken == none, InterfaceFingerprint.isName(f.identifier), writer.body(member) != none else {
+                return none
+            }
+
+            return f.identifier.text
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member), let binding = BindingPatternSyntax.cast(field.declarator.pattern.node),
+            InterfaceFingerprint.isName(binding.identifier), !InterfaceFingerprint.anyToken(member, none, SableKind.OpenBraceToken.raw) {
+            return binding.identifier.text
+        }
+
+        return none
     }
 
     static fn sorted(_ names: Set<String>) -> String[>..] {
@@ -641,6 +820,17 @@ final class FingerprintWriter {
     /// every extension.
     let extensions: TextBuilder = TextBuilder()
 
+    /// 'text' and 'extensions' without the tokens' places (#921).
+    let shape: TextBuilder = TextBuilder()
+    let extensionsShape: TextBuilder = TextBuilder()
+
+    /// Whether places are written into 'text': not into a type's own print,
+    /// whose members are placed in prints of their own.
+    var writesPlaces = true
+
+    /// Whether a token's place was written.
+    var placedAny = false
+
     /// The fingerprint of what the file's '#embed's read, written after
     /// each '#embed' (InterfaceFingerprint.of).
     let embedded: String
@@ -662,10 +852,15 @@ final class FingerprintWriter {
 
         let inner = FingerprintWriter(places, concreteTypes, embedded)
         inner.mentions = mentions
+        inner.writesPlaces = writesPlaces
         inner.write(node, positional, elide)
         let written = inner.text.build()
         text.append(written)
         extensions.append(written)
+        let shaped = inner.shape.build()
+        shape.append(shaped)
+        extensionsShape.append(shaped)
+        placedAny = placedAny || inner.placedAny
         // An extension's own extensions' part is in 'written' already.
         mentions = inner.mentions
         elided.append(contentsOf: inner.elided)
@@ -682,6 +877,7 @@ final class FingerprintWriter {
                 } else if let inner = child.node {
                     if InterfaceFingerprint.same(inner, body) {
                         text.append("{…}\n")
+                        shape.append("{…}\n")
                         elided.append((start: body.span.start, end: body.span.start + body.span.length))
                     } else {
                         self.node(inner, positional: defaults, elide: false)
@@ -718,16 +914,20 @@ final class FingerprintWriter {
             mentions.insert(token.text)
         }
 
-        text.append("\(SyntaxKindNumbers.of(token.kind)) ")
-        text.append(token.text)
-        if positional {
+        let written = "\(SyntaxKindNumbers.of(token.kind)) \(token.text)"
+        text.append(written)
+        shape.append(written)
+        shape.append("\n")
+        if positional && writesPlaces {
             let (line, column) = places.linePosition(token.span.start)
             text.append(" @\(line):\(column)")
+            placedAny = true
         }
 
         text.append("\n")
         if afterHash && token.text == "embed" && !embedded.isEmpty {
             text.append("embedded \(embedded)\n")
+            shape.append("embedded \(embedded)\n")
         }
 
         afterHash = token.kind == SableKind.HashToken.raw

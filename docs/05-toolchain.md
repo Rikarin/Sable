@@ -1847,6 +1847,78 @@ summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
 and declarations as symbols rather than source — binding them is still the
 front end's work on each build, over the interfaces' shorter text.
 
+**What a rebuild lowers** (#921). The unit of reuse is the unit's object:
+a unit whose key is unchanged is neither checked, lowered, optimised nor
+emitted, and its object is linked as it was (ThinLTO's own cache, at the
+link, keeps what it can of the cross-unit optimisation). That is sound
+because nothing of another unit's lowering is in it: what several units
+need — a generic's instance (made where it is used, as C++ makes a
+template's), a witness thunk, a reflection function, a global's storage,
+class metadata — is made in each unit that needs it and linked
+`linkonce_odr`, so a unit's request is its own and is keyed by its own
+files and what it can see of others; a local type's tables, describer and
+boxer for the protocols another unit can name are made in the unit that
+declares it (#914), from its own files; the unit holding the entry point
+sets up every global, and depends on every unit. So the keys need not hold
+what other units ask of a unit: a new specialisation of A's generic asked
+for by B is B's change, made in B. Caching a unit's optimised SIL or IR
+instead would save less (the object is what clang makes of them) and buy
+nothing in soundness.
+
+What did not hold was the keys' precision. A rebuild of compiler/ after a
+line added in a body of an ARC pass lowered 6 of its 8 units (the entry
+file's, the package's six cuts, the standard library's): an interface
+holds the line and column of every token of code another unit may lower
+(a generic body, a default argument, an initial value, a body with an
+attribute), since that code's debug information and trap messages carry
+them — so a line added in a body moved the places of what came after it
+in the file, every unit sharing the file's module took the whole
+interface, and every unit took every extension's. Now an interface has a
+shape too, its tokens without their places, and its places are in prints
+by name: a top-level declaration's as before, and each member of a type
+or an extension whose code another unit lowers on its own
+(`FileInterface.placed`, `placedExtensions`), under the names a unit
+lowering it writes — a method's own; a property's and its type's; its
+type's for an initialiser, a deinit, a subscript or a case's raw value; an
+operator's, or anything not recognised, every unit's. A name is looked
+for where it was written: one the unit writes, in the modules the unit
+declares, imports or spells out (`visibleModules`, as `UnitGraph` finds
+dependencies); one a print the unit reaches mentions, in those the
+print's module sees, where code lowered from it names it. A member of a
+type under its own name is reached through a value, from any module, so
+it is a unit's only once its type's print is (a `build` of one type is
+not every `build`'s); a static field's is under its own name, which a
+unit reading it writes. A type's own print is without its members'
+places, and does not mention its methods with a body of their own unit
+and its stored fields (a unit reaching the type lowers one only where it
+names it); it still mentions its generic or attributed methods, which a
+witness made where the type is used as a protocol may specialise without
+naming them, and a protocol mentions its requirements. A unit sharing a
+module is keyed by the other's shape, and, as a unit of another module
+already was, by the prints of what it reaches: of its dependencies, and of
+their types' members; of every unit's extensions' members, which any unit
+may see, once it reaches the type they extend (when the program declares
+it). Every unit is keyed by the extensions' shape, and so are the
+standard library's and a dependency's archives, which lower none of the
+program's code. The unit holding the entry point still takes every place. That holds
+because code is lowered from another unit's file only where the unit reaches
+it by a name it writes, or one mentioned by what it names — the premise the
+keys by name of other modules (below, "Dependencies by name") rest on
+already; what a module shares beyond names (a subclass of a class that is
+not open, an overload) is a change of shape. So a line added in a body
+compiles again its own unit, the entry's, and the units that name what
+moved below it; the case `a-line-moved-compiles-again-only-the-units-that-lower-what-moved`
+of `tests/compiler/packages/incremental-tests.sb` holds both to it, and the
+program to printing the line moved. `--timings` names each unit lowered
+(`lowered: <unit>`). Measured on compiler/ (8 units, Windows, a loaded
+machine, `-j 6`): a line added in a body of `LanguageServer/Completion.sb`
+lowered 8 units before (SIL passes 125 s, 808 MB of IR, 320 s in all) and
+2 after (the entry's and its cut: 15 s, 115 MB, 142 s); a line added in
+`IncrementalBuild.sb` lowers 3 either way (its cut names `lower`, whose
+default argument moved), in an ARC pass 6 either way, in `Binder.sb` 7
+either way — what those name is named all over; no change is fresh in 2–3
+s.
+
 **Declarations as symbols: what stands in the way.** Measured on
 `examples/ssg` built as a package (one 636-line unit and the standard
 library's, 186 files and 15.7k lines of it imported; `sable` built Release,

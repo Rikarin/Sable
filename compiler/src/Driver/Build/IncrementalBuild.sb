@@ -991,13 +991,42 @@ struct IncrementalBuild {
         // program, and every unit on it.
         started = BuildTimings.start(timings)
         var facts: UnitFacts[>..] = []
+        // Each file's module, "" for one that declares none; and what each
+        // module's files declare, import and spell out.
+        var fileModules: String[>..][>..] = []
+        var moduleFacts: Dictionary<String, UnitFacts> = [:]
         for i in 0..<own.count {
             var modules = Set<String>()
             var imports = Set<String>()
             var references = Set<String>()
             var aliased = Set<String>()
-            for tree in own[i].trees {
-                let (moduleName, imported, aliases) = UnitFacts.of(tree)
+            var declaring: String[>..] = []
+            for j in 0..<own[i].trees.count {
+                let (moduleName, imported, aliases) = UnitFacts.of(own[i].trees[j])
+                declaring.append(moduleName ?? "")
+                if let name = moduleName {
+                    var seen = moduleFacts[name] ?? UnitFacts(modules: Set<String>([name]), imports: Set<String>(), references: Set<String>())
+                    var importing = seen.imports
+                    var spelt = seen.references
+                    var aliasing = seen.aliased
+                    for one in imported {
+                        importing.insert(one)
+                    }
+
+                    for one in aliases {
+                        aliasing.insert(one)
+                    }
+
+                    if j < faces[i].count {
+                        for reference in faces[i][j].references {
+                            spelt.insert(reference)
+                        }
+                    }
+
+                    seen = UnitFacts(modules: seen.modules, imports: importing, references: spelt, aliased: aliasing)
+                    moduleFacts[name] = seen
+                }
+
                 if let name = moduleName {
                     modules.insert(name)
                 }
@@ -1018,23 +1047,35 @@ struct IncrementalBuild {
             }
 
             facts.append(UnitFacts(modules: modules, imports: imports, references: references, aliased: aliased))
+            fileModules.append(declaring)
         }
 
         let dependencies = UnitGraph.dependencies(facts)
+        // Each unit's interface, and its shape: the same without its
+        // tokens' places (#921). The unit that sets up the globals takes
+        // the places of every unit and every extension; any other, the
+        // extensions' shape, and the places of what it names.
         var unitInterfaces: String[>..] = []
+        var unitShapes: String[>..] = []
         var allExtensions: String[>..] = []
+        var allExtensionShapes: String[>..] = []
         for i in 0..<own.count {
             var parts: String[>..] = []
+            var shaped: String[>..] = []
             for j in 0..<own[i].trees.count {
                 parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint)
+                shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape)
                 allExtensions.append(faces[i][j].extensions)
+                allExtensionShapes.append(faces[i][j].extensionsShape)
             }
 
             unitInterfaces.append(IncrementalBuild.hash(parts.joined(separator: "\n")))
+            unitShapes.append(IncrementalBuild.hash(shaped.joined(separator: "\n")))
         }
 
         let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(extensions)")
+        let extensionShapes = IncrementalBuild.hash(allExtensionShapes.joined(separator: "\n"))
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(extensionShapes)")
         let ownExtensions = IncrementalBuild.ownExtensions(faces)
         let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, ownExtensions)
         standard.entry = standardEntry
@@ -1075,24 +1116,60 @@ struct IncrementalBuild {
         }
 
         // Every unit's declarations by the name each declares, once.
-        var declared: Dictionary<String, (unit: Int, print: DeclarationPrint)[>..]> = [:]
+        var declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]> = [:]
         for d in 0..<own.count {
-            for face in faces[d] {
-                for print in face.declarations {
+            for j in 0..<faces[d].count {
+                for print in faces[d][j].declarations {
                     if var list = declared[print.name] {
-                        list.append((unit: d, print: print))
+                        list.append((unit: d, print: print, module: j < fileModules[d].count ? fileModules[d][j] : ""))
                         declared[print.name] = list
                     } else {
-                        declared[print.name] = [(unit: d, print: print)]
+                        declared[print.name] = [(unit: d, print: print, module: j < fileModules[d].count ? fileModules[d][j] : "")]
                     }
                 }
             }
         }
 
+        // Every member of a type or an extension whose code another unit
+        // lowers, by the names a unit lowering it writes; an extension's
+        // any unit may see.
+        var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, module: String)[>..]> = [:]
+        for d in 0..<own.count {
+            for j in 0..<faces[d].count {
+                let face = faces[d][j]
+                for (prints, extending) in [(face.placed, false), (face.placedExtensions, true)] {
+                    for print in prints {
+                        let entry = (unit: d, print: print, extending: extending, module: j < fileModules[d].count ? fileModules[d][j] : "")
+                        if var list = placed[print.name] {
+                            list.append(entry)
+                            placed[print.name] = list
+                        } else {
+                            placed[print.name] = [entry]
+                        }
+                    }
+                }
+            }
+        }
+
+        // The modules each unit's own names can name: those it declares
+        // and imports, and those its dotted names start with.
+        var allModules = Set<String>()
+        for unitFacts in facts {
+            for moduleName in unitFacts.modules {
+                allModules.insert(moduleName)
+            }
+        }
+
+        var moduleSees: Dictionary<String, Set<String>> = [:]
+        for (moduleName, seen) in moduleFacts {
+            moduleSees[moduleName] = IncrementalBuild.visibleModules(seen, allModules)
+        }
+
         var used = 0
         for k in 0..<own.count {
-            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, declared, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(extensions)\n\(standard.contentHash)\n\(seen)")
+            let visible = IncrementalBuild.visibleModules(facts[k], allModules)
+            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, declared, placed, visible, moduleSees, &used)
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : extensionShapes)\n\(standard.contentHash)\n\(seen)")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1283,6 +1360,8 @@ struct IncrementalBuild {
             let clangs = ClangPool(timings, progress)
             for unit in ordered {
                 progress?.lowers(unit.name)
+                // Which units were lowered, for '--timings' to say.
+                timings?.count("lowered: \(unit.name)")
                 let entry = unit === own[0]
                 // A plugin's units start with the plugin; a patch's sets up
                 // no global: the program's are live (#243, #324).
@@ -1565,6 +1644,65 @@ struct IncrementalBuild {
         return (.fromUtf8Lossy(bytes[0..<found]), .fromUtf8Lossy(bytes[(found + 1)..<bytes.count]))
     }
 
+    /// The modules a unit's own names may name a top-level declaration of,
+    /// as 'UnitGraph.direct' finds its dependencies: those it declares, those
+    /// it imports (with an alias, those under it too), and each prefix of a
+    /// dotted name it writes.
+    static fn visibleModules(_ facts: UnitFacts, _ allModules: Set<String>) -> Set<String> {
+        var visible = Set<String>()
+        for moduleName in facts.modules {
+            visible.insert(moduleName)
+        }
+
+        for importing in facts.imports {
+            visible.insert(importing)
+            if facts.aliased.contains(importing) {
+                for moduleName in allModules {
+                    if moduleName.hasPrefix(importing + ".") {
+                        visible.insert(moduleName)
+                    }
+                }
+            }
+        }
+
+        for reference in facts.references {
+            let bytes = reference.utf8Bytes()
+            for at in 0..<bytes.count {
+                if bytes[at] == 0x2E {
+                    visible.insert(.fromUtf8Lossy(bytes[0..<at]))
+                }
+            }
+
+            visible.insert(reference)
+        }
+
+        return visible
+    }
+
+    /// Whether a name looked for in 'scope' may name a declaration of
+    /// 'moduleName': 'scope' none is the unit's own names, which see
+    /// 'visible'; "" (a file of no module, or every unit's name) sees every
+    /// module, and so does a module not known.
+    static fn sees(_ moduleName: String, _ scope: String?, _ visible: Set<String>, _ moduleSees: Dictionary<String, Set<String>>) -> Bool {
+        if moduleName.isEmpty {
+            return true
+        }
+
+        guard let from = scope else {
+            return visible.contains(moduleName)
+        }
+
+        if from.isEmpty {
+            return true
+        }
+
+        guard let seen = moduleSees[from] else {
+            return true
+        }
+
+        return seen.contains(moduleName)
+    }
+
     /// What of its dependencies a unit's key covers (docs/05 §5.4,
     /// "Dependencies by name"). The unit holding the entry point sets up
     /// every global, and a unit sharing a module with another sees all of
@@ -1573,10 +1711,33 @@ struct IncrementalBuild {
     /// top-level declarations it may use — those named as the unit writes a
     /// name anywhere in its files, those every unit may use, and, closed
     /// over, those named in the interfaces of what it uses.
+    ///
+    /// A unit sharing a module takes the shape of the dependency's
+    /// interface — every token but not its place — and, as any other does,
+    /// the prints by name of what it may use, places and all: a place is
+    /// only in code a unit lowers from another's source (a generic's
+    /// instance, a default argument, an initial value, an inlined body),
+    /// whose debug information and trap messages carry it, and that code
+    /// is reached through the names the unit writes. So is a member of a
+    /// type or an extension with such code, of any unit (an extension's
+    /// members are every unit's to see): a line added above the code of a
+    /// unit compiles again the units that name what moved, not every unit
+    /// sharing its module (#921).
     static fn dependencyKey(
         _ unit: Int, _ dependencies: Int[>..], _ units: BuildUnit[>..], _ facts: UnitFacts[>..], _ faces: FileInterface[>..][>..],
-        _ interfaces: String[>..], _ declared: Dictionary<String, (unit: Int, print: DeclarationPrint)[>..]>, _ used: inout Int
+        _ interfaces: String[>..], _ shapes: String[>..], _ declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]>,
+        _ placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, module: String)[>..]>, _ visible: Set<String>,
+        _ moduleSees: Dictionary<String, Set<String>>, _ used: inout Int
     ) -> String {
+        var parts: String[>..] = []
+        if unit == 0 {
+            for d in dependencies {
+                parts.append("\(units[d].name):\(interfaces[d])")
+            }
+
+            return parts.joined(separator: "\n")
+        }
+
         var whole: Int[>..] = []
         var byName: Int[>..] = []
         for d in dependencies {
@@ -1588,64 +1749,163 @@ struct IncrementalBuild {
                 }
             }
 
-            if unit == 0 || overlaps {
+            if overlaps {
                 whole.append(d)
             } else {
                 byName.append(d)
             }
         }
 
-        var parts: String[>..] = []
         for d in whole {
-            parts.append("\(units[d].name):\(interfaces[d])")
-        }
-
-        if byName.isEmpty {
-            return parts.joined(separator: "\n")
+            parts.append("\(units[d].name):\(shapes[d])")
         }
 
         // What the unit writes, and what that reaches of the dependencies
-        // keyed by name, until nothing more is named.
-        var needed = Set<String>()
-        var pending: String[>..] = []
+        // and of the members placed, until nothing more is named. A name
+        // is looked for where it was written: one the unit writes names
+        // what a module it can see declares, one a print mentions what the
+        // print's module can see, since that is where code lowered into the
+        // unit from it names it (#921).
+        var looked = Set<String>()
+        var pending: (name: String, scope: String?)[>..] = []
         var next = 0
-        needed.insert(DeclarationPrint.everyone)
-        pending.append(DeclarationPrint.everyone)
+        looked.insert("\t" + DeclarationPrint.everyone)
+        pending.append((name: DeclarationPrint.everyone, scope: ""))
         for face in faces[unit] {
             for name in face.uses {
-                if !needed.contains(name) {
-                    needed.insert(name)
-                    pending.append(name)
+                if !looked.contains("\u{1}\t" + name) {
+                    looked.insert("\u{1}\t" + name)
+                    pending.append((name: name, scope: none))
                 }
             }
         }
 
         var selected: Dictionary<Int, DeclarationPrint[>..]> = [:]
-        for d in byName {
+        for d in dependencies {
             selected[d] = []
         }
 
+        // A member of a type is taken once its type is: until then it
+        // waits on it. Each print is taken once.
+        var members: String[>..] = []
+        var taken = Set<String>()
+        var types = Set<String>()
+        var waiting: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]> = [:]
         while next < pending.count {
-            let name = pending[next]
+            let (name, scope) = pending[next]
             next += 1
-            guard let prints = declared[name] else {
-                continue
-            }
+            var reached: (unit: Int, print: DeclarationPrint, module: String)[>..] = []
+            var further: (name: String, scope: String)[>..] = []
+            if let prints = declared[name] {
+                for (d, print, moduleName) in prints {
+                    guard var chosen = selected[d], IncrementalBuild.sees(moduleName, scope, visible, moduleSees) else {
+                        continue
+                    }
 
-            for (d, print) in prints {
-                guard var chosen = selected[d] else {
-                    continue
-                }
+                    let line = "\(d)\t\(print.name)=\(print.fingerprint)"
+                    if taken.contains(line) {
+                        continue
+                    }
 
-                chosen.append(print)
-                selected[d] = chosen
-                for mention in print.mentions {
-                    if !needed.contains(mention) {
-                        needed.insert(mention)
-                        pending.append(mention)
+                    taken.insert(line)
+                    chosen.append(print)
+                    selected[d] = chosen
+                    types.insert("\(d)\t\(print.name)")
+                    types.insert("*\t\(print.name)")
+                    reached.append(contentsOf: waiting.remove("\(d)\t\(print.name)") ?? [])
+                    reached.append(contentsOf: waiting.remove("*\t\(print.name)") ?? [])
+                    for mention in print.mentions {
+                        further.append((name: mention, scope: moduleName))
                     }
                 }
             }
+
+            if let prints = placed[name] {
+                for (d, print, extending, moduleName) in prints {
+                    // A type's members, of a unit it depends on: what it
+                    // cannot see, it does not lower. A member under its own
+                    // name is reached through a value of its type, whatever
+                    // module names it, so it waits on its type's print
+                    // instead; one under its type's name (an initialiser, a
+                    // field's initial value) is named as the type is. An
+                    // extension's members are any unit's that reaches the
+                    // type it extends.
+                    if d == unit || !extending && selected[d] == none {
+                        continue
+                    }
+
+                    if !extending && print.owner.isEmpty && !IncrementalBuild.sees(moduleName, scope, visible, moduleSees) {
+                        continue
+                    }
+
+                    // An extension's member waits on the type it extends,
+                    // of whichever unit, when a unit it depends on declares
+                    // it (not the unit itself, nor the standard library).
+                    let type = extending ? "*\t\(print.owner)" : "\(d)\t\(print.owner)"
+                    var free = print.owner.isEmpty
+                    if extending && !free {
+                        free = true
+                        for (e, _, _) in declared[print.owner] ?? [] {
+                            if e == unit {
+                                free = true
+                                break
+                            }
+
+                            if selected[e] != none {
+                                free = false
+                            }
+                        }
+                    }
+
+                    if free || types.contains(type) {
+                        reached.append((unit: d, print: print, module: moduleName))
+                    } else if var list = waiting[type] {
+                        list.append((unit: d, print: print, module: moduleName))
+                        waiting[type] = list
+                    } else {
+                        waiting[type] = [(unit: d, print: print, module: moduleName)]
+                    }
+                }
+            }
+
+            for (d, print, moduleName) in reached {
+                let line = "\(units[d].name):\(print.name)=\(print.fingerprint)=\(print.owner)"
+                if taken.contains(line) {
+                    continue
+                }
+
+                taken.insert(line)
+                members.append(line)
+                for mention in print.mentions {
+                    further.append((name: mention, scope: moduleName))
+                }
+            }
+
+            for (mention, moduleName) in further {
+                if !looked.contains(moduleName + "\t" + mention) {
+                    looked.insert(moduleName + "\t" + mention)
+                    pending.append((name: mention, scope: moduleName))
+                }
+            }
+        }
+
+        // The places of what it may use of a unit sharing its module: the
+        // shape above has the rest.
+        for d in whole {
+            var printed: String[>..] = []
+            for print in selected[d] ?? [] {
+                printed.append("\(print.name)=\(print.fingerprint)")
+            }
+
+            if !printed.isEmpty {
+                printed.sort()
+                parts.append("\(units[d].name):placed=" + printed.joined(separator: ","))
+            }
+        }
+
+        if !members.isEmpty {
+            members.sort()
+            parts.append("members:" + members.joined(separator: ","))
         }
 
         for d in byName {
@@ -1779,14 +2039,16 @@ struct IncrementalBuild {
     /// The fingerprint of the program's own units' extensions — those that
     /// have any — which may change how the standard library's code is
     /// named; "none" for a program that has none, so that every such
-    /// program links the same archive.
+    /// program links the same archive. Their shape, without places: a
+    /// library's unit lowers none of their code, so where it is in its
+    /// file is nothing to it (#921).
     static fn ownExtensions(_ faces: FileInterface[>..][>..]) -> String {
         let nothing = IncrementalBuild.hash("")
         var extensions: String[>..] = []
         for unit in faces {
             for face in unit {
-                if face.extensions != nothing {
-                    extensions.append(face.extensions)
+                if face.extensionsShape != nothing {
+                    extensions.append(face.extensionsShape)
                 }
             }
         }

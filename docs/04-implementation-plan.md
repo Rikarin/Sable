@@ -3747,9 +3747,14 @@ Sable.CodeGen. `sable build` and `sable run` on a package go through it;
     other units lower them; where such code is, its tokens' line and column
     count too (they reach debug information and the units that instantiate
     it), and elsewhere they do not, so a body growing by a line moves
-    nothing. So a change to an ordinary body recompiles one unit; a change
-    to an interface recompiles the units that depend on it; a change to an
-    extension's interface recompiles every unit.
+    nothing but such code below it. So a change to an ordinary body
+    recompiles one unit; a change to an interface recompiles the units that
+    depend on it; a change to an extension's interface recompiles every
+    unit. (Since #921 the places are apart from the interface's shape: a
+    unit sharing the module, or any unit for the extensions, takes the
+    shape, and the places of what it names alone — docs/05 §5.4, "What a
+    rebuild lowers" — so a line added above such code recompiles the units
+    that name it, not all of them.)
   - Not in `target/`: the standard library's unit — Sable.Core and the
     modules the program imports — as `std.o`, the archive of it,
     `libsable_std.a` (`sable_std.lib` on Windows), which the program

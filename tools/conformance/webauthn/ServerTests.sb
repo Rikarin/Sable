@@ -1,0 +1,569 @@
+module Conformance.WebAuthn
+
+import Sable.Concurrency
+import Sable.Crypto
+import Sable.Crypto.Jose
+import Sable.Crypto.X509
+import Sable.IO
+import Sable.Net
+import Sable.Net.Http
+import Sable.Security
+import Sable.Serialize
+import Sable.Serialize.Asn1
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+// The conformance tool's part, played over loopback: options asked for,
+// credentials made and signed here as an authenticator would, and each
+// endpoint's answers checked, those that fail as well as those that
+// succeed. `sable test tools/conformance/webauthn`, from the repository's
+// root.
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+let origin: String = "http://localhost:3000"
+
+/// The server, served on a loopback port, and a client of it.
+struct Served {
+    let app: WebApplication
+    let running: Task<Void>
+    let client: HttpClient
+    let base: String
+
+    /// What the server answered a POST of the JSON to the path: its
+    /// status, and its ServerResponse.
+    fn post(_ path: String, _ json: String) async -> (Int, JsonValue) {
+        let response = try! await client.post(base + path, body: HttpBody(text: json, contentType: "application/json"))
+        let text = try! await response.body.text()
+        return (response.status.code, try! parse(text))
+    }
+
+    /// The members of a ServerResponse that succeeded.
+    fn ok(_ path: String, _ json: String) async -> JsonValue {
+        let (status, reply) = await post(path, json)
+        expect(status == 200 && asText(field(reply, "status")!) == "ok" && asText(field(reply, "errorMessage")!) == "", "\(path): \(render(reply))")
+        return reply
+    }
+
+    /// The errorMessage of a ServerResponse that failed.
+    fn failure(_ path: String, _ json: String) async -> String {
+        let (status, reply) = await post(path, json)
+        expect(status == 400 && asText(field(reply, "status")!) == "failed", "\(path): \(render(reply))")
+        let message = asText(field(reply, "errorMessage")!)!
+        expect(!message.isEmpty)
+        return message
+    }
+
+    fn stop() async {
+        app.stop()
+        await running.value
+    }
+}
+
+fn serve(_ metadata: AuthenticatorMetadata? = none) async -> Served {
+    var site = relyingParty("localhost", "Test", origin)
+    site.metadata = metadata
+    let server = FidoServer(site: site, clock: TestClock(at: start))
+    let app = try! await application(server, [ServerEndpoint(SocketAddress(.v4Loopback, port: 0))])
+    let running = Task.spawn { try! await app.run() }
+    _ = await app.host!.lifetime.started.cancellationRequested()
+    var options = HttpConnectionOptions()
+    options.useEnvironmentProxy = false
+    return Served(app: app, running: running, client: HttpClient(HttpClientHandler(options: options)), base: "http://127.0.0.1:\(app.ports[0])")
+}
+
+// ---- The authenticator ---------------------------------------------------------------
+
+fn b64(_ bytes: U8[:]) -> String => Base64.encode(bytes, alphabet: .UrlSafe, padding: false)
+
+fn unb64(_ text: String) -> U8[>..] => try! Base64.decode(text, alphabet: .UrlSafe, padding: .Either)
+
+/// A P-256 credential an authenticator of the AAGUID holds, and the count
+/// of its signatures.
+struct Credential {
+    let key: EcdsaPrivateKey<P256>
+    let id: U8[>..]
+    let aaguid: U8[>..]
+
+    init(aaguid: U8[>..] = U8[>..](repeating: 0xAA, count: 16)) {
+        key = .generate()
+        id = SecureRandom.bytes(16)
+        self.aaguid = aaguid
+    }
+
+    fn coseKey() -> U8[>..] {
+        let point = key.publicKey.bytes
+        return try! CborValue.Map(entries: [
+            CborEntry { key: .integer(1), value: .integer(2) },
+            CborEntry { key: .integer(3), value: .integer(-7) },
+            CborEntry { key: .integer(-1), value: .integer(1) },
+            CborEntry { key: .integer(-2), value: .Bytes(value: point[1..<33].toArray()) },
+            CborEntry { key: .integer(-3), value: .Bytes(value: point[33...].toArray()) },
+        ]).bytes()
+    }
+
+    /// Authenticator data of localhost: of the flags and count, with the
+    /// credential's id and key where it is attested.
+    fn data(flags: U8, count: U32 = 0, attested: Bool = false) -> U8[>..] {
+        var data = Sha256.hash(utf8: "localhost").bytes
+        data.append(flags)
+        var counter = U8[>..](repeating: 0, count: 4)
+        counter.writeU32(count, at: 0, endian: .Big)
+        data.append(contentsOf: counter)
+        if attested {
+            data.append(contentsOf: aaguid)
+            data.append(contentsOf: [0, U8(id.count)])
+            data.append(contentsOf: id)
+            data.append(contentsOf: coseKey())
+        }
+
+        return data
+    }
+}
+
+fn clientData(_ type: String, _ challenge: String, origin given: String = origin) -> U8[>..] {
+    return "{\"type\":\"\(type)\",\"challenge\":\"\(challenge)\",\"origin\":\"\(given)\",\"crossOrigin\":false}".utf8Bytes()
+}
+
+fn attestationObject(_ format: String, _ data: U8[>..], _ statement: CborEntry[>..]) -> U8[>..] {
+    return try! CborValue.Map(entries: [
+        CborEntry { key: .Text(value: "fmt"), value: .Text(value: format) },
+        CborEntry { key: .Text(value: "attStmt"), value: .Map(entries: statement) },
+        CborEntry { key: .Text(value: "authData"), value: .Bytes(value: data) },
+    ]).bytes()
+}
+
+fn signed(_ data: U8[>..], _ client: U8[>..]) -> U8[>..] {
+    var all = data
+    all.append(contentsOf: Sha256.hash(client).bytes)
+    return all
+}
+
+/// How a registration is attested.
+union Attestation {
+    None
+    Own
+    Full(key: EcdsaPrivateKey<P256>, chain: Certificate[>..])
+    U2f(key: EcdsaPrivateKey<P256>, certificate: Certificate)
+}
+
+/// A ServerPublicKeyCredential of the credential's registration, for the
+/// challenge, attested so, its id the credential's.
+fn registration(_ credential: Credential, _ challenge: String, _ attestation: Attestation, flags: U8 = 0x45, type: String = "webauthn.create", origin given: String = origin) -> String {
+    let client = clientData(type, challenge, origin: given)
+    let data = credential.data(flags: flags, attested: true)
+    var format = "packed"
+    var statement: CborEntry[>..] = []
+    match attestation {
+        case .None => format = "none"
+        case .Own => statement = [
+            CborEntry { key: .Text(value: "alg"), value: .integer(-7) },
+            CborEntry { key: .Text(value: "sig"), value: .Bytes(value: credential.key.sign(signed(data, client)).der) },
+        ]
+        case .Full(let key, let chain) => {
+            var certificates: CborValue[>..] = []
+            for certificate in chain {
+                certificates.append(.Bytes(value: certificate.der))
+            }
+
+            statement = [
+                CborEntry { key: .Text(value: "alg"), value: .integer(-7) },
+                CborEntry { key: .Text(value: "sig"), value: .Bytes(value: key.sign(signed(data, client)).der) },
+                CborEntry { key: .Text(value: "x5c"), value: .Array(items: certificates) },
+            ]
+        }
+        case .U2f(let key, let certificate) => {
+            format = "fido-u2f"
+            var u2f: U8[>..] = [0]
+            u2f.append(contentsOf: data[0..<32])
+            u2f.append(contentsOf: Sha256.hash(client).bytes)
+            u2f.append(contentsOf: credential.id)
+            u2f.append(contentsOf: credential.key.publicKey.bytes)
+            statement = [
+                CborEntry { key: .Text(value: "sig"), value: .Bytes(value: key.sign(u2f).der) },
+                CborEntry { key: .Text(value: "x5c"), value: .Array(items: [.Bytes(value: certificate.der)]) },
+            ]
+        }
+    }
+
+    let id = b64(credential.id)
+    return "{\"id\":\"\(id)\",\"rawId\":\"\(id)\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"\(b64(client))\",\"attestationObject\":\"\(b64(attestationObject(format, data, statement)))\"},\"getClientExtensionResults\":{}}"
+}
+
+/// A ServerPublicKeyCredential of an assertion by the credential, for the
+/// challenge, of the flags and count and user handle.
+fn assertion(_ credential: Credential, _ challenge: String, flags: U8 = 0x05, count: U32 = 0, userHandle: String = "", by key: EcdsaPrivateKey<P256>? = none) -> String {
+    let client = clientData("webauthn.get", challenge)
+    let data = credential.data(flags: flags, count: count)
+    let signature = (key ?? credential.key).sign(signed(data, client)).der
+    let id = b64(credential.id)
+    return "{\"id\":\"\(id)\",\"rawId\":\"\(id)\",\"type\":\"public-key\",\"response\":{\"authenticatorData\":\"\(b64(data))\",\"signature\":\"\(b64(signature))\",\"userHandle\":\"\(userHandle)\",\"clientDataJSON\":\"\(b64(client))\"},\"getClientExtensionResults\":{}}"
+}
+
+fn creationRequest(_ name: String, userVerification: String = "preferred", attestation: String = "direct") -> String {
+    return "{\"username\":\"\(name)\",\"displayName\":\"\(name.uppercased())\",\"authenticatorSelection\":{\"requireResidentKey\":false,\"authenticatorAttachment\":\"cross-platform\",\"userVerification\":\"\(userVerification)\"},\"attestation\":\"\(attestation)\"}"
+}
+
+fn challenge(_ options: JsonValue) -> String => asText(field(options, "challenge")!)!
+
+struct Issuer {
+    let certificate: Certificate
+    let key: EcdsaPrivateKey<P256>
+}
+
+fn issued(_ name: String, _ key: EcdsaPrivateKey<P256>, by issuer: Issuer? = none, isAuthority: Bool = false) -> Certificate {
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: name), isAuthority: isAuthority)
+    builder.notBefore = start.adding(.days(-1))
+    builder.notAfter = start.adding(.days(10))
+    if let issuer {
+        return try! builder.issued(to: key.publicKey.anyKey, by: issuer.certificate, signingKey: issuer.key.anyKey)
+    }
+
+    return try! builder.selfSigned(with: key.anyKey)
+}
+
+fn authority(_ name: String) -> Issuer {
+    let key = EcdsaPrivateKey<P256>.generate()
+    return Issuer(certificate: issued(name, key, isAuthority: true), key: key)
+}
+
+// ---- Registration ---------------------------------------------------------------------
+
+@test
+fn theOptionsOfARegistrationAreThoseAskedFor() async {
+    let served = await serve()
+    let request = "{\"username\":\"johndoe@example.com\",\"displayName\":\"John Doe\",\"authenticatorSelection\":{\"requireResidentKey\":false,\"authenticatorAttachment\":\"cross-platform\",\"userVerification\":\"required\"},\"attestation\":\"direct\",\"extensions\":{\"example.extension\":true}}"
+    let options = await served.ok("/attestation/options", request)
+    assertEqual(asText(field(field(options, "rp")!, "id")!), "localhost")
+    let user = field(options, "user")!
+    expect(asText(field(user, "name")!) == "johndoe@example.com" && asText(field(user, "displayName")!) == "John Doe" && !unb64(asText(field(user, "id")!)!).isEmpty)
+    expect(unb64(challenge(options)).count >= 16)
+    let algorithms = itemsOf(field(options, "pubKeyCredParams")!)
+    expect(algorithms.count == 11 && render(field(algorithms[0], "alg")!) == "-7")
+    let selection = field(options, "authenticatorSelection")!
+    expect(asText(field(selection, "userVerification")!) == "required" && asText(field(selection, "authenticatorAttachment")!) == "cross-platform")
+    assertEqual(asText(field(options, "attestation")!), "direct")
+    expect(render(field(options, "extensions")!) == "{\"example.extension\":true}")
+    expect(itemsOf(field(options, "excludeCredentials")!).isEmpty && field(options, "timeout") != none)
+    // A user asked for again is the same one; a challenge is new each time.
+    let again = await served.ok("/attestation/options", request)
+    assertEqual(render(field(again, "user")!), render(user))
+    expect(challenge(again) != challenge(options))
+    // What is asked for of no criteria is preferred, and no attestation.
+    let plain = await served.ok("/attestation/options", "{\"username\":\"plain\",\"displayName\":\"\"}")
+    expect(asText(field(field(plain, "authenticatorSelection")!, "userVerification")!) == "preferred" && asText(field(plain, "attestation")!) == "none")
+    await served.stop()
+}
+
+@test(arguments: [
+    ("[]", "the request is not a JSON object"),
+    ("{", "the request is not JSON"),
+    ("{\"displayName\":\"A\"}", "the request has no username"),
+    ("{\"username\":\"\",\"displayName\":\"A\"}", "username is empty"),
+    ("{\"username\":1,\"displayName\":\"A\"}", "username is not text"),
+    ("{\"username\":\"a\"}", "the request has no displayName"),
+    ("{\"username\":\"a\",\"displayName\":\"A\",\"authenticatorSelection\":[]}", "authenticatorSelection is not an object"),
+    ("{\"username\":\"a\",\"displayName\":\"A\",\"authenticatorSelection\":{\"userVerification\":\"always\"}}", "userVerification is not required, preferred or discouraged"),
+    ("{\"username\":\"a\",\"displayName\":\"A\",\"attestation\":\"all\"}", "attestation is not none, indirect, direct or enterprise"),
+    ("{\"username\":\"a\",\"displayName\":\"A\",\"extensions\":true}", "extensions is not an object"),
+])
+fn optionsAskedForWronglyFail(_ request: String, _ message: String) async {
+    let served = await serve()
+    assertEqual(await served.failure("/attestation/options", request), message)
+    await served.stop()
+}
+
+@test
+fn aCredentialIsRegisteredOnceForAChallengeGiven() async {
+    let served = await serve()
+    let credential = Credential()
+    let options = await served.ok("/attestation/options", creationRequest("alice"))
+    let made = registration(credential, challenge(options), .None)
+    _ = await served.ok("/attestation/result", made)
+    // The challenge was taken.
+    assertEqual(await served.failure("/attestation/result", made), "the challenge is not one this server gave for a registration, or it was taken")
+    // It is excluded from the user's next registration.
+    let next = await served.ok("/attestation/options", creationRequest("alice"))
+    let excluded = itemsOf(field(next, "excludeCredentials")!)
+    expect(excluded.count == 1 && asText(field(excluded[0], "id")!) == b64(credential.id))
+    // And is registered once.
+    assertEqual(await served.failure("/attestation/result", registration(credential, challenge(next), .None)), "the passkey is registered already")
+    // A challenge is taken even by a result that fails.
+    let other = Credential()
+    let third = await served.ok("/attestation/options", creationRequest("alice"))
+    assertEqual(await served.failure("/attestation/result", registration(other, challenge(third), .None, origin: "http://localhost:4000")), "the origin http://localhost:4000 is not the relying party's")
+    expect((await served.failure("/attestation/result", registration(other, challenge(third), .None))).hasPrefix("the challenge is not one"))
+    await served.stop()
+}
+
+@test
+fn aSelfOrAFullAttestationIsTaken() async {
+    let served = await serve()
+    let options = await served.ok("/attestation/options", creationRequest("bob"))
+    _ = await served.ok("/attestation/result", registration(Credential(), challenge(options), .Own))
+    let root = authority("Root")
+    let batch = EcdsaPrivateKey<P256>.generate()
+    let full = await served.ok("/attestation/options", creationRequest("bob"))
+    _ = await served.ok("/attestation/result", registration(Credential(), challenge(full), .Full(key: batch, chain: [issued("Batch", batch, by: root)])))
+    // Signed by the credential, not the certificate (Resp-5 F-14).
+    let wrong = await served.ok("/attestation/options", creationRequest("bob"))
+    let credential = Credential()
+    assertEqual(await served.failure("/attestation/result", registration(credential, challenge(wrong), .Full(key: credential.key, chain: [issued("Batch", batch, by: root)]))), "the packed attestation's signature is not its certificate's")
+    await served.stop()
+}
+
+@test
+fn userVerificationIsHeldToWhatTheOptionsAskedFor() async {
+    let served = await serve()
+    let verifying = await served.ok("/attestation/options", creationRequest("carol", userVerification: "required"))
+    assertEqual(await served.failure("/attestation/result", registration(Credential(), challenge(verifying), .None, flags: 0x41)), "the user was not verified")
+    let discouraged = await served.ok("/attestation/options", creationRequest("carol", userVerification: "discouraged"))
+    _ = await served.ok("/attestation/result", registration(Credential(), challenge(discouraged), .None, flags: 0x41))
+    await served.stop()
+}
+
+@test(arguments: [
+    ("{\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{}}", "the credential has no id"),
+    ("{\"id\":1,\"type\":\"public-key\",\"response\":{}}", "the credential's id is not text"),
+    ("{\"id\":\"*\",\"type\":\"public-key\",\"response\":{}}", "the credential's id is not Base64url"),
+    ("{\"id\":\"AQ\",\"rawId\":\"Ag\",\"type\":\"public-key\",\"response\":{}}", "the credential's id is not its rawId"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"response\":{}}", "the credential has no type"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"password\",\"response\":{}}", "the credential's type is not public-key"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\"}", "the credential has no response"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":[]}", "the credential's response is not an object"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"attestationObject\":\"AQ\"}}", "the response has no clientDataJSON"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":2,\"attestationObject\":\"AQ\"}}", "response.clientDataJSON is not text"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"\",\"attestationObject\":\"AQ\"}}", "response.clientDataJSON is empty"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"e30\",\"attestationObject\":\"AQ\"}}", "the client's data has no challenge"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"AQ\",\"attestationObject\":\"AQ\"}}", "the client's data is not JSON"),
+    ("{\"id\":\"AQ\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"eyJjaGFsbGVuZ2UiOiIqIn0\",\"attestationObject\":\"AQ\"}}", "the client's data's challenge is not Base64url"),
+])
+fn aCredentialThatIsNotOneFails(_ credential: String, _ message: String) async {
+    let served = await serve()
+    assertEqual(await served.failure("/attestation/result", credential), message)
+    await served.stop()
+}
+
+@test
+fn anEndpointThatIsNotOneIsNotFound() async {
+    // The application routes the four; the server says the same of another.
+    let server = FidoServer(site: relyingParty("localhost", "Test", origin), clock: TestClock(at: start))
+    assertEqual(await server.handle("/attestation", "{}"), Reply(status: 404, json: "{\"status\":\"failed\",\"errorMessage\":\"there is no endpoint /attestation\"}"))
+    assertEqual(await server.handle("/attestation/options", "{"), Reply(status: 400, json: "{\"status\":\"failed\",\"errorMessage\":\"the request is not JSON\"}"))
+    assertEqual(failed(""), "{\"status\":\"failed\",\"errorMessage\":\"failed\"}")
+}
+
+// ---- Authentication ---------------------------------------------------------------------
+
+/// A user of the name with a credential registered without attestation:
+/// their user handle, as the options gave it.
+fn registered(_ served: Served, _ name: String, _ credential: Credential) async -> String {
+    let options = await served.ok("/attestation/options", creationRequest(name, attestation: "none"))
+    _ = await served.ok("/attestation/result", registration(credential, challenge(options), .None))
+    return asText(field(field(options, "user")!, "id")!)!
+}
+
+@test
+fn aRegisteredCredentialSignsIn() async {
+    let served = await serve()
+    let credential = Credential()
+    let handle = await registered(served, "dave", credential)
+    let options = await served.ok("/assertion/options", "{\"username\":\"dave\",\"userVerification\":\"preferred\",\"extensions\":{\"txAuthSimple\":\"\"}}")
+    let allowed = itemsOf(field(options, "allowCredentials")!)
+    expect(allowed.count == 1 && asText(field(allowed[0], "id")!) == b64(credential.id) && asText(field(allowed[0], "type")!) == "public-key")
+    expect(asText(field(options, "rpId")!) == "localhost" && asText(field(options, "userVerification")!) == "preferred" && field(options, "extensions") != none)
+    // A count of 0, always, is an authenticator that keeps none; an empty
+    // user handle is none.
+    let made = assertion(credential, challenge(options))
+    _ = await served.ok("/assertion/result", made)
+    assertEqual(await served.failure("/assertion/result", made), "the challenge is not one this server gave for a sign-in, or it was taken")
+    let again = await served.ok("/assertion/options", "{\"username\":\"dave\"}")
+    _ = await served.ok("/assertion/result", assertion(credential, challenge(again), count: 5, userHandle: handle))
+    // Then it must go up.
+    let lower = await served.ok("/assertion/options", "{\"username\":\"dave\"}")
+    assertEqual(await served.failure("/assertion/result", assertion(credential, challenge(lower), count: 5)), "the signature count did not go up: the authenticator may have been cloned")
+    await served.stop()
+}
+
+@test
+fn anAssertionThatIsNotTheUsersFails() async {
+    let served = await serve()
+    let credential = Credential()
+    _ = await registered(served, "erin", credential)
+    let stranger = Credential()
+    _ = await registered(served, "frank", stranger)
+    assertEqual(await served.failure("/assertion/options", "{\"username\":\"nobody\"}"), "the user does not exist")
+    assertEqual(await served.failure("/assertion/options", "{\"username\":\"erin\",\"userVerification\":\"sometimes\"}"), "userVerification is not required, preferred or discouraged")
+    var options = await served.ok("/assertion/options", "{\"username\":\"erin\"}")
+    assertEqual(await served.failure("/assertion/result", assertion(stranger, challenge(options))), "the credential is not one of the user's")
+    options = await served.ok("/assertion/options", "{\"username\":\"erin\"}")
+    assertEqual(await served.failure("/assertion/result", assertion(credential, challenge(options), by: stranger.key)), "the assertion's signature is not the credential's")
+    options = await served.ok("/assertion/options", "{\"username\":\"erin\"}")
+    assertEqual(await served.failure("/assertion/result", assertion(credential, challenge(options), userHandle: b64("someone".utf8Bytes()))), "the user handle is not the user's")
+    options = await served.ok("/assertion/options", "{\"username\":\"erin\"}")
+    let numbered = assertion(credential, challenge(options)).replacing("\"userHandle\":\"\"", with: "\"userHandle\":7")
+    assertEqual(await served.failure("/assertion/result", numbered), "response.userHandle is not text")
+    // A registration's challenge is no sign-in's.
+    let creation = await served.ok("/attestation/options", creationRequest("erin"))
+    expect((await served.failure("/assertion/result", assertion(credential, challenge(creation)))).hasPrefix("the challenge is not one this server gave for a sign-in"))
+    let verifying = await served.ok("/assertion/options", "{\"username\":\"erin\",\"userVerification\":\"required\"}")
+    assertEqual(await served.failure("/assertion/result", assertion(credential, challenge(verifying), flags: 0x01)), "the user was not verified")
+    let verified = await served.ok("/assertion/options", "{\"username\":\"erin\",\"userVerification\":\"required\"}")
+    _ = await served.ok("/assertion/result", assertion(credential, challenge(verified), flags: 0x05))
+    await served.stop()
+}
+
+// ---- Metadata ------------------------------------------------------------------------------
+
+@test
+fn anAttestationIsHeldToTheMetadataGiven() async {
+    let root = authority("Attestation Root")
+    let batch = EcdsaPrivateKey<P256>.generate()
+    let leaf = issued("Batch", batch, by: root)
+    let u2fBatch = EcdsaPrivateKey<P256>.generate()
+    let u2fLeaf = issued("U2F Batch", u2fBatch, by: root)
+    let metadata = AuthenticatorMetadata([
+        MetadataStatement(description: "Full", aaguid: U8[>..](repeating: 0xAA, count: 16), attestationTypes: ["basic_full"], attestationRoots: [root.certificate]),
+        MetadataStatement(description: "Self", aaguid: U8[>..](repeating: 0xBB, count: 16), attestationTypes: ["basic_surrogate"], attestationRoots: []),
+        MetadataStatement(description: "Revoked", aaguid: U8[>..](repeating: 0xCC, count: 16), attestationTypes: ["basic_full"], attestationRoots: [root.certificate], statusReports: ["REVOKED"]),
+        MetadataStatement(description: "U2F", attestationCertificateKeyIdentifiers: [AuthenticatorMetadata.keyIdentifier(of: u2fLeaf)], attestationTypes: ["basic_full"], attestationRoots: [root.certificate]),
+    ])
+    let served = await serve(metadata)
+    let next = { () async in challenge(await served.ok("/attestation/options", creationRequest("grace"))) }
+    _ = await served.ok("/attestation/result", registration(Credential(), await next(), .Full(key: batch, chain: [leaf])))
+    _ = await served.ok("/attestation/result", registration(Credential(aaguid: U8[>..](repeating: 0xBB, count: 16)), await next(), .Own))
+    _ = await served.ok("/attestation/result", registration(Credential(), await next(), .None))
+    _ = await served.ok("/attestation/result", registration(Credential(aaguid: U8[>..](repeating: 0, count: 16)), await next(), .U2f(key: u2fBatch, certificate: u2fLeaf)))
+    assertEqual(await served.failure("/attestation/result", registration(Credential(), await next(), .Own)), "the authenticator's metadata does not list self (basic_surrogate) attestation")
+    assertEqual(await served.failure("/attestation/result", registration(Credential(aaguid: U8[>..](repeating: 0xDD, count: 16)), await next(), .Own)), "no metadata statement names the authenticator")
+    assertEqual(await served.failure("/attestation/result", registration(Credential(aaguid: U8[>..](repeating: 0xCC, count: 16)), await next(), .Full(key: batch, chain: [leaf]))), "the authenticator's metadata reports REVOKED")
+    assertEqual(await served.failure("/attestation/result", registration(Credential(), await next(), .Full(key: batch, chain: [leaf, root.certificate]))), "the attestation's certificates include a root")
+    assertEqual(await served.failure("/attestation/result", registration(Credential(), await next(), .U2f(key: u2fBatch, certificate: u2fLeaf))), "a fido-u2f attestation of an AAGUID that is not zeros")
+    await served.stop()
+}
+
+/// Sources by name, as a fetcher of URLs would give them.
+@immutable
+final class MemoryFetcher: Fetcher {
+    let sources: (String, U8[>..])[>..]
+
+    init(_ sources: (String, U8[>..])[>..]) {
+        self.sources = sources
+    }
+
+    async fn fetch(_ source: String) async throws(Failure) -> U8[>..] {
+        for (name, bytes) in sources {
+            if name == source {
+                return bytes
+            }
+        }
+
+        throw Failure("\(source) answered 404")
+    }
+}
+
+// A CRL distribution point of the URL (RFC 5280 §4.2.1.13).
+fn distributionPoint(_ url: String) -> CertificateExtension {
+    let writer = AsnWriter(rules: .Der)
+    try! writer.beginSequence()
+    try! writer.beginSequence()
+    try! writer.beginExplicit(.context(0))
+    try! writer.beginExplicit(.context(0))
+    try! writer.writeString(url, .Ia5, tag: .context(6))
+    try! writer.endExplicit()
+    try! writer.endExplicit()
+    try! writer.endSequence()
+    try! writer.endSequence()
+    return CertificateExtension(ObjectIdentifier([2, 5, 29, 31]), isCritical: false, value: try! writer.bytes())
+}
+
+fn ecdsaWithSha256(_ writer: AsnWriter) {
+    try! writer.beginSequence()
+    try! writer.writeObjectIdentifier("1.2.840.10045.4.3.2")
+    try! writer.endSequence()
+}
+
+// An empty revocation list of the issuer's, in its time at `start`.
+fn revocationList(_ issuer: Issuer) -> U8[>..] {
+    let tbs = AsnWriter(rules: .Der)
+    try! tbs.beginSequence()
+    try! tbs.writeInt(1)
+    ecdsaWithSha256(tbs)
+    try! tbs.writeEncoded(issuer.certificate.subject.der)
+    try! tbs.writeUtcTime(start.adding(.days(-1)).withOffset(.utc))
+    try! tbs.writeUtcTime(start.adding(.days(10)).withOffset(.utc))
+    try! tbs.endSequence()
+    let signed = try! tbs.bytes()
+    let list = AsnWriter(rules: .Der)
+    try! list.beginSequence()
+    try! list.writeEncoded(signed)
+    ecdsaWithSha256(list)
+    try! list.writeBitString(AsnBitString(bytes: issuer.key.sign(signed).der))
+    try! list.endSequence()
+    return try! list.bytes()
+}
+
+fn blob(_ payload: String, _ key: EcdsaPrivateKey<P256>, _ certificate: Certificate) -> U8[>..] {
+    var jws = JsonWebSignature(payload: payload.utf8Bytes())
+    try! jws.sign(with: JsonWebKey(key.anyKey), algorithm: .Es256, protectedHeader: JoseHeader(members: [member("x5c", array([text(Base64.encode(certificate.der))]))]))
+    return try! jws.compact().utf8Bytes()
+}
+
+@test
+fn metadataIsLoadedFromFilesAndBlobsBelieved() async {
+    let root = authority("MDS Root")
+    let signerKey = EcdsaPrivateKey<P256>.generate()
+    var builder = CertificateBuilder(subject: DistinguishedName(commonName: "MDS Signer"))
+    builder.notBefore = start.adding(.days(-1))
+    builder.notAfter = start.adding(.days(10))
+    builder.extensions = [distributionPoint("http://mds.test/root.crl")]
+    let signer = try! builder.issued(to: signerKey.publicKey.anyKey, by: root.certificate, signingKey: root.key.anyKey)
+    assertEqual(revocationListUrls(signer), ["http://mds.test/root.crl"])
+    assertEqual(revocationListUrls(root.certificate), [])
+    let entry = "{\"aaguid\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"metadataStatement\":{\"description\":\"From the BLOB\",\"aaguid\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"attestationTypes\":[\"basic_surrogate\"]},\"statusReports\":[]}"
+    let good = blob("{\"no\":1,\"entries\":[\(entry)]}", signerKey, signer)
+    let forged = blob("{\"no\":1,\"entries\":[\(entry)]}", EcdsaPrivateKey<P256>.generate(), signer)
+    let fetcher = MemoryFetcher([
+        ("http://mds.test/good", good),
+        ("http://mds.test/forged", forged),
+        ("http://mds.test/root.crl", revocationList(root)),
+        ("http://mds.test/text", "not a JWS".utf8Bytes()),
+    ])
+    let temp = try! Temp.directory()
+    try! File.write(temp.path.appending("key.json"), "{\"description\":\"From a file\",\"aaguid\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"attestationTypes\":[\"basic_full\"]}")
+    try! File.write(temp.path.appending("broken.json"), "{\"aaguid\":\"x\"}")
+    try! File.write(temp.path.appending("notes.txt"), "not a statement")
+
+    let log = Mutex<String[>..]>([])
+    let metadata = await loadMetadata(files: ["\(temp.path)"], blobs: ["http://mds.test/good", "http://mds.test/forged", "http://mds.test/text", "http://mds.test/gone"], root: TrustStore([root.certificate]), fetcher: fetcher, at: start, log: { line in
+        log.withLock { (all: inout String[>..]) in all.append(line) }
+    })
+
+    let lines = log.withLock { $0 }
+    expect(metadata.statements.count == 2, "\(lines)")
+    expect(metadata.statement(aaguid: U8[>..](repeating: 0xAA, count: 16))?.description == "From a file")
+    expect(metadata.statement(aaguid: U8[>..](repeating: 0xBB, count: 16))?.description == "From the BLOB")
+    let said = lines.joined(separator: "\n")
+    expect(said.contains("broken.json refused: the metadata statement's AAGUID 'x' is not one"), said)
+    expect(said.contains("metadata: 1 entries of the BLOB http://mds.test/good"), said)
+    expect(said.contains("the BLOB http://mds.test/forged refused: the BLOB's signature is not its certificate's"), said)
+    expect(said.contains("the BLOB http://mds.test/text refused: the BLOB is not a JWS"), said)
+    expect(said.contains("the BLOB http://mds.test/gone refused: http://mds.test/gone answered 404"), said)
+    expect(!said.contains("notes.txt"), said)
+}
+
+// ---- The command line -------------------------------------------------------------------
+
+@test
+fn theCommandLineIsRead() throws {
+    let read = try settings(["--origin", "https://fido.test:8443", "--metadata", "a", "--metadata", "b", "--mds", "http://x", "--mds-root", "root.crt", "--rp-id", "fido.test", "--rp-name", "N", "--listen", "0.0.0.0:8443", "--tls-certificate", "c.pem", "--tls-key", "k.pem"])
+    expect(read.origin == "https://fido.test:8443" && read.metadata == ["a", "b"] && read.blobs == ["http://x"] && read.blobRoot == "root.crt")
+    expect(read.rpId == "fido.test" && read.rpName == "N" && read.listen == "0.0.0.0:8443" && read.tlsCertificate == "c.pem" && read.tlsKey == "k.pem")
+    assertEqual(try settings([]).origin, "http://localhost:3000")
+    expectThrows(Failure("--origin wants a value\n\(usage())")) { _ = try settings(["--origin"]) }
+    expectThrows(Failure("--port is not an option\n\(usage())")) { _ = try settings(["--port", "1"]) }
+    expect(relyingParty("localhost", "N", "http://localhost:3000/").origins == ["http://localhost:3000"])
+}

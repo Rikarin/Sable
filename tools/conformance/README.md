@@ -91,7 +91,10 @@ authentication of each example (none, packed of each algorithm, self, cross
 origin, a long credential id, TPM, Android Key, Apple and FIDO U2F).
 `webauthn/vectors.py` writes them to `tests/lib/Sable.Security/WebAuthnVectors.sb`,
 which is in the repository, and which `WebAuthnTests` checks: no program here
-answers. The FIDO Alliance's conformance tool is not run.
+answers. `webauthn/server.sb` is the server the FIDO Alliance's FIDO2
+conformance tool tests, which is run by hand, not here:
+[webauthn/README.md](webauthn/README.md) says how; `sable test
+tools/conformance/webauthn` plays the tool's part over loopback.
 
 ## crypto: NIST's CAVP and ACVP, and Wycheproof
 

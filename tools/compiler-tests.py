@@ -1082,7 +1082,9 @@ def missing(requirements):
     `clang:<major>/<apple major>` (the C compiler the programs are built
     with, CC or clang, of that version or later: LLVM's or Apple's), or
     `target:<triple>` (that compiler writes objects for the triple: Apple's
-    has no WebAssembly, LLVM's own has every target). Two
+    has no WebAssembly, LLVM's own has every target), or `libfuzzer` (that
+    compiler links `-fsanitize=fuzzer`, as `sable fuzz` asks: Apple's has no
+    libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1112,6 +1114,11 @@ def missing(requirements):
             continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
+            if problem:
+                return f"{need} ({problem})"
+            continue
+        elif need == "libfuzzer":
+            problem = libfuzzer_problem()
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1163,6 +1170,25 @@ def cxx_problem():
         return None
     error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
     return f"'{compiler}' cannot read the C++ library: {error}"
+
+
+@functools.cache
+def libfuzzer_problem():
+    """Why the C compiler (CC or clang) cannot link a libFuzzer target here,
+    or None: its first error."""
+    compiler = os.environ.get("CC") or "clang"
+    with tempfile.TemporaryDirectory(prefix="sable-libfuzzer-probe-") as directory:
+        source = os.path.join(directory, "probe.c")
+        with open(source, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n")
+        try:
+            done = subprocess.run([compiler, "-fsanitize=fuzzer", source, "-o", os.path.join(directory, "probe")], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"'{compiler}' does not run: {e}"
+    if done.returncode == 0:
+        return None
+    error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
+    return f"'{compiler}' cannot link libFuzzer: {error}"
 
 
 @functools.cache

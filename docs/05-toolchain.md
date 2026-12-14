@@ -347,9 +347,14 @@ Ctrl-C, it keeps the inputs that reach new code in
 those that fail in `crashes/`. Then each failure is replayed, minimised
 (`.min`), its report kept (`.txt`), and the failures grouped by what they say —
 a trap's message and place, a sanitizer's summary, a hang — into
-`summary.txt`; the command exits 1 while a saved input still fails. Several
-targets are fuzzed one after another, each for the whole duration; `--runs n`
-tries so many inputs in one process that stops at the first failure.
+`summary.txt`; the command exits 1 while a saved input still fails. A
+`timeout-*` is replayed by itself, with the run's `-timeout`, and fails only
+if it hangs again there: in fork mode, on a loaded machine, an input times
+out without hanging. libFuzzer's `slow-unit-*` (an input slower than its
+`-report_slow_units`) is no failure: the summary says how many there are,
+and where, and neither `--replay` of the saved inputs nor `sable test`
+runs them. Several targets are fuzzed one after another, each for the
+whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given) once each, and
 `--minimise <input>` shrinks one; `--list` lists the targets; what follows
 `--` goes to libFuzzer. libFuzzer's runtime comes with LLVM's clang; Apple's

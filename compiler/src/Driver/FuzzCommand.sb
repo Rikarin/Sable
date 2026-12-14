@@ -71,16 +71,36 @@ struct FuzzLayout {
     static fn of(_ targetDirectory: String, _ target: String) -> FuzzLayout => FuzzLayout(root: Path.join(targetDirectory, "fuzz"), target: target)
 
     /// The failing inputs kept: what is in 'crashes/' but the minimised
-    /// copies and notes.
+    /// copies and notes, and the slow inputs, which fail nothing (#933).
     fn savedCrashes() -> String[>..] {
         var kept: String[>..] = []
         for file in FuzzLayout.files(crashes) {
-            if !file.hasSuffix(".min") && !file.hasSuffix(".txt") {
+            if !file.hasSuffix(".min") && !file.hasSuffix(".txt") && !FuzzLayout.isSlowUnit(file) {
                 kept.append(file)
             }
         }
 
         return kept
+    }
+
+    /// The inputs libFuzzer said were slow, 'slow-unit-*' in 'crashes/': a
+    /// report of an input slower than '-report_slow_units', after which the
+    /// run went on, not a failure.
+    fn savedSlowUnits() -> String[>..] {
+        var kept: String[>..] = []
+        for file in FuzzLayout.files(crashes) {
+            if FuzzLayout.isSlowUnit(file) {
+                kept.append(file)
+            }
+        }
+
+        return kept
+    }
+
+    /// Whether a file of 'crashes/' is libFuzzer's report of a slow input.
+    static fn isSlowUnit(_ path: String) -> Bool {
+        let name = Path.fileName(path)
+        return name.hasPrefix("slow-unit-") && !name.hasSuffix(".min") && !name.hasSuffix(".txt")
     }
 
     /// The corpus's inputs.
@@ -136,6 +156,19 @@ struct FuzzCommand {
     /// How long one input may run before libFuzzer calls it a hang, unless
     /// '-- -timeout=' says otherwise.
     static let inputSeconds: Int = 20
+
+    /// How long one input may run in a run with these options of
+    /// libFuzzer's: the last '-timeout=' of them, else 'inputSeconds'.
+    static fn timeoutSeconds(_ extra: String[>..]) -> Int {
+        var seconds = FuzzCommand.inputSeconds
+        for argument in extra {
+            if argument.hasPrefix("-timeout="), let given = FuzzCommand.digits(String(argument.dropFirst(9))), given > 0 {
+                seconds = given
+            }
+        }
+
+        return seconds
+    }
 
     /// How long minimising one failing input may take.
     static let minimiseSeconds: Int = 60
@@ -475,7 +508,7 @@ struct FuzzCommand {
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
         let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target))
-        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds)
+        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, FuzzCommand.timeoutSeconds(options.engineArguments))
         if code != 0 && summary == 0 && !layout.savedCrashes().contains(where: { !before.contains($0) }) {
             Lines.error("sable fuzz: the fuzzer of \(layout.target) ended with exit code \(code), and no input to show for it")
             return 1
@@ -520,11 +553,30 @@ struct FuzzCommand {
 
     /// After a run: each failing input kept is replayed, minimised if it
     /// has not been, and grouped by what it says; the groups go to the
-    /// console and to 'summary.txt'. 1 when any still fails.
-    /// FuzzCommand.Summarise.
-    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int) -> Int {
-        let crashes = layout.savedCrashes()
-        let outcomes = FuzzCommand.replay(fuzzer, target, crashes)
+    /// console and to 'summary.txt'. 1 when any still fails. A timeout is
+    /// replayed by itself, with the run's time limit for an input, and
+    /// fails only if it hangs again: in fork mode, on a loaded machine, a
+    /// slow input times out without hanging (#933). The slow inputs are
+    /// said, and where they are, but fail nothing. FuzzCommand.Summarise.
+    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int, _ inputSeconds: Int) -> Int {
+        var others: String[>..] = []
+        var timeouts: String[>..] = []
+        for input in layout.savedCrashes() {
+            if Path.fileName(input).hasPrefix("timeout-") {
+                timeouts.append(input)
+            } else {
+                others.append(input)
+            }
+        }
+
+        var outcomes = FuzzCommand.replay(fuzzer, target, others)
+        var took: (input: String, milliseconds: Int?)[>..] = []
+        for input in timeouts {
+            let alone = FuzzCommand.replayAlone(fuzzer, target, input, inputSeconds)
+            outcomes.append((input: input, report: alone.report))
+            took.append((input: input, milliseconds: alone.milliseconds))
+        }
+
         let text = TextBuilder()
         var failing: (input: String, report: String?)[>..] = []
         for outcome in outcomes {
@@ -554,8 +606,7 @@ struct FuzzCommand {
             if !group.inputs.contains(where: { File.exists($0.input + ".min") }) {
                 var candidates: (input: String, size: Int)[>..] = []
                 for (input, _) in group.inputs {
-                    let name = Path.fileName(input)
-                    if !name.hasPrefix("timeout-") && !name.hasPrefix("slow-unit-") {
+                    if !Path.fileName(input).hasPrefix("timeout-") {
                         candidates.append((input: input, size: FuzzCommand.size(input)))
                     }
                 }
@@ -572,14 +623,28 @@ struct FuzzCommand {
 
                 _ = try? File.write(input + ".txt", report!)
                 let minimised = File.exists(input + ".min") ? ", minimised to \(FuzzCommand.size(input + ".min")) bytes in \(name).min" : ""
-                text.append("\n    \(name)\(before.contains(input) ? "" : " (new)"): \(FuzzCommand.size(input)) bytes\(minimised)")
+                let hangs = timeouts.contains(input) ? ", hangs again replayed by itself, stopped after \(inputSeconds) s" : ""
+                text.append("\n    \(name)\(before.contains(input) ? "" : " (new)"): \(FuzzCommand.size(input)) bytes\(minimised)\(hangs)")
             }
         }
 
         for outcome in outcomes {
             if outcome.report == none {
                 text.append("\n  passes now: \(Path.fileName(outcome.input)) (keep it as a regression test, or delete it)")
+                if let at = took.firstIndex(where: { $0.input == outcome.input }) {
+                    var time = ""
+                    if let milliseconds = took[at].milliseconds {
+                        time = " in \(milliseconds) ms"
+                    }
+
+                    text.append(", a timeout of a loaded run, not a hang: replayed by itself it ran to its end\(time)")
+                }
             }
+        }
+
+        let slow = layout.savedSlowUnits()
+        if !slow.isEmpty {
+            text.append("\n  \(slow.count) slow input\(slow.count == 1 ? "" : "s"), not failing: libFuzzer's slow-unit-* (slower than its -report_slow_units), in \(layout.crashes)")
         }
 
         text.append("\n")
@@ -682,6 +747,73 @@ struct FuzzCommand {
         }
 
         return outcomes
+    }
+
+    /// Runs one input by itself, with libFuzzer's time limit for an input:
+    /// what failing it said, or none; and how long it ran, as libFuzzer
+    /// says ('Executed <input> in <n> ms'), where it did. What libFuzzer
+    /// writes of a failure goes to a directory of its own, removed after.
+    static fn replayAlone(_ program: String, _ target: Int, _ input: String, _ seconds: Int) -> (report: String?, milliseconds: Int?) {
+        var output = ""
+        var code = 0
+        do {
+            let artifacts = try Temp.directory(startingWith: "sable-replay-")
+            #if os(windows)
+            let artifactPrefix = "-artifact_prefix=\(artifacts.path)\\"
+            #else
+            let artifactPrefix = "-artifact_prefix=\(artifacts.path)/"
+            #endif
+            let done = try Thread.blockOn {
+                var command = Command(program).arguments(["-timeout=\(seconds)", artifactPrefix, input])
+                for (name, value) in FuzzCommand.environment(target) {
+                    command = command.environment(name, value)
+                }
+
+                return try await command.output()
+            }
+
+            output = done.output + done.errors
+            code = done.status.shellStatus
+            _ = try? artifacts.remove()
+        } catch {
+            return (report: "could not start \(program): \(error)", milliseconds: none)
+        }
+
+        if code == 0 {
+            return (report: none, milliseconds: FuzzCommand.executedMilliseconds(output, input))
+        }
+
+        // What it said after it began the input, as 'replay' keeps.
+        let lines = output.split("\n", maxSplits: .max, omittingEmpty: false).map { String($0) }
+        var after: String[>..] = []
+        var began = false
+        for line in lines {
+            if began {
+                after.append(line)
+            } else if line.hasPrefix(FuzzBuild.runningPrefix) {
+                began = true
+            }
+        }
+
+        return (report: (began ? after.joined(separator: "\n") : output).trimmed(), milliseconds: none)
+    }
+
+    /// How long libFuzzer says it ran an input: 'Executed <input> in <n>
+    /// ms'; none where it does not say.
+    static fn executedMilliseconds(_ output: String, _ input: String) -> Int? {
+        let start = "Executed \(input) in "
+        for line in output.split("\n", maxSplits: .max, omittingEmpty: false) {
+            var text = String(line)
+            while text.hasSuffix("\r") {
+                text = String(text.dropLast(1))
+            }
+
+            if text.hasPrefix(start) && text.hasSuffix(" ms") {
+                return FuzzCommand.digits(String(text.dropFirst(start.count).dropLast(3)))
+            }
+        }
+
+        return none
     }
 
     /// What sets a failure apart from others: a trap's message and where it

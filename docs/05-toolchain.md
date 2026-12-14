@@ -362,7 +362,15 @@ whole duration; `--runs n` tries so many inputs in one process that stops at the
 `-handle_*`) to each replay and minimising too. A shell starts the fuzzer each
 time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
 gives, which on Linux a program inherits from the process that started it,
-here `sable` after compiling the harness (#853). libFuzzer's runtime comes with LLVM's clang; Apple's
+here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
+set, the target runs with `detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8`:
+the runtime checks leaks itself, and ASan's own memory — the blocks it holds
+back after they are freed, and every distinct stack a block was made or freed
+from, which it never lets go of — otherwise grows with every input a process
+runs, to past libFuzzer's 2 GB within 60 of the compiler's (#939). What that
+gives up: a use after free is caught while the block is among the last 64 MB
+freed rather than 256, and a report shows 8 frames of where a block was made
+and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there.

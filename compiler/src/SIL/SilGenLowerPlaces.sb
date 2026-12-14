@@ -1285,7 +1285,8 @@ extension FunctionLowering {
     /// Named', as its existential.
     fn castTarget(_ tested: TypeSymbol) -> TypeSymbol {
         let type = sub(tested)
-        if let protocolType = type as? NamedTypeSymbol, protocolType.typeKind == .Protocol {
+        // 'AnyObject' is itself: a reference, not a box (#938).
+        if let protocolType = type as? NamedTypeSymbol, protocolType.typeKind == .Protocol, !ClassBound.isAnyObjectProtocol(protocolType) {
             return ExistentialTypeSymbol(protocolType)
         }
 
@@ -1614,7 +1615,126 @@ extension FunctionLowering {
 
     fn isDowncast(_ conversion: BoundConversion) -> Bool {
         let target = SilGen.asked(conversion, sub(conversion.type))
-        return sub(conversion.operand.type).typeKind == .Class && target.typeKind == .Class
+        let operand = sub(conversion.operand.type)
+        return (operand.typeKind == .Class || ClassBound.isAnyObjectProtocol(operand)) && target.typeKind == .Class
+    }
+
+    /// 'x as? AnyObject', 'x as! AnyObject', and 'object as? Point' of an
+    /// 'AnyObject' (#938): whether a value is an object is known by its
+    /// type, or, of one only an existential's box or metadata knows, asked
+    /// of the metadata as the program runs.
+    fn isObjectCast(_ conversion: BoundConversion) -> Bool {
+        if ClassBound.isAnyObjectProtocol(castTo(conversion)) {
+            return true
+        }
+
+        let target = castTo(conversion)
+        return ClassBound.isAnyObjectProtocol(sub(conversion.operand.type)) && target.typeKind != .Class && !isOpaqueHere(target)
+    }
+
+    fn objectCast(_ conversion: BoundConversion) -> SilValue? {
+        let target = castTo(conversion)
+        let known = sub(conversion.operand.type)
+        if !ClassBound.isAnyObjectProtocol(target) {
+            // An object as an existential would be boxed as its class, known
+            // only as the program runs: not yet.
+            if target is ExistentialTypeSymbol {
+                return missing(conversion, "the cast from 'AnyObject' to '\(target.toDisplayString())'")
+            }
+
+            // An object is never a value of a type that is not a class.
+            guard let value = expression(conversion.operand) else {
+                return none
+            }
+
+            return settledCast(conversion, value, none, target)
+        }
+
+        // An object, or an 'AnyObject': the same reference, always.
+        if !isOpaqueHere(conversion.operand.type) && ClassBound.isClass(known) {
+            guard let value = expression(conversion.operand), SilType.isObjectReference(value.type) else {
+                return missing(conversion, "the cast to '\(target.toDisplayString())'")
+            }
+
+            return settledCast(conversion, value, .object, target)
+        }
+
+        // What an existential's box holds, or a value only its metadata
+        // knows: an object if its type is a class's.
+        if isExistential(conversion.operand.type) || isOpaqueHere(conversion.operand.type) {
+            return heldObjectCast(conversion)
+        }
+
+        if isAnyError(conversion.operand.type) || known is TypeParameterSymbol {
+            return missing(conversion, "the cast from '\(conversion.operand.type.toDisplayString())' to '\(target.toDisplayString())'")
+        }
+
+        // A struct's, an enum's, a tuple's, a function's: never.
+        guard let value = expression(conversion.operand) else {
+            return none
+        }
+
+        return settledCast(conversion, value, none, target)
+    }
+
+    /// Whether a type, by its metadata, is one whose values are objects: a
+    /// class's, or 'AnyObject''s.
+    fn isObjectType(_ metadata: SilValue) -> SilValue {
+        let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
+        let isClass = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Class.value))]))
+        return emit(BuiltinInst("or_Bool", .bool, [isClass, emit(BuiltinInst("metadata_equal", .bool, [metadata, emit(MetadataInst(.object))]))]))
+    }
+
+    /// 'x as? AnyObject' of an existential, or of a value of unspecialised
+    /// code: the object, copied, where the value's dynamic type is a class.
+    fn heldObjectCast(_ conversion: BoundConversion) -> SilValue? {
+        guard let resultType = lowerType(conversion.type), let value = borrow(conversion.operand) else {
+            return none
+        }
+
+        var held = value
+        var metadata: SilValue
+        if isExistential(conversion.operand.type) {
+            let box = emit(StructExtractInst(value, 0))
+            metadata = emit(BuiltinInst("box_metadata", .metadata, [box]))
+            held = emit(BuiltinInst("box_project", SilGen.heldValue, [box, metadata]))
+        } else {
+            guard let opaqueMetadata = metadataOf(sub(conversion.operand.type)), value.type is OpaqueType else {
+                end(value)
+                return missing(conversion, "the cast from '\(conversion.operand.type.toDisplayString())' to 'AnyObject'")
+            }
+
+            metadata = opaqueMetadata
+        }
+
+        let optional = SilGen.givesOptional(conversion, sub(conversion.type)) ? resultType as? EnumType : none
+        let isObject = isObjectType(metadata)
+        let yes = function.addBlock()
+        let no = function.addBlock()
+        let after = function.addBlock()
+        let joined = after.addArgument(resultType)
+        jump(CondBranchInst(isObject, yes, [], no, []))
+
+        current = yes
+        let object = emit(BuiltinInst("opaque_copy_as", .object, [held]))
+        end(value)
+        if let wrapped = optional {
+            branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("Some"), object))])
+        } else {
+            branch(after, [object])
+        }
+
+        current = no
+        end(value)
+        if let wrapped = optional {
+            branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
+        } else {
+            _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), "cast to 'AnyObject' failed"))
+            jump(UnreachableInst())
+        }
+
+        current = after
+        return joined
     }
 
     /// A downcast: the object, if it is of the class or a subclass of it —
@@ -1622,7 +1742,7 @@ extension FunctionLowering {
     fn downcast(_ conversion: BoundConversion) -> SilValue? {
         let optional = SilGen.givesOptional(conversion, sub(conversion.type))
         let targetSymbol = SilGen.asked(conversion, sub(conversion.type))
-        guard let target = lowerType(targetSymbol) as? ClassType, let value = expression(conversion.operand), value.type is ClassType else {
+        guard let target = lowerType(targetSymbol) as? ClassType, let value = expression(conversion.operand), SilType.isObjectReference(value.type) else {
             return missing(conversion, "the cast to '\(targetSymbol.toDisplayString())'")
         }
 
@@ -1667,7 +1787,7 @@ extension FunctionLowering {
 
     /// A downcast that always gives 'value' as 'up', a class it inherits
     /// from, or, with none, never succeeds.
-    fn settledCast(_ conversion: BoundConversion, _ value: SilValue, _ up: ClassType?, _ targetSymbol: TypeSymbol) -> SilValue? {
+    fn settledCast(_ conversion: BoundConversion, _ value: SilValue, _ up: SilType?, _ targetSymbol: TypeSymbol) -> SilValue? {
         guard let result = lowerType(conversion.type) else {
             destroy(value)
             return missing(conversion, "the cast to '\(targetSymbol.toDisplayString())'")
@@ -1675,8 +1795,13 @@ extension FunctionLowering {
 
         let optional = SilGen.givesOptional(conversion, sub(conversion.type)) ? result as? EnumType : none
         if let upward = up {
-            let cast = emit(CopyValueInst(emit(UpcastInst(value, upward))))
-            destroy(value)
+            // An 'AnyObject' as one is itself.
+            var cast = value
+            if upward != value.type {
+                cast = emit(CopyValueInst(emit(UpcastInst(value, upward))))
+                destroy(value)
+            }
+
             if let wrapped = optional {
                 return emit(EnumInst(wrapped, wrapped.caseIndex("Some"), cast))
             }

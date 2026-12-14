@@ -257,6 +257,11 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
         return true;
     }
 
+    // Every object is an 'AnyObject', whose values are Objects (#938).
+    if (of->kind == SABLE_KIND_OPAQUE && type->kind == SABLE_KIND_CLASS && type_name_of(of) != NULL && strcmp(type_name_of(of), "Object") == 0) {
+        return true;
+    }
+
     if (of->kind == SABLE_KIND_EXISTENTIAL && type_name_of(of) != NULL && strncmp(type_name_of(of), "any ", 4) == 0) {
         const char *parts = type_name_of(of) + 4;
         if (strcmp(parts, "Any") == 0) {

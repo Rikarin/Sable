@@ -33,7 +33,7 @@ extension FunctionLowering {
             return false
         }
 
-        return known.typeKind != .Class && known.typeKind != .Actor && StructuralUnionTypeSymbol.of(known) == none
+        return known.typeKind != .Class && known.typeKind != .Actor && !ClassBound.isAnyObjectProtocol(known) && StructuralUnionTypeSymbol.of(known) == none
     }
 
     /// Whether a cast is 'name as? any Named' or 'number as? Name' of a
@@ -68,7 +68,7 @@ extension FunctionLowering {
         }
 
         // An object is never a plain type's value ('box as? Name').
-        return (known.typeKind != .Class && known.typeKind != .Actor || FunctionLowering.isPlain(wanted)) && StructuralUnionTypeSymbol.of(known) == none
+        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted)) && StructuralUnionTypeSymbol.of(known) == none
     }
 
     /// Whether two types are one in this instance. An instance is made
@@ -161,6 +161,11 @@ extension FunctionLowering {
 
     /// 'x is Dog': whether the object is of the class, or a subclass of it.
     fn typeTest(_ test: BoundTypeTest) -> SilValue? {
+        // 'x is AnyObject': whether it is an object (#938).
+        if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) {
+            return objectTest(test)
+        }
+
         // 'x is Named' of a value only its metadata knows: its dynamic type
         // asked, or of an optional, what it holds, as 'as?' asks it.
         if isOpaqueHere(test.operand.type), let operandMetadata = metadataOf(sub(test.operand.type)), let wantedType = lowerType(castTarget(test.testedType)) {
@@ -232,7 +237,7 @@ extension FunctionLowering {
         // what it does.)
         let operandHere = sub(test.operand.type)
         if let wanted = castTarget(test.testedType) as? ExistentialTypeSymbol, !(operandHere is ExistentialTypeSymbol), !(operandHere is TypeParameterSymbol),
-            operandHere.typeKind != .Class, operandHere.typeKind != .Actor {
+            !ClassBound.isClass(operandHere) {
             guard let evaluated = expression(test.operand) else {
                 return none
             }
@@ -248,8 +253,8 @@ extension FunctionLowering {
         // 'animal is Named': asked of the conformance registry, which the
         // object's class's metadata, and its superclasses', carry.
         if let wantedProtocols = castTarget(test.testedType) as? ExistentialTypeSymbol, let protocols = SilGen.existentialProtocols(wantedProtocols.constraint), !protocols.isEmpty,
-            operandHere.typeKind == .Class || operandHere.typeKind == .Actor {
-            guard let reference = borrow(test.operand), reference.type is ClassType else {
+            ClassBound.isClass(operandHere) && !(operandHere is TypeParameterSymbol) {
+            guard let reference = borrow(test.operand), SilType.isObjectReference(reference.type) else {
                 return none
             }
 
@@ -274,13 +279,54 @@ extension FunctionLowering {
             return boxes
         }
 
-        guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), value.type is ClassType else {
+        guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), SilType.isObjectReference(value.type) else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
         }
 
         let isA = emit(BuiltinInst("class_is:\(target.name)", .bool, [value]))
         end(value)
         return isA
+    }
+
+    /// 'x is AnyObject': true of an object, false of a value of a type known
+    /// here not to be a class, and of an existential's box or a value only
+    /// its metadata knows, whether its dynamic type is a class.
+    fn objectTest(_ test: BoundTypeTest) -> SilValue? {
+        let known = sub(test.operand.type)
+        let held = isExistential(test.operand.type)
+        let opaque = isOpaqueHere(test.operand.type)
+        if !held && !opaque {
+            if isAnyError(test.operand.type) || known is TypeParameterSymbol {
+                return missing(test, "'is AnyObject' on '\(test.operand.type.toDisplayString())'")
+            }
+
+            guard let evaluated = expression(test.operand) else {
+                return none
+            }
+
+            destroy(evaluated)
+            return emit(IntegerLiteralInst(.bool, ClassBound.isClass(known) ? 1 : 0))
+        }
+
+        guard let value = borrow(test.operand) else {
+            return none
+        }
+
+        var metadata: SilValue
+        if held {
+            metadata = emit(BuiltinInst("box_metadata", .metadata, [emit(StructExtractInst(value, 0))]))
+        } else {
+            guard let opaqueMetadata = metadataOf(known) else {
+                end(value)
+                return missing(test, "'is AnyObject' on '\(test.operand.type.toDisplayString())'")
+            }
+
+            metadata = opaqueMetadata
+        }
+
+        let isObject = isObjectType(metadata)
+        end(value)
+        return isObject
     }
 
     /// 'x is Named', 'x is Name' of a value only its metadata knows: of an

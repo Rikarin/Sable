@@ -357,7 +357,12 @@ runs them. Several targets are fuzzed one after another, each for the
 whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given) once each, and
 `--minimise <input>` shrinks one; `--list` lists the targets; what follows
-`--` goes to libFuzzer. libFuzzer's runtime comes with LLVM's clang; Apple's
+`--` goes to libFuzzer, and what of it holds for running one input
+(`-rss_limit_mb`, `-malloc_limit_mb`, `-timeout`, `-max_len`, `-detect_leaks`,
+`-handle_*`) to each replay and minimising too. A shell starts the fuzzer each
+time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
+gives, which on Linux a program inherits from the process that started it,
+here `sable` after compiling the harness (#853). libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there.

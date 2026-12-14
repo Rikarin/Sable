@@ -322,9 +322,34 @@ struct FuzzCommand {
     }
 
     /// What libFuzzer is run with to minimise a failing input into
-    /// '<input>.min'. FuzzCommand.MinimiseArguments.
-    static fn minimiseArguments(_ input: String, _ seconds: Int) -> String[>..] {
-        return ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)", "-exact_artifact_path=\(input).min", input]
+    /// '<input>.min': the user's options that hold for running an input,
+    /// after its own, so that theirs count. FuzzCommand.MinimiseArguments.
+    static fn minimiseArguments(_ input: String, _ seconds: Int, _ extra: String[>..] = []) -> String[>..] {
+        var arguments: String[>..] = ["-minimize_crash=1", "-max_total_time=\(seconds)", "-timeout=\(FuzzCommand.inputSeconds)"]
+        arguments.append(contentsOf: FuzzCommand.replayOptions(extra))
+        arguments.append(contentsOf: ["-exact_artifact_path=\(input).min", input])
+        return arguments
+    }
+
+    /// Those of libFuzzer's options given after '--' that hold for running
+    /// an input once, as a replay or minimising does, in their order: the
+    /// limits on its memory, time and length ('-rss_limit_mb',
+    /// '-malloc_limit_mb', '-timeout', '-max_len'), and what is caught of a
+    /// failure ('-detect_leaks', '-handle_*'). Not those of fuzzing ('-fork',
+    /// '-runs', '-dict', '-max_total_time'…), nor any that would take a
+    /// replay's report or status away ('-close_fd_mask', '-error_exitcode').
+    static fn replayOptions(_ extra: String[>..]) -> String[>..] {
+        var options: String[>..] = []
+        for argument in extra {
+            for start in ["-rss_limit_mb=", "-malloc_limit_mb=", "-timeout=", "-max_len=", "-detect_leaks=", "-handle_"] {
+                if argument.hasPrefix(start) {
+                    options.append(argument)
+                    break
+                }
+            }
+        }
+
+        return options
     }
 
     /// FuzzCommand.Run.
@@ -425,7 +450,8 @@ struct FuzzCommand {
                     inputs.append(contentsOf: corpus)
                 }
 
-                let outcomes = FuzzCommand.replay(binary, index, inputs)
+                // The replay build reads every argument as an input.
+                let outcomes = FuzzCommand.replay(binary, index, inputs, engine == .LibFuzzer ? FuzzCommand.replayOptions(options.engineArguments) : [])
                 var failures: (input: String, report: String?)[>..] = []
                 for outcome in outcomes {
                     if outcome.report != none {
@@ -445,7 +471,7 @@ struct FuzzCommand {
         }
 
         if let minimised = options.minimise {
-            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds), FuzzCommand.environment(chosen[0].index))
+            let code = FuzzCommand.runEngine(binary, FuzzCommand.minimiseArguments(minimised, FuzzCommand.minimiseSeconds, options.engineArguments), FuzzCommand.environment(chosen[0].index))
             if File.exists(minimised + ".min") {
                 Lines.out("\(minimised): minimised to \(FuzzCommand.size(minimised + ".min")) bytes, in \(minimised).min")
             } else {
@@ -508,7 +534,7 @@ struct FuzzCommand {
         var seeds = FuzzCommand.seeds(directory, layout.target)
         seeds.append(contentsOf: options.seeds)
         let code = FuzzCommand.runEngine(binary, FuzzCommand.engineArguments(layout, seeds, options.duration, GlobalOptions.current.jobs ?? 1, options.engineArguments, runs: options.runs, dictionary: dictionary), FuzzCommand.environment(target))
-        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, FuzzCommand.timeoutSeconds(options.engineArguments))
+        let summary = FuzzCommand.summarise(layout, binary, target, before, options.runs == none ? FuzzCommand.minimiseSeconds : FuzzCommand.quickMinimiseSeconds, options.engineArguments)
         if code != 0 && summary == 0 && !layout.savedCrashes().contains(where: { !before.contains($0) }) {
             Lines.error("sable fuzz: the fuzzer of \(layout.target) ended with exit code \(code), and no input to show for it")
             return 1
@@ -557,8 +583,12 @@ struct FuzzCommand {
     /// replayed by itself, with the run's time limit for an input, and
     /// fails only if it hangs again: in fork mode, on a loaded machine, a
     /// slow input times out without hanging (#933). The slow inputs are
-    /// said, and where they are, but fail nothing. FuzzCommand.Summarise.
-    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int, _ inputSeconds: Int) -> Int {
+    /// said, and where they are, but fail nothing. Each replay, and the
+    /// minimising, has the options of the run's 'extra' that hold for an
+    /// input. FuzzCommand.Summarise.
+    static fn summarise(_ layout: FuzzLayout, _ fuzzer: String, _ target: Int, _ before: Set<String>, _ minimiseSeconds: Int, _ extra: String[>..]) -> Int {
+        let inputSeconds = FuzzCommand.timeoutSeconds(extra)
+        let replayOptions = FuzzCommand.replayOptions(extra)
         var others: String[>..] = []
         var timeouts: String[>..] = []
         for input in layout.savedCrashes() {
@@ -569,10 +599,10 @@ struct FuzzCommand {
             }
         }
 
-        var outcomes = FuzzCommand.replay(fuzzer, target, others)
+        var outcomes = FuzzCommand.replay(fuzzer, target, others, replayOptions)
         var took: (input: String, milliseconds: Int?)[>..] = []
         for input in timeouts {
-            let alone = FuzzCommand.replayAlone(fuzzer, target, input, inputSeconds)
+            let alone = FuzzCommand.replayAlone(fuzzer, target, input, inputSeconds, replayOptions)
             outcomes.append((input: input, report: alone.report))
             took.append((input: input, milliseconds: alone.milliseconds))
         }
@@ -618,7 +648,7 @@ struct FuzzCommand {
             for (input, report) in group.inputs {
                 let name = Path.fileName(input)
                 if input == minimise {
-                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds), FuzzCommand.environment(target), quiet: true)
+                    _ = FuzzCommand.runEngine(fuzzer, FuzzCommand.minimiseArguments(input, minimiseSeconds, extra), FuzzCommand.environment(target), quiet: true)
                 }
 
                 _ = try? File.write(input + ".txt", report!)
@@ -658,9 +688,10 @@ struct FuzzCommand {
 
     /// Runs each input once, in as few processes as it can: a process
     /// stops at the first that fails, which is the last it said it was
-    /// running, and the next starts after it. Each input with what failing
-    /// it said, or none. FuzzCommand.Replay.
-    static fn replay(_ program: String, _ target: Int, _ inputs: String[>..]) -> (input: String, report: String?)[>..] {
+    /// running, and the next starts after it. 'options' are libFuzzer's,
+    /// given before the inputs. Each input with what failing it said, or
+    /// none. FuzzCommand.Replay.
+    static fn replay(_ program: String, _ target: Int, _ inputs: String[>..], _ options: String[>..] = []) -> (input: String, report: String?)[>..] {
         var outcomes: (input: String, report: String?)[>..] = []
         var at = 0
         while at < inputs.count {
@@ -674,14 +705,11 @@ struct FuzzCommand {
             var output = ""
             var code = 0
             do {
-                let given = batch
+                var given = options
+                given.append(contentsOf: batch)
+                let arguments = given
                 let done = try Thread.blockOn {
-                    var command = Command(program).arguments(given)
-                    for (name, value) in FuzzCommand.environment(target) {
-                        command = command.environment(name, value)
-                    }
-
-                    return try await command.output()
+                    return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
                 }
 
                 output = done.output + done.errors
@@ -753,7 +781,8 @@ struct FuzzCommand {
     /// what failing it said, or none; and how long it ran, as libFuzzer
     /// says ('Executed <input> in <n> ms'), where it did. What libFuzzer
     /// writes of a failure goes to a directory of its own, removed after.
-    static fn replayAlone(_ program: String, _ target: Int, _ input: String, _ seconds: Int) -> (report: String?, milliseconds: Int?) {
+    /// 'options' are libFuzzer's, given before its own.
+    static fn replayAlone(_ program: String, _ target: Int, _ input: String, _ seconds: Int, _ options: String[>..] = []) -> (report: String?, milliseconds: Int?) {
         var output = ""
         var code = 0
         do {
@@ -763,13 +792,11 @@ struct FuzzCommand {
             #else
             let artifactPrefix = "-artifact_prefix=\(artifacts.path)/"
             #endif
+            var given = options
+            given.append(contentsOf: ["-timeout=\(seconds)", artifactPrefix, input])
+            let arguments = given
             let done = try Thread.blockOn {
-                var command = Command(program).arguments(["-timeout=\(seconds)", artifactPrefix, input])
-                for (name, value) in FuzzCommand.environment(target) {
-                    command = command.environment(name, value)
-                }
-
-                return try await command.output()
+                return try await FuzzCommand.engine(program, arguments, FuzzCommand.environment(target)).output()
             }
 
             output = done.output + done.errors
@@ -863,7 +890,10 @@ struct FuzzCommand {
     /// the compiler and its tests for compiler/fuzz, 5 GB. A shell is small,
     /// so what it forks starts from its peak instead (#853). 'exit $?'
     /// keeps the shell from running the fuzzer in its own place, and gives
-    /// its status as 'shellStatus' would.
+    /// its status as 'shellStatus' would. Every start goes this way, through
+    /// 'engine': a replay started directly was held to 5 GB too, and every
+    /// input that took longer than a second, when libFuzzer looks, was said
+    /// to be out of memory.
     static fn engineCommand(_ program: String, _ arguments: String[>..]) -> (program: String, arguments: String[>..]) {
         #if os(windows)
         return (program: program, arguments: arguments)
@@ -874,18 +904,26 @@ struct FuzzCommand {
         #endif
     }
 
+    /// The fuzz build, to run with these arguments in this environment,
+    /// started as 'engineCommand' says: the one way 'sable fuzz' starts it,
+    /// to fuzz, minimise or replay.
+    static fn engine(_ program: String, _ arguments: String[>..], _ environment: (String, String)[>..]) -> Command {
+        let engine = FuzzCommand.engineCommand(program, arguments)
+        var command = Command(engine.program).arguments(engine.arguments)
+        for (name, value) in environment {
+            command = command.environment(name, value)
+        }
+
+        return command
+    }
+
     /// Runs the fuzz build, its output to this console (or to nowhere), and
     /// gives its exit code. FuzzCommand.RunEngine.
     static fn runEngine(_ program: String, _ arguments: String[>..], _ environment: (String, String)[>..], quiet: Bool = false) -> Int {
         NativeBuild.logCommand(program, arguments)
         do {
             let status = try Thread.blockOn {
-                let engine = FuzzCommand.engineCommand(program, arguments)
-                var command = Command(engine.program).arguments(engine.arguments)
-                for (name, value) in environment {
-                    command = command.environment(name, value)
-                }
-
+                let command = FuzzCommand.engine(program, arguments, environment)
                 if quiet {
                     return try await command.output().status
                 }

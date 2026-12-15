@@ -1266,7 +1266,11 @@ extension SilInterpreter {
         }
     }
 
+    /// The deinit, and the release of what it holds, which both see the
+    /// object alive; neither may keep it (runtime/memory.c's
+    /// release_destroyed).
     fn destroy(_ counted: Counted, _ depth: Int) throws(SilTrap) {
+        counted.strong = 1
         if let instance = counted as? HeapObject {
             // Weak references read as none from the last release on, as
             // natively (sable_weak_object_died): in its deinit, and in those
@@ -1276,8 +1280,7 @@ extension SilInterpreter {
                 instance.side = none
             }
 
-            // The deinits, the class's own and then its superclasses', see
-            // the object alive; they may not keep it.
+            // The deinits, the class's own and then its superclasses'.
             var level = instance.unmade ? none : instance.type
             while let type = level {
                 level = type.superclass
@@ -1292,15 +1295,11 @@ extension SilInterpreter {
                     continue
                 }
 
-                counted.strong = 1
                 guard let function = silModule.find(deinitName) else {
                     throw SilTrap("call to undefined @\(deinitName)")
                 }
 
                 _ = try call(function, [instance], depth + 1)
-                if counted.strong != 1 {
-                    throw SilTrap("an object outlived its deinit", located: false)
-                }
             }
 
             // A field held without being owned (BorrowCaptures) is not released.
@@ -1311,14 +1310,6 @@ extension SilInterpreter {
                 }
 
                 i -= 1
-            }
-
-            // Unowned references hold the memory, but not the object, until
-            // they go.
-            instance.deinited = true
-
-            if instance.unownedCount > 0 {
-                return
             }
         } else if let array = counted as? HeapArray {
             for element in array.elements {
@@ -1334,6 +1325,27 @@ extension SilInterpreter {
 
             // Its cells keep it, to say it is gone; it keeps them no longer.
             regionObject.cells = []
+        }
+
+        if counted.strong != 1 {
+            throw SilTrap("an object outlived its deinit", located: false)
+        }
+
+        counted.strong = 0
+        if let instance = counted as? HeapObject {
+            // One more weak reference may have been made of it meanwhile: it
+            // reads as none from here on, as those before do (release_rest).
+            if let side = instance.side {
+                side.target = none
+                instance.side = none
+            }
+
+            // Unowned references hold the memory, but not the object, until
+            // they go.
+            instance.deinited = true
+            if instance.unownedCount > 0 {
+                return
+            }
         }
 
         counted.freed = true

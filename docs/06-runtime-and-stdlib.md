@@ -464,6 +464,17 @@ type of the program in turn, with its own table. `any Error` put in `any
 Debug` holds the tables of `any Error`'s own conformances, whose entries
 call the slots of the error object's vtable.
 
+An `any Error` is no box and tables but an object of a class made for the
+error's type, so `e as? any Error`, of what a box or an `AnyObject` holds,
+has the runtime make that object (`box_error`, `sable_box_error`): an error
+object already is shared as it is, a type that does not conform to Error
+gives none, and any other value goes to its type's eraser (below), an
+object's to its own class's or the nearest above's. Only a program with
+such a cast has an eraser for each of its error types; one it makes only as
+it runs, `Failed<T>` in code compiled once, goes to one eraser for them all,
+whose object's class is made at run time and asks the registry for the
+type's table of Error (#945).
+
 **Generic code compiled once** (#297 stage 4). Every build specialises a
 generic function for each set of type arguments it is used with. Where a
 call opens a `Type` (stage 6, below) or a function recurses polymorphically

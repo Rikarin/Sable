@@ -814,6 +814,12 @@ extension SilInterpreter {
             return true
         }
 
+        // An error's object is an 'any Error', as is a value of any type
+        // that conforms (#945).
+        if let errorClass = target.type as? ClassType, errorClass.name == "any$Error", conformsTo(type.type, "Sable.Core.Error") {
+            return true
+        }
+
         if target.described.kind == .Existential, let protocols = SilInterpreter.existentialProtocolNames(target.described.name) {
             for p in protocols {
                 if !conformsTo(type.type, p) {
@@ -839,6 +845,71 @@ extension SilInterpreter {
         }
 
         return false
+    }
+
+    /// 'any Error''s own class, or the one an error of a type is held in.
+    static fn isErrorObject(_ type: SilType) -> Bool {
+        var at = type as? ClassType
+        while let level = at {
+            if level.name == "any$Error" {
+                return true
+            }
+
+            at = level.superclass
+        }
+
+        return false
+    }
+
+    /// The object a value is as an 'any Error', or none where its type does
+    /// not conform to Error: what the runtime's 'error_made' makes (#945).
+    fn errorMade(_ value: AnyValue, _ held: SilType, _ depth: Int) throws(SilTrap) -> HeapObject? {
+        var type = held
+        if SilType.isObjectReference(held), let object = value as? HeapObject {
+            type = (try SilInterpreter.alive(object)).type
+        }
+
+        if SilInterpreter.isErrorObject(type), let error = value as? HeapObject {
+            try retain(type, error)
+            return error
+        }
+
+        if TypeMetadata.isStructuralUnion(type), let held = value as? EnumValue {
+            return try errorMade(held.payload, (type as! EnumType).cases[held.caseIndex].payload!, depth)
+        }
+
+        guard conformsTo(type, "Sable.Core.Error") else {
+            return none
+        }
+
+        var at: SilType? = type
+        while let level = at {
+            if let known = silModule.errorErasers[level.description], let erase = silModule.find(known.function) {
+                let arguments: AnyValue[>..] = [value, metadataOf(level)]
+                return (try call(erase, arguments, depth + 1)) as? HeapObject
+            }
+
+            at = (level as? ClassType)?.superclass
+        }
+
+        // One made at run time, which no eraser was made for.
+        if let known = silModule.errorErasers[OpaqueType("E").description], let erase = silModule.find(known.function) {
+            let arguments: AnyValue[>..] = [value, metadataOf(type)]
+            return (try call(erase, arguments, depth + 1)) as? HeapObject
+        }
+
+        throw SilTrap("an error of '\(type.description)' with no way to box it as 'any Error'")
+    }
+
+    /// What a box holds as an 'any Error', or none: the box itself, where
+    /// it is an error's.
+    fn errorHeld(_ box: HeapObject, _ depth: Int) throws(SilTrap) -> HeapObject? {
+        if SilInterpreter.isErrorObject(box.type) {
+            try retain(box.type, box)
+            return box
+        }
+
+        return try errorMade(box.fields[0], box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type, depth)
     }
 
     fn conformsTo(_ type: SilType, _ protocolName: String) -> Bool {
@@ -1161,6 +1232,15 @@ extension SilInterpreter {
                 return Answer(result)
             }
 
+            case "box_error" => {
+                let optional = builtin.type as! EnumType
+                if let error = try errorHeld(try SilInterpreter.alive(operands[0]! as! HeapObject), depth) {
+                    return Answer(EnumValue(optional.caseIndex("Some"), error))
+                }
+
+                return Answer(EnumValue(optional.caseIndex("None"), none))
+            }
+
             // A call that opens a Type: a result's buffer, the result boxed
             // by its type's boxer (taken, the buffer let go), and the buffer
             // let go.
@@ -1212,10 +1292,13 @@ extension SilInterpreter {
                     return Answer(try call(caster, arguments, depth + 1))
                 }
 
-                // To 'any Error', which is the box itself.
-                if to.type is ClassType && isSubtype(metadataOf(box.type), to) {
-                    try retain(box.type, box)
-                    try place.set(box)
+                // To 'any Error': the box itself, where it is one, or what it holds.
+                if let errorClass = to.type as? ClassType, errorClass.name == "any$Error" {
+                    guard let error = try errorHeld(box, depth) else {
+                        return Answer(false)
+                    }
+
+                    try place.set(error)
                     return Answer(true)
                 }
 

@@ -237,6 +237,8 @@ uint64_t sable_metadata_hash(const SableTypeMetadata *type) {
     return hash;
 }
 
+static bool is_any_error(const SableTypeMetadata *type);
+
 // Whether the type, or a superclass, conforms to the protocol named by the
 // text's first length bytes.
 static bool conforms_by_name(const SableTypeMetadata *type, const char *name, size_t length) {
@@ -265,6 +267,11 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
 
     // Every object is an 'AnyObject', whose values are Objects (#938).
     if (type->kind == SABLE_KIND_CLASS && of->kind != SABLE_KIND_CLASS && holds_object(of)) {
+        return true;
+    }
+
+    // An error's object is one, as is a value of any type that conforms (#945).
+    if (is_any_error(of) && conforms_by_name(type, "Sable.Core.Error", strlen("Sable.Core.Error"))) {
         return true;
     }
 
@@ -459,6 +466,7 @@ void *sable_enum_payload(void *value, const SableTypeMetadata *type);
 void sable_enum_inject(void *value, int64_t tag, const SableTypeMetadata *type);
 void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type);
 static bool is_any_error(const SableTypeMetadata *type);
+static bool is_error_object(const SableTypeMetadata *type);
 const SableTypeMetadata *sable_union_case_metadata(const void *value, const SableTypeMetadata *type);
 void *sable_union_case_payload(void *value, const SableTypeMetadata *type);
 
@@ -490,6 +498,24 @@ void sable_register_error_eraser(const SableTypeMetadata *type, SableErrorEraser
     eraser_count++;
 }
 
+// The eraser of a type's errors, or null where no image made one; of a null
+// type, the one for a type made at run time (SilGen.madeErrorEraser).
+static SableErrorEraser error_eraser(const SableTypeMetadata *type) {
+    for (int64_t i = 0; i < eraser_count; i++) {
+        if (erasers[i].type == type) {
+            return erasers[i].erase;
+        }
+    }
+
+    for (int64_t i = 0; i < eraser_count; i++) {
+        if (sable_metadata_equal(erasers[i].type, type)) {
+            return erasers[i].erase;
+        }
+    }
+
+    return NULL;
+}
+
 void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
     // One that is an 'any Error' already, and a union's case.
     if (is_any_error(type)) {
@@ -500,19 +526,7 @@ void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
         return sable_opaque_erase_error(sable_union_case_payload(value, type), sable_union_case_metadata(value, type));
     }
 
-    SableErrorEraser erase = NULL;
-    for (int64_t i = 0; i < eraser_count && erase == NULL; i++) {
-        if (erasers[i].type == type) {
-            erase = erasers[i].erase;
-        }
-    }
-
-    for (int64_t i = 0; i < eraser_count && erase == NULL; i++) {
-        if (sable_metadata_equal(erasers[i].type, type)) {
-            erase = erasers[i].erase;
-        }
-    }
-
+    SableErrorEraser erase = error_eraser(type);
     if (erase == NULL) {
         sable_trap("an error with no way to box it as 'any Error'");
     }
@@ -520,6 +534,52 @@ void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type) {
     void *boxed = erase(value, type);
     type->witnesses->destroy(value, type);
     return boxed;
+}
+
+// The object a value is as an 'any Error', or null where its type does not
+// conform to Error (#945): one that is an 'any Error' already, shared; a
+// union's case, as one of its own type; any other, copied into an object by
+// its type's eraser — for an object, its own class's, or the nearest one's
+// above it. The value stays the caller's.
+static void *error_made(void *value, const SableTypeMetadata *type) {
+    if (is_error_object(type)) {
+        sable_retain(*(void **)value);
+        return *(void **)value;
+    }
+
+    if ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        return error_made(sable_union_case_payload(value, type), sable_union_case_metadata(value, type));
+    }
+
+    if (!conforms_by_name(type, "Sable.Core.Error", strlen("Sable.Core.Error"))) {
+        return NULL;
+    }
+
+    for (const SableTypeMetadata *at = type; at != NULL; at = superclass_of(at)) {
+        SableErrorEraser erase = error_eraser(at);
+        if (erase != NULL) {
+            return erase(value, at);
+        }
+    }
+
+    SableErrorEraser erase = error_eraser(NULL);
+    if (erase == NULL) {
+        sable_trap("an error with no way to box it as 'any Error'");
+    }
+
+    return erase(value, type);
+}
+
+// What a box holds as an 'any Error' ('e as? any Error', #945), or null:
+// the box itself, where it is an error's.
+void *sable_box_error(void *box) {
+    const SableTypeMetadata *box_type = (*(const SableMetadata *const *)box)->type;
+    if (is_error_object(box_type)) {
+        sable_retain(box);
+        return box;
+    }
+
+    return error_made((char *)box + type_fields(box_type)[0].offset, sable_box_value_metadata(box));
 }
 
 // ---- Structural unions of types known only at run time --------------------
@@ -548,6 +608,17 @@ static bool is_never(const SableTypeMetadata *type) {
 
 static bool is_any_error(const SableTypeMetadata *type) {
     return type->kind == SABLE_KIND_CLASS && type_name_of(type) != NULL && strcmp(type_name_of(type), "any$Error") == 0;
+}
+
+// 'any Error''s own class, or the one an error of a type is held in.
+static bool is_error_object(const SableTypeMetadata *type) {
+    for (; type != NULL; type = superclass_of(type)) {
+        if (is_any_error(type)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 enum { UNION_CASES = 64 };
@@ -978,11 +1049,11 @@ static bool existential_made(void *box, const SableTypeMetadata *held, const Sab
 }
 
 bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) {
-    // To 'any Error', which is the box itself.
-    if (to->kind == SABLE_KIND_CLASS && sable_metadata_is_subtype((*(const SableMetadata *const *)box)->type, to)) {
-        sable_retain(box);
-        *(void **)into = box;
-        return true;
+    // To 'any Error': the box itself, where it is one, or what it holds.
+    if (is_any_error(to)) {
+        void *error = sable_box_error(box);
+        *(void **)into = error;
+        return error != NULL;
     }
 
     const SableTypeMetadata *held = sable_box_value_metadata(box);

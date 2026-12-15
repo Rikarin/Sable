@@ -434,6 +434,54 @@ extension SilGen {
         }
     }
 
+    /// 'e as? any Error' on an existential's box (#945). An 'any Error' is no
+    /// box and tables but an object made for the error's type, so what the
+    /// box holds is asked of its type's eraser, which the runtime finds by
+    /// the metadata the box has ('box_error'): from now on each error type of
+    /// the program has one — its instances of generic ones once they are all
+    /// known ('instanceErasers') — and its table of Error, which the
+    /// templates of the instances made at run time are asked for by.
+    fn heldErrorCast(_ cast: SilFunction, _ entry: SilBlock, _ box: SilValue, _ optional: EnumType, _ at: SyntaxNode) {
+        _ = entry.append(ReturnInst(entry.append(BuiltinInst("box_error", optional, [box]))))
+        if erasesHeldErrors {
+            return
+        }
+
+        erasesHeldErrors = true
+        castTarget(core.error, at)
+        for candidate in conformingTypes(core.error) {
+            if let value = lower(candidate) {
+                errorEraser(value)
+            }
+        }
+    }
+
+    /// The erasers of the instances of generic error types the code lowered
+    /// names ('Failed<Int>'), which no declaration says: where the program
+    /// casts a box to 'any Error', or in a unit, as another may; and the one
+    /// of those only the running program names, where code compiled once may
+    /// make one. True when one was made.
+    fn instanceErasers() -> Bool {
+        if !erasesHeldErrors && silModule.unit == none {
+            return false
+        }
+
+        let before = silModule.errorErasers.count
+        for entry in loweredTypesInOrder() {
+            if let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind != .Protocol, let value = entry.silType,
+                !SilType.mentionsOpaque(value), silModule.errorErasers[value.description] == none, Conversions.satisfies(instance, core.error) {
+                errorEraser(value)
+            }
+        }
+
+        let errorName = SilGen.qualifiedName(core.error)
+        if erasesHeldErrors && runtimeInstances.contains(where: { SilGen.declaredProtocols($0.symbol.originalDefinition, conditional: true).contains(errorName) }) {
+            madeErrorEraser()
+        }
+
+        return silModule.errorErasers.count != before
+    }
+
     /// 'e as? any Q' on an existential's box: the conformance registry
     /// asked, from the metadata of what the box holds — an object's own
     /// class, for an object — for Q's witness table (each protocol's, for
@@ -537,7 +585,8 @@ extension FunctionLowering {
             return missing(call, "the type of a '\(type.toDisplayString())'")
         }
 
-        let dynamic = lowered is ClassType || generator.isExistentialLayout(lowered)
+        // An 'AnyObject' is an object, of a class its header says (#945).
+        let dynamic = SilType.isObjectReference(lowered) || generator.isExistentialLayout(lowered)
         if !dynamic {
             discard(argument)
             return emit(MetadataInst(generator.metadataType(type, lowered)))
@@ -548,13 +597,11 @@ extension FunctionLowering {
         }
 
         var metadata: SilValue
-        if let classType = lowered as? ClassType {
+        if lowered == generator.anyErrorType() {
             // 'any Error' is a box class of its own, holding the error.
-            if classType.name == "any$Error" {
-                metadata = emit(BuiltinInst("box_metadata", .metadata, [value]))
-            } else {
-                metadata = emit(BuiltinInst("object_metadata", .metadata, [value]))
-            }
+            metadata = emit(BuiltinInst("box_metadata", .metadata, [value]))
+        } else if SilType.isObjectReference(lowered) {
+            metadata = emit(BuiltinInst("object_metadata", .metadata, [value]))
         } else {
             metadata = emit(BuiltinInst("box_metadata", .metadata, [emit(StructExtractInst(value, 0))]))
         }

@@ -394,6 +394,17 @@ extension FunctionLowering {
                 return
             }
 
+            // 'let e as any Error' on one, in an instance of generic code
+            // that makes a T an 'any Error': itself.
+            if value.type == generator.anyErrorType() && isAnyError(castTarget(test.testedType)) {
+                if let local = test.local {
+                    bindLocal(local, emit(CopyValueInst(value)), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
             // ... and on 'any Error': the object, if it boxes one.
             if value.type == generator.anyErrorType(), let tested = lowerType(test.testedType) {
                 let box = generator.errorBox(tested)
@@ -412,7 +423,7 @@ extension FunctionLowering {
 
             // ... and on an object: itself, if it is of the class or a
             // subclass — of any class, on an 'AnyObject' (#938).
-            if SilType.isObjectReference(value.type), let toClass = lowerType(test.testedType) as? ClassType, value.type == .object || toClass.isSubclassOf(value.type as! ClassType) {
+            if SilType.isObjectReference(value.type), !isAnyError(castTarget(test.testedType)), let toClass = lowerType(test.testedType) as? ClassType, value.type == .object || toClass.isSubclassOf(value.type as! ClassType) {
                 let target = function.addBlock()
                 jump(CondBranchInst(emit(BuiltinInst("class_is:\(toClass.name)", .bool, [value])), target, [], failed, []))
                 current = target
@@ -429,7 +440,7 @@ extension FunctionLowering {
             // unless its type says it conforms (#941).
             let target = castTarget(test.testedType)
             let input = sub(test.inputType)
-            let boxed = ClassBound.isClass(input) && !(input is TypeParameterSymbol) && SilType.isObjectReference(value.type) && isExistential(target)
+            let boxed = ClassBound.isClass(input) && !(input is TypeParameterSymbol) && SilType.isObjectReference(value.type) && (isExistential(target) || isAnyError(target))
                 && !isSettledHere(input, target)
             if boxed || generator.isExistentialLayout(value.type) {
                 guard let found = generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
@@ -542,6 +553,12 @@ extension FunctionLowering {
             return false
         }
 
+        // An object's 'any Error' is made for its own class, which may be
+        // one derived from this.
+        if existential.equals(core.anyError), let named = known as? NamedTypeSymbol, named.typeKind == .Class, generator.isInherited(named.originalDefinition) {
+            return false
+        }
+
         return existential.metatypeOf == none && Conversions.satisfies(known, existential.constraint)
     }
 
@@ -558,6 +575,15 @@ extension FunctionLowering {
             }
 
             guard let local = test.local else {
+                branch(matched)
+                return
+            }
+
+            if isAnyError(asked) {
+                if let error = convert(value.type.isTrivial ? value : emit(CopyValueInst(value)), generator.anyErrorType(), test.syntax) {
+                    bindLocal(local, error, test.syntax)
+                }
+
                 branch(matched)
                 return
             }

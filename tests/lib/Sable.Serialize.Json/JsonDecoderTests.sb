@@ -1,0 +1,176 @@
+module JsonDecoderTests
+
+// JsonDecoder (Sable.Serialize.Json): where a value is, what it has and what
+// it is read as, base64, the case of a union, and a JsonValue read from one.
+
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Testing
+
+fn failure<T: Serializable>(_ type: T.Type, _ text: String) -> String {
+    do {
+        _ = try Json.decode(type, from: text)
+        return "decoded"
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn aDecoderSaysWhereItIsAndWhatItHas() throws {
+    let root = try JsonDecoder.parse("{\"a\":[1,{\"b c\":null}],\"u\":\"\\u00e9\\ud83d\\ude00\\n\",\"n\":-0.5e2,\"t\":true,\"f\":false}")
+    assertEqual(root.count, 5)
+    let a = try root.field("a").decodeSequence()
+    assertEqual(a.count, 2)
+    assertEqual(a[1].field("b c").path, "$.a[1]['b c']")
+    expect(a[1].field("b c").isNull && !a[1].field("b c").isMissing)
+    assertEqual(root.field("a").element(1).path, "$.a[1]")
+    expect(root.field("a").element(5).isMissing && root.element(0).isMissing)
+    assertEqual(try root.field("u").decodeString(), "é😀\n")
+    assertEqual(try root.field("n").decodeFloat(), -50.0)
+    expect(try root.field("t").decodeBool() && !(try root.field("f").decodeBool()))
+    assertEqual(root.field("t").kindName, "a Bool")
+    assertEqual(root.field("missing").kindName, "nothing")
+    assertEqual(root.field("n").kindName, "a number")
+    assertEqual(root.field("a").kindName, "an array")
+    assertEqual(root.kindName, "an object")
+    expect(root.kind == .Map && root.field("missing").kind == .Missing && root.field("t").kind == .Bool && root.field("f").kind == .Bool)
+    expect(root.field("a").kind == .Sequence && root.field("n").kind == .Number && root.field("u").kind == .String)
+    expect(a[1].field("b c").kind == .Null)
+    assertEqual(a[0].kindName, "a number")
+    assertEqual(a[1].field("b c").kindName, "null")
+    expect(root.hasField("t") && !root.hasField("x"))
+    var keys: String[>..] = []
+    for member in try root.decodeMap() {
+        keys.append(member.key)
+    }
+
+    assertEqual(keys.joined(separator: ","), "a,u,n,t,f")
+    expect(root.field("n").field("x").isMissing)
+    expectThrows { _ = try JsonValue.decode(from: root.field("absent")) }
+}
+
+@test(arguments: [
+    (" 1 x", "not JSON: line 1, column 4: text after the value"),
+    ("tru", "not JSON: line 1, column 4: the text ends where 'true' was expected"),
+    ("[1,", "not JSON: line 1, column 4: the text ends where a value was expected"),
+    ("-", "not JSON: line 1, column 1: invalid number: no digits"),
+    ("1.", "not JSON: line 1, column 1: invalid number: no digits after the point"),
+    ("1e", "not JSON: line 1, column 1: invalid number: no digits in the exponent"),
+    ("\"abc", "not JSON: line 1, column 5: the text ends where the end of the string was expected"),
+    ("\"a\u{1}\"", "not JSON: line 1, column 3: control character U+0001 must be escaped"),
+    ("{1:2}", "not JSON: line 1, column 2: found '1' where a key was expected"),
+    ("{\"a\" 2}", "not JSON: line 1, column 6: found '2' where ':' was expected"),
+])
+fn whatIsNotJsonIsRefusedWhereItIs(_ text: String, _ why: String) {
+    assertEqual(failure(Int.self, text), why)
+}
+
+struct Blob: Serializable {
+    var bytes: U8[>..]
+
+    fn encode<E: Encoder>(to encoder: E) throws(SerializeError) {
+        try encoder.encodeBytes(bytes)
+    }
+
+    static fn decode<D: Decoder>(from decoder: D) throws(SerializeError) -> Blob {
+        return Blob { bytes: try decoder.decodeBytes() }
+    }
+}
+
+@test
+fn base64sLastDigitsAndAMissingEndAreRead() throws {
+    assertEqual(try Json.encode(Blob { bytes: [251, 255, 191] }), "\"+/+/\"")
+    expect((try Json.decode(Blob.self, from: "\"+/+/\"")).bytes == [251, 255, 191])
+    expect((try Json.decode(Blob.self, from: "\"Zg\"")).bytes == [102])
+    assertEqual(failure(Blob.self, "1"), "$: expected a base64 string, found a number")
+}
+
+// RFC 4648's vectors.
+@test(arguments: [
+    ("", ""),
+    ("f", "Zg=="),
+    ("fo", "Zm8="),
+    ("foo", "Zm9v"),
+    ("foob", "Zm9vYg=="),
+    ("fooba", "Zm9vYmE="),
+    ("foobar", "Zm9vYmFy"),
+])
+fn bytesAreBase64InJson(_ text: String, _ encoded: String) throws {
+    var bytes: U8[>..] = []
+    bytes.append(utf8: text)
+    assertEqual(try Json.encode(Blob { bytes: bytes }), "\"" + encoded + "\"")
+    expect((try Json.decode(Blob.self, from: "\"" + encoded + "\"")).bytes == bytes)
+}
+
+@test(arguments: ["Z", "Zg===", "Z!==", "Zh==", "Zg=", "===="])
+fn whatIsNotBase64IsRefused(_ bad: String) {
+    assertEqual(failure(Blob.self, "\"" + bad + "\""), "$: '" + bad + "' is not base64")
+}
+
+@test
+fn integersAtTheirEnds() throws {
+    let ends: Int[>..] = [.min, -10, -1, 0, 9, 10, 99, 100, .max]
+    assertEqual(try Json.encode(ends), "[-9223372036854775808,-10,-1,0,9,10,99,100,9223372036854775807]")
+    assertEqual(try Json.encode(U64.max), "18446744073709551615")
+}
+
+@test
+fn aNumberThatDoesNotFitIsRefused() {
+    assertEqual(failure(Int.self, "9223372036854775808"), "$: 9223372036854775808 does not fit an Int")
+    assertEqual(failure(Int.self, "-9223372036854775809"), "$: -9223372036854775809 does not fit an Int")
+    assertEqual(failure(Int.self, "1.5"), "$: 1.5 is not an integer")
+    assertEqual(failure(U64.self, "18446744073709551616"), "$: 18446744073709551616 does not fit a U64")
+    assertEqual(failure(U64.self, "-1"), "$: -1 is not an unsigned integer")
+    assertEqual(failure(F64.self, "1e999"), "$: 1e999 is out of range")
+    assertEqual(failure(Int.self, "\"1\""), "$: expected an integer, found a string")
+}
+
+@test
+fn theElementsOfAnArrayAreDecodedWhereTheyLie() throws {
+    assertEqual(try Json.decode(Int[>..].self, from: "[1, 2, 3]"), [1, 2, 3])
+    assertEqual(failure(Int[>..].self, "[1, null]"), "$[1]: expected an integer, found null")
+    assertEqual(failure(Int[>..].self, "{}"), "$: expected an array, found an object")
+    let root = try JsonDecoder.parse("[[1], {}]")
+    assertEqual(root.element(0).element(0).path, "$[0][0]")
+    assertEqual(root.element(7).path, "$[7]")
+    assertEqual(root.element(7).element(1).field("it's").path, "$[7][1]['it\\'s']")
+    assertEqual(root.element(1).count, 0)
+    assertEqual(root.element(0).element(0).count, 0)
+}
+
+@test
+fn aUnionsCaseIsAStringOrAnObjectOfOneMember() throws {
+    let plain = try JsonDecoder.parse("\"Idle\"")
+    assertEqual(try plain.caseName(), "Idle")
+    expect(plain.casePayload().isMissing)
+    let loaded = try JsonDecoder.parse("{\"Move\": [1, 2]}")
+    assertEqual(try loaded.caseName(), "Move")
+    assertEqual(loaded.casePayload().count, 2)
+    assertEqual(loaded.unknownCase("Move").description(), "$: no case 'Move'")
+    expectThrows(saying: "$: expected a case's name, or an object of one member, found an object") {
+        _ = try JsonDecoder.parse("{\"a\": 1, \"b\": 2}").caseName()
+    }
+}
+
+@test
+fn whatIsExcludedIsNotThere() throws {
+    let root = try JsonDecoder.parse("{\"a\": 1, \"b\": 2, \"c\": 3}")
+    let rest = root.excluding(["a"]).excluding(["c"])
+    expect(!rest.hasField("a") && rest.hasField("b") && rest.field("c").isMissing)
+    let members = try rest.decodeMap()
+    assertEqual(members.count, 1)
+    assertEqual(members[0].key, "b")
+    try rest.beginStruct("Rest")
+    expectThrows(saying: "$.a: expected an object (Rest), found a number") { try root.field("a").beginStruct("Rest") }
+}
+
+@test
+fn aJsonValueIsWhateverIsThere() throws {
+    let text = "{\"a\":[null,true,\"s\",1.5],\"big\":123456789012345678901234567890,\"o\":{}}"
+    let value = try Json.decode(JsonValue.self, from: text)
+    assertEqual(try Json.encode(value), text)
+    expectThrows(saying: "$.absent: missing") {
+        _ = try JsonValue.decode(from: try JsonDecoder.parse("{}").field("absent"))
+    }
+}

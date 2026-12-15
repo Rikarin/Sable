@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Serialize's JSON against nst/JSONTestSuite.
+"""Sable.Serialize.Json's JSON against nst/JSONTestSuite.
 
     python3 -I tools/conformance/json/run.py <JSONTestSuite>
 

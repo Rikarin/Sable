@@ -2995,7 +2995,7 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
 - **Manifest.** A TOML 1.0 reader (tables, arrays of tables, inline tables,
   dotted and quoted keys, every string and integer form, floats, booleans,
   arrays, comments; dates checked and kept as text) whose errors carry file,
-  line and column, held to the library's parser (Sable.Serialize's Toml) by
+  line and column, held to the library's parser (Sable.Serialize.Toml) by
   `TomlAgreementTests`: the driver reads its manifests before it can compile
   a library to read them with. What a `package.sb` evaluates to is read
   into a `Manifest` — `[package]`, `[lib]`,

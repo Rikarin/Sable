@@ -961,7 +961,7 @@ validates one, and nothing is migrated (#801).
 
 The driver reads it, and `sable.lock`, with a TOML reader of its own
 (`compiler/src/Driver/Packages/Toml.sb`) and not with the library's
-(Sable.Serialize's `Toml`). The plan to use the library's is dropped, for what
+(Sable.Serialize.Toml). The plan to use the library's is dropped, for what
 it was to bring has gone and what it would cost has not:
 
 - No manifest is edited as TOML. `sable add` and `remove` edit `package.sb`,

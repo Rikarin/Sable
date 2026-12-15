@@ -2897,7 +2897,9 @@ as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when
-the tests are listed. `ignore` makes the block no example at all.
+the tests are listed. `ignore` makes the block no example at all. An example
+sees what its file imports; one that needs another module starts with the
+`import` itself.
 
 ```sable
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")

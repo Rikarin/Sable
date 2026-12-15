@@ -1,0 +1,736 @@
+module TomlTests
+
+// TOML 1.0, section by section of its specification: what is valid with the
+// values it has, and what is not.
+
+import Sable.Collections
+import Sable.Serialize
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Toml
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+// A value with what kind it is: s"…" a string, i an integer, f a float, dt,
+// ldt, ld and lt dates and times.
+fn show(_ value: TomlValue) -> String {
+    return match value {
+        case .Text(let text)            => "s" + (try! Json.encode(text))
+        case .Integer(let integer)      => "i\(integer)"
+        case .Float(let float)          => "f\(float)"
+        case .Bool(let bool)            => "\(bool)"
+        case .OffsetDateTime(let value) => "dt" + TomlValue.OffsetDateTime(value: value).text!
+        case .LocalDateTime(let value)  => "ldt" + value.toString()
+        case .LocalDate(let value)      => "ld" + value.toString()
+        case .LocalTime(let value)      => "lt" + value.toString()
+        case .Array(let items)          => "[" + items.map({ show($0) }).joined(separator: ",") + "]"
+        case .Table(let table)          => "{" + table.entries.map({ $0.key + ":" + show($0.value) }).joined(separator: ",") + "}"
+    }
+}
+
+// What the text holds, or why it is not TOML.
+fn read(_ text: String) -> String {
+    do {
+        return show(.Table(table: try Toml.parse(text)))
+    } catch {
+        return "error: " + error.description()
+    }
+}
+
+// What the text holds is as shown, or neither the parser nor the document's
+// takes it.
+fn reads(_ text: String, _ shown: String) {
+    if shown == "refused" {
+        expect(read(text).hasPrefix("error: "), "is read as \(read(text))")
+        expect((try? TomlDocument.parse(text)) == none)
+    } else {
+        expect(read(text) == shown)
+    }
+}
+
+// The same of the text after 'a = '.
+fn isValue(_ text: String, _ shown: String) {
+    reads("a = " + text, shown == "refused" ? shown : "{a:" + shown + "}")
+}
+
+let basicQuotes = "\"\"\""
+let literalQuotes = "'''"
+
+// ---- Comments, keys ----------------------------------------------------------
+
+@test(arguments: [
+    ("", "{}"),
+    ("\n \t\r\n# only\n#\n\t# tab\there", "{}"),
+    ("a = 1 # after\n# b = 2\nc = \"# not one\"#x", "{a:i1,c:s\"# not one\"}"),
+    ("\u{feff}a = 1", "{a:i1}"),
+    ("# \u{e9}\u{1f600}\na=1", "{a:i1}"),
+    ("# a\u{0}b", "refused"), ("# a\u{1}", "refused"), ("# a\u{1f}", "refused"), ("# a\u{7f}", "refused"),
+    ("# a\u{8}", "refused"), ("a = 1 # \u{c}", "refused"), ("# a\rb", "refused"), ("# a\r", "refused"),
+    ("a = 1\r", "refused"), ("a = 1\rb = 2", "refused"), ("a\u{feff} = 1", "refused"), ("x = 1\n\u{feff}", "refused"),
+])
+fn commentsAndBlankLinesHoldNothing(_ text: String, _ shown: String) {
+    reads(text, shown)
+}
+
+@test(arguments: [
+    ("key = 1\nbare_key = 2\nbare-key = 3\n1234 = 4", "{key:i1,bare_key:i2,bare-key:i3,1234:i4}"),
+    (#""127.0.0.1" = 1"# + "\n" + #""ʎǝʞ" = 2"# + "\n" + #"'quoted "v"' = 3"# + "\n'' = 4", "{127.0.0.1:i1,ʎǝʞ:i2,quoted \"v\":i3,:i4}"),
+    ("a.b = 1\na . c = 2\na.\"d.e\" = 3\n'a'.f.g=4", "{a:{b:i1,c:i2,d.e:i3,f:{g:i4}}}"),
+    ("3.14159 = 'pi'", "{3:{14159:s\"pi\"}}"),
+    ("apple.type = 1\norange.type = 2\napple.skin = 3", "{apple:{type:i1,skin:i3},orange:{type:i2}}"),
+    (#""a\u0062\n" = 1"#, "{ab\n:i1}"),
+    ("true = 1\ninf = 2\n1979-05-27 = 3\n-_- = 4", "{true:i1,inf:i2,1979-05-27:i3,-_-:i4}"),
+    ("= 1", "refused"), ("a", "refused"), ("a =", "refused"), ("a = # c", "refused"), ("a = \n1", "refused"),
+    ("a\n= 1", "refused"), ("a b = 1", "refused"), ("a. = 1", "refused"), (".a = 1", "refused"),
+    ("a..b = 1", "refused"), ("a = 1 b = 2", "refused"), ("a = 1\na = 2", "refused"),
+    ("spelling = 1\n\"spelling\" = 2", "refused"), ("a.b = 1\na.b.c = 2", "refused"), ("a = 1\na.b = 2", "refused"),
+    ("a.b = 1\na = 2", "refused"), ("a.b = 1\na.b = 2", "refused"), ("é = 1", "refused"), ("a! = 1", "refused"),
+    ("a = 1, b = 2", "refused"), ("\"a = 1", "refused"), ("'a = 1", "refused"), ("\"\"\"a\"\"\" = 1", "refused"),
+    ("'''a''' = 1", "refused"), ("\"a\nb\" = 1", "refused"), ("a+b = 1", "refused"), ("[a] = 1", "refused"),
+    ("a = b", "refused"), ("a == 1", "refused"), ("a: 1", "refused"), ("\"a\" \"b\" = 1", "refused"),
+    ("a\"b\" = 1", "refused"), ("a = 1.a", "refused"), ("\"\\x41\" = 1", "refused"),
+])
+fn keysAreBareQuotedOrDotted(_ text: String, _ shown: String) {
+    reads(text, shown)
+}
+
+// ---- Strings -----------------------------------------------------------------
+
+@test(arguments: [
+    (#""\b\t\n\f\r\"\\ \u00e9 \U0001F600 \u0000""#, #"s"\b\t\n\f\r\"\\ é 😀 \u0000""#),
+    ("\"\"", "s\"\""),
+    ("\"tab\there 'x' é\"", "s\"tab\\there 'x' é\""),
+    (#""\uD7FF\uE000\U0010FFFF""#, "s\"\u{D7FF}\u{E000}\u{10FFFF}\""),
+    (#""\a""#, "refused"), (#""\e""#, "refused"), (#""\x41""#, "refused"), (#""\ ""#, "refused"), (#""\u""#, "refused"),
+    (#""\u12""#, "refused"), (#""\u123g""#, "refused"), (#""\U0000004""#, "refused"), (#""\uD800""#, "refused"),
+    (#""\uDFFF""#, "refused"), (#""\U00110000""#, "refused"), (#""\UFFFFFFFF""#, "refused"), (#""\"#, "refused"),
+    (#""\""#, "refused"), ("\"x", "refused"), ("\"x\ny\"", "refused"), ("\"\u{0}\"", "refused"),
+    ("\"\u{1f}\"", "refused"), ("\"\u{7f}\"", "refused"), ("\"\r\"", "refused"), ("\"\u{b}\"", "refused"),
+    ("\"x\" y", "refused"), ("\"x\"\"y\"", "refused"), ("\"x\\\ny\"", "refused"), (#""\'""#, "refused"),
+    (#""\/""#, "refused"), (#""\N""#, "refused"),
+])
+fn basicStringsHaveEscapes(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: [
+    (#"'C:\Users\n "x"	'"#, #"s"C:\\Users\\n \"x\"\t""#),
+    ("''", "s\"\""),
+    ("'x", "refused"), ("'x\ny'", "refused"), ("'it's'", "refused"), ("'\u{0}'", "refused"), ("'\u{7f}'", "refused"),
+    ("'\u{1}'", "refused"), ("'\r'", "refused"), ("'x\ry'", "refused"),
+])
+fn literalStringsHaveNone(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: [
+    (basicQuotes + "\nRoses\nViolets" + basicQuotes, "s\"Roses\\nViolets\""),
+    (basicQuotes + "\r\nRoses\r\nViolets" + basicQuotes, "s\"Roses\\nViolets\""),
+    (basicQuotes + "\n\nx" + basicQuotes, "s\"\\nx\""),
+    (basicQuotes + basicQuotes, "s\"\""),
+    (basicQuotes + "\n" + basicQuotes, "s\"\""),
+    (basicQuotes + "\nThe quick \\\n\n\n  fox \\\n    jumps.\\\n   " + basicQuotes, "s\"The quick fox jumps.\""),
+    (basicQuotes + "a \\  \t\r\n \t b" + basicQuotes, "s\"a b\""),
+    (basicQuotes + "two: \"\"." + basicQuotes, "s\"two: \\\"\\\".\""),
+    (basicQuotes + "\"" + basicQuotes, "s\"\\\"\""),
+    (basicQuotes + "\"\"x\"\"" + basicQuotes, "s\"\\\"\\\"x\\\"\\\"\""),
+    (basicQuotes + "a\\\"\"\"\\\"b" + basicQuotes, "s\"a\\\"\\\"\\\"\\\"b\""),
+    (basicQuotes + "\\u00e9\\t" + "\t" + basicQuotes, "s\"é\\t\\t\""),
+    (basicQuotes, "refused"), (basicQuotes + "x", "refused"), (basicQuotes + "x\"\"", "refused"),
+    (basicQuotes + "x" + basicQuotes + basicQuotes, "refused"), (basicQuotes + "\u{0}" + basicQuotes, "refused"),
+    (basicQuotes + "\u{7f}" + basicQuotes, "refused"), (basicQuotes + "x\ry" + basicQuotes, "refused"),
+    (basicQuotes + "\\q" + basicQuotes, "refused"), (basicQuotes + "\\ x" + basicQuotes, "refused"),
+    (basicQuotes + "a \\ b" + basicQuotes, "refused"), (basicQuotes + "\\", "refused"),
+    (basicQuotes + "\\uD800" + basicQuotes, "refused"), (basicQuotes + "x" + basicQuotes + " y", "refused"),
+    (basicQuotes + "\\\r" + basicQuotes, "refused"), (basicQuotes + basicQuotes + basicQuotes, "refused"),
+])
+fn multiLineBasicStringsTrimAndFold(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: [
+    (literalQuotes + "\nraw \\n stays\n\\\nx" + literalQuotes, #"s"raw \\n stays\n\\\nx""#),
+    (literalQuotes + "it's" + literalQuotes, "s\"it's\""),
+    (literalQuotes + "'x''" + literalQuotes, "s\"'x''\""),
+    (literalQuotes + "\r\n\r\n" + literalQuotes, "s\"\\n\""),
+    (literalQuotes + literalQuotes, "s\"\""),
+    (literalQuotes + "\"\"\"" + literalQuotes, #"s"\"\"\"""#),
+    (literalQuotes, "refused"), (literalQuotes + "x''", "refused"),
+    (literalQuotes + "x" + literalQuotes + literalQuotes, "refused"),
+    (literalQuotes + "\u{0}" + literalQuotes, "refused"), (literalQuotes + "\u{1b}" + literalQuotes, "refused"),
+    (literalQuotes + "x\ry" + literalQuotes, "refused"), (literalQuotes + literalQuotes + literalQuotes, "refused"),
+])
+fn multiLineLiteralStringsTakeEverything(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+// ---- Numbers, Bools ----------------------------------------------------------
+
+@test(arguments: [
+    ("+99", "i99"), ("42", "i42"), ("0", "i0"), ("-17", "i-17"), ("+0", "i0"), ("-0", "i0"), ("1_000", "i1000"), ("5_349_221", "i5349221"), ("53_49_221", "i5349221"),
+    ("1_2_3_4_5", "i12345"), ("0xDEADBEEF", "i3735928559"), ("0xdeadbeef", "i3735928559"), ("0xdead_beef", "i3735928559"), ("0o01234567", "i342391"), ("0o755", "i493"),
+    ("0b11010110", "i214"), ("0b1_0", "i2"), ("0x0", "i0"), ("0x00ff", "i255"), ("9223372036854775807", "i9223372036854775807"),
+    ("-9223372036854775808", "i-9223372036854775808"), ("0x7fffffffffffffff", "i9223372036854775807"), ("0o777777777777777777777", "i9223372036854775807"),
+    ("0b111111111111111111111111111111111111111111111111111111111111111", "i9223372036854775807"),
+    ("01", "refused"), ("+01", "refused"), ("-01", "refused"), ("00", "refused"), ("-00", "refused"),
+    ("0_0", "refused"), ("_1", "refused"), ("1_", "refused"), ("1__0", "refused"), ("+_1", "refused"), ("+", "refused"),
+    ("-", "refused"), ("++1", "refused"), ("--1", "refused"), ("+-1", "refused"), ("1 2", "refused"), ("0x", "refused"),
+    ("0o", "refused"), ("0b", "refused"), ("0x_1", "refused"), ("0x1_", "refused"), ("0x1__2", "refused"),
+    ("0xg", "refused"), ("0o8", "refused"), ("0b2", "refused"), ("0X1", "refused"), ("0O1", "refused"),
+    ("0B1", "refused"), ("+0x1", "refused"), ("-0x1", "refused"), ("+0o1", "refused"), ("-0b1", "refused"),
+    ("1a", "refused"), ("0x1.0", "refused"), ("9223372036854775808", "refused"), ("-9223372036854775809", "refused"),
+    ("0x8000000000000000", "refused"), ("0xffffffffffffffff", "refused"), ("0o1000000000000000000000", "refused"),
+    ("0b1000000000000000000000000000000000000000000000000000000000000000", "refused"), ("1,000", "refused"),
+    ("1'000", "refused"), ("1L", "refused"), ("0xDEADBEEFG", "refused"), ("_", "refused"), ("1_000_", "refused"),
+    ("\u{0661}", "refused"), ("1\u{a0}", "refused"), ("e1", "refused"),
+])
+fn integersAreDecimalHexadecimalOctalOrBinary(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: [
+    ("+1.0", "f1.0"), ("3.1415", "f3.1415"), ("-0.01", "f-0.01"), ("5e+22", "f5e+22"), ("1e06", "f1000000.0"), ("-2E-2", "f-0.02"), ("6.626e-34", "f6.626e-34"),
+    ("224_617.445_991_228", "f224617.445991228"), ("0.0", "f0.0"), ("-0.0", "f-0.0"), ("+0.0", "f0.0"), ("0e0", "f0.0"), ("1e0_0", "f1.0"), ("1_0e1_0", "f100000000000.0"), ("0.1_2", "f0.12"),
+    ("inf", "finf"), ("+inf", "finf"), ("-inf", "f-inf"), ("nan", "fnan"), ("+nan", "fnan"), ("-nan", "fnan"), ("1e400", "finf"), ("3e-400", "f0.0"),
+    (".7", "refused"), ("7.", "refused"), ("3.e+20", "refused"), ("1.", "refused"), ("+.1", "refused"),
+    ("1e", "refused"), ("1e+", "refused"), ("1e1.0", "refused"), ("1e_1", "refused"), ("1e1_", "refused"),
+    ("1_.0", "refused"), ("1._0", "refused"), ("1.0_", "refused"), ("1.0_e1", "refused"), ("1__0.0", "refused"),
+    ("01.0", "refused"), ("-01.0", "refused"), ("00.0", "refused"), ("1.2.3", "refused"), ("Inf", "refused"),
+    ("NaN", "refused"), ("INF", "refused"), ("++inf", "refused"), ("in f", "refused"), ("infinity", "refused"),
+    ("nan1", "refused"), ("1e1e1", "refused"), ("0x1p3", "refused"), ("1.0f", "refused"), ("1.e1", "refused"),
+    ("1.0e", "refused"), ("_1.0", "refused"), ("+ 1.0", "refused"), ("1,5", "refused"), ("inf_", "refused"),
+    ("0_1.0", "refused"), ("e", "refused"), ("1e 1", "refused"),
+])
+fn floatsHaveFractionsAndExponents(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+// A '-' in an exponent may be where a date has its first, as in 7.3e-09:
+// what has no four digits before it is a float (the fuzzer's
+// regression-2100af10).
+@test(arguments: [
+    ("7.3e-09", "f7.3e-09"), ("7.3E-09", "f7.3e-09"), ("12.5e-3", "f0.0125"), ("1.5e-7", "f1.5e-07"), ("0.0e-0", "f0.0"),
+    ("12:3", "refused"), ("1.2:00", "refused"), ("123-4", "refused"), ("1234-5", "refused"),
+])
+fn anExponentIsNoDate(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: ["t=32e-9", "t=73E-9", "e=47e-40", "a = [7.9e-36, 2.2e-23]\n[b]\nc = 4.7e-14"])
+fn aSmallFloatIsWrittenAsItReads(_ text: String) throws {
+    let table = try Toml.parse(text)
+    let written = try Toml.write(table)
+    expect(try Toml.write(try Toml.parse(written)) == written)
+}
+
+@test(arguments: [
+    ("true", "true"),
+    ("false", "false"),
+    ("True", "refused"), ("FALSE", "refused"), ("truer", "refused"), ("fals", "refused"), ("t", "refused"),
+    ("true false", "refused"), ("true_", "refused"), ("1true", "refused"), ("yes", "refused"), ("null", "refused"),
+    ("\"a\"true", "refused"),
+])
+fn boolsAreLowerCase(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+// ---- Dates and times ---------------------------------------------------------
+
+@test(arguments: [
+    ("1979-05-27T07:32:00Z", "dt1979-05-27T07:32:00Z"), ("1979-05-27T00:32:00-07:00", "dt1979-05-27T00:32:00-07:00"),
+    ("1979-05-27T00:32:00.999999-07:00", "dt1979-05-27T00:32:00.999999-07:00"), ("1979-05-27 07:32:00Z", "dt1979-05-27T07:32:00Z"),
+    ("1979-05-27t07:32:00z", "dt1979-05-27T07:32:00Z"), ("1979-05-27T07:32:00+23:59", "dt1979-05-27T07:32:00+23:59"), ("1979-05-27T07:32:00+00:00", "dt1979-05-27T07:32:00Z"),
+    ("1979-05-27T07:32:00", "ldt1979-05-27T07:32:00"), ("1979-05-27T00:32:00.5", "ldt1979-05-27T00:32:00.5"), ("1979-05-27 07:32:00 # c", "ldt1979-05-27T07:32:00"),
+    ("1979-05-27", "ld1979-05-27"), ("2000-02-29", "ld2000-02-29"), ("0000-01-01", "ld0000-01-01"), ("9999-12-31", "ld9999-12-31"), ("1979-05-27 # c", "ld1979-05-27"), ("1979-05-27 ", "ld1979-05-27"),
+    ("07:32:00", "lt07:32:00"), ("00:32:00.999999", "lt00:32:00.999999"), ("23:59:59.1234567899", "lt23:59:59.123456789"), ("23:59:60", "lt23:59:59"),
+    ("1979-13-01", "refused"), ("1979-00-01", "refused"), ("1979-01-32", "refused"), ("1979-01-00", "refused"),
+    ("1979-02-29", "refused"), ("1900-02-29", "refused"), ("1979-04-31", "refused"), ("79-05-27", "refused"),
+    ("1979-5-27", "refused"), ("1979-05-7", "refused"), ("1979-05-27T", "refused"), ("1979-05-27T07", "refused"),
+    ("1979-05-27T07:32", "refused"), ("1979-05-27T07:32Z", "refused"), ("1979-05-27T24:00:00", "refused"),
+    ("1979-05-27T07:60:00", "refused"), ("1979-05-27T07:32:61", "refused"), ("1979-05-27T07:32:00.", "refused"),
+    ("1979-05-27T07:32:00.Z", "refused"), ("1979-05-27T7:32:00", "refused"), ("1979-05-27T07:32:00+24:00", "refused"),
+    ("1979-05-27T07:32:00+07:60", "refused"), ("1979-05-27T07:32:00+07", "refused"),
+    ("1979-05-27T07:32:00+0700", "refused"), ("1979-05-27T07:32:00Zz", "refused"), ("1979-05-27T07:32:00z1", "refused"),
+    ("1979-05-27TT07:32:00", "refused"), ("1979-05-27  07:32:00", "refused"), ("1979-05-27x07:32:00", "refused"),
+    ("07:32", "refused"), ("7:32:00", "refused"), ("07:32:0", "refused"), ("24:00:00", "refused"),
+    ("07:60:00", "refused"), ("07:32:61", "refused"), ("07:32:00Z", "refused"), ("07:32:00.", "refused"),
+    ("07:32:00.1.2", "refused"), ("07:32:00+01:00", "refused"), ("07-32-00", "refused"), ("1979/05/27", "refused"),
+    ("10000-01-01", "refused"), ("-1979-05-27", "refused"), ("1979-05-27-", "refused"),
+    ("1979-05-27T07:32:00-7:00", "refused"), ("1987-07-05 17:45:00\tZ", "refused"), ("12:34:5a", "refused"),
+    ("1a:00:00", "refused"), ("2021-1-1", "refused"), ("198a-01-01", "refused"),
+])
+fn datesAndTimesAreRfc3339s(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+// ---- Arrays, inline tables ---------------------------------------------------
+
+@test(arguments: [
+    ("[]", "[]"),
+    ("[ ]", "[]"),
+    ("[ 1, 2, 3 ]", "[i1,i2,i3]"),
+    ("[1,2,]", "[i1,i2]"),
+    ("[[1, 2], ['a', \"b\"], [], 1.5, true, {x = 1}, 1979-05-27]", "[[i1,i2],[s\"a\",s\"b\"],[],f1.5,true,{x:i1},ld1979-05-27]"),
+    ("[ # c\n  1 # d\n # e\n , # f\n  2,\r\n# g ]\n]", "[i1,i2]"),
+    ("[\n]", "[]"),
+    ("[\"\"\"\nx\"\"\", '''y''']", "[s\"x\",s\"y\"]"),
+    ("[", "refused"), ("]", "refused"), ("[1", "refused"), ("[1,", "refused"), ("[,]", "refused"),
+    ("[1,,2]", "refused"), ("[,1]", "refused"), ("[1 2]", "refused"), ("[1\n2]", "refused"), ("[1]]", "refused"),
+    ("[1] 2", "refused"), ("[a]", "refused"), ("[b = 1]", "refused"), ("[1 # c]", "refused"), ("[1;2]", "refused"),
+    ("[1,,]", "refused"), ("[{]", "refused"), ("[\"x]", "refused"),
+])
+fn arraysHoldAnyValuesOverAnyLines(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+@test(arguments: [
+    ("{}", "{}"),
+    ("{ }", "{}"),
+    ("{ first = \"T\", last='P' }", "{first:s\"T\",last:s\"P\"}"),
+    ("{x=1,y={z=[1,\n2]}}", "{x:i1,y:{z:[i1,i2]}}"),
+    ("{ type.name = 'pug', type.age = 2, \"q k\" = 1 }", "{type:{name:s\"pug\",age:i2},q k:i1}"),
+    ("{ a.b.c = 1, a.b.d = 2, a.e = 3 }", "{a:{b:{c:i1,d:i2},e:i3}}"),
+    ("{ x = \"\"\"\na\nb\"\"\" }", "{x:s\"a\\nb\"}"),
+    ("{", "refused"), ("}", "refused"), ("{x = 1", "refused"), ("{x = 1,}", "refused"), ("{,}", "refused"),
+    ("{x = 1,,y = 2}", "refused"), ("{x = 1 y = 2}", "refused"), ("{x}", "refused"), ("{x = }", "refused"),
+    ("{1}", "refused"), ("{x = 1, x = 2}", "refused"), ("{x = 1, x.y = 2}", "refused"), ("{x.y = 1, x = 2}", "refused"),
+    ("{x.y = 1, x.y = 2}", "refused"), ("{x = {y = 1}, x.z = 2}", "refused"), ("{x = [1], x.y = 2}", "refused"),
+    ("{x = 1} 2", "refused"), ("{x = 1]}", "refused"), ("{\"x\"}", "refused"), ("{\n}", "refused"),
+    ("{x = 1\n}", "refused"), ("{x = 1,\ny = 2}", "refused"), ("{ # c\n}", "refused"), ("{x = 1 # c\n}", "refused"),
+])
+fn inlineTablesAreOnOneLineAndClosed(_ text: String, _ shown: String) {
+    isValue(text, shown)
+}
+
+// ---- Tables ------------------------------------------------------------------
+
+@test(arguments: [
+    ("[table]\nk = 1\n[ d . \"e.f\" . 'g' ] # c\nk = 2\n[empty]", "{table:{k:i1},d:{e.f:{g:{k:i2}}},empty:{}}"),
+    ("[x.y.z.w]\na = 1\n[x]\nb = 2\n[x.y]\nc = 3", "{x:{y:{z:{w:{a:i1}},c:i3},b:i2}}"),
+    ("top = 1\n[fruit]\napple.color = 'r'\napple.taste.sweet = true\n[fruit.apple.texture]\nsmooth = true", "{top:i1,fruit:{apple:{color:s\"r\",taste:{sweet:true},texture:{smooth:true}}}}"),
+    ("[fruit.apple]\n[animal]\n[fruit.orange]", "{fruit:{apple:{},orange:{}},animal:{}}"),
+    ("[a.b.c]\nz = 9\n[a]\nb.x = 1", "{a:{b:{c:{z:i9},x:i1}}}"),
+    ("a.b = 1\n[a.c]\nd = 2", "{a:{b:i1,c:{d:i2}}}"),
+    ("['']\n['a'.''.b]", "{:{},a:{:{b:{}}}}"),
+    ("[fruit]\napple = 1\n[fruit]\norange = 2", "refused"), ("[a]\n[a]", "refused"),
+    ("[fruit]\napple = 1\n[fruit.apple]", "refused"), ("a = 1\n[a]", "refused"), ("a = 1\n[a.b]", "refused"),
+    ("[]", "refused"), ("[a", "refused"), ("[a]]", "refused"), ("[a.]", "refused"), ("[.a]", "refused"),
+    ("[a..b]", "refused"), ("[ ]", "refused"), ("[a] b = 1", "refused"), ("[a]b", "refused"), ("[a b]", "refused"),
+    ("[a\n]", "refused"), ("[\na]", "refused"), ("[a # c\n]", "refused"), ("[a = 1]", "refused"), ("[\"a]", "refused"),
+    ("[[a]", "refused"), ("a.b = 1\n[a]", "refused"), ("a.b.c = 1\n[a.b]", "refused"),
+    ("[fruit]\napple.color = 1\n[fruit.apple]", "refused"),
+    ("[fruit]\napple.taste.sweet = 1\n[fruit.apple.taste]", "refused"), ("[a.b.c]\nz = 9\n[a]\nb.c.t = 1", "refused"),
+    ("[a.b.c.d]\nz = 9\n[a]\nb.c.d.k.t = 1", "refused"), ("[a.b]\n[a]\nb.x = 1", "refused"),
+    ("[a.b.c]\nz = 9\n[a]\nb.x = 1\n[a.b]", "refused"), ("[a]\nb = 1\n[a.b.c]", "refused"),
+    ("[\"a\"]\n['a']", "refused"), ("[a]\n\"b\" = 1\nb = 2", "refused"), ("a = 1\n[b]\n[a]", "refused"),
+    ("[a.b]\n[a.b]", "refused"), ("[a]x=1", "refused"), ("\"a\"]", "refused"), ("]a[", "refused"),
+    ("[a.\"b]", "refused"),
+    // An inline table is closed once written.
+    ("a = {x = 1}\na.y = 2", "refused"), ("a = {x = {}}\na.x.y = 2", "refused"), ("a = {}\n[a]", "refused"),
+    ("a = {}\n[a.b]", "refused"), ("a = {}\n[[a]]", "refused"), ("a = {b = {}}\n[a.b]", "refused"),
+    ("a = {b = {}}\n[a.b.c]", "refused"), ("[a]\nb = {}\n[a.b]", "refused"), ("[a]\nb = {}\n[a.b.c]", "refused"),
+    ("a.b = {}\na.b.c = 1", "refused"), ("a = [{b = 1}]\n[a.c]", "refused"), ("a = [{b = 1}]\n[[a]]", "refused"),
+    ("a = [{}]\n[a]", "refused"),
+])
+fn headersMakeTables(_ text: String, _ shown: String) {
+    reads(text, shown)
+}
+
+@test(arguments: [
+    ("[[p]]\nn = 1\n[[p]] # empty\n[[p]]\nn = 2", "{p:[{n:i1},{},{n:i2}]}"),
+    ("[[f]]\nn = 'a'\n[f.p]\nc = 1\n[[f.v]]\nn = 'x'\n[[f.v]]\nn = 'y'\n[[f]]\nn = 'b'\n[[f.v]]\nn = 'z'", "{f:[{n:s\"a\",p:{c:i1},v:[{n:s\"x\"},{n:s\"y\"}]},{n:s\"b\",v:[{n:s\"z\"}]}]}"),
+    ("[[a.b]]\nx = 1\n[a]\ny = 2\n[[a.b]]", "{a:{b:[{x:i1},{}],y:i2}}"),
+    ("[[ a . 'b' ]]\n[a.b.c]\n[[a.b]]\n[a.b.c]", "{a:{b:[{c:{}},{c:{}}]}}"),
+    ("[fruit.physical]\n[[fruit]]", "refused"), ("fruits = []\n[[fruits]]", "refused"),
+    ("[[f]]\nn = 1\n[[f.v]]\nn = 2\n[f.v]", "refused"), ("[[f]]\n[f.p]\n[[f.p]]", "refused"), ("[[a]]\n[a]", "refused"),
+    ("[a]\n[[a]]", "refused"), ("a = 1\n[[a]]", "refused"), ("[[a]", "refused"), ("[[a]]]", "refused"),
+    ("[ [a]]", "refused"), ("[[a] ]", "refused"), ("[[]]", "refused"), ("[[ ]]", "refused"), ("[[a.]]", "refused"),
+    ("[[a]] b = 1", "refused"), ("[[a.b]]\n[a]\nb.y = 2", "refused"), ("a = [1]\n[[a]]", "refused"),
+    ("a = [{}]\n[[a.b]]", "refused"), ("[[a]]\nb = 1\n[a.b]", "refused"), ("[[a]]\nb = 1\n[[a.b]]", "refused"),
+    ("[[a.b]]\n[a.b]", "refused"), ("a.b = 1\n[[a]]", "refused"), ("[[a]]\n[a.b]\n[a.b]", "refused"),
+    ("[a.b]\n[[a]]", "refused"),
+])
+fn doubleHeadersMakeArraysOfTables(_ text: String, _ shown: String) {
+    reads(text, shown)
+}
+
+// ---- Errors, bounds ----------------------------------------------------------
+
+@test(arguments: [
+    ("é = 1", "line 1, column 1: expected a key, found 'é'"),
+    ("a = 1\n\n  b = é", "line 3, column 7: expected a value, found 'é'"),
+    ("\"é\" = 1 x", "line 1, column 9: expected the end of the line, found 'x'"),
+    ("[t]\n[t]", "line 2, column 2: the table 't' is defined twice"),
+    ("a = \"open", "line 1, column 5: the string is not closed on its line"),
+    ("a = hello", "line 1, column 5: 'hello' is not a value: a string needs quotes"),
+    ("a = [1, 2", "line 1, column 5: the array is not closed with ']'"),
+    ("a = [1 2]", "line 1, column 8: expected ',' or ']' in the array, found '2'"),
+    ("a = { b = 1,\n c = 2 }", "line 1, column 13: an inline table is written on one line"),
+    ("a = { b = 1, }", "line 1, column 14: an inline table has no comma after its last value"),
+    ("a = { b = 1 c = 2 }", "line 1, column 13: expected ',' or '}' in the inline table, found 'c'"),
+    ("[a\nb = 1", "line 1, column 3: expected ']' to close the header, found the end of the line"),
+    ("[[a", "line 1, column 4: expected ']]' to close the header, found the end"),
+    ("a", "line 1, column 2: expected '=' after the key, found the end"),
+    ("a\u{1}", "line 1, column 2: expected '=' after the key, found a control character"),
+    ("x = { y = 1 }\n[x.z]", "line 2, column 2: 'x' is an inline table, closed once written"),
+    ("[a.\"b c\"]\n[a]\n\"b c\".d = 1", "line 3, column 1: '\"b c\"' is already a table with a header, so a dotted key cannot add to it"),
+    ("a = 1\n[[a]]", "line 2, column 3: 'a' is already an integer, not an array of tables"),
+    ("a = \"\"\"x", "line 1, column 5: the string is not closed with three quotes"),
+    ("a = 1979-02-30", "line 1, column 5: '1979-02-30' is not a date or a time"),
+    ("a = \"\\u12\"", "line 1, column 6: an escape '\\u' needs 4 hexadecimal digits"),
+    ("a = \"\\uD800\"", "line 1, column 6: the escape is not a Unicode scalar value"),
+    ("a = \"\\q\"", "line 1, column 6: not an escape TOML has"),
+    ("a = 9223372036854775808", "line 1, column 5: '9223372036854775808' does not fit 64 bits"),
+])
+fn errorsSayWhereAndWhy(_ text: String, _ message: String) {
+    assertEqual(read(text), "error: " + message)
+}
+
+fn repeated(_ text: String, _ count: Int) -> String {
+    var bytes: U8[>..] = []
+    for _ in 0..<count {
+        bytes.append(utf8: text)
+    }
+
+    return .fromUtf8Lossy(bytes)
+}
+
+@test
+fn nestingIsBoundedHoweverItIsWritten() {
+    let hostile: String[>..] = [
+        "a = " + repeated("[", 100000), "a = " + repeated("{a=", 100000), repeated("a.", 100000) + "a = 1", "[" + repeated("a.", 100000) + "a]", "[[" + repeated("a.", 100000) + "a]]",
+        // Little by little: each header and dotted key deeper in the last.
+        "[" + repeated("a.", 100) + "a]\n" + repeated("b.", 100) + "c = 1", "[" + repeated("a.", 100) + "a]\nb = " + repeated("[", 100) + repeated("]", 100),
+        "a = {" + repeated("b.", 100) + "b = {" + repeated("b.", 100) + "b = 1}}",
+    ]
+    for text in hostile {
+        expect(read(text).contains("nested more than 128 deep"), "\(text.slice(from: 0, to: 10))…")
+    }
+
+    var arrays = ""
+    var path = "a"
+    for _ in 0..<100 {
+        arrays = arrays + "[[" + path + "]]\n"
+        path = path + ".a"
+    }
+
+    // Each [[a.a…]] is two deeper: an array, and a table in it.
+    expect(read(arrays).contains("nested more than 128 deep"))
+    expect(!read("a = " + repeated("[", 128) + repeated("]", 128)).hasPrefix("error: "))
+    expect(read("a = " + repeated("[", 129) + repeated("]", 129)).hasPrefix("error: "))
+    expect((try? Toml.parse("a.b.c = 1", maximumDepth: 2)) == none)
+    expect((try? Toml.parse("a.b.c = 1", maximumDepth: 3)) != none)
+}
+
+@test
+fn manyKeysAreNotQuadratic() throws {
+    var text: U8[>..] = []
+    for i in 0..<20000 {
+        text.append(utf8: "key\(i) = \(i)\n")
+    }
+
+    let table = try Toml.parse(.fromUtf8Lossy(text))
+    assertEqual(table.count, 20000)
+    expect(table["key19999"]! == .Integer(value: 19999))
+}
+
+@test
+fn anyTextIsReadOrRefused() throws {
+    let pieces: String[>..] = ["a", "b", ".", "=", " ", "\n", "[", "]", "[[", "]]", "{", "}", ",", "\"", "'", "\"\"\"", "'''", "#", "1", "0x", "_", "-", "+", "e", "inf", "true", "1979-05-27", "T07:32:00", "Z", "\\", "\\u00e9", "é", "\r\n", "\t", "a = 1\n", "[a]\n", "[[a]]\n", "a.b = 2\n"]
+    var valid = 0
+    let texts = Gen((choices) => {
+        var text = ""
+        for _ in 0...choices.below(13) {
+            text = text + choices.element(of: pieces)
+        }
+
+        return text
+    })
+
+    forAll(texts, cases: 6000) { text in
+        if let table = try? Toml.parse(text) {
+            valid += 1
+            // What is written is read as the same.
+            let again = try Toml.parse(try Toml.write(table))
+            expect(show(.Table(table: again)).count == show(.Table(table: table)).count)
+            expect((try TomlDocument.parse(text)).text() == text)
+        }
+    }
+
+    expect(valid > 100)
+}
+
+// ---- Tables as values, writing -----------------------------------------------
+
+@test
+fn aTableKeepsItsOrder() {
+    var table = TomlTable()
+    expect(table.isEmpty && table["a"] == none)
+    table["b"] = .Integer(value: 1)
+    table["a"] = .Bool(value: true)
+    table["b"] = .Integer(value: 2)
+    table["c"] = .Text(value: "x")
+    table["missing"] = none
+    assertEqual(table.keys, ["b", "a", "c"])
+    table["b"] = none
+    assertEqual(table.keys, ["a", "c"])
+    expect(table["c"]!.text == "x" && table["b"] == none)
+    var other = TomlTable()
+    other["c"] = .Text(value: "x")
+    expect(table != other)
+    other["a"] = .Bool(value: true)
+    expect(table == other)
+    other["a"] = .Bool(value: false)
+    expect(table != other)
+    other["a"] = none
+    other["d"] = .Bool(value: true)
+    expect(table != other)
+    assertEqual(table.debugDescription(), "{ a = true, c = \"x\" }")
+    assertEqual(table.entries[1], TomlEntry { key: "c", value: .Text(value: "x") })
+}
+
+@test
+fn writingPutsValuesBeforeTables() throws {
+    let text = "a = 1\n\n[t]\nx = 1\n\n[t.u]\ny = 2\n\n[only.sub]\nz = [1, { w = 2 }]\n\n[[many]]\nn = 1\n\n[many.sub]\nm = 2\n\n[[many]]\n\n[empty]\n"
+    let table = try Toml.parse(text)
+    assertEqual(try Toml.write(table), text)
+    var shuffled = TomlTable()
+    shuffled["t"] = table["t"]
+    shuffled["a"] = table["a"]
+    assertEqual(try Toml.write(shuffled), "a = 1\n\n[t]\nx = 1\n\n[t.u]\ny = 2\n")
+    assertEqual(try Toml.write(TomlTable()), "")
+    var odd = TomlTable()
+    odd["a b"] = .Text(value: "q\"\\\n\r\t\u{1}\u{7f}é")
+    odd[""] = .Float(value: 1e300)
+    odd["n"] = .Array(items: [.Float(value: 0.0 / 0.0), .Float(value: 1.0 / 0.0), .Float(value: -1.0 / 0.0), .Float(value: 2.0), .Array(items: []), .Table(table: TomlTable())])
+    odd["d"] = try Toml.parse("d = [1979-05-27, 07:32:00.5, 1979-05-27T07:32:00, 1979-05-27T07:32:00.25+01:30]")["d"]
+    let written = try Toml.write(odd)
+    assertEqual(
+        written,
+        "\"a b\" = \"q\\\"\\\\\\n\\r\\t\\u0001\\u007Fé\"\n\"\" = 1e+300\nn = [nan, inf, -inf, 2.0, [], {}]\nd = [1979-05-27, 07:32:00.5, 1979-05-27T07:32:00, 1979-05-27T07:32:00.25+01:30]\n"
+        .replacing("7F", with: "7f")
+    )
+    assertEqual(show(.Table(table: try Toml.parse(written))), show(.Table(table: odd)))
+    let late = TomlValue.LocalDate(value: Date.of(year: 10000, month: 1, day: 1)!)
+    var tables = TomlTable()
+    tables["x"] = .Array(items: [late])
+    expectThrows(saying: "$: TOML has no year 10000") { _ = try Toml.write(tables) }
+}
+
+// ---- Serializable ------------------------------------------------------------
+
+@derive(Serializable, Equatable, Debug)
+union Shape {
+    Circle(radius: F64)
+    Point(Int, Int)
+    Empty
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Meta {
+    var version: U64
+    var rate: F32
+}
+
+@derive(Serializable, Equatable, Debug)
+struct Record {
+    @serialize(flatten)
+    var meta: Meta
+
+    var shapes: Shape[>..]
+    var inner: Meta
+    var name: String
+    var note: String?
+    var when: UtcDateTime
+    var day: TomlValue
+}
+
+fn record() -> Record {
+    return Record {
+        meta: Meta { version: 3, rate: 0.5 },
+        shapes: [.Circle(radius: 0.1), .Circle(radius: 2.0)],
+        inner: Meta { version: 4, rate: 1.5 },
+        name: "r",
+        note: none,
+        when: .fromUnix(1700000000),
+        day: .LocalDate(value: Date.of(year: 2026, month: 11, day: 24)!),
+    }
+}
+
+@test
+fn aDerivedTypeGoesThereAndBack() throws {
+    let text = try Toml.encode(record())
+    assertEqual(
+        text,
+        "version = 3\nrate = 0.5\nname = \"r\"\nwhen = \"2023-11-14T22:13:20Z\"\nday = 2026-11-24\n\n[[shapes]]\n\n[shapes.Circle]\nradius = 0.1\n\n[[shapes]]\n\n[shapes.Circle]\nradius = 2.0\n\n[inner]\nversion = 4\nrate = 1.5\n"
+    )
+    expect(try Toml.decode(Record.self, from: text) == record())
+    // A date and time of TOML's own reads as a UtcDateTime too.
+    expect(try Toml.decode(Record.self, from: text.replacing("\"2023-11-14T22:13:20Z\"", with: "2023-11-14T23:13:20+01:00")) == record())
+    expect(try TomlDocument.parse(text).decode(Record.self) == record())
+    var mixed = record()
+    mixed.shapes = [.Point(1, 2), .Empty]
+    expect(try Toml.encode(mixed).contains("shapes = [{ Point = [1, 2] }, \"Empty\"]"))
+    expect(try Toml.decode(Record.self, from: try Toml.encode(mixed)) == mixed)
+    var counts = Dictionary<String, Int?>()
+    counts["one"] = 1
+    counts["none"] = none
+    assertEqual(try Toml.encode(counts), "one = 1\n")
+}
+
+// What an encoder wrote, or the error it threw.
+fn wrote(_ body: (TomlEncoder) throws(SerializeError) -> Void) -> String {
+    let encoder = TomlEncoder()
+    do {
+        try body(encoder)
+        return try encoder.text()
+    } catch {
+        return error.description()
+    }
+}
+
+@test
+fn theEncoderRefusesWhatTomlHasNot() {
+    let empty: Int?[>..] = [none]
+    assertEqual(wrote({ try $0.encodeInt(1) }), "$: a TOML document is a table")
+    assertEqual(wrote({ try $0.encodeNull() }), "$: TOML has no null")
+    assertEqual(wrote({ try empty.encode(to: $0) }), "$: TOML has no null")
+    assertEqual(wrote({ (encoder) throws(SerializeError) in }), "$: a TOML document is a table")
+    assertEqual(wrote({
+        try $0.beginMap(count: 0);
+        try $0.endMap();
+        try $0.encodeInt(1)
+    }), "$: a TOML document is one table")
+
+    assertEqual(wrote({
+        try $0.beginMap(count: 1);
+        try $0.encodeInt(1)
+    }), "$: a value was written without its key")
+
+    assertEqual(wrote({
+        try $0.beginMap(count: 1);
+        try $0.encodeKey("a");
+        try $0.endMap()
+    }), "$: a key was written without its value")
+
+    assertEqual(wrote({
+        try $0.beginMap(count: 1);
+        try $0.encodeKey("a");
+        try $0.encodeKey("b")
+    }), "$: the key 'b' is not where a key goes")
+
+    assertEqual(wrote({
+        try $0.beginMap(count: 2);
+        try $0.encodeKey("a");
+        try $0.encodeInt(1);
+        try $0.encodeKey("a");
+        try $0.encodeInt(1)
+    }), "$: the key 'a' was written twice")
+
+    assertEqual(wrote({
+        try $0.beginMap(count: 1);
+        try $0.encodeKey("a");
+        try $0.encodeUInt(.max)
+    }), "$: TOML has no integer as large as 18446744073709551615")
+
+    assertEqual(wrote({ try $0.beginMap(count: 1) }), "$: an array or a table was begun and not ended")
+    assertEqual(wrote({ try $0.endMap() }), "$: ended what was not begun")
+    assertEqual(wrote({ try $0.endSequence() }), "$: ended what was not begun")
+    assertEqual(wrote({
+        try $0.flattenNext();
+        try $0.encodeNull()
+    }), "$: only a struct or a map can be flattened")
+
+    assertEqual(wrote({
+        try $0.flattenNext();
+        try $0.encodeInt(1)
+    }), "$: only a struct or a map can be flattened")
+
+    assertEqual(wrote({
+        try $0.flattenNext();
+        try $0.beginSequence(count: 0)
+    }), "$: only a struct or a map can be flattened")
+
+    assertEqual(wrote({ (encoder) throws(SerializeError) in
+        var table = TomlTable()
+        table["x"] = .Integer(value: 1)
+        try encoder.beginMap(count: none)
+        try encoder.flattenNext()
+        try encoder.encodeValue(.Table(table: table))
+        try encoder.encodeKey("y")
+        try encoder.encodeBytes([1, 2])
+        try encoder.endMap()
+    }), "x = 1\ny = \"AQI=\"\n")
+
+    expectThrows(saying: "not TOML: line 1, column 5: expected a value, found the end") { _ = try Toml.decode(Dictionary<String, Int>.self, from: "a = ") }
+    expectThrows(saying: "not TOML: line 1, column 4: ill-formed UTF-8") { _ = try TomlDecoder.parse(bytes: [0x61, 0x3D, 0x22, 0xFF, 0x22]) }
+}
+
+@test
+fn decodersSayWhereAndWhatIsWrong() throws {
+    let root = try TomlDecoder.parse("a = [1, 'x']\n'b c' = {d = -1, e = 'AQI', f = '!'}\ng = 1.5\n[[h]]\ni = true\nj = 2026-11-24")
+    assertEqual(root.path, "$")
+    assertEqual(root.count, 4)
+    expect(root.kind == .Map && !root.isNull && !root.isMissing)
+    assertEqual(root.field("a").element(1).path, "$.a[1]")
+    assertEqual(root.field("h").element(0).field("i").path, "$.h[0].i")
+    expect(root.field("a").element(2).isMissing && root.field("a").element(-1).isMissing && root.element(0).isMissing)
+    expect(root.hasField("a") && !root.hasField("c") && !root.field("a").hasField("a"))
+    expect(!root.excluding(["a"]).hasField("a"))
+    assertEqual(try root.excluding(["a"]).excluding(["g"]).decodeMap().count, 2)
+    expect(try root.field("b c").field("e").decodeBytes() == [1, 2])
+    assertEqual(try root.field("a").element(0).decodeUInt(), 1)
+    assertEqual(try root.field("a").element(0).decodeFloat(), 1.0)
+    expect(try root.field("h").element(0).field("i").decodeBool())
+    var kinds = ""
+    for decoder in [root.field("a"), root.field("g"), root.field("a").element(1), root.field("h").element(0).field("i"), root.field("h").element(0).field("j"), root.field("zz")] {
+        kinds += "\(decoder.kind) "
+    }
+
+    assertEqual(kinds, "Sequence Number String Bool String Missing ")
+    expect(root.casePayload().isMissing && root.field("zz").kindName == "nothing")
+    expectThrows(saying: "$.zz: missing") { _ = try root.field("zz").decodeInt() }
+    expectThrows(saying: "$.zz: missing") { _ = try root.field("zz").decodeValue() }
+    expectThrows(saying: "$: expected an integer, found a table") { _ = try root.decodeInt() }
+    expectThrows(saying: "$.a: expected a string, found an array") { _ = try root.field("a").decodeString() }
+    expectThrows(saying: "$.a[1]: expected a Bool, found a string") { _ = try root.field("a").element(1).decodeBool() }
+    expectThrows(saying: "$.a[0]: expected a base64 string, found an integer") { _ = try root.field("a").element(0).decodeBytes() }
+    expectThrows(saying: "$.a[0]: expected an array, found an integer") { _ = try root.field("a").element(0).decodeSequence() }
+    expectThrows(saying: "$.a[1]: expected a number, found a string") { _ = try root.field("a").element(1).decodeFloat() }
+    expectThrows(saying: "$.a[1]: expected an unsigned integer, found a string") { _ = try root.field("a").element(1).decodeUInt() }
+    expectThrows(saying: "$['b c'].d: -1 does not fit a U64") { _ = try root.field("b c").field("d").decodeUInt() }
+    expectThrows(saying: "$['b c'].f: '!' is not base64") { _ = try root.field("b c").field("f").decodeBytes() }
+    expectThrows(saying: "$.g: expected an integer, found a float") { _ = try root.field("g").decodeInt() }
+    expectThrows(saying: "$.h: expected a table, found an array of tables") { _ = try root.field("h").decodeMap() }
+    expectThrows(saying: "$.a: expected a case's name, or a table of one value, found an array") { _ = try root.field("a").caseName() }
+    expectThrows(saying: "$['b c']: expected a case's name, or a table of one value, found a table") { _ = try root.field("b c").caseName() }
+    expectThrows(saying: "$.a: expected a table (T), found an array") { try root.field("a").beginStruct("T") }
+    expectThrows(saying: "$.zz: missing") { try root.field("zz").beginStruct("T") }
+    expectThrows(saying: "$: no case 'Z'") {
+        throw root.unknownCase("Z")
+    }
+
+    expectThrows(saying: "$.h: expected x, found an array of tables") {
+        throw root.field("h").mismatch("x")
+    }
+
+    expectThrows(saying: "$.h[0].j: expected x, found a date") {
+        throw root.field("h").element(0).field("j").mismatch("x")
+    }
+}
+
+@test
+fn aValueGoesThroughOtherFormats() throws {
+    let table = TomlValue.Table(table: try Toml.parse("a = [1, 2.5, true, 'x']\n[b]\nd = 1979-05-27T07:32:00Z\nt = 07:32:00"))
+    assertEqual(try Json.encode(table), "{\"a\":[1,2.5,true,\"x\"],\"b\":{\"d\":\"1979-05-27T07:32:00Z\",\"t\":\"07:32:00\"}}")
+    let back = try Json.decode(TomlValue.self, from: "{\"a\":[1,2.5,true,\"x\"]}")
+    assertEqual(show(back), "{a:[i1,f2.5,true,s\"x\"]}")
+    assertEqual(show(try Toml.decode(TomlValue.self, from: "a = 1")), "{a:i1}")
+    assertEqual(show(try MessagePack.decode(TomlValue.self, from: [0xC4, 1, 255])), "[i255]")
+    expect((try? Json.decode(TomlValue.self, from: "null")) == none)
+    expect((try? TomlValue.decode(from: try JsonDecoder.parse("{}").field("a"))) == none)
+    let document = try JsonValue.decode(from: try TomlDecoder.parse("a = [1, 'x', 2026-11-24]"))
+    assertEqual(try Json.encode(document), "{\"a\":[1.0,\"x\",\"2026-11-24\"]}")
+    expect(table.table != none && table.items == none && table.text == none && table.kindName == "a table")
+}

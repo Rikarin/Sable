@@ -741,7 +741,7 @@ and `Commands/BindgenCommand.cs` are ported in `compiler/src/Driver/Bindgen`,
 C and Objective-C (`--objc`, `--bind-from`, `--import`, `--dynamic`, `--internal`) and
 C++ (`--cpp`, `--shim`, `--bind`). As the C# does, clang reads the headers
 (`-ast-dump=json`, and a probe unit for what it works out of macros, static
-constants and records' layouts) and the dump is read with Sable.Serialize's
+constants and records' layouts) and the dump is read with Sable.Serialize.Json's
 `JsonValue` (`BindgenJson.sb`; a key written twice is the last's). The C#'s
 regexes of clang's spellings are matched by hand, each as it matches; the
 macro scan and Vulkan's handles use Sable.Text's `Regex`. What the C# keys
@@ -2375,13 +2375,13 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | A hash of the version and the executable's bytes (`CompilerIdentity`), worked out once per executable and kept under `$SABLE_HOME/cache/compiler-identity/` by its path, size and time (was gap 2) |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
 | `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
-| `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize `Json` with `@derive(Serializable)` |
+| `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize.Json `Json` with `@derive(Serializable)` |
 
 ### Text
 
 | .NET | Where | For | Sable |
 |---|---|---|---|
-| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder`; the port's bindgen reads clang's AST with `JsonValue` |
+| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize.Json `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder`; the port's bindgen reads clang's AST with `JsonValue` |
 | Regex: 70 `[GeneratedRegex]`, ~18 run-time | 32 files: Driver 17, CodeGen 9 | scanning IR text, clang remarks, C macros in bindgen, TOML, globs | Sable.Text `Regex` (lookaround with `.Backtracking`); compiled at build time is a small gap (6) |
 | `XmlWriter`; `XDocument` (the syntax generator) | `Driver/TestReport.cs`, `Driver/CoberturaReport.cs`; `tools/Sable.Syntax.Generator` | JUnit and Cobertura reports; reading `Syntax.xml` | Sable.Serialize.Xml `XmlWriter`, `XmlDocument` |
 | `StringBuilder` | 74 files | IR, C, messages | Sable.Text `TextBuilder`; Sable.Core `StringWriter` |

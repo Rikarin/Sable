@@ -1572,13 +1572,18 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
-                    LocalDateTime, Decimal and JsonValue;
+                    LocalDateTime and Decimal;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
                     sequences, maps, structs, union cases) that any format
-                    can conform to. JSON (RFC 8259; JSONTestSuite passes
-                    whole): JsonReader, a token at a time with no tree, over
+                    can conform to; Describer, NamingPolicy, SerializeError
+                    and the text formats' Position. Each format is a module
+                    of its own, below. A type asks
+                    `encoder as? CborEncoder` for what one format alone has.
+                    Not yet: the zero-copy @inline_layout path
+Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
+                    JsonReader, a token at a time with no tree, over
                     text, bytes, a Reader, or an AsyncReader's bytes as they
                     come (JsonReader.streaming: it stops anywhere in a token
                     and goes on), comments, trailing commas, depth, a key
@@ -1586,13 +1591,15 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     strings and white space scanned 16 bytes a step; and
                     JsonWriter, compact or indented, flushed to a Writer, an
                     AsyncWriter or a ByteBuffer, its structure checked in a
-                    debug build. On them JsonValue's parser and printer,
-                    JsonEncoder, and JsonDecoder over a one-pass index of
+                    debug build. On them JsonValue (Serializable itself), its
+                    parser and printer, JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
-                    Json.encode/decode. TOML 1.0: Toml, TomlValue,
-                    TomlEncoder and TomlDecoder, and TomlDocument, which
-                    edits a text and keeps its comments and layout.
-                    CSV (RFC 4180, and CsvDialect's delimiter, quote,
+                    Json.encode/decode, JsonLines, JsonPath (RFC 9535),
+                    JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
+Sable.Serialize.Toml TOML 1.0: Toml, TomlValue, TomlEncoder and
+                    TomlDecoder, and TomlDocument, which
+                    edits a text and keeps its comments and layout
+Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     escape, header, trimming, comments, flexible records):
                     CsvReader a record at a time over text, bytes, or bytes
                     as they come (a Reader, an AsyncReader), its delimiters
@@ -1600,14 +1607,15 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     Strings only when asked; CsvWriter; CsvEncoder and
                     CsvDecoder for records of structs under a header, of
                     maps and of sequences; Csv.parse/write/encode/decode
-                    (csv-spectrum passes whole).
-                    MessagePack: extensions and timestamps. CBOR (RFC 8949):
-                    tags, indefinite lengths, CborConformance (strict, the
-                    deterministic encoding, length-first), and CborReader a
-                    token at a time. Each bounds depth and checks
-                    a declared length before making anything of it. A type
-                    asks `encoder as? CborEncoder` for what one format alone
-                    has. Bit streams, for a game's state: BitWriter and
+                    (csv-spectrum passes whole)
+Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
+                    depth bounded, and a declared length checked before
+                    anything is made of it
+Sable.Serialize.Cbor CBOR (RFC 8949): tags, indefinite lengths,
+                    CborConformance (strict, the deterministic encoding,
+                    length-first), and CborReader a token at a time; depth
+                    and lengths held as MessagePack's
+Sable.Serialize.BitPacking Bit streams, for a game's state: BitWriter and
                     BitReader (bits low first into bytes, the same on every
                     platform; LEB128 integers as ByteBuffer's; a length held
                     to a maximum and to what is left), and BitPackable, a
@@ -1617,8 +1625,7 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     (Unit: the diamond, the octahedron, the smallest three)
                     and rotations' (SmallestThree), each also against a
                     baseline, a bit for what did not change; with
-                    @derive(BitPackable) and a field's @bits (§6.5).
-                    Not yet: the zero-copy @inline_layout path
+                    @derive(BitPackable) and a field's @bits (§6.5)
 Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     errors by line and column) and YamlEmitter, YamlNode
                     (the core schema; aliases within an expansion budget;
@@ -1963,9 +1970,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     task-local; sensitive fields and a Redactor; a
                     LogSampler), LogSink (ConsoleSink with Simple- or
                     SystemdLogFormatter, InMemoryLogSink, BufferingSink;
-                    Sable.IO's FileLogSink, rolled by size; Sable.Serialize's
-                    JsonLogFormatter; Sable.Hosting's JournalLogSink, systemd's
-                    journal by its native protocol; OtlpExporter, below),
+                    Sable.IO's FileLogSink, rolled by size;
+                    Sable.Serialize.Json's JsonLogFormatter; Sable.Hosting's
+                    JournalLogSink, systemd's journal by its native
+                    protocol; OtlpExporter, below),
                     LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
@@ -4634,7 +4642,7 @@ known only as `any Request`.
   its own.
 - **`HybridCache`** reads memory, then the distributed cache, then makes,
   once for all who ask; values are `Serializable` and go to the distributed
-  cache as CBOR (`Cbor`, Sable.Serialize), after their tags and the tags'
+  cache as CBOR (Sable.Serialize.Cbor), after their tags and the tags'
   generations. `removeByTag` makes a tag's entries gone at once in memory
   and for whoever reads the distributed cache next.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
@@ -6200,8 +6208,8 @@ reported there, and a program's own rule, an extension's method, is an
 attribute as the library's are. A name that is no rule of a field of that
 type is S3092.
 
-`BitPackable` (Sable.Serialize) is a struct's fields in the order declared,
-each as its type packs itself, or as its `@bits(…)` says: the arguments are
+`BitPackable` (Sable.Serialize.BitPacking) is a struct's fields in the order
+declared, each as its type packs itself, or as its `@bits(…)` says: the arguments are
 a precision of the field's type, bound where they are written, as the first
 of its own `pack` and `unpack`.
 

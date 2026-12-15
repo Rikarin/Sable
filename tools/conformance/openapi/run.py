@@ -7,7 +7,7 @@
 Each document answer.sb makes (of minimal APIs, controllers, every option)
 must be valid against the schema of OpenAPI 3.1 documents ("schema") and
 against the one that also holds each Schema Object to OpenAPI's JSON Schema
-dialect ("schema-base"), validated by Sable.Serialize's JsonSchema with
+dialect ("schema-base"), validated by Sable.Serialize.Json's JsonSchema with
 fetch.py's files as the documents their references name; and a control,
 a document whose path parameter is not required, must not be."""
 

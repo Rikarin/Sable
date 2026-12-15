@@ -1599,10 +1599,11 @@ struct IncrementalBuild {
         started = BuildTimings.start(timings)
         // The program's units' objects, then the libraries' archives, the
         // runtime's last: a linker takes from an archive only the members
-        // what came before it needs. A plugin: its units — the libraries'
-        // first, its own last — and their start, with no runtime: the
-        // program's serves it. A program that loads plugins: its runtime's
-        // symbols, for them.
+        // what came before it needs; one that optimises across units takes
+        // them in another order (linkInputs). A plugin: its units — the
+        // libraries' first, its own last — and their start, with no runtime:
+        // the program's serves it. A program that loads plugins: its
+        // runtime's symbols, for them.
         if let manifest = settings.pluginManifest {
             // A patch has its own units alone: the program has the rest.
             var names: String[>..] = settings.hotPatch ? [] : [standard.name]
@@ -1643,11 +1644,7 @@ struct IncrementalBuild {
             return outcome
         }
 
-        var linked: String[>..] = []
-        for unit in units {
-            linked.append(unit.linked)
-        }
-
+        var linked = IncrementalBuild.linkInputs(units, settings)
         if let hostManifest = settings.native.pluginHostManifest {
             let (made, object) = NativeBuild.pluginHostObject(settings.native, hostManifest, cache, objects)
             if !made.succeeded {
@@ -1673,22 +1670,14 @@ struct IncrementalBuild {
         // runtime's, a dynamic one links them as an executable does.
         var link = NativeBuildResult(false, "")
         if let kind = settings.library {
-            var parts: String[>..] = []
+            var parts = IncrementalBuild.linkInputs(units, settings, archives: kind == .Dynamic)
             if kind == .Static {
-                for unit in units {
-                    parts.append(unit.objectPath)
-                }
-
                 if let (_, object) = describers {
                     parts.append(object)
                 }
 
                 parts.append(contentsOf: runtime.objects)
             } else {
-                for unit in units {
-                    parts.append(unit.linked)
-                }
-
                 if let (_, object) = describers {
                     parts.append(object)
                 }
@@ -2522,6 +2511,32 @@ struct IncrementalBuild {
 
     static var describersLine: String => "describers "
     static var describesLine: String => "describes values"
+
+    /// The units' objects in the order the link takes them: the program's,
+    /// then the libraries' archives ('archives'; each library's object
+    /// otherwise, for a link that makes a library of them all).
+    ///
+    /// A link that optimises across the units ('lto') takes every unit's
+    /// object instead, the standard library's first, each package's after
+    /// those of what it depends on, the program's entry last: the reverse
+    /// of 'units'. ThinLTO gives a module the functions it calls in others,
+    /// and with them the constants those use, a type's metadata among them,
+    /// of which every unit that uses the type has a copy; it takes each from
+    /// the first module that has one. With the program's units first, a
+    /// unit that called a function of the standard library so imported from
+    /// a unit of the program it called nothing of, and its code was
+    /// generated again whenever that one changed (#927). Where several units
+    /// have a copy of a function, the link keeps the first too: a library's
+    /// own, whatever the program's units have.
+    static fn linkInputs(_ units: BuildUnit[>..], _ settings: BuildSettings, archives: Bool = true) -> String[>..] {
+        if !NativeObjects.bitcode(settings.native).isEmpty {
+            var inputs = units.map { $0.objectPath }
+            inputs.reverse()
+            return inputs
+        }
+
+        return units.map { archives ? $0.linked : $0.objectPath }
+    }
 
     /// The object that registers the units' describers as the program starts
     /// (LlvmEmitter.describersStart), where one of them may write a value out

@@ -2020,7 +2020,7 @@ them (45%), emit 29 s and clang 139 s.
    a later build). Its input is 567 MB of IR, which each of the units
    inflates by specialising again the generics it uses that another unit
    has specialised too (about 14% more IR than one unit, #703's lead; the
-   units are cut at 2 MB of source, compiler/src/Driver/Build/PackageUnits.sb:38).
+   units were cut at 2 MB of source, and are at 1 MB since #927).
    *Idea:* emit each specialisation in one unit, `linkonce_odr`, and
    declare it in the others, so that neither clang nor the link compiles it
    twice; and check how many threads the backend takes (lld-link's

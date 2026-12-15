@@ -343,7 +343,8 @@ Key properties:
   before they reach LLVM.
 - **A SIL verifier runs after every pass in debug builds.** Non-negotiable.
   A debug build of the compiler, and the tests of the SIL whatever the
-  compiler's build (they set `SABLE_VERIFY_PASSES=1`); a release build of it
+  compiler's build (they set `SABLE_VERIFY_PASSES=1`); the compiler's fuzz
+  targets after every pass for one input in sixteen; a release build of it
   verifies once, after the passes, where verifying after each was two thirds
   of an optimised standard library's pass time, and a plain optimised
   program not at all (docs/05 §5.4, "When the SIL is verified").

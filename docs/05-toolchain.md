@@ -3033,6 +3033,7 @@ the program's. Since #923 an optimised build does not run it unless asked:
 | SIL that is to be read (`--emit sil`, `sable dump sil`), at any level | as lowered and after the last pass |
 | what the compiler interprets itself: a manifest, a build script, source generators, the REPL | as lowered, whatever the build's profile; the REPL's after its passes too |
 | anything, by a debug build of the compiler | as lowered and after every pass |
+| what the compiler's own fuzz targets `Main.frontEnd` and `Main.differentialRun` compile, though a fuzzer is a debug build (#934) | as lowered and after the last pass; after every pass for one input in sixteen, chosen by its text, and again for one that fails, to name the pass |
 
 `SABLE_VERIFY_PASSES` asks for more, of any build: `once` verifies as
 lowered and after the last pass, `1` as lowered and after every pass, so

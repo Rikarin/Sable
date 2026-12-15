@@ -801,7 +801,7 @@ extension FunctionLowering {
     /// The binder has checked it is exhaustive, so failing every arm cannot
     /// happen. The subject lives until an arm is chosen.
     fn matchValue(_ matched: BoundMatch) -> SilValue? {
-        guard let subject = expression(matched.subject) else {
+        guard var subject = expression(matched.subject) else {
             return none
         }
 
@@ -856,7 +856,10 @@ extension FunctionLowering {
             _ = hold(subject)
             let taken = takenPayload(arm, matched.subject, subject)
             let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
-            let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesInPieces(arm.patterns[0], subject)
+            let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && takesInPieces(arm.patterns[0], subject)
+            // 'case let f where f.n > 1': the name has the subject while the
+            // 'where' is asked, and gives it back where it does not hold (#991).
+            let returned = pieces ? (arm.patterns[0] as? BoundBindingPattern)?.local : none
             if arm.isDefault {
                 branch(body)
             } else if whole {
@@ -865,8 +868,10 @@ extension FunctionLowering {
                 pattern(arm.patterns[0], unhold(subject), body, nextArm)
             } else if let binding = taken {
                 takePayload(binding, subject, body, nextArm)
+            } else if returned != none {
+                pattern(arm.patterns[0], unhold(subject), body, nextArm)
             } else if pieces {
-                takeInPieces(arm.patterns[0], subject, body, nextArm)
+                takeInPieces(arm.patterns[0], subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
             } else {
                 for i in 0..<arm.patterns.count {
                     let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
@@ -876,9 +881,12 @@ extension FunctionLowering {
             }
 
             current = body
-            if let guardExpression = arm.guardExpression {
+            if let guardExpression = arm.guardExpression, !pieces || returned != none {
                 let guarded = mark(function.addBlock(), decision, index)
-                condition(guardExpression, guarded, nextArm)
+                if returned == none || !movesLent(guardExpression, { $0 === returned }) {
+                    condition(guardExpression, guarded, nextArm)
+                }
+
                 current = guarded
             }
 
@@ -918,6 +926,16 @@ extension FunctionLowering {
             // the next.
             let bound = scopes.removeLast()
             current = nextArm
+            if let local = returned, let guardExpression = arm.guardExpression {
+                locate(guardExpression.syntax)
+                var borrows: SilValue[>..] = []
+                if let at = localAddress(local, guardExpression.syntax, &borrows) {
+                    subject = emit(LoadInst(at, .Take))
+                }
+
+                endAll(borrows)
+            }
+
             if FunctionLowering.bindsBeforeFailing(arm) {
                 scopes.append(bound)
                 runDefers(scopes.count - 1)

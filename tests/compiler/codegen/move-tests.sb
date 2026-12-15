@@ -2626,8 +2626,8 @@ fn main() {
 
 //=== a-noncopy-value-that-cannot-be-taken-says-why
 //@ run: check
-// #972: what is left is refused: a copy of the union, one lent as fewer
-// members than it may hold, and a guard on a binding that would be moved.
+// #972: what is left is refused: a copy of the union, and one lent as fewer
+// members than it may hold.
 module Test
 @noncopy
 struct File {
@@ -2681,13 +2681,6 @@ fn twice() -> Int {
     let p = open(1)
     let q = p!
     return q.n + p!.n
-}
-
-fn guarded(_ p: consuming File) -> Int {
-    return match move p {
-        case let f where f.n > 1 => 1
-        case let f => f.n
-    }
 }
 
 //=== a-moved-values-type-is-named-as-it-is-written
@@ -3381,4 +3374,352 @@ fn main() {
     print(lend(file))
     print(take(Shared()))
     try? fails()
+}
+
+//=== a-closure-that-does-not-escape-uses-a-noncopy-inout-parameter
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #991: the closure has what the caller lent, and the caller has it back
+// when the function ends, however it does.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+enum Oops: Error {
+    Bad
+}
+
+fn run(_ body: () throws(Oops) -> Void) throws(Oops) {
+    try body()
+    try body()
+}
+
+fn read(_ file: inout File) throws(Oops) -> Int {
+    try run({ print(look(file)) })
+    return file.n
+}
+
+fn change(_ file: inout File) throws(Oops) {
+    try run({ file.bump() })
+    file.bump()
+    print(file.n)
+}
+
+fn replace(_ file: inout File) throws(Oops) {
+    try run({ file = File(file.n + 1) })
+}
+
+fn fail(_ file: inout File) throws(Oops) {
+    try run({
+        file.bump()
+        throw Oops.Bad
+    })
+}
+
+fn grow(_ files: inout File[>..], _ pair: inout (File, Int)) throws(Oops) {
+    try run({
+        files.append(File(files.count + 100))
+        pair.1 += pair.0.n
+    })
+}
+
+fn local(_ file: inout File) -> Int {
+    fn twice() -> Int => look(file) * 2
+    return twice() + twice()
+}
+
+@main
+fn main() throws {
+    var file = File(1)
+    print(try read(&file))
+    try change(&file)
+    try replace(&file)
+    do {
+        try fail(&file)
+    } catch {
+        print("caught \(file.n)")
+    }
+    print(local(&file))
+    var files: File[>..] = []
+    var pair = (File(2), 0)
+    try grow(&files, &pair)
+    print("\(files.count) \(pair.1)")
+}
+
+//=== a-chain-goes-on-through-what-a-noncopy-optional-holds
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #991: 'h?.file?.n' lends what is @noncopy at each step.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+@noncopy
+struct Holder {
+    let file: File?
+    let whole: File
+}
+
+@noncopy
+struct Outer {
+    let holder: Holder?
+}
+
+class Shared {
+    let file: File?
+
+    init() {
+        file = File(9)
+    }
+}
+
+fn holder(_ n: Int) -> Holder? {
+    if n == 0 {
+        return none
+    }
+    return Holder(file: n == 1 ? none : File(n), whole: File(n * 10))
+}
+
+fn lent(_ h: Holder?) -> Int => h?.file?.n ?? -1
+fn changed(_ h: inout Holder?) -> Int => h?.file?.n ?? -1
+
+@main
+fn main() {
+    for n in 0...2 {
+        var h = holder(n)
+        print(h?.file?.n ?? -1)
+        print(h?.whole.n ?? -2)
+        print(lent(h) + changed(&h))
+        if let held = h?.file?.n {
+            print("held \(held)")
+        }
+    }
+    print(holder(3)?.file?.n ?? 0)
+    let outer: Outer? = Outer(holder: holder(4))
+    print(outer?.holder?.file?.n ?? 0)
+    let pair: (File?, Int)? = (File(5), 6)
+    print((pair?.0?.n ?? 0) + (pair?.1 ?? 0))
+    let shared: Shared? = Shared()
+    print(shared?.file?.n ?? 0)
+}
+
+//=== a-where-is-asked-of-a-noncopy-value-the-arm-then-takes
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #991: 'match move p { case let f where … }': the value is lent to the
+// 'where', and the arm's only once that holds.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+@noncopy
+union Shape {
+    One(File)
+    Two(File, Int)
+    Nothing
+}
+
+fn whole(_ file: consuming File) -> Int {
+    match move file {
+        case let f where f.n > 2 => {
+            return eat(move f)
+        }
+        case let f where look(f) == 2 => {
+            return f.n * 100
+        }
+        case let f => {
+            return -f.n
+        }
+    }
+}
+
+fn shape(_ k: Int) -> Shape {
+    return k == 0 ? Shape.Nothing : k == 1 ? Shape.One(File(k)) : Shape.Two(File(k), k)
+}
+
+fn either(_ k: Int) -> File | Int {
+    if k == 0 {
+        return 7
+    }
+    return File(k)
+}
+
+@main
+fn main() {
+    for k in 1...3 {
+        print(whole(File(k)))
+    }
+    for k in 0...3 {
+        match shape(k) {
+            case .Two(let f, let n) where f.n + n > 4 => print("big \(eat(move f))")
+            case .Two(let f, let n) where n == 9 => print("nine \(f.n)")
+            case .Two(let f, _) => print("two \(f.n)")
+            case .One(let f) where f.n == 1 => print("one \(f.n)")
+            case _ => print("other")
+        }
+    }
+    for k in 0...2 {
+        match either(k) {
+            case let f as File where f.n > 1 => print("file \(f.n)")
+            case let f as File => print("small \(f.n)")
+            case let i as Int => print(i)
+        }
+    }
+    for k in 0...1 {
+        match (File(k), "s\(k)") {
+            case (let f, let s) where s == "s1" && f.n == 1 => print("one \(s)")
+            case (let f, let s) => print("\(f.n) \(s)")
+        }
+    }
+}
+
+//=== a-noncopy-value-a-where-or-a-closure-is-lent-is-not-moved
+//@ run: check
+//@ view: claims
+// #991: what is still refused, said where it stands.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+fn run(_ body: () -> Void) {
+    body()
+}
+
+fn asked(_ body: () -> Bool) -> Bool => body()
+
+fn moved(_ file: inout File) {
+    run({
+        let f = move file   //! S3058 'file' is captured by a closure
+        print(f.n)
+    })
+}
+
+fn parted(_ pair: consuming (File, Int)) {
+    match move pair {
+        case (let f, let n) where eat(move f) > n => print("big")   //! S3058 'f' is @noncopy and only lent to this 'where'
+        case (let f, _) => print(f.n)
+    }
+}
+
+fn captured(_ pair: consuming (File, Int)) {
+    match move pair {
+        case (let f, let n) where asked({ f.n > n }) => print("big")   //! S3058 so a closure in it cannot capture it
+        case (let f, _) => print(f.n)
+    }
+}
+
+fn eaten(_ file: consuming File) {
+    match move file {
+        case let f where eat(f) > 1 => print("big")   //! S3057 'f' is used after its value was moved out of it
+        case let f => print(f.n)
+    }
+}
+
+fn guarded(_ file: consuming File) {
+    match move file {
+        case let f where eat(move f) > 1 => print("big")   //! S3058 'f' is @noncopy and only lent to this 'where', so it cannot be moved in it
+        case let f => print(f.n)
+    }
+}
+
+@main
+fn main() {
+    var file = File(1)
+    moved(&file)
+    guarded(File(2))
+    eaten(File(3))
+    parted((File(4), 1))
+    captured((File(5), 1))
 }

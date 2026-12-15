@@ -232,7 +232,8 @@ holds it: the field is dead until written again, and so is the whole local,
 while its other fields stay usable and go with it. A `match move e` whose arm
 binds a case's whole payload, with no guard, takes the payload: neither
 copies. One that binds the whole of a `@noncopy` value, `case let f`, has the
-value itself.
+value itself. A `where` on an arm that takes one is asked while the value is
+only lent to its names: they have it once the `where` holds.
 
 ### `consuming`, `inout` and `T&` parameters
 
@@ -257,7 +258,8 @@ Anywhere else `&expr` makes a reference value, root-checked like any other:
 
 A `@noncopy` value an `inout` parameter refers to may be read, called on and
 passed on to what borrows it, and replaced, but not moved out: the caller
-still has it.
+still has it. So may a closure that does not escape, or a local function, use
+it.
 
 ### Exclusivity
 

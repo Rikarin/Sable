@@ -1151,6 +1151,12 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   context already says what `T` is, none are written; the library names a
   type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
   call").
+- An argument says what `T` is by its supertypes too, where its own type does
+  not: for `fn show<T>(_ box: Box<T>)` and `class Ints: Box<Int>`,
+  `show(Ints())` is of `Int`, and a type conforming to `Source<Int>` given for
+  an `any Source<T>` or a `some Source<T>` makes `T` an `Int`. Two
+  conformances that say two types say nothing, and an overload that fits
+  without this is chosen over one that needs it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 

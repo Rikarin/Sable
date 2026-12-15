@@ -72,7 +72,7 @@ already thrown away.
 | 7 | Mandatory inlining (`@inline(always)`, `const fn`) | opt | 2 |
 | 8 | Closure specialisation | opt | 3 |
 | 9 | Generic specialisation (monomorphisation) | opt | 2 |
-| 10 | Devirtualisation (witness tables, `sealed`, `final`) | opt | 4 |
+| 10 | Devirtualisation (witness tables, `final`) | opt | 4 |
 | 11 | **ARC: local retain/release pairing** | opt | 3 |
 | 12 | **ARC: borrow-informed elimination** | opt | 3 |
 | 13 | **ARC: release hoisting / loop motion** | opt | 4 |

@@ -670,7 +670,7 @@ let manifest = Package {
   manifests of a workspace's members never clash, and no package's code can
   see one.
 - The file declares exactly one top-level `let manifest: Package`
-  (`package` is a keyword: the workspace access level). Other
+  (a name that is not the workspace access level's word). Other
   top-level `let`s and functions are allowed and are the point: a list of
   backends mapped to features, a version shared between targets.
 - Everything comes from `Sable.Build`, a library module shipped with the

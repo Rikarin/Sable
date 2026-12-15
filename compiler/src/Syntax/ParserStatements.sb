@@ -112,6 +112,12 @@ extension Parser {
     }
 
     fn parseStatementCore() -> GreenNode {
+        // 'module.name', 'default = 3': a reserved keyword written as a name.
+        if atKeywordBeginningValue() {
+            let expression = parseExpression()
+            return ExpressionStatementSyntax.make(expression: expression, semicolonToken: tryEatToken(.SemicolonToken))
+        }
+
         let kind = currentKind
         match kind {
             // A block on its own is a statement, wherever it starts.
@@ -152,7 +158,7 @@ extension Parser {
             case .ReturnKeyword => {
                 let returnKeyword = eatToken()
                 // 'return ..<n' returns a range open at the start.
-                let value = !returnKeyword.terminatesStatement && (Parser.canStartExpression(currentKind) || Parser.isRangeOperator(currentKind)) ? parseExpression() : none
+                let value = !returnKeyword.terminatesStatement && (Parser.canStartExpression(currentKind) || Parser.isRangeOperator(currentKind) || atKeywordMeantAsValue()) ? parseExpression() : none
                 return ReturnStatementSyntax.make(returnKeyword: returnKeyword, expression: value, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .ThrowKeyword => {
@@ -167,12 +173,12 @@ extension Parser {
             }
             case .BreakKeyword => {
                 let breakKeyword = eatToken()
-                let label = !breakKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                let label = !breakKeyword.terminatesStatement && SyntaxFacts.canName(currentKind) ? eatToken() : none
                 return BreakStatementSyntax.make(breakKeyword: breakKeyword, label: label, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .ContinueKeyword => {
                 let continueKeyword = eatToken()
-                let label = !continueKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                let label = !continueKeyword.terminatesStatement && SyntaxFacts.canName(currentKind) ? eatToken() : none
                 return ContinueStatementSyntax.make(continueKeyword: continueKeyword, label: label, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .FallthroughKeyword => {
@@ -237,7 +243,7 @@ extension Parser {
             return ComptimeStatementSyntax.make(comptimeKeyword: comptimeKeyword, body: parseBlock())
         }
 
-        if kind == .IdentifierToken && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
+        if SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
             let label = eatToken()
             let colon = eatToken(.ColonToken)
             return LabeledStatementSyntax.make(label: label, colonToken: colon, statement: parseStatement())
@@ -259,31 +265,38 @@ extension Parser {
 
     /// The keyword of the declaration a run of modifiers in a body leads to
     /// ('final class', 'unsafe fn', 'public struct', 'weak var'), or none
-    /// where it leads to none. 'open' and 'convenience' are names too, and
-    /// end a statement at a line break as a name does: a run with one that
-    /// ends its line is an expression ('open(path)' above 'class C').
+    /// where it leads to none. A soft modifier is a name too, and ends a
+    /// statement at a line break as a name does: a run with one that ends its
+    /// line is an expression ('open(path)' above 'class C'). But 'final' and
+    /// 'abstract', which a local class may have, lead to one on the next line.
     fn localDeclarationAfterModifiers() -> SableKind? {
         var offset = 0
         var soft = false
+        var broken = false
         while true {
             let kind = peekKind(offset)
-            if !Parser.isModifier(kind) && kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
-                break
+            var length = modifierLength(offset)
+            if length == 0 {
+                if kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
+                    break
+                }
+
+                length = 1
             }
 
-            soft = soft || SyntaxFacts.isSoftKeyword(kind)
-            // 'private(set)', as parseModifiers reads it.
-            if peekKind(offset + 1) == .OpenParenToken && peekKind(offset + 3) == .CloseParenToken {
-                offset += 3
-            }
-
+            let applies = kind == .FinalKeyword || kind == .AbstractKeyword
+            soft = soft || (SyntaxFacts.isSoftKeyword(kind) && !applies)
             // A soft keyword's line break ends the statement (the lexer's
             // mark); once one is in the run, so does any later in it.
-            if soft && peek(offset).terminatesStatement {
-                return none
+            if peek(offset + length - 1).terminatesStatement {
+                if soft {
+                    return none
+                }
+
+                broken = broken || applies
             }
 
-            offset += 1
+            offset += length
         }
 
         if offset == 0 {
@@ -291,6 +304,10 @@ extension Parser {
         }
 
         let declared = peekKind(offset)
+        if broken && (declared == .LetKeyword || declared == .VarKeyword) {
+            return none
+        }
+
         return match declared {
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => declared
             case .AliasKeyword, .TypealiasKeyword, .ConstKeyword, .LetKeyword, .VarKeyword                                                  => declared
@@ -308,6 +325,11 @@ extension Parser {
         var modifiers: GreenNode[>..] = []
         var asyncKeyword: GreenNode? = none
         while !at(declared) && !at(.EndOfFile) {
+            if isSealedClass(0) {
+                modifiers.append(eatSealed())
+                continue
+            }
+
             let kind = currentKind
             if variable && kind == .AsyncKeyword && peekKind(1) == declared {
                 asyncKeyword = eatToken()
@@ -355,6 +377,11 @@ extension Parser {
     /// Whether an expression statement can begin here.
     fn canStartExpressionStatement() -> Bool {
         let kind = currentKind
+        // 'prefix operator -' declares an operator, which no body does.
+        if (kind == .PrefixKeyword || kind == .PostfixKeyword) && peekKind(1) == .OperatorKeyword {
+            return false
+        }
+
         return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
     }
 
@@ -544,7 +571,7 @@ extension Parser {
 
     fn parseRegionStatement() -> GreenNode {
         let regionKeyword = eatToken(.RegionKeyword)
-        let identifier = at(.IdentifierToken) ? eatToken() : none
+        let identifier = SyntaxFacts.canName(currentKind) ? eatToken() : none
         var equals: GreenNode? = none
         var source: GreenNode? = none
         if at(.EqualsToken) {
@@ -610,6 +637,10 @@ extension Parser {
     /// declaration here, and made a statement once the file is known to
     /// hold statements (topLevelBindings).
     fn atTopLevelStatement() -> Bool {
+        if atSoftKeywordAsValue() {
+            return true
+        }
+
         if atModifier() {
             return false
         }
@@ -620,15 +651,72 @@ extension Parser {
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
             case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
             case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .SemicolonToken, .BadToken, .EndOfFile                             => return false
-            case .IdentifierToken => {
-                if peekKind(1) == .ColonToken {
-                    let labelled = peekKind(2)
-                    return labelled == .ForKeyword || labelled == .WhileKeyword || labelled == .RepeatKeyword || labelled == .DoKeyword
-                }
+            case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return atTopLevelLabel()
+            default                                                                                                                         => return true
+        }
+    }
 
-                return true
+    /// Whether the name here and the ':' after it label a loop or a 'do'.
+    fn atTopLevelLabel() -> Bool {
+        let labelled = peekKind(2)
+        return labelled == .ForKeyword || labelled == .WhileKeyword || labelled == .RepeatKeyword || labelled == .DoKeyword
+    }
+
+    /// Whether a soft keyword that may begin a declaration begins a statement
+    /// at the top level of a file, as a name: what follows a name in an
+    /// expression follows it ('lazy = 3', 'final(1)'), or its line ends and
+    /// what is on the next is not what it would lead to.
+    fn atSoftKeywordAsValue() -> Bool {
+        let kind = currentKind
+        if !SyntaxFacts.isSoftKeyword(kind) {
+            return false
+        }
+
+        let next = peekKind(1)
+        let isModifier = Parser.isModifier(kind)
+        if next == .ColonToken {
+            return atTopLevelLabel()
+        }
+
+        if !isModifier && kind != .PrefixKeyword && kind != .PostfixKeyword && kind != .ComptimeKeyword && kind != .AssociatedtypeKeyword {
+            return true
+        }
+
+        if current.terminatesStatement {
+            return match kind {
+                case .PrefixKeyword, .PostfixKeyword => next != .OperatorKeyword
+                case .ComptimeKeyword                => next != .OpenBraceToken
+                case .AssociatedtypeKeyword          => !SyntaxFacts.canName(next)
+                default                              => !modifiersLeadToDeclaration()
             }
-            default => return true
+        }
+
+        return match next {
+            case .OpenParenToken                                                             => !isModifier || modifierLength(0) == 1
+            case .DotToken, .QuestionDotToken, .OpenBracketToken, .QuestionToken, .BangToken => true
+            case .SemicolonToken, .UncheckedKeyword                                          => true
+            default                                                                          => SyntaxFacts.isBinaryOperator(next)
+        }
+    }
+
+    /// Whether a declaration comes after the modifiers here.
+    fn modifiersLeadToDeclaration() -> Bool {
+        var offset = 0
+        while true {
+            let length = modifierLength(offset)
+            if length == 0 {
+                break
+            }
+
+            offset += length
+        }
+
+        return match peekKind(offset) {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => true
+            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword, .UnsafeKeyword          => true
+            case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword                                                          => true
+            case .PrefixKeyword, .PostfixKeyword                                                                                            => peekKind(offset + 1) == .OperatorKeyword
+            default                                                                                                                         => false
         }
     }
 
@@ -761,7 +849,57 @@ extension Parser {
     }
 
     fn atModifier() -> Bool {
-        return Parser.isModifier(currentKind) || isConstFunctionModifier() || isUnsafeFunctionModifier()
+        return modifierLength(0) > 0 || isConstFunctionModifier() || isUnsafeFunctionModifier()
+    }
+
+    /// How many tokens a modifier at an offset is: four with its argument,
+    /// 'private(set)' or 'unowned(safe)', and none where the word is a field's
+    /// name ('lazy: Bool').
+    fn modifierLength(_ offset: Int) -> Int {
+        let kind = peekKind(offset)
+        if !Parser.isModifier(kind) {
+            return isSealedClass(offset) ? 1 : 0
+        }
+
+        let soft = SyntaxFacts.isSoftKeyword(kind)
+        let next = peekKind(offset + 1)
+        if next == .OpenParenToken && peekKind(offset + 3) == .CloseParenToken && (!soft || isModifierArgument(offset + 2)) {
+            return 4
+        }
+
+        return next == .ColonToken && soft ? 0 : 1
+    }
+
+    /// What a modifier takes in parentheses: 'set', 'safe' or 'unsafe'.
+    fn isModifierArgument(_ offset: Int) -> Bool {
+        let token = peek(offset)
+        return token.isKind(.SetKeyword) || token.isKind(.UnsafeKeyword) || (token.isKind(.IdentifierToken) && token.text == "safe")
+    }
+
+    /// Whether a name at an offset is the 'sealed' C# and Kotlin write before
+    /// 'class', on its line with any other modifiers: Sable's word is 'final'.
+    fn isSealedClass(_ offset: Int) -> Bool {
+        let token = peek(offset)
+        if !token.isKind(.IdentifierToken) || token.terminatesStatement || token.text != "sealed" {
+            return false
+        }
+
+        var next = offset + 1
+        while Parser.isModifier(peekKind(next)) && !peek(next).terminatesStatement {
+            next += 1
+        }
+
+        return peekKind(next) == .ClassKeyword
+    }
+
+    /// 'sealed' before a class, reported with the fix that writes 'final',
+    /// and kept among the modifiers as written.
+    fn eatSealed() -> GreenNode {
+        let span = currentSpan
+        var diagnostic = SableDiagnostic.error(.ERR_SealedIsFinal, span, "Sable writes 'sealed' as 'final': a 'final class' has no subclasses")
+        diagnostic.fixes = [DiagnosticFix("Write 'final'", [TextChange(span, "final")])]
+        diagnostics.add(diagnostic)
+        return eatToken()
     }
 
     fn parseModifiers() -> GreenNode {
@@ -771,7 +909,7 @@ extension Parser {
 
         var items: GreenNode[>..] = []
         while atModifier() {
-            items.append(eatToken())
+            items.append(isSealedClass(0) ? eatSealed() : eatToken())
             // 'private(set)' and 'unowned(safe)' carry a parenthesised argument.
             if at(.OpenParenToken) && peekKind(2) == .CloseParenToken {
                 items.append(eatToken())
@@ -801,12 +939,12 @@ extension Parser {
 
     static fn isModifier(_ kind: SableKind) -> Bool {
         return match kind {
-            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                                     => true
-            case .StaticKeyword, .OpenKeyword, .SealedKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
-            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                                               => true
-            case .WeakKeyword, .UnownedKeyword                                                                                                          => true
-            case .AsyncKeyword                                                                                                                          => true
-            default                                                                                                                                     => false
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                     => true
+            case .StaticKeyword, .OpenKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
+            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                               => true
+            case .WeakKeyword, .UnownedKeyword                                                                                          => true
+            case .AsyncKeyword                                                                                                          => true
+            default                                                                                                                     => false
         }
     }
 
@@ -893,6 +1031,11 @@ extension Parser {
 
     /// A declaration whose attributes and modifiers are read.
     fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
+        if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
+            return parseFieldDeclaration(attributes, modifiers, none)
+        }
+
         match currentKind {
             case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
             case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
@@ -962,11 +1105,6 @@ extension Parser {
             case .SubscriptKeyword                                 => return parseSubscriptDeclaration(attributes, modifiers)
             case .OperatorKeyword, .PrefixKeyword, .PostfixKeyword => return parseOperatorDeclaration(attributes, modifiers)
             default                                                => { }
-        }
-
-        // The terse field form inside a type body: 'x: F32'.
-        if at(.IdentifierToken) && peekKind(1) == .ColonToken {
-            return parseFieldDeclaration(attributes, modifiers, none)
         }
 
         if attributes.slotCount > 0 || modifiers.slotCount > 0 {
@@ -1381,7 +1519,7 @@ extension Parser {
     /// A union body holds cases first, then ordinary members.
     fn parseUnionMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if at(.IdentifierToken) || atSoftKeywordCase() || atKeywordCase() {
+        if (at(.IdentifierToken) && !isSealedClass(0)) || atSoftKeywordCase() || atKeywordCase() {
             let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
             var payload: GreenNode? = none
             if at(.OpenParenToken) {
@@ -1409,7 +1547,7 @@ extension Parser {
         return match peekKind(1) {
             case .CommaToken, .EqualsToken, .CloseBraceToken, .SemicolonToken => true
             // 'open(set) var' is a modifier with its argument.
-            case .OpenParenToken => !(peekKind(2) == .SetKeyword && peekKind(3) == .CloseParenToken)
+            case .OpenParenToken => !(isModifierArgument(2) && peekKind(3) == .CloseParenToken)
             default              => peek(0).terminatesStatement
         }
     }
@@ -1457,7 +1595,7 @@ extension Parser {
 
     fn parseEnumMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if !at(.IdentifierToken) && !atSoftKeywordCase() && !atKeywordCase() {
+        if (!at(.IdentifierToken) || isSealedClass(0)) && !atSoftKeywordCase() && !atKeywordCase() {
             return parseMemberDeclaration(attributes)
         }
 
@@ -1631,6 +1769,7 @@ extension Parser {
         let holeStart = tokenTextStart + part.span.start + openCount
 
         let innerParser = Parser.over(inner, options)
+        innerParser.inHole = true
         let expression = innerParser.parseExpression()
 
         // A colon after the expression starts its format spec, '\(x:08x)',
@@ -1658,6 +1797,11 @@ extension Parser {
 
                 var shifted = diagnostic
                 shifted.span = TextSpan(start: diagnostic.span.start + holeStart, length: diagnostic.span.length)
+                shifted.fixes = diagnostic.fixes.map({ fix in
+                    let changes = fix.changes.map({ change in TextChange(TextSpan(start: change.span.start + holeStart, length: change.span.length), change.newText) })
+                    return DiagnosticFix(fix.title, changes)
+                })
+
                 diagnostics.add(shifted)
             }
         }

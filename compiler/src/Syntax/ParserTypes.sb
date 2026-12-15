@@ -538,7 +538,7 @@ extension Parser {
         }
 
         var closures: GreenNode[>..] = []
-        while at(.IdentifierToken) && peekKind(1) == .ColonToken && peekKind(2) == .OpenBraceToken && !noBrace && !atStatementStart {
+        while SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken && peekKind(2) == .OpenBraceToken && !noBrace && !atStatementStart {
             let name = eatToken()
             let colon = eatToken()
             closures.append(LabeledClosureSyntax.make(nameToken: name, colonToken: colon, closure: parseBraceClosure(none, trailing: true)))
@@ -577,10 +577,26 @@ extension Parser {
         return kind == .GetKeyword || kind == .SetKeyword || kind == .WillSetKeyword || kind == .DidSetKeyword
     }
 
+    /// Whether an item of a capture list may start at an offset: 'weak self',
+    /// 'self', 'n', or a soft keyword that is a name there ('[lazy]', '[any =
+    /// x]', where '[any P: Int]' is a type).
+    fn canStartCapture(_ offset: Int) -> Bool {
+        let kind = peekKind(offset)
+        if kind == .WeakKeyword || kind == .UnownedKeyword || kind == .SelfKeyword || kind == .IdentifierToken {
+            return true
+        }
+
+        return SyntaxFacts.isSoftKeyword(kind) && Parser.endsCapturedName(peekKind(offset + 1))
+    }
+
+    /// What follows the name in an item of a capture list.
+    static fn endsCapturedName(_ kind: SableKind) -> Bool {
+        return kind == .CommaToken || kind == .EqualsToken || kind == .CloseBracketToken
+    }
+
     /// Whether a closure's capture list starts here: '[weak self] { ... }'.
     fn looksLikeCaptureList() -> Bool {
-        let first = peekKind(1)
-        if first != .WeakKeyword && first != .UnownedKeyword && first != .SelfKeyword && first != .IdentifierToken {
+        if !canStartCapture(1) {
             return false
         }
 
@@ -598,10 +614,9 @@ extension Parser {
                 // Where a '{' opens a statement's body, the brackets before it
                 // are an array.
                 return match peekKind(offset + 1) {
-                    case .OpenBraceToken  => !noBrace
-                    case .OpenParenToken  => true
-                    case .IdentifierToken => peekKind(offset + 2) == .FatArrowToken
-                    default               => false
+                    case .OpenBraceToken => !noBrace
+                    case .OpenParenToken => true
+                    case let other       => SyntaxFacts.canName(other) && peekKind(offset + 2) == .FatArrowToken
                 }
             } else if kind == .EndOfFile || kind == .OpenBraceToken {
                 return false
@@ -651,7 +666,8 @@ extension Parser {
     }
 
     fn parseCaptureItem() -> GreenNode {
-        let specifier = currentKind == .WeakKeyword || currentKind == .UnownedKeyword ? eatToken() : none
+        // '[weak, b]' and '[weak = x]' capture what is named 'weak'.
+        let specifier = (currentKind == .WeakKeyword || currentKind == .UnownedKeyword) && !Parser.endsCapturedName(peekKind(1)) ? eatToken() : none
         let identifier = at(.SelfKeyword) ? eatToken() : eatIdentifier()
         let equals = tryEatToken(.EqualsToken)
         let value = equals == none ? none : parseExpression()
@@ -750,7 +766,7 @@ extension Parser {
             if let list = misplaced {
                 // A labelled closure after it, 'onFail: { ... }', would be
                 // left out of the parentheses a fix wraps it in.
-                let more = self.at(.IdentifierToken) && self.peekKind(1) == .ColonToken && self.peekKind(2) == .OpenBraceToken
+                let more = SyntaxFacts.canName(self.currentKind) && self.peekKind(1) == .ColonToken && self.peekKind(2) == .OpenBraceToken
                 let closeEnd = more || close.isMissing ? none : self.tokenPosition - close.trailingWidth
                 let place = MisplacedCaptures(list: list, span: listSpan, removed: removed, braceStart: braceStart, hasList: captures != none, trailing: trailing, callee: callee, calleeEnd: calleeEnd, closeEnd: closeEnd)
                 self.reportMisplacedCaptureList(place)
@@ -767,8 +783,7 @@ extension Parser {
             return false
         }
 
-        let first = peekKind(1)
-        if first != .WeakKeyword && first != .UnownedKeyword && first != .SelfKeyword && first != .IdentifierToken {
+        if !canStartCapture(1) {
             return false
         }
 
@@ -1149,11 +1164,18 @@ extension Parser {
         }
     }
 
-    /// The identifiers in an 'ident ('.' ident)*' run.
+    /// The names in an 'ident ('.' ident)*' run; the last may be a reserved
+    /// keyword on its line ('Mode.default'), as a member's name may.
     fn countNameSegments() -> Int {
         var count = 1
         var offset = 1
-        while peekKind(offset) == .DotToken && peekKind(offset + 1) == .IdentifierToken {
+        while peekKind(offset) == .DotToken {
+            let name = peek(offset + 1)
+            if !SyntaxFacts.canName(name.syntaxKind) {
+                let onLine = !GreenNode.hasNewLine(peek(offset).trailingTrivia) && !GreenNode.hasNewLine(name.leadingTrivia)
+                return name.isKeywordToken && onLine ? count + 1 : count
+            }
+
             count += 1
             offset += 2
         }

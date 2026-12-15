@@ -143,6 +143,14 @@ public final class Parser {
     /// Whether '*' is an argument: '#available(macos: "14", *)'.
     var availabilityArguments: Bool = false
 
+    /// Whether the text is a hole of an interpolated string, whose end ends
+    /// an expression.
+    var inHole: Bool = false
+
+    /// Where a statement begins with a reserved keyword that may be written
+    /// as a name: a word first on its line is one nowhere else.
+    var nameAt: Int = -1
+
     /// The old members an incremental parse may drop in.
     let reuse: IncrementalReuse?
 
@@ -683,6 +691,12 @@ public final class Parser {
     }
 
     fn parseUnaryCore() -> GreenNode {
+        // 'return class + 1', '(match)': a reserved keyword written as a
+        // name, before any is read for what it begins.
+        if atKeywordMeantAsValue() {
+            return parsePostfix(eatKeywordAsValue())
+        }
+
         if at(.TryKeyword) {
             let tryKeyword = eatToken()
             // 'try! f()' stops at an error; 'try !f()' negates what 'try f()'
@@ -971,7 +985,7 @@ public final class Parser {
             return eatToken()
         }
 
-        // A reserved one is not ('let prefix = 3').
+        // A reserved one is not ('let class = 3').
         if atKeywordMeantAsName() {
             return eatKeywordAsName()
         }
@@ -981,9 +995,152 @@ public final class Parser {
     }
 
     /// Whether a reserved keyword here is written as a name: what follows a
-    /// name comes after it on its line ('let prefix = 3', 'for match in').
+    /// name comes after it on its line ('let class = 3', 'for match in').
     fn atKeywordMeantAsName() -> Bool {
-        return current.isKeywordToken && !hasNewLineBeforeCurrent && Parser.canFollowName(peekKind(1))
+        if !SyntaxFacts.isReservedKeyword(currentKind) || hasNewLineBeforeCurrent {
+            return false
+        }
+
+        // 'case default => 1' is a 'case' too many, not a name.
+        let next = peekKind(1)
+        return Parser.canFollowName(next) && !(next == .FatArrowToken && at(.DefaultKeyword))
+    }
+
+    /// Whether a reserved keyword here, where an expression is wanted, is
+    /// written as a name: one that begins no expression, or begins none
+    /// here, before what follows a name ('return class + 1', 'f(static)',
+    /// 'if a == default {'). A word that stands where an operand was left
+    /// out ('if a == else {', 'x ?? return') is not.
+    fn atKeywordMeantAsValue() -> Bool {
+        let kind = currentKind
+        if !SyntaxFacts.isReservedKeyword(kind) || Parser.isValueKeyword(kind) {
+            return false
+        }
+
+        if atKeywordBeforeOperator() {
+            return true
+        }
+
+        if Parser.headsMore(kind) || (hasNewLineBeforeCurrent && nameAt != index) {
+            return false
+        }
+
+        let next = peekKind(1)
+        if hasNewLineAfterCurrent && !SyntaxFacts.continuesStatement(next) {
+            // 'let x = in' has left out what comes before the 'in'.
+            return kind != .InKeyword
+        }
+
+        return match next {
+            // 'class(1)', 'static[0]', 'default.count', against the word.
+            case .OpenParenToken                                                 => isAgainstNext && !Parser.takesParentheses(kind)
+            case .OpenBracketToken, .DotToken, .BangToken                        => isAgainstNext
+            case .PlusToken, .MinusToken, .AmpersandToken, .CaretToken           => true
+            case .DotDotToken, .DotDotLessToken, .DotDotDotToken                 => true
+            case .QuestionToken, .SemicolonToken, .CloseBraceToken, .ElseKeyword => true
+            case .ColonToken                                                     => kind != .DefaultKeyword
+            // Only where a '{' ends the expression: 'if a == class {'.
+            case .OpenBraceToken => noBrace && kind != .DeinitKeyword && kind != .InKeyword
+            default              => false
+        }
+    }
+
+    /// Whether what follows a reserved keyword here can only follow an
+    /// operand, whatever the word begins elsewhere: a ',' or a bracket that
+    /// closes, an operator that is no prefix, or the end of a string's hole.
+    fn atKeywordBeforeOperator() -> Bool {
+        let kind = currentKind
+        let next = peekKind(1)
+        return match next {
+            // 'f(x ?? return)' leaves.
+            case .CommaToken, .CloseParenToken, .CloseBracketToken     => !(Parser.leaves(kind) && index > 0 && tokenAt(index - 1).syntaxKind == .QuestionQuestionToken)
+            case .EndOfFile                                            => inHole || !Parser.headsMore(kind)
+            case .QuestionDotToken                                     => true
+            case .AsKeyword, .IsKeyword                                => kind != .CaseKeyword
+            case .PlusToken, .MinusToken, .AmpersandToken, .CaretToken => false
+            case .DotDotToken, .DotDotLessToken, .DotDotDotToken       => false
+            default                                                    => SyntaxFacts.isBinaryOperator(next)
+        }
+    }
+
+    /// Whether a statement here begins with a reserved keyword written as a
+    /// name: one before '=' or a '.', or one that begins no declaration and
+    /// no statement before what follows a name ('static(x)', 'default = 3').
+    fn atKeywordBeginningValue() -> Bool {
+        let kind = currentKind
+        if !SyntaxFacts.isReservedKeyword(kind) || Parser.isValueKeyword(kind) || hasNewLineAfterCurrent {
+            return false
+        }
+
+        nameAt = index
+        let next = peekKind(1)
+        if SyntaxFacts.isAssignmentOperator(next) {
+            return match kind {
+                // A name is left out before the '=' of each, or may be.
+                case .LetKeyword, .VarKeyword, .UsingKeyword, .ConstKeyword, .AliasKeyword, .TypealiasKeyword, .RegionKeyword, .CaseKeyword => false
+                default                                                                                                                     => !Parser.leaves(kind)
+            }
+        }
+
+        if next == .DotToken || next == .QuestionDotToken {
+            return isAgainstNext && !Parser.headsMore(kind)
+        }
+
+        return match kind {
+            case .StaticKeyword, .InKeyword, .InoutKeyword, .OutKeyword, .ConsumingKeyword, .DefaultKeyword => next != .ColonToken && atKeywordMeantAsValue()
+            default                                                                                         => false
+        }
+    }
+
+    /// The keyword taken as the name it was meant as, where an expression is
+    /// wanted. A name at its line's end ends the statement, which the lexer
+    /// does not mark on a reserved keyword.
+    fn eatKeywordAsValue() -> GreenNode {
+        if hasNewLineAfterCurrent && !SyntaxFacts.continuesStatement(peekKind(1)) {
+            markEndsStatement()
+        }
+
+        return IdentifierNameSyntax.make(identifier: eatKeywordAsName())
+    }
+
+    /// Whether nothing is between the current token and the next.
+    var isAgainstNext: Bool => current.trailingTriviaWidth == 0 && peek(1).leadingTriviaWidth == 0
+
+    /// The keywords that are whole values.
+    static fn isValueKeyword(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .SelfKeyword, .CapitalSelfKeyword, .SuperKeyword, .TrueKeyword, .FalseKeyword, .NoneKeyword => true
+            default                                                                                          => false
+        }
+    }
+
+    /// The keywords that leave where they stand, as 'x ?? return' does.
+    static fn leaves(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .ReturnKeyword, .ThrowKeyword, .BreakKeyword, .ContinueKeyword, .FallthroughKeyword, .YieldKeyword => true
+            default                                                                                                 => false
+        }
+    }
+
+    /// The keywords an expression, a pattern or a block comes after: what
+    /// follows one is more likely its own than an operand's.
+    static fn headsMore(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .IfKeyword, .GuardKeyword, .WhileKeyword, .RepeatKeyword, .ForKeyword, .SwitchKeyword, .MatchKeyword, .CaseKeyword => true
+            case .ElseKeyword, .DoKeyword, .CatchKeyword, .DeferKeyword, .WhereKeyword, .LetKeyword, .VarKeyword, .FnKeyword        => true
+            case .TryKeyword, .AwaitKeyword, .MoveKeyword, .UnsafeKeyword                                                           => true
+            default                                                                                                                 => Parser.leaves(kind)
+        }
+    }
+
+    /// The keywords a '(' follows as part of what they write: 'init(x: 1)'
+    /// and 'async() => 1' are no calls of a name.
+    static fn takesParentheses(_ kind: SableKind) -> Bool {
+        return match kind {
+            case .InitKeyword, .SubscriptKeyword, .AsyncKeyword, .ThrowsKeyword, .RethrowsKeyword => true
+            case .InKeyword, .AsKeyword, .IsKeyword, .SomeKeyword                                 => true
+            default                                                                               => false
+        }
     }
 
     /// The keyword taken as the name it was meant as, said to be a keyword
@@ -1005,6 +1162,7 @@ public final class Parser {
             case .EqualsToken, .ColonToken, .CommaToken, .SemicolonToken, .InKeyword => true
             case .OpenParenToken, .CloseParenToken, .CloseBracketToken, .LessToken   => true
             case .OpenBraceToken, .CloseBraceToken, .EndOfFile                       => true
+            case .FatArrowToken, .ElseKeyword                                        => true
             default                                                                  => false
         }
     }
@@ -1211,8 +1369,9 @@ public final class Parser {
             return parseArrowClosure(none)
         }
 
-        // 'set => set + 1': a soft keyword names a parameter too.
-        if SyntaxFacts.canName(kind) && !noArrow && peekKind(1) == .FatArrowToken {
+        // 'set => set + 1': a soft keyword names a parameter too, and a
+        // reserved one is said not to ('class => 1').
+        if !noArrow && peekKind(1) == .FatArrowToken && (SyntaxFacts.canName(kind) || atKeywordMeantAsName()) {
             return parseArrowClosure(none)
         }
 
@@ -1231,7 +1390,7 @@ public final class Parser {
         // 'set(0)' calls a method named 'set': none of these words begins an
         // expression, so where one is wanted the word is a name.
         if SyntaxFacts.isSoftKeyword(kind) {
-            return IdentifierNameSyntax.make(identifier: eatToken())
+            return parseSimpleName()
         }
 
         diagnostics.error(.ERR_ExpectedExpression, currentSpan, "expected an expression but found '\(describeCurrent())'")
@@ -1278,7 +1437,7 @@ public final class Parser {
             }
 
             if peekKind(offset) == .OpenBraceToken {
-                return peekKind(offset + 1) == .CloseBraceToken || (peekKind(offset + 1) == .IdentifierToken && peekKind(offset + 2) == .ColonToken)
+                return peekKind(offset + 1) == .CloseBraceToken || (SyntaxFacts.canName(peekKind(offset + 1)) && peekKind(offset + 2) == .ColonToken)
             }
 
             if peekKind(offset) != .DotToken {
@@ -1452,7 +1611,10 @@ public final class Parser {
             colon = eatToken(.ColonToken)
         }
 
-        let modifier = at(.AmpersandToken) || at(.OutKeyword) || (at(.MoveKeyword) && !isMoveCall()) ? eatToken() : none
+        // 'f(out)', 'f(move == b)': no argument follows the word, so it is
+        // meant as a name.
+        let isModifier = at(.AmpersandToken) || ((at(.OutKeyword) || (at(.MoveKeyword) && !isMoveCall())) && !atKeywordBeforeOperator())
+        let modifier = isModifier ? eatToken() : none
         return ArgumentSyntax.make(nameToken: name, colonToken: colon, modifierToken: modifier, expression: parseExpression())
     }
 

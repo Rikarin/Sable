@@ -90,7 +90,7 @@ Inheritance/override control, Swift-style:
 
 ```sable
 public open class Widget { }        // may be subclassed outside the module
-public sealed class Button: Widget { }   // may not be subclassed further
+public final class Button: Widget { }    // may not be subclassed further
 public abstract class Shape { }     // cannot be instantiated
 ```
 
@@ -117,9 +117,9 @@ const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 ```
 
 A name a binding, a declaration, a parameter, a pattern or a label writes is
-an identifier or a soft keyword: `let open = 1`, `var get: Int`, `case let
+an identifier or a soft keyword: `let open = 1`, `var lazy: Int`, `case let
 any`. A soft keyword is a keyword only where it means something (`open class`,
-`any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
+`lazy var`, `any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
 keyword is not a name, except after `.` and as a function's name or a
 parameter's label.
 
@@ -515,7 +515,7 @@ fn outer() {
 ```
 
 A function or type declared in a body takes the modifiers that apply there,
-after its attributes: `final`, `abstract` and `sealed` on a class, `unsafe`,
+after its attributes: `final` and `abstract` on a class, `unsafe`,
 `const` and `async` on a function (`final class Node { ... }`). An access
 level, `static`, a member's modifier (`override`, `mutating`, ...) or a
 stored property's (`lazy`, `weak`, `unowned`) does not apply to a local

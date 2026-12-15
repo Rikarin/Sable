@@ -10,8 +10,8 @@ module Compiler.Symbols
 // is tied to where it was made. A type parameter is Sendable when it is
 // constrained to be.
 //
-// The C#'s HashSet<TypeSymbol> compares types by structure: here it is a
-// list searched with 'equals'.
+// What a generic type holds is as Sendable as its arguments, so the walk
+// meets a construction once for each answer its arguments have (HeldTypes).
 
 public struct Sendability {
     /// True for the core's 'Sendable' protocol.
@@ -25,13 +25,13 @@ public struct Sendability {
     }
 
     public static fn isSendable(_ type: TypeSymbol) -> Bool {
-        var seen: TypeSymbol[>..] = []
-        return Sendability.why(type, &seen) == none
+        var walked = HeldTypes()
+        return Sendability.why(type, &walked) == none
     }
 
     /// Why a type is not Sendable (the part of it that is not), or none when
     /// it is.
-    public static fn why(_ type: TypeSymbol, _ seen: inout TypeSymbol[>..]) -> String? {
+    public static fn why(_ type: TypeSymbol, _ walked: inout HeldTypes) -> String? {
         if type is ErrorTypeSymbol {
             return none
         }
@@ -45,16 +45,16 @@ public struct Sendability {
         }
 
         if let array = type as? ArrayTypeSymbol {
-            return Sendability.why(array.elementType, &seen)
+            return Sendability.why(array.elementType, &walked)
         }
 
         if let optional = type as? OptionalTypeSymbol {
-            return Sendability.why(optional.underlyingType, &seen)
+            return Sendability.why(optional.underlyingType, &walked)
         }
 
         if let tuple = type as? TupleTypeSymbol {
             for element in tuple.elementTypes {
-                if let reason = Sendability.why(element, &seen) {
+                if let reason = Sendability.why(element, &walked) {
                     return reason
                 }
             }
@@ -64,7 +64,7 @@ public struct Sendability {
 
         if let unionType = type as? StructuralUnionTypeSymbol {
             for unionCase in unionType.cases {
-                if let reason = Sendability.why(unionCase, &seen) {
+                if let reason = Sendability.why(unionCase, &walked) {
                     return reason
                 }
             }
@@ -78,7 +78,7 @@ public struct Sendability {
                     return none
                 }
 
-                if !(constraint is TypeParameterSymbol) && Sendability.why(constraint, &seen) == none {
+                if !(constraint is TypeParameterSymbol) && Sendability.why(constraint, &walked) == none {
                     return none
                 }
             }
@@ -99,7 +99,7 @@ public struct Sendability {
         }
 
         if let named = type as? NamedTypeSymbol {
-            return Sendability.named(named, &seen)
+            return Sendability.named(named, &walked)
         }
 
         return none
@@ -116,7 +116,7 @@ public struct Sendability {
     /// 'T: Sendable'.
     public static fn whyNotAsDeclared(_ type: NamedTypeSymbol) -> String? {
         if type.typeKind != .Struct && type.typeKind != .Union && type.typeKind != .Enum {
-            var fresh: TypeSymbol[>..] = []
+            var fresh = HeldTypes()
             guard let reason = Sendability.why(type, &fresh) else {
                 return none
             }
@@ -126,17 +126,18 @@ public struct Sendability {
 
         // A type that holds itself, through an indirect case, is as Sendable
         // as the rest of it.
-        var seen: TypeSymbol[>..] = [type]
+        var walked = HeldTypes()
+        _ = walked.enter(type, { (argument, inner) in Sendability.why(argument, &inner) == none })
         for member in type.members {
             if let field = member as? FieldSymbol, !field.isStatic, !field.isComputed {
-                if let reason = Sendability.why(field.type, &seen) {
+                if let reason = Sendability.why(field.type, &walked) {
                     return "'\(ConformanceChecker.written(type))' cannot be Sendable: its field '\(field.name)' has type "
                         + "'\(field.type.toDisplayString())', which is not Sendable: \(reason)"
                 }
             } else if let unionCase = member as? UnionCaseSymbol {
                 // A '@Sendable' closure was checked where it was given.
                 for payload in unionCase.payload where !payload.isSendable {
-                    if let reason = Sendability.why(payload.type, &seen) {
+                    if let reason = Sendability.why(payload.type, &walked) {
                         return "'\(ConformanceChecker.written(type))' cannot be Sendable: its case '\(unionCase.name)' carries "
                             + "'\(payload.type.toDisplayString())', which is not Sendable: \(reason)"
                     }
@@ -147,7 +148,7 @@ public struct Sendability {
         return none
     }
 
-    static fn named(_ type: NamedTypeSymbol, _ seen: inout TypeSymbol[>..]) -> String? {
+    static fn named(_ type: NamedTypeSymbol, _ walked: inout HeldTypes) -> String? {
         if type.typeKind == .Actor {
             return none
         }
@@ -170,11 +171,10 @@ public struct Sendability {
 
         // A value: Sendable when what it holds is. A type that holds itself,
         // through an indirect case, is as Sendable as the rest of it.
-        if seen.contains(where: { $0.equals(type) }) {
+        if !walked.enter(type, { (argument, inner) in Sendability.why(argument, &inner) == none }) {
             return none
         }
 
-        seen.append(type)
         let substitution = type.isConstructed ? .forType(type) : TypeSubstitution.empty
         for member in type.originalDefinition.members {
             var held: TypeSymbol[>..] = []
@@ -187,7 +187,7 @@ public struct Sendability {
             }
 
             for part in held {
-                if let reason = Sendability.why(substitution.apply(part), &seen) {
+                if let reason = Sendability.why(substitution.apply(part), &walked) {
                     return "'\(type.toDisplayString())' holds '\(member.name)', and \(reason)"
                 }
             }
@@ -196,7 +196,7 @@ public struct Sendability {
         // The core's generic values hold their arguments.
         if type.isConstructed && type.originalDefinition.members.isEmpty {
             for argument in type.typeArguments {
-                if let reason = Sendability.why(argument, &seen) {
+                if let reason = Sendability.why(argument, &walked) {
                     return reason
                 }
             }

@@ -1,0 +1,1118 @@
+module Compiler.CodeGen
+
+// What builds the LLVM module (docs/05 §5.8): the emitter says what it wants
+// in calls here, each naming the functions of LLVM's C API that will do it
+// (LlvmBuilderTests.sb checks that sable-llvm exports them), and knows no
+// more of how it is done. For now it is done by writing the IR's text; the
+// implementation over LLVM's API comes when no file writes text of its own.
+//
+// So nothing is added here that only text can do. What a file not moved
+// onto the builder yet shares with it goes through LlvmBuilderBridge.sb,
+// and only so. The interface is public, what is behind it is not: some of it
+// waits for the files that will call it.
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.Text
+
+// ---- What the emitter says it with --------------------------------------
+
+/// A value of the function being built, or a constant: a word that only the
+/// builder that gave it can read (LLVMValueRef).
+public struct LlvmValue {
+    let handle: Int
+}
+
+/// A block of the function being built (LLVMBasicBlockRef).
+public struct LlvmBlock {
+    let handle: Int
+}
+
+/// A node of the module's metadata (LLVMMetadataRef).
+public struct LlvmMetadata {
+    let handle: Int
+}
+
+/// What a value is called where the IR is printed, and nothing more: by
+/// default the next of the function's temporaries.
+public union LlvmName {
+    Next
+
+    /// A temporary's number, taken before its instruction (LlvmBuilder.name).
+    Temporary(Int)
+    Given(String)
+}
+
+/// An instruction of two operands of one type (LLVMOpcode).
+public enum LlvmBinary {
+    Add
+    Subtract
+    Multiply
+    DivideSigned
+    DivideUnsigned
+    RemainderSigned
+    RemainderUnsigned
+    ShiftLeft
+    ShiftRightLogical
+    ShiftRightArithmetic
+    And
+    Or
+    Xor
+    FloatAdd
+    FloatSubtract
+    FloatMultiply
+    FloatDivide
+    FloatRemainder
+}
+
+/// What integer arithmetic is known not to do, so that LLVM need not allow
+/// for it (LLVMSetNUW, LLVMSetNSW).
+public enum LlvmWrap {
+    Wraps
+    NoSigned
+    NoUnsigned
+    Never
+}
+
+/// How two integers or pointers compare (LLVMIntPredicate).
+public enum LlvmComparison {
+    Equal
+    NotEqual
+    SignedLess
+    SignedLessOrEqual
+    SignedGreater
+    SignedGreaterOrEqual
+    UnsignedLess
+    UnsignedLessOrEqual
+    UnsignedGreater
+    UnsignedGreaterOrEqual
+}
+
+/// How two floats compare: where either is a NaN false, but for those named
+/// 'Unordered', true there (LLVMRealPredicate).
+public enum LlvmFloatComparison {
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    Ordered
+    Unordered
+    UnorderedEqual
+    UnorderedNotEqual
+}
+
+/// How a value becomes one of another type (LLVMOpcode's casts).
+public enum LlvmConversion {
+    Truncate
+    ZeroExtend
+    SignExtend
+    FloatTruncate
+    FloatExtend
+    FloatToSigned
+    FloatToUnsigned
+    SignedToFloat
+    UnsignedToFloat
+    PointerToInteger
+    IntegerToPointer
+
+    /// The same bits seen as another type.
+    Bits
+}
+
+/// How an access is ordered among other threads' (LLVMAtomicOrdering).
+public enum LlvmOrdering {
+    /// Not atomic.
+    Plain
+    Unordered
+    Monotonic
+    Acquire
+    Release
+    AcquireRelease
+    SequentiallyConsistent
+}
+
+/// What an atomic change puts in memory, of what is there and the operand
+/// (LLVMAtomicRMWBinOp).
+public enum LlvmAtomicChange {
+    Exchange
+    Add
+    Subtract
+    And
+    Or
+    Xor
+    MinimumSigned
+    MaximumSigned
+    MinimumUnsigned
+    MaximumUnsigned
+}
+
+/// What storage an access is of, so that LLVM knows which accesses cannot be
+/// of the same (LlvmEmitter.aliasTypes): the module has a node of each
+/// (LLVMMDNodeInContext2).
+public enum LlvmStorage {
+    ArrayHeader
+    ReferenceCount
+    Value
+    Number
+    Reference
+}
+
+/// What is known of an instruction: its metadata, attached in the order
+/// given (LLVMGetMDKindIDInContext, LLVMSetMetadata).
+public union LlvmFact {
+    Storage(LlvmStorage)
+    AliasScope(LlvmMetadata)
+    NoAlias(LlvmMetadata)
+
+    /// What is read never changes.
+    InvariantLoad
+    InvariantGroup
+    NonNull
+    NoUndefined
+
+    /// The integer read is at least the first and less than the second.
+    Range(LlvmType, Int, Int)
+    Aligned(Int)
+    Dereferenceable(Int)
+
+    /// How often a branch goes to its first target, and to its second.
+    Weights(Int, Int)
+    Unpredictable
+}
+
+/// What is promised of a function, of what it gives or of a parameter
+/// (LLVMCreateEnumAttribute, LLVMCreateTypeAttribute).
+public union LlvmAttribute {
+    NoUnwind
+    WillReturn
+
+    /// Neither reads nor writes memory.
+    NoMemory
+
+    /// A call of a function LLVM knows by its name, left as it is.
+    NoBuiltin
+    ZeroExtended
+    SignExtended
+    NoAlias
+    NonNull
+    NoUndefined
+    ReadOnly
+    Aligned(Int)
+    Dereferenceable(Int)
+
+    /// The parameter is where the result, of the type, is to be written.
+    ResultPlace(LlvmType)
+}
+
+/// The attributes of a call or a declaration: the function's, its result's,
+/// and its first parameters', as far as any has one
+/// (LLVMAddCallSiteAttribute, LLVMAddAttributeAtIndex).
+public struct LlvmAttributes {
+    let function: LlvmAttribute[>..]
+    let result: LlvmAttribute[>..]
+    let parameters: LlvmAttribute[>..][>..]
+
+    public init(function: LlvmAttribute[>..] = [], result: LlvmAttribute[>..] = [], parameters: LlvmAttribute[>..][>..] = []) {
+        self.function = function
+        self.result = result
+        self.parameters = parameters
+    }
+}
+
+// ---- The module ---------------------------------------------------------
+
+/// The module being built: what its functions share. What files moved onto
+/// the builder need is here: functions declared.
+public final class LlvmModule {
+    /// The functions declared, by name.
+    var declared: Set<String> = Set()
+
+    /// The declarations' text, in the order they were made.
+    let declarations: TextBuilder = TextBuilder()
+
+    /// The declarations of the intrinsics called, by their text.
+    var intrinsics: SortedSet<String> = SortedSet()
+
+    public init() { }
+
+    /// Declares a function that is called here and defined elsewhere
+    /// (LLVMFunctionType, LLVMAddFunction).
+    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[>..], attributes: LlvmAttributes = LlvmAttributes()) {
+        declared.insert(name)
+        declarations.append("declare ")
+        LlvmText.before(declarations, attributes.result)
+        declarations.append(result.spelling)
+        declarations.append(" @")
+        declarations.append(name)
+        declarations.append("(")
+        for i in 0..<parameters.count {
+            if i > 0 {
+                declarations.append(", ")
+            }
+
+            declarations.append(parameters[i].spelling)
+            if i < attributes.parameters.count {
+                LlvmText.after(declarations, attributes.parameters[i])
+            }
+        }
+
+        declarations.append(")")
+        LlvmText.after(declarations, attributes.function)
+        declarations.append("\n")
+    }
+
+    public fn declares(_ name: String) -> Bool => declared.contains(name)
+}
+
+// ---- The builder --------------------------------------------------------
+
+/// Builds one function: each instruction goes at the end of the block being
+/// written (LLVMPositionBuilderAtEnd).
+///
+/// An instruction's name is the last parameter, 'as:', and given only where
+/// the order the temporaries are numbered in has to be another than that of
+/// the instructions.
+public final class LlvmBuilder {
+    let owner: LlvmModule
+
+    /// The values given, by their handles.
+    var values: LlvmText[>..] = []
+
+    /// The blocks' labels, by their handles.
+    var blocks: String[>..] = []
+
+    /// The block being written, its label, and what goes elsewhere: at the
+    /// start of the entry, and at the function's end.
+    var output: TextBuilder = TextBuilder()
+    var current: String = ""
+    let entry: TextBuilder = TextBuilder()
+    let end: TextBuilder = TextBuilder()
+
+    /// How many temporaries and blocks the function has.
+    var temporaries: Int = 0
+    var labels: Int = 0
+
+    /// The place in the source of what is written, as it ends a line.
+    var place: String = ""
+
+    public init(_ owner: LlvmModule) {
+        self.owner = owner
+    }
+
+    // ---- Constants ------------------------------------------------------
+
+    /// LLVMConstInt.
+    public fn integer(_ type: LlvmType, _ value: Int) -> LlvmValue => add(LlvmText(type, .Integer, number: value))
+
+    /// LLVMConstInt, of an 'i1'.
+    public fn boolean(_ value: Bool) -> LlvmValue => add(LlvmText(.i1, .Written, text: value ? "true" : "false"))
+
+    /// LLVMConstPointerNull.
+    public fn null() -> LlvmValue => add(LlvmText(.pointer, .Written, text: "null"))
+
+    /// All bits zero, whatever the type (LLVMConstNull).
+    public fn zero(_ type: LlvmType) -> LlvmValue {
+        if type.kind == .Integer {
+            return integer(type, 0)
+        }
+
+        return type.kind == .Pointer ? null() : add(LlvmText(type, .Written, text: "zeroinitializer"))
+    }
+
+    /// LLVMGetPoison.
+    public fn poison(_ type: LlvmType) -> LlvmValue => add(LlvmText(type, .Written, text: "poison"))
+
+    /// LLVMGetUndef.
+    public fn undefined(_ type: LlvmType) -> LlvmValue => add(LlvmText(type, .Written, text: "undef"))
+
+    /// The bytes a value of the type takes, an 'i64' the target settles
+    /// (LLVMConstGEP2 of null, LLVMConstPtrToInt).
+    public fn sizeOf(_ type: LlvmType) -> LlvmValue => add(LlvmText(.i64, .Written, text: "ptrtoint (ptr getelementptr (\(type.spelling), ptr null, i32 1) to i64)"))
+
+    /// The address of a function or a variable of the module, by the name C
+    /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
+    public fn named(_ name: String) -> LlvmValue => add(LlvmText(.pointer, .Written, text: "@" + name))
+
+    /// The integer a value is, where it is a constant one
+    /// (LLVMIsAConstantInt, LLVMConstIntGetSExtValue).
+    public fn integerValue(_ value: LlvmValue) -> Int? {
+        let known = values[value.handle]
+        return known.kind == .Integer ? known.number : LlvmBuilder.bridgedInteger(known)
+    }
+
+    // ---- Arithmetic -----------------------------------------------------
+
+    /// The name of the next temporary, for an instruction built later
+    /// ('as:').
+    public fn name() -> LlvmName {
+        let number = temporaries
+        temporaries += 1
+        return .Temporary(number)
+    }
+
+    /// LLVMBuildBinOp.
+    public fn binary(_ operation: LlvmBinary, _ left: LlvmValue, _ right: LlvmValue, wraps: LlvmWrap = .Wraps, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[left.handle].type, LlvmText.of(operation), name)
+        output.append(LlvmText.of(wraps))
+        writeTyped(output, left)
+        output.append(", ")
+        write(output, right)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildICmp: an 'i1', or a vector of them.
+    public fn compare(_ comparison: LlvmComparison, _ left: LlvmValue, _ right: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => compared(" = icmp ", LlvmText.of(comparison), left, right, name)
+
+    /// LLVMBuildFCmp.
+    public fn compareFloats(_ comparison: LlvmFloatComparison, _ left: LlvmValue, _ right: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => compared(" = fcmp ", LlvmText.of(comparison), left, right, name)
+
+    fn compared(_ instruction: String, _ comparison: String, _ left: LlvmValue, _ right: LlvmValue, _ name: LlvmName) -> LlvmValue {
+        let output = self.output
+        let type = values[left.handle].type
+        let made = begin(output, type.kind == .Vector ? .vector(type.count, .i1) : .i1, instruction, name)
+        output.append(comparison)
+        output.append(" ")
+        writeTyped(output, left)
+        output.append(", ")
+        write(output, right)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildFNeg.
+    public fn negateFloat(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => unary(" = fneg ", value, name)
+
+    /// LLVMBuildFreeze.
+    public fn freeze(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => unary(" = freeze ", value, name)
+
+    fn unary(_ instruction: String, _ value: LlvmValue, _ name: LlvmName) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[value.handle].type, instruction, name)
+        writeTyped(output, value)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildCast.
+    public fn convert(_ conversion: LlvmConversion, _ value: LlvmValue, to type: LlvmType, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, type, LlvmText.of(conversion), name)
+        output.append(" ")
+        writeTyped(output, value)
+        output.append(" to ")
+        output.append(type.spelling)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildSelect: by one condition, or by a vector's, lane by lane.
+    public fn select(_ condition: LlvmValue, _ chosen: LlvmValue, _ other: LlvmValue, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[chosen.handle].type, " = select ", name)
+        writeTyped(output, condition)
+        output.append(", ")
+        writeTyped(output, chosen)
+        output.append(", ")
+        writeTyped(output, other)
+        finish(output, facts)
+        return made
+    }
+
+    // ---- Vectors and aggregates -----------------------------------------
+
+    /// LLVMBuildExtractElement.
+    public fn lane(_ vector: LlvmValue, _ index: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[vector.handle].type.element, " = extractelement ", name)
+        writeTyped(output, vector)
+        output.append(", ")
+        writeTyped(output, index)
+        finish(output)
+        return made
+    }
+
+    public fn lane(_ vector: LlvmValue, at index: Int, as name: LlvmName = .Next) -> LlvmValue => lane(vector, integer(.i64, index), as: name)
+
+    /// The vector with one lane replaced (LLVMBuildInsertElement).
+    public fn setLane(_ vector: LlvmValue, _ index: LlvmValue, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[vector.handle].type, " = insertelement ", name)
+        writeTyped(output, vector)
+        output.append(", ")
+        writeTyped(output, value)
+        output.append(", ")
+        writeTyped(output, index)
+        finish(output)
+        return made
+    }
+
+    public fn setLane(_ vector: LlvmValue, at index: Int, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => setLane(vector, integer(.i64, index), value, as: name)
+
+    /// The lanes the mask names of two vectors', the second's numbered
+    /// after the first's (LLVMBuildShuffleVector).
+    public fn shuffle(_ first: LlvmValue, _ second: LlvmValue, _ mask: Int[>..], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, .vector(mask.count, values[first.handle].type.element), " = shufflevector ", name)
+        writeTyped(output, first)
+        output.append(", ")
+        writeTyped(output, second)
+        output.append(", <")
+        output.append(mask.count)
+        output.append(" x i32> <")
+        for i in 0..<mask.count {
+            output.append(i == 0 ? "i32 " : ", i32 ")
+            output.append(mask[i])
+        }
+
+        output.append(">")
+        finish(output)
+        return made
+    }
+
+    /// A vector of the type with the value in every lane: put in the first,
+    /// and shuffled into the rest (LLVMBuildInsertElement,
+    /// LLVMBuildShuffleVector).
+    public fn splat(_ type: LlvmType, _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let single = setLane(poison(type), at: 0, value)
+        let made = begin(output, type, " = shufflevector ", name)
+        writeTyped(output, single)
+        output.append(", ")
+        output.append(type.spelling)
+        output.append(" poison, <")
+        output.append(type.count)
+        output.append(" x i32> zeroinitializer")
+        finish(output)
+        return made
+    }
+
+    /// A part of a struct or an array, or of a part of it: the path's. The
+    /// C API takes a path of one step (LLVMBuildExtractValue): a longer one
+    /// is an instruction a step there, or one through the shim.
+    public fn part(_ aggregate: LlvmValue, _ path: Int[>..], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        var type = values[aggregate.handle].type
+        for index in path {
+            type = type.part(index)
+        }
+
+        let made = begin(output, type, " = extractvalue ", name)
+        writeTyped(output, aggregate)
+        writePath(output, path)
+        finish(output)
+        return made
+    }
+
+    /// The aggregate with one part replaced (LLVMBuildInsertValue, of a path
+    /// as 'part' is).
+    public fn setPart(_ aggregate: LlvmValue, _ path: Int[>..], _ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[aggregate.handle].type, " = insertvalue ", name)
+        writeTyped(output, aggregate)
+        output.append(", ")
+        writeTyped(output, value)
+        writePath(output, path)
+        finish(output)
+        return made
+    }
+
+    // ---- Memory ---------------------------------------------------------
+
+    /// Storage for a value of the type in the function's frame, made once,
+    /// where the function starts (LLVMBuildAlloca). 'align': the bytes it is
+    /// aligned to, or 0 for the type's own.
+    public fn slot(_ type: LlvmType, align: Int = 0, as name: LlvmName = .Next) -> LlvmValue => atEntry {
+        let output = self.output
+        let made = self.begin(output, .pointer, " = alloca ", name)
+        output.append(type.spelling)
+        self.writeAlign(output, align)
+        self.finish(output)
+        return made
+    }
+
+    /// LLVMBuildLoad2, LLVMSetAlignment, LLVMSetOrdering. 'align': the bytes
+    /// the address is known to be aligned to, or 0 for the type's own; an
+    /// atomic access gives it.
+    public fn load(_ type: LlvmType, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, type, ordering == .Plain ? " = load " : " = load atomic ", name)
+        output.append(type.spelling)
+        writeAddress(output, address)
+        writeOrdering(output, ordering)
+        writeAlign(output, align)
+        finish(output, facts)
+        return made
+    }
+
+    /// LLVMBuildStore, 'align' and 'ordering' as a load's.
+    public fn store(_ value: LlvmValue, _ address: LlvmValue, align: Int = 0, ordering: LlvmOrdering = .Plain, facts: LlvmFact[>..] = []) {
+        let output = self.output
+        output.append(ordering == .Plain ? "  store " : "  store atomic ")
+        writeTyped(output, value)
+        writeAddress(output, address)
+        writeOrdering(output, ordering)
+        writeAlign(output, align)
+        finish(output, facts)
+    }
+
+    /// The address so many values of the type on, in the same storage
+    /// (LLVMBuildInBoundsGEP2).
+    public fn advance(_ address: LlvmValue, by count: LlvmValue, _ type: LlvmType, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, .pointer, " = getelementptr inbounds ", name)
+        output.append(type.spelling)
+        writeAddress(output, address)
+        output.append(", ")
+        writeTyped(output, count)
+        finish(output)
+        return made
+    }
+
+    /// The address of a part of the value of the type at the address, or of
+    /// a part of it: the path's (LLVMBuildInBoundsGEP2).
+    public fn partAddress(_ address: LlvmValue, _ type: LlvmType, _ path: Int[>..], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, .pointer, " = getelementptr inbounds ", name)
+        output.append(type.spelling)
+        writeAddress(output, address)
+        output.append(", i32 0")
+        for index in path {
+            output.append(", i32 ")
+            output.append(index)
+        }
+
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildAtomicRMW: gives what was there.
+    @discardable
+    public fn change(_ address: LlvmValue, _ change: LlvmAtomicChange, _ operand: LlvmValue, _ ordering: LlvmOrdering, align: Int, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, values[operand.handle].type, " = atomicrmw ", name)
+        output.append(LlvmText.of(change))
+        output.append(" ptr ")
+        write(output, address)
+        output.append(", ")
+        writeTyped(output, operand)
+        writeOrdering(output, ordering)
+        writeAlign(output, align)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildAtomicCmpXchg: gives what was there, and whether it was
+    /// replaced, as '{ T, i1 }'. 'mayFail': it may not be though what was
+    /// there is what was expected (LLVMSetWeak).
+    public fn compareExchange(_ address: LlvmValue, _ expected: LlvmValue, _ desired: LlvmValue, _ success: LlvmOrdering, _ failure: LlvmOrdering, align: Int, mayFail: Bool = false, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, .structure([values[expected.handle].type, .i1]), mayFail ? " = cmpxchg weak ptr " : " = cmpxchg ptr ", name)
+        write(output, address)
+        output.append(", ")
+        writeTyped(output, expected)
+        output.append(", ")
+        writeTyped(output, desired)
+        writeOrdering(output, success)
+        writeOrdering(output, failure)
+        writeAlign(output, align)
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildFence.
+    public fn fence(_ ordering: LlvmOrdering) {
+        let output = self.output
+        output.append("  fence")
+        writeOrdering(output, ordering)
+        finish(output)
+    }
+
+    // ---- Calls ----------------------------------------------------------
+
+    /// Calls a function of the module by the name C has for it, its type the
+    /// result's and the arguments' (LLVMGetNamedFunction, LLVMFunctionType,
+    /// LLVMBuildCall2). Where the result is 'void' what it gives is no value.
+    @discardable
+    public fn call(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[>..], attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = beginCall(output, result, attributes, name)
+        output.append("@")
+        output.append(function)
+        finishCall(output, arguments, attributes, facts)
+        return made
+    }
+
+    /// Calls the function at an address.
+    @discardable
+    public fn call(_ function: LlvmValue, _ result: LlvmType, _ arguments: LlvmValue[>..], attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = beginCall(output, result, attributes, name)
+        write(output, function)
+        finishCall(output, arguments, attributes, facts)
+        return made
+    }
+
+    /// Calls an intrinsic, which the first call of it declares
+    /// (LLVMAddFunction: LLVM gives it its attributes by its name).
+    @discardable
+    public fn callIntrinsic(_ intrinsic: String, _ result: LlvmType, _ arguments: LlvmValue[>..], as name: LlvmName = .Next) -> LlvmValue {
+        if owner.declared.insert(intrinsic) {
+            let parameters = arguments.map({ self.values[$0.handle].type.spelling }).joined(separator: ", ")
+            owner.intrinsics.insert("declare \(result.spelling) @\(intrinsic)(\(parameters))")
+        }
+
+        return call(intrinsic, result, arguments, as: name)
+    }
+
+    // ---- Blocks ---------------------------------------------------------
+
+    /// A new block, not placed yet, its label the stem and a number
+    /// (LLVMCreateBasicBlockInContext).
+    public fn block(_ stem: String) -> LlvmBlock {
+        let label = "\(stem)\(labels)"
+        labels += 1
+        blocks.append(label)
+        return LlvmBlock(handle: blocks.count - 1)
+    }
+
+    /// The block being written (LLVMGetInsertBlock): where a value made just
+    /// now comes to a phi from, whatever block was started last by name.
+    public fn here() -> LlvmBlock {
+        blocks.append(current)
+        return LlvmBlock(handle: blocks.count - 1)
+    }
+
+    /// Places the block after the one being written, which has ended, and
+    /// goes on in it (LLVMInsertExistingBasicBlockAfterInsertBlock,
+    /// LLVMPositionBuilderAtEnd).
+    public fn start(_ block: LlvmBlock) {
+        let output = self.output
+        current = blocks[block.handle]
+        output.append(current)
+        output.append(":\n")
+    }
+
+    /// Places the block at the function's end (LLVMAppendExistingBasicBlock),
+    /// builds in it what 'body' does, and comes back.
+    public fn atEnd(_ block: LlvmBlock, _ body: () -> ()) {
+        let output = self.output
+        let current = self.current
+        self.output = TextBuilder()
+        start(block)
+        body()
+        end.append(self.output.build())
+        self.output = output
+        self.current = current
+    }
+
+    /// Builds what 'body' does where the function starts, before the entry
+    /// block's own code and after what was built there, at no place of the
+    /// source (LLVMPositionBuilderBefore).
+    public fn atEntry<T>(_ body: () -> T) -> T {
+        let output = self.output
+        let place = self.place
+        self.output = entry
+        self.place = ""
+        let made = body()
+        self.output = output
+        self.place = place
+        return made
+    }
+
+    /// LLVMBuildBr.
+    public fn branch(_ target: LlvmBlock) {
+        let output = self.output
+        output.append("  br")
+        writeTarget(output, target)
+        finish(output)
+    }
+
+    /// LLVMBuildCondBr.
+    public fn branch(if condition: LlvmValue, _ yes: LlvmBlock, _ no: LlvmBlock, facts: LlvmFact[>..] = []) {
+        let output = self.output
+        output.append("  br ")
+        writeTyped(output, condition)
+        output.append(",")
+        writeTarget(output, yes)
+        output.append(",")
+        writeTarget(output, no)
+        finish(output, facts)
+    }
+
+    /// Branches by an integer (LLVMBuildSwitch, LLVMAddCase).
+    public fn branch(on value: LlvmValue, _ cases: (value: Int, target: LlvmBlock)[>..], otherwise: LlvmBlock) {
+        let output = self.output
+        let type = values[value.handle].type.spelling
+        output.append("  switch ")
+        writeTyped(output, value)
+        output.append(",")
+        writeTarget(output, otherwise)
+        output.append(" [ ")
+        for each in cases {
+            output.append(type)
+            output.append(" ")
+            output.append(each.value)
+            output.append(",")
+            writeTarget(output, each.target)
+            output.append(" ")
+        }
+
+        output.append("]")
+        finish(output)
+    }
+
+    /// The value that came with control, first in a block (LLVMBuildPhi,
+    /// LLVMAddIncoming).
+    public fn phi(_ type: LlvmType, _ incoming: (value: LlvmValue, from: LlvmBlock)[>..], as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, type, " = phi ", name)
+        output.append(type.spelling)
+        for i in 0..<incoming.count {
+            output.append(i == 0 ? " [ " : ", [ ")
+            write(output, incoming[i].value)
+            output.append(", %")
+            output.append(blocks[incoming[i].from.handle])
+            output.append(" ]")
+        }
+
+        finish(output)
+        return made
+    }
+
+    /// LLVMBuildRet, or LLVMBuildRetVoid where there is nothing to return.
+    public fn returns(_ value: LlvmValue? = none) {
+        let output = self.output
+        output.append("  ret ")
+        if let given = value {
+            writeTyped(output, given)
+        } else {
+            output.append("void")
+        }
+
+        finish(output)
+    }
+
+    /// LLVMBuildUnreachable.
+    public fn unreachable() {
+        let output = self.output
+        output.append("  unreachable")
+        finish(output)
+    }
+}
+
+// ---- The implementation that writes text --------------------------------
+
+/// How a value is written: a temporary, as nearly all are, or an integer by
+/// its number, with no string made of it.
+enum LlvmTextKind {
+    Temporary
+    Integer
+    Written
+}
+
+/// What the text implementation knows of a value, and how it spells what it
+/// is told.
+struct LlvmText {
+    let type: LlvmType
+    let kind: LlvmTextKind
+    let number: Int
+    let text: String
+
+    init(_ type: LlvmType, _ kind: LlvmTextKind, number: Int = 0, text: String = "") {
+        self.type = type
+        self.kind = kind
+        self.number = number
+        self.text = text
+    }
+
+    static fn of(_ operation: LlvmBinary) -> String => match operation {
+        case .Add                  => " = add"
+        case .Subtract             => " = sub"
+        case .Multiply             => " = mul"
+        case .DivideSigned         => " = sdiv"
+        case .DivideUnsigned       => " = udiv"
+        case .RemainderSigned      => " = srem"
+        case .RemainderUnsigned    => " = urem"
+        case .ShiftLeft            => " = shl"
+        case .ShiftRightLogical    => " = lshr"
+        case .ShiftRightArithmetic => " = ashr"
+        case .And                  => " = and"
+        case .Or                   => " = or"
+        case .Xor                  => " = xor"
+        case .FloatAdd             => " = fadd"
+        case .FloatSubtract        => " = fsub"
+        case .FloatMultiply        => " = fmul"
+        case .FloatDivide          => " = fdiv"
+        case .FloatRemainder       => " = frem"
+    }
+
+    static fn of(_ wraps: LlvmWrap) -> String => match wraps {
+        case .Wraps      => " "
+        case .NoSigned   => " nsw "
+        case .NoUnsigned => " nuw "
+        case .Never      => " nuw nsw "
+    }
+
+    static fn of(_ comparison: LlvmComparison) -> String => match comparison {
+        case .Equal                  => "eq"
+        case .NotEqual               => "ne"
+        case .SignedLess             => "slt"
+        case .SignedLessOrEqual      => "sle"
+        case .SignedGreater          => "sgt"
+        case .SignedGreaterOrEqual   => "sge"
+        case .UnsignedLess           => "ult"
+        case .UnsignedLessOrEqual    => "ule"
+        case .UnsignedGreater        => "ugt"
+        case .UnsignedGreaterOrEqual => "uge"
+    }
+
+    static fn of(_ comparison: LlvmFloatComparison) -> String => match comparison {
+        case .Equal             => "oeq"
+        case .NotEqual          => "one"
+        case .Less              => "olt"
+        case .LessOrEqual       => "ole"
+        case .Greater           => "ogt"
+        case .GreaterOrEqual    => "oge"
+        case .Ordered           => "ord"
+        case .Unordered         => "uno"
+        case .UnorderedEqual    => "ueq"
+        case .UnorderedNotEqual => "une"
+    }
+
+    static fn of(_ conversion: LlvmConversion) -> String => match conversion {
+        case .Truncate         => " = trunc"
+        case .ZeroExtend       => " = zext"
+        case .SignExtend       => " = sext"
+        case .FloatTruncate    => " = fptrunc"
+        case .FloatExtend      => " = fpext"
+        case .FloatToSigned    => " = fptosi"
+        case .FloatToUnsigned  => " = fptoui"
+        case .SignedToFloat    => " = sitofp"
+        case .UnsignedToFloat  => " = uitofp"
+        case .PointerToInteger => " = ptrtoint"
+        case .IntegerToPointer => " = inttoptr"
+        case .Bits             => " = bitcast"
+    }
+
+    static fn of(_ ordering: LlvmOrdering) -> String => match ordering {
+        case .Plain                  => ""
+        case .Unordered              => " unordered"
+        case .Monotonic              => " monotonic"
+        case .Acquire                => " acquire"
+        case .Release                => " release"
+        case .AcquireRelease         => " acq_rel"
+        case .SequentiallyConsistent => " seq_cst"
+    }
+
+    static fn of(_ change: LlvmAtomicChange) -> String => match change {
+        case .Exchange        => "xchg"
+        case .Add             => "add"
+        case .Subtract        => "sub"
+        case .And             => "and"
+        case .Or              => "or"
+        case .Xor             => "xor"
+        case .MinimumSigned   => "min"
+        case .MaximumSigned   => "max"
+        case .MinimumUnsigned => "umin"
+        case .MaximumUnsigned => "umax"
+    }
+
+    /// The module has the nodes (LlvmEmitter.tbaaHeader and its like).
+    static fn of(_ storage: LlvmStorage) -> String => match storage {
+        case .ArrayHeader    => ", !tbaa !9000006"
+        case .ReferenceCount => ", !tbaa !9000007"
+        case .Value          => ", !tbaa !9000008"
+        case .Number         => ", !tbaa !9000009"
+        case .Reference      => ", !tbaa !9000010"
+    }
+
+    static fn of(_ attribute: LlvmAttribute) -> String => match attribute {
+        case .NoUnwind                   => "nounwind"
+        case .WillReturn                 => "willreturn"
+        case .NoMemory                   => "memory(none)"
+        case .NoBuiltin                  => "nobuiltin"
+        case .ZeroExtended               => "zeroext"
+        case .SignExtended               => "signext"
+        case .NoAlias                    => "noalias"
+        case .NonNull                    => "nonnull"
+        case .NoUndefined                => "noundef"
+        case .ReadOnly                   => "readonly"
+        case .Aligned(let bytes)         => "align \(bytes)"
+        case .Dereferenceable(let bytes) => "dereferenceable(\(bytes))"
+        case .ResultPlace(let type)      => "sret(\(type.spelling))"
+    }
+
+    /// Attributes before what they are of, each with a space after it.
+    static fn before(_ output: TextBuilder, _ attributes: LlvmAttribute[>..]) {
+        for attribute in attributes {
+            output.append(LlvmText.of(attribute))
+            output.append(" ")
+        }
+    }
+
+    /// Attributes after it, each with a space before it.
+    static fn after(_ output: TextBuilder, _ attributes: LlvmAttribute[>..]) {
+        for attribute in attributes {
+            output.append(" ")
+            output.append(LlvmText.of(attribute))
+        }
+    }
+}
+
+extension LlvmBuilder {
+    fn add(_ text: LlvmText) -> LlvmValue {
+        values.append(text)
+        return LlvmValue(handle: values.count - 1)
+    }
+
+    /// Begins the line of an instruction that gives a value of the type.
+    /// (Pieces are written together where they can be: each one written
+    /// costs a call.)
+    fn begin(_ output: TextBuilder, _ type: LlvmType, _ instruction: String, _ name: LlvmName) -> LlvmValue {
+        var number = temporaries
+        match name {
+            case .Next                 => temporaries += 1
+            case .Temporary(let taken) => number = taken
+            case .Given(let given) => {
+                output.append("  %")
+                output.append(given)
+                output.append(instruction)
+                return add(LlvmText(type, .Written, text: "%" + given))
+            }
+        }
+
+        output.append("  %t")
+        output.append(number)
+        output.append(instruction)
+        return add(LlvmText(type, .Temporary, number: number))
+    }
+
+    fn write(_ output: TextBuilder, _ value: LlvmValue) {
+        match values[value.handle].kind {
+            case .Temporary => {
+                output.append("%t")
+                output.append(values[value.handle].number)
+            }
+            case .Integer => output.append(values[value.handle].number)
+            case .Written => output.append(values[value.handle].text)
+        }
+    }
+
+    fn writeTyped(_ output: TextBuilder, _ value: LlvmValue) {
+        output.append(values[value.handle].type.spelling)
+        if values[value.handle].kind == .Temporary {
+            output.append(" %t")
+            output.append(values[value.handle].number)
+        } else {
+            output.append(" ")
+            write(output, value)
+        }
+    }
+
+    /// The address an access or an offset is from, after the type.
+    fn writeAddress(_ output: TextBuilder, _ address: LlvmValue) {
+        if values[address.handle].kind == .Temporary {
+            output.append(", ptr %t")
+            output.append(values[address.handle].number)
+        } else {
+            output.append(", ptr ")
+            write(output, address)
+        }
+    }
+
+    fn writePath(_ output: TextBuilder, _ path: Int[>..]) {
+        for index in path {
+            output.append(", ")
+            output.append(index)
+        }
+    }
+
+    fn writeOrdering(_ output: TextBuilder, _ ordering: LlvmOrdering) {
+        output.append(LlvmText.of(ordering))
+    }
+
+    fn writeAlign(_ output: TextBuilder, _ align: Int) {
+        if align != 0 {
+            output.append(", align ")
+            output.append(align)
+        }
+    }
+
+    fn writeTarget(_ output: TextBuilder, _ block: LlvmBlock) {
+        output.append(" label %")
+        output.append(blocks[block.handle])
+    }
+
+    fn beginCall(_ output: TextBuilder, _ result: LlvmType, _ attributes: LlvmAttributes?, _ name: LlvmName) -> LlvmValue {
+        var made = LlvmValue(handle: -1)
+        if result.kind == .Void {
+            output.append("  call ")
+        } else {
+            made = begin(output, result, " = call ", name)
+        }
+
+        if let given = attributes {
+            LlvmText.before(output, given.result)
+        }
+
+        output.append(result.spelling)
+        output.append(" ")
+        return made
+    }
+
+    fn finishCall(_ output: TextBuilder, _ arguments: LlvmValue[>..], _ attributes: LlvmAttributes?, _ facts: LlvmFact[>..]) {
+        output.append("(")
+        for i in 0..<arguments.count {
+            if i > 0 {
+                output.append(", ")
+            }
+
+            output.append(values[arguments[i].handle].type.spelling)
+            output.append(" ")
+            if let given = attributes, i < given.parameters.count {
+                LlvmText.before(output, given.parameters[i])
+            }
+
+            write(output, arguments[i])
+        }
+
+        output.append(")")
+        if let given = attributes {
+            LlvmText.after(output, given.function)
+        }
+
+        finish(output, facts)
+    }
+
+    /// Ends an instruction's line: what is known of it, and its place.
+    fn finish(_ output: TextBuilder, _ facts: LlvmFact[>..] = []) {
+        for fact in facts {
+            match fact {
+                case .Storage(let storage)          => output.append(LlvmText.of(storage))
+                case .AliasScope(let scopes)        => writeNode(output, ", !alias.scope !", scopes.handle)
+                case .NoAlias(let scopes)           => writeNode(output, ", !noalias !", scopes.handle)
+                case .InvariantLoad                 => output.append(", !invariant.load !{}")
+                case .InvariantGroup                => output.append(", !invariant.group !{}")
+                case .NonNull                       => output.append(", !nonnull !{}")
+                case .NoUndefined                   => output.append(", !noundef !{}")
+                case .Range(let type, let a, let b) => output.append(", !range !{\(type.spelling) \(a), \(type.spelling) \(b)}")
+                case .Aligned(let bytes)            => output.append(", !align !{i64 \(bytes)}")
+                case .Dereferenceable(let bytes)    => output.append(", !dereferenceable !{i64 \(bytes)}")
+                case .Weights(let yes, let no)      => output.append(", !prof !{!\"branch_weights\", i32 \(yes), i32 \(no)}")
+                case .Unpredictable                 => writeNode(output, ", !unpredictable !", 9000011)
+            }
+        }
+
+        output.append(place)
+        output.append("\n")
+    }
+
+    fn writeNode(_ output: TextBuilder, _ kind: String, _ number: Int) {
+        output.append(kind)
+        output.append(number)
+    }
+}

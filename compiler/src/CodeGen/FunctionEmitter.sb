@@ -29,6 +29,10 @@ public final class FunctionEmitter {
     /// copies' (LlvmEmitterVectorised.sb's featureCopies).
     let calls: String
 
+    /// What writes it; the files not moved onto it yet write beside it
+    /// (LlvmBuilderBridge.sb).
+    let builder: LlvmBuilder
+
     /// Whether this is a build for AVX2 or AVX-512 of a function taking or
     /// giving a vector, called through its entry that passes them in memory
     /// (LlvmEmitterVectorised.sb): not 'noinline', so that the entry, and a
@@ -45,12 +49,6 @@ public final class FunctionEmitter {
 
     /// For each block argument, the values that reach it and the label each comes from.
     var incoming: Dictionary<SilArgument, (value: String, from: String)[>..]> = [:]
-
-    /// Blocks created while writing: edge blocks and trap blocks.
-    let extra: TextBuilder = TextBuilder()
-
-    /// Scratch slots, allocated once in the entry block so that a loop does not grow the stack.
-    let entryAllocas: TextBuilder = TextBuilder()
 
     /// The slots whose lifetimes are marked where they are used (LlvmLifetimes).
     var lifetimeSlots: String[>..] = []
@@ -120,16 +118,8 @@ public final class FunctionEmitter {
     /// a block, or null.
     var reuseTokens: Dictionary<SilInstruction, String> = [:]
 
-    var output: TextBuilder = TextBuilder()
-    var currentLabel: String = ""
-    var temporaries: Int = 0
-    var extraBlocks: Int = 0
-
     /// The function's subprogram, when there is debug information.
     var scope: String? = none
-
-    /// The '!dbg' attachment for what is being written now.
-    var dbg: String = ""
 
     /// The trap site the runtime is told of before a call that may trap.
     var site: String = "null"
@@ -143,6 +133,7 @@ public final class FunctionEmitter {
 
     public init(_ emitter: LlvmEmitter, _ function: SilFunction, suffix: String = "", copy: Bool = false, entered: Bool = false, calls: String? = none) {
         self.emitter = emitter
+        builder = LlvmBuilder(emitter.llvm)
         self.function = function
         self.suffix = suffix
         self.copy = copy
@@ -2071,7 +2062,7 @@ extension FunctionEmitter {
                     continue
                 }
 
-                entryAllocas.append(SilType.isInMemory(argument.type) ? "  \(slot) = alloca ptr\n" : "  \(slot) = alloca \(LlvmEmitter.type(argument.type))\(LlvmEmitter.storageAlign(argument.type))\n")
+                entryAllocas.append(SilType.isInMemory(argument.type) ? "  \(slot) = alloca ptr\n" : "  \(slot) = alloca \(LlvmEmitter.type(argument.type))\(LlvmEmitter.storageAlignText(argument.type))\n")
                 entryAllocas.append("  store \(LlvmEmitter.valueType(argument.type)) \(names[argument]!), ptr \(slot)\n")
                 for (variable, expression) in declarations {
                     entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(variable!), metadata !DIExpression(\(expression)))\(entryLocation)\n")
@@ -2143,12 +2134,6 @@ extension FunctionEmitter {
         line("call void @sable_global_once(ptr \(token), ptr @\(LlvmEmitter.global(SilGen.globalInitPrefix + name)))")
         line("br label %\(done)")
         continueAt(done)
-    }
-
-    fn fresh() -> String {
-        let name = "%t\(temporaries)"
-        temporaries += 1
-        return name
     }
 
     /// Of a product by a constant 2^k (1 <= k <= n - 2) of n-bit integers,
@@ -2490,13 +2475,6 @@ extension FunctionEmitter {
         return name
     }
 
-    fn line(_ text: String) {
-        output.append("  ")
-        output.append(text)
-        output.append(dbg)
-        output.append("\n")
-    }
-
     /// Instructions as they are written, a line each (LlvmEmitter.loadRef).
     fn raw(_ lines: String) {
         output.append(lines)
@@ -2601,12 +2579,6 @@ extension FunctionEmitter {
         output.append(label)
         output.append(":\n")
         currentLabel = label
-    }
-
-    fn newLabel(_ stem: String) -> String {
-        let label = "\(stem)\(extraBlocks)"
-        extraBlocks += 1
-        return label
     }
 
     /// Traps unless the index, and the elements after it, as many as are

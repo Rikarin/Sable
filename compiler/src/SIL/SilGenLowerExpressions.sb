@@ -1776,10 +1776,11 @@ extension FunctionLowering {
     }
 
     /// The slot 'move' takes a local's, or a spilled parameter's, value out
-    /// of: none for one a closure shares, in a box.
+    /// of: none for one a closure shares, in a box, and for what an array
+    /// lends a 'for', which is the array's.
     fn movedSlot(_ operand: BoundExpression) -> AllocStackInst? {
         if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(.Of(local.local)) ?? false) {
-            return found
+            return found.unmanaged && SilGen.isMoveOnly(found.elementType) ? none : found
         }
 
         if let parameter = operand as? BoundParameterAccess, let spilledSlot = spilled[parameter.parameter] {
@@ -1789,17 +1790,25 @@ extension FunctionLowering {
         return none
     }
 
-    /// The address of a stored field 'move' takes out of a local struct
-    /// ('move s.field', 'move s.inner.field'): every struct on the way held
-    /// in the slot by value, copyable and with no deinit, which would need
-    /// the field; none for anything else, which 'move' copies.
+    /// The address of a stored field 'move' takes out of a local struct, or
+    /// of an element out of a tuple ('move s.field', 'move s.inner.field',
+    /// 'move t.0'): every struct on the way held in the slot by value,
+    /// copyable and with no deinit, which would need the field; none for
+    /// anything else, which 'move' copies.
     fn movedField(_ operand: BoundExpression) -> SilValue? {
-        var accesses: BoundFieldAccess[>..] = []
+        var accesses: BoundExpression[>..] = []
         var root = operand
-        while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
-            sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
-            accesses.insert(access, at: 0)
-            root = receiver
+        while true {
+            if let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
+                sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
+                accesses.insert(access, at: 0)
+                root = receiver
+            } else if let element = root as? BoundTupleElementAccess, let tuple = lowerType(element.receiver.type), SilGen.isMoveOnly(tuple) {
+                accesses.insert(element, at: 0)
+                root = element.receiver
+            } else {
+                break
+            }
         }
 
         guard !accesses.isEmpty, let slot = movedSlot(root) else {
@@ -1809,12 +1818,22 @@ extension FunctionLowering {
         var indices: Int[>..] = []
         var type = slot.elementType
         for access in accesses {
+            if let element = access as? BoundTupleElementAccess {
+                guard let tuple = type as? TupleType, element.index < tuple.elements.count, !SilType.isIndirect(tuple) else {
+                    return none
+                }
+
+                indices.append(element.index)
+                type = tuple.elements[element.index]
+                continue
+            }
+
             guard let structType = type as? StructType, structType.deinitFunction == none, !structType.isNoncopyable, !structType.isInline,
                 !SilType.isIndirect(structType), !SilType.isInMemory(structType) else {
                 return none
             }
 
-            let index = structType.fieldIndex(access.field.name)
+            let index = structType.fieldIndex((access as! BoundFieldAccess).field.name)
             if index < 0 {
                 return none
             }
@@ -1823,13 +1842,13 @@ extension FunctionLowering {
             type = structType.fields[index].type
         }
 
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType || MoveChecker.isMoveOnly(type) || SilType.mentionsOpaque(type) {
+        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType || SilType.mentionsOpaque(type) {
             return none
         }
 
         var address: SilValue = slot
-        for index in indices {
-            address = emit(StructElementAddrInst(address, index))
+        for (i, index) in indices.enumerated() {
+            address = accesses[i] is BoundTupleElementAccess ? emit(TupleElementAddrInst(address, index)) : emit(StructElementAddrInst(address, index))
         }
 
         return address

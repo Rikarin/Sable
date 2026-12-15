@@ -514,7 +514,7 @@ The subtyping relation is deliberately small:
   T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
-  T            <: any P        when T: P  (existential erasure, boxes)
+  T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
   A | B        <: any Any                 (what the union holds, boxed: §3.1)

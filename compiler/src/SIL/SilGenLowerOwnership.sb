@@ -232,13 +232,17 @@ extension FunctionLowering {
                 return none
             }
 
-            if elements is BoundParameterAccess, isBorrowable(elements), let lentArray = borrow(elements) {
-                if let at = self.expression(elementIndex) {
-                    return emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, at]))
-                }
-
+            // Or out of an array reached another way: a tuple's, a captured one (#989).
+            guard let lentArray = borrow(elements), let at = self.expression(elementIndex) else {
                 return none
             }
+
+            let element = emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, at]))
+            if !isParameter(lentArray) {
+                lentFrom[element] = lentArray
+            }
+
+            return element
         }
 
         // So is a move-only field of something in memory: a method that
@@ -260,17 +264,20 @@ extension FunctionLowering {
             return hold(inObject)
         }
 
-        // And one of what 'x!', or a test, finds in an optional: lent out
-        // of that, which is (#972).
-        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct, isMoveOnly(expression),
-            narrowedUnion(receiver) != none || (receiver as? BoundConversion)?.isForceUnwrap == true {
-            guard let holder = borrow(receiver), let structType = holder.type as? StructType, structType.fieldIndex(access.field.name) >= 0 else {
+        // So is an element of a tuple that holds a move-only one: where the
+        // tuple is in memory, or out of the tuple, lent (#989).
+        if let element = expression as? BoundTupleElementAccess, sub(element.receiver.type) is TupleTypeSymbol, isMoveOnly(expression) {
+            if let inPlace = place(expression) {
+                return hold(emit(LoadBorrowInst(inPlace)))
+            }
+
+            guard let holder = borrow(element.receiver), holder.type is TupleType else {
                 return none
             }
 
-            let field = emit(StructExtractInst(holder, structType.fieldIndex(access.field.name)))
-            lentFrom[field] = holder
-            return field
+            let part = emit(TupleExtractInst(holder, element.index))
+            lentFrom[part] = holder
+            return part
         }
 
         // So is one a closure captures, in its box. The box is held by the
@@ -284,6 +291,23 @@ extension FunctionLowering {
             let borrowedInBox = emit(LoadBorrowInst(boxedAddress))
             endAll(boxes)
             return hold(borrowedInBox)
+        }
+
+        // And one of a struct lent another way: what 'x!', a test or a '?.'
+        // finds in an optional, an array's element, a call's result, a
+        // captured variable (#972, #989).
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct, isMoveOnly(expression),
+            narrowedUnion(receiver) != none || !isBorrowable(receiver) {
+            guard let holder = borrow(receiver), let structType = holder.type as? StructType, structType.fieldIndex(access.field.name) >= 0 else {
+                return none
+            }
+
+            let field = emit(StructExtractInst(holder, structType.fieldIndex(access.field.name)))
+            if !isParameter(holder) {
+                lentFrom[field] = holder
+            }
+
+            return field
         }
 
         // A property of a type parameter of unspecialised code: its getter's result.
@@ -873,6 +897,18 @@ extension FunctionLowering {
     fn convert(_ error: SilValue, _ to: SilType, _ at: SyntaxNode) -> SilValue? {
         if error.type == to {
             return error
+        }
+
+        // 'any Error' may be copied as any existential may (makeExistential).
+        if to == generator.anyErrorType() && SilGen.isMoveOnly(error.type) {
+            let name = generator.types.firstType(loweredTo: error.type)?.toDisplayString() ?? error.type.description
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                at.span,
+                "a value of @noncopy type '\(name)' cannot be 'any Error': copies of one share what it holds, and a cast copies it out; "
+                + "make the error a copyable type, with what is @noncopy in a class it holds"
+            )
+            return none
         }
 
         if current == none {

@@ -216,6 +216,16 @@ borrow it. A union that may hold a `@noncopy` value is `@noncopy` itself;
 narrowed to several members, it is moved as the smaller union before it is
 lent as one.
 
+What else holds a `@noncopy` value is `@noncopy` with it, at any depth: a
+tuple, an optional, an array, a struct or union with such a field. A tuple is
+moved whole, or taken apart by a pattern — `let (f, n) = move t`,
+`case (let f, 1)`, `if let (f, n) = next()` — each name having its part and
+what none names ending there; `move t.0` takes one element, and the others
+stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
+of an array's elements. A class and a closure share theirs, so it is lent out
+of them and never taken. An `any P` may be copied, and what it holds with it,
+so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
+
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
 holds it: the field is dead until written again, and so is the whole local,

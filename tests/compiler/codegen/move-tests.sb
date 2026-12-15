@@ -2869,3 +2869,516 @@ fn main() {
         default: print("made")
     }
 }
+
+//=== a-tuple-that-holds-a-noncopy-value-is-moved-and-taken-apart
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #989: a tuple of a @noncopy value is @noncopy as that is, at any depth:
+// moved whole, lent in parts, taken apart by a pattern, each File closed
+// once whichever way control leaves.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+@noncopy
+union Shape {
+    One(File)
+    Two(File, Int)
+    Nothing
+}
+
+enum Oops: Error {
+    Bad
+}
+
+struct Box<T: ~Copyable> {
+    var value: T
+}
+
+fn show(_ t: (File, Int)) -> Int {
+    return t.0.n + look(t.0) + t.1
+}
+
+fn change(_ t: inout (File, Int)) {
+    t.0.bump()
+    t.1 += 1
+}
+
+fn renew(_ t: inout (File, Int)) {
+    t = (File(t.0.n + 1), 0)
+}
+
+fn parts(_ t: consuming (File, Int)) -> Int {
+    let (f, n) = move t
+    return f.n + n
+}
+
+fn first(_ t: consuming (File, File)) -> Int {
+    let f = move t.0
+    return f.n * 10 + t.1.n
+}
+
+fn pass<T: ~Copyable>(_ t: consuming T) -> T {
+    return move t
+}
+
+fn paths(_ k: Int) throws(Oops) -> Int {
+    let t = (File(k), File(k + 10))
+    if k == 1 {
+        return 0
+    }
+    let (f, g) = move t
+    if k == 2 {
+        return f.n
+    }
+    if k == 3 {
+        throw Oops.Bad
+    }
+    return f.n + g.n
+}
+
+fn total(_ files: (File, Int)[>..]) -> Int {
+    var sum = 0
+    for (f, n) in files {
+        sum += f.n * n
+    }
+    return sum
+}
+
+fn maybe(_ k: Int) -> (File, Int)? {
+    if k == 0 {
+        return none
+    }
+    return (File(k), k)
+}
+
+@main
+fn main() {
+    print("apart")
+    let t = (File(1), 2)
+    print(show(t))
+    let (f, n) = move t
+    print(f.n + n)
+    let (_, m) = (File(3), 4)
+    print(m)
+    let ((a, b), c) = ((File(5), "x" + "y"), File(6))
+    print("\(a.n) \(b) \(c.n)")
+
+    print("parts")
+    print(parts((File(7), 1)))
+    print(first((File(8), File(9))))
+    let pair = (File(10), File(11))
+    print(eat(move pair.0))
+    print(pair.1.n)
+    var changing = (File(12), 0)
+    change(&changing)
+    renew(&changing)
+    print(show(changing))
+
+    print("paths")
+    for k in 1...4 {
+        do {
+            print(try paths(k))
+        } catch {
+            print("caught")
+        }
+    }
+
+    print("patterns")
+    for k in 0...2 {
+        if let (g, i) = maybe(k) {
+            print(g.n + i)
+        } else {
+            print("none")
+        }
+    }
+    match (File(30), 2) {
+        case (let g, 1) => print("one \(g.n)")
+        case (let g, let i) => print("\(g.n) \(i)")
+    }
+    for k in 0...2 {
+        let shape = k == 0 ? Shape.Two(File(31), k) : k == 1 ? Shape.One(File(32)) : Shape.Nothing
+        match move shape {
+            case .Two(let g, _) => print("two \(g.n)")
+            case .One(let g) => print("one \(eat(move g))")
+            case .Nothing => print("nothing")
+        }
+    }
+
+    print("generic")
+    let given = pass((File(40), 1))
+    print(show(given))
+    let box = Box { value: move given }
+    print(box.value.0.n + box.value.1)
+
+    print("array")
+    var files: (File, Int)[>..] = []
+    files.append((File(50), 2))
+    files.append((File(51), 3))
+    files[0].0.bump()
+    print(total(files))
+    let last = files.removeLast()
+    print(last.0.n)
+
+    print("closure")
+    let held = (File(70), 1)
+    let sum = { held.0.n + held.1 }
+    print(sum() + sum())
+}
+
+//=== a-tuple-that-holds-a-noncopy-value-is-not-copied
+//@ run: check
+//@ view: claims
+// #989: each of these compiled, and closed one File twice.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+class Shared {
+    var t: (File, Int)
+
+    init() {
+        t = (File(1), 2)
+    }
+}
+
+struct Wrapped {
+    var t: (File, Int)
+}
+
+struct Box<T: ~Copyable> {
+    var value: T
+}
+
+fn local() {
+    let t = (File(1), 2)
+    let u = t
+    print(t.1 + u.1)   //! S3057 't' is used after its value was moved out of it
+}
+
+fn nested() {
+    let t = (1, (File(1), 2))
+    let u = t
+    print(t.0 + u.0)   //! S3057 '(Int, (File, Int))' is @noncopy
+}
+
+fn union(_ t: consuming (File | Int, Int)) {
+    let u = move t
+    print(t.1 + u.1)   //! S3057 '(File | Int, Int)' is @noncopy
+}
+
+fn lent(_ t: (File, Int)) -> (File, Int) {
+    return t   //! S3058 a parameter of @noncopy type '(File, Int)' is borrowed
+}
+
+fn changed(_ t: inout (File, Int)) -> (File, Int) {
+    return t   //! S3059 is the caller's, lent for the call
+}
+
+fn generic<T: ~Copyable>(_ t: (T, Int)) -> (T, Int) {
+    return t   //! S3058 a parameter of @noncopy type '(File, Int)' is borrowed
+}
+
+fn boxed<T: ~Copyable>(_ box: Box<T>) -> Box<T> {
+    return box   //! S3058 a parameter of @noncopy type 'Box<(File, Int)>' is borrowed
+}
+
+fn shared(_ shared: Shared) -> (File, Int) {
+    return shared.t   //! S3059 cannot be moved out of a field or an element
+}
+
+fn wrapped() {
+    let w = Wrapped { t: (File(1), 2) }
+    let v = w
+    print(w.t.1 + v.t.1)   //! S3057 'Wrapped' is @noncopy
+}
+
+fn element(_ files: (File, Int)[>..]) -> (File, Int) {
+    return files[0]   //! S3059 cannot be moved out of an array's element
+}
+
+fn part() {
+    let t = (File(1), File(2))
+    let f = move t.0
+    print(f.n + t.0.n)   //! S3057 't.0' is used after its value was moved out of it
+}
+
+fn apart() {
+    let t = (File(1), 2)
+    let (f, n) = t
+    print(f.n + n + t.1)   //! S3057 't' is used after its value was moved out of it
+}
+
+fn captured() {
+    let t = (File(1), 2)
+    let n = { t.1 }
+    let u = move t   //! S3058 't' is captured by a closure
+    print(n() + u.1)
+}
+
+fn looped(_ files: (File, Int)[>..]) {
+    for (f, n) in files {
+        print(eat(move f) + n)   //! S3059 cannot be moved out of a field or an element
+    }
+}
+
+fn loopedInClosure(_ files: (File, Int)[>..]) {
+    for (f, _) in files {   //! S3058 'f' is @noncopy and only lent to this 'for' by the array
+        let n = { f.n }
+        print(n())
+    }
+}
+
+@main
+fn main() {
+    _ = generic((File(1), 2))
+    _ = boxed(Box { value: (File(1), 2) })
+}
+
+//=== what-holds-a-noncopy-value-lends-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #989: what else can hold one closes it once: an array, an array of them,
+// a struct, an object, a closure's captures, what a call gives.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+struct Holder {
+    let file: File
+    let files: File[]
+    let k: Int
+}
+
+class Shared {
+    let files: File[]
+
+    init() {
+        files = [File(20), File(21)]
+    }
+}
+
+protocol Numbered {
+    fn number() -> Int
+}
+
+extension File: Numbered {
+    fn number() -> Int => n
+}
+
+fn made(_ n: Int) -> Holder {
+    return Holder { file: File(n), files: [File(n + 1)], k: n }
+}
+
+fn several() -> File[] {
+    return [File(30), File(31)]
+}
+
+fn firstOf() -> Int {
+    for f in several() {
+        return f.n
+    }
+    return 0
+}
+
+fn run(_ body: () -> Void) {
+    body()
+    body()
+}
+
+fn number(_ file: some Numbered) -> Int => file.number()
+
+@main
+fn main() {
+    print("array")
+    let holders = [made(1)]
+    print(look(holders[0].file) + holders[0].file.n + holders[0].k)
+    let nested = [[File(3)], [File(4), File(5)]]
+    print(nested[1][0].n + nested[1].count)
+
+    print("struct")
+    let holder = made(6)
+    for f in holder.files {
+        print(f.n)
+    }
+    run({ print(look(holder.file) + holder.files[0].n) })
+    print(look(made(8).file))
+
+    print("object")
+    let shared = Shared()
+    for f in shared.files {
+        print(f.n)
+    }
+
+    print("call")
+    for f in several() {
+        if f.n == 30 {
+            continue
+        }
+        print(f.n)
+    }
+    for f in several() {
+        print(f.n)
+        break
+    }
+    print(firstOf())
+
+    print("existential")
+    let file = File(40)
+    print(number(file))
+}
+
+//=== a-noncopy-value-is-not-an-existential
+//@ run: check
+//@ view: claims
+// #989: 'any P' may be copied, and 'as?', 'is' and a generic call it is
+// opened for copied what it held: one File was closed twice. 'some P' is
+// the type itself, and lends it.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn eat(_ file: consuming File) -> Int {
+    return file.n
+}
+
+protocol P {
+    fn k() -> Int
+}
+
+extension File: P {
+    fn k() -> Int => n
+}
+
+struct Holder: P {
+    let t: (File, Int)
+
+    fn k() -> Int => t.1
+}
+
+class Shared: P {
+    let file: File
+
+    init() {
+        file = File(1)
+    }
+
+    fn k() -> Int => file.n
+}
+
+@noncopy
+struct Failed: Error {
+    let n: Int
+
+    deinit {
+        print("over \(n)")
+    }
+}
+
+fn fails() throws {
+    throw Failed { n: 1 }   //! S3058 a value of @noncopy type 'Failed' cannot be 'any Error'
+}
+
+fn take(_ p: any P) -> Int => p.k()
+fn lend(_ p: some P) -> Int => p.k()
+
+@main
+fn main() {
+    let a: any P = File(1)   //! S3058 a value of @noncopy type 'File' cannot be 'any P'
+    print(a.k())
+    let file = File(2)
+    print(take(file))   //! S3058 take it as 'some P', or hold it in a class that conforms
+    let all: (any P)[] = [Holder { t: (File(3), 4) }]   //! S3058 'Holder' cannot be 'any P'
+    print(all.count)
+    print(lend(file))
+    print(take(Shared()))
+    try? fails()
+}

@@ -92,11 +92,25 @@ extension FunctionLowering {
         }
 
         if let declaration = statement as? BoundPatternDeclaration {
+            // 'for (f, n) in files': an element lent, and each part of it.
+            if let element = declaration.initializer as? BoundLocalAccess, let held = slots[element.local], held.unmanaged, SilGen.isMoveOnly(held.elementType), lendsParts(declaration.pattern, held.elementType) {
+                let lent = emit(LoadBorrowInst(held))
+                lendParts(declaration.pattern, lent)
+                _ = emit(EndBorrowInst(lent))
+                return
+            }
+
             guard let value = self.expression(declaration.initializer) else {
                 return
             }
 
             if takesApart(declaration.pattern, value) {
+                return
+            }
+
+            // One that cannot be copied is taken apart wherever it was (#989).
+            if takesInPieces(declaration.pattern, value) {
+                taking(declaration.pattern, value)
                 return
             }
 
@@ -794,11 +808,15 @@ extension FunctionLowering {
                 return
             }
 
-            // A borrowed parameter's: the value it is lent.
-            if loop.sequence is BoundParameterAccess, isBorrowable(loop.sequence), let lentArray = borrow(loop.sequence) {
+            // A borrowed parameter's, a field's, a call's result: the value lent.
+            if let lentArray = borrow(loop.sequence) {
                 forArrayInPlace(loop, lentArray, moveOnly.element)
-                return
+                if !isParameter(lentArray) {
+                    end(lentArray)
+                }
             }
+
+            return
         }
 
         guard let element = loop.element, let sequence = self.expression(loop.sequence), let elementType = ArrayType.elementOf(sequence.type), slotFor(element, loop.syntax) != none else {
@@ -830,7 +848,7 @@ extension FunctionLowering {
         // The loop walks a copy of the array that nothing else can change,
         // so each element stays alive and as it is while it is the loop's:
         // the variable holds it unretained, read in place.
-        if !elementType.isTrivial && !boxed.contains(element) && closure == none && generatorState == none && !FunctionLowering.moves(loop.body, element) && (elementType as? NominalType)?.isNoncopyable != true, let elementSlot = slotFor(element, loop.syntax) {
+        if !elementType.isTrivial && !boxed.contains(element) && closure == none && generatorState == none && !FunctionLowering.moves(loop.body, element) && !SilGen.holdsMoveOnly(elementType), let elementSlot = slotFor(element, loop.syntax) {
             elementSlot.unmanaged = true
             let lentArray = emit(LoadBorrowInst(array))
             let borrowed = emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))]))
@@ -884,9 +902,13 @@ extension FunctionLowering {
         }
 
         fn endLend(_ lentArray: SilValue) {
-            if lentArray is LoadBorrowInst {
+            if place.type is AddressType {
                 _ = emit(EndBorrowInst(lentArray))
             }
+        }
+
+        if capturesElement(loop.element!, loop.syntax) {
+            return
         }
 
         guard let elementSlot = slotFor(loop.element!, loop.syntax) else {
@@ -934,13 +956,18 @@ extension FunctionLowering {
 
     /// True when the code moves the parameter's value out: 'move p'.
     static fn movesParameter(_ node: BoundNode, _ parameter: ParameterSymbol) -> Bool {
-        // 'move p', 'match move p', or 'move p.field' ('p.inner.field'),
+        // 'move p', 'match move p', or 'move p.field' ('p.inner.field', 'p.0'),
         // which takes the field out of the slot (#836).
         if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move {
             var root = unary.operand
-            while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
-                receiver.type.typeKind == .Struct {
-                root = receiver
+            while true {
+                if let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, receiver.type.typeKind == .Struct {
+                    root = receiver
+                } else if let element = root as? BoundTupleElementAccess {
+                    root = element.receiver
+                } else {
+                    break
+                }
             }
 
             if let moved = root as? BoundParameterAccess, moved.parameter === parameter {

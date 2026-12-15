@@ -865,14 +865,14 @@ extension FunctionLowering {
 
         let known = sub(receiver.type)
         if let array = known as? ArrayTypeSymbol {
-            return generator.arrayProperty(array, property.name)
+            return generator.arrayProperty(array, property)
         }
 
         guard let concrete = nominal(known), concrete.typeKind != .Protocol else {
             return none
         }
 
-        return SilGen.findField(concrete, property.name)
+        return SilGen.findField(concrete, meeting: property)
     }
 
     /// A protocol's subscript used where Self is now an array: the array's
@@ -903,7 +903,7 @@ extension FunctionLowering {
         }
 
         // The requirement's own default ('static var kind: String { get => "" }') where no extension gives one.
-        let chosen = SilGen.isExtensionOnly(property) ? property : FunctionLowering.defaultStaticField(property) ?? property
+        let chosen = SilGen.isExtensionOnly(property) ? property : defaultStaticField(property, sub(on.referencedType)) ?? property
         guard let getter = generator.getterOf(chosen) else {
             return missing(access, "'\(property.name)' on '\(sub(on.referencedType).toDisplayString())'")
         }
@@ -927,14 +927,14 @@ extension FunctionLowering {
 
         let known = sub(on.referencedType)
         if let array = known as? ArrayTypeSymbol {
-            guard let own = generator.arrayStaticProperty(array, property.name) else {
+            guard let own = generator.arrayStaticProperty(array, property) else {
                 return none
             }
 
             return BoundFieldAccess(access.syntax, none, own, type: access.type)
         }
 
-        guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, property.name) else {
+        guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, meeting: property) else {
             return none
         }
 
@@ -944,12 +944,14 @@ extension FunctionLowering {
         return witness
     }
 
-    /// A type's own static property (not its protocols' defaults), by name.
-    static fn staticField(_ concrete: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+    /// A type's own static property (not its protocols' defaults) that meets
+    /// a protocol's.
+    static fn staticField(_ concrete: NamedTypeSymbol, meeting requirement: FieldSymbol) -> FieldSymbol? {
+        var sight = ConformanceSight(concrete, meeting: requirement)
         var at: NamedTypeSymbol? = concrete.originalDefinition
         while let type = at {
             for member in type.members {
-                if let found = member as? FieldSymbol, found.name == name, found.isStatic {
+                if let found = member as? FieldSymbol, found.name == requirement.name, found.isStatic, sight.counts(found) {
                     return found
                 }
             }
@@ -962,13 +964,19 @@ extension FunctionLowering {
 
     /// The default an extension of the requirement's protocol gives a static
     /// property.
-    static fn defaultStaticField(_ requirement: FieldSymbol) -> FieldSymbol? {
+    fn defaultStaticField(_ requirement: FieldSymbol, _ known: TypeSymbol) -> FieldSymbol? {
         guard let protocolType = requirement.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
             return none
         }
 
+        let concrete = nominal(known)
+        var sight = ConformanceSight(concrete ?? protocolType, concrete == none ? none : protocolType)
         for member in protocolType.originalDefinition.members {
-            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic {
+            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic, sight.counts(f) {
+                if let array = known as? ArrayTypeSymbol, !generator.compilation.arraySees(array, f, protocolType) {
+                    continue
+                }
+
                 return f
             }
         }

@@ -1,0 +1,164 @@
+module Compiler.CodeGen
+
+// What the emitter builds IR with (CodeGen/LlvmBuilder.sb): the text of each
+// instruction, and that each can be built by LLVM's C API too, as
+// sable-llvm exports it. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.SIL
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+
+/// What 'body' builds, its parameters 'p0', 'p1' ... of the types.
+fn built(_ types: LlvmType[>..] = [], _ body: (LlvmBuilder, LlvmValue[>..]) -> ()) -> String {
+    let builder = LlvmBuilder(LlvmModule())
+    var parameters: LlvmValue[>..] = []
+    for i in 0..<types.count {
+        parameters.append(builder.value(types[i], "%p\(i)"))
+    }
+
+    body(builder, parameters)
+    return builder.entry.build() + builder.output.build() + builder.end.build()
+}
+
+@test
+fn typesAreSpeltAsLlvmDoes() {
+    expect(LlvmType.integer(64) === LlvmType.i64)
+    expect(LlvmType.integer(24).spelling == "i24")
+    expect(LlvmType.structure([.i8, .array(4, .pointer)]).spelling == "{ i8, [4 x ptr] }")
+    expect(LlvmType.packed([.i8, .double]).spelling == "<{ i8, double }>")
+    expect(LlvmType.vector(4, .float) == LlvmType.vector(4, .float))
+    expect(LlvmType.structure([.i8, .array(4, .pointer)]).part(1).part(3) == .pointer)
+}
+
+@test
+fn arithmetic() {
+    let text = built([.i32, .i32, .double]) { b, p in
+        let sum = b.binary(.Add, p[0], p[1], wraps: .NoSigned)
+        let less = b.compare(.SignedLess, sum, b.integer(.i32, 7))
+        let wide = b.convert(.ZeroExtend, sum, to: .i64)
+        _ = b.select(less, wide, b.zero(.i64))
+        _ = b.compareFloats(.Unordered, p[2], b.negateFloat(p[2]))
+        _ = b.binary(.FloatMultiply, p[2], b.freeze(p[2]))
+    }
+
+    expect(text == "  %t0 = add nsw i32 %p0, %p1\n  %t1 = icmp slt i32 %t0, 7\n  %t2 = zext i32 %t0 to i64\n  %t3 = select i1 %t1, i64 %t2, i64 0\n  %t4 = fneg double %p2\n  %t5 = fcmp uno double %p2, %t4\n  %t6 = freeze double %p2\n  %t7 = fmul double %p2, %t6\n")
+}
+
+@test
+fn vectorsAndAggregates() {
+    let lanes = LlvmType.vector(4, .i32)
+    let pair = LlvmType.structure([.i64, .structure([.pointer, .i1])])
+    let text = built([lanes, pair]) { b, p in
+        let one = b.lane(p[0], at: 1)
+        _ = b.setLane(p[0], at: 2, one)
+        _ = b.shuffle(p[0], b.poison(lanes), [3, 2])
+        _ = b.splat(lanes, one)
+        let flag = b.part(p[1], [1, 1])
+        _ = b.setPart(b.undefined(pair), [1, 1], flag)
+        _ = b.compare(.Equal, p[0], b.zero(lanes))
+    }
+
+    expect(text == "  %t0 = extractelement <4 x i32> %p0, i64 1\n  %t1 = insertelement <4 x i32> %p0, i32 %t0, i64 2\n  %t2 = shufflevector <4 x i32> %p0, <4 x i32> poison, <2 x i32> <i32 3, i32 2>\n  %t3 = insertelement <4 x i32> poison, i32 %t0, i64 0\n  %t4 = shufflevector <4 x i32> %t3, <4 x i32> poison, <4 x i32> zeroinitializer\n  %t5 = extractvalue { i64, { ptr, i1 } } %p1, 1, 1\n  %t6 = insertvalue { i64, { ptr, i1 } } undef, i1 %t5, 1, 1\n  %t7 = icmp eq <4 x i32> %p0, zeroinitializer\n")
+}
+
+/// A slot is made where the function starts, wherever it is asked for.
+@test
+fn memory() {
+    let pair = LlvmType.structure([.i64, .pointer])
+    let text = built([.pointer, .i64]) { b, p in
+        let held = b.load(.pointer, p[0], align: 1, facts: [.NonNull, .Storage(.Reference)])
+        let slot = b.slot(pair, align: 16)
+        b.store(held, b.partAddress(slot, pair, [1]))
+        _ = b.load(.i8, b.advance(p[0], by: p[1], .i8))
+        _ = b.load(.i64, p[0], align: 8, ordering: .Acquire)
+        b.store(p[1], p[0], align: 8, ordering: .Release)
+        b.change(p[0], .Add, p[1], .Monotonic, align: 8)
+        _ = b.part(b.compareExchange(p[0], p[1], b.integer(.i64, 0), .AcquireRelease, .Acquire, align: 8, mayFail: true), [1])
+        b.fence(.SequentiallyConsistent)
+    }
+
+    expect(text == "  %t1 = alloca { i64, ptr }, align 16\n  %t0 = load ptr, ptr %p0, align 1, !nonnull !{}, !tbaa !9000010\n  %t2 = getelementptr inbounds { i64, ptr }, ptr %t1, i32 0, i32 1\n  store ptr %t0, ptr %t2\n  %t3 = getelementptr inbounds i8, ptr %p0, i64 %p1\n  %t4 = load i8, ptr %t3\n  %t5 = load atomic i64, ptr %p0 acquire, align 8\n  store atomic i64 %p1, ptr %p0 release, align 8\n  %t6 = atomicrmw add ptr %p0, i64 %p1 monotonic, align 8\n  %t7 = cmpxchg weak ptr %p0, i64 %p1, i64 0 acq_rel acquire, align 8\n  %t8 = extractvalue { i64, i1 } %t7, 1\n  fence seq_cst\n")
+}
+
+@test
+fn calls() {
+    let text = built([.pointer, .i8]) { b, p in
+        b.call("sable_release", .void, [p[0]])
+        let found = b.call("strlen", .i64, [p[0]], attributes: LlvmAttributes(function: [.NoBuiltin], result: [.NoUndefined], parameters: [[.NonNull, .Aligned(8)]]))
+        _ = b.call(p[0], .i1, [found, p[1]])
+    }
+
+    expect(text == "  call void @sable_release(ptr %p0)\n  %t0 = call noundef i64 @strlen(ptr nonnull align 8 %p0) nobuiltin\n  %t1 = call i1 %p0(i64 %t0, i8 %p1)\n")
+}
+
+/// An intrinsic is declared once, by the first call of it.
+@test
+fn intrinsicsAreDeclaredByTheirCalls() {
+    let module_ = LlvmModule()
+    let builder = LlvmBuilder(module_)
+    for _ in 0..<2 {
+        builder.callIntrinsic("llvm.ctpop.i64", .i64, [builder.integer(.i64, 5)])
+    }
+
+    expect(module_.intrinsics.toArray() == ["declare i64 @llvm.ctpop.i64(i64)"])
+    module_.declare("sin", .double, [.double], attributes: LlvmAttributes(function: [.NoUnwind, .NoMemory]))
+    expect(module_.declarations.build() == "declare double @sin(double) nounwind memory(none)\n")
+    expect(module_.declares("sin") && !module_.declares("cos"))
+}
+
+/// A phi's value comes from the block that was being written, and a block
+/// put at the end leaves where one was as it was.
+@test
+fn blocks() {
+    let text = built([.i1, .i64]) { b, p in
+        let yes = b.block("yes")
+        let done = b.block("done")
+        let trap = b.block("trap")
+        b.start(b.block("start"))
+        let start = b.here()
+        b.branch(if: p[0], yes, done, facts: [.Weights(1, 99)])
+        b.start(yes)
+        b.atEnd(trap) { b.unreachable() }
+        let next = b.binary(.Add, p[1], b.integer(.i64, 1))
+        b.branch(on: next, [(value: 3, target: trap)], otherwise: done)
+        b.start(done)
+        b.returns(b.phi(.i64, [(value: p[1], from: start), (value: next, from: yes)]))
+    }
+
+    expect(text == "start3:\n  br i1 %p0, label %yes0, label %done1, !prof !{!\"branch_weights\", i32 1, i32 99}\nyes0:\n  %t0 = add i64 %p1, 1\n  switch i64 %t0, label %done1 [ i64 3, label %trap2 ]\ndone1:\n  %t1 = phi i64 [ %p1, %start3 ], [ %t0, %yes0 ]\n  ret i64 %t1\ntrap2:\n  unreachable\n")
+}
+
+@test
+fn namesAreTakenBeforehandOrGiven() {
+    let text = built([.i8]) { b, p in
+        let last = b.name()
+        let one = b.binary(.Add, p[0], p[0])
+        _ = b.binary(.Or, one, p[0], as: last)
+        _ = b.binary(.And, one, p[0], as: .Given("held"))
+    }
+
+    expect(text == "  %t1 = add i8 %p0, %p0\n  %t0 = or i8 %t1, %p0\n  %held = and i8 %t1, %p0\n")
+}
+
+/// Every function of LLVM's C API that the builder's comments name is one
+/// sable-llvm has.
+@test
+fn everyInstructionIsOneOfTheCApis() {
+    var exported = try! File.readLines("tools/llvm/exports.txt")
+    exported.append(contentsOf: ["LLVMValueRef", "LLVMBasicBlockRef", "LLVMMetadataRef", "LLVMOpcode", "LLVMIntPredicate", "LLVMRealPredicate", "LLVMAtomicOrdering", "LLVMAtomicRMWBinOp"])
+    var named = 0
+    for line in try! File.readLines("compiler/src/CodeGen/LlvmBuilder.sb") {
+        for word in line.split(maxSplits: Int.max, omittingEmpty: true, where: { !$0.isLetter && !$0.isDigit }) {
+            if word.hasPrefix("LLVM") && word.count > 4 {
+                named += 1
+                expect(exported.contains("\(word)"), "\(word)")
+            }
+        }
+    }
+
+    expect(named > 50, "\(named) names")
+}

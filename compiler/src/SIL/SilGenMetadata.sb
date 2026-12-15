@@ -366,6 +366,10 @@ extension SilGen {
     /// another unit may be the one to write the box out (#928): they are
     /// linked in only where one does (LlvmEmitter.describerRegistration).
     fn describable(_ concrete: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
+        if value == .object {
+            boxesAnObject()
+        }
+
         if boxedToDescribeSeen.insert(value) {
             boxedToDescribe.append((type: concrete, value: value, at: at))
             if describesHeld || silModule.unit != none {
@@ -389,6 +393,7 @@ extension SilGen {
         }
 
         describedBases.insert(named.originalDefinition)
+        describedClasses.append(named)
         for derived in conformingTypes(named) {
             if unit != none && SilGen.derivesAcrossModules(derived) {
                 continue
@@ -416,20 +421,47 @@ extension SilGen {
         return false
     }
 
-    /// An object that goes on, in a unit, as an 'AnyObject', or is boxed by a
-    /// cast: another unit may box it and write it out, knowing nothing of
-    /// its class but the object's own metadata (#928).
+    /// An object that goes on as an 'AnyObject', or is boxed by a cast: what
+    /// boxes it and writes it out may know nothing of its class but the
+    /// object's own metadata. In a unit another may be what does (#928); in
+    /// a program lowered whole, once it boxes an 'AnyObject' (#966).
     fn describableObject(_ object: SilType, _ at: SyntaxNode) {
-        if silModule.unit != none, let known = object as? ClassType, let type = types.firstType(loweredTo: known) {
+        guard let known = object as? ClassType, let type = types.firstType(loweredTo: known) else {
+            return
+        }
+
+        if silModule.unit != none || boxesObjects {
             describable(type, known, at)
+        } else {
+            objectsGiven.append((type: type, value: known, at: at))
+        }
+    }
+
+    /// An 'AnyObject' is boxed: its object may be of any class one was made
+    /// of (#966).
+    fn boxesAnObject() {
+        if boxesObjects {
+            return
+        }
+
+        boxesObjects = true
+        for each in objectsGiven {
+            describable(each.type, each.value, each.at)
         }
     }
 
     /// A type a unit's code takes as a 'Type': another unit may open it, make
     /// a value of it and box that, knowing the type by its metadata alone
     /// (#928) — and those of its type arguments, which a 'GenericType' gives.
+    /// In a program lowered whole, once it opens one as a type no protocol
+    /// says the conforming types of (opensAny).
     fn describableType(_ type: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
-        guard silModule.unit != none, !SilType.mentionsOpaque(value), !isExistentialLayout(value) else {
+        if SilType.mentionsOpaque(value) {
+            return
+        }
+
+        if silModule.unit == none && !opensAnyType {
+            typesTaken.append((type: type, value: value, at: at))
             return
         }
 
@@ -450,6 +482,53 @@ extension SilGen {
         }
     }
 
+    /// A call opens a 'Type' as a 'T' of no protocol: a value of it, cast
+    /// from what an existential holds, may be of any type the program takes
+    /// as a 'Type' — an 'any Named' among them — and is written out by the
+    /// describer of that, in the callee or wherever it is boxed (#970).
+    fn opensAny(describes: Bool) {
+        if !opensAnyType {
+            opensAnyType = true
+            for each in typesTaken {
+                describableType(each.type, each.value, each.at)
+            }
+        }
+
+        if describes {
+            describeHeld()
+        }
+    }
+
+    /// In a program lowered whole, the describers of the instances of
+    /// generic classes its code names that derive from a class a box of
+    /// which is written out: no declaration says them (#967). True when one
+    /// was made.
+    fn describeDerivedInstances() -> Bool {
+        if describedClasses.isEmpty {
+            return false
+        }
+
+        let before = silModule.describers.count
+        for entry in loweredTypesInOrder() {
+            guard let instance = entry.type as? NamedTypeSymbol, instance.typeKind == .Class, instance.isConstructed, let value = entry.silType,
+                !SilType.mentionsOpaque(value) else {
+                continue
+            }
+
+            var above = SilGen.superclassOf(instance)
+            while let ancestor = above {
+                if describedClasses.contains(where: { $0.equals(ancestor) }) {
+                    describer(instance, metadataType(instance, value), instance.originalDefinition.declarations[0], debug: true)
+                    break
+                }
+
+                above = SilGen.superclassOf(ancestor)
+            }
+        }
+
+        return silModule.describers.count != before
+    }
+
     /// The describers of the classes only this unit knows, whose objects
     /// another may box as a class they derive from (#928): its own that
     /// derive from a class of another module, its bodies' that derive from
@@ -457,7 +536,7 @@ extension SilGen {
     /// was made.
     fn describeOwnClasses() -> Bool {
         guard let owner = unit else {
-            return false
+            return describeDerivedInstances()
         }
 
         let before = silModule.describers.count

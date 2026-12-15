@@ -5811,6 +5811,7 @@ A binding, whole — `sable bindgen zlib.h` writes the declarations, and more:
 module Zlib
 
 import Sable.Interop
+import Sable.Text
 
 public union ZlibError: Error {
     Failed(code: Int)

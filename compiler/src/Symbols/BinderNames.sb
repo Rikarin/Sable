@@ -403,6 +403,10 @@ extension Binder {
             return BoundError(syntax)
         }
 
+        if let outer = enclosingType(), reportUnseen(Binder.selfTypeOf(outer), name, syntax) {
+            return BoundError(syntax)
+        }
+
         // A reserved keyword written as a name is said to be one already.
         let token = IdentifierNameSyntax.cast(syntax)?.identifier
         if !(token.map { SyntaxFacts.isReservedKeyword($0.kind as SableKind) } ?? false) {
@@ -827,6 +831,83 @@ extension Binder {
     }
 
     // -----------------------------------------------------------------------
+    // What extensions give, seen from here (spec/SYNTAX.md §11)
+    // -----------------------------------------------------------------------
+
+    /// Whether a member counts in this file: any but one of an extension
+    /// the file does not see.
+    fn reaches(_ member: Symbol) -> Bool => seesAll || Visibility.reaches(member, scope)
+
+    /// Of the members a type has of a name, those that count in this file.
+    fn reached(_ members: Symbol[>..]) -> Symbol[>..] {
+        return seesAll ? members : Visibility.reached(members, scope)
+    }
+
+    /// The base types a type has in this file: all but the protocols only
+    /// an extension the file does not see conforms it to, whose members are
+    /// the extension's to give. The conformance is there all the same.
+    fn basesHere(_ type: NamedTypeSymbol) -> TypeSymbol[>..] {
+        let extensions = type.originalDefinition.foreignExtensions
+        if extensions.isEmpty {
+            return type.baseTypes
+        }
+
+        var hidden: TypeSymbol[>..] = []
+        for ext in extensions where !Visibility.reaches(ext, .Public, scope) {
+            if seesAll {
+                unseenThrough = ext
+            } else {
+                hidden.append(contentsOf: ext.conformances)
+            }
+        }
+
+        if hidden.isEmpty {
+            return type.baseTypes
+        }
+
+        return type.baseTypes.filter { base in
+            !hidden.contains(where: { $0 === base || $0.equals(base) })
+        }
+    }
+
+    /// Reports a member there is, but for an extension this file does not
+    /// see: how to see it. False where there is none.
+    fn reportUnseen(_ type: TypeSymbol, _ name: String, _ at: SyntaxNode) -> Bool {
+        return reportUnseen(type, name, at, {
+            return self.lookupMember(type, name).flatMap { found in
+                found.members.first(where: { !Visibility.reaches($0, self.scope) }) ?? found.members.first
+            }
+        })
+    }
+
+    /// 'reportUnseen', of what 'find' finds where every extension counts.
+    fn reportUnseen(_ type: TypeSymbol, _ name: String, _ at: SyntaxNode, _ find: () -> Symbol?) -> Bool {
+        let before = unseenThrough
+        unseenThrough = none
+        seesAll = true
+        let found = find()
+        seesAll = false
+        let through = unseenThrough
+        unseenThrough = before
+        guard let member = found else {
+            return false
+        }
+
+        let hidden = !Visibility.reaches(member, scope)
+        if hidden && (member.declaredAccessibility == .Internal || member.declaredAccessibility == .Private) {
+            reportInaccessible(member, at)
+            return true
+        }
+
+        guard let home = hidden ? (member.containingSymbol as? ExtensionSymbol)?.declaringModule : through?.declaringModule else {
+            return false
+        }
+
+        diagnosticBag.add(Visibility.notImported(name, type, home, scope, at.span))
+        return true
+    }
+
+    // -----------------------------------------------------------------------
     // Member lookup
     // -----------------------------------------------------------------------
 
@@ -915,7 +996,9 @@ extension Binder {
                     continue
                 }
 
-                members.append(member)
+                if reaches(member) {
+                    members.append(member)
+                }
             }
 
             if !members.isEmpty {
@@ -946,7 +1029,7 @@ extension Binder {
 
                 if !available.isEmpty {
                     var bases: TypeSymbol[>..] = []
-                    for base in Binder.mostRefinedFirst(named.baseTypes) where withheld(named, base, selfType) == none {
+                    for base in Binder.mostRefinedFirst(basesHere(named)) where withheld(named, base, selfType) == none {
                         bases.append(substitution.apply(base))
                     }
 
@@ -960,7 +1043,7 @@ extension Binder {
             // A base is read with this type's arguments first.
             var bases: TypeSymbol[>..] = []
             var heldBack: String? = none
-            for base in Binder.mostRefinedFirst(named.baseTypes) {
+            for base in Binder.mostRefinedFirst(basesHere(named)) {
                 let read = substitution.apply(base)
                 if named.conditionOf(base) != none {
                     // Its condition is asked only where the member is there.
@@ -1000,12 +1083,12 @@ extension Binder {
 
         // An array's members are its extensions'.
         if let array = type as? ArrayTypeSymbol {
-            let found = compilation.lookupArrayMember(array, name, conversions.equivalence)
+            let found = compilation.lookupArrayMember(array, name, conversions.equivalence, seen: { self.reaches($0) })
 
             // What the protocols it conforms to give it as well.
             var protocols: TypeSymbol[>..] = []
             for carrier in compilation.arrayExtensions {
-                if carrier.baseTypes.isEmpty || Compilation.matchArray(carrier, array) == none {
+                if carrier.baseTypes.isEmpty || !seesCarrier(carrier) || Compilation.matchArray(carrier, array) == none {
                     continue
                 }
 
@@ -1076,6 +1159,16 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Whether this file sees the module an array extension is written in,
+    /// and so what the protocols it conforms arrays to give them.
+    fn seesCarrier(_ carrier: NamedTypeSymbol) -> Bool {
+        guard let home = carrier.containingSymbol as? ModuleSymbol, home !== scope.moduleSymbol, home.name != CoreLibrary.moduleName else {
+            return true
+        }
+
+        return seesAll || scope.importedModules.contains(where: { $0 === home })
     }
 
     /// An associated type read through an existential: what it is

@@ -62,6 +62,11 @@ Re-export:
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+What a file sees is what it imports itself: an import in another file of its
+module brings nothing to it, nor does one in a module it imports. That holds
+for what a module's extensions give the types of others as well (§11).
+Sable.Core is in scope in every file without an import.
+
 A program's entry file may hold statements at its top level, among its
 declarations: they are, in order, the program's `main`, and the file may
 leave out its module declaration, which is then `module Main` (docs/01 §1.7).
@@ -1009,6 +1014,46 @@ does (S3028); a class's may add a `convenience init`, which hands the work to
 one of the class's by `self.init(…)` (S3141), is not inherited, and no other
 (S3030). An extension of every growable array of a kind may add initialisers
 too (below). A protocol's may not: a static function does what one would.
+
+### What a file sees of them
+
+A member an extension gives a type is seen in a file where the extension is in
+
+- the file's own module, whatever the member's access level;
+- the module of the type it extends (Sable.Core, for an array or an optional),
+  when the member is `public`: whoever has a value of a type has its members,
+  with or without an import of its module;
+- another module, when the member is `public` and **the file itself imports
+  that module**, by any form of `import`.
+
+An import in another file of the module does not count, nor one of a module
+that imports it in turn. An `internal` member is never seen outside its
+module. This is Swift's `MemberImportVisibility` (SE-0444), and holds for
+methods, properties, subscripts, operators, initialisers, static members and
+nested types alike, and for the members a protocol gives a type that only an
+extension conforms to it.
+
+```sable
+// in module App.Titles, which extends App.Shapes' Dot
+extension Dot { public fn title() -> String => "a dot" }
+
+// in a file of another module
+import App.Shapes
+import App.Titles          // without it: S3672, 'title' is given to 'Dot' by 'App.Titles'
+
+print(Dot().title())
+```
+
+A member that is not seen is as good as not declared: it hides no other of its
+name, and no overload is chosen with it. So two files may mean two members by
+one name, each the one it sees.
+
+A **conformance** is not hidden. A type conforms wherever the program says so
+once (§9), in every file, so a value may be passed as a `T: P` or an `any P`,
+and gone through by a `for`, with no import. What meets the conformance's
+requirements is what the file that *declares the conformance* sees, so it is
+the same in every program: a module that adds a member of a requirement's name
+neither meets the requirement nor replaces the protocol's default.
 
 ### Array extensions
 

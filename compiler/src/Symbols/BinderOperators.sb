@@ -1067,6 +1067,10 @@ extension Binder {
                 return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
             }
 
+            if reportUnseen(operand.type, syntax.operatorToken.text, node, { self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) }) {
+                return BoundError(node, [operand])
+            }
+
             error(.ERR_OperatorNotDefined, node.span, "'\(syntax.operatorToken.text)' is not defined for '\(operand.type.toDisplayString())'\(Binder.namedFunctionHint([operand]))")
             return BoundError(node, [operand])
         }
@@ -1201,7 +1205,7 @@ extension Binder {
             return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
         }
 
-        if !operand.hasError {
+        if !operand.hasError && !reportUnseen(operand.type, syntax.operatorToken.text, node, { self.findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) }) {
             error(.ERR_NotOptional, node.span, "'\(operand.type.toDisplayString())' is not optional, so there is nothing to unwrap")
         }
 
@@ -1323,7 +1327,7 @@ extension Binder {
                 return false
             }
 
-            let members = bare.members(named: Binder.calleeName(syntax) ?? "")
+            let members = reached(bare.members(named: Binder.calleeName(syntax) ?? ""))
             if members.isEmpty {
                 return false
             }
@@ -1668,6 +1672,10 @@ extension Binder {
             return BoundBinaryOperator(syntax, Binder.userResultType(method.method, passedLeft.type, method.owner), .UserDefined, passedLeft, passedRight, method: method.method)
         }
 
+        if reportUnseen(left.type, symbol, syntax, { self.findUserOperator(symbol, left.type, right.type)?.method }) {
+            return BoundError(syntax, [left, right])
+        }
+
         error(.ERR_OperatorNotDefined, syntax.span, "'\(symbol)' is not defined for '\(left.type.toDisplayString())' and '\(right.type.toDisplayString())'\(Binder.namedFunctionHint([left, right]))")
         return BoundError(syntax, [left, right])
     }
@@ -1902,7 +1910,7 @@ extension Binder {
         if AssociatedTypes.isAbstract(operand) {
             for proto in constraintProtocols(operand) {
                 for member in proto.members {
-                    if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol {
+                    if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol, reaches(function) {
                         return function
                     }
                 }
@@ -1925,7 +1933,7 @@ extension Binder {
                 continue
             }
 
-            if function.fixity != fixity || function.name != symbol || function.parameters.count != 1 {
+            if function.fixity != fixity || function.name != symbol || function.parameters.count != 1 || !reaches(function) {
                 continue
             }
 
@@ -2059,7 +2067,7 @@ extension Binder {
         if AssociatedTypes.isAbstract(left) && left.equals(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
-                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol {
+                    if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, reaches(requirement) {
                         return UserOperator(requirement, none, none)
                     }
                 }
@@ -2074,7 +2082,7 @@ extension Binder {
         if !swapped && AssociatedTypes.isAbstract(left) && !AssociatedTypes.isAbstract(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
-                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol else {
+                    guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, reaches(requirement) else {
                         continue
                     }
 
@@ -2110,7 +2118,7 @@ extension Binder {
                     continue
                 }
 
-                if function.fixity != .Infix || function.name != symbol || function.parameters.count != 2 {
+                if function.fixity != .Infix || function.name != symbol || function.parameters.count != 2 || !reaches(function) {
                     continue
                 }
 
@@ -2153,7 +2161,7 @@ extension Binder {
         // arrays is compared where it is written, element by element.)
         if symbol != "==" {
             for owner in [left, right] {
-                guard let array = owner as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence), found.owner != none else {
+                guard let array = owner as? ArrayTypeSymbol, let found = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none else {
                     continue
                 }
 
@@ -2176,9 +2184,9 @@ extension Binder {
         // An operator a protocol's extension gives every conformer, on two
         // of one conforming type: 'a &+ b' on two Ints is FixedWidthInteger's.
         if let conformer = left as? NamedTypeSymbol, conformer.typeKind != .Protocol, left.equals(right) {
-            for proto in Binder.protocolsConformedToBy(conformer) {
+            for proto in protocolsConformedToBy(conformer) {
                 for member in proto.members {
-                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol else {
+                    guard let given = member as? FunctionSymbol, Binder.isInfixOperator(given), !given.isAbstract, given.name == symbol, reaches(given) else {
                         continue
                     }
 
@@ -2246,11 +2254,11 @@ extension Binder {
         return owners
     }
 
-    /// Every protocol the type conforms to, also under a condition it may not
-    /// meet, and every one those refine.
-    static fn protocolsConformedToBy(_ type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+    /// Every protocol the type conforms to as this file sees it, also under a
+    /// condition it may not meet, and every one those refine.
+    fn protocolsConformedToBy(_ type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
         var start: NamedTypeSymbol[>..] = []
-        for base in type.originalDefinition.baseTypes {
+        for base in basesHere(type.originalDefinition) {
             if let proto = base as? NamedTypeSymbol, proto.typeKind == .Protocol {
                 start.append(proto)
             }

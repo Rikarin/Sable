@@ -65,6 +65,29 @@ declared only in the module that defines `T` or the module that defines `P`.
 This guarantees at most one conformance per pair, globally, which is what makes
 `any P` sound and makes conformance lookup a static map rather than a search.
 
+Nor does what a conformance *means* depend on the program it is compiled
+into. The members that meet its requirements, and the protocol's defaults where
+none does, are chosen once, from what the file that declares the conformance
+sees: the type's own members, its module's, and those of extensions whose
+module that file imports (spec/SYNTAX.md §11). With
+
+```sable
+// module App.A
+public protocol Named { fn title() -> String }
+extension Named { public fn title() -> String => "A's default" }
+public struct Dot: Named { }
+
+// module App.B
+import App.A
+extension Dot { public fn title() -> String => "B's" }
+```
+
+`Dot`'s `title` as a `Named` is the default everywhere, in App.B too, and
+`dot.title()` is App.B's in the files that see it. The checker and the code
+generator ask one rule (`ConformanceSight.sb`). The conformance itself is seen
+everywhere, whatever a file imports: a generic given the type by a module that
+knows of the conformance works in a library that does not.
+
 The escape hatch for the third-party case is a wrapper struct:
 
 ```sable

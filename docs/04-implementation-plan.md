@@ -2730,9 +2730,9 @@ module that imports, transitively, with Sable.Core; the options they are
 parsed with (target, `#if` symbols, features), which decide every `#if` and
 `os()` (the attributes the package's generators answer to are left out:
 they decide only whether an attribute may be written); and the files
-elsewhere that extend a type of those modules (a conformance or a member the
-code may meet: a public extension member is seen without an import). The
-first compilation keeps each
+elsewhere that extend a type of those modules (a conformance the code may
+meet is seen without an import; a member is not, spec/SYNTAX.md §11, but the
+files are taken whole). The first compilation keeps each
 value a literal can say under that closure — the files' paths, texts and
 options — and a later one whose closure for the constant's module is the
 same, file for file and byte for byte, takes it as a library's interface

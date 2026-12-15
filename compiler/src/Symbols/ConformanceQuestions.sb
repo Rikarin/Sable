@@ -1,0 +1,267 @@
+module Compiler.Symbols
+
+// Whether a conditional conformance holds is asked by asking its
+// conditions: 'extension Box: P where T: P' makes a Box<Box<Int>> a P where
+// a Box<Int> is one, which it is where an Int is. A condition may ask about
+// a type that is no smaller ('where Box<Box<T>>: P'), and then there may be
+// no end to it. The rule (docs/03 §3.2, "Conditional conformance"):
+//
+// - A conformance that is asked about in the middle of asking the same does
+//   not hold by that: it has to come from somewhere. One '@derive' gives
+//   does, as a type that holds itself has the conformance where the rest of
+//   it does.
+// - The same extension may be asked again about a type no smaller than one
+//   it is being asked about, 'mostNotSmaller' times, and not once the type
+//   has 'mostParts' parts. Then it is taken not to hold, and said to ask
+//   without end.
+//
+// That ends every question: an endless chain asks some one extension without
+// end, and sizes, being whole numbers, can't shrink for ever. Nothing a
+// program nests is too deep, as each step there is to a smaller type.
+//
+// An extension whose condition can't be met for this reason is an error
+// where it is declared (S3671), asked there of its own parameters, which are
+// taken to meet what it requires of them. A chain only some arguments make,
+// through their associated types, is found where it is asked.
+
+import Sable.Collections
+import Sable.Concurrency
+
+/// A conditional conformance being asked about.
+final class AskedConformance {
+    /// What says when it holds: an extension, or a type with a conformance
+    /// '@derive' gave.
+    let source: Symbol
+
+    /// The protocol derived; none for an extension.
+    let derived: NamedTypeSymbol?
+
+    let substitution: TypeSubstitution
+    var typeKnown: TypeSymbol? = none
+    var sizeKnown: Int = 0
+
+    init(_ source: Symbol, _ derived: NamedTypeSymbol?, _ substitution: TypeSubstitution) {
+        self.source = source
+        self.derived = derived
+        self.substitution = substitution
+    }
+
+    /// Whether another asks the same extension, or the same derivation.
+    fn isOfTheSame(_ other: AskedConformance) -> Bool {
+        guard source === other.source else {
+            return false
+        }
+
+        return derived == none || derived!.equals(other.derived)
+    }
+
+    /// The type asked about.
+    var type: TypeSymbol {
+        get {
+            if let known = typeKnown {
+                return known
+            }
+
+            var made: TypeSymbol = ErrorTypeSymbol.instance
+            if let ext = source as? ExtensionSymbol {
+                made = substitution.apply(ext.extendedType.extendedSelf)
+            } else if let named = source as? NamedTypeSymbol {
+                made = substitution.apply(named.extendedSelf)
+            }
+
+            typeKnown = made
+            return made
+        }
+    }
+
+    /// How many types the type is written with, itself among them, counted
+    /// to 'mostParts'.
+    var size: Int {
+        get {
+            if sizeKnown == 0 {
+                sizeKnown = AskedConformance.measure(type, AskedConformance.mostParts)
+            }
+
+            return sizeKnown
+        }
+    }
+
+    /// Types that grow tenfold at each step have millions of parts after a
+    /// few, too many to compare: none of more than this is asked again about.
+    static let mostParts: Int = 10_000
+
+    static fn measure(_ type: TypeSymbol, _ most: Int) -> Int {
+        var size = 1
+        for part in type.componentTypes {
+            if size >= most {
+                return most
+            }
+
+            size += AskedConformance.measure(part, most - size)
+        }
+
+        return size
+    }
+
+    /// 'Box<Int?>: P', as the chain is written out.
+    var text: String {
+        get {
+            var conformances: TypeSymbol[>..] = []
+            if let proto = derived {
+                conformances.append(proto)
+            } else if let ext = source as? ExtensionSymbol {
+                conformances = ext.conformances
+            }
+
+            let protocols = conformances.map({ substitution.apply($0).toDisplayString() }).joined(separator: " & ")
+            return protocols.isEmpty ? type.toDisplayString() : "\(type.toDisplayString()): \(protocols)"
+        }
+    }
+}
+
+/// What asking about a conditional conformance begins with.
+enum ConformanceAnswer {
+    /// Nothing yet: its conditions are to be asked, then 'finish' called.
+    Ask
+
+    /// It is being asked about already.
+    AsksItself
+
+    /// It asks about types that never get smaller.
+    NeverEnds
+}
+
+/// The conditional conformances being asked about on this thread.
+final class ConformanceQuestions {
+    static let perThread: ThreadLocal<ConformanceQuestions> = ThreadLocal { ConformanceQuestions() }
+
+    static var current: ConformanceQuestions => perThread.value
+
+    /// How often one extension is asked again about types no smaller. A
+    /// chain that ends does so where an associated type is no smaller than
+    /// what it is read through: as often as a program has such types, each
+    /// the next one's.
+    static let mostNotSmaller: Int = 100
+
+    /// Each asked by the one before.
+    var asked: AskedConformance[>..] = []
+
+    /// How many questions were answered by what was being asked already, not
+    /// by asking: an answer made with one holds in the middle of that
+    /// question only, and is not kept (ConformanceChecker.resolveAssociated).
+    var answeredShort: Int = 0
+
+    /// The chains that did not end in the last question asked outside any
+    /// other, each to where it was given up; and whether there ever was one.
+    var endless: AskedConformance[>..][>..] = []
+    var metEndless: Bool = false
+
+    /// Whether that question asked without end. Nothing more is asked in it:
+    /// where each step has two ways on, trying both at each would take for
+    /// ever.
+    var gaveUp: Bool = false
+
+    init() { }
+
+    /// Begins to ask whether a conditional conformance holds.
+    fn begin(_ source: Symbol, _ substitution: TypeSubstitution, derived: NamedTypeSymbol? = none) -> ConformanceAnswer {
+        if asked.isEmpty {
+            gaveUp = false
+            if !endless.isEmpty {
+                endless = []
+            }
+        } else if gaveUp {
+            answeredShort += 1
+            return .NeverEnds
+        }
+
+        let question = AskedConformance(source, derived, substitution)
+        var notSmaller = 0
+        for earlier in asked where earlier.isOfTheSame(question) {
+            if earlier.size == question.size && question.size < AskedConformance.mostParts && earlier.type.equals(question.type) {
+                answeredShort += 1
+                if derived == none {
+                    giveUp(question)
+                }
+
+                return .AsksItself
+            }
+
+            if earlier.size <= question.size {
+                notSmaller += 1
+            }
+        }
+
+        if notSmaller >= ConformanceQuestions.mostNotSmaller || notSmaller > 0 && question.size >= AskedConformance.mostParts {
+            answeredShort += 1
+            gaveUp = true
+            giveUp(question)
+            return .NeverEnds
+        }
+
+        asked.append(question)
+        return .Ask
+    }
+
+    /// Ends the question begun last.
+    fn finish() {
+        _ = asked.removeLast()
+    }
+
+    /// Keeps the chain from the first question of the same extension.
+    fn giveUp(_ question: AskedConformance) {
+        var chain: AskedConformance[>..] = []
+        for earlier in asked {
+            if !chain.isEmpty || earlier.isOfTheSame(question) {
+                chain.append(earlier)
+            }
+        }
+
+        chain.append(question)
+        endless.append(chain)
+        metEndless = true
+    }
+
+    /// The chain of the last question that the extension, or the type's
+    /// derivation, asks without end itself; none where it doesn't.
+    fn endlessChain(of source: Symbol) -> AskedConformance[>..]? {
+        return endless.first(where: { $0[0].source === source })
+    }
+
+    /// 'whether it does asks about types that never get smaller: Box<T>: P →
+    /// Box<T?>: P → Box<T??>: P → …'.
+    static fn describe(_ chain: AskedConformance[>..]) -> String {
+        let last = chain[chain.count - 1]
+        let asksItself = chain[0].size == last.size && chain[0].type.equals(last.type)
+        var steps: String[>..] = []
+        for (i, step) in chain.enumerated() {
+            // Enough of them to see how they go on, unless they are long.
+            if !asksItself && (i == 4 || i > 1 && step.size > 30) {
+                steps.append("…")
+                break
+            }
+
+            steps.append(step.text)
+        }
+
+        return "whether it does asks about \(asksItself ? "itself" : "types that never get smaller"): \(steps.joined(separator: " → "))"
+    }
+
+    /// For a message that a type does not meet a constraint: the chain,
+    /// where it asks without end.
+    static fn because(_ type: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence?) -> String {
+        let questions = ConformanceQuestions.current
+        if !questions.metEndless || !questions.asked.isEmpty {
+            return ""
+        }
+
+        // Asked again for its chain, which another question may have
+        // replaced.
+        questions.endless = []
+        if Conversions.satisfies(type, constraint, context) || questions.endless.isEmpty {
+            return ""
+        }
+
+        return ": \(ConformanceQuestions.describe(questions.endless[0]))"
+    }
+}

@@ -123,6 +123,42 @@ a demand-driven graph with cycle detection; a genuinely circular requirement
 (`where Self.Slice == Self.Slice.Slice` with no base case) is reported as an
 error rather than hanging.
 
+### Conditional conformance
+
+```sable
+extension Box: Drawable where T: Drawable { … }
+```
+
+A `Box<T>` is `Drawable` where its `T` is: whether a `Box<Box<Int>>` conforms
+asks whether a `Box<Int>` does, which asks whether an `Int` does. `@derive` on
+a generic type gives such a conformance too, which asks about the type's
+fields. An extension may require anything, of any type, so the asking could go
+on for ever (`where Box<Box<T>>: Drawable`). Two rules end it:
+
+- **A conformance does not hold because of itself.** `where Box<T>: Drawable`
+  asks the question it is there to answer, so no `Box` conforms by it. The
+  exception is a derived one: a tree whose fields are trees of the same type
+  is `Equatable` where the rest of it is.
+- **The types asked about have to get smaller.** A type's size is the number of
+  types it is written with. Within one question an extension may be asked
+  again about a smaller type as often as it takes, so no nesting is too deep,
+  but about one that is no smaller than an earlier one only a hundred times,
+  and not about one of ten thousand types or more. After that it does not hold.
+
+An extension, or a `@derive`, that breaks either rule for its own parameters
+is an error where it is declared, used or not (S3671), and the message writes
+out what asked what. A chain that only certain arguments make, through an
+associated type larger than the type it is read from, is found where it is
+asked: the conformance does not hold there, `as? any Drawable` gives `none`,
+and an error that says a type does not conform writes out the chain.
+
+Haskell wants every condition to be about a smaller type than the conformance
+(the Paterson conditions), which refuses conditions that do end; Rust counts
+depth alone (`recursion_limit`), which refuses a type nested deeper than that.
+Counting only the steps that get no smaller does neither: every endless chain
+asks some one extension without end, and has to take such steps, as a size
+cannot shrink for ever.
+
 ### Default implementations and dispatch
 
 A protocol extension member that is **not** a protocol requirement is

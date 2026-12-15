@@ -665,7 +665,7 @@ extension Compilation {
             // Implied, it is checked by what implied it: a field that is not
             // Hashable is reported once, as not Hashable.
             if isExplicit {
-                typeBinder.deferLate(about: type, [unowned self] { self.checkDerivedFields(type, proto, at) })
+                typeBinder.deferLate(about: type, [unowned self] { self.checkDerivedFields(type, proto, at, tree) })
             }
         }
     }
@@ -891,7 +891,23 @@ extension Compilation {
 
     /// Every field's type has to conform for the derived member to be
     /// written: one that never can is an error, naming it.
-    fn checkDerivedFields(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ at: TextSpan) {
+    fn checkDerivedFields(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ at: TextSpan, _ tree: SourceFile) {
+        // Whether a generic type's holds, asked of its own parameters, each
+        // conforming: one that asks without end holds of no arguments.
+        if type.isGenericDefinition {
+            var given: ConformanceRequirement[>..] = []
+            for parameter in type.typeParameters {
+                given.append(ConformanceRequirement(parameter, proto))
+            }
+
+            if !DerivedConformance.holds(TypeBinder.ownConstruction(type), proto, .forRequirements([], given)),
+                let chain = ConformanceQuestions.current.endlessChain(of: type) {
+                let message = "'\(type.name)' cannot derive '\(proto.name)': \(ConformanceQuestions.describe(chain))"
+                reportDeclaration(.error(.ERR_EndlessConformance, at, message), tree)
+                return
+            }
+        }
+
         for (field, owner, fieldType) in DerivedConformance.fields(type) {
             // On a generic type, a field that mentions a parameter conforms
             // or not for each construction: the conformance is conditional.
@@ -904,44 +920,31 @@ extension Compilation {
             }
 
             let what = owner == none ? "its field '\(field)'" : "the payload '\(field)' of its case '\(owner!)'"
-            reportDeclaration(
-                .ERR_DerivedFieldDoesNotConform,
-                at,
-                "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type "
-                + "'\(fieldType.toDisplayString())', which is not '\(proto.name)'"
-            )
+            let message = "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type '\(fieldType.toDisplayString())', which is not '\(proto.name)'"
+            reportDeclaration(.error(.ERR_DerivedFieldDoesNotConform, at, message), tree)
         }
     }
 }
 
-/// A construction and a protocol whose derived conformance is being
-/// decided.
-struct DerivedQuestion {
-    let type: TypeSymbol
-    let proto: NamedTypeSymbol
-}
-
 /// When a conformance '@derive' gave a generic type holds.
 struct DerivedConformance {
-    /// The pairs being decided, so that a recursive type (a tree of itself)
-    /// is assumed to conform while its own fields are asked about.
-    static let assumed: ThreadLocal<DerivedQuestion[>..]> = ThreadLocal { [] }
-
     /// True when every stored field of this construction, with its type
-    /// arguments substituted, conforms to the protocol.
+    /// arguments substituted, conforms to the protocol. A recursive type (a
+    /// tree of itself) is taken to conform while its own fields are asked
+    /// about; one that holds itself at ever larger arguments does not
+    /// (ConformanceQuestions.sb).
     static fn holds(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> Bool {
-        for question in DerivedConformance.assumed.value {
-            if question.type.equals(type) && question.proto.equals(proto) {
-                return true
-            }
-        }
-
-        DerivedConformance.assumed.value.append(DerivedQuestion(type: type, proto: proto))
-        defer {
-            DerivedConformance.forget(type, proto)
-        }
-
         let substitution = TypeSubstitution.forType(type)
+        let questions = ConformanceQuestions.current
+        let answer = questions.begin(type.originalDefinition, substitution, derived: proto)
+        if answer != .Ask {
+            return answer == .AsksItself
+        }
+
+        defer {
+            questions.finish()
+        }
+
         for (_, _, fieldType) in DerivedConformance.fields(type.originalDefinition) {
             if !DerivedConformance.fieldConforms(substitution.apply(fieldType), proto, context) {
                 return false
@@ -949,19 +952,6 @@ struct DerivedConformance {
         }
 
         return true
-    }
-
-    static fn forget(_ type: TypeSymbol, _ proto: NamedTypeSymbol) {
-        var i = DerivedConformance.assumed.value.count - 1
-        while i >= 0 {
-            let question = DerivedConformance.assumed.value[i]
-            if question.type.equals(type) && question.proto.equals(proto) {
-                DerivedConformance.assumed.value.remove(at: i)
-                return
-            }
-
-            i -= 1
-        }
     }
 
     /// True when a field of the type can be compared, hashed, ordered or

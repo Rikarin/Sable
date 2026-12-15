@@ -3520,8 +3520,9 @@ the declarations but cannot read, write or run anything.
 *Issue #926. Nothing of this section is how Sable works today: the compiler
 writes LLVM IR as text and runs the machine's clang on it. What exists is a
 prototype, `compiler/src/CodeGen/LlvmPrototype.sb`, which does nothing
-unless `SABLE_LLVM_PROTOTYPE` names an LLVM library, and a `sable-llvm.dll`
-linked once by hand from LLVM 23.1.5's Windows archive. Numbers are from one
+unless `SABLE_LLVM_PROTOTYPE` names an LLVM library, and `tools/llvm/`,
+which by hand makes `sable-llvm` for Windows and Linux x64 from LLVM
+23.1.5's archives. Numbers are from one
 Windows machine (i7-13700K, 24 threads, LLVM 23.1.6) that other builds were
 using; what is an estimate says so.*
 
@@ -3564,6 +3565,10 @@ then run. Nine rounds interleaved with clang doing the same, medians: 0.56 s
 optimising the runtime; what is saved is some 45 ms of starting clang and
 reading text and some 55 ms around the link.
 
+The same program in one process on Linux (Ubuntu 24.04 in a container of two
+processors, seven rounds): 0.87 s (0.74–1.39) against 1.27 s (1.15–1.33).
+That clang and lld are Ubuntu's 18, not 23, so the two LLVMs differ as well.
+
 How much of the emitter's time is the making of text, the prototype's second
 half measures: it emits from SIL, both ways, the functions made only of
 integer and boolean arithmetic, comparisons, fields and branches. In
@@ -3598,27 +3603,46 @@ Not static libraries linked into `sable`, as the issue first said:
   to the link of every build of `compiler/`.
 - A contributor needs no C++ compiler.
 
-**Size**, measured on Windows with the three backends, lld's four linkers,
-the shim and the C API but for its JIT and disassembler (1,061 functions):
-61.2 MB, packed 17.7 MB with xz, 18.9 with zstd, 24.6 with gzip. All of the
-C API is 62.6 MB. LLVM's own `LLVM-C.dll`, seven backends and no lld, is 74
-MB. The release, a `.tar.gz` of 29–34 MB today, becomes some 55–60 MB with
-the host's runtimes; zlib and zstd (below) are not in that and are small.
+**Size**, with the three backends, lld's four linkers, the shim and the C API
+but for its JIT and disassembler (1,061 functions):
 
-**Linking it** takes a second, and the shim three to compile. What it needs
-that is not obvious:
+| | Raw | xz | zstd | gzip |
+|---|---:|---:|---:|---:|
+| `sable-llvm.dll` | 61.2 MB | 17.7 MB | 18.9 MB | 24.6 MB |
+| `sable-llvm.so`, with libstdc++, zlib and zstd in it | 60.6 MB | 17.6 MB | 18.7 MB | 24.1 MB |
 
-- LLVM's archive has the static libraries, their C++ headers and lld's, all
-  plain COFF objects: `/MT`, no assertions, no RTTI or exceptions, LLVM's
-  allocator in `LLVMSupport`. They link with MSVC 14.44's libraries.
-- It does *not* have zlib, zstd and libxml2, which its `LLVMSupport`,
-  `lldELF` and `LLVMWindowsManifest` call. The trial has stand-ins that
-  fail, and a `crc32` that works. The packaging builds zlib and zstd from
-  pinned source, since another's objects may have compressed debug sections;
-  libxml2 only merges Windows manifests, which Sable does not ask for, and
-  stays a stand-in.
-- lld's linkers name all seven backends' initialisers. Empty ones for ARM,
-  BPF, NVPTX and RISC-V in the shim keep those backends out.
+LLVM's own `LLVM-C.dll`, seven backends and no lld, is 74 MB. The release, a
+`.tar.gz` of 29–34 MB today, becomes some 55–60 MB with the host's runtimes.
+
+**Linking it** (`tools/llvm/link.sh`) takes ten seconds at most, the shim
+compiled. What LLVM's archives are:
+
+| | Windows x64 | Linux x64 |
+|---|---|---|
+| Static libraries, C++ headers, lld's too | yes | yes |
+| Objects | COFF, `/MT`, LLVM's allocator in them | ELF, position-independent, not bitcode; the system's allocator |
+| Assertions, RTTI, exceptions | none | none |
+| C++ library | MSVC's (links with 14.44's) | libstdc++, its new ABI |
+| Backends | 7 | 20 |
+| Pass plugins built in | none | Polly |
+| Called and not there | zlib, zstd, libxml2 | the same |
+
+- zlib and zstd are linked in, since another's objects may have compressed
+  debug sections. The trial took Ubuntu's static ones on Linux, and on
+  Windows stand-ins that fail; the packaging builds both from pinned source.
+  libxml2 only merges Windows manifests, which Sable does not ask for: a
+  stand-in.
+- lld's linkers name every backend's initialiser and LTO every built-in
+  plugin. Empty ones, made from LLVM's `Targets.def` and `Extension.def`,
+  keep the other backends and Polly out.
+- On Linux only our 1,065 names are exported and libstdc++ is inside, so a
+  program or a plugin with a C++ library of its own does not meet it.
+
+**glibc.** Made on Ubuntu 24.04, where the release is, `sable-llvm.so` needs
+glibc 2.38, and so does Sable's own runtime built there (`__isoc23_strtol` and
+its like): the library asks for no more than Sable does. It is the building
+machine that asks: LLVM's objects need 2.34, so on Ubuntu 22.04 it should come
+out at 2.35 (not tried), if ever the release is made to run there.
 
 ### Where the library comes from
 
@@ -3628,11 +3652,11 @@ In December 2026 that is 23.1.5 (2026-11-03); 23.1.8 (2026-12-15) so far has
 Linux only.
 
 Whether LLVM's own archives are enough, host by host (from the releases'
-metadata; only Windows's was opened, and links):
+metadata; the two x64 ones were opened, and link):
 
 | Host | 23.1.5's archive (`.zst` / `.xz`) | Missing, of 21.x–23.x's 27 releases | Enough |
 |---|---:|---:|---|
-| linux-x64 | 1.2 / 2.0 GB | 0 | by its metadata |
+| linux-x64 | 1.2 / 2.0 GB | 0 | yes, linked |
 | linux-arm64 | 1.1 / 1.8 GB | 0 | by its metadata |
 | win-x64 | 276 / 901 MB | 0, up to 40 h late | yes, linked |
 | osx-arm64 | 871 MB / 1.6 GB | 11 (7 of 21.x, none of 22.x, 4 of 23.x) | **no** |
@@ -3716,12 +3740,20 @@ Found by running it (LLVM 23), not only by reading its headers:
 | lld | no | shim (`lld::lldMain`) |
 | UBSan | not an LLVM pass: clang inserts it | only for C |
 
-Four functions of C++ with a C interface, a hundred lines, written and tried on
-Windows: a target machine with its sections, ThinLTO's bitcode, its link, and
+Four functions of C++ with a C interface, a hundred lines, tried on Windows
+and Linux: a target machine with its sections, ThinLTO's bitcode, its link, and
 lld. Only the packaging repository compiles them. From one process they made
 objects for x86-64 and arm64 Linux, arm64 macOS and Windows and wasm32, and
-linked ELF, Mach-O, COFF and wasm; a link that failed did not stop the next,
-and forty from two threads at once all came out.
+linked ELF, Mach-O, COFF and wasm, and a link that failed did not stop the
+next.
+
+**One link at a time.** lld keeps its state in globals: two links at once
+crash the process. The shim holds a lock, with which four threads' 400 links,
+and 400 links and optimisations mixed, came out each time, three times on
+Windows and once on Linux. Optimising in several threads needs no lock, each
+module in a context of its own. So a process that links several programs at
+once, as a test run may, waits here where it does not today; ThinLTO inside a
+link still uses every thread it is given.
 
 Three things that end the process rather than report an error, so that the
 builder must not let them happen:
@@ -3826,7 +3858,7 @@ today.
 
 | # | What | Risk | Gain | Done when |
 |---|---|---|---|---|
-| 1 | The packaging repository, shim and four libraries (Windows's was linked and tried; Linux's archives are still to be opened, macOS to be built) | a Linux archive does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
+| 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 | `FunctionEmitter` and `FunctionEmitterInstructions`, `Numeric`, `Builtins`, `BuiltinsMore` (9,700 lines), an issue a file | size | none | as 2 |
 | 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Facts`, `Hot`, `Plugins` (7,400), three issues | C's calling conventions on targets not at hand | none | as 2 |
@@ -3845,8 +3877,9 @@ In December 2026, each as recommended above:
 1. A library loaded beside `sable`, not LLVM linked into it.
 2. The middle way: LLVM's archives, and macOS's built in a packaging
    repository of our own. No fork.
-3. The Windows archive downloaded and tried first. It links. The Linux ones
-   (1.1–1.2 GB each) and LLVM's source for macOS are not downloaded yet.
+3. The Windows archive downloaded and tried first, then Linux x64's. Both
+   link. Linux arm64's (1.1 GB) and LLVM's source for macOS are not
+   downloaded yet.
 4. The builder first, with the text unchanged, not a second emitter.
 5. Other targets' runtimes with `sable target add`.
 6. `sable fuzz` keeps needing clang.

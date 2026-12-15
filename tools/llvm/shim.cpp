@@ -6,6 +6,7 @@
 #include "llvm/LTO/LTO.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/Caching.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -16,7 +17,17 @@
 #include <mutex>
 using namespace llvm;
 LLD_HAS_DRIVER(coff) LLD_HAS_DRIVER(elf) LLD_HAS_DRIVER(macho) LLD_HAS_DRIVER(wasm)
+#ifdef _WIN32
 #define API extern "C" __declspec(dllexport)
+#else
+#define API extern "C" __attribute__((visibility("default")))
+#endif
+
+// The pass plugins LLVM was built with (Linux's archive has Polly), which its
+// LTO registers: none of them, so that they are not linked.
+#define HANDLE_EXTENSION(Ext) \
+  PassPluginLibraryInfo get##Ext##PluginInfo() { return {LLVM_PLUGIN_API_VERSION, #Ext, "none", [](PassBuilder &) {}}; }
+#include "llvm/Support/Extension.def"
 
 static char *said(const std::string &s) { return LLVMCreateMessage(s.c_str()); }
 
@@ -94,10 +105,13 @@ API int SableLlvmThinLink(const char *const *inputs, int inputCount, const char 
 
 // lld: 'args[0]' names the flavour (lld-link, ld.lld, ld64.lld, wasm-ld). What
 // it says is in 'output'. 'again' is whether it can be called another time.
+// One link at a time: lld keeps its state in globals, and two at once crash.
 API int SableLlvmLink(const char *const *args, int count, int *again, char **output) {
   std::string text; raw_string_ostream os(text);
   const lld::DriverDef drivers[] = {{lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link},
                                     {lld::Darwin, &lld::macho::link}, {lld::Wasm, &lld::wasm::link}};
+  static std::mutex one;
+  std::lock_guard<std::mutex> held(one);
   lld::Result r = lld::lldMain(ArrayRef<const char *>(args, count), os, os, drivers);
   *again = r.canRunAgain; *output = said(os.str());
   return r.retCode;

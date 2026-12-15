@@ -202,7 +202,7 @@ public struct Conversions {
 
         // 'any P' and 'some P' accept whatever conforms to P.
         if let existential = target as? ExistentialTypeSymbol {
-            return Conversions.satisfies(source, existential.constraint, equivalence) || Conversions.conformsVariantly(source, existential.constraint) ? .Existential : none
+            return Conversions.satisfies(source, existential.constraint, equivalence) || Conversions.conformsVariantly(source, existential.constraint, equivalence) ? .Existential : none
         }
 
         if let opaque = target as? OpaqueTypeSymbol {
@@ -381,7 +381,7 @@ public struct Conversions {
             Conversions.forget(source, constraint)
         }
 
-        return constraints.contains(where: { Conversions.satisfies($0, constraint, context) })
+        return constraints.contains(where: { Conversions.satisfies($0, constraint, context, of: source) })
     }
 
     static fn forget(_ source: TypeSymbol, _ constraint: TypeSymbol) {
@@ -398,13 +398,15 @@ public struct Conversions {
     }
 
     /// True when a type meets a constraint: a protocol, a class, or several.
-    public static fn satisfies(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence? = none) -> Bool {
+    /// 'conformer' is the type asked about where 'source' is only what it is
+    /// constrained to: what Self is in the conditions asked on the way.
+    public static fn satisfies(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence? = none, of conformer: TypeSymbol? = none) -> Bool {
         if constraint.isError || source.isError {
             return true
         }
 
         if let composition = constraint as? CompositionTypeSymbol {
-            return composition.parts.allSatisfy({ Conversions.satisfies(source, $0, context) })
+            return composition.parts.allSatisfy({ Conversions.satisfies(source, $0, context, of: conformer) })
         }
 
         // A constraint that is itself a parameter stands for a type nothing
@@ -472,16 +474,16 @@ public struct Conversions {
         }
 
         if let sourceOpaque = source as? OpaqueTypeSymbol {
-            return Conversions.satisfies(sourceOpaque.constraint, constraint, context)
+            return Conversions.satisfies(sourceOpaque.constraint, constraint, context, of: conformer ?? source)
         }
 
         if let sourceExistential = source as? ExistentialTypeSymbol {
-            return Conversions.satisfies(sourceExistential.constraint, constraint, context)
+            return Conversions.satisfies(sourceExistential.constraint, constraint, context, of: conformer ?? source)
         }
 
         // 'any A & B' is an A, and a B.
         if let sourceComposition = source as? CompositionTypeSymbol {
-            return sourceComposition.parts.contains(where: { Conversions.satisfies($0, constraint, context) })
+            return sourceComposition.parts.contains(where: { Conversions.satisfies($0, constraint, context, of: conformer ?? source) })
         }
 
         // A conformance '@derive' gave a generic type is conditional: it
@@ -504,12 +506,9 @@ public struct Conversions {
         }
 
         // 'extension Box: P where T: P' conforms a Box<T> only where its T
-        // does; inside the extension, its own requirements say so.
-        if let named = source as? NamedTypeSymbol, let ext = Conversions.conditionalConformance(named, constraint) {
-            return ext.unmet(.forType(named), context) == none
-        }
-
-        return Conversions.isDerivedFrom(source, constraint)
+        // does, and 'extension P: Q where Self: R' a P only where it is an R.
+        var heldBack: String? = none
+        return Conversions.reaches(source, context, of: conformer ?? source, &heldBack, { constraint.equals($0) })
     }
 
     /// True when a construction's arguments are, in order, the definition's
@@ -537,7 +536,7 @@ public struct Conversions {
     public static fn optionalConformance(_ optional: OptionalTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> (ext: ExtensionSymbol, substitution: TypeSubstitution)? {
         for ext in proto.originalDefinition.optionalConformances {
             let substitution = TypeSubstitution.forType(ext.extendedType.construct([optional.underlyingType]))
-            if ext.unmet(substitution, context) == none {
+            if ext.unmet(substitution, context) == none && Conversions.gives(ext.conformances, proto, of: optional, context) {
                 return (ext: ext, substitution: substitution)
             }
         }
@@ -545,38 +544,168 @@ public struct Conversions {
         return none
     }
 
-    /// The constrained extension a type's conformance to a protocol comes
-    /// from, directly or through a protocol that refines it; none when the
-    /// conformance, if there is one, holds unconditionally.
-    static fn conditionalConformance(_ type: NamedTypeSymbol, _ proto: TypeSymbol) -> ExtensionSymbol? {
-        for ext in type.originalDefinition.extensions {
-            if !ext.isConstrained {
+    /// True when a type is another by what it inherits from and conforms to.
+    static fn isDerivedFrom(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        var heldBack: String? = none
+        return Conversions.reaches(source, none, of: source, &heldBack, { target.equals($0) })
+    }
+
+    /// Whether one of the types a type inherits from or conforms to, through
+    /// every level, matches, and every condition on the way to it is met: of
+    /// a constrained extension, the type's own, a base class's or a
+    /// protocol's ('extension P: Q where Self: R'). Inside such an extension
+    /// its own requirements are in 'context', and say so.
+    ///
+    /// 'conformer' is what Self is in a protocol's extension: the type itself,
+    /// or the type parameter or existential 'source' is a constraint of.
+    /// 'heldBack' is the first condition that is not met on a way to a match.
+    static fn reaches(_ source: TypeSymbol, _ context: TypeEquivalence?, of conformer: TypeSymbol, _ heldBack: inout String?, _ matches: (TypeSymbol) -> Bool) -> Bool {
+        guard let named = source as? NamedTypeSymbol else {
+            return false
+        }
+
+        var visited: Dictionary<Int, NamedTypeSymbol[>..]> = [:]
+        var queue: NamedTypeSymbol[>..] = [named]
+        var conditional: (from: NamedTypeSymbol, written: TypeSymbol, given: TypeSymbol)[>..] = []
+        var next = 0
+        while next < queue.count {
+            let current = queue[next]
+            next += 1
+            let definition = current.originalDefinition
+            var same = visited[definition.serial] ?? []
+            if same.contains(where: { $0.equals(current) }) {
                 continue
             }
 
-            for conformance in ext.conformances {
-                // 'extension Box: P<T> where T: Q' makes a Box<Int> a P<Int>.
-                var given = conformance
-                if let generic = conformance as? NamedTypeSymbol, generic.isConstructed {
-                    given = TypeSubstitution.forType(type).apply(conformance)
+            same.append(current)
+            visited[definition.serial] = same
+            let arguments = TypeSubstitution.forType(current)
+
+            // Asked of every type there is, most of which have none.
+            let hasConditions = definition.extensions.contains(where: { $0.isConstrained && !$0.conformances.isEmpty })
+            for written in definition.baseTypes {
+                let baseType = arguments.apply(written)
+                if Conversions.isRepresentation(current, baseType) {
+                    continue
                 }
 
-                if given.equals(proto) || Conversions.isDerivedFrom(given, proto) {
-                    return ext
+                if hasConditions && definition.conditionOf(written) != none {
+                    conditional.append((from: current, written: written, given: baseType))
+                    continue
+                }
+
+                if matches(baseType) {
+                    return true
+                }
+
+                if let baseNamed = baseType as? NamedTypeSymbol {
+                    queue.append(baseNamed)
                 }
             }
         }
 
-        return none
+        // A condition is asked only where what it gives is, or leads to,
+        // what is looked for.
+        for step in conditional {
+            let isIt = matches(step.given)
+            if !isIt && !Conversions.supertypes(step.given).contains(where: { matches($0) }) {
+                continue
+            }
+
+            if let missing = step.from.unmetFor(step.written, of: conformer, context) {
+                if heldBack == none {
+                    heldBack = "'\(step.from.toDisplayString())' conforms to '\(step.given.toDisplayString())' only where \(missing)"
+                }
+
+                continue
+            }
+
+            if isIt || Conversions.reaches(step.given, context, of: conformer, &heldBack, matches) {
+                return true
+            }
+        }
+
+        return false
     }
 
-    static fn isDerivedFrom(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
-        return Conversions.supertypes(source).contains(where: { target.equals($0) })
+    /// An enum's base list names its underlying representation as well as its
+    /// protocols, and that is not a supertype: going between an enum and its
+    /// representation is written out.
+    static fn isRepresentation(_ type: NamedTypeSymbol, _ baseType: TypeSymbol) -> Bool {
+        guard type.typeKind == .Enum, let representation = baseType as? NamedTypeSymbol else {
+            return false
+        }
+
+        return representation.typeKind == .Builtin
+    }
+
+    /// Whether what an extension of every array or optional conforms them to
+    /// is the protocol, or leads to it with every condition on the way met.
+    public static fn gives(_ conformances: TypeSymbol[>..], _ proto: NamedTypeSymbol, of conformer: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
+        let definition = proto.originalDefinition
+        var parts: NamedTypeSymbol[>..] = []
+        for conformance in conformances {
+            for part in CompositionTypeSymbol.partsOf(conformance) {
+                if let named = part as? NamedTypeSymbol {
+                    if named.originalDefinition === definition {
+                        return true
+                    }
+
+                    parts.append(named)
+                }
+            }
+        }
+
+        var heldBack: String? = none
+        return parts.contains(where: { part in
+            Conversions.reaches(part, context, of: conformer, &heldBack, { ($0 as? NamedTypeSymbol).map({ $0.originalDefinition === definition }) ?? false })
+        })
+    }
+
+    /// For a message that a type does not meet a constraint: the condition
+    /// its conformance has that it does not meet, ": 'P' conforms to 'Q' only
+    /// where 'Self: R'"; empty where it has no such conformance.
+    static fn heldBack(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence?, of conformer: TypeSymbol) -> String {
+        if let composition = constraint as? CompositionTypeSymbol {
+            for part in composition.parts {
+                if !Conversions.satisfies(source, part, context, of: conformer) {
+                    return Conversions.heldBack(source, part, context, of: conformer)
+                }
+            }
+
+            return ""
+        }
+
+        var held: TypeSymbol[>..] = []
+        if let opaque = source as? OpaqueTypeSymbol {
+            held = [opaque.constraint]
+        } else if let existential = source as? ExistentialTypeSymbol {
+            held = [existential.constraint]
+        } else if let composition = source as? CompositionTypeSymbol {
+            held = composition.parts
+        } else if source is TypeParameterSymbol || source is DependentMemberTypeSymbol {
+            held = AssociatedTypes.constraintsOf(source, context)
+        }
+
+        for each in held {
+            let why = Conversions.heldBack(each, constraint, context, of: conformer)
+            if !why.isEmpty {
+                return why
+            }
+        }
+
+        var condition: String? = none
+        if Conversions.reaches(source, context, of: conformer, &condition, { constraint.equals($0) }) {
+            return ""
+        }
+
+        return condition.map({ ": \($0)" }) ?? ""
     }
 
     /// Everything a type inherits from or conforms to, through every level,
     /// with a construction's arguments read into them: a 'Rep<Int>' declared
-    /// 'Rep<E>: Source<E>' is a 'Source<Int>'.
+    /// 'Rep<E>: Source<E>' is a 'Source<Int>'. What it has only where a
+    /// condition is met is among them, met or not ('reaches' asks).
     public static fn supertypes(_ source: TypeSymbol) -> TypeSymbol[>..] {
         var found: TypeSymbol[>..] = []
         guard let named = source as? NamedTypeSymbol else {
@@ -606,10 +735,7 @@ public struct Conversions {
             for written in current.originalDefinition.baseTypes {
                 let baseType = arguments.apply(written)
 
-                // An enum's base list names its underlying representation as
-                // well as its protocols, and that is not a supertype: going
-                // between an enum and its representation is written out.
-                if current.typeKind == .Enum, let representation = baseType as? NamedTypeSymbol, representation.typeKind == .Builtin {
+                if Conversions.isRepresentation(current, baseType) {
                     continue
                 }
 
@@ -631,16 +757,17 @@ public struct Conversions {
     ///
     /// Only an existential is variant: a generic parameter constrained to
     /// 'Producer<Animal>' is invariant, as every generic type is.
-    static fn conformsVariantly(_ source: TypeSymbol, _ constraint: TypeSymbol) -> Bool {
+    static fn conformsVariantly(_ source: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
         guard let wanted = constraint as? NamedTypeSymbol, wanted.typeKind == .Protocol, wanted.isConstructed,
             wanted.originalDefinition.typeParameters.contains(where: { $0.variance != .None }) else {
             return false
         }
 
-        for supertype in Conversions.supertypes(source) {
+        var heldBack: String? = none
+        return Conversions.reaches(source, context, of: source, &heldBack, { supertype in
             guard let candidate = supertype as? NamedTypeSymbol, candidate.isConstructed,
                 candidate.originalDefinition === wanted.originalDefinition else {
-                continue
+                return false
             }
 
             let parameters = wanted.originalDefinition.typeParameters
@@ -662,12 +789,8 @@ public struct Conversions {
                 i += 1
             }
 
-            if fits {
-                return true
-            }
-        }
-
-        return false
+            return fits
+        })
     }
 
     /// True when 'constructed' is 'definition' applied to its own type
@@ -692,11 +815,17 @@ public struct Conversions {
     }
 
     /// For a message that a type does not meet a constraint: why, where the
-    /// constraint is PlainData, or where asking whether it does never ends;
-    /// empty for any other, which the message has said all of.
+    /// constraint is PlainData, where asking whether it does never ends, or
+    /// where it would under a condition it does not meet; empty for any
+    /// other, which the message has said all of.
     static fn because(_ type: TypeSymbol, _ constraint: TypeSymbol, _ context: TypeEquivalence? = none) -> String {
         let why = PlainData.because(type, constraint)
-        return why.isEmpty ? ConformanceQuestions.because(type, constraint, context) : why
+        if !why.isEmpty {
+            return why
+        }
+
+        let endless = ConformanceQuestions.because(type, constraint, context)
+        return endless.isEmpty ? Conversions.heldBack(type, constraint, context, of: type) : endless
     }
 
     static fn sameReferent(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {

@@ -159,13 +159,23 @@ extension FunctionLowering {
             return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
         }
 
-        var paths: (part: Int, path: Int[>..])[>..] = []
+        var paths: ((part: Int, path: Int[>..])?, NamedTypeSymbol)[>..] = []
         for wanted in generator.layoutProtocolsOf(layout) {
-            guard let path = generator.tablePath(generator.layoutProtocolsOf(from), wanted) else {
+            let path = generator.tablePath(generator.layoutProtocolsOf(from), wanted)
+            if path != none {
+                paths.append((path, wanted))
+                continue
+            }
+
+            // By the condition of a protocol's extension ('extension P: Q
+            // where Self: R', of an 'any P & R'): no table has Q's, so the
+            // type's own is looked up, as a cast does.
+            guard Conversions.satisfies(sub(conversion.operand.type), wanted), generator.tabledProtocols(layout) != none else {
                 return missing(conversion, "the conversion from '\(conversion.operand.type.toDisplayString())' to '\(conversion.type.toDisplayString())'")
             }
 
-            paths.append(path)
+            generator.castTarget(wanted, conversion.syntax)
+            paths.append((none, wanted))
         }
 
         guard let sourceValue = expression(conversion.operand) else {
@@ -177,7 +187,13 @@ extension FunctionLowering {
             emit(CopyValueInst(emit(StructExtractInst(sourceValue, 0)))),
             emit(StructExtractInst(sourceValue, 1)),
         ]
-        for entry in paths {
+        for (path, wanted) in paths {
+            guard let entry = path else {
+                let metadata = emit(StructExtractInst(sourceValue, 1))
+                fields.append(emit(BuiltinInst("witness_table:\(SilGen.qualifiedName(wanted))", .witnessTable, [metadata])))
+                continue
+            }
+
             var table: SilValue = emit(StructExtractInst(sourceValue, SilGen.existentialTables + entry.part))
             for step in entry.path {
                 table = emit(BuiltinInst("witness_base:\(step)", .witnessTable, [table]))

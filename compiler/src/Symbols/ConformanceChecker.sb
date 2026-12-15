@@ -184,6 +184,7 @@ public struct ConformanceChecker {
             return
         }
 
+        ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core))
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
@@ -1062,6 +1063,60 @@ public struct ConformanceChecker {
         return core.isNumeric(type) || type.equals(core.bool) || type.equals(core.char) || type.equals(core.string)
     }
 
+    /// Whether a type that conforms to a protocol may be what an extension of
+    /// the protocol conforms it to: always but where the extension asks what
+    /// the type is not. Of a generic type only some constructions may meet
+    /// it, and those are held to all of it: any but one that never can is.
+    static fn mayHave(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ refined: TypeSymbol, _ site: ConformanceSite) -> Bool {
+        guard let ext = proto.conditionOf(refined) else {
+            return true
+        }
+
+        if ext.unmet(by: type.extendedSelf, through: proto, .forSymbol(site.within)) == none {
+            return true
+        }
+
+        if type.typeParameters.isEmpty {
+            return false
+        }
+
+        let supertypes = Conversions.supertypes(TypeBinder.ownConstruction(type))
+        return ext.conformanceRequirements.allSatisfy({ requirement in
+            if let own = proto.originalDefinition.selfTypeParameter, requirement.subject.equals(own) {
+                return CompositionTypeSymbol.partsOf(requirement.constraint).allSatisfy({ part in
+                    supertypes.contains(where: { $0.equals(part) })
+                })
+            }
+
+            return true
+        })
+    }
+
+    /// A subclass may meet the condition of a protocol's extension that its
+    /// base class, which conforms to the protocol, does not: it is then held
+    /// to what the extension conforms it to.
+    static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool) {
+        guard type.typeKind == .Class || type.typeKind == .Actor, let base = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol).map({ $0.typeKind == .Class || $0.typeKind == .Actor }) ?? false }) else {
+            return
+        }
+
+        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type)
+        var seen: NamedTypeSymbol[>..] = []
+        for supertype in Conversions.supertypes(base) {
+            guard let proto = supertype as? NamedTypeSymbol, proto.typeKind == .Protocol else {
+                continue
+            }
+
+            let arguments = TypeSubstitution.forType(proto)
+            for refined in proto.originalDefinition.baseTypes where proto.conditionOf(refined) != none {
+                if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol, !Conversions.satisfies(base, parent, .forSymbol(type)),
+                    ConformanceChecker.mayHave(type, proto, refined, site) {
+                    ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
+                }
+            }
+        }
+    }
+
     static fn checkProtocol(
         _ type: NamedTypeSymbol,
         _ given: NamedTypeSymbol,
@@ -1084,6 +1139,10 @@ public struct ConformanceChecker {
 
         for refined in proto.baseTypes {
             if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
+                if !ConformanceChecker.mayHave(type, given, refined, site) {
+                    continue
+                }
+
                 ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
             }
         }

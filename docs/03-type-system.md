@@ -157,6 +157,22 @@ error rather than hanging.
 extension Box: Drawable where T: Drawable { … }
 ```
 
+The condition goes with the conformance, however a type comes by it. A
+protocol's extension may have one, and a type that conforms to the protocol
+has the other conformance where it meets the condition itself:
+
+```sable
+extension Shape: Drawable where Self: Named { … }
+```
+
+Of the types that conform to `Shape` those that are `Named` are `Drawable`,
+and no others. A subclass of a `Box<Int>` is `Drawable` where a `Box<Int>` is.
+Where the condition isn't met there is no conformance: not to `any Drawable`,
+to a constraint, nor for `as?` and `is`, and the members the extension gives
+are not there. The message says which condition it was (`'Shape' conforms to
+'Drawable' only where 'Self: Named'`). Inside an extension its own condition
+is given, for the requirements of the conformance it declares too.
+
 A `Box<T>` is `Drawable` where its `T` is: whether a `Box<Box<Int>>` conforms
 asks whether a `Box<Int>` does, which asks whether an `Int` does. `@derive` on
 a generic type gives such a conformance too, which asks about the type's

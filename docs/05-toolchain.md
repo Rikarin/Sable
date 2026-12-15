@@ -1879,7 +1879,18 @@ boxer for the protocols another unit can name are made in the unit that
 declares it (#914), from its own files; the unit holding the entry point
 sets up every global, and depends on every unit. So the keys need not hold
 what other units ask of a unit: a new specialisation of A's generic asked
-for by B is B's change, made in B. Caching a unit's optimised SIL or IR
+for by B is B's change, made in B. A value one unit boxes may be written out
+by another, which finds its type's describer by the metadata the box holds
+(#928): the boxing unit has the describer of everything it boxes, and of
+each class of its own that derives from another module's, whose objects a
+unit that knows only the base may box. It registers them in a function
+nothing calls (`sable.describers.<hash>`, named in the unit's `.abi`); where
+the `.abi` of any unit of the program says its code may write a value out by
+a describer, the link takes a small object more that calls each unit's
+(`IncrementalBuild.describersObject`), and where none does the linker leaves
+all of them out. A program that loads plugins or is reloaded always has
+them. So neither the keys nor the objects depend on who writes what out.
+Caching a unit's optimised SIL or IR
 instead would save less (the object is what clang makes of them) and buy
 nothing in soundness.
 
@@ -2290,8 +2301,8 @@ no metadata or witness table folds, as each names its type or points to its
 metadata), but not in a debug build, linked with `/OPT:NOICF` so that a
 debugger and a backtrace tell them apart (#762); wasm-ld leaves out what
 nothing reaches unasked.
-What the units' constructors register (witness tables, describers, error
-erasers) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
+What the units' constructors register (witness tables, error erasers; the
+describers where a unit may ask for one, #928) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs
 no longer link `-rdynamic`, whose exported symbols would all be roots; a
 trap's backtrace names their frames from `.symtab`. Reckoned from the

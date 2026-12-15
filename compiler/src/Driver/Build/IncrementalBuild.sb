@@ -1538,6 +1538,17 @@ struct IncrementalBuild {
             linked.append(object)
         }
 
+        // What registers the units' describers, where a unit may ask for one.
+        let describers = IncrementalBuild.describersObject(units, settings, objects)
+        if let (made, object) = describers {
+            if !made.succeeded {
+                BuildTimings.end(timings, "link", started)
+                return .failed(["internal error: the units' describers did not compile:\n\(made.output)"])
+            }
+
+            linked.append(object)
+        }
+
         // A library C links: a static one carries the units' objects and the
         // runtime's, a dynamic one links them as an executable does.
         var link = NativeBuildResult(false, "")
@@ -1548,10 +1559,18 @@ struct IncrementalBuild {
                     parts.append(unit.objectPath)
                 }
 
+                if let (_, object) = describers {
+                    parts.append(object)
+                }
+
                 parts.append(contentsOf: runtime.objects)
             } else {
                 for unit in units {
                     parts.append(unit.linked)
+                }
+
+                if let (_, object) = describers {
+                    parts.append(object)
                 }
 
                 parts.append(runtime.archive)
@@ -2012,6 +2031,8 @@ struct IncrementalBuild {
             BuildTimings.end(timings, "passes", started)
         }
 
+        let describes = SilPassManager.describesValues(silModule)
+
         // A library's files are named as the compiler embeds them, with their
         // text in the debug information, the same for every program.
         started = BuildTimings.start(timings)
@@ -2026,6 +2047,15 @@ struct IncrementalBuild {
         if let info = silModule.unit {
             for (type, shape) in info.abi {
                 abi.append("\(type)\t\(shape)")
+            }
+
+            // Not of a type, but of the unit: what a link with it takes (#928).
+            if let describers = info.describers {
+                abi.append("\(IncrementalBuild.describersLine)\(describers)\tregistered")
+            }
+
+            if describes {
+                abi.append("\(IncrementalBuild.describesLine)\ttrue")
             }
         }
 
@@ -2165,6 +2195,8 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".warnings")
             _ = try? File.remove(marker)
         })
+
+        IncrementalBuild.removeOldest(objects, ".describers.o", limit, { object in _ = try? File.remove(object) })
     }
 
     /// The same for the '.sbi' files: those this build used are marked, and
@@ -2212,6 +2244,49 @@ struct IncrementalBuild {
         for k in 0..<(files.count - limit) {
             remove(files[k].path)
         }
+    }
+
+    static var describersLine: String => "describers "
+    static var describesLine: String => "describes values"
+
+    /// The object that registers the units' describers as the program starts
+    /// (LlvmEmitter.describersStart), where one of them may write a value out
+    /// by its type's describer — or code linked later may: a program that
+    /// loads plugins, or is reloaded as it runs. None where none may: the
+    /// linker then leaves every describer out (#928). A library's start calls
+    /// it whichever it is.
+    static fn describersObject(_ units: BuildUnit[>..], _ settings: BuildSettings, _ objects: String) -> (result: NativeBuildResult, path: String)? {
+        var registrations: String[>..] = []
+        var describes = settings.native.pluginHostManifest != none || settings.hotManifest != none
+        for unit in units {
+            for line in (try? File.readLines(unit.abiPath)) ?? [] {
+                if line.hasPrefix(IncrementalBuild.describesLine) {
+                    describes = true
+                } else if line.hasPrefix(IncrementalBuild.describersLine), let (named, _) = IncrementalBuild.splitAtTab(line, last: false) {
+                    let name = named.slice(from: IncrementalBuild.describersLine.count, to: named.count)
+                    if !registrations.contains(name) {
+                        registrations.append(name)
+                    }
+                }
+            }
+        }
+
+        let library = settings.library != none
+        if !describes || registrations.isEmpty {
+            if !library {
+                return none
+            }
+
+            registrations = []
+        }
+
+        let ir = LlvmEmitter.describersStart(registrations, library: library)
+        let path = Path.join(objects, IncrementalBuild.hash("\(NativeObjects.flags(settings.native))\n\(ir)") + ".describers.o")
+        if File.exists(path) {
+            return (result: NativeBuildResult(true, ""), path: path)
+        }
+
+        return (result: NativeObjects.compileIr(ir, path, settings.native, unit: "describers"), path: path)
     }
 
     /// A type two units laid out differently, or none when they all agree.

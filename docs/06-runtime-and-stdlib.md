@@ -1130,7 +1130,11 @@ looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out
 what it holds whatever its type, by the describer of the type its box holds
 (`generic_describe`, as code compiled once writes a value), made for every
-type boxed once a program writes an existential out (#824). Describers
+type boxed once a program writes an existential out (#824). In a program
+compiled in units no unit knows whether another does (#928): each has the
+describers of all it boxes, and a function that registers them, which the
+build calls only where one of the units may write a value out by its
+describer (docs/05 §5.4). Describers
 called inside one another stop at eight levels with `...`, as objects do, so
 that a cycle through existentials ends.
 

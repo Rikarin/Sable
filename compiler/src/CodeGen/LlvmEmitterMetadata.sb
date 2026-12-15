@@ -517,6 +517,15 @@ extension LlvmEmitter {
     /// A constructor that hands the runtime each describer the module made,
     /// with its type's metadata ('sable_register_describer'): what
     /// 'sable_opaque_describe' finds a value's in. None for none reached.
+    ///
+    /// A unit cannot know whether another writes out what it boxes (#928), so
+    /// it has the describers of all it boxes, and only a function that
+    /// registers them, which it names to the build (SilUnitInfo.describers)
+    /// and nothing calls: where a unit of the program may write a value out
+    /// by its describer, the build links what calls each unit's as the
+    /// program starts ('describersStart'); else the linker leaves them all
+    /// out. A plugin's are registered as it starts: the program may write
+    /// what it boxes.
     fn describerRegistration(_ silModule: SilModule) -> String? {
         var describers: (type: SilType, function: String)[>..] = []
         for (_, d) in silModule.describers {
@@ -536,7 +545,7 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.describers.register\"() {\nentry:\n")
+        let body = TextBuilder()
         for (type, function) in describers {
             body.append("  call void @sable_register_describer(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
         }
@@ -546,8 +555,46 @@ extension LlvmEmitter {
         }
 
         body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.describers.register\""
+        let registered = body.build()
+        guard let unit = silModule.unit, silModule.pluginUnit == none else {
+            helpers.append("define internal void @\"sable.describers.register\"() {\nentry:\n\(registered)")
+            return "@\"sable.describers.register\""
+        }
+
+        // Named by what it registers: two units' of the same are one.
+        let name = "@\"sable.describers.\(CacheKey.checksum(registered).slice(from: 0, to: 32))\""
+        helpers.append("define weak_odr hidden void \(name)()\(windows ? " comdat" : "") {\nentry:\n\(registered)")
+        if windows {
+            comdatNames.append(name)
+        }
+
+        unit.describers = name
+        return none
+    }
+
+    /// What registers every unit's describers, called as a library starts.
+    static var unitDescribers: String => "@\"sable.describers.units\""
+
+    /// The IR that calls each unit's registration of its describers, given
+    /// their names (SilUnitInfo.describers): a constructor, or, in a library
+    /// C links, what its start calls.
+    public static fn describersStart(_ units: String[>..], library: Bool) -> String {
+        let text = TextBuilder()
+        for unit in units {
+            text.append("declare hidden void \(unit)()\n")
+        }
+
+        text.append("\ndefine \(library ? "hidden" : "internal") void \(LlvmEmitter.unitDescribers)() {\nentry:\n")
+        for unit in units {
+            text.append("  call void \(unit)()\n")
+        }
+
+        text.append("  ret void\n}\n")
+        if !library {
+            text.append("\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr \(LlvmEmitter.unitDescribers), ptr null }]\n")
+        }
+
+        return text.build()
     }
 
     /// A constructor that hands the runtime each error eraser the module

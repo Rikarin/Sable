@@ -362,18 +362,22 @@ extension SilGen {
 
     /// A type whose values a box may hold: one boxed where its type is
     /// known, or an associated type's, which an existential opened boxes
-    /// where only its metadata is.
+    /// where only its metadata is. A unit's has its describers at once, as
+    /// another unit may be the one to write the box out (#928): they are
+    /// linked in only where one does (LlvmEmitter.describerRegistration).
     fn describable(_ concrete: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
         if boxedToDescribeSeen.insert(value) {
             boxedToDescribe.append((type: concrete, value: value, at: at))
-            if describesHeld {
+            if describesHeld || silModule.unit != none {
                 describeBoxed(concrete, value, at)
             }
         }
     }
 
     /// A boxed type's describers; for a class, those of every class of the
-    /// program deriving from it too, as the box holds an object's own class.
+    /// program deriving from it too, as the box holds an object's own class —
+    /// in a unit, those it is keyed by: not one that derives from a class of
+    /// another module, whose own unit describes it (describeOwnClasses).
     fn describeBoxed(_ concrete: TypeSymbol, _ value: SilType, _ at: SyntaxNode) {
         if SilType.mentionsOpaque(value) {
             return
@@ -385,10 +389,92 @@ extension SilGen {
         }
 
         for derived in conformingTypes(named) {
+            if unit != none && SilGen.derivesAcrossModules(derived) {
+                continue
+            }
+
             if let lowered = lower(derived), !SilType.mentionsOpaque(lowered) {
                 describer(derived, metadataType(derived, lowered), at, debug: true)
             }
         }
+    }
+
+    /// Whether a class, or one it inherits from, derives from a class of
+    /// another module: an open one, which a unit that boxes its objects need
+    /// not know the subclasses of.
+    static fn derivesAcrossModules(_ type: NamedTypeSymbol) -> Bool {
+        var at = type
+        while let above = SilGen.superclassOf(at) {
+            if above.containingModule !== at.containingModule {
+                return true
+            }
+
+            at = above
+        }
+
+        return false
+    }
+
+    /// An object that goes on, in a unit, as an 'AnyObject', or is boxed by a
+    /// cast: another unit may box it and write it out, knowing nothing of
+    /// its class but the object's own metadata (#928).
+    fn describableObject(_ object: SilType, _ at: SyntaxNode) {
+        if silModule.unit != none, let known = object as? ClassType, let type = types.firstType(loweredTo: known) {
+            describable(type, known, at)
+        }
+    }
+
+    /// The describers of the classes only this unit knows, whose objects
+    /// another may box as a class they derive from (#928): its own that
+    /// derive from a class of another module, its bodies' that derive from
+    /// any, and each instance of a generic one its code names. True when one
+    /// was made.
+    fn describeOwnClasses() -> Bool {
+        guard let owner = unit else {
+            return false
+        }
+
+        let before = silModule.describers.count
+        fn describe(_ type: NamedTypeSymbol, _ at: SyntaxNode) {
+            if type.typeParameters.isEmpty, let value = lower(type), !SilType.mentionsOpaque(value) {
+                describable(type, value, at)
+            }
+        }
+
+        // Its own files alone: another's may be read from an interface, and
+        // is not parsed for this.
+        var place: SyntaxNode? = none
+        for tree in compilation.syntaxTrees {
+            if !owner.owns(tree) || takesInterface(tree) {
+                continue
+            }
+
+            place = place ?? tree.root
+            for node in declarations(tree) {
+                if ClassDeclarationSyntax.cast(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol, SilGen.derivesAcrossModules(type) {
+                    describe(type, node)
+                }
+            }
+        }
+
+        for declared in ownLocalTypes() {
+            if let type = declared as? NamedTypeSymbol, type.typeKind == .Class, SilGen.superclassOf(type) != none {
+                describe(type, type.declarations[0])
+            }
+        }
+
+        guard let at = place else {
+            return silModule.describers.count != before
+        }
+
+        for entry in loweredTypesInOrder() {
+            if let instance = entry.type as? NamedTypeSymbol, instance.typeKind == .Class, instance.isConstructed, let value = entry.silType, !SilType.mentionsOpaque(value),
+                SilGen.superclassOf(instance) != none {
+                describable(instance, value, at)
+            }
+        }
+
+        return silModule.describers.count != before
     }
 
     /// A type a function declares, given to code compiled once, which may

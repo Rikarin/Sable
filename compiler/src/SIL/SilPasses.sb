@@ -201,9 +201,72 @@ public struct SilPassManager {
             return none
         }
 
+        return SilPassManager.reachable(silModule, from: [])
+    }
+
+    /// Whether a unit's code may write out a value whose type it knows only
+    /// by its metadata, an existential's among them: from what other units
+    /// may reach of it — its own functions, what is compiled once, the
+    /// tables and functions it registers — and so not the describers
+    /// themselves, nor what only they call, which run once something does
+    /// (#928).
+    public static fn describesValues(_ silModule: SilModule) -> Bool {
+        var roots: String[>..] = []
+        for name in silModule.unit?.owned ?? Set() {
+            roots.append(name)
+        }
+
+        // A describer takes its type's metadata as code compiled once does.
+        var describers = Set<String>()
+        for registry in [silModule.describers, silModule.debugDescribers] {
+            for (_, registered) in registry {
+                describers.insert(registered.function)
+            }
+        }
+
+        for function in silModule.functions {
+            if function.isUnspecialised && !describers.contains(function.name) {
+                roots.append(function.name)
+            }
+        }
+
+        for table in silModule.witnessTables {
+            for entry in table.entries {
+                if let witness = entry.function {
+                    roots.append(witness)
+                }
+            }
+        }
+
+        for registry in [silModule.errorErasers, silModule.boxers, silModule.reconveners, silModule.callables, silModule.casters] {
+            for (_, registered) in registry {
+                roots.append(registered.function)
+            }
+        }
+
+        let reached = SilPassManager.reachable(silModule, from: roots)
+        return silModule.functions.contains(where: { function in
+            reached.contains(function.name) && function.blocks.contains(where: { block in
+                block.instructions.contains(where: { instruction in
+                    if let builtin = instruction as? BuiltinInst {
+                        return builtin.name == "generic_describe" || builtin.name == "generic_debug_describe"
+                    }
+
+                    return false
+                })
+            })
+        })
+    }
+
+    /// The functions the entry point, the exports and 'roots' can reach.
+    static fn reachable(_ silModule: SilModule, from roots: String[>..]) -> Set<String> {
         var reached = Set<String>()
         // What C calls is reached from outside.
         let pending = Stack<String>()
+        for root in roots {
+            pending.push(root)
+        }
+
         pending.push("$globals.init")
         pending.push("$globals.deinit")
         for export in silModule.exports.keys {

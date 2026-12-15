@@ -1,0 +1,333 @@
+module Compiler.Symbols
+
+// What a closure's header says before the closure is bound: the types
+// written of its parameters and its result, which rule out the overloads
+// whose function type the closure could not be (#944). Only the header is
+// read, once for each call, and never the body: a closure in a closure
+// costs no more to choose an overload for than one alone.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// The types a closure's header writes, none where it writes none or where
+/// what it writes is an error, which rules nothing out.
+final class ClosureHeaderTypes {
+    let parameters: TypeSymbol?[>..]
+    let inOut: Bool[>..]
+    let escaping: Bool[>..]
+    let isAsync: Bool
+    let thrownType: TypeSymbol?
+    let returnType: TypeSymbol?
+
+    init(_ parameters: TypeSymbol?[>..], _ inOut: Bool[>..], _ escaping: Bool[>..], _ isAsync: Bool, _ thrownType: TypeSymbol?, _ returnType: TypeSymbol?) {
+        self.parameters = parameters
+        self.inOut = inOut
+        self.escaping = escaping
+        self.isAsync = isAsync
+        self.thrownType = thrownType
+        self.returnType = returnType
+    }
+
+    /// Whether it says anything an overload could be ruled out by, beside
+    /// how many parameters there are.
+    var saysAnything: Bool => isAsync || thrownType != none || returnType != none || parameters.contains(where: { $0 != none })
+
+    /// The header as inference sees it: a function type with an error, which
+    /// says nothing, for each type left out.
+    var asWritten: FunctionTypeSymbol => FunctionTypeSymbol(parameters.map { $0 ?? ErrorTypeSymbol.instance }, returnType ?? ErrorTypeSymbol.instance, isAsync: isAsync, thrownType: thrownType)
+
+    /// '(Int, _) throws(E) -> String': what is written, for a message.
+    var spelled: String {
+        get {
+            var parts: String[>..] = []
+            for i in 0..<parameters.count {
+                parts.append((inOut[i] ? "inout " : "") + (parameters[i]?.toDisplayString() ?? "_"))
+            }
+
+            var text = "\(isAsync ? "async " : "")(\(parts.joined(separator: ", ")))"
+            if let thrown = thrownType {
+                text += " throws(\(thrown.toDisplayString()))"
+            }
+
+            if let result = returnType {
+                text += " -> \(result.toDisplayString())"
+            }
+
+            return text
+        }
+    }
+}
+
+extension Binder {
+    /// A type written in a closure's header: the one choosing the overload
+    /// bound already, or bound now.
+    fn headerType(_ annotation: TypeSyntax, _ context: Symbol) -> TypeSymbol {
+        if let already = headerTypes.remove(annotation.node) {
+            return already
+        }
+
+        return sub(compilation.typeBinder.bindType(annotation, context, scope))
+    }
+
+    /// 'headerType', kept for the closure to be bound with, so that what is
+    /// wrong with it is reported once. None where it rules nothing out: an
+    /// error, or a 'some P', which no closure's parameter can be.
+    fn keptHeaderType(_ annotation: TypeSyntax, _ waiting: BoundUnboundClosure) -> TypeSymbol? {
+        let type = sub(compilation.typeBinder.bindType(annotation, containingSymbol, scope))
+        headerTypes[annotation.node] = type
+        if TypeSubstitution.containsError(type) {
+            waiting.isHeaderMistaken = true
+            return none
+        }
+
+        return TypeBinder.someParameterIn(type) == none ? type : none
+    }
+
+    /// What the header of a closure not bound yet says, or none where it
+    /// says no type, or the argument is no closure.
+    fn closureHeader(_ waiting: BoundUnboundClosure) -> ClosureHeaderTypes? {
+        if waiting.isHeaderRead {
+            return waiting.header
+        }
+
+        waiting.isHeaderRead = true
+        guard let syntax = ExpressionSyntax.cast(waiting.syntax) else {
+            return none
+        }
+
+        let node = Binder.unparenthesised(syntax).node
+        var declared = SeparatedSyntaxList<ClosureParameterSyntax>(none)
+        var isAsync = false
+        var throwsSpec: ThrowsSpecSyntax? = none
+        var returnSyntax: TypeSyntax? = none
+        if let arrow = ClosureExpressionSyntax.cast(node) {
+            declared = arrow.signature.parameters
+            isAsync = arrow.signature.asyncKeyword != none
+            throwsSpec = arrow.signature.throwsSpec
+            returnSyntax = arrow.signature.returnType
+        } else if let brace = BraceClosureExpressionSyntax.cast(node), let header = brace.header {
+            declared = header.parameters
+            isAsync = header.asyncKeyword != none
+            throwsSpec = header.throwsSpec
+            returnSyntax = header.returnType
+        } else {
+            return none
+        }
+
+        var parameters: TypeSymbol?[>..] = []
+        var inOut: Bool[>..] = []
+        var escaping: Bool[>..] = []
+        for parameter in declared {
+            parameters.append(parameter.type.flatMap { keptHeaderType($0, waiting) })
+            inOut.append(parameter.modifierToken != none)
+            escaping.append(TypeBinder.isEscaping(parameter.type))
+        }
+
+        var thrown: TypeSymbol? = none
+        if let written = throwsSpec, written.throwsKeyword.kind != SableKind.RethrowsKeyword.raw {
+            if let errorType = written.errorType {
+                thrown = keptHeaderType(errorType, waiting)
+            } else {
+                thrown = core.anyError
+            }
+        }
+
+        let header = ClosureHeaderTypes(parameters, inOut, escaping, isAsync, thrown, returnSyntax.flatMap { keptHeaderType($0, waiting) })
+        if header.saysAnything {
+            waiting.header = header
+        }
+
+        return waiting.header
+    }
+
+    /// Why a candidate cannot take the closures of a call, going by what
+    /// their headers say; none where it can. Leaves in
+    /// 'headerConversions' how many of them would be converted to their
+    /// parameter's type.
+    ///
+    /// A header rules a candidate out only where the call would be refused
+    /// once the closure is bound: where the function type it makes, each
+    /// part left out taken from the parameter's, is none the parameter's
+    /// takes ('Conversions.classify'). What a type parameter is, is read
+    /// from the headers as it will be from the closures, in the arguments'
+    /// order ('infer'), and left open where a part not written yet may say.
+    fn headerMisfit(_ candidate: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution) -> String? {
+        var headers: ClosureHeaderTypes?[>..] = []
+        for argument in arguments {
+            headers.append((argument as? BoundUnboundClosure).flatMap { closureHeader($0) })
+        }
+
+        let slots = Binder.align(candidate, labels, arguments.count)
+        var wanted: TypeSymbol?[>..] = []
+        for i in 0..<arguments.count {
+            guard let parameter = Binder.parameterFor(candidate, slots, i) else {
+                wanted.append(none)
+                continue
+            }
+
+            var type = Binder.argumentTypeFor(parameter, outer.apply(parameter.type), arguments[i])
+            if parameter.isVariadic, let elements = type as? ArrayTypeSymbol {
+                type = elements.elementType
+            }
+
+            wanted.append(type)
+        }
+
+        var inferrable = candidate.typeParameters
+        inferrable.append(contentsOf: ownerTypeParameters)
+        var known: TypeSubstitution = .empty
+        if !inferrable.isEmpty {
+            var asWritten = arguments
+            for i in 0..<arguments.count {
+                if let header = headers[i] {
+                    asWritten[i] = BoundUnboundClosure(arguments[i].syntax, header.asWritten)
+                }
+            }
+
+            let settled = infer(candidate, arguments, labels, outer, literals: false)
+            let inferred = infer(candidate, asWritten, labels, outer, literals: false)
+            let (said, unsaid) = Binder.saidByHeaders(inferrable, settled, arguments, headers, wanted)
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in inferrable {
+                if let type = inferred.lookup(parameter), !unsaid.contains(where: { $0 === parameter }) {
+                    map[parameter] = type
+                }
+            }
+
+            known = TypeSubstitution(map)
+            var withLiterals: TypeSubstitution? = none
+            for (parameter, i) in said {
+                guard let type = known.lookup(parameter) else {
+                    // A header of another shape, an 'Int?' for a 'T[:]',
+                    // leaves T to nothing, where neither a literal nor the
+                    // type the call's context wants could say it.
+                    if !TypeSubstitution.mentions(candidate.returnType, parameter) {
+                        let all = withLiterals ?? infer(candidate, asWritten, labels, outer)
+                        withLiterals = all
+                        if all.lookup(parameter) == none {
+                            return Binder.headerReason(candidate, slots, i, headers[i]!, wanted[i]!)
+                        }
+                    }
+
+                    continue
+                }
+
+                for constraint in parameter.constraints {
+                    let applied = known.apply(constraint)
+                    if !Binder.mentionsUnsettled(constraint, inferrable, known) && !Conversions.satisfies(type, applied, conversions.equivalence) {
+                        return "'\(parameter.name)' would be '\(type.toDisplayString())', which is not '\(applied.toDisplayString())'\(PlainData.because(type, applied))"
+                    }
+                }
+            }
+        }
+
+        for i in 0..<arguments.count {
+            guard let header = headers[i], let type = wanted[i], let raw = Binder.expand(type) as? FunctionTypeSymbol else {
+                continue
+            }
+
+            let function = known.apply(raw) as! FunctionTypeSymbol
+            guard let kind = header.parameters.count == raw.parameterTypes.count ? classifyHeader(header, raw, function, inferrable, known) : none else {
+                return Binder.headerReason(candidate, slots, i, header, known.apply(type))
+            }
+
+            if kind != .Identity {
+                headerConversions += 1
+            }
+        }
+
+        return none
+    }
+
+    /// The type parameters a header's types say, each with the argument it
+    /// is of, and the ones a closure's part left out may say first, which
+    /// only binding the closure would tell. One another argument settles is
+    /// neither: an unwritten part takes it from there.
+    static fn saidByHeaders(
+        _ inferrable: TypeParameterSymbol[>..],
+        _ settled: TypeSubstitution,
+        _ arguments: BoundExpression[>..],
+        _ headers: ClosureHeaderTypes?[>..],
+        _ wanted: TypeSymbol?[>..]
+    ) -> (said: (TypeParameterSymbol, Int)[>..], unsaid: TypeParameterSymbol[>..]) {
+        var said: (TypeParameterSymbol, Int)[>..] = []
+        var unsaid: TypeParameterSymbol[>..] = []
+        for parameter in inferrable {
+            for i in 0..<arguments.count {
+                guard arguments[i] is BoundUnboundClosure, let type = wanted[i], TypeSubstitution.mentions(type, parameter) else {
+                    continue
+                }
+
+                // The parts in the order 'TypeSubstitution.unify' takes them.
+                var written = false
+                if let header = headers[i], let function = Binder.expand(type) as? FunctionTypeSymbol, function.parameterTypes.count == header.parameters.count {
+                    var first: Bool? = none
+                    for k in 0..<header.parameters.count {
+                        if first == none && TypeSubstitution.mentions(function.parameterTypes[k], parameter) {
+                            first = header.parameters[k] != none
+                        }
+                    }
+
+                    if first == none, let thrown = function.thrownType, TypeSubstitution.mentions(thrown, parameter) {
+                        first = header.thrownType != none
+                    }
+
+                    written = first ?? (header.returnType != none)
+                }
+
+                if written {
+                    said.append((parameter, i))
+                } else if settled.lookup(parameter) == none {
+                    unsaid.append(parameter)
+                }
+
+                break
+            }
+        }
+
+        return (said: said, unsaid: unsaid)
+    }
+
+    /// The conversion of the function type a header makes to the one
+    /// wanted, 'function', each part it leaves out taken from that, as the
+    /// closure will take it; so is one 'raw' gives a type parameter still
+    /// open in. None where there is none.
+    fn classifyHeader(_ header: ClosureHeaderTypes, _ raw: FunctionTypeSymbol, _ function: FunctionTypeSymbol, _ inferrable: TypeParameterSymbol[>..], _ known: TypeSubstitution) -> ConversionKind? {
+        var types: TypeSymbol[>..] = []
+        var inOut: Bool[>..] = []
+        var escaping: Bool[>..] = []
+        for k in 0..<header.parameters.count {
+            if let written = header.parameters[k] {
+                types.append(Binder.mentionsUnsettled(raw.parameterTypes[k], inferrable, known) ? function.parameterTypes[k] : written)
+                inOut.append(header.inOut[k])
+                escaping.append(header.escaping[k])
+            } else {
+                types.append(function.parameterTypes[k])
+                inOut.append(header.inOut[k] || function.isInOut(k))
+                escaping.append(function.isEscaping(k))
+            }
+        }
+
+        var result = function.returnType
+        if let written = header.returnType, !Binder.mentionsUnsettled(raw.returnType, inferrable, known) {
+            result = written
+        }
+
+        var thrown = function.thrownType
+        if let written = header.thrownType, raw.thrownType == none || !Binder.mentionsUnsettled(raw.thrownType!, inferrable, known) {
+            thrown = written
+        }
+
+        let made = FunctionTypeSymbol(types, result, isAsync: header.isAsync || function.isAsync, thrownType: thrown)
+        made.isRethrows = function.isRethrows
+        made.inOutParameters = FunctionTypeSymbol.inOutOf(inOut)
+        made.escapingParameters = FunctionTypeSymbol.escapingOf(escaping, types)
+        return conversions.classify(made, function, false)
+    }
+
+    static fn headerReason(_ candidate: FunctionSymbol, _ slots: Int[>..], _ index: Int, _ header: ClosureHeaderTypes, _ wanted: TypeSymbol) -> String {
+        let name = Binder.parameterFor(candidate, slots, index)?.name ?? "?"
+        return "argument \(index + 1) is a closure written '\(header.spelled)', and '\(name)' takes '\(wanted.toDisplayString())'"
+    }
+}

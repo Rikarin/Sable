@@ -600,6 +600,13 @@ told apart by the closure: one that awaits or says `async` is passed to the
 async one, `await measure { await work() }`, and any other to the one that is
 not.
 
+The types a closure's header writes choose as an argument's type does: of
+`each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,
+`each { (s: String) in s.utf8Count }` is the second, since the closure cannot
+be an `(Int) -> Int`, and one whose function type is the closure's exactly
+comes before one it converts to. With no types written, that call is
+ambiguous (S3008): a closure's body is not read to choose.
+
 ---
 
 ## 6. Structs

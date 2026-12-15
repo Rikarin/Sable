@@ -1484,13 +1484,27 @@ extension Binder {
         var best: FunctionSymbol? = none
         var bestCost = Int.max
         var bestViews = 0
+        var bestConversions = 0
         var ambiguous = false
         var rejectedCandidates: FunctionSymbol[>..] = []
         var rejectedReasons: String[>..] = []
         var tied: FunctionSymbol[>..] = []
 
+        // The candidates the closures' headers rule out: one of them is
+        // chosen only when nothing else fits better, and is then refused
+        // where its closure is bound, which says what is wrong with it.
+        var misfits: FunctionSymbol[>..] = []
+        var misfitReasons: String[>..] = []
+        let byHeaders = candidates.count > 1 && arguments.contains(where: { argument in
+            guard let waiting = argument as? BoundUnboundClosure else {
+                return false
+            }
+
+            return closureHeader(waiting) != none
+        })
+
         for candidate in candidates {
-            guard let scored = score(candidate, arguments, labels, outer) else {
+            guard let scored = score(candidate, arguments, labels, outer, byHeaders: byHeaders) else {
                 rejectedCandidates.append(candidate)
                 rejectedReasons.append(rejection ?? "it does not fit")
                 continue
@@ -1509,6 +1523,12 @@ extension Binder {
             // sequence: 'xs.append(contentsOf: ys)' is the array's, which
             // copies its elements at once.
             let views = arrayViews
+            let converts = headerConversions
+            if let why = misfit {
+                misfits.append(candidate)
+                misfitReasons.append(why)
+            }
+
             var against = bestCost
             var own = cost
             if let current = best {
@@ -1523,6 +1543,7 @@ extension Binder {
                 best = candidate
                 bestCost = cost
                 bestViews = views
+                bestConversions = converts
                 ambiguous = false
                 tied = []
                 continue
@@ -1538,6 +1559,7 @@ extension Binder {
                 best = candidate
                 bestCost = cost
                 bestViews = views
+                bestConversions = converts
                 ambiguous = false
                 tied = []
                 continue
@@ -1562,6 +1584,7 @@ extension Binder {
                 if specific === candidate {
                     bestCost = cost
                     bestViews = views
+                    bestConversions = converts
                 }
 
                 best = specific
@@ -1585,6 +1608,7 @@ extension Binder {
                     best = candidate
                     bestCost = cost
                     bestViews = views
+                    bestConversions = converts
                     ambiguous = false
                     tied = []
                 }
@@ -1599,9 +1623,29 @@ extension Binder {
                 continue
             }
 
+            // '{ (s: Shape) in ... }' fits a '(Circle) -> Int' as well as a
+            // '(Shape) -> Int', and is the second: what needs no conversion
+            // comes first, as with any argument.
+            if converts != bestConversions {
+                if converts < bestConversions {
+                    best = candidate
+                    bestCost = cost
+                    bestViews = views
+                    bestConversions = converts
+                    ambiguous = false
+                    tied = []
+                }
+
+                continue
+            }
+
             ambiguous = true
             tied.append(candidate)
         }
+
+        // Set here, as scoring can resolve a call of its own.
+        isGuess = false
+        isResultGuess = false
 
         // An argument that is already an error fits every candidate or none,
         // and either way its own error has been reported: 'print(missing())'
@@ -1630,27 +1674,29 @@ extension Binder {
                 return none
             }
 
-            let name = candidates.isEmpty ? "?" : candidates[0].name
-            var message = ""
-            if candidates.count == 1 && rejectedCandidates.count == 1 {
-                message = "'\(name)' cannot be called with these arguments: \(rejectedReasons[0])"
-            } else {
-                message = "no overload of '\(name)' takes these arguments"
-                let shown = rejectedCandidates.count < 3 ? rejectedCandidates.count : 3
-                for k in 0..<shown {
-                    message += "; '\(Binder.signature(rejectedCandidates[k]))': \(rejectedReasons[k])"
-                }
+            error(.ERR_NoMatchingOverload, syntax.span, Binder.noneFits(candidates, rejectedCandidates, rejectedReasons))
+            return none
+        }
 
-                if rejectedCandidates.count > 3 {
-                    message += "; and \(rejectedCandidates.count - 3) more"
-                }
-            }
-
-            error(.ERR_NoMatchingOverload, syntax.span, message)
+        // Several that fit alike, in that the closures' headers rule out
+        // each of them: none fits.
+        if ambiguous && !argumentError && misfits.contains(where: { $0 === chosen }) {
+            misfits.append(contentsOf: rejectedCandidates)
+            misfitReasons.append(contentsOf: rejectedReasons)
+            error(.ERR_NoMatchingOverload, syntax.span, Binder.noneFits(candidates, misfits, misfitReasons))
             return none
         }
 
         if ambiguous && !argumentError {
+            isGuess = true
+            isResultGuess = tied.contains(where: { !$0.returnType.equals(chosen.returnType) })
+
+            // What a closure's header writes may be what chooses, and is
+            // reported as no type already.
+            if arguments.contains(where: { ($0 as? BoundUnboundClosure)?.isHeaderMistaken ?? false }) {
+                return chosen
+            }
+
             var contenders: FunctionSymbol[>..] = [chosen]
             for each in tied {
                 if contenders.count < 3 && !contenders.contains(where: { $0 === each }) {
@@ -1667,6 +1713,26 @@ extension Binder {
         }
 
         return chosen
+    }
+
+    /// What to say of a call no candidate takes: why each does not.
+    static fn noneFits(_ candidates: FunctionSymbol[>..], _ rejected: FunctionSymbol[>..], _ reasons: String[>..]) -> String {
+        let name = candidates.isEmpty ? "?" : candidates[0].name
+        if candidates.count == 1 && rejected.count == 1 {
+            return "'\(name)' cannot be called with these arguments: \(reasons[0])"
+        }
+
+        var message = "no overload of '\(name)' takes these arguments"
+        let shown = rejected.count < 3 ? rejected.count : 3
+        for k in 0..<shown {
+            message += "; '\(Binder.signature(rejected[k]))': \(reasons[k])"
+        }
+
+        if rejected.count > 3 {
+            message += "; and \(rejected.count - 3) more"
+        }
+
+        return message
     }
 
     /// A member an extension of an array declares.
@@ -1706,8 +1772,13 @@ extension Binder {
         return "\(function.name)(\(parameters.joined(separator: ", ")))"
     }
 
-    fn score(_ candidate: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution) -> Int? {
+    /// What a candidate costs a call, or none where it does not fit, with
+    /// 'rejection' saying why. With 'byHeaders', what the headers of the
+    /// closures passed say counts too.
+    fn score(_ candidate: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution, byHeaders: Bool) -> Int? {
         rejection = none
+        misfit = none
+        headerConversions = 0
         let substitution = Binder.combine(outer, infer(candidate, arguments, labels, outer))
         let parameters = candidate.parameters
 
@@ -1966,6 +2037,13 @@ extension Binder {
                     "it requires '\(requirement.subject.toDisplayString()): \(applied.toDisplayString())', "
                     + "and '\(subjectType.toDisplayString())' is not"
                 )
+            }
+        }
+
+        if byHeaders {
+            misfit = headerMisfit(candidate, arguments, labels, outer)
+            if misfit != none && cost < Binder.misshapenArgumentCost {
+                cost += Binder.misshapenArgumentCost
             }
         }
 

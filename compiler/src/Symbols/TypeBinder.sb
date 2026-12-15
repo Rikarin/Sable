@@ -10,6 +10,28 @@ import Sable.Collections
 import Sable.Concurrency
 import Sable.Syntax
 
+/// Work put off until every signature is known, with the symbol it is about
+/// and the functions around that symbol. A function, a closure's above all,
+/// does not hold what it is declared in, and the closure around a closure
+/// goes with the tree it was bound in: a local function's default value is
+/// bound to find its errors and dropped. The work reads outwards from its
+/// symbol, so they stay until it has run.
+struct DeferredWork {
+    let symbol: Symbol?
+    let around: FunctionSymbol[>..]
+    let force: () -> Void
+
+    init(_ symbol: Symbol?, _ force: @escaping () -> Void) {
+        self.symbol = symbol
+        around = symbol?.enclosingFunctions ?? []
+        self.force = force
+    }
+
+    fn run() {
+        force()
+    }
+}
+
 /// Resolves type syntax to type symbols, and binds the signatures of
 /// declarations.
 ///
@@ -33,15 +55,46 @@ public final class TypeBinder {
     unowned let compilation: Compilation
 
     let diagnosticBag: Compiler.Syntax.DiagnosticBag = Compiler.Syntax.DiagnosticBag()
-    var forcers: (() -> Void)[>..] = []
-    var late: (() -> Void)[>..] = []
+    var forcers: DeferredWork[>..] = []
+    var late: DeferredWork[>..] = []
     let cycles: CycleChecker = CycleChecker()
 
     public init(_ compilation: Compilation) {
         self.compilation = compilation
     }
 
-    public var diagnostics: SableDiagnostic[>..] => diagnosticBag.items
+    /// What was found, each error of a place once. A parameter's default
+    /// value is bound where it is declared and again at each call that
+    /// leaves the argument out, and a closure may be bound again to choose
+    /// an overload; each time its types say the same of the same place.
+    public var diagnostics: SableDiagnostic[>..] {
+        get {
+            let all = diagnosticBag.items
+            if all.count < 2 {
+                return all
+            }
+
+            var distinct: SableDiagnostic[>..] = []
+            var byStart: Dictionary<Int, Int[>..]> = [:]
+            for diagnostic in all {
+                var at = byStart[diagnostic.span.start] ?? []
+                if at.contains(where: { TypeBinder.saysSame(distinct[$0], diagnostic) }) {
+                    continue
+                }
+
+                at.append(distinct.count)
+                byStart[diagnostic.span.start] = at
+                distinct.append(diagnostic)
+            }
+
+            return distinct
+        }
+    }
+
+    /// Whether two diagnostics say the same of the same place of one file.
+    static fn saysSame(_ left: SableDiagnostic, _ right: SableDiagnostic) -> Bool {
+        return left.code == right.code && left.span == right.span && left.anchor?.root == right.anchor?.root && left.message == right.message
+    }
 
     /// What each type name written in the source resolved to, by syntax:
     /// the semantic model's answer for a name in a type's place.
@@ -73,13 +126,13 @@ public final class TypeBinder {
             while forced < forcers.count {
                 let force = forcers[forced]
                 forced += 1
-                force()
+                force.run()
             }
 
             if forcedLate < late.count {
                 let force = late[forcedLate]
                 forcedLate += 1
-                force()
+                force.run()
             }
         }
 
@@ -101,8 +154,9 @@ public final class TypeBinder {
         names = [:]
     }
 
-    public fn `defer`(_ force: @escaping () -> Void) {
-        forcers.append(force)
+    /// Defers binding a signature, or a part of one, of 'symbol'.
+    public fn `defer`(about symbol: Symbol, _ force: @escaping () -> Void) {
+        forcers.append(DeferredWork(symbol, force))
     }
 
     /// A node of the file the work running now was deferred from, where it
@@ -131,13 +185,18 @@ public final class TypeBinder {
     /// file being declared then — so what it reports, here or through
     /// 'compilation.reportDeclaration', is placed in the file that asked
     /// for it.
-    public fn deferLate(_ force: @escaping () -> Void) {
+    ///
+    /// 'symbol' is what the check is about, or is written in: it lives until
+    /// the check has run, and so do the functions and closures around it,
+    /// which a closure's own symbol does not hold (#951). None for a check
+    /// that finds what it is about from the syntax when it runs.
+    public fn deferLate(about symbol: Symbol?, _ force: @escaping () -> Void) {
         let anchor = diagnosticBag.anchor ?? compilation.currentScope?.tree.root
-        late.append([unowned self] {
+        late.append(DeferredWork(symbol, [unowned self] {
             let previous = self.diagnosticBag.anchoredAt(anchor)
             force()
             self.diagnosticBag.restore(previous)
-        })
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -288,7 +347,7 @@ public final class TypeBinder {
 
         bindThrows(function, declaration.throwsSpec, scope)
 
-        self.`defer`({
+        self.`defer`(about: function, {
             // Constraints first: a signature may mention 'T.Associated',
             // which is only findable once T knows what it is constrained to.
             self.bindTypeParameterConstraints(function.typeParameters, function, scope)
@@ -304,7 +363,7 @@ public final class TypeBinder {
         })
 
         // What a signature names, a caller has to be able to name too.
-        deferLate({
+        deferLate(about: function, {
             let previous = self.diagnosticBag.anchoredAt(declaration.node)
             if let clause = declaration.returnClause {
                 self.checkExposure(function, function.returnType, clause.type.node.span, "its result type")
@@ -385,7 +444,7 @@ public final class TypeBinder {
             return
         }
 
-        self.`defer`({
+        self.`defer`(about: function, {
             self.bindTypeParameterConstraints(function.typeParameters, function, scope)
             self.bindWhereClause(declaration.whereClause, function, scope)
             for parameter in function.parameters {
@@ -396,7 +455,7 @@ public final class TypeBinder {
         })
 
         if let spec = declaration.throwsSpec, let errorType = spec.errorType, !function.isRethrows {
-            deferLate({
+            deferLate(about: function, {
                 let previous = self.diagnosticBag.anchoredAt(declaration.node)
                 if let thrown = function.thrownType {
                     self.checkExposure(function, thrown, errorType.node.span, "the error it throws")
@@ -598,7 +657,7 @@ public final class TypeBinder {
         let scope = compilation.currentScope
         parameter.typeResolver = { self.bindType(syntax.type, parameter.containingSymbol ?? parameter, scope) }
 
-        self.`defer`({ _ = parameter.type })
+        self.`defer`(about: parameter, { _ = parameter.type })
     }
 
     public fn bindFieldType(_ field: FieldSymbol, _ declaration: FieldDeclarationSyntax) {
@@ -637,10 +696,10 @@ public final class TypeBinder {
             )
         }
 
-        self.`defer`({ _ = field.type })
+        self.`defer`(about: field, { _ = field.type })
 
         if let written = declaration.declarator.typeAnnotation {
-            deferLate({ self.checkExposure(field, field.type, written.type.node.span, "its type") })
+            deferLate(about: field, { self.checkExposure(field, field.type, written.type.node.span, "its type") })
         }
     }
 
@@ -787,7 +846,7 @@ public final class TypeBinder {
             )
         }
 
-        self.`defer`({ _ = field.type })
+        self.`defer`(about: field, { _ = field.type })
     }
 
     var inferringConstants: Set<Symbol> = Set()
@@ -980,7 +1039,7 @@ public final class TypeBinder {
             return recursive
         }
 
-        self.`defer`({ _ = aliasSymbol.type })
+        self.`defer`(about: aliasSymbol, { _ = aliasSymbol.type })
     }
 
     public fn bindTypeDeclaration(_ type: NamedTypeSymbol, _ declaration: SyntaxNode) {
@@ -1020,21 +1079,21 @@ public final class TypeBinder {
             self.bindWhereClause(TypeBinder.whereClauseOf(declaration), type, scope)
         }
 
-        self.`defer`({ _ = type.baseTypes })
+        self.`defer`(about: type, { _ = type.baseTypes })
 
         // Conformance is checked after every signature is bound, so that the
         // comparison sees real types rather than unresolved ones — and so that
         // a conformance an extension added is checked along with the rest.
-        deferLate({ ConformanceChecker.check(type, self.diagnosticBag, self.compilation.core) })
-        deferLate({ VarianceChecker.check(type, self.diagnosticBag) })
-        deferLate({ LayoutChecker.check(type, self.diagnosticBag) })
-        deferLate({ self.cycles.check(type, self.diagnosticBag) })
+        deferLate(about: type, { ConformanceChecker.check(type, self.diagnosticBag, self.compilation.core) })
+        deferLate(about: type, { VarianceChecker.check(type, self.diagnosticBag) })
+        deferLate(about: type, { LayoutChecker.check(type, self.diagnosticBag) })
+        deferLate(about: type, { self.cycles.check(type, self.diagnosticBag) })
     }
 
     /// An array extension's constraints: on its parameters, and in its
     /// 'where' clause.
     public fn bindArrayExtension(_ carrier: NamedTypeSymbol, _ declaration: ExtensionDeclarationSyntax, _ scope: FileScope?) {
-        self.`defer`({
+        self.`defer`(about: carrier, {
             self.bindTypeParameterConstraints(carrier.typeParameters, carrier, scope)
             self.bindWhereClause(declaration.whereClause, carrier, scope)
         })
@@ -1045,18 +1104,18 @@ public final class TypeBinder {
     /// Iter.Element == Element' holds of every conformer, and through every
     /// type the protocol constrains.
     public fn bindAssociatedTypeWhereClause(_ proto: NamedTypeSymbol, _ clause: WhereClauseSyntax, _ scope: FileScope?) {
-        self.`defer`({ self.bindWhereClause(clause, proto, scope) })
+        self.`defer`(about: proto, { self.bindWhereClause(clause, proto, scope) })
     }
 
     /// An array extension's conformances, or Optional's, checked once every
     /// signature is bound.
     public fn deferConformanceCheck(_ carrier: NamedTypeSymbol) {
-        deferLate({ ConformanceChecker.check(carrier, self.diagnosticBag, self.compilation.core) })
+        deferLate(about: carrier, { ConformanceChecker.check(carrier, self.diagnosticBag, self.compilation.core) })
     }
 
     /// A named type's extension's 'where' clause, kept on the extension.
     public fn bindExtensionWhereClause(_ ext: ExtensionSymbol, _ declaration: ExtensionDeclarationSyntax, _ scope: FileScope?) {
-        self.`defer`({ self.bindWhereClause(declaration.whereClause, ext, scope) })
+        self.`defer`(about: ext, { self.bindWhereClause(declaration.whereClause, ext, scope) })
     }
 
     static fn baseTypeListOf(_ declaration: SyntaxNode) -> BaseTypeListSyntax? {
@@ -1687,7 +1746,7 @@ public final class TypeBinder {
             }
 
             let span = node.span
-            deferLate({ self.checkTypeArguments(definition, [keyType, valueType], span, context) })
+            deferLate(about: context, { self.checkTypeArguments(definition, [keyType, valueType], span, context) })
             return definition.construct([keyType, valueType])
         }
 
@@ -2231,7 +2290,7 @@ public final class TypeBinder {
 
             // Constraints bind later than this, so the check waits.
             let given = arguments
-            deferLate({ self.checkTypeArguments(named, given, span, context) })
+            deferLate(about: context, { self.checkTypeArguments(named, given, span, context) })
 
             // 'Optional<Int>' is another spelling of 'Int?'.
             if named.extendedOptional != none {

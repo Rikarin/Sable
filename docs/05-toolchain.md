@@ -575,6 +575,15 @@ Design rules:
   binaries, and the files under `tests/` and `benches/` as `sable test`
   builds them, with the dev-dependencies; a package whose tests do not
   compile is not clean.
+  The library, each binary and the tests are programs of their own with the
+  library's files in each, and those are checked once (#861): the first
+  binary's check gives the library's answer too where the library names
+  nothing of the binary's entry file, and the next programs go by what it
+  found of the library's functions where nothing their own files declare can
+  change how the library's bind (an overload in one of its modules, a member
+  given to one of its types, a class derived from one of its;
+  `Compilation.leavesAsTheyAre`). Otherwise the program is checked whole.
+  What is said, and its order, is the same either way.
 - **Every command works offline** once the lock file is satisfied by the cache.
 
 ---

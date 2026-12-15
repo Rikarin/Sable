@@ -159,6 +159,13 @@ public final class SilGen {
     /// there are workers.
     var jobs: Int = 1
 
+    /// The functions an earlier check lowered and had nothing to say of,
+    /// not lowered again; none for none.
+    var checkedBefore: CheckedFunctions? = none
+
+    /// What root inference found of the functions, once they are checked.
+    var summaries: RootSummaries? = none
+
     /// Each file's declarations, when none were gathered ('declarations'):
     /// shared with the generator that computes the constants.
     var walked = DeclarationWalks()
@@ -847,9 +854,16 @@ public final class SilGen {
     /// 'jobs': the threads that check the lowered functions' roots, 1 this
     /// one alone, 0 as many as there are workers (RootChecker.check); what
     /// is said, and its order, is the same for any.
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, jobs: Int = 1) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+    ///
+    /// 'before': what an earlier check of some of the program's files, whose
+    /// functions are the same here, lowered: none of it is lowered again.
+    /// With what is said comes what this check lowered, for a check of a
+    /// program with the same files and others; none when there is an error.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1)
+        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..], functions: CheckedFunctions?) {
         let generator = SilGen(compilation)
         generator.onDemand = onDemand
+        generator.checkedBefore = before
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -860,7 +874,11 @@ public final class SilGen {
             }
         }
 
-        return kept
+        guard !kept.contains(where: { $0.diagnostic.severity == .Error }), let summaries = generator.summaries else {
+            return (found: kept, functions: none)
+        }
+
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, before))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -1696,7 +1714,8 @@ public final class SilGen {
         buildVTables()
         SharedStorage.insertChecks(silModule)
         var started = compilation.phaseStart()
-        let summaries = RootChecker.summarise(silModule)
+        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries)
+        self.summaries = summaries
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
         RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in

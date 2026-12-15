@@ -56,7 +56,7 @@ extension Pipeline {
         }
 
         let compilation = Pipeline.compilationOf(program)
-        var errors = Pipeline.errorsOf(compilation, program)
+        var errors = Pipeline.errorsOf(compilation, program).errors
         if errors.isEmpty {
             errors = Pipeline.constantErrors(compilation, program)
         }
@@ -70,18 +70,29 @@ extension Pipeline {
     /// compiler's warnings, and what the lints report over 'linted', a
     /// lint at the error level among the errors. The lints run only on a
     /// program that type-checks. With 'timings', each phase is timed
-    /// ('sable check --timings'). Pipeline.CheckAndLint.
-    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..], timings: BuildTimings? = none) -> (errors: String[>..], warnings: String[>..]) {
+    /// ('sable check --timings').
+    ///
+    /// 'before': a program checked already whose files this one has, with
+    /// others: what it found of them is not worked out again where the
+    /// others cannot change it. 'checked' is this program as the next such
+    /// 'before', when it is clean.
+    ///
+    /// 'asking': some of the program's files, a program too: what a check
+    /// of them alone would say is 'part', where it is all said here.
+    /// Pipeline.CheckAndLint.
+    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..], before: CheckedProgram? = none, asking part: SourceFile[>..] = [], timings: BuildTimings? = none)
+        -> ProgramCheck {
         var started = BuildTimings.start(timings)
         let (program, reported, warned) = LibraryGenerators.expand(given)
         BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
-            return (errors: reported, warnings: warned)
+            return ProgramCheck { errors: reported, warnings: warned }
         }
 
         started = BuildTimings.start(timings)
         var files = program
-        files.append(contentsOf: Library.forProgram(program, program[0].options))
+        let standard = Library.forProgram(program, program[0].options)
+        files.append(contentsOf: standard)
         BuildTimings.end(timings, "library source", started)
         started = BuildTimings.start(timings)
         SourceFile.parseAll(files)
@@ -89,7 +100,8 @@ extension Pipeline {
         started = BuildTimings.start(timings)
         let compilation = Compilation(files, program[0].options)
         BuildTimings.end(timings, "bind: declare", started)
-        var errors = Pipeline.errorsOf(compilation, program, timings: timings)
+        let found = Pipeline.errorsOf(compilation, program, before: before, timings: timings)
+        var errors = found.errors
         if errors.isEmpty {
             started = BuildTimings.start(timings)
             errors = Pipeline.constantErrors(compilation, program)
@@ -98,10 +110,33 @@ extension Pipeline {
 
         var warnings = warned
         started = BuildTimings.start(timings)
-        warnings.append(contentsOf: Pipeline.warningsOf(compilation, program))
+        let placed = Pipeline.placedWarnings(compilation, program, found.kept, before: found.kept.isEmpty ? [] : before?.warnings ?? [])
+        for warning in placed {
+            warnings.append(warning.text)
+        }
+
         BuildTimings.end(timings, "warnings", started)
         if !errors.isEmpty {
-            return (errors: errors, warnings: warnings)
+            return ProgramCheck { errors: errors, warnings: warnings }
+        }
+
+        var checked: CheckedProgram? = none
+        var alone: CheckedProgram? = none
+        if let functions = found.functions {
+            // A library generator's files or warnings would be the part's by
+            // what it alone asks of the generator.
+            if !part.isEmpty && warned.isEmpty && program.count == given.count {
+                started = BuildTimings.start(timings)
+                let needed = Library.forProgram(part, part[0].options)
+                if compilation.standAlone(part, library: needed) {
+                    let paths = Set(part.map { $0.path })
+                    alone = CheckedProgram(part, library: needed, warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) })
+                }
+
+                BuildTimings.end(timings, "checked together", started)
+            }
+
+            checked = CheckedProgram(program, library: standard, warnings: placed, functions: functions)
         }
 
         // Each lint is timed too, its time a part of 'lints'.
@@ -123,14 +158,20 @@ extension Pipeline {
             }
         }
 
-        return (errors: errors, warnings: warnings)
+        return ProgramCheck { errors: errors, warnings: warnings, checked: checked, part: alone }
     }
 
     /// The type errors; and for a program without any, what the checks
     /// that run on SIL say (moves, overlapping accesses, roots). With
     /// 'timings', binding the bodies is timed apart from the checks each
-    /// bound body is given (Compilation.phaseSink). Pipeline.Errors.
-    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..], timings: BuildTimings? = none) -> String[>..] {
+    /// bound body is given (Compilation.phaseSink).
+    ///
+    /// 'kept': the files that are 'before''s, left as they are, which are
+    /// not checked again. 'functions': what the SIL checks lowered, when
+    /// there is nothing to say and the next check may go by it.
+    /// Pipeline.Errors.
+    static fn errorsOf(_ compilation: Compilation, _ program: SourceFile[>..], before: CheckedProgram? = none, timings: BuildTimings? = none)
+        -> (errors: String[>..], kept: Set<SourceFile>, functions: CheckedFunctions?) {
         var started = BuildTimings.start(timings)
         compilation.typeBinder.forceAll()
         BuildTimings.end(timings, "bind: signatures", started)
@@ -138,6 +179,17 @@ extension Pipeline {
         let library = LibraryCheck.checkFor(compilation, program, closely: true)
         let standard = library?.skipped
         BuildTimings.end(timings, "library checked", started)
+        started = BuildTimings.start(timings)
+        var kept = Set<SourceFile>()
+        if let earlier = before, standard != none, let same = earlier.kept(compilation, program) {
+            kept = same
+        }
+
+        let skipped = kept.isEmpty ? standard : { tree in
+            kept.contains(tree) || standard.map({ $0(tree) }) == true
+        }
+
+        BuildTimings.end(timings, "checked before", started)
 
         // The bodies' own time is what is left of binding them when the
         // checks run on each are taken out.
@@ -150,7 +202,7 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(standard))
+        let found = compilation.getAllDiagnosticsByFile(bodiesOf: Pipeline.bodiesOf(skipped))
         if let owner = timings, let from = started {
             let now = PhaseStart.now()
             owner.add("bind: bodies", nanoseconds: now.wall.durationSince(from.wall).totalNanoseconds - nested.wall, processor: now.processor - from.processor - nested.processor)
@@ -159,7 +211,7 @@ extension Pipeline {
 
         let errors = Pipeline.formatted(found, program)
         if !errors.isEmpty {
-            return errors
+            return (errors: errors, kept: kept, functions: none)
         }
 
         // The move and root checks are timed too, their time a part of
@@ -171,7 +223,16 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let checked = SilGen.check(compilation, onDemand: standard, jobs: GlobalOptions.current.jobs ?? 0)
+        let functions = kept.isEmpty ? none : before?.functions
+        if let earlier = before, let given = functions {
+            given.files = kept
+            for tree in earlier.library {
+                given.files.insert(tree)
+            }
+        }
+
+        let (checked, lowered) = SilGen.check(compilation, onDemand: skipped, before: functions, jobs: GlobalOptions.current.jobs ?? 0)
+        functions?.files = Set()
         BuildTimings.end(timings, "sil checks", started)
         compilation.phaseSink = none
 
@@ -183,7 +244,7 @@ extension Pipeline {
             whole.passed()
         }
 
-        return Pipeline.formatted(checked, program)
+        return (errors: Pipeline.formatted(checked, program), kept: kept, functions: library == none ? none : lowered)
     }
 
     /// What computing the constants and running the comptime blocks
@@ -226,21 +287,41 @@ extension Pipeline {
     /// The warnings in the program's own files, each formatted against its
     /// file, in the program's order of files, then by place. Pipeline.Warnings.
     static fn warningsOf(_ compilation: Compilation, _ program: SourceFile[>..]) -> String[>..] {
-        var found: (order: Int, start: Int, index: Int, diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
-        let all = compilation.getAllDiagnosticsByFile(bodiesOf: { tree in
-            program.contains(where: { $0 === tree })
-        })
+        return Pipeline.placedWarnings(compilation, program, Set(), before: []).map { $0.text }
+    }
+
+    /// 'warningsOf', each with its place. The bodies of the files 'kept'
+    /// are not bound for it: what they warn of is 'before'.
+    static fn placedWarnings(_ compilation: Compilation, _ program: SourceFile[>..], _ kept: Set<SourceFile>, before: PlacedWarning[>..]) -> PlacedWarning[>..] {
+        var orders: Dictionary<SourceFile, Int> = [:]
+        var ordersByPath: Dictionary<String, Int> = [:]
+        for (i, tree) in program.enumerated() {
+            orders[tree] = i
+            ordersByPath[tree.path] = i
+        }
+
+        var found: (order: Int, index: Int, warning: PlacedWarning)[>..] = []
+        var known = Set<String>()
+        for warning in before {
+            found.append((order: ordersByPath[warning.path] ?? Int.max, index: found.count, warning: warning))
+            known.insert(warning.text)
+        }
+
+        let all = compilation.getAllDiagnosticsByFile(bodiesOf: { orders[$0] != none && !kept.contains($0) })
 
         for (diagnostic, placed) in all {
             if diagnostic.severity != .Warning {
                 continue
             }
 
-            guard let tree = placed, let order = program.firstIndex(where: { $0 === tree }) else {
+            guard let tree = placed, let order = orders[tree] else {
                 continue
             }
 
-            found.append((order: order, start: diagnostic.span.start, index: found.count, diagnostic: diagnostic, tree: tree))
+            let text = LibraryGenerators.format(diagnostic, tree)
+            if !kept.contains(tree) || !known.contains(text) {
+                found.append((order: order, index: found.count, warning: (path: tree.path, start: diagnostic.span.start, text: text)))
+            }
         }
 
         found.sort(by: { a, b in
@@ -248,18 +329,13 @@ extension Pipeline {
                 return a.order < b.order
             }
 
-            if a.start != b.start {
-                return a.start < b.start
+            if a.warning.start != b.warning.start {
+                return a.warning.start < b.warning.start
             }
 
             return a.index < b.index
         })
 
-        var warnings: String[>..] = []
-        for warning in found {
-            warnings.append(LibraryGenerators.format(warning.diagnostic, warning.tree))
-        }
-
-        return warnings
+        return found.map { $0.warning }
     }
 }

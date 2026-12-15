@@ -139,6 +139,13 @@ extension PackageBuilder {
                 ownLibrary.insert(workspace.relative(file))
             }
 
+            // The library, checked: the binaries and the tests have its files
+            // too, and what it found of them.
+            var before: CheckedProgram? = none
+
+            // The first binary's check, where the library's was made of it.
+            var ahead: ProgramCheck? = none
+            var libraryPaths = Set<String>()
             for target in targets {
                 started = BuildTimings.start(timings)
                 let trees = try PackageBuilder.program(graph, member.name, target, generated, target: request.target)
@@ -168,16 +175,47 @@ extension PackageBuilder {
                 var warnings: String[>..] = []
                 let hit = ResultCache.read(cached, key)
                 BuildTimings.end(timings, "result cache", started)
+                if target == none {
+                    libraryPaths = Set(trees.map { $0.path })
+                }
+
                 if let known = hit {
                     found = known.errors
                     warnings = known.warnings
                 } else {
-                    let checked = Pipeline.checkAndLint(trees, lints, linted, timings: timings)
-                    found = checked.errors
-                    warnings = checked.warnings
+                    // The first binary's program is the library's and a file
+                    // or two: checking it alone says what is to be said of
+                    // both, where those files are not seen by the library's.
+                    // One whose entry file is not there is said in its turn.
+                    if target == none, let first = member.bins.first,
+                        let whole = try? PackageBuilder.program(graph, member.name, first, generated, target: request.target) {
+                        let part = whole.filter { libraryPaths.contains($0.path) }
+                        var lintedToo: SourceFile[>..] = [whole[0]]
+                        lintedToo.append(contentsOf: whole.filter { ownLibrary.contains($0.path) })
+                        let together = Pipeline.checkAndLint(whole, lints, lintedToo, asking: part, timings: timings)
+                        before = together.part
+                        ahead = together
+                    }
+
+                    if target == none, let library = before {
+                        warnings = library.warnings.map { $0.text }
+                    } else {
+                        // Where the library's answer was kept from before, a
+                        // binary's check says what the next goes by.
+                        let part = target != none && before == none ? trees.filter { libraryPaths.contains($0.path) } : []
+                        let checked = (target != none ? ahead : none) ?? Pipeline.checkAndLint(trees, lints, linted, before: before, asking: part, timings: timings)
+                        before = before ?? (target == none ? checked.checked : checked.part)
+                        found = checked.errors
+                        warnings = checked.warnings
+                    }
+
                     started = BuildTimings.start(timings)
                     ResultCache.write(cached, key, found, warnings)
                     BuildTimings.end(timings, "result cache", started)
+                }
+
+                if target != none {
+                    ahead = none
                 }
 
                 started = BuildTimings.start(timings)
@@ -189,7 +227,7 @@ extension PackageBuilder {
                 failed = failed || !found.isEmpty
             }
 
-            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported, timings, target: request.target)) {
+            if !(try PackageBuilder.checkTests(workspace, graph, member, &reported, before, timings, target: request.target)) {
                 failed = true
             }
         }
@@ -208,9 +246,10 @@ extension PackageBuilder {
     /// The member's tests and benches, checked as 'sable test' builds them,
     /// with its dev-dependencies, their generators, and Sable.Testing
     /// whether or not a file imports it; what the library's files say was
-    /// reported with the library. False when there are errors.
+    /// reported with the library. 'before': a program of those files,
+    /// checked. False when there are errors.
     /// PackageBuilder.CheckTests.
-    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..], _ timings: BuildTimings? = none, target: NativeTarget? = none) throws(PackageError) -> Bool {
+    static fn checkTests(_ workspace: Workspace, _ graph: PackageGraph, _ member: LocalPackage, _ reported: inout String[>..], _ before: CheckedProgram? = none, _ timings: BuildTimings? = none, target: NativeTarget? = none) throws(PackageError) -> Bool {
         if PackageBuilder.testFiles(member).isEmpty {
             return true
         }
@@ -232,7 +271,7 @@ extension PackageBuilder {
             found = hit.errors
             warnings = hit.warnings
         } else {
-            let checked = Pipeline.checkAndLint(trees, member.manifest.lints.configuration, [], timings: timings)
+            let checked = Pipeline.checkAndLint(trees, member.manifest.lints.configuration, [], before: before, timings: timings)
             found = checked.errors
             warnings = checked.warnings
             ResultCache.write(cached, key, found, warnings)

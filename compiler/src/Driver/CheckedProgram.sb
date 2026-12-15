@@ -1,0 +1,99 @@
+module Main
+
+// What checking one program leaves for checking the next of the same files
+// and more: 'sable check' of a package checks its library, then each binary
+// and the tests, which have the library's files too (#861).
+
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+
+/// A warning of a program, by its file's place in the program and its own
+/// in the file.
+alias PlacedWarning = (path: String, start: Int, text: String)
+
+/// What checking a program says ('Pipeline.checkAndLint'): the errors, the
+/// warnings, and the program as a later check goes by it, when it is clean.
+struct ProgramCheck {
+    var errors: String[>..] = []
+    var warnings: String[>..] = []
+    var checked: CheckedProgram? = none
+
+    /// The part of the program that was asked about, where a check of it by
+    /// itself would find what this one found in its files, and nothing
+    /// wrong.
+    var part: CheckedProgram? = none
+}
+
+/// A program that checked without an error: what a check of one with its
+/// files and others need not work out again, where the others leave them as
+/// they are (Compilation.leavesAsTheyAre).
+struct CheckedProgram {
+    /// The program's own files, and the standard library's it was checked
+    /// with, which was known to check cleanly.
+    let files: SourceFile[>..]
+    let library: SourceFile[>..]
+
+    /// What the compiler warned of, the lints aside.
+    let warnings: PlacedWarning[>..]
+
+    /// The functions its SIL checks lowered.
+    let functions: CheckedFunctions
+
+    /// What the files lowered with the program's declare, when they are not
+    /// its own ('Compilation.declaredNames'): 'functions' has theirs too.
+    let others: Set<String>
+
+    /// 'program''s files are kept without the nodes the check made of them.
+    init(_ program: SourceFile[>..], library: SourceFile[>..], warnings: PlacedWarning[>..], functions: CheckedFunctions, others: SourceFile[>..] = []) {
+        files = program.map { SourceFile($0.path, $0.parsed, packageName: $0.packageName, workspace: $0.workspace, directory: $0.directory) }
+        self.library = library
+        self.warnings = warnings
+        self.functions = functions
+        self.others = Compilation.declaredNames(others)
+    }
+
+    /// The files of a compilation of 'program' that are this one's and bind
+    /// and lower there as they did here; none where they may not, or where
+    /// one is not there as it was. The compilation's standard library is
+    /// known to check cleanly with the program.
+    fn kept(_ compilation: Compilation, _ program: SourceFile[>..]) -> Set<SourceFile>? {
+        var byPath: Dictionary<String, SourceFile> = [:]
+        for tree in program {
+            byPath[tree.path] = tree
+        }
+
+        var same: SourceFile[>..] = []
+        for tree in files {
+            guard let here = byPath[tree.path], CheckedProgram.isSame(tree, here) else {
+                return none
+            }
+
+            same.append(here)
+        }
+
+        // The standard library's files are parsed once and kept.
+        let trees = Set(compilation.syntaxTrees)
+        if library.contains(where: { !trees.contains($0) }) || !compilation.leavesAsTheyAre(same, library: library, calls: { functions.reach($0) }) {
+            return none
+        }
+
+        // A function of another file by the name of one left out of this.
+        let kept = Set(same)
+        if !others.isEmpty && !others.isDisjoint(with: Compilation.declaredNames(program.filter { !kept.contains($0) })) {
+            return none
+        }
+
+        return kept
+    }
+
+    /// Whether two files of one path are the same file, read the same: the
+    /// later may know attributes of more generators.
+    static fn isSame(_ a: SourceFile, _ b: SourceFile) -> Bool {
+        let (before, after) = (a.options, b.options)
+        return a.text == b.text && a.packageName == b.packageName && a.workspace == b.workspace && before.symbols == after.symbols && before.features == after.features
+            && before.targetOs == after.targetOs && before.targetArch == after.targetArch && before.minimumOsVersion == after.minimumOsVersion
+            && before.generatorAttributes.isSubset(of: after.generatorAttributes) && before.generatorMemberAttributes.isSubset(of: after.generatorMemberAttributes)
+    }
+}

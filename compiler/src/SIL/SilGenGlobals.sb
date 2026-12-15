@@ -512,6 +512,11 @@ extension SilGen {
             return
         }
 
+        if evaluation == none && unspecialised[name] == none, let before = checkedBefore, before.files.contains(model.tree), let shown = before.functions[name] {
+            declareChecked(symbol, name, type, substitution, shown.isEmpty ? none : shown)
+            return
+        }
+
         var bound: BoundNode? = compilation.getDerivedBody(symbol)
         if bound == none {
             bound = compilation.getWrittenBody(symbol)
@@ -544,6 +549,48 @@ extension SilGen {
         }
 
         lowerBody(symbol, syntax, body, model.tree, name, type, substitution)
+    }
+
+    /// A function an earlier check lowered: named here for what calls it,
+    /// without its body (SilFunction.checkedBefore), with what lowering it
+    /// says of its type.
+    fn declareChecked(_ symbol: FunctionSymbol, _ name: String, _ type: FunctionType, _ substitution: TypeSubstitution, _ shown: String?) {
+        let function = SilFunction(name, type)
+        function.checkedBefore = true
+        function.displayName = shown
+        if SilGen.hasSelf(symbol) {
+            function.parameterNames.append("self")
+        }
+
+        for parameter in symbol.parameters {
+            function.parameterNames.append(parameter.name)
+        }
+
+        if symbol.functionKind == .Initializer, type.result is ClassType {
+            let initialize = SilFunction(SilGen.initializerName(name), SilGen.initializerType(type))
+            initialize.checkedBefore = true
+            initialize.parameterNames.append("self")
+            initialize.parameterNames.append(contentsOf: function.parameterNames)
+            _ = silModule.add(initialize)
+        }
+
+        _ = silModule.add(function)
+        if symbol.functionKind == .Deinitializer {
+            giveDeinit(symbol, substitution, name)
+        }
+    }
+
+    /// Tells the type a deinit is of its name.
+    fn giveDeinit(_ symbol: FunctionSymbol, _ substitution: TypeSubstitution, _ name: String) {
+        guard let owner = lower(SilGen.selfType(symbol, substitution)) else {
+            return
+        }
+
+        if let classOwner = owner as? ClassType {
+            classOwner.deinitFunction = name
+        } else if let structOwner = owner as? StructType {
+            structOwner.deinitFunction = name
+        }
     }
 
     /// What the declaration's '@inline(always)' or '@inline(never)' asks, if
@@ -642,12 +689,8 @@ extension SilGen {
 
         _ = silModule.add(function)
 
-        if symbol.functionKind == .Deinitializer, unspecialised[name] == none, let owner = lower(SilGen.selfType(symbol, substitution)) {
-            if let classOwner = owner as? ClassType {
-                classOwner.deinitFunction = function.name
-            } else if let structOwner = owner as? StructType {
-                structOwner.deinitFunction = function.name
-            }
+        if symbol.functionKind == .Deinitializer, unspecialised[name] == none {
+            giveDeinit(symbol, substitution, function.name)
         }
 
         checkMoves(function, source)

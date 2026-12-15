@@ -376,28 +376,66 @@ extension FunctionLowering {
             i += 1
         }
 
-        // A closure written into the call may run during it, and reach a
-        // variable the call has inout: 'withWrite(&m) { m = 99 }'.
-        for argumentIndex in 0..<call.arguments.count {
-            guard let closure = FunctionLowering.unconverted(call.arguments[argumentIndex]) as? BoundClosure else {
-                continue
-            }
+        closureAccesses(call.arguments, &accesses)
+        reportOverlap(accesses, call.syntax, lends: lends)
+    }
 
-            for (variable, changes) in FunctionLowering.outerVariables(closure) {
-                accesses.append(CallAccess(
-                    path: AccessPath(.Of(variable), [], variable.name),
-                    modify: changes,
-                    what: "argument \(argumentIndex + 1) is a closure that \(changes ? "changes" : "reads") it",
-                    inClosure: true,
-                    syntax: closure.syntax
-                ))
-            }
-
-            for (path, changes) in FunctionLowering.selfAccesses(closure) {
-                accesses.append(CallAccess(path: path, modify: changes, what: "argument \(argumentIndex + 1) is a closure that \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+    /// Reports a call through a function value whose accesses overlap, as
+    /// one to a declared function (#990). What it calls is not known, so
+    /// neither are its parameters' names; which of them are inout its type
+    /// says.
+    fn checkExclusivity(_ call: BoundIndirectCall, _ type: FunctionTypeSymbol) {
+        var accesses: CallAccess[>..] = []
+        var lends = false
+        for i in 0..<call.arguments.count {
+            let argument = call.arguments[i]
+            if type.isInOut(i) {
+                if let path = FunctionLowering.pathOf(argument) {
+                    accesses.append(CallAccess(path: path, modify: true, what: "argument \(i + 1) is inout", inClosure: false, syntax: argument.syntax))
+                }
+            } else if i < type.parameterTypes.count, type.parameterTypes[i] is ReferenceTypeSymbol {
+                if let path = FunctionLowering.pathOf(argument) {
+                    accesses.append(CallAccess(path: path, modify: false, what: "argument \(i + 1) reads it by reference", inClosure: false, syntax: argument.syntax))
+                }
+            } else if let path = lentPath(argument) {
+                accesses.append(CallAccess(path: path, modify: false, what: "argument \(i + 1) is @noncopy, so it is lent", inClosure: false, syntax: argument.syntax))
+                lends = true
             }
         }
 
+        closureAccesses(call.arguments, &accesses)
+
+        // '{ (a: inout Int) in n += a }(&n)': the one called is written here.
+        if let called = FunctionLowering.unconverted(call.callee) as? BoundClosure {
+            closureAccesses(called, "the closure called", &accesses)
+        }
+
+        reportOverlap(accesses, call.syntax, lends: lends)
+    }
+
+    /// The accesses of the closures written into a call, which may run
+    /// during it, and reach a variable the call has inout:
+    /// 'withWrite(&m) { m = 99 }'.
+    fn closureAccesses(_ arguments: BoundExpression[>..], _ accesses: inout CallAccess[>..]) {
+        for i in 0..<arguments.count {
+            if let closure = FunctionLowering.unconverted(arguments[i]) as? BoundClosure {
+                closureAccesses(closure, "argument \(i + 1) is a closure that", &accesses)
+            }
+        }
+    }
+
+    fn closureAccesses(_ closure: BoundClosure, _ which: String, _ accesses: inout CallAccess[>..]) {
+        for (variable, changes) in FunctionLowering.outerVariables(closure) {
+            accesses.append(CallAccess(path: AccessPath(.Of(variable), [], variable.name), modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+        }
+
+        for (path, changes) in FunctionLowering.selfAccesses(closure) {
+            accesses.append(CallAccess(path: path, modify: changes, what: "\(which) \(changes ? "changes" : "reads") it", inClosure: true, syntax: closure.syntax))
+        }
+    }
+
+    /// Reports the first two accesses that overlap, one of them a change.
+    fn reportOverlap(_ accesses: CallAccess[>..], _ syntax: SyntaxNode, lends: Bool) {
         var j = 1
         while j < accesses.count {
             for k in 0..<j {
@@ -408,7 +446,7 @@ extension FunctionLowering {
                     // Each access, where it is written, beside the call.
                     var diagnostic = SableDiagnostic.error(
                         .ERR_OverlappingAccess,
-                        call.syntax.span,
+                        syntax.span,
                         "overlapping accesses to '\(shorter.text)' for the length of the call: \(first.what), and \(second.what); "
                         + (lends ? "to fix it, read what the call needs of it into a local first, or pass storage that does not overlap"
                             : "to fix it, copy one into a local first ('var copy = \(second.path.text)' … then write it back), or pass storage that does not overlap")

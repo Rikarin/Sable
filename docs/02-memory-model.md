@@ -262,7 +262,9 @@ still has it.
 ### Exclusivity
 
 Swift's law of exclusivity: while an `inout` access is in progress, no other
-read or write to the same storage may occur. Enforced statically where the
+read or write to the same storage may occur. It holds of every call alike, one
+through a closure, a stored function or an `any P` as one to a declared
+function: the type says which arguments are `inout`. Enforced statically where the
 accesses are to provably distinct storage, and with dynamic access markers
 (`beginAccess`/`endAccess`) where they are not. Dynamic checks are on in debug,
 off in release, and `--exclusivity=checked` keeps them on in release for

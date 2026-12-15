@@ -1881,7 +1881,8 @@ sets up every global, and depends on every unit. So the keys need not hold
 what other units ask of a unit: a new specialisation of A's generic asked
 for by B is B's change, made in B. A value one unit boxes may be written out
 by another, which finds its type's describer by the metadata the box holds
-(#928): the boxing unit has the describer of everything it boxes, and of
+(#928): the boxing unit has the describer of everything it boxes, of each
+type it takes as a `Type`, which another may open to make a value, and of
 each class of its own that derives from another module's, whose objects a
 unit that knows only the base may box. It registers them in a function
 nothing calls (`sable.describers.<hash>`, named in the unit's `.abi`); where

@@ -55,6 +55,75 @@ fn aMutexHandsItsValueToOneHolder() {
     assertEqual(doubled, 4)
 }
 
+// Many more threads than cores at one lock (#931): those that wait sleep, and
+// each is woken in its turn. A wake lost would leave the test waiting for ever.
+@test(arguments: [2, 200])
+fn moreThreadsThanCoresCountUnderAMutex(threads: Int) {
+    let pair = Mutex((first: 0, second: 0))
+    let go = ManualResetEvent()
+    let running = (0..<threads).map { _ in
+        Thread.spawn {
+            go.wait()
+            var torn = 0
+            for _ in 0..<500 {
+                pair.withLock { value in
+                    value.first += 1
+                    if value.first != value.second + 1 {
+                        torn += 1
+                    }
+
+                    value.second += 1
+                }
+            }
+
+            return torn
+        }
+    }
+
+    go.set()
+    var torn = 0
+    for thread in running {
+        torn += thread.join()
+    }
+
+    assertEqual(torn, 0)
+    assertEqual(pair.withLock { $0.first }, threads * 500)
+    assertEqual(pair.withLock { $0.second }, threads * 500)
+}
+
+// A holder that keeps the lock for as long as it takes all the others to come
+// for it: they have nothing to do but sleep, and none is left behind.
+@test
+fn threadsThatWaitForALongHolderAllGetTheLock() {
+    let order: Mutex<Int[>..]> = Mutex([])
+    let held = ManualResetEvent()
+    let coming = CountdownLatch(100)
+    let holder = Thread.spawn {
+        order.withLock { order in
+            held.set()
+            coming.wait()
+            order.append(-1)
+        }
+    }
+
+    held.wait()
+    let waiting = (0..<100).map { n in
+        Thread.spawn {
+            coming.countDown()
+            order.withLock { $0.append(n) }
+        }
+    }
+
+    holder.join()
+    for thread in waiting {
+        thread.join()
+    }
+
+    let seen = order.withLock { $0 }
+    assertEqual(seen[0], -1)
+    assertEqual(seen.sorted(), (-1..<100).map { $0 })
+}
+
 struct Failure: Error {
     fn debugDescription() -> String { return "Failure" }
 }

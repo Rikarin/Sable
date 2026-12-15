@@ -333,76 +333,98 @@ void sable_unowned_load(void *pointer) {
 // A weak reference points to its object's entry, not the object: the entry
 // outlives the object, and says it is gone. Entries are found by object in an
 // open-addressed table, which only objects with weak references are in.
+//
+// There are several such tables, each under a lock of its own and on cache
+// lines of its own, an object's entry in the one its address gives: threads
+// that read weak references to different objects (the compiler's passes, every
+// instruction of which refers to its block) would else all wait for one lock.
+// An entry keeps which table is its, as it outlives its object: whatever
+// is done to the two is done under that table's lock.
+enum { SIDE_TABLES = 64 };
+
 typedef struct SableWeakEntry {
     SableObject *object;
-    int64_t count;
+    uint32_t count;
+    uint32_t side; // in 'side_tables'; never changed, so read without the lock
 } SableWeakEntry;
 
-static SableWeakEntry **side_table;
-static int64_t side_capacity, side_count;
+typedef struct SideTable {
+    _Alignas(128) SpinLock lock;
+    SableWeakEntry **entries;
+    int64_t capacity, count;
+} SideTable;
 
-// The table and every entry's count, for every thread: weak references are
-// few, and each operation on one is short.
-static SpinLock side_lock;
+static SideTable side_tables[SIDE_TABLES];
 
 #define SIDE_TOMBSTONE ((SableWeakEntry *)1)
 
-static size_t side_slot(const SableObject *object) {
+static uint64_t side_hash(const SableObject *object) {
     uint64_t key = (uintptr_t)object;
     key ^= key >> 33;
     key *= 0xff51afd7ed558ccdULL;
     key ^= key >> 33;
-    return (size_t)(key & (uintptr_t)(side_capacity - 1));
+    return key;
 }
 
-static SableWeakEntry **side_find(const SableObject *object) {
-    for (size_t i = side_slot(object);; i = (i + 1) & (size_t)(side_capacity - 1)) {
-        SableWeakEntry *entry = side_table[i];
+static SideTable *side_of(const SableObject *object) {
+    return &side_tables[side_hash(object) >> 58];
+}
+
+static SableWeakEntry **side_find(const SideTable *side, const SableObject *object) {
+    for (size_t i = (size_t)side_hash(object);; i++) {
+        i &= (size_t)(side->capacity - 1);
+        SableWeakEntry *entry = side->entries[i];
         if (entry == NULL) {
             return NULL;
         }
 
         if (entry != SIDE_TOMBSTONE && entry->object == object) {
-            return &side_table[i];
+            return &side->entries[i];
         }
     }
 }
 
-static void side_insert(SableWeakEntry *entry);
+static void side_insert(SideTable *side, SableWeakEntry *entry);
 
-static void side_grow(void) {
-    SableWeakEntry **old = side_table;
-    int64_t old_capacity = side_capacity;
-    side_capacity = side_capacity == 0 ? 64 : side_capacity * 2;
-    side_table = calloc((size_t)side_capacity, sizeof *side_table);
-    side_count = 0;
+static void side_grow(SideTable *side) {
+    SableWeakEntry **old = side->entries;
+    int64_t old_capacity = side->capacity;
+    side->capacity = side->capacity == 0 ? 16 : side->capacity * 2;
+    side->entries = calloc((size_t)side->capacity, sizeof *side->entries);
+    side->count = 0;
     for (int64_t i = 0; i < old_capacity; i++) {
         if (old[i] != NULL && old[i] != SIDE_TOMBSTONE) {
-            side_insert(old[i]);
+            side_insert(side, old[i]);
         }
     }
 
     free(old);
 }
 
-static void side_insert(SableWeakEntry *entry) {
-    if ((side_count + 1) * 2 > side_capacity) {
-        side_grow();
+static void side_insert(SideTable *side, SableWeakEntry *entry) {
+    if ((side->count + 1) * 2 > side->capacity) {
+        side_grow(side);
     }
 
-    size_t i = side_slot(entry->object);
-    while (side_table[i] != NULL && side_table[i] != SIDE_TOMBSTONE) {
-        i = (i + 1) & (size_t)(side_capacity - 1);
+    size_t i = (size_t)side_hash(entry->object) & (size_t)(side->capacity - 1);
+    while (side->entries[i] != NULL && side->entries[i] != SIDE_TOMBSTONE) {
+        i = (i + 1) & (size_t)(side->capacity - 1);
     }
 
-    side_table[i] = entry;
-    side_count++;
+    side->entries[i] = entry;
+    side->count++;
 }
 
-static void side_remove(const SableObject *object) {
-    SableWeakEntry **slot = side_find(object);
+static void side_remove(SideTable *side, const SableObject *object) {
+    SableWeakEntry **slot = side_find(side, object);
     if (slot != NULL) {
         *slot = SIDE_TOMBSTONE;
+    }
+}
+
+static void weak_count_up(SableWeakEntry *entry) {
+    if (__builtin_expect(++entry->count == 0, 0)) {
+        sable_trap("too many weak references to one object");
     }
 }
 
@@ -424,10 +446,11 @@ void *sable_weak_entry(void *pointer) {
         sable_share(object);
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = side_of(object);
+    spin_lock(&side->lock);
     SableWeakEntry *entry;
     if (object_flags(object) & SABLE_HAS_SIDE) {
-        entry = *side_find(object);
+        entry = *side_find(side, object);
     } else {
         entry = malloc(sizeof *entry);
         if (entry == NULL) {
@@ -436,21 +459,23 @@ void *sable_weak_entry(void *pointer) {
 
         entry->object = object;
         entry->count = 0;
-        side_insert(entry);
+        entry->side = (uint32_t)(side - side_tables);
+        side_insert(side, entry);
         flags_set(object, SABLE_HAS_SIDE);
     }
 
-    entry->count++;
-    spin_unlock(&side_lock);
+    weak_count_up(entry);
+    spin_unlock(&side->lock);
     return entry;
 }
 
 void sable_weak_retain(void *pointer) {
     SableWeakEntry *entry = pointer;
     if (entry != NULL) {
-        spin_lock(&side_lock);
-        entry->count++;
-        spin_unlock(&side_lock);
+        SideTable *side = &side_tables[entry->side];
+        spin_lock(&side->lock);
+        weak_count_up(entry);
+        spin_unlock(&side->lock);
     }
 }
 
@@ -460,18 +485,19 @@ void sable_weak_release(void *pointer) {
         return;
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = &side_tables[entry->side];
+    spin_lock(&side->lock);
     if (--entry->count > 0) {
-        spin_unlock(&side_lock);
+        spin_unlock(&side->lock);
         return;
     }
 
     if (entry->object != NULL) {
-        side_remove(entry->object);
+        side_remove(side, entry->object);
         flags_clear(entry->object, SABLE_HAS_SIDE);
     }
 
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
     free(entry);
 }
 
@@ -485,7 +511,8 @@ void *sable_weak_load(void *pointer) {
         return NULL;
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = &side_tables[entry->side];
+    spin_lock(&side->lock);
     SableObject *object = entry->object;
     if (object != NULL) {
         uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
@@ -497,7 +524,7 @@ void *sable_weak_load(void *pointer) {
         } while (!__atomic_compare_exchange_n(&object->strong, &strong, strong + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     }
 
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
     if (object != NULL) {
         count_retain();
     }
@@ -507,13 +534,14 @@ void *sable_weak_load(void *pointer) {
 
 // The object is dying: its weak references now read as none.
 static void sable_weak_object_died(SableObject *object) {
-    spin_lock(&side_lock);
-    SableWeakEntry **slot = side_find(object);
+    SideTable *side = side_of(object);
+    spin_lock(&side->lock);
+    SableWeakEntry **slot = side_find(side, object);
     if (slot != NULL) {
         (*slot)->object = NULL;
         *slot = SIDE_TOMBSTONE;
     }
 
     flags_clear(object, SABLE_HAS_SIDE);
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
 }

@@ -277,15 +277,20 @@ static unsigned cursor_slot(const void *string) {
     return (unsigned)((((uintptr_t)string >> 3) * 0x9E3779B97F4A7C15ull) >> 61);
 }
 
-static void forget_string(const SableObject *object) {
-    unsigned slot = cursor_slot(object);
-    if ((const void *)__atomic_load_n(&cursors[slot].string, __ATOMIC_RELAXED) == (const void *)object) {
-        spin_lock(&cursors[slot].lock);
-        if ((const void *)cursors[slot].string == (const void *)object) {
-            cursors[slot].string = NULL;
-        }
+// Seldom come to, so kept out of every object's end (release_freed).
+__attribute__((noinline)) static void forget_cursor(const SableObject *object, unsigned slot) {
+    spin_lock(&cursors[slot].lock);
+    if ((const void *)cursors[slot].string == (const void *)object) {
+        cursors[slot].string = NULL;
+    }
 
-        spin_unlock(&cursors[slot].lock);
+    spin_unlock(&cursors[slot].lock);
+}
+
+static inline void forget_string(const SableObject *object) {
+    unsigned slot = cursor_slot(object);
+    if (__builtin_expect((const void *)__atomic_load_n(&cursors[slot].string, __ATOMIC_RELAXED) == (const void *)object, 0)) {
+        forget_cursor(object, slot);
     }
 }
 

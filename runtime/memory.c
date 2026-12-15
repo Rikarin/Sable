@@ -164,7 +164,7 @@ static Slab *spare_slabs;
 static int64_t spare_count;
 static SpinLock spare_lock;
 
-static Slab *slab_new(unsigned class) {
+__attribute__((noinline)) static Slab *slab_new(unsigned class) {
     spin_lock(&spare_lock);
     Slab *slab = spare_slabs;
     if (slab != NULL) {
@@ -194,8 +194,8 @@ static Slab *slab_new(unsigned class) {
 }
 
 // An empty slab: kept as a spare, or back to the system when there are
-// spares enough.
-static void slab_retire(Slab *slab) {
+// spares enough. Seldom come to, so kept out of cache_drain's loop.
+__attribute__((noinline)) static void slab_retire(Slab *slab) {
     spin_lock(&spare_lock);
     bool kept = spare_count < SPARE_SLABS;
     if (kept) {
@@ -456,7 +456,7 @@ static void *buffer_resize(void *buffer, int64_t old, int64_t size) {
     return grown;
 }
 
-static void forget_string(const SableObject *object);
+static inline void forget_string(const SableObject *object);
 extern const SableMetadata sable_string_metadata;
 
 // An object's memory, given back: to its class, or to malloc.
@@ -730,8 +730,9 @@ __attribute__((noinline)) static void release_rest(SableObject *object) {
 }
 
 // The end of an object whose fields are destroyed: its count goes to zero
-// and its memory goes when no unowned reference holds it.
-static inline void release_freed(SableObject *object) {
+// and its memory goes when no unowned reference holds it. Part of the last
+// release itself: a call would be a tenth of what an object costs.
+__attribute__((always_inline)) static inline void release_freed(SableObject *object) {
     object->strong = 0;
     // Most objects' end: nothing has the object and nothing can come to, so
     // that it is deinited need not be said, which would be an atomic
@@ -883,6 +884,12 @@ bool sable_reuse_unique(void *pointer, int64_t size) {
         && release_nesting < RELEASE_NESTING && object->type != &sable_lent_array_metadata;
 }
 
+// The end of an object whose block is not kept after all, out of line so that
+// the release that keeps one saves no registers for it.
+__attribute__((noinline, cold)) static void release_not_reused(SableObject *object) {
+    release_freed(object);
+}
+
 // Compiled code's 'destroy_value [reuse]' (ReuseMemory, docs/04 §3.7): a
 // release followed in its block by the allocation of an object of 'size'
 // bytes. An object of the same size class that this is the last release of,
@@ -926,7 +933,7 @@ void *sable_release_reuse(void *pointer, int64_t size) {
         // A deinit that let a weak or unowned reference to it be made: its
         // end is a release's.
         if (__builtin_expect(object_flags(object) != class << SABLE_CLASS_SHIFT, 0)) {
-            release_freed(object);
+            release_not_reused(object);
             return NULL;
         }
     }

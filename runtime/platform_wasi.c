@@ -348,6 +348,22 @@ static void thread_yield(void) {
     sched_yield();
 }
 
+// WebAssembly's own instructions, as wasi-libc's locks wait. They trap on a
+// page's main thread, which never comes here: a browser's module has no
+// threads (NativeTarget.clangFlags gives '-pthread' to WASI's alone), and the
+// functions of the other branch, which do nothing.
+static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds) {
+    __builtin_wasm_memory_atomic_wait32(word, expected, nanoseconds);
+}
+
+static void word_wake(int32_t *word) {
+    __builtin_wasm_memory_atomic_notify(word, 1);
+}
+
+static bool process_barrier(void) {
+    return false;
+}
+
 static void foreign_thread_end(void *pointer); // foreign.c
 
 static pthread_key_t foreign_key;
@@ -369,6 +385,21 @@ static int processor_count(void) {
 }
 
 static void thread_yield(void) {
+}
+
+// One thread never meets a lock it does not hold itself.
+static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds) {
+    (void)word;
+    (void)expected;
+    (void)nanoseconds;
+}
+
+static void word_wake(int32_t *word) {
+    (void)word;
+}
+
+static bool process_barrier(void) {
+    return false;
 }
 
 // One thread, the runtime's own: none to wait for the end of.

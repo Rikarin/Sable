@@ -1,0 +1,158 @@
+module RuntimeLockTests
+
+// The runtime's own short locks (threads.c's SpinLock), met by many more
+// threads than there are cores: those of the allocator's size classes, and
+// those of the tables weak references are in. A thread that waits for one
+// spins for a moment and then sleeps, so what these show is that each still
+// keeps the others out, and that none is left asleep (#931): a lost wake is a
+// test that never ends. How much they do is fixed; how it falls out is the
+// scheduler's.
+
+import Sable.Concurrency
+import Sable.Testing
+
+@immutable
+final class Node {
+    let value: Int
+    let live: Atomic<Int>
+
+    init(_ value: Int, _ live: Atomic<Int>) {
+        self.value = value
+        self.live = live
+        live.add(1)
+    }
+
+    deinit {
+        live.subtract(1)
+    }
+}
+
+final class Watcher {
+    weak var node: Node? = none
+
+    init(_ node: Node?) {
+        self.node = node
+    }
+}
+
+/// So many threads that most wait for a core, whatever the machine.
+fn manyThreads() -> Int {
+    return Thread.availableParallelism * 4 + 16
+}
+
+// Each of the threads runs the body with its number, all let go at once.
+fn together(_ count: Int, _ body: @Sendable (Int) -> ()) {
+    let go = ManualResetEvent()
+    let here = CountdownLatch(count)
+    let threads = (0..<count).map { n in
+        Thread.spawn {
+            here.countDown()
+            go.wait()
+            body(n)
+        }
+    }
+
+    here.wait()
+    go.set()
+    for thread in threads {
+        thread.join()
+    }
+}
+
+@test
+fn blocksMadeOnOneThreadAndFreedOnAnotherAreNeitherLostNorGivenTwice() {
+    // Bursts past what a thread keeps of a class, handed on before they are
+    // freed: every thread takes the class's lock to fill and to drain.
+    let live = Atomic(0)
+    let threads = manyThreads()
+    let wrong = Atomic(0)
+    let handed: Mutex<Node[>..][>..]> = Mutex([])
+    together(threads) { n in
+        for round in 0..<20 {
+            var nodes: Node[>..] = []
+            for i in 0..<200 {
+                nodes.append(Node(n * 1_000_000 + round * 1000 + i, live))
+            }
+
+            let mine = n * 1_000_000 + round * 1000
+            for (i, node) in nodes.enumerated() {
+                if node.value != mine + i {
+                    wrong.add(1)
+                }
+            }
+
+            handed.withLock { $0.append(nodes) }
+            nodes = []
+            let other: Node[>..] = handed.withLock { $0.count > 4 ? $0.remove(at: 0) : [] }
+            for (i, node) in other.enumerated() {
+                if node.value != other[0].value + i {
+                    wrong.add(1)
+                }
+            }
+        }
+    }
+
+    assertEqual(wrong.load(), 0)
+    assertEqual(live.load(), handed.withLock { $0.count } * 200)
+    handed.withLock { $0 = [] }
+    assertEqual(live.load(), 0)
+}
+
+@test
+fn aWeakReferenceReadByManyThreadsReadsItsObjectOrNone() {
+    // All read one object's entry, so all meet at one table's lock, and
+    // one lets the object go meanwhile.
+    let live = Atomic(0)
+    let wrong = Atomic(0)
+    let held: Mutex<Node?> = Mutex(Node(7, live))
+    together(manyThreads()) { n in
+        let watcher = Watcher(held.withLock { $0 })
+        for i in 0..<2000 {
+            if n == 0 && i == 1000 {
+                held.withLock { $0 = none }
+            }
+
+            if let node = watcher.node {
+                if node.value != 7 {
+                    wrong.add(1)
+                }
+            } else if n == 0 && i < 1000 {
+                wrong.add(1)
+            }
+        }
+    }
+
+    assertEqual(wrong.load(), 0)
+    assertEqual(live.load(), 0)
+}
+
+@test
+fn weakReferencesToManyObjectsAreMadeAndDroppedOnManyThreads() {
+    let live = Atomic(0)
+    let wrong = Atomic(0)
+    together(manyThreads()) { n in
+        var kept: Node[>..] = []
+        var watchers: Watcher[>..] = []
+        for i in 0..<300 {
+            let node = Node(n * 1000 + i, live)
+            watchers.append(Watcher(node))
+            watchers.append(Watcher(node))
+            if i % 2 == 0 {
+                kept.append(node)
+            }
+        }
+
+        for (i, watcher) in watchers.enumerated() {
+            let of = i / 2
+            let value = watcher.node?.value ?? -1
+            if value != (of % 2 == 0 ? n * 1000 + of : -1) {
+                wrong.add(1)
+            }
+        }
+
+        assertEqual(kept.count, 150)
+    }
+
+    assertEqual(wrong.load(), 0)
+    assertEqual(live.load(), 0)
+}

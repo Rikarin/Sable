@@ -590,10 +590,11 @@ as and hashes as the String of its scalars, of whatever string, so:
   where it lies — an integer, or a float's digits, cut from a line parse
   with no allocation.
 
-The runtime reads a piece through forms of its string calls over a range of
-bytes: counted (`string_count_range`), compared (`string_compare_range`),
-searched (`string_utf8_find_range`; from the end, in Sable) and parsed
-as a float (`string_to_F64`, `string_to_F32`). A
+A piece is read through forms of a string's calls over a range of its
+bytes: compared and searched, from either end, in Sable (`Runtime`'s
+`compareStrings`, `findUtf8` and `findLastUtf8`), and in the runtime counted
+(`string_count_range`) and parsed as a float (`string_to_F64`,
+`string_to_F32`). A
 Substring's iterator is String's, walking its string's bytes up to the
 piece's end. A piece hashes as a string of its bytes (Sable.Core's
 `String.hash(utf8From:to:key:)`), so a piece and its String hash alike.

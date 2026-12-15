@@ -419,3 +419,119 @@ unsafe fn copied(_ bytes: U8[:], to address: Int) -> Int {
     RawMemory.sliceEnd(bytes)
     return address &+ length
 }
+
+/// Whether the 'count' bytes of the text from one offset are the other's
+/// from another: offsets inside the two, which is not checked here.
+fn sameRun(_ a: String, _ aFrom: Int, _ b: String, _ bFrom: Int, _ count: Int) -> Bool {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let same = sameBytes(RawMemory.sliceAddress(x) &+ aFrom, RawMemory.sliceAddress(y) &+ bFrom, count)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return same
+    }
+}
+
+/// Negative, zero or positive as the first text's range of bytes orders
+/// before, with or after the second's: ranges inside the two, which is not
+/// checked here.
+fn orderOfRuns(_ a: String, _ aFrom: Int, _ aTo: Int, _ b: String, _ bFrom: Int, _ bTo: Int) -> Int {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let found = order(RawMemory.sliceAddress(x) &+ aFrom, aTo &- aFrom, RawMemory.sliceAddress(y) &+ bFrom, bTo &- bFrom)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return found
+    }
+}
+
+/// Negative, zero or positive as the first run of bytes orders before, with
+/// or after the second: by the first byte that differs, a prefix first,
+/// which for UTF-8 is scalar by scalar. Eight bytes are compared at once, as
+/// the numbers whose order is theirs (a sort's keys are mostly short, and a
+/// byte loop's branches mispredict); the last eight end where the shorter
+/// run does, over bytes already found the same. Past the first 32, the
+/// first difference is looked for a block at a time.
+@inline(always)
+fn order(_ a: Int, _ aCount: Int, _ b: Int, _ bCount: Int) -> Int {
+    let shorter = aCount < bCount ? aCount : bCount
+    var x: U64 = 0
+    var y: U64 = 0
+    if shorter >= 8 {
+        let last = shorter &- 8
+        var i = 0
+        while true {
+            x = ordered(a &+ i)
+            y = ordered(b &+ i)
+            if x != y || i == last {
+                break
+            }
+
+            i &+= 8
+            if i == 32 {
+                return orderFar(a, aCount, b, bCount, shorter)
+            }
+
+            i = i < last ? i : last
+        }
+    } else {
+        x = orderedShort(a, shorter)
+        y = orderedShort(b, shorter)
+    }
+
+    if x != y {
+        return x < y ? -1 : 1
+    }
+
+    return aCount < bCount ? -1 : aCount > bCount ? 1 : 0
+}
+
+/// The same of runs whose first 32 bytes are the same: apart, so that a
+/// short one's order makes no call and keeps nothing for one.
+@inline(never)
+fn orderFar(_ a: Int, _ aCount: Int, _ b: Int, _ bCount: Int, _ shorter: Int) -> Int {
+    let at = 32 &+ firstDifference(a &+ 32, b &+ 32, shorter &- 32)
+    if at == shorter {
+        return aCount < bCount ? -1 : aCount > bCount ? 1 : 0
+    }
+
+    unsafe {
+        let x: U8 = RawMemory.load(a &+ at)
+        let y: U8 = RawMemory.load(b &+ at)
+        return x < y ? -1 : 1
+    }
+}
+
+/// The eight bytes at the address as a number, the first the greatest.
+@inline(always)
+fn ordered(_ at: Int) -> U64 {
+    unsafe {
+        let word: U64 = RawMemory.loadUnaligned(at)
+        return word.byteSwapped
+    }
+}
+
+/// The fewer than eight bytes at the address as a number that orders as they
+/// do beside another as many: their first and last four, or up to three, the
+/// middle one the first or the last where there are fewer.
+@inline(always)
+fn orderedShort(_ at: Int, _ count: Int) -> U64 {
+    unsafe {
+        if count >= 4 {
+            let head: U32 = RawMemory.loadUnaligned(at)
+            let tail: U32 = RawMemory.loadUnaligned(at &+ count &- 4)
+            return (U64(head) | U64(tail) << 32).byteSwapped
+        }
+
+        if count == 0 {
+            return 0
+        }
+
+        let first: U8 = RawMemory.load(at)
+        let middle: U8 = RawMemory.load(at &+ (count >> 1))
+        let last: U8 = RawMemory.load(at &+ count &- 1)
+        return U64(first) << 16 | U64(middle) << 8 | U64(last)
+    }
+}

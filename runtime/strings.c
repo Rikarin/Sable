@@ -16,7 +16,7 @@ typedef struct SableString {
 const SableMetadata sable_string_metadata = { NULL, "String", 0, NULL, NULL, 0, _Alignof(SableObject), NULL, NULL };
 
 // Sixteen bytes as one value, with clang's portable vector types: each
-// machine compiles them to its own SIMD (SSE2, NEON). See Searching, below.
+// machine compiles them to its own SIMD (SSE2, NEON).
 typedef uint8_t sable_bytes16 __attribute__((vector_size(16)));
 typedef int8_t sable_mask16 __attribute__((vector_size(16)));
 
@@ -142,6 +142,10 @@ static SableString *make_cstring(const char *text) {
 // What StringBuffer is: a string whose bytes are set through their address
 // before anything else has it, its length the room there is until it is
 // taken.
+//
+// Kept in C (#871): these make, move and let go of the string's object, whose
+// header and allocation are the runtime's own, and counting the scalars of
+// one taken is count_scalars, which the runtime keeps for itself.
 
 static SableString *string_of_bytes(char *bytes) {
     return (SableString *)(void *)(bytes - offsetof(SableString, bytes));
@@ -478,6 +482,13 @@ static inline uint64_t load_ordered(const char *p) {
 // shorter's end, reaching back over bytes already found equal or, when it is
 // shorter than eight, into the 'count' field before the bytes, which the
 // shift then drops.
+//
+// Kept in C (#871), where the range form is Sable's (String+Runs.sb's
+// orderOfRuns): the load that reaches back into the field is outside the bytes
+// a slice of them lends, which the SIL interpreter traps on, and without it
+// each of two short keys is loaded by its length, a fifth more instructions
+// at five bytes and more than half as many again for a call that is not
+// inlined: a sort's inner loop.
 int64_t sable_string_compare(const SableString *a, const SableString *b) {
     int64_t shorter = a->length < b->length ? a->length : b->length;
     if (shorter > 0) {
@@ -503,6 +514,9 @@ int64_t sable_string_compare(const SableString *a, const SableString *b) {
     return a->length < b->length ? -1 : a->length > b->length ? 1 : 0;
 }
 
+// Kept in C (#871): a string made at its size, and two copies that LLVM sees
+// the code of where '+' is inlined; the compiler's own lowering of '+' and of
+// an interpolation calls it and sable_string_concat_many.
 SableString *sable_string_concat(const SableString *a, const SableString *b) {
     SableString *s = new_string(a->length + b->length, a->count + b->count);
     copy_bytes_to(s->bytes, a->bytes, a->length);
@@ -510,10 +524,17 @@ SableString *sable_string_concat(const SableString *a, const SableString *b) {
     return s;
 }
 
+// Kept in C (#871): a load of the header's field. The compiler calls it where
+// it lowers an empty reason (SilGenInline), and so does a program the pinned
+// release builds.
 int64_t sable_string_count(const SableString *s) {
     return s->count;
 }
 
+// Kept in C (#871), with sable_string_slice below: a scalar's number is
+// turned into a byte offset from the nearest place the string was last read
+// at (offset_of), a cache under locks that a string's end clears
+// (forget_string), so it is the runtime's.
 int32_t sable_string_at(const SableString *s, int64_t index) {
     if (index < 0 || index >= s->count) {
         trap_here("string index out of range");
@@ -541,10 +562,14 @@ SableString *sable_string_slice(const SableString *s, int64_t from, int64_t to) 
 // A cursor over a string's scalars is a byte offset: the next scalar starts
 // there, and the one after it past that scalar's bytes. A loop over a string
 // is then linear, where indexing by scalar would count from the start.
-int64_t sable_string_cursor_end(const SableString *s) {
-    return s->length;
-}
-
+//
+// Kept in C (#871): the iterator's own end is what keeps the cursor good, so
+// nothing is checked here, and the emitter reads an ASCII byte inline and
+// calls these for a wider scalar alone. In Sable, where a byte of a text is
+// read through a checked load, a walk over a string took two and a half times
+// the instructions; by address (RawMemory.sliceAddress) nothing is checked,
+// but the SIL interpreter lends an address as a copy of the whole string, one
+// for each scalar.
 int32_t sable_string_cursor_scalar(const SableString *s, int64_t cursor) {
     int64_t width;
     return decode(s->bytes + cursor, &width);
@@ -567,20 +592,11 @@ static bool is_boundary(const SableString *s, int64_t offset) {
     return offset >= 0 && offset <= s->length && (offset == s->length || !is_continuation(s->bytes[offset]));
 }
 
-int64_t sable_string_utf8_count(const SableString *s) {
-    return s->length;
-}
-
-// Where the scalar before the cursor starts: the iterator's step back, its
-// cursor known to be good.
-int64_t sable_string_cursor_previous(const SableString *s, int64_t cursor) {
-    do {
-        cursor--;
-    } while (cursor > 0 && is_continuation(s->bytes[cursor]));
-    return cursor;
-}
-
 // The bytes from one index up to another, as a string of their own.
+//
+// Kept in C (#871): a string made of bytes, as make_string makes every other,
+// after two checks; the checks in Sable would be the same, and the making a
+// call here still.
 SableString *sable_string_utf8_slice(const SableString *s, int64_t from, int64_t to) {
     if (from < 0 || to > s->length || from > to) {
         trap_here("string slice out of range");
@@ -597,29 +613,20 @@ SableString *sable_string_utf8_slice(const SableString *s, int64_t from, int64_t
 //
 // What a Substring is read through: a range of a string's bytes, its owner
 // and two offsets, which the library has checked are scalar boundaries
-// inside it. Each is its whole-string form over the range, so a piece of a
-// text is counted, compared, searched and hashed where it lies.
+// inside it. A piece is compared, searched and hashed in Sable
+// (String+Runs.sb) and parsed as a float by numbers.c.
 
 // How many scalars the bytes from one offset up to another hold.
+//
+// Kept in C (#871): count_scalars is what the runtime counts every string it
+// makes of bytes with, so it stays here whatever the library does, and a
+// second one in Sable would be a rival to keep the same.
 int64_t sable_string_count_range(const SableString *s, int64_t from, int64_t to) {
     if (s->count == s->length) {
         return to - from;
     }
 
     return count_scalars(s->bytes + from, to - from);
-}
-
-// Negative, zero or positive as one range of bytes orders before, with or
-// after the other: by the bytes, a prefix first, as sable_string_compare.
-int64_t sable_string_compare_range(const SableString *a, int64_t aFrom, int64_t aTo, const SableString *b, int64_t bFrom, int64_t bTo) {
-    int64_t aLength = aTo - aFrom, bLength = bTo - bFrom;
-    int64_t shorter = aLength < bLength ? aLength : bLength;
-    int order = shorter > 0 ? memcmp(a->bytes + aFrom, b->bytes + bFrom, (size_t)shorter) : 0;
-    if (order != 0) {
-        return order < 0 ? -1 : 1;
-    }
-
-    return aLength < bLength ? -1 : aLength > bLength ? 1 : 0;
 }
 
 // ---- Validating UTF-8
@@ -819,40 +826,11 @@ static int64_t first_invalid_utf8(const uint8_t *bytes, int64_t length) {
     return -1;
 }
 
+// Kept in C (#871), as utf8_validate is: the blocks are looked up with SSSE3's
+// pshufb, asked for as the program runs, or NEON's tbl, for which Sable has no
+// vector operation.
 bool sable_string_buffer_valid(const char *bytes, int64_t length) {
     return first_invalid_utf8((const uint8_t *)bytes, length) < 0;
-}
-
-// Unicode's White_Space property (PropList.txt, 16.0): the scalars
-// Char.isWhitespace, generated from the same file, answers true for.
-// Trimming is the runtime's, so it keeps its own copy of this short list.
-static bool is_white_space(int32_t c) {
-    return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680
-        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
-}
-
-SableString *sable_string_trimmed(const SableString *s) {
-    int64_t start = 0;
-    int64_t end = s->length;
-    int64_t width;
-    while (start < end && is_white_space(decode(s->bytes + start, &width))) {
-        start += width;
-    }
-
-    while (end > start) {
-        int64_t last = end - 1;
-        while (is_continuation(s->bytes[last])) {
-            last--;
-        }
-
-        if (!is_white_space(decode(s->bytes + last, &width))) {
-            break;
-        }
-
-        end = last;
-    }
-
-    return make_string(s->bytes + start, end - start);
 }
 
 SableString *sable_string_from_char(int32_t scalar) {

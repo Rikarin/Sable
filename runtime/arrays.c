@@ -1619,11 +1619,17 @@ int64_t sable_bytes_count(const SableArray *buffer, int64_t start, int64_t count
 
 // Bytes already known to be well-formed UTF-8, as a string: what
 // String.fromUtf8 makes once it has validated them.
+//
+// Kept in C (#871): making a string is the runtime's (make_string), and the
+// scalars it counts for the header are counted there.
 SableString *sable_string_from_utf8_unchecked(const SableArray *buffer, int64_t start, int64_t count) {
     return count == 0 ? make_counted("", 0, 0) : make_string((const char *)slice_bytes(buffer, start), count);
 }
 
 // The first 'count' bytes of the words, ASCII and at most forty, as a string.
+//
+// Kept in C (#871): making a string is the runtime's; the words come in
+// registers, so a number's digits are written to no buffer first.
 SableString *sable_string_from_ascii_words(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, int64_t count) {
     uint64_t words[5] = { a, b, c, d, e };
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__

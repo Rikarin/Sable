@@ -1528,8 +1528,8 @@ extension String {
     @builtin("string_count")
     public var count: Int { get }
 
-    @builtin("string_trimmed")
-    public fn trimmed() -> String
+    @builtin("string_concat")
+    public fn appending(other: String) -> String
 
     /// Sable over a raw builtin: -1 becomes none.
     public fn indexOf(character: Char) -> Int? { … }

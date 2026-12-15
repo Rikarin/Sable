@@ -38,6 +38,9 @@ import Sable.Concurrency
 /// storage that stays as it is: read in place, as 'items[i].a' and 'for p
 /// in items' read it.
 ///
+/// A copy of a string the function owns is borrowed from it while it lives:
+/// a Substring of a string just made, 'read().trimmed()' (#871).
+///
 /// Then the slot holds the value unretained, as BorrowFields leaves one:
 /// 'alloc_stack [unmanaged]', stored with a borrow, never destroyed.
 public final class BorrowLets: SilFunctionPass {
@@ -995,7 +998,38 @@ public final class BorrowLets: SilFunctionPass {
             return true
         }
 
+        // A copy of a string the function owns, which it lets go of only
+        // once the slot holds it no more: 'made().isBlank', whose Substring
+        // is of the string made.
+        if let copy = copied as? CopyValueInst, copy.type == .string, SilVerifier.ownershipOf(copy.value) == .Owned, BorrowLets.outlivedBy(copy, slot, function, uses) {
+            BorrowLets.unmanage(slot, uses)
+            user.setOperand(operand, copy.value)
+            SilEdit.remove(copy.block!, copy)
+            return true
+        }
+
         return false
+    }
+
+    /// True when what is copied lives, along every path from the copy, until
+    /// the slot's end (BorrowHeld). Not across a suspension, over which an
+    /// async function's frame keeps what it holds.
+    static fn outlivedBy(_ copy: CopyValueInst, _ slot: AllocStackInst, _ function: SilFunction, _ uses: Uses) -> Bool {
+        guard let keepers = BorrowHeld.keepers(copy.value, function, BlockSwitches(function)) else {
+            return false
+        }
+
+        var ends = Set<SilInstruction>()
+        for user in uses.of(slot) {
+            if user is DeallocStackInst {
+                ends.insert(user)
+            }
+        }
+
+        let block = copy.block!
+        return BorrowHeld.lives(copy, SilEdit.indexOf(block.instructions, copy), ends, ends: { instruction in
+            AsyncLowering.isSuspension(instruction) || keepers.contains(where: { k in SilEdit.holds(instruction.operands, k) && Uses.consumes(instruction, k) })
+        })
     }
 
     /// The borrow of storage a value is, or is a field of.

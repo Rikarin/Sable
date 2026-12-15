@@ -2731,7 +2731,10 @@ library whole with nothing to say does (`LibraryCheck.Passed`). A fresh process 
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
-reaches. The build that checks the library whole, the first in a cache (or
+reaches. `sable check` looks further at a program that does extend the
+library's types: where no body of the library can see what it gives them,
+the library is left alone as well (`LibraryCheck.checkFor`, `closely`); a
+build, which makes code for those types, does not. The build that checks the library whole, the first in a cache (or
 each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
 that way before any pass, so that it builds the same program as every build
 after it (#750): lowered whole, the passes met the library's functions in

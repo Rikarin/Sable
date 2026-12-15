@@ -1,0 +1,650 @@
+module Compiler.Symbols
+
+// Whether the files a program has beyond those of another can change how
+// the other's bind or lower ('sable check' of a package, whose binaries and
+// tests are its library's files and a few more: #861).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// Whether 'files' — a program that checked cleanly with the files
+    /// 'library' of the standard library — bind and lower in this
+    /// compilation as they did alone: whether nothing the other files
+    /// declare is seen by a body of 'files'. Asked once the signatures are
+    /// bound. When in doubt, no.
+    ///
+    /// A name written in 'files' named something there, the compilation
+    /// being clean: a local, a member, a declaration of its module or of one
+    /// it imports, looked for in that order. So another file changes what
+    /// one names only by
+    ///
+    /// - a declaration of one of their modules whose name a declaration of a
+    ///   module they see has too (an overload, or one that comes before it),
+    ///   or that a type parameter has; a type's, which a nested type or a
+    ///   case may have, where they write that name at all;
+    /// - a member given a type of theirs by an extension, where they write
+    ///   the member's name and the type, or a protocol it may conform to,
+    ///   has a member of that name already, or they extend the type; one
+    ///   given a protocol, or a class of a hierarchy, where they write its
+    ///   name at all;
+    /// - a conformance of a type of theirs to a protocol of theirs, or a
+    ///   class derived from one of theirs, whose methods then dispatch:
+    ///   where 'calls' says that their bodies, or what those reach, call
+    ///   any of that class's.
+    public fn leavesAsTheyAre(_ files: SourceFile[>..], library: SourceFile[>..], calls: (NamedTypeSymbol) -> Bool = { _ in true }) -> Bool {
+        if isAgainstInterface {
+            return false
+        }
+
+        let added = AddedFiles(self, files, library)
+        return added.changeNothing() && !added.inherited.contains(where: { calls($0) })
+    }
+
+    /// Whether 'files', which checked cleanly here with the rest, are a
+    /// program of their own with the files 'library' of the standard
+    /// library, checked as cleanly: whether they name nothing the other
+    /// files declare, and those change nothing of them ('leavesAsTheyAre').
+    /// Asked once the bodies are bound. When in doubt, no.
+    public fn standAlone(_ files: SourceFile[>..], library: SourceFile[>..]) -> Bool {
+        if isAgainstInterface {
+            return false
+        }
+
+        let added = AddedFiles(self, files, library)
+        return added.changeNothing() && added.inherited.isEmpty && added.areUnnamed()
+    }
+
+    /// What files declare outside any other declaration, each by its module
+    /// and its name, an extension by its type's as written: what the
+    /// functions lowered of them are named under.
+    public static fn declaredNames(_ files: SourceFile[>..]) -> Set<String> {
+        var names = Set<String>()
+        for tree in files {
+            guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+                continue
+            }
+
+            let within = tree.moduleName ?? Compilation.impliedEntryModule
+            for member in unit.members {
+                if let ext = ExtensionDeclarationSyntax.cast(member) {
+                    names.insert("\(within).\(AddedFiles.firstName(ext.type.node))")
+                } else {
+                    for name in AddedFiles.declaredBy(member) {
+                        names.insert("\(within).\(name)")
+                    }
+                }
+            }
+        }
+
+        return names
+    }
+}
+
+/// The files of a compilation that are in neither of two sets, and what they
+/// declare that the files of the sets may see.
+final class AddedFiles {
+    let compilation: Compilation
+
+    /// The files checked before, the standard library's left out.
+    let files: SourceFile[>..]
+    var own: Set<SourceFile> = Set()
+
+    /// Those and the standard library's they were checked with.
+    var known: Set<SourceFile> = Set()
+    var knownModules: Set<String> = Set()
+
+    /// The functions, globals and constants declared in a known module.
+    var values: Set<String> = Set()
+
+    /// The types declared in one, and any other name that is not to be
+    /// written in the known files at all.
+    var unseen: Set<String> = Set()
+
+    /// The classes of the known files that others derive from.
+    var inherited: NamedTypeSymbol[>..] = []
+
+    /// The members extensions give known types.
+    var given: (type: NamedTypeSymbol, name: String)[>..] = []
+
+    init(_ compilation: Compilation, _ files: SourceFile[>..], _ library: SourceFile[>..]) {
+        self.compilation = compilation
+        self.files = files
+        for tree in files {
+            own.insert(tree)
+            known.insert(tree)
+        }
+
+        for tree in library {
+            known.insert(tree)
+        }
+    }
+
+    fn changeNothing() -> Bool {
+        for tree in compilation.syntaxTrees {
+            if known.contains(tree) {
+                guard let name = tree.moduleName else {
+                    return false
+                }
+
+                knownModules.insert(name)
+            }
+        }
+
+        // A module of the others that they import would be seen by them, and
+        // they not a program alone.
+        for tree in known {
+            if tree.header.imports.contains(where: { !self.knownModules.contains($0) }) {
+                return false
+            }
+        }
+
+        for tree in compilation.syntaxTrees {
+            if !known.contains(tree) && !gather(tree) {
+                return false
+            }
+        }
+
+        return valuesAreNew() && namesAreUnwritten()
+    }
+
+    /// What a file beyond the known ones declares that they may see; false
+    /// where it does what is not followed further.
+    fn gather(_ tree: SourceFile) -> Bool {
+        guard let unit = CompilationUnitSyntax.cast(tree.root) else {
+            return false
+        }
+
+        let statements = Compilation.firstTopLevelStatement(unit) != none
+        guard let moduleName = tree.moduleName ?? (statements ? Compilation.impliedEntryModule : none) else {
+            return unit.members.isEmpty
+        }
+
+        if knownModules.contains(moduleName) {
+            if statements {
+                return false
+            }
+
+            for member in unit.members {
+                if !declared(member) {
+                    return false
+                }
+            }
+        } else {
+            // 'A.B', beside a module 'A' with a type 'B' perhaps.
+            var parts = moduleName.split(separator: '.')
+            let name = parts.removeLast()
+            if knownModules.contains(parts.joined(separator: ".")) {
+                unseen.insert(name)
+            }
+        }
+
+        for node in unit.node.descendantNodes() {
+            if let declaration = ExtensionDeclarationSyntax.cast(node) {
+                if !extends(declaration) {
+                    return false
+                }
+            } else if let declaration = ClassDeclarationSyntax.cast(node) {
+                if declaration.baseTypes != none && !gatherBases(node) {
+                    return false
+                }
+            } else if let declaration = ActorDeclarationSyntax.cast(node), declaration.baseTypes != none, !gatherBases(node) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// A declaration at the top level of a known module.
+    fn declared(_ member: SyntaxNode) -> Bool {
+        if let name = AddedFiles.typeName(member) {
+            unseen.insert(name)
+            return true
+        }
+
+        let names = AddedFiles.declaredBy(member)
+        for name in names {
+            values.insert(name)
+        }
+
+        // An extension is looked at by itself ('extends').
+        return !names.isEmpty || ExtensionDeclarationSyntax.cast(member) != none || ComptimeDeclarationSyntax.cast(member) != none
+    }
+
+    /// What a declaration that is not an extension declares.
+    static fn declaredBy(_ member: SyntaxNode) -> String[>..] {
+        if let function = FunctionDeclarationSyntax.cast(member) {
+            return [Compilation.identifierName(function.identifier)]
+        }
+
+        if let constant = ConstDeclarationSyntax.cast(member) {
+            return [Compilation.identifierName(constant.identifier)]
+        }
+
+        if let field = FieldDeclarationSyntax.cast(member) {
+            return AddedFiles.names(field)
+        }
+
+        guard let name = AddedFiles.typeName(member) else {
+            return []
+        }
+
+        return [name]
+    }
+
+    /// The first name written in a piece of syntax: 'A' of 'A.B<C>'.
+    static fn firstName(_ node: SyntaxNode) -> String {
+        for token in node.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw {
+                return Compilation.identifierName(token)
+            }
+        }
+
+        return ""
+    }
+
+    /// The names a 'let' or 'var' declares.
+    static fn names(_ field: FieldDeclarationSyntax) -> String[>..] {
+        var names: String[>..] = []
+        for token in field.declarator.pattern.node.descendantTokens() {
+            if token.kind == SableKind.IdentifierToken.raw {
+                names.append(Compilation.identifierName(token))
+            }
+        }
+
+        return names
+    }
+
+    static fn typeName(_ member: SyntaxNode) -> String? {
+        let name = StructDeclarationSyntax.cast(member)?.identifier ?? ClassDeclarationSyntax.cast(member)?.identifier
+            ?? ActorDeclarationSyntax.cast(member)?.identifier ?? ProtocolDeclarationSyntax.cast(member)?.identifier
+            ?? UnionDeclarationSyntax.cast(member)?.identifier ?? EnumDeclarationSyntax.cast(member)?.identifier
+            ?? AliasDeclarationSyntax.cast(member)?.identifier
+        return name.map { Compilation.identifierName($0) }
+    }
+
+    /// Keeps the known files' class a class or an actor has as its base;
+    /// false when that is not known, the type being declared in a body. An
+    /// abstract class's methods dispatch whether or not one derives from it.
+    fn gatherBases(_ declaration: SyntaxNode) -> Bool {
+        guard let type = compilation.getDeclaredSymbol(declaration) as? NamedTypeSymbol else {
+            return false
+        }
+
+        for base in type.baseTypes {
+            guard let named = base as? NamedTypeSymbol else {
+                return false
+            }
+
+            if named.typeKind != .Protocol && isKnown(named) && !named.originalDefinition.isAbstract {
+                inherited.append(named.originalDefinition)
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a type is declared in a known file, or in none: a built-in one.
+    fn isKnown(_ type: NamedTypeSymbol) -> Bool {
+        guard let tree = compilation.fileOf(type.originalDefinition) else {
+            return true
+        }
+
+        return known.contains(tree)
+    }
+
+    /// A member an extension gives a type of the known files. A protocol's
+    /// is every type's that conforms to it, and a class's its subclasses':
+    /// any type's, as far as is followed here.
+    fn give(_ type: NamedTypeSymbol, _ name: String) {
+        if type.typeKind == .Protocol || (type.typeKind == .Class || type.typeKind == .Actor) && !AddedFiles.standsAlone(type) {
+            unseen.insert(name)
+        } else {
+            given.append((type: type, name: name))
+        }
+    }
+
+    /// Whether a class has no other as its base and none derives from it.
+    static fn standsAlone(_ type: NamedTypeSymbol) -> Bool {
+        return type.isFinal && type.baseTypes.allSatisfy({ ($0 as? NamedTypeSymbol)?.typeKind == .Protocol })
+    }
+
+    /// An extension: what it gives a type of the known files.
+    fn extends(_ declaration: ExtensionDeclarationSyntax) -> Bool {
+        guard let ext = compilation.getDeclaredSymbol(declaration.node) as? ExtensionSymbol else {
+            return false
+        }
+
+        let type = ext.extendedType.originalDefinition
+        let isArray = type.extendedArray != none
+        if !isArray && !isKnown(type) {
+            return true
+        }
+
+        for member in declaration.members {
+            if let function = FunctionDeclarationSyntax.cast(member) {
+                give(type, Compilation.identifierName(function.identifier))
+            } else if let name = AddedFiles.typeName(member) {
+                give(type, name)
+            } else if let constant = ConstDeclarationSyntax.cast(member) {
+                give(type, Compilation.identifierName(constant.identifier))
+            } else if let field = FieldDeclarationSyntax.cast(member) {
+                for name in AddedFiles.names(field) {
+                    give(type, name)
+                }
+            } else {
+                // An initialiser, a subscript or an operator is used without
+                // its name being written.
+                return false
+            }
+        }
+
+        // What a protocol declares, and its extensions, is the type's too.
+        var pending = isArray ? type.baseTypes : ext.conformances
+        var seen = Set<NamedTypeSymbol>()
+        while !pending.isEmpty {
+            let conformance = pending.removeLast()
+            for part in CompositionTypeSymbol.partsOf(conformance) {
+                guard let named = part as? NamedTypeSymbol, named.typeKind == .Protocol, !isKnown(named) else {
+                    return false
+                }
+
+                let definition = named.originalDefinition
+                if !seen.insert(definition) {
+                    continue
+                }
+
+                pending.append(contentsOf: definition.baseTypes)
+                for member in definition.members {
+                    if let function = member as? FunctionSymbol, function.functionKind != .Ordinary {
+                        return false
+                    }
+
+                    give(type, member.name)
+                }
+
+                for associated in definition.associatedTypes {
+                    give(type, associated.name)
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Whether no known file declares what a value declared beside it is
+    /// called, as a declaration of a module or a type parameter.
+    fn valuesAreNew() -> Bool {
+        if values.isEmpty {
+            return true
+        }
+
+        for unit in compilation.modules {
+            if !knownModules.contains(unit.name) {
+                continue
+            }
+
+            for name in values {
+                for member in unit.members(named: name) {
+                    guard let tree = compilation.fileOf(member) else {
+                        return false
+                    }
+
+                    if own.contains(tree) {
+                        return false
+                    }
+
+                    // The standard library's, seen where it is public and
+                    // the name is written.
+                    if known.contains(tree) && member.declaredAccessibility == .Public {
+                        unseen.insert(name)
+                    }
+                }
+            }
+        }
+
+        for unit in compilation.modules {
+            if !knownModules.contains(unit.name) {
+                continue
+            }
+
+            for member in unit.members {
+                if let tree = compilation.fileOf(member), own.contains(tree), namesAParameter(member) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a type parameter of a declaration, or of one in it, has a
+    /// value's name: it is looked for after the module's declarations.
+    fn namesAParameter(_ symbol: Symbol) -> Bool {
+        if let function = symbol as? FunctionSymbol {
+            return function.typeParameters.contains(where: { self.values.contains($0.name) })
+        }
+
+        guard let type = symbol as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.typeParameters.contains(where: { self.values.contains($0.name) }) || type.members.contains(where: { self.namesAParameter($0) })
+    }
+
+    /// Whether the known files write none of the names they are not to, nor
+    /// one of a member given to a type of theirs where it may be that
+    /// type's.
+    fn namesAreUnwritten() -> Bool {
+        var wanted = unseen
+        for (_, name) in given {
+            wanted.insert(name)
+        }
+
+        if wanted.isEmpty {
+            return true
+        }
+
+        let written = AddedFiles.places(wanted, files)
+        if written.contains(where: { self.unseen.contains($0.name) }) {
+            return false
+        }
+
+        for (type, name) in given {
+            let writing = written.filter { $0.name == name }
+            if !writing.isEmpty && (hasMember(type, name) || writing.contains(where: { self.extends($0.tree, type) })) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a type of the known files has a member of a name by them, or
+    /// a protocol of theirs, which it may conform to, does.
+    fn hasMember(_ type: NamedTypeSymbol, _ name: String) -> Bool {
+        let isOurs = { (member: Symbol) in
+            guard let tree = self.compilation.fileOf(member) else {
+                return true
+            }
+
+            return self.known.contains(tree)
+        }
+
+        if type.members(named: name).contains(where: isOurs) {
+            return true
+        }
+
+        if type.extendedArray != none && compilation.arrayExtensions.contains(where: { $0.members(named: name).contains(where: isOurs) }) {
+            return true
+        }
+
+        for unit in compilation.modules {
+            for member in unit.members {
+                if let proto = member as? NamedTypeSymbol, proto.typeKind == .Protocol, proto.members(named: name).contains(where: isOurs) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether the known files name nothing the others declare: no member
+    /// they give a type, none of their values. Their types' names are not
+    /// written there ('changeNothing').
+    fn areUnnamed() -> Bool {
+        var wanted = values
+        for (_, name) in given {
+            wanted.insert(name)
+        }
+
+        for (tree, token) in AddedFiles.tokens(wanted, files) {
+            guard let named = compilation.getSemanticModel(tree).getSymbolOfToken(token) else {
+                if isLabelOrMember(token) {
+                    continue
+                }
+
+                return false
+            }
+
+            if let declaring = compilation.fileOf(named), !known.contains(declaring) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a name that resolves to no symbol is one that no declaration
+    /// of a module can be meant by: a label, the name something is declared
+    /// by, or a member after a '.', of anything but a module.
+    fn isLabelOrMember(_ token: SyntaxToken) -> Bool {
+        guard let name = token.parent else {
+            return false
+        }
+
+        if IdentifierNameSyntax.cast(name) == none {
+            // What else of the syntax uses a name.
+            let isShorthand = FieldInitializerSyntax.cast(name).map({ $0.colonToken == none }) ?? false
+            return !isShorthand && GenericNameSyntax.cast(name) == none && SimpleNameTypeSyntax.cast(name) == none && CaptureItemSyntax.cast(name) == none
+                && ImportItemSyntax.cast(name) == none
+        }
+
+        guard let parent = name.parent else {
+            return false
+        }
+
+        if let access = MemberAccessExpressionSyntax.cast(parent), access.name.node == name {
+            let receiver = access.expression.node.text.trimmed()
+            return !compilation.modules.contains(where: { $0.name == receiver })
+        }
+
+        return ImplicitMemberAccessExpressionSyntax.cast(parent) != none
+    }
+
+    /// Whether a file extends or declares a type, whose members its bodies
+    /// name without a dot.
+    fn extends(_ tree: SourceFile, _ type: NamedTypeSymbol) -> Bool {
+        if let declaring = compilation.fileOf(type), declaring === tree {
+            return true
+        }
+
+        for pending in compilation.extensions {
+            if let scope = pending.scope, scope.tree === tree, let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol {
+                let extended = ext.extendedType.originalDefinition
+                if extended === type || extended.extendedArray != none && type.extendedArray != none {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The files that write each of the names, as an identifier of their
+    /// code.
+    static fn places(_ names: Set<String>, _ files: SourceFile[>..]) -> (name: String, tree: SourceFile)[>..] {
+        var found: (name: String, tree: SourceFile)[>..] = []
+        var here = Set<String>()
+        var last: SourceFile? = none
+        for (tree, token) in AddedFiles.tokens(names, files) {
+            if tree !== last {
+                here = Set()
+                last = tree
+            }
+
+            let name = Compilation.identifierName(token)
+            if here.insert(name) {
+                found.append((name: name, tree: tree))
+            }
+        }
+
+        return found
+    }
+
+    /// Each place the files write one of the names, as an identifier of
+    /// their code. Their text is read first, a name at a time by its hash,
+    /// so that only a file that may have one has its tokens looked at.
+    static fn tokens(_ names: Set<String>, _ files: SourceFile[>..]) -> (tree: SourceFile, token: SyntaxToken)[>..] {
+        var hashes = Set<Int>()
+        for name in names {
+            hashes.insert(AddedFiles.hash(name))
+        }
+
+        var found: (tree: SourceFile, token: SyntaxToken)[>..] = []
+        for tree in files {
+            if !AddedFiles.mayWrite(tree.text, hashes) {
+                continue
+            }
+
+            for token in tree.root.descendantTokens() {
+                guard let kind = SableKind.of(token.kind), kind == .IdentifierToken || SyntaxFacts.isKeyword(kind) else {
+                    continue
+                }
+
+                if names.contains(Compilation.identifierName(token)) {
+                    found.append((tree: tree, token: token))
+                }
+            }
+        }
+
+        return found
+    }
+
+    static let hashBasis: Int = -3750763034362895579
+    static let hashPrime: Int = 1099511628211
+
+    /// FNV-1a of a name's bytes.
+    static fn hash(_ name: String) -> Int {
+        var h = AddedFiles.hashBasis
+        for byte in name.utf8 {
+            h = (h ^ Int(byte)) &* AddedFiles.hashPrime
+        }
+
+        return h
+    }
+
+    /// Whether a run of a text's letters, digits and '_' has one of the
+    /// hashes: in its code, a comment or a string.
+    static fn mayWrite(_ text: String, _ hashes: Set<Int>) -> Bool {
+        var h = AddedFiles.hashBasis
+        var inName = false
+        for byte in text.utf8 {
+            let isPart = byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte >= 0x30 && byte <= 0x39 || byte == 0x5F || byte >= 0x80
+            if isPart {
+                h = ((inName ? h : AddedFiles.hashBasis) ^ Int(byte)) &* AddedFiles.hashPrime
+                inName = true
+            } else if inName {
+                inName = false
+                if hashes.contains(h) {
+                    return true
+                }
+            }
+        }
+
+        return inName && hashes.contains(h)
+    }
+}

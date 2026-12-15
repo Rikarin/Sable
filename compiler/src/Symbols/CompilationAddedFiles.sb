@@ -16,19 +16,20 @@ extension Compilation {
     /// bound. When in doubt, no.
     ///
     /// A name written in 'files' named something there, the compilation
-    /// being clean: a local, a member, a declaration of its module or of one
-    /// it imports, looked for in that order. So another file changes what
-    /// one names only by
+    /// being clean: a local, a member, a declaration of its module, what an
+    /// import names, a declaration of a module it imports or of Sable.Core,
+    /// a type parameter or a module, looked for in that order. So another
+    /// file changes what one names only by
     ///
     /// - a declaration of one of their modules whose name a declaration of a
     ///   module they see has too (an overload, or one that comes before it),
-    ///   or that a type parameter has; a type's, which a nested type or a
-    ///   case may have, where they write that name at all;
-    /// - a member given a type of theirs by an extension, where they write
-    ///   the member's name and the type, or a protocol it may conform to,
-    ///   has a member of that name already, or they extend the type; one
-    ///   given a protocol, or a class of a hierarchy, where they write its
-    ///   name at all;
+    ///   or that anything looked for after those has, where they write it
+    ///   ('laterNames'); a type's, where they write that name at all;
+    /// - a member given a type of theirs by an extension, where the type, or
+    ///   a protocol it may conform to, has a member of that name already,
+    ///   or a file that declares or extends the type writes it; one given a
+    ///   protocol, or a class of a hierarchy, where they write its name at
+    ///   all;
     /// - a conformance of a type of theirs to a protocol of theirs, or a
     ///   class derived from one of theirs, whose methods then dispatch:
     ///   where 'calls' says that their bodies, or what those reach, call
@@ -53,7 +54,7 @@ extension Compilation {
         }
 
         let added = AddedFiles(self, files, library)
-        return added.changeNothing() && added.inherited.isEmpty && added.areUnnamed()
+        return added.changeNothing() && !added.derives && added.areUnnamed()
     }
 
     /// What files declare outside any other declaration, each by its module
@@ -102,6 +103,14 @@ final class AddedFiles {
     /// written in the known files at all.
     var unseen: Set<String> = Set()
 
+    /// The modules of the standard library's files among the known ones.
+    var libraryModules: Set<String> = Set()
+
+    /// Whether a type of the others has one of the known files' as its base,
+    /// a protocol of the standard library's aside: a reference cycle through
+    /// it is said of the known type (CycleChecker).
+    var derives: Bool = false
+
     /// The classes of the known files that others derive from.
     var inherited: NamedTypeSymbol[>..] = []
 
@@ -129,6 +138,9 @@ final class AddedFiles {
                 }
 
                 knownModules.insert(name)
+                if CoreLibrary.isStandardLibrary(name) {
+                    libraryModules.insert(name)
+                }
             }
         }
 
@@ -162,7 +174,8 @@ final class AddedFiles {
         }
 
         if knownModules.contains(moduleName) {
-            if statements {
+            // The compiler itself looks for the library's declarations.
+            if statements || libraryModules.contains(moduleName) {
                 return false
             }
 
@@ -191,6 +204,8 @@ final class AddedFiles {
                 }
             } else if let declaration = ActorDeclarationSyntax.cast(node), declaration.baseTypes != none, !gatherBases(node) {
                 return false
+            } else if AddedFiles.typeName(node) != none, let type = compilation.getDeclaredSymbol(node) as? NamedTypeSymbol {
+                derives = derives || type.baseTypes.contains(where: { self.isOwn($0) })
             }
         }
 
@@ -278,12 +293,24 @@ final class AddedFiles {
                 return false
             }
 
+            derives = derives || named.typeKind != .Protocol || isOwn(named)
             if named.typeKind != .Protocol && isKnown(named) && !named.originalDefinition.isAbstract {
                 inherited.append(named.originalDefinition)
             }
         }
 
         return true
+    }
+
+    /// Whether a base is, or may be, one of the files checked before.
+    fn isOwn(_ base: TypeSymbol) -> Bool {
+        return CompositionTypeSymbol.partsOf(base).contains(where: { part in
+            guard let named = part as? NamedTypeSymbol, let tree = self.compilation.fileOf(named.originalDefinition) else {
+                return true
+            }
+
+            return self.own.contains(tree)
+        })
     }
 
     /// Whether a type is declared in a known file, or in none: a built-in one.
@@ -299,10 +326,9 @@ final class AddedFiles {
     /// is every type's that conforms to it, and a class's its subclasses':
     /// any type's, as far as is followed here.
     fn give(_ type: NamedTypeSymbol, _ name: String) {
+        given.append((type: type, name: name))
         if type.typeKind == .Protocol || (type.typeKind == .Class || type.typeKind == .Actor) && !AddedFiles.standsAlone(type) {
             unseen.insert(name)
-        } else {
-            given.append((type: type, name: name))
         }
     }
 
@@ -375,7 +401,8 @@ final class AddedFiles {
     }
 
     /// Whether no known file declares what a value declared beside it is
-    /// called, as a declaration of a module or a type parameter.
+    /// called, as a declaration of a module or as anything that a module's
+    /// declarations hide.
     fn valuesAreNew() -> Bool {
         if values.isEmpty {
             return true
@@ -405,39 +432,82 @@ final class AddedFiles {
             }
         }
 
-        for unit in compilation.modules {
-            if !knownModules.contains(unit.name) {
-                continue
+        for name in laterNames() {
+            if values.contains(name) {
+                unseen.insert(name)
             }
+        }
 
-            for member in unit.members {
-                if let tree = compilation.fileOf(member), own.contains(tree), namesAParameter(member) {
-                    return false
-                }
+        // A type parameter, an associated type or an import's name of their
+        // own, in a body or out of one.
+        for (_, token) in AddedFiles.tokens(values, files) {
+            if let parent = token.parent, GenericParameterSyntax.cast(parent) != none || AssociatedTypeDeclarationSyntax.cast(parent) != none
+                || ImportItemSyntax.cast(parent) != none || ImportDeclarationSyntax.cast(parent) != none {
+                return false
             }
         }
 
         return true
     }
 
-    /// Whether a type parameter of a declaration, or of one in it, has a
-    /// value's name: it is looked for after the module's declarations.
-    fn namesAParameter(_ symbol: Symbol) -> Bool {
-        if let function = symbol as? FunctionSymbol {
-            return function.typeParameters.contains(where: { self.values.contains($0.name) })
+    /// What a name may mean where no declaration of a module has it, by what
+    /// the known files do not write themselves: the parts of their modules'
+    /// names, and the type parameters and associated types of a type that
+    /// an extension of it names without declaring them.
+    fn laterNames() -> Set<String> {
+        var names = Set<String>()
+        for name in knownModules {
+            for part in name.split(separator: '.') {
+                names.insert(part)
+            }
         }
 
+        for unit in compilation.modules {
+            for member in unit.members {
+                AddedFiles.parameterNames(member, &names)
+            }
+        }
+
+        for pending in compilation.extensions {
+            if let scope = pending.scope, own.contains(scope.tree), let ext = compilation.getDeclaredSymbol(pending.syntax.node) as? ExtensionSymbol {
+                for parameter in ext.typeParameterAliases {
+                    names.insert(parameter.name)
+                }
+
+                AddedFiles.parameterNames(ext.extendedType.originalDefinition, &names)
+            }
+        }
+
+        return names
+    }
+
+    static fn parameterNames(_ symbol: Symbol, _ names: inout Set<String>) {
         guard let type = symbol as? NamedTypeSymbol else {
-            return false
+            return
         }
 
-        return type.typeParameters.contains(where: { self.values.contains($0.name) }) || type.members.contains(where: { self.namesAParameter($0) })
+        for parameter in type.typeParameters {
+            names.insert(parameter.name)
+        }
+
+        for associated in type.associatedTypes {
+            names.insert(associated.name)
+        }
+
+        for member in type.members {
+            AddedFiles.parameterNames(member, &names)
+        }
     }
 
     /// Whether the known files write none of the names they are not to, nor
     /// one of a member given to a type of theirs where it may be that
-    /// type's.
+    /// type's; and whether no such member is called as one of theirs, which
+    /// may be used without its name being written ('for', '\(x)').
     fn namesAreUnwritten() -> Bool {
+        if given.contains(where: { self.hasMember($0.type, $0.name) }) {
+            return false
+        }
+
         var wanted = unseen
         for (_, name) in given {
             wanted.insert(name)
@@ -454,7 +524,7 @@ final class AddedFiles {
 
         for (type, name) in given {
             let writing = written.filter { $0.name == name }
-            if !writing.isEmpty && (hasMember(type, name) || writing.contains(where: { self.extends($0.tree, type) })) {
+            if writing.contains(where: { self.extends($0.tree, type) }) {
                 return false
             }
         }

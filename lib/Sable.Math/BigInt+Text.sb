@@ -7,10 +7,18 @@ module Sable.Math
 // the chunk's base, each half written or read the same way, so that a
 // number of n digits costs a division or a multiplication of n digits a
 // level, and not n² of one-limb steps: 10⁵ digits in milliseconds.
+//
+// Writing is worked in one run of limbs, as products and divisions are
+// (Limbs.sb), and straight into the string's own bytes.
 
-/// Below this many limbs a number is written by dividing buffer a chunk at a
-/// time, and below this many chunks read by multiplying one in at a time.
+/// Up to this many limbs a number is written by dividing by a chunk's base
+/// again and again, and up to this many chunks read by multiplying one in at a
+/// time.
 let TEXT_BASE_CASE = 20
+
+/// A longer number is cut into parts of two to this many chunks, each written
+/// as a short one is.
+let TEXT_LEAF_LEVEL = 4
 
 extension BigInt {
     /// The number in decimal: what `"\(x)"` writes.
@@ -19,7 +27,7 @@ extension BigInt {
     /// assert(BigInt(-1234).toString() == "-1234")
     /// ```
     public fn toString() -> String {
-        return toString(radix: 10)
+        return large.isEmpty ? small.toString() : toString(radix: 10)
     }
 
     /// The number in the radix, 2 to 36 (another traps), with letters past
@@ -32,40 +40,227 @@ extension BigInt {
     /// ```
     public fn toString(radix: Int, uppercase: Bool = false) -> String {
         precondition(radix >= 2 && radix <= 36, "a radix must be 2 to 36, not \(radix)")
-        var bytes: U8[>..] = []
-        if negative {
-            bytes.append(45)
-        }
-
-        magnitude.appendDigits(radix, uppercase, &bytes)
         unsafe {
-            return Runtime.stringFromValidUtf8(bytes)
+            // Finished once, here, and all of it ASCII.
+            var writer = StringWriter.allocate(capacity: digitBound(radix) + 1)
+            if negative {
+                writer.append(byte: 45)
+            }
+
+            appendDigits(radix, uppercase, &writer)
+            return writer.finish(scalars: writer.count)
         }
     }
 
-    /// The digits of the value, which is not negative, in the radix, the
-    /// most significant first, added to the bytes as ASCII.
-    fn appendDigits(_ radix: Int, _ uppercase: Bool, _ buffer: inout U8[>..]) {
+    /// At least as many digits as the magnitude has in the radix, and hardly
+    /// more.
+    fn digitBound(_ radix: Int) -> Int {
+        let bits = large.isEmpty ? 64 - small.magnitude.leadingZeroCount : limbBitLength(of: large)
+        if (radix & (radix - 1)) == 0 {
+            return bits / radix.trailingZeroCount + 1
+        }
+
+        // One more than the quotient, and another for its rounding.
+        return Int(F64(bits) / .log2(F64(radix))) + 2
+    }
+
+    /// The digits of the value's magnitude in the radix, the most significant
+    /// first, written at the writer's end.
+    fn appendDigits(_ radix: Int, _ uppercase: Bool, _ writer: inout StringWriter) {
         if large.isEmpty {
-            appendChunk(U64(small), 0, radix, uppercase, &buffer)
+            appendChunk(small.magnitude, 0, radix, uppercase, &writer)
             return
         }
 
         if (radix & (radix - 1)) == 0 {
-            appendBitDigits(large, radix.trailingZeroCount, uppercase, &buffer)
+            appendBitDigits(large, radix.trailingZeroCount, uppercase, &writer)
             return
         }
 
-        let (digits, base) = chunkOf(radix)
-        // powers[i] is base^(2^i); the value is less than the last squared.
-        var powers: BigInt[>..] = [BigInt(base)]
-        let bits = bitLength
-        while 2 * (powers[powers.count - 1].bitLength - 1) < bits {
-            let last = powers[powers.count - 1]
-            powers.append(last * last)
+        var text = TextWork(radix, uppercase)
+        if large.count <= TEXT_BASE_CASE {
+            // The limbs, and room for their chunks: two more at most, as the
+            // least base there is, 31¹², has more than 59 bits.
+            var work: U64[>..] = []
+            work.reserveCapacity(2 * large.count + 2)
+            work.append(contentsOf: large)
+            work.append(repeating: 0, count: large.count + 2)
+            text.scratch = large.count
+            text.appendLeaf(&work, 0, large.count, true, &writer)
+            return
         }
 
-        appendChunks(self, powers.count, 0, powers, digits, base, radix, uppercase, &buffer)
+        // As many levels as make the value less than base^(2^levels): more
+        // than it takes by one at most, where the two are that close, which
+        // the division at the top then finds.
+        let chunks = F64(limbBitLength(of: large)) / (.log2(F64(text.base)) * (1.0 - 1e-12))
+        var levels = TEXT_LEAF_LEVEL + 1
+        while F64(1 << levels) < chunks {
+            levels = levels + 1
+        }
+
+        // All there will be, sized before it starts: the powers, their
+        // shifts, the value, a quotient, and what the greatest square and
+        // the division at the top need.
+        let size = 1 << levels
+        let half = size / 2
+        let square = mulScratch(half / 2, half / 2)
+        let division = divScratch(half)
+        text.shifts = size - 1
+        let value = text.shifts + levels
+        text.quotient = value + size
+        text.scratch = text.quotient + half
+        var work = zeroLimbs(text.scratch + (square > division ? square : division) + (2 << TEXT_LEAF_LEVEL))
+        text.makePowers(&work, levels)
+        let up = text.shift(&work, levels)
+        writeShifted(&work, value, large, up)
+        text.appendValue(&work, levels, value, true, &writer)
+    }
+}
+
+/// How a number's text is worked: what it is written in, and where things
+/// are in the run of limbs it is worked in.
+///
+/// The number is cut by powers of the chunk's base, base^(2^i) at level i,
+/// each kept moved up until it fills 2^i limbs, its top bit set, as a
+/// division needs it; so every division is of 2n limbs by n, n a power of
+/// two. Power i lies at limb 2^i - 1. A value of a level, less than
+/// base^(2^level), is in 2^level limbs, moved up as far as the power that
+/// divides it, which is the one a level down.
+struct TextWork {
+    let radix: Int
+    let uppercase: Bool
+
+    /// How many digits a chunk has, and the base they make.
+    let digits: Int
+    let base: U64
+
+    /// The base moved up until its top bit is set, how far, and its inverse,
+    /// which divide by it (divideSmallAt).
+    let divisor: U64
+    let up: Int
+    let inverse: U64
+
+    /// Where each power's shift is, where a quotient is made, and the scratch.
+    var shifts: Int = 0
+    var quotient: Int = 0
+    var scratch: Int = 0
+
+    init(_ radix: Int, _ uppercase: Bool) {
+        self.radix = radix
+        self.uppercase = uppercase
+        (digits, base) = chunkOf(radix)
+        up = base.leadingZeroCount
+        divisor = base << U64(up)
+        inverse = inverseLimb(divisor)
+    }
+
+    /// How far a value of the level is moved up: not at all at the last,
+    /// which is divided a chunk at a time.
+    fn shift(_ work: inout U64[>..], _ level: Int) -> Int {
+        return level <= TEXT_LEAF_LEVEL ? 0 : Int(work[shifts + level - 1])
+    }
+
+    /// The powers of the levels below 'levels' and their shifts, each power
+    /// the square of the one before.
+    fn makePowers(_ work: inout U64[>..], _ levels: Int) {
+        var up = self.up
+        work[0] = divisor
+        work[shifts] = U64(up)
+        for level in 1..<levels {
+            let n = 1 << (level - 1)
+            let power = 2 * n - 1
+            mulAt(&work, power, n - 1, n, n - 1, n, scratch)
+            // The square of a number whose top bit is set has its top bit
+            // set, or the next.
+            up = 2 * up
+            if work[power + 2 * n - 1] >> 63 == 0 {
+                doubleAt(&work, power, 2 * n)
+                up = up + 1
+            }
+
+            work[shifts + level] = U64(up)
+        }
+    }
+
+    /// The digits of the value of the level at x, which is used up: every
+    /// one it can have, zeros first, or, of a number's leading part, which
+    /// is not zero, only those it has.
+    fn appendValue(_ work: inout U64[>..], _ level: Int, _ x: Int, _ leading: Bool, _ writer: inout StringWriter) {
+        if level == TEXT_LEAF_LEVEL {
+            appendLeaf(&work, x, 1 << level, leading, &writer)
+            return
+        }
+
+        let n = 1 << (level - 1)
+        let up = shift(&work, level)
+        let below = shift(&work, level - 1)
+        var first = leading
+        if divide(&work, level, x, up) {
+            // The high half, moved from where it was made to the half of the
+            // value's limbs the division has left free.
+            shiftLeftAt(&work, x + n, quotient, n, below)
+            appendValue(&work, level - 1, x + n, leading, &writer)
+            first = false
+        } else if !leading {
+            appendZeros(n * digits, &writer)
+        }
+
+        // The remainder is moved up as the divisor was.
+        shiftRightAt(&work, x, n, up - below)
+        appendValue(&work, level - 1, x, first, &writer)
+    }
+
+    /// The value of the level at x divided by the power a level down, the
+    /// remainder left in its low half: whether the quotient, in its place
+    /// in the work, is not zero.
+    fn divide(_ work: inout U64[>..], _ level: Int, _ x: Int, _ up: Int) -> Bool {
+        let n = 1 << (level - 1)
+        let length = significantAt(work, x, 2 * n)
+        if length < n {
+            return false
+        }
+
+        let divisor = n - 1
+        if n >= BURNIKEL_ZIEGLER_THRESHOLD {
+            divide2n1nAt(&work, quotient, x, divisor, n, scratch)
+            return significantAt(work, quotient, n) > 0
+        }
+
+        // The power's limbs that are zero, for what it is moved up and for
+        // the twos in the radix, leave the value's as they are. It has two
+        // others at least: 2^TEXT_LEAF_LEVEL chunks of a radix's odd part.
+        let zeros = (up + base.trailingZeroCount * n) / 64
+        let count = length - n + 1 < n ? length - n + 1 : n
+        knuthAt(&work, quotient, x + zeros, divisor + zeros, n - zeros, count)
+        clearAt(&work, quotient + count, n - count)
+        return significantAt(work, quotient, count) > 0
+    }
+
+    /// The digits of the 'count' limbs at x, which are used up, divided by
+    /// the chunk's base until nothing is left: as many chunks, zeros first,
+    /// or, of a number's leading part, which is not zero, only its digits.
+    fn appendLeaf(_ work: inout U64[>..], _ x: Int, _ count: Int, _ leading: Bool, _ writer: inout StringWriter) {
+        var length = significantAt(work, x, count)
+        var chunks = 0
+        while length > 0 {
+            work[scratch + chunks] = divideSmallAt(&work, x, length, divisor, up: up, inverse: inverse)
+            chunks = chunks + 1
+            length = significantAt(work, x, length)
+        }
+
+        if leading {
+            // The top chunk's own digits; the rest's are all there.
+            chunks = chunks - 1
+            appendChunk(work[scratch + chunks], 0, radix, uppercase, &writer)
+        } else {
+            appendZeros((count - chunks) * digits, &writer)
+        }
+
+        while chunks > 0 {
+            chunks = chunks - 1
+            appendChunk(work[scratch + chunks], digits, radix, uppercase, &writer)
+        }
     }
 }
 
@@ -84,91 +279,58 @@ fn chunkOf(_ radix: Int) -> (Int, U64) {
 }
 
 /// A digit's ASCII byte.
-fn digitByte(_ digit: U64, _ uppercase: Bool) -> U8 {
-    if digit < 10 {
-        return 48 + (digit unchecked as U8)
-    }
-
-    let offset: U8 = uppercase ? 55 : 87
-    return offset + (digit unchecked as U8)
+@inline(always)
+fn digitByte(_ digit: U64, _ uppercase: Bool) -> U64 {
+    return digit + (digit < 10 ? 48 : uppercase ? 55 : 87)
 }
 
-/// One chunk's digits added to the bytes: exactly 'width' of them, zeros
-/// first, or as few as it takes (one for zero) with a width of 0.
-fn appendChunk(_ value: U64, _ width: Int, _ radix: Int, _ uppercase: Bool, _ buffer: inout U8[>..]) {
-    let r = U64(radix)
-    var count = width
-    if count == 0 {
-        var rest = value / r
-        count = 1
-        while rest != 0 {
-            rest = rest / r
-            count = count + 1
-        }
+/// So many zeros written at the writer's end.
+fn appendZeros(_ count: Int, _ writer: inout StringWriter) {
+    var left = count
+    while left > 0 {
+        let length = left < 8 ? left : 8
+        writer.append(word: 0x3030303030303030, length: length)
+        left = left - length
+    }
+}
+
+/// One chunk's digits written at the writer's end: exactly 'width' of them,
+/// zeros first, or as few as it takes (one for zero) with a width of 0.
+fn appendChunk(_ value: U64, _ width: Int, _ radix: Int, _ uppercase: Bool, _ writer: inout StringWriter) {
+    if radix == 10 {
+        // Divisions by a constant.
+        appendDigitWords(value, width, 10, false, &writer)
+    } else {
+        appendDigitWords(value, width, U64(radix), uppercase, &writer)
+    }
+}
+
+/// appendChunk's digits: the last eight in a word, after those before them.
+@inline(always)
+fn appendDigitWords(_ value: U64, _ width: Int, _ r: U64, _ uppercase: Bool, _ writer: inout StringWriter) {
+    let eight = r * r * r * r * r * r * r * r
+    if width > 8 || width == 0 && value >= eight {
+        appendChunk(value / eight, width == 0 ? 0 : width - 8, Int(r), uppercase, &writer)
+        appendChunk(value % eight, 8, Int(r), uppercase, &writer)
+        return
     }
 
-    let start = buffer.count
-    buffer.append(repeating: 48, count: count)
     var rest = value
-    var at = start + count - 1
-    while rest != 0 {
-        buffer[at] = digitByte(rest % r, uppercase)
-        rest = rest / r
-        at = at - 1
+    var word: U64 = 0
+    var length = 0
+    while length < width || rest != 0 || length == 0 {
+        let next = rest / r
+        word = word << 8 | digitByte(rest - next * r, uppercase)
+        rest = next
+        length = length + 1
     }
+
+    writer.append(word: word, length: length)
 }
 
-/// The digits of the value — not negative, less than powers[level - 1]
-/// squared — exactly 'width' of them, or as few as it takes with a width of
-/// 0: cut by powers[level - 1] into a high half and a low one of exactly
-/// half the digits, down to a number short enough to divide a chunk at a
-/// time.
-fn appendChunks(_ value: BigInt, _ level: Int, _ width: Int, _ powers: BigInt[:], _ digits: Int, _ base: U64, _ radix: Int, _ uppercase: Bool, _ buffer: inout U8[>..]) {
-    if level == 0 || value.limbCount <= TEXT_BASE_CASE {
-        var limbs = value.limbView
-        var chunks: U64[>..] = []
-        while !limbs.isEmpty {
-            chunks.append(divideSmallInPlace(&limbs, base))
-            while !limbs.isEmpty && limbs[limbs.count - 1] == 0 {
-                limbs.removeLast()
-            }
-        }
-
-        var top: U64 = 0
-        if !chunks.isEmpty {
-            top = chunks.removeLast()
-        }
-
-        // The top chunk's own digits; the rest's are all there.
-        var topWidth = 0
-        if width > 0 {
-            topWidth = width - chunks.count * digits
-        }
-
-        appendChunk(top, topWidth, radix, uppercase, &buffer)
-        var i = chunks.count - 1
-        while i >= 0 {
-            appendChunk(chunks[i], digits, radix, uppercase, &buffer)
-            i = i - 1
-        }
-
-        return
-    }
-
-    let half = digits << (level - 1)
-    let (high, low) = value.divRem(powers[level - 1])
-    if width == 0 && high.isZero {
-        appendChunks(low, level - 1, 0, powers, digits, base, radix, uppercase, &buffer)
-        return
-    }
-
-    appendChunks(high, level - 1, width == 0 ? 0 : width - half, powers, digits, base, radix, uppercase, &buffer)
-    appendChunks(low, level - 1, half, powers, digits, base, radix, uppercase, &buffer)
-}
-
-/// The digits of a magnitude in a radix that is two to the 'bits': each
-/// digit those bits of it, the most significant first.
-fn appendBitDigits(_ magnitude: U64[:], _ bits: Int, _ uppercase: Bool, _ buffer: inout U8[>..]) {
+/// The digits of a magnitude, not zero, in a radix that is two to the
+/// 'bits': each digit those bits of it, the most significant first.
+fn appendBitDigits(_ magnitude: U64[:], _ bits: Int, _ uppercase: Bool, _ writer: inout StringWriter) {
     let total = limbBitLength(of: magnitude)
     var d = (total + bits - 1) / bits - 1
     let mask: U64 = (1 << U64(bits)) - 1
@@ -181,7 +343,7 @@ fn appendBitDigits(_ magnitude: U64[:], _ bits: Int, _ uppercase: Bool, _ buffer
             digit = digit | (magnitude[limb + 1] << U64(64 - offset))
         }
 
-        buffer.append(digitByte(digit & mask, uppercase))
+        writer.append(byte: digitByte(digit & mask, uppercase) unchecked as U8)
         d = d - 1
     }
 }
@@ -273,15 +435,12 @@ extension BigInt: Formattable {
             return
         }
 
-        var digits: U8[>..] = []
         if negative {
             buffer.append(byte: 45)
         }
 
-        magnitude.appendDigits(radix, kind == .UpperHex, &digits)
-        for digit in digits {
-            buffer.append(byte: digit)
-        }
+        buffer.reserveCapacity(buffer.count + digitBound(radix))
+        appendDigits(radix, kind == .UpperHex, &buffer)
     }
 }
 

@@ -2229,7 +2229,7 @@ struct IncrementalBuild {
             unit.source = { tree in sources.writtenOf(tree) }
         }
 
-        let (silModule, lowering) = SilGen.lowerUnit(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
+        let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
@@ -2254,8 +2254,8 @@ struct IncrementalBuild {
 
         if !lowering.isEmpty {
             var errors: String[>..] = []
-            for diagnostic in lowering {
-                errors.append("error[\(diagnostic.id)]: \(diagnostic.message)")
+            for (diagnostic, tree) in lowering {
+                errors.append(IncrementalBuild.formatted(diagnostic, tree))
             }
 
             return LoweredUnit(none, "", errors, alone: true)
@@ -2405,9 +2405,9 @@ struct IncrementalBuild {
         let compilation = Compilation.create(all, options)
         // Every body of it: what marks the library as checking cleanly.
         var errors: String[>..] = []
-        for (diagnostic, _) in compilation.getAllDiagnosticsByFile() {
+        for (diagnostic, tree) in compilation.getAllDiagnosticsByFile() {
             if diagnostic.severity == .Error {
-                errors.append("error[\(diagnostic.id)]: \(diagnostic.message)")
+                errors.append(IncrementalBuild.formatted(diagnostic, tree))
             }
         }
 
@@ -2696,18 +2696,16 @@ struct IncrementalBuild {
         return .of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
     }
 
-    /// The errors of the files being compiled, and the program's
-    /// declarations', each formatted against its file, in program order —
+    /// The errors of the files being compiled, and of every file's
+    /// declarations, each formatted against its file, in program order —
     /// or, asked for warnings, those of the files being compiled alone.
     static fn diagnostics(_ compilation: Compilation, _ all: SourceFile[>..], _ program: SourceFile[>..], _ checking: Set<SourceFile>, _ severity: Severity) -> String[>..] {
         var found: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] = []
-        var parse = Set<String>()
         for tree in all {
             if (severity == .Error || checking.contains(tree)) && !compilation.isFromInterface(tree) {
                 for diagnostic in tree.diagnostics {
                     let placed: SourceFile? = tree
                     found.append((diagnostic: diagnostic, tree: placed))
-                    parse.insert(IncrementalBuild.identify(diagnostic))
                 }
             }
         }
@@ -2721,18 +2719,16 @@ struct IncrementalBuild {
             }
         }
 
-        // Declarations and signatures: the whole program's. The port's
-        // getDiagnostics has the files' own too, which are left out by what
-        // they say and where, as the C# leaves them out by identity.
-        for diagnostic in compilation.getDiagnostics() {
-            if !parse.contains(IncrementalBuild.identify(diagnostic)) {
-                found.append((diagnostic: diagnostic, tree: none))
+        // Declarations and signatures: the whole program's.
+        for (diagnostic, tree) in compilation.getDeclarationDiagnosticsByFile() {
+            if severity == .Error || tree != none && checking.contains(tree!) {
+                found.append((diagnostic: diagnostic, tree: tree))
             }
         }
 
         var chosen: (order: Int, start: Int, index: Int, text: String)[>..] = []
         for (diagnostic, tree) in found {
-            if diagnostic.severity != severity || severity != .Error && tree == none {
+            if diagnostic.severity != severity {
                 continue
             }
 
@@ -2741,8 +2737,7 @@ struct IncrementalBuild {
                 order = index
             }
 
-            let text = tree != none ? LibraryGenerators.format(diagnostic, tree!) : "error[\(diagnostic.id)]: \(diagnostic.message)"
-            chosen.append((order: order, start: diagnostic.span.start, index: chosen.count, text: text))
+            chosen.append((order: order, start: diagnostic.span.start, index: chosen.count, text: IncrementalBuild.formatted(diagnostic, tree)))
         }
 
         chosen.sort(by: { a, b in
@@ -2765,7 +2760,10 @@ struct IncrementalBuild {
         return texts
     }
 
-    static fn identify(_ diagnostic: SableDiagnostic) -> String => "\(diagnostic.id)\t\(diagnostic.span.start)\t\(diagnostic.span.length)\t\(diagnostic.message)"
+    /// A diagnostic with its file, line and source where its file is known.
+    static fn formatted(_ diagnostic: SableDiagnostic, _ tree: SourceFile?) -> String {
+        return tree.map { LibraryGenerators.format(diagnostic, $0) } ?? "error[\(diagnostic.id)]: \(diagnostic.message)"
+    }
 
     /// The line of a tool's output that says what went wrong: its first
     /// error — a linker may warn first — or failing one its first line.

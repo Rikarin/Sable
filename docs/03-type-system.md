@@ -383,7 +383,8 @@ inside `if c != none` (or after `guard c != none`, or in the body of
 optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`
 and the optional's own members (`c.map { … }`) all work as they do outside.
 So do `c === none`, a `match` or `if case` with a pattern of an
-optional's (`none`, `let v?`, `.Some(let v)`), and an expression that gives one
+optional's (`none`, `let v?`, `.Some(let v)`), a `switch` with `none` or another
+optional in a case, and an expression that gives one
 of several values where `c` is one of them: `if let o = b ? c : d`, nested or
 parenthesised, a `match`, `if` or `unsafe` block as a value, a `try`,
 `await` or `move` of one. A `match` or `if` giving `c` first and `none`, or another

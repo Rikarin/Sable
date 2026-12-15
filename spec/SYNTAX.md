@@ -1557,7 +1557,11 @@ match (a, b) {
 ### `switch` (fallthrough form)
 
 `switch` exists for C-shaped dispatch on integers and enums where explicit
-fallthrough is wanted. It does not bind patterns.
+fallthrough is wanted. It does not bind patterns, and takes only what it can
+compare whole, by the built-in `==`: a number, a `Bool`, a `Char`, a `String`, an
+enum, a union whose cases carry no values, or an optional of any of these.
+Anything else, a type parameter included, is an error (S6021): `match` takes
+those apart.
 
 ```sable
 switch code {
@@ -1572,6 +1576,18 @@ The values are compared with the subject in order, and `default`, wherever it
 is written, runs when none is equal. A case ends where the next begins:
 `fallthrough` goes on into the case written after it, `break` leaves the
 `switch` early, and `continue` goes on with the loop around it.
+
+On an optional, `none` is a value like the others, and a value of what it
+holds is equal to one that holds it:
+
+```sable
+switch exitCode {                  // an Int?
+    case none: waitMore()
+    case 0: fallthrough
+    case 1: finish()
+    default: fail()
+}
+```
 
 ---
 

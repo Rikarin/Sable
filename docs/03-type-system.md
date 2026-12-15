@@ -23,7 +23,10 @@ per normalised set.
 
 **Bounded, not open.** A structural union may not contain `any P` for a
 protocol with open conformance, because the case set would not be closed. This
-is the restriction that makes exhaustiveness checking decidable.
+is the restriction that makes exhaustiveness checking decidable. `any Error` is
+the exception, as what a throw of several error types widens to: a union with it
+is any error at all, so its other members are Errors too, and `Int | any Error`
+is refused (S3150).
 
 ---
 

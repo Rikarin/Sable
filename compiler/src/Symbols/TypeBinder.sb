@@ -2535,7 +2535,8 @@ public final class TypeBinder {
     /// §3.5), unless a type of that name is in scope. A union is closed, so
     /// it may not hold 'any P', whose conformers anyone can add to (docs/03
     /// §3.1); 'any Error' is the exception, as what a throw of several error
-    /// types widens to.
+    /// types widens to. With it a union is any error at all, so each other
+    /// member is an Error too (#985).
     fn bindUnion(_ unionType: UnionTypeSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
         var members: TypeSyntax[>..] = []
         TypeBinder.collect(unionType.asType, &members)
@@ -2568,7 +2569,31 @@ public final class TypeBinder {
         }
 
         let result = StructuralUnionTypeSymbol.create(cases)
+        let span = unionType.node.span
+        if let all = ((result as? OptionalTypeSymbol)?.underlyingType ?? result) as? StructuralUnionTypeSymbol, all.cases.contains(where: { $0.equals(compilation.core.anyError) }) {
+            // What a type conforms to may bind later than this.
+            deferLate(about: context, { self.checkErrorUnion(all, span, context) })
+        }
+
         return hasNone && !(result is OptionalTypeSymbol) ? OptionalTypeSymbol(result) : result
+    }
+
+    /// S3150 where a union with 'any Error' in it has a member that is no
+    /// Error, which a value of it, any error at all, could not be.
+    fn checkErrorUnion(_ unionType: StructuralUnionTypeSymbol, _ at: TextSpan, _ context: Symbol) {
+        let equivalence = TypeEquivalence.forSymbol(context)
+        for type in unionType.cases {
+            if Conversions.satisfies(type, compilation.core.error, equivalence) {
+                continue
+            }
+
+            diagnosticBag.error(
+                .ERR_OpenExistentialInUnion,
+                at,
+                "a union with 'any Error' is any error at all, and '\(type.toDisplayString())' is not an Error: name the error types instead"
+            )
+            return
+        }
     }
 
     static fn collect(_ syntax: TypeSyntax, _ members: inout TypeSyntax[>..]) {

@@ -730,10 +730,11 @@ public struct SilPassManager {
 /// value on some path where none was ever stored is left alone, rather
 /// than given an invented one.
 ///
-/// The C# keys the new arguments by a (block, slot) pair, here a
-/// BlockSlot; the blocks taking them, a HashSet in the C#, are a list in
-/// the order the C#'s set has them, which is the order the edges given a
-/// block of their own are added to the function in.
+/// A function has thousands of slots and of blocks, most of the slots used
+/// in a few of the blocks: the slots' loads and stores are found in one
+/// walk of the function, each slot is followed only through the blocks it
+/// is live into, and the values are renamed in one walk of the dominator
+/// tree, each slot's value as it goes (#924).
 public final class PromoteSlots: SilFunctionPass {
     public init() { }
 
@@ -741,17 +742,9 @@ public final class PromoteSlots: SilFunctionPass {
 
     public fn run(_ function: SilFunction) {
         PromoteSlots.promoteStoredOnce(function)
-        var candidates = PromoteSlots.promotable(function)
-        while !candidates.isEmpty {
-            guard let refused = PromoteSlots.tryPromote(function, candidates) else {
-                return
-            }
-
-            // A slot needing a value from nowhere: leave it in memory and
-            // promote the rest.
-            if let at = candidates.firstIndex(of: refused) {
-                candidates.remove(at: at)
-            }
+        let candidates = PromoteSlots.promotable(function)
+        if !candidates.isEmpty {
+            PromoteSlots.promote(function, candidates)
         }
     }
 
@@ -782,8 +775,8 @@ public final class PromoteSlots: SilFunctionPass {
             return
         }
 
-        var uses = Uses(function)
-        var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+        let uses = Uses(function)
+        var dominators: DominatorTree? = none
         for slot in slots {
             var store: StoreInst? = none
             var fits = true
@@ -816,7 +809,7 @@ public final class PromoteSlots: SilFunctionPass {
             }
 
             if dominators == none {
-                dominators = SilVerifier.dominators(function)
+                dominators = DominatorTree(function)
             }
 
             let dominating = dominators!
@@ -831,15 +824,16 @@ public final class PromoteSlots: SilFunctionPass {
                     return storeAt < SilEdit.indexOf(block.instructions, user)
                 }
 
-                return dominating[block]?.contains(storeBlock) ?? false
+                return dominating.dominates(storeBlock, block)
             })
 
             guard reached && PromoteSlots.emptiedOnce(slot, stored, uses) else {
                 continue
             }
 
-            PromoteSlots.replaceStoredOnce(function, slot, stored, uses)
-            uses = Uses(function)
+            // What uses another slot, or what is loaded from one, is as it
+            // was: what is made here uses the copy stored.
+            PromoteSlots.replaceStoredOnce(slot, stored, uses)
         }
     }
 
@@ -895,7 +889,7 @@ public final class PromoteSlots: SilFunctionPass {
         return true
     }
 
-    static fn replaceStoredOnce(_ function: SilFunction, _ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) {
+    static fn replaceStoredOnce(_ slot: AllocStackInst, _ store: StoreInst, _ uses: Uses) {
         let value = store.value
         for user in uses.of(slot) {
             let block = user.block!
@@ -907,14 +901,14 @@ public final class PromoteSlots: SilFunctionPass {
                     }
                 }
 
-                Uses.replace(function, borrow, value)
+                uses.redirect(borrow, value)
                 block.instructions.remove(at: at)
             } else if let load = user as? LoadInst, load.kind == .Copy {
                 let copy = SilEdit.placed(CopyValueInst(value), block, load.location)
                 block.instructions[at] = copy
-                Uses.replace(function, load, copy)
+                uses.redirect(load, copy)
             } else if let load = user as? LoadInst {
-                Uses.replace(function, load, value)
+                uses.redirect(load, value)
                 block.instructions.remove(at: at)
             } else if user is DestroyAddrInst {
                 block.instructions[at] = SilEdit.placed(DestroyValueInst(value), block, user.location)
@@ -960,47 +954,58 @@ public final class PromoteSlots: SilFunctionPass {
         return slots.filter({ !disqualified.contains($0) })
     }
 
-    /// Promotes the slots, or returns one that cannot be, having changed nothing.
-    static fn tryPromote(_ function: SilFunction, _ slots: AllocStackInst[>..]) -> AllocStackInst? {
-        let reachable = SilVerifier.dominators(function)
-        let blocks = function.blocks.filter({ reachable[$0] != none })
+    /// Promotes the slots, but those needing a value from nowhere, which stay in memory.
+    static fn promote(_ function: SilFunction, _ candidates: AllocStackInst[>..]) {
+        let tree = DominatorTree(function)
+        let blocks = function.blocks.filter({ tree.reaches($0) })
         let predecessors = PromoteSlots.predecessors(blocks)
-
-        // Liveness: a slot is live into a block when some path from its start
-        // reads the slot before writing it.
-        var liveIn: Dictionary<AllocStackInst, Set<SilBlock>> = [:]
-        for slot in slots {
-            liveIn[slot] = PromoteSlots.liveIn(slot, blocks, predecessors)
+        var position: Dictionary<SilBlock, Int> = [:]
+        position.reserveCapacity(blocks.count)
+        for i in 0..<blocks.count {
+            position[blocks[i]] = i
         }
 
         // Where values meet: a block with several predecessors that the slot
         // is live into needs an argument. (Iterating over the dominance
         // frontier would place fewer; with pruning by liveness, this is
         // correct and simple, and a later pass can drop arguments that only
-        // ever receive one value.)
-        var arguments = Set<BlockSlot>()
+        // ever receive one value.) The blocks are in the order their slots
+        // first need them in, which is the order the edges given a block of
+        // their own are added to the function in.
+        let accesses = PromoteSlots.accesses(candidates, blocks)
+        var slots: AllocStackInst[>..] = []
+        var meets: SilBlock[>..][>..] = []
         var takingArguments: SilBlock[>..] = []
         var taking = Set<SilBlock>()
-        for slot in slots {
-            for block in blocks {
-                if block != function.entry && predecessors[block]!.count > 1 && liveIn[slot]!.contains(block) {
-                    arguments.insert(BlockSlot(block, slot))
-                    if taking.insert(block) {
-                        takingArguments.append(block)
-                    }
+        for k in 0..<candidates.count {
+            let live = PromoteSlots.liveIn(accesses[k], predecessors)
+            // Live into the entry: some path reads it with nothing stored,
+            // and so no value to read.
+            if live.contains(function.entry) {
+                continue
+            }
+
+            var joins: Int[>..] = []
+            for block in live {
+                if predecessors[block]!.count > 1 {
+                    joins.append(position[block]!)
+                }
+            }
+
+            joins.sort()
+            let meeting = joins.map { blocks[$0] }
+            slots.append(candidates[k])
+            meets.append(meeting)
+            for block in meeting {
+                if taking.insert(block) {
+                    takingArguments.append(block)
                 }
             }
         }
 
-        // Check, before changing anything, that every value can be found.
-        for slot in slots {
-            if !PromoteSlots.defined(slot, function, blocks, predecessors, liveIn) {
-                return slot
-            }
+        if !slots.isEmpty {
+            PromoteSlots.rewrite(function, slots, predecessors, meets, takingArguments)
         }
-
-        PromoteSlots.rewrite(function, slots, blocks, predecessors, arguments, takingArguments)
-        return none
     }
 
     static fn predecessors(_ blocks: SilBlock[>..]) -> Dictionary<SilBlock, SilBlock[>..]> {
@@ -1022,28 +1027,61 @@ public final class PromoteSlots: SilFunctionPass {
         return predecessors
     }
 
-    static fn liveIn(_ slot: AllocStackInst, _ blocks: SilBlock[>..], _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> Set<SilBlock> {
-        // Per block: does it read before writing, and does it write at all?
-        var readsFirst = Set<SilBlock>()
-        var writes = Set<SilBlock>()
+    /// The blocks that read a slot before writing it, and those that write it.
+    struct Accesses {
+        var readsFirst: SilBlock[>..] = []
+        var writes: Set<SilBlock> = Set()
+    }
+
+    /// Of each slot, by its place among them, the blocks that read it first and those that write it.
+    static fn accesses(_ slots: AllocStackInst[>..], _ blocks: SilBlock[>..]) -> Accesses[>..] {
+        var found: Accesses[>..] = []
+        for _ in slots {
+            found.append(Accesses())
+        }
+
+        let numbers = PromoteSlots.numbers(slots)
         for block in blocks {
             for instruction in block.instructions {
-                if let load = instruction as? LoadInst, load.address == slot {
-                    if !writes.contains(block) {
-                        readsFirst.insert(block)
+                if let load = instruction as? LoadInst, let slot = load.address as? AllocStackInst, let k = numbers[slot] {
+                    if !found[k].writes.contains(block) {
+                        found[k].readsFirst.append(block)
                     }
-                } else if let store = instruction as? StoreInst, store.address == slot {
-                    writes.insert(block)
+                } else if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, let k = numbers[slot] {
+                    found[k].writes.insert(block)
                 }
             }
         }
 
-        var live = readsFirst
-        let pending = Queue(readsFirst.toArray())
-        while let next = pending.dequeue() {
+        return found
+    }
+
+    /// Each slot's place among them.
+    static fn numbers(_ slots: AllocStackInst[>..]) -> Dictionary<AllocStackInst, Int> {
+        var numbers: Dictionary<AllocStackInst, Int> = [:]
+        numbers.reserveCapacity(slots.count)
+        for k in 0..<slots.count {
+            numbers[slots[k]] = k
+        }
+
+        return numbers
+    }
+
+    /// The blocks a slot is live into: those from whose start some path reads the slot before writing it.
+    static fn liveIn(_ accesses: Accesses, _ predecessors: Dictionary<SilBlock, SilBlock[>..]>) -> Set<SilBlock> {
+        var live = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        for block in accesses.readsFirst {
+            if live.insert(block) {
+                pending.append(block)
+            }
+        }
+
+        while !pending.isEmpty {
+            let next = pending.removeLast()
             for predecessor in predecessors[next]! {
-                if !writes.contains(predecessor) && live.insert(predecessor) {
-                    pending.enqueue(predecessor)
+                if !accesses.writes.contains(predecessor) && live.insert(predecessor) {
+                    pending.append(predecessor)
                 }
             }
         }
@@ -1051,72 +1089,19 @@ public final class PromoteSlots: SilFunctionPass {
         return live
     }
 
-    /// True when every read of the slot will find a value: walking forward
-    /// from the entry, a block whose predecessors disagree takes an
-    /// argument, and one where no value has arrived must not read.
-    static fn defined(
-        _ slot: AllocStackInst,
-        _ function: SilFunction,
-        _ blocks: SilBlock[>..],
-        _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
-        _ liveIn: Dictionary<AllocStackInst, Set<SilBlock>>,
-    ) -> Bool {
-        // A forward "may be undefined" analysis: it starts out defined
-        // everywhere and grows from the entry, so a loop's back edge does not
-        // hold its header undefined for ever.
-        var undefinedOut: Dictionary<SilBlock, Bool> = [:]
-        for block in blocks {
-            undefinedOut[block] = false
-        }
-
-        var changed = true
-        while changed {
-            changed = false
-            for block in blocks {
-                var undefined = block == function.entry || predecessors[block]!.contains(where: { undefinedOut[$0]! })
-
-                for instruction in block.instructions {
-                    if let store = instruction as? StoreInst, store.address == slot {
-                        undefined = false
-                    }
-                }
-
-                if undefinedOut[block]! != undefined {
-                    undefinedOut[block] = undefined
-                    changed = true
-                }
-            }
-        }
-
-        // A block the slot is live into must not be reachable without a value.
-        for block in liveIn[slot]! {
-            if block == function.entry || predecessors[block]!.contains(where: { undefinedOut[$0]! }) {
-                return false
-            }
-        }
-
-        return true
-    }
-
+    /// Promotes the slots, each given a new argument in the blocks 'meets'
+    /// has for it, which 'takingArguments' holds all of.
     static fn rewrite(
         _ function: SilFunction,
         _ slots: AllocStackInst[>..],
-        _ _blocks: SilBlock[>..],
         _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
-        _ arguments: Set<BlockSlot>,
+        _ meets: SilBlock[>..][>..],
         _ takingArguments: SilBlock[>..],
     ) {
         // Blocks that take new arguments must only be branched to by 'br',
         // which can carry them; give any other edge a block of its own.
         for target in takingArguments {
-            var distinct: SilBlock[>..] = []
-            for predecessor in predecessors[target]! {
-                if !distinct.contains(predecessor) {
-                    distinct.append(predecessor)
-                }
-            }
-
-            for predecessor in distinct {
+            for predecessor in SilEdit.distinct(predecessors[target]!) {
                 if predecessor.terminator is BranchInst {
                     continue
                 }
@@ -1125,111 +1110,90 @@ public final class PromoteSlots: SilFunctionPass {
             }
         }
 
-        // The new arguments, in slot order.
-        var argumentOf: Dictionary<BlockSlot, SilArgument> = [:]
-        for slot in slots {
-            for target in takingArguments {
-                if arguments.contains(BlockSlot(target, slot)) {
-                    argumentOf[BlockSlot(target, slot)] = target.addArgument(slot.elementType)
-                }
+        // The new arguments of each block, in slot order.
+        var taken: Dictionary<SilBlock, (slot: Int, argument: SilArgument)[>..]> = [:]
+        for k in 0..<slots.count {
+            for target in meets[k] {
+                taken[target, default: []].append((slot: k, argument: target.addArgument(slots[k].elementType)))
             }
         }
 
-        // Renaming, block by block in dominator-tree order: each block starts
-        // with its own argument, or its immediate dominator's value.
-        let dominators = SilVerifier.dominators(function)
-        let reached = function.blocks.filter({ dominators[$0] != none })
-        var position: Dictionary<SilBlock, Int> = [:]
-        for i in 0..<reached.count {
-            position[reached[i]] = i
+        // Renaming, down the dominator tree: each block starts with its own
+        // argument, or what its immediate dominator ended with, which
+        // 'current' holds again once the blocks under another are done.
+        let tree = DominatorTree(function)
+        let numbers = PromoteSlots.numbers(slots)
+        var children: Int[>..][>..] = []
+        for _ in 0..<tree.order.count {
+            children.append([])
         }
 
-        // The C#'s OrderBy, which keeps the order of blocks with as many dominators.
-        let order = reached.sorted(by: { a, b in
-            let above = dominators[a]!.count
-            let below = dominators[b]!.count
-            return above < below || above == below && position[a]! < position[b]!
-        })
+        for i in 1..<tree.order.count {
+            children[tree.immediate[i]].append(i)
+        }
 
-        var valueOut: Dictionary<BlockSlot, SilValue> = [:]
+        var current = SilValue?[>..](repeating: none, count: slots.count)
         var replace: Dictionary<SilValue, SilValue> = [:]
-        let isSlot = Set(slots)
-
-        fn valueIn(_ block: SilBlock, _ slot: AllocStackInst) -> SilValue? {
-            if let argument = argumentOf[BlockSlot(block, slot)] {
-                return argument
-            }
-
-            // The value flowing in is what its immediate dominator ended with.
-            var immediate: SilBlock? = none
-            var most = -1
-            for d in dominators[block]! {
-                if d != block && dominators[d]!.count > most {
-                    most = dominators[d]!.count
-                    immediate = d
-                }
-            }
-
-            guard let above = immediate else {
-                return none
-            }
-
-            return valueOut[BlockSlot(above, slot)]
-        }
-
-        for block in order {
-            // Each slot's value here; a slot with none is not in it.
-            var current: Dictionary<AllocStackInst, SilValue> = [:]
-            for slot in slots {
-                if let value = valueIn(block, slot) {
+        var pending: (at: Int, before: (slot: Int, value: SilValue?)[>..]?)[>..] = [(at: 0, before: none)]
+        while !pending.isEmpty {
+            let (at, before) = pending.removeLast()
+            if let undone = before {
+                for (slot, value) in undone.reversed() {
                     current[slot] = value
                 }
+
+                continue
             }
 
+            let block = tree.order[at]
+            var changed: (slot: Int, value: SilValue?)[>..] = []
+            for (slot, argument) in taken[block] ?? [] {
+                changed.append((slot: slot, value: current[slot]))
+                current[slot] = argument
+            }
+
+            var kept: SilInstruction[>..] = []
+            kept.reserveCapacity(block.instructions.count)
             for instruction in block.instructions {
-                if let load = instruction as? LoadInst, let slot = load.address as? AllocStackInst, isSlot.contains(slot) {
-                    guard let value = current[slot] else {
+                if let load = instruction as? LoadInst, let slot = load.address as? AllocStackInst, let k = numbers[slot] {
+                    guard let value = current[k] else {
                         fatalError("a promoted load with no value")
                     }
 
                     replace[load] = value
-                    PromoteSlots.remove(load, block)
-                } else if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, isSlot.contains(slot) {
-                    current[slot] = PromoteSlots.resolve(store.value, replace)
-                    PromoteSlots.remove(store, block)
-                } else if let dealloc = instruction as? DeallocStackInst, let slot = dealloc.address as? AllocStackInst, isSlot.contains(slot) {
-                    PromoteSlots.remove(dealloc, block)
-                } else if let slot = instruction as? AllocStackInst, isSlot.contains(slot) {
-                    PromoteSlots.remove(slot, block)
+                } else if let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, let k = numbers[slot] {
+                    changed.append((slot: k, value: current[k]))
+                    current[k] = PromoteSlots.resolve(store.value, replace)
+                } else if let dealloc = instruction as? DeallocStackInst, let slot = dealloc.address as? AllocStackInst, numbers.contains(slot) {
+                    continue
+                } else if let slot = instruction as? AllocStackInst, numbers.contains(slot) {
+                    continue
+                } else {
+                    kept.append(instruction)
                 }
             }
 
-            for slot in slots {
-                if let value = current[slot] {
-                    valueOut[BlockSlot(block, slot)] = value
-                }
-            }
-        }
-
-        // Each branch into a block with new arguments passes the slots' values.
-        for target in takingArguments {
-            let passed = slots.filter({ argumentOf[BlockSlot(target, $0)] != none })
-            let branching = order.filter({ $0.branchesTo(target) })
-            for predecessor in branching {
-                let branch = predecessor.terminator as! BranchInst
+            // A branch into a block with new arguments passes the slots' values.
+            if let branch = kept.last as? BranchInst, let given = taken[branch.target] {
                 var operands = branch.operands
-                for slot in passed {
-                    guard let value = valueOut[BlockSlot(predecessor, slot)] else {
+                for (slot, _) in given {
+                    guard let value = current[slot] else {
                         fatalError("a branch with no value to pass")
                     }
 
                     operands.append(value)
                 }
 
-                let replacement = BranchInst(target, operands)
-                replacement.location = branch.location
-                replacement.block = predecessor
-                predecessor.instructions[predecessor.instructions.count - 1] = replacement
+                kept[kept.count - 1] = SilEdit.placed(BranchInst(branch.target, operands), block, branch.location)
+            }
+
+            block.instructions = kept
+            if !changed.isEmpty {
+                pending.append((at: at, before: changed))
+            }
+
+            for child in children[at] {
+                pending.append((at: child, before: none))
             }
         }
 
@@ -1242,13 +1206,6 @@ public final class PromoteSlots: SilFunctionPass {
                     }
                 }
             }
-        }
-    }
-
-    /// The C#'s List.Remove: the instruction, gone from its block.
-    static fn remove(_ instruction: SilInstruction, _ block: SilBlock) {
-        if let at = block.instructions.firstIndex(of: instruction) {
-            block.instructions.remove(at: at)
         }
     }
 
@@ -1310,26 +1267,5 @@ public final class PromoteSlots: SilFunctionPass {
                 tryApply.error = newEdge()
             }
         }
-    }
-}
-
-/// A block and a slot: the C#'s (SilBlock, AllocStackInst) key of
-/// PromoteSlots' tables.
-struct BlockSlot: Hashable {
-    let block: SilBlock
-    let slot: AllocStackInst
-
-    init(_ block: SilBlock, _ slot: AllocStackInst) {
-        self.block = block
-        self.slot = slot
-    }
-
-    operator == (lhs: BlockSlot, rhs: BlockSlot) -> Bool {
-        return lhs.block == rhs.block && lhs.slot == rhs.slot
-    }
-
-    fn hash(into hasher: inout Hasher) {
-        hasher.combine(block.serial)
-        hasher.combine(slot.serial)
     }
 }

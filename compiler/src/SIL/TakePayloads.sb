@@ -28,7 +28,9 @@ public final class TakePayloads: SilFunctionPass {
     public var name: String => "take-payloads"
 
     public fn run(_ function: SilFunction) {
-        var uses: Uses? = none
+        // Nothing here changes an edge.
+        let uses = UsesOnce(function)
+        let predecessors = OnlyPredecessors(function)
         for block in function.blocks {
             guard let switchEnum = block.terminator as? SwitchEnumInst, !switchEnum.takes else {
                 continue
@@ -39,19 +41,16 @@ public final class TakePayloads: SilFunctionPass {
                 continue
             }
 
-            let known = uses ?? Uses(function)
-            uses = known
-            guard let destroys = TakePayloads.destroys(function, switchEnum, enumType, known) else {
+            guard let destroys = TakePayloads.destroys(switchEnum, enumType, uses.get(), predecessors) else {
                 continue
             }
 
-            TakePayloads.take(switchEnum, destroys)
-            uses = none
+            TakePayloads.take(switchEnum, destroys, uses.get())
         }
     }
 
     /// The destroy of the enum in each of the switch's cases, or none when the switch cannot take it.
-    static fn destroys(_ function: SilFunction, _ switchEnum: SwitchEnumInst, _ enumType: EnumType, _ uses: Uses) -> (target: SilBlock, destroy: DestroyValueInst)[>..]? {
+    static fn destroys(_ switchEnum: SwitchEnumInst, _ enumType: EnumType, _ uses: Uses, _ predecessors: OnlyPredecessors) -> (target: SilBlock, destroy: DestroyValueInst)[>..]? {
         var targets = switchEnum.cases.map({ $0.target })
         if let fallback = switchEnum.defaultTarget {
             // What the default stands for must carry nothing to destroy.
@@ -105,7 +104,7 @@ public final class TakePayloads: SilFunctionPass {
 
         // Each case is entered from the switch alone.
         for target in targets {
-            if function.blocks.count(where: { $0.branchesTo(target) }) != 1 {
+            if predecessors.only(target) == none {
                 return none
             }
         }
@@ -135,9 +134,10 @@ public final class TakePayloads: SilFunctionPass {
         return false
     }
 
-    static fn take(_ switchEnum: SwitchEnumInst, _ destroys: (target: SilBlock, destroy: DestroyValueInst)[>..]) {
+    static fn take(_ switchEnum: SwitchEnumInst, _ destroys: (target: SilBlock, destroy: DestroyValueInst)[>..], _ uses: Uses) {
         switchEnum.takes = true
         for (target, destroy) in destroys {
+            uses.forget(destroy, switchEnum.value)
             let at = target.instructions.firstIndex(of: destroy) ?? -1
             if target.arguments.count != 1 || !target.arguments[0].isGuaranteed {
                 // Nothing the case is given needs destroying.
@@ -148,16 +148,16 @@ public final class TakePayloads: SilFunctionPass {
             let borrowed = target.arguments[0]
             let payload = SilArgument(target, borrowed.type)
             target.arguments[0] = payload
-            Uses.replace(target.function, borrowed, payload)
+            uses.move(borrowed, payload)
             destroy.setOperand(0, payload)
+            uses.add(destroy, payload)
 
             // A payload only copied, once: the copy is the payload.
-            let users = target.instructions.filter({ i in
-                i.operands.contains(where: { o in o == payload })
-            })
-
+            let users = uses.of(payload)
             if users.count == 2, let copy = users[0] as? CopyValueInst, let last = users[1] as? DestroyValueInst, last == destroy {
-                Uses.replace(target.function, copy, payload)
+                uses.forget(copy, payload)
+                uses.forget(destroy, payload)
+                uses.move(copy, payload)
                 TakePayloads.remove(copy, target)
                 TakePayloads.remove(destroy, target)
             }

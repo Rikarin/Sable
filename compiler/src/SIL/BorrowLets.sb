@@ -40,45 +40,38 @@ import Sable.Concurrency
 ///
 /// Then the slot holds the value unretained, as BorrowFields leaves one:
 /// 'alloc_stack [unmanaged]', stored with a borrow, never destroyed.
-public final class BorrowLets: SilPass {
+public final class BorrowLets: SilFunctionPass {
     public init() { }
 
     public var name: String => "borrow-lets"
 
-    /// Runs the pass over a module, with the fields each of its functions
-    /// may write (ObjectWrites) summarised as they are now, once one is
-    /// asked for: a call that writes none of the field a binding is borrowed
-    /// from leaves the borrow alone (#526). A run only turns copies into
+    /// What each function may write of which object, made before any is
+    /// run: a call that writes none of the field a binding is borrowed from
+    /// leaves the borrow alone (#526). A run only turns copies into
     /// borrows, which writes less, so the summary holds while it lasts.
-    public fn runModule(_ silModule: SilModule) {
-        let outerModule = BorrowLets.summarised.value
-        let outerWrites = BorrowLets.objectWrites.value
-        BorrowLets.summarised.value = silModule
-        BorrowLets.objectWrites.value = none
-        for function in silModule.functions {
-            run(function)
-        }
-
-        BorrowLets.summarised.value = outerModule
-        BorrowLets.objectWrites.value = outerWrites
+    public fn prepare(_ silModule: SilModule) {
+        summary = .summarise(silModule, BorrowFields.summarise(silModule))
     }
 
-    // The module this run of the pass is over, and what its functions may write, once asked;
+    public fn enter() {
+        BorrowLets.objectWrites.value = summary
+    }
+
+    public fn leave() {
+        BorrowLets.objectWrites.value = none
+    }
+
+    var summary: ObjectWrites? = none
+
+    // The summary of the module this run of the pass is over, for each thread that runs it;
     // outside a run, every call may write any field.
-    static let summarised: ThreadLocal<SilModule?> = ThreadLocal { none }
     static let objectWrites: ThreadLocal<ObjectWrites?> = ThreadLocal { none }
 
     static fn writesOf(_ silModule: SilModule?) -> ObjectWrites? {
-        guard let known = silModule, let current = BorrowLets.summarised.value, current === known else {
+        guard let known = silModule, let made = BorrowLets.objectWrites.value, made.silModule === known else {
             return none
         }
 
-        if let made = BorrowLets.objectWrites.value {
-            return made
-        }
-
-        let made = ObjectWrites.summarise(known, BorrowFields.summarise(known))
-        BorrowLets.objectWrites.value = made
         return made
     }
 
@@ -88,6 +81,9 @@ public final class BorrowLets: SilPass {
         }
 
         let uses = Uses(function)
+
+        // The uses as they are by now: found again only once a slot has changed them.
+        let current = UsesOnce(function)
         var slots: AllocStackInst[>..] = []
         for block in function.blocks {
             for instruction in block.instructions {
@@ -114,7 +110,9 @@ public final class BorrowLets: SilPass {
                 })
 
                 if fromArray {
-                    _ = BorrowLets.lendBeforeChange(slot, function)
+                    if BorrowLets.lendBeforeChange(slot, function, current) {
+                        current.forget()
+                    }
                 }
 
                 continue
@@ -163,6 +161,7 @@ public final class BorrowLets: SilPass {
             if let read = copied as? BuiltinInst, read.name == "array_get", BorrowLets.arraySteady(read, stored, slot, emptied, function) {
                 BorrowLets.unmanage(slot, uses)
                 BorrowLets.readBorrowed(read, stored)
+                current.forget()
             } else if let read = copied as? BuiltinInst, read.name == "array_get", emptied.isEmpty, BorrowLets.storedAsRead(read, stored, function),
                 BorrowLets.bitsAlone(slot, stored, uses) {
                 // An element of an array that may change while the binding
@@ -174,14 +173,19 @@ public final class BorrowLets: SilPass {
                 // so nothing is retained nor destroyed (#784).
                 BorrowLets.unmanage(slot, uses)
                 BorrowLets.readBorrowed(read, stored)
-            } else if BorrowLets.lendBeforeChange(slot, function) {
+                current.forget()
+            } else if BorrowLets.lendBeforeChange(slot, function, current) {
                 // Read where the array holds it until a call may write the
                 // array, its fields of bits read after loaded before (#788).
+                current.forget()
             } else if let made = copied as? StructInst, let wrapped = BorrowLets.wrapped(made, uses), wrapped.copy.block! === stored.block! {
                 // A struct of one copied reference and trivial fields beside
                 // it — a view, 'let bytes = text.utf8' (#477) — holds what the
                 // copy is of as a bare copy would.
                 made.borrowed = BorrowLets.borrow(wrapped.copy, made, wrapped.field, stored, slot, emptied, function, uses)
+                if made.borrowed {
+                    current.forget()
+                }
             } else if !onePointer {
                 // A value of several references, or of one and bits beside
                 // it, copied from a parameter the caller lends — 'let path =
@@ -190,10 +194,14 @@ public final class BorrowLets: SilPass {
                 // reference is: the parameter outlives the call, whatever it
                 // holds.
                 if let copy = copied as? CopyValueInst, SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, lent: true) {
-                    _ = BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses)
+                    if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses) {
+                        current.forget()
+                    }
                 }
             } else if copied is CopyValueInst || copied is LoadInst {
-                _ = BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses)
+                if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses) {
+                    current.forget()
+                }
             }
         }
 
@@ -208,21 +216,19 @@ public final class BorrowLets: SilPass {
 
         // The slots above have changed what uses what: counted again, and
         // again after each read changed.
-        var changed = true
-        var current = uses
         for read in reads {
-            if changed {
-                current = Uses(function)
+            if BorrowLets.readInPlace(read, function, current.get()) {
+                current.forget()
             }
-
-            changed = BorrowLets.readInPlace(read, function, current)
         }
 
         // An element held in memory, bound by 'let': read where the array
         // holds it rather than copied whole into the binding's slot (#643).
         for slot in slots {
             if slot.unmanaged && slot.block != none && SilType.isInMemory(slot.elementType) {
-                _ = BorrowLets.readWhereItIs(slot, function, Uses(function))
+                if BorrowLets.readWhereItIs(slot, function, current.get()) {
+                    current.forget()
+                }
             }
         }
     }
@@ -350,9 +356,9 @@ public final class BorrowLets: SilPass {
 
         // The store comes before every other use, on every path: a path
         // that leaves before the binding never borrows the array.
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         for user in uses.of(slot) {
-            if !(dominators[user.block!]?.contains(block) ?? false) {
+            if !dominators.dominates(block, user.block!) {
                 return false
             }
         }
@@ -386,12 +392,12 @@ public final class BorrowLets: SilPass {
     /// end of that stretch, as if read there. Copying the element whole was
     /// copying every byte of it (#788). The array's borrow lasts to the end
     /// of the stretch.
-    static fn lendBeforeChange(_ slot: AllocStackInst, _ function: SilFunction) -> Bool {
+    static fn lendBeforeChange(_ slot: AllocStackInst, _ function: SilFunction, _ current: UsesOnce) -> Bool {
         if function.type.isAsync || slot.block == none || !SilType.isInMemory(slot.elementType) {
             return false
         }
 
-        let uses = Uses(function)
+        let uses = current.get()
         var store: StoreInst? = none
         var ended: SilInstruction[>..] = []
         var reads: SilInstruction[>..] = []
@@ -419,9 +425,9 @@ public final class BorrowLets: SilPass {
         // Every read of the slot comes after the store, where it is stored.
         let block = stored.block!
         let at = SilEdit.indexOf(block.instructions, stored)
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         for user in reads {
-            if !(dominators[user.block!]?.contains(block) ?? false) {
+            if !dominators.dominates(block, user.block!) {
                 return false
             }
 

@@ -76,14 +76,14 @@ public final class PromoteToStack: SilPass {
         PromoteToStack.inlineAllocators(function, silModule)
 
         let uses = Uses(function)
-        var dominators: Dictionary<SilBlock, Set<SilBlock>>? = none
+        let loops = LoopBlocks(function)
+        var dominators: DominatorTree? = none
         var cold: Set<SilBlock>? = none
         var rare: Dictionary<SilBlock, SilBlock>? = none
         var promoted: (made: SilInstruction, holders: Set<SilValue>)[>..] = []
         var moved: (made: AllocRefInst, moves: EscapeAt[>..])[>..] = []
         var movedAtEntry: (made: AllocRefInst, entry: SilBlock, slot: AllocStackInst)[>..] = []
         for block in function.blocks {
-            let inLoop = PromoteToStack.inLoop(block)
             for instruction in block.instructions {
                 if let alloc = instruction as? AllocRefInst, !alloc.onStack {
                     if alloc.classType.isCoroutineFrame {
@@ -113,7 +113,7 @@ public final class PromoteToStack: SilPass {
                         }
                     }
 
-                    let found = PromoteToStack.promotable(alloc, inLoop, uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
+                    let found = PromoteToStack.promotable(alloc, loops.contains(block), uses, summaries, function, &dominators, cold: coldBlocks, rare: rareBlocks)
                     if let entry = found.entry {
                         // Not uncounted: its slot holds the heap's object once it is moved out.
                         alloc.onStack = true
@@ -126,7 +126,7 @@ public final class PromoteToStack: SilPass {
                         }
                     }
                 } else if let made = instruction as? BuiltinInst, made.name == "inline_new" {
-                    let found = PromoteToStack.promotable(made, inLoop, uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(made, loops.contains(block), uses, summaries, function, &dominators)
                     if found.promotable {
                         made.rename("inline_new_stack")
                         promoted.append((made: made as SilInstruction, holders: found.holders))
@@ -141,7 +141,7 @@ public final class PromoteToStack: SilPass {
                         continue
                     }
 
-                    let found = PromoteToStack.promotable(empty, inLoop, uses, summaries, function, &dominators, followViews: true)
+                    let found = PromoteToStack.promotable(empty, loops.contains(block), uses, summaries, function, &dominators, followViews: true)
                     if found.promotable && PromoteToStack.countedWhileEmpty(empty, found.holders, uses, function, &dominators) {
                         PromoteToStack.trace(empty, "copied or viewed where it may still be empty")
                     } else if found.promotable {
@@ -156,7 +156,7 @@ public final class PromoteToStack: SilPass {
                     // nowhere, unless it is changed where it is kept: then the
                     // first change copied it to the heap, and the frame holds
                     // it instead.
-                    let found = PromoteToStack.promotable(literal, inLoop, uses, summaries, function, &dominators, followViews: true)
+                    let found = PromoteToStack.promotable(literal, loops.contains(block), uses, summaries, function, &dominators, followViews: true)
                     if found.promotable {
                         literal.rename("array_literal_stack")
                         promoted.append((made: literal as SilInstruction, holders: found.holders))
@@ -165,7 +165,7 @@ public final class PromoteToStack: SilPass {
                     // A number's text: never longer than the room the frame
                     // gives it (SilBuiltins.textFitsFrame), so written there
                     // where nothing keeps it past the function.
-                    let found = PromoteToStack.promotable(text, inLoop, uses, summaries, function, &dominators)
+                    let found = PromoteToStack.promotable(text, loops.contains(block), uses, summaries, function, &dominators)
                     if found.promotable {
                         text.rename(SilBuiltins.textInFramePrefix + text.operands[0].type.description)
                         promoted.append((made: text as SilInstruction, holders: found.holders))
@@ -363,7 +363,7 @@ public final class PromoteToStack: SilPass {
     /// since, typical of a buffer filled on a path that is seldom taken (a
     /// parser's for an escaped scalar). One counted otherwise, sliced and
     /// read in a loop, is mostly filled, and stays in the frame as it was.
-    static fn countedWhileEmpty(_ empty: BuiltinInst, _ holders: Set<SilValue>, _ uses: Uses, _ function: SilFunction, _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?) -> Bool {
+    static fn countedWhileEmpty(_ empty: BuiltinInst, _ holders: Set<SilValue>, _ uses: Uses, _ function: SilFunction, _ dominators: inout DominatorTree?) -> Bool {
         let readByTheRuntime = holders.contains(where: { h in
             return uses.of(h).contains(where: { u in
                 guard let builtin = u as? BuiltinInst else {
@@ -411,7 +411,7 @@ public final class PromoteToStack: SilPass {
         }
 
         if dominators == none {
-            dominators = SilVerifier.dominators(function)
+            dominators = DominatorTree(function)
         }
 
         let known = dominators!
@@ -425,7 +425,7 @@ public final class PromoteToStack: SilPass {
                     return SilEdit.indexOf(block.instructions, f) < SilEdit.indexOf(block.instructions, c)
                 }
 
-                return known[block]?.contains(fillBlock) ?? false
+                return known.dominates(fillBlock, block)
             })
         })
     }
@@ -486,7 +486,7 @@ public final class PromoteToStack: SilPass {
     /// (moveOutAtEntry), and the path goes on with the slot holding the
     /// heap's object. The region's entry is given with the answer.
     static fn promotable(_ made: SilInstruction, _ inLoop: Bool, _ uses: Uses, _ summaries: Dictionary<String, Bool[>..]>, _ function: SilFunction,
-        _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none)
+        _ dominators: inout DominatorTree?, followViews: Bool = false, cold: Set<SilBlock>? = none, rare: Dictionary<SilBlock, SilBlock>? = none)
         -> (promotable: Bool, holders: Set<SilValue>, moves: EscapeAt[>..], entry: (block: SilBlock, slot: AllocStackInst)?) {
         var holders = Set<SilValue>()
         var moves: EscapeAt[>..] = []
@@ -524,7 +524,7 @@ public final class PromoteToStack: SilPass {
             }
 
             if dominators == none {
-                dominators = SilVerifier.dominators(function)
+                dominators = DominatorTree(function)
             }
 
             let checked = PromoteToStack.unmovableAtEntry(alloc, entry!, holders, uses, dominators!)
@@ -578,7 +578,7 @@ public final class PromoteToStack: SilPass {
         }
 
         if dominators == none {
-            dominators = SilVerifier.dominators(function)
+            dominators = DominatorTree(function)
         }
 
         let gone = PromoteToStack.goneBeforeItComesRound(made, holders, uses, dominators!)
@@ -847,7 +847,7 @@ public final class PromoteToStack: SilPass {
     /// bring the same values; or it is made and gone in one block, as a
     /// slot's borrow often is; or it is read out of a slot at a point the
     /// slot cannot hold the object, and so holds something else.
-    static fn goneBeforeItComesRound(_ made: SilInstruction, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: Dictionary<SilBlock, Set<SilBlock>>) -> Bool {
+    static fn goneBeforeItComesRound(_ made: SilInstruction, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: DominatorTree) -> Bool {
         let home = made.block!
         var slots = Set<AllocStackInst>()
         for holder in holders {
@@ -856,13 +856,7 @@ public final class PromoteToStack: SilPass {
             }
         }
 
-        fn dominated(_ block: SilBlock) -> Bool {
-            if let set = dominators[block] {
-                return set.contains(home)
-            }
-
-            return false
-        }
+        fn dominated(_ block: SilBlock) -> Bool => dominators.dominates(home, block)
 
         // Loads of a slot at a point it may hold the object.
         var holdingLoads = Set<SilInstruction>()
@@ -1038,6 +1032,7 @@ public final class PromoteToStack: SilPass {
     /// '$initialize': made where it is called, so that the caller owns the
     /// allocation from the start and may keep it in its frame.
     static fn inlineAllocators(_ function: SilFunction, _ silModule: SilModule) {
+        var replaced: Dictionary<SilValue, SilValue> = [:]
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
@@ -1058,10 +1053,12 @@ public final class PromoteToStack: SilPass {
                 block.instructions[i] = call
                 block.instructions.insert(target, at: i)
                 block.instructions.insert(alloc, at: i)
-                Uses.replace(function, apply, alloc)
+                replaced[apply] = alloc
                 i += 3
             }
         }
+
+        Simplify.replaceAll(function, replaced)
     }
 
     /// The class and the '$initialize' of a function that is only an allocating initialiser.
@@ -1103,7 +1100,10 @@ public final class PromoteToStack: SilPass {
         return (classType: alloc.classType, initialize: initialize)
     }
 
-    /// For every function, which of its parameters may escape it.
+    /// For every function, which of its parameters may escape it: none, at
+    /// first, then each found to, until none is. A function is looked at
+    /// again only when one it names, whose answer its own hangs on, has
+    /// changed.
     static fn summarise(_ silModule: SilModule) -> Dictionary<String, Bool[>..]> {
         var summaries: Dictionary<String, Bool[>..]> = [:]
         var usesOf: Uses[>..] = []
@@ -1112,6 +1112,19 @@ public final class PromoteToStack: SilPass {
             usesOf.append(Uses(f))
         }
 
+        // The functions that name each, by their place in the module.
+        var naming: Dictionary<String, Set<Int>> = [:]
+        for n in 0..<silModule.functions.count {
+            for block in silModule.functions[n].blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        naming[reference.function, default: Set<Int>()].insert(n)
+                    }
+                }
+            }
+        }
+
+        var waiting = Bool[>..](repeating: true, count: silModule.functions.count)
         var changed = true
         while changed {
             changed = false
@@ -1119,8 +1132,10 @@ public final class PromoteToStack: SilPass {
             while n < silModule.functions.count {
                 let function = silModule.functions[n]
                 let uses = usesOf[n]
+                let looked = waiting[n]
+                waiting[n] = false
                 n += 1
-                if function.blocks.isEmpty {
+                if function.blocks.isEmpty || !looked {
                     continue
                 }
 
@@ -1130,6 +1145,9 @@ public final class PromoteToStack: SilPass {
                     if !(summaries[function.name] ?? [])[i] && PromoteToStack.escapes(function.entry.arguments[i], uses, summaries, &discarded, false, followViews: true) {
                         summaries[function.name, default: []][i] = true
                         changed = true
+                        for other in naming[function.name] ?? Set<Int>() {
+                            waiting[other] = true
+                        }
                     }
 
                     i += 1
@@ -1965,17 +1983,22 @@ public final class PromoteToStack: SilPass {
     /// nothing.
     static fn coldBlocks(_ function: SilFunction) -> Set<SilBlock> {
         var warm = Set<SilBlock>()
-        var changed = true
-        while changed {
-            changed = false
-            for block in function.blocks {
-                if warm.contains(block) {
-                    continue
-                }
+        var pending: SilBlock[>..] = []
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            for next in block.successors {
+                predecessors[next, default: []].append(block)
+            }
 
-                if block.instructions.last is ReturnInst || block.successors.contains(where: { warm.contains($0) }) {
-                    warm.insert(block)
-                    changed = true
+            if block.instructions.last is ReturnInst && warm.insert(block) {
+                pending.append(block)
+            }
+        }
+
+        while !pending.isEmpty {
+            for previous in predecessors[pending.removeLast()] ?? [] {
+                if warm.insert(previous) {
+                    pending.append(previous)
                 }
             }
         }
@@ -2209,7 +2232,7 @@ public final class PromoteToStack: SilPass {
     /// them is moved to the heap where it is entered (moveOutAtEntry): the
     /// path that is taken, the one the condition is said to be false on,
     /// allocates nothing.
-    static fn rareRegions(_ function: SilFunction, _ dominators: inout Dictionary<SilBlock, Set<SilBlock>>?) -> Dictionary<SilBlock, SilBlock> {
+    static fn rareRegions(_ function: SilFunction, _ dominators: inout DominatorTree?) -> Dictionary<SilBlock, SilBlock> {
         var entries: SilBlock[>..] = []
         var predecessors = Dictionary<SilBlock, Int>()
         for block in function.blocks {
@@ -2235,23 +2258,21 @@ public final class PromoteToStack: SilPass {
         }
 
         if dominators == none {
-            dominators = SilVerifier.dominators(function)
+            dominators = DominatorTree(function)
+        }
+
+        // The outermost: the entry dominated by no other that dominates the
+        // block, which is its immediate dominator's, where that has one.
+        let tree = dominators!
+        let starts = Set(entries)
+        var outermost: SilBlock?[>..] = []
+        for i in 0..<tree.order.count {
+            let above = i == 0 ? none : outermost[tree.immediate[i]]
+            outermost.append(above ?? (starts.contains(tree.order[i]) ? tree.order[i] : none))
         }
 
         for block in function.blocks {
-            guard let above = dominators![block] else {
-                continue
-            }
-
-            // The outermost: the entry dominated by no other that dominates the block.
-            var outer: SilBlock? = none
-            for entry in entries {
-                if above.contains(entry) && (outer == none || (dominators![outer]?.contains(entry) ?? false)) {
-                    outer = entry
-                }
-            }
-
-            if let entry = outer {
+            if let at = tree.index[block], let entry = outermost[at] {
                 regions[block] = entry
             }
         }
@@ -2267,7 +2288,7 @@ public final class PromoteToStack: SilPass {
     /// entered again but through that store — and nothing else that holds
     /// it, nor anything reached through what does, made before the region,
     /// is used in it or after it.
-    static fn unmovableAtEntry(_ made: AllocRefInst, _ entry: SilBlock, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: Dictionary<SilBlock, Set<SilBlock>>)
+    static fn unmovableAtEntry(_ made: AllocRefInst, _ entry: SilBlock, _ holders: Set<SilValue>, _ uses: Uses, _ dominators: DominatorTree)
         -> (why: String?, slot: AllocStackInst?) {
         var slots: AllocStackInst[>..] = []
         for holder in holders {
@@ -2301,7 +2322,7 @@ public final class PromoteToStack: SilPass {
         }
 
         guard stores.count == 1, let store = stores.first, store.value === made, let home = store.block, !(home === entry),
-            dominators[entry]?.contains(home) ?? false else {
+            dominators.dominates(home, entry) else {
             return (why: "as its slot is not given it once, before the path", slot: none)
         }
 

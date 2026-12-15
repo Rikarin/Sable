@@ -2224,7 +2224,7 @@ module's caches it fills give the same answer whoever asks first, so the
 IR is the same, to the byte, for any `-j`
 (`tests/compiler/cli/parallel-passes-tests.sb`). The passes that look
 across functions — specialisation, devirtualisation, the inliner,
-`promote-to-stack`, which reads its callees' bodies, `borrow-lets` and
+`promote-to-stack`, which reads its callees' bodies, and
 `borrow-captures` — run between them, on one thread.
 An unoptimised debug build is compiled this way, and so is an optimised one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL

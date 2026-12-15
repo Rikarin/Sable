@@ -2287,6 +2287,25 @@ fn caller() throws(AppError) {
 }
 ```
 
+The clauses are tried in the order they are written, and the first that
+matches takes the error. `catch let e as Base`, and `catch is Base`, take an
+object of `Base` and of any class derived from it, the object itself, as
+`error as? Base` does: a clause for a subclass goes before its base's.
+
+```sable
+do {
+    try load()
+} catch let e as Timeout {         // a subclass of NetworkError
+    retry(after: e.delay)
+} catch let e as NetworkError {    // any other
+    report(e)
+}
+```
+
+An error thrown as an `any Error & P`, or an `any AppError` of a protocol
+that refines Error, is caught by its own type; and `error as? any P` gives
+an `any Error` as the existential where its type conforms to P.
+
 `try e catch { ... }` supplies an inline fallback: the braces hold a block
 whose value replaces the failed expression, or an expression after `catch`.
 

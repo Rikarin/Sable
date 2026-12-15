@@ -778,7 +778,7 @@ extension SilGen {
         let box = entry.addArgument(root)
         if target.equals(core.anyError) {
             heldErrorCast(cast, entry, box, optional, at)
-            _ = silModule.add(cast)
+            madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
 
@@ -790,7 +790,7 @@ extension SilGen {
         let layout = target is ExistentialTypeSymbol ? wanted as? StructType : none
         if let known = layout, let tabled = tabledProtocols(known) {
             registryCast(cast, entry, box, joined, optional, known, tabled, at)
-            _ = silModule.add(cast)
+            madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
 
@@ -805,7 +805,7 @@ extension SilGen {
             let reference = one.append(LoadInst(one.append(RefElementAddrInst(one.append(UncheckedRefCastInst(box, existentialBox(wanted))), 0))))
             _ = one.append(BranchInst(joined, [one.append(EnumInst(optional, someIndex, reference))]))
             _ = other.append(BranchInst(joined, [other.append(EnumInst(optional, noneIndex, none))]))
-            _ = silModule.add(cast)
+            madeBoxCast(cast, target, at)
             return (name: name, type: type)
         }
 
@@ -880,8 +880,17 @@ extension SilGen {
                 holders.append(.object)
             }
 
+            // And an error's own object, as any of those, which an 'any
+            // Error' cast to an existential is given as (#948).
+            var inBoxes: (heldAs: SilType, holder: ClassType)[>..] = []
             for heldAs in holders {
-                let holder = existentialBox(heldAs)
+                inBoxes.append((heldAs: heldAs, holder: existentialBox(heldAs)))
+                if layout != none && heldAs != .object && Conversions.satisfies(candidate, core.error) {
+                    inBoxes.append((heldAs: heldAs, holder: errorBox(heldAs)))
+                }
+            }
+
+            for (heldAs, holder) in inBoxes {
                 let isA = block.append(BuiltinInst("class_is:\(holder.name)", .bool, [box]))
                 let yes = cast.addBlock()
                 let no = cast.addBlock()
@@ -954,7 +963,25 @@ extension SilGen {
         }
 
         _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
-        _ = silModule.add(cast)
+        madeBoxCast(cast, target, at)
         return (name: name, type: type)
+    }
+
+    /// A cast function made, which looks in an 'any Error' the box holds
+    /// where one may (#948): in a unit, another may put one there.
+    fn madeBoxCast(_ cast: SilFunction, _ target: TypeSymbol, _ at: SyntaxNode) {
+        _ = silModule.add(cast)
+        boxCasts.append((function: cast, target: target, at: at))
+        if silModule.opensErrors {
+            takesErrors(cast, target)
+        } else if silModule.unit != none {
+            opensErrors()
+        }
+
+        if silModule.holdsErrors {
+            looksInErrors(cast, target, at)
+        } else if silModule.unit != none {
+            _ = existentialBox(anyErrorType())
+        }
     }
 }

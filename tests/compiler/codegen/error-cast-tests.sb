@@ -1,0 +1,496 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-any-error-an-existential-holds-is-the-error-it-holds
+// An 'any Error' put in an 'any Any' or an 'any Debug' is cast, matched,
+// described and asked for its type as the error it holds is (#948), and is
+// cast to another protocol's existential.
+module Test
+
+protocol Named { var name: String { get } }
+protocol Coded: Error { var code: Int { get } }
+protocol Maker<Made> { fn make() -> Made }
+
+enum Refused: Error { Busy, Away }
+struct Missing: Error, Named, Maker<Int> {
+    let path: String
+    var name: String => "missing \(path)"
+    fn make() -> Int => 12
+}
+struct Other: Error { let n: Int }
+struct Plain { let n: Int }
+@immutable
+class Base: Error, Named {
+    let code: Int
+    init(_ code: Int) { self.code = code }
+    var name: String => "base"
+    deinit { print("base \(code) goes") }
+}
+@immutable
+final class Sub: Base { override var name: String => "sub" }
+struct Failed<T: Sendable>: Error, Named, Coded {
+    let value: T
+    var name: String => "failed \(value)"
+    var code: Int => 5
+}
+
+fn thrown(_ throwing: () throws -> Void) -> any Error {
+    do { try throwing() } catch { return error }
+    return Other(n: -1)
+}
+
+fn ofAny(_ a: any Any) -> String {
+    let missing = (a as? Missing)?.path ?? "-"
+    let base = (a as? Base)?.code ?? -1
+    let sub = a is Sub
+    let failed = (a as? Failed<Int>)?.value ?? -1
+    let named = (a as? any Named)?.name ?? "-"
+    let object = match a { case let o as AnyObject => "\(type(of: o))"
+        default => "-" }
+    let matched = match a { case let m as Missing => "missing"
+        case let s as Sub => "sub \(s.code)"
+        case let b as Base => "base \(b.code)"
+        case let c as any Coded => "coded \(c.code)"
+        case is any Error => "error"
+        default => "none" }
+    return "\(type(of: a)) | \(a) | \(a:?) | \(missing) \(base) \(sub) \(failed) | \(named) | \((a as? AnyObject) != none) \(a is AnyObject) \(object) | \(a is Plain) \(a is any Error) | \(matched)"
+}
+
+fn generic<T>(_ t: T) -> String =>
+    "\(type(of: t)) \(t is Missing) \((t as? Base) != none) \((t as? any Named)?.name ?? "-") \(t is AnyObject)"
+
+fn ofError(_ e: any Error) -> String {
+    let named = (e as? any Named)?.name ?? "-"
+    let matched = match e { case let c as any Coded => "coded \(c.code)"
+        case let n as any Named => "named \(n.name) \(type(of: n)) \(n)"
+        default => "none" }
+    let both = (e as? any Named & Coded)?.code ?? -1
+    let makes = (e as? any Maker<Int>)?.make() ?? -1
+    return "\(named) \(e is any Named) \(matched) \(both) \(makes)"
+}
+
+@main
+fn main() {
+    let errors: (any Error)[] = [Missing(path: "p"), Refused.Away, Base(1), Sub(2), Failed(value: 3), Failed(value: "t"), thrown({ throw Plain(n: 4) })]
+    for e in errors {
+        print(ofAny(e))
+        print(generic(e))
+        print(ofError(e))
+        let d: any Debug = e
+        print("\(d.debugDescription()) \(type(of: d)) \(d is Missing) \(d is any Named) \(d)")
+        let again = (e as any Any) as? any Error
+        print("\(again!)")
+        let held: (any Any)? = e
+        print((held as? Missing)?.path ?? "-")
+    }
+    let list: (any Any)[>..] = errors.map { $0 as any Any }
+    print(list.count { $0 is any Named })
+    let m = (Missing(path: "f") as any Error) as! any Named
+    print(m.name)
+    if case let o as AnyObject = Sub(9) as any Error { print("object \(type(of: o))") }
+    print(Reflect.describe(Missing(path: "r") as any Error as any Any))
+}
+//=== an-any-error-an-existential-holds-is-the-error-it-holds-optimised
+//@ run: run -O2
+//@ source: an-any-error-an-existential-holds-is-the-error-it-holds
+//=== an-any-error-is-narrowed-to-what-a-test-says-it-is
+// 'if e is Missing { e.path }', of an 'any Error' and of an optional one, and
+// 'move e' there; a clause and a cast to a protocol that is no Error.
+module Test
+protocol Named { var name: String { get } }
+struct Plain: Named { let n: Int
+    var name: String => "plain" }
+struct Missing: Error, Named { let path: String
+    var name: String => "missing \(path)" }
+protocol Titled { var title: String { get } }
+@immutable class Base: Error, Titled { let code: Int
+    var title: String => "titled \(code)"
+    init(_ code: Int) { self.code = code }
+    var kind: String => "base" }
+@immutable final class Sub: Base { init(sub: Int) { super.init(sub) }
+    override var kind: String => "sub" }
+fn fails(_ i: Int) throws {
+    if i == 0 { throw Missing(path: "p") }
+    if i == 1 { throw Base(1) }
+    throw Sub(sub: 2)
+}
+fn narrow(_ e: any Error) {
+    if e is Sub { print("narrowed \(e.code)") }
+    if e is Base { print("narrowed \(e.kind)") }
+    if e is Missing { print("narrowed \(e.path)") }
+    if e is any Named { print("narrowed \(e.name)") }
+    let o: (any Error)? = e
+    if o is Base { print("held \(o.kind)") }
+    if o is Missing { print("held \(o.path)") }
+}
+fn takes(_ m: Missing) => print("takes \(m.path)")
+fn given(_ e: consuming any Error) { if e is Missing { takes(move e) } }
+fn rethrown(_ i: Int) throws {
+    do { try fails(i) }
+    catch let m as Missing { print("here \(m.path)") }
+}
+fn typed(_ i: Int) throws(Base | Missing) {
+    if i == 0 { throw Missing(path: "u") }
+    throw Sub(sub: 4) as Base
+}
+@main
+fn main() {
+    for i in 0..<3 {
+        do { try fails(i) } catch { narrow(error) }
+        do { try rethrown(i) } catch let e as any Named { print("named \(e.name)") } catch is Base { print("a base") } catch { print("other") }
+        do { try typed(i) } catch let s as Sub { print("typed sub \(s.code)") } catch let b as Base { print("typed base \(b.code)") } catch let m as Missing { print("typed \(m.path)") }
+    }
+    given(Missing(path: "given"))
+    let errors: (any Error)[] = [Missing(path: "a"), Sub(sub: 3)]
+    print("\(errors)")
+    let anys: (any Any)[>..] = errors.map({ $0 as any Any })
+    print("\(anys)")
+    let maybe: (any Any)? = errors[0]
+    print("\((maybe as? Missing)?.path ?? "-") \(errors.compactMap({ $0 as? any Named }).map({ $0.name }))")
+    // Of the existential it was cast to, which holds the error itself.
+    let named = errors[0] as! any Named
+    print("\((named as? Missing)?.path ?? "-") \(named is Missing) \(named is Plain) \((named as? any Error) != none) \(type(of: named)) \(named)")
+    let wide: any Any = named
+    print("\((wide as? Missing)?.path ?? "-") \(wide is Missing) \((wide as? any Named)?.name ?? "-") \(type(of: wide))")
+    let sub = errors[1] as! any Titled
+    print("\((sub as? Base)?.kind ?? "-") \(sub is Sub) \((sub as? AnyObject) === (errors[1] as? Sub)) \(sub.title)")
+    print("\((errors[0] as! any Named).name) \((errors[1] as! Base).kind)")
+}
+//=== an-any-error-is-narrowed-to-what-a-test-says-it-is-optimised
+//@ run: run -O2
+//@ source: an-any-error-is-narrowed-to-what-a-test-says-it-is
+//=== an-error-thrown-as-a-composition-is-caught-by-its-own-type
+// What is thrown as an 'any Error & Named', or as a protocol that refines
+// Error, is the error it holds (#948); a value thrown as an 'any Named' is one.
+module Test
+
+protocol Named { var name: String { get } }
+protocol Coded: Error { var code: Int { get } }
+struct Missing: Error, Named { let path: String
+    var name: String => path }
+@immutable
+class Base: Coded, Named { let code: Int
+    init(_ code: Int) { self.code = code }
+    var name: String => "base"
+    deinit { print("base \(code) goes") } }
+@immutable
+final class Sub: Base { }
+struct Failed<T: Sendable>: Coded, Named { let value: T
+    var name: String => "failed"
+    var code: Int => 4 }
+struct Point: Named { let x: Int
+    var name: String => "point" }
+
+fn both(_ e: any Error & Named) throws { throw e }
+fn coded(_ e: any Coded) throws { throw e }
+fn typed(_ e: any Error & Named) throws(any Error & Named) { throw e }
+fn named(_ n: any Named) throws { throw n }
+
+fn caught(_ throwing: () throws -> Void) -> String {
+    do { try throwing() }
+    catch let m as Missing { return "Missing \(m.path)" }
+    catch let s as Sub { return "Sub \(s.code)" }
+    catch let b as Base { return "Base \(b.code)" }
+    catch is Failed<Int> { return "Failed<Int>" }
+    catch let n as any Named { return "named \(n.name) \(type(of: n))" }
+    catch { return "other" }
+    return "nothing"
+}
+
+@main
+fn main() {
+    print(caught({ try both(Missing(path: "m")) }))
+    print(caught({ try both(Base(1)) }))
+    print(caught({ try both(Sub(2)) }))
+    print(caught({ try both(Failed(value: 3)) }))
+    print(caught({ try both(Failed(value: "t")) }))
+    print(caught({ try coded(Sub(4)) }))
+    print(caught({ try typed(Missing(path: "typed")) }))
+    print(caught({ try named(Point(x: 1)) }))
+    do { try typed(Sub(5)) } catch let s as Sub { print("typed \(s.code)") } catch { print("missed") }
+    do { try typed(Missing(path: "n")) } catch { print("\(error.name) \(type(of: error))") }
+    let shared = Sub(6)
+    let e: any Error = shared as any Error & Named
+    print("\((e as? Base) === shared) \(type(of: e)) \(e is Missing)")
+    let error: any Error = Missing(path: "back")
+    let back = error as! any Error & Named
+    print(caught({ try both(back) }))
+}
+//=== an-error-thrown-as-a-composition-is-caught-by-its-own-type-optimised
+//@ run: run -O2
+//@ source: an-error-thrown-as-a-composition-is-caught-by-its-own-type
+//=== a-base-class-catches-what-derives-from-it
+// 'catch let b as Base', 'as? Base' and 'throws(Base)' take an instance of any
+// subclass, the object itself, and the order of the clauses decides between a
+// subclass's and its base's (#949).
+module Test
+
+@immutable
+class Base: Error { let code: Int
+    init(_ code: Int) { self.code = code }
+    var kind: String => "base"
+    deinit { print("\(kind) \(code) goes") } }
+@immutable
+class Middle: Base { override var kind: String => "middle" }
+@immutable
+final class Sub: Middle { override var kind: String => "sub" }
+@immutable
+final class Side: Base { override var kind: String => "side" }
+@immutable
+final class Alone: Error { let code: Int
+    init(_ code: Int) { self.code = code } }
+struct Missing: Error { let path: String }
+
+fn untyped(_ b: Base) throws { throw b }
+fn sub(_ n: Int) throws { throw Sub(n) }
+fn typed(_ n: Int) throws(Base) {
+    if n == 0 { throw Middle(n) }
+    throw Sub(n)
+}
+fn either(_ n: Int) throws(Base | Missing) {
+    if n == 0 { throw Missing(path: "p") }
+    if n == 1 { throw Side(n) as Base }
+    throw Base(n)
+}
+
+// A subclass's clause first, then its base's; and the other way round.
+fn derivedFirst(_ throwing: () throws -> Void) -> String {
+    do { try throwing() }
+    catch let s as Sub { return "Sub \(s.code)" }
+    catch let m as Middle { return "Middle \(m.code)" }
+    catch is Side { return "Side" }
+    catch let b as Base { return "Base \(b.code)" }
+    catch is Alone { return "Alone" }
+    catch { return "other" }
+    return "nothing"
+}
+fn baseFirst(_ throwing: () throws -> Void) -> String {
+    do { try throwing() }
+    catch let b as Base { return "Base \(b.kind)" }
+    catch let s as Sub { return "Sub \(s.code)" }
+    catch { return "other" }
+    return "nothing"
+}
+
+@main
+fn main() {
+    let objects: Base[] = [Base(1), Middle(2), Sub(3), Side(4)]
+    for b in objects {
+        print("\(derivedFirst({ try untyped(b) })) \(baseFirst({ try untyped(b) }))")
+        let e: any Error = b
+        print("\((e as? Base) === b) \(e is Base) \((e as? Middle) != none) \(e is Sub) \(e is Side) \(e is Alone) \((e as! Base).kind)")
+    }
+    print("\(derivedFirst({ try sub(5) })) \(baseFirst({ try sub(6) }))")
+    print("\(derivedFirst({ throw Alone(7) })) \(baseFirst({ throw Missing(path: "p") }))")
+
+    do { try typed(0) } catch let s as Sub { print("sub") } catch let m as Middle { print("middle \(m.code)") } catch { print("base") }
+    do { try typed(8) } catch let s as Sub { print("sub \(s.code)") } catch { print("base") }
+    do { try typed(9) } catch { print("\(type(of: error)) \(error.kind)") }
+    print(derivedFirst({ try typed(10) }))
+
+    // Known where it is thrown.
+    do { throw Sub(11) } catch let b as Base { print("caught \(b.kind)") } catch { print("missed") }
+    do { throw Sub(12) } catch is Base { print("caught") } catch { print("missed") }
+
+    // In a union.
+    for n in 0..<3 {
+        do { try either(n) }
+        catch let s as Side { print("side \(s.code)") }
+        catch let b as Base { print("base \(b.code)") }
+        catch let m as Missing { print("missing") }
+        do { try either(n) } catch { print("\(error is Side) \(error is Base) \(error is Missing)") }
+        print(derivedFirst({ try either(n) }))
+    }
+    do {
+        if objects.count == 4 { throw Sub(13) }
+        throw Side(14)
+    } catch let b as Base { print("one of two \(b.kind)") }
+
+    let own = Sub(15)
+    do { try untyped(own) } catch let b as Base { print(b === own) } catch { print("missed") }
+    let e: any Error = own
+    if e is Sub { print("narrowed \(e.code)") }
+    if e is Base { print("narrowed \(e.kind)") }
+}
+//=== a-base-class-catches-what-derives-from-it-optimised
+//@ run: run -O2
+//@ source: a-base-class-catches-what-derives-from-it
+//=== an-any-error-is-cast-in-code-compiled-once
+// The same where the type asked for, or the value's, is learnt as the program
+// runs: a call that opens a Type, and a function generic over a type that
+// grows at each call.
+module Test
+
+protocol Named { var name: String { get } }
+protocol Coded: Error { var code: Int { get } }
+struct Missing: Error, Named { let path: String
+    var name: String => "missing \(path)" }
+struct Plain: Named { let n: Int
+    var name: String => "plain \(n)" }
+struct Failed<T: Sendable>: Error, Coded { let value: T
+    var code: Int => 9 }
+@immutable class Base: Error, Named { let code: Int
+    init(_ code: Int) { self.code = code }
+    deinit { print("base \(code) goes") }
+    var name: String => "base \(code)" }
+@immutable final class Sub: Base {
+    init(sub: Int) { super.init(sub) }
+    override var name: String => "sub \(code)" }
+
+// What a value is told to be by code that learns T only as it runs.
+fn asked<T>(_ t: T.Type, _ a: any Any) -> String {
+    guard let v = a as? T else { return "no" }
+    let named = (v as? any Named)?.name ?? "-"
+    let missing = (v as? Missing)?.path ?? "-"
+    let base = (v as? Base)?.code ?? -1
+    return "\(type(of: v)) \(named) \(missing) \(base) \(v as? AnyObject != none) \(v is any Error) \(v is Sub) \(v as any Any)"
+}
+fn from<T>(_ t: T.Type, _ e: any Error) -> String {
+    if let v = e as? T { return "\(type(of: v)) \((v as? any Named)?.name ?? "-")" }
+    return "no"
+}
+fn matched<T>(_ t: T.Type, _ e: any Error) -> String {
+    match e { case let v as T => return "is \(type(of: v))"
+        default => return "not" }
+}
+// Generic over a type that grows at each call: compiled once.
+fn deep<T>(_ n: Int, _ v: T, _ e: any Error) -> String {
+    if n == 0 {
+        let held: any Any = e
+        do { throw e }
+        catch let b as Base { return "Base \(b.code) \(held is Base) \((held as? any Named)?.name ?? "-") \(type(of: held)) \(held)" }
+        catch let n as any Named { return "\(n.name) \(held is Missing) \((held as? any Named)?.name ?? "-") \(type(of: held)) \(held)" }
+        catch { return "other \((held as? any Coded)?.code ?? -1) \(type(of: held)) \(held)" }
+    }
+    return deep(n - 1, [v], e)
+}
+fn like<T>(_ n: Int, _ a: any Any, _ t: T) -> T? {
+    if n > 5 { _ = like(n - 5, a, [t]) }
+    return a as? T
+}
+
+@main
+fn main() {
+    let kinds: Type[] = [Missing.self, Base.self, Sub.self, Failed<Int>.self, (any Error).self, (any Named).self, (any Any).self, AnyObject.self, Int.self]
+    let errors: (any Error)[] = [Missing(path: "p"), Base(1), Sub(sub: 2), Failed(value: 3)]
+    for k in kinds {
+        for e in errors {
+            print("\(k): \(asked(k, e))")
+            print("    \(from(k, e)) \(matched(k, e))")
+        }
+    }
+    for e in errors { print(deep(2, 1, e)) }
+    let held: any Any = errors[2]
+    let kind: Base = Base(7)
+    print("\(like(8, held, kind)?.code ?? -1) \(like(8, held, Plain(n: 1) as any Named)?.name ?? "-") \(like(8, held, 1) == none)")
+    print("\(like(8, held, errors[0]).map({ "\($0)" }) ?? "-")")
+}
+//=== an-any-error-is-cast-in-code-compiled-once-optimised
+//@ run: run -O2
+//@ source: an-any-error-is-cast-in-code-compiled-once
+//=== a-value-of-an-opened-any-error-is-cast-to-the-type-it-holds
+// Of a program that puts no 'any Error' in an existential itself.
+module Test
+struct Missing: Error { let path: String }
+enum Refused: Error { Busy, Away }
+fn asked<T>(_ t: T.Type, _ a: any Any) -> String {
+    guard let v = a as? T else { return "no" }
+    return "\((v as? Missing)?.path ?? "-") \(v is Missing) \((v as? Refused) != none) \(v as? AnyObject == none)"
+}
+@main
+fn main() {
+    let kinds: Type[] = [(any Error).self, (any Any).self, Missing.self]
+    for k in kinds { print("\(asked(k, Missing(path: "q"))) | \(asked(k, Refused.Away))") }
+}
+//=== an-opened-existential-shares-the-any-error-it-was-given
+module Test
+struct Missing: Error { let path: String }
+fn asked<T>(_ t: T.Type, _ a: any Any) -> String {
+    guard let v = a as? T else { return "no" }
+    return (v as? Missing)?.path ?? "-"
+}
+fn of<T>(_ t: T.Type, _ e: any Error) -> String {
+    guard let v = e as? T else { return "no" }
+    return (v as? Missing)?.path ?? "-"
+}
+@main
+fn main() {
+    let kinds: Type[] = [(any Any).self, (any Error).self]
+    let e: any Error = Missing(path: "p")
+    for k in kinds { print("\(asked(k, Missing(path: "q"))) \(asked(k, e)) \(of(k, e))") }
+}
+//=== a-value-is-cast-to-an-existential-only-a-type-opened-names
+// No 'as? any Error' nor 'as? any Named' is written: '(any Error).self' says
+// one may be asked for.
+module Test
+protocol Named { }
+struct Missing: Error, Named { let n: Int }
+struct Failed<T: Sendable>: Error { let value: T }
+fn asked<T>(_ t: T.Type, _ a: any Any) -> String {
+    if let v = a as? T { return "\(type(of: v))" }
+    return "no"
+}
+fn of<T>(_ t: T.Type, _ e: any Error) -> Bool => (e as? T) != none
+@main
+fn main() {
+    let kinds: Type[] = [(any Error).self, (any Named).self, Int.self]
+    for k in kinds {
+        print("\(asked(k, Missing(n: 1))) \(asked(k, 1)) \(asked(k, Failed(value: 2)))")
+        print("\(of(k, Missing(n: 1))) \(of(k, Failed(value: 2)))")
+    }
+}
+//=== a-forced-cast-of-an-any-error-to-a-protocol-it-does-not-conform-to-traps
+//@ env: SABLE_CHECK_LEAKS=0
+module Test
+protocol Named { var name: String { get } }
+struct Missing: Error { }
+@main
+fn main() {
+    let e: any Error = Missing()
+    print((e as! any Named).name)
+}
+//=== a-forced-cast-of-an-any-error-an-any-any-holds-traps
+//@ env: SABLE_CHECK_LEAKS=0
+module Test
+struct Missing: Error { let path: String }
+protocol Named { }
+@main
+fn main() {
+    let e: any Error = Missing(path: "p")
+    let a: any Any = e
+    print((a as! Missing).path)
+    _ = a as! any Named
+}
+//=== a-catch-of-a-final-class-or-a-value-type-asks-one-question
+//@ run: dump sil
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=0
+//@ view: grep ^sil.*@Test.of|class_is:any.Error|metadata_is_subtype
+// The exact class of the error's box, and nothing of the type it derives
+// from: only an open class, and a final one that derives from another, ask
+// whether the error's type is a subtype (#949).
+module Test
+struct Missing: Error { let path: String }
+@immutable
+final class Gone: Error { let n: Int
+    init(_ n: Int) { self.n = n } }
+@immutable
+class Base: Error { }
+@immutable
+final class Sub: Base { }
+fn find(_ n: Int) throws {
+    if n == 1 { throw Missing(path: "p") }
+    if n == 2 { throw Gone(2) }
+    if n == 3 { throw Sub() }
+}
+fn ofStruct() { do { try find(1) } catch is Missing { print("missing") } catch { } }
+fn ofFinal() { do { try find(2) } catch is Gone { print("gone") } catch { } }
+fn ofBase() { do { try find(3) } catch is Base { print("base") } catch { } }
+fn ofSub() { do { try find(3) } catch is Sub { print("sub") } catch { } }
+@main
+fn main() {
+    ofStruct()
+    ofFinal()
+    ofBase()
+    ofSub()
+}

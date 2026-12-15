@@ -296,8 +296,9 @@ generic code is compiled for its types — and every `T.Type` lowers to the
 same pointer, so it converts to a `Type` as it is. `type(of: x)` reads a
 value's dynamic type: an object's own class from its header (its object
 metadata's `type`, the builtin `object_metadata`), what an existential's box
-holds (`sable_box_value_metadata`, which an `any Error`'s box answers too,
-its class having the error's type as its argument), and any other value's
+holds (`sable_box_dynamic_type`, which an `any Error`'s object answers too,
+its class having the error's type as its argument, and which looks in an
+`any Error` the box holds), and any other value's
 static type, a constant. A `Type` has its metadata's `kind`, `name`, `size`,
 `alignment`, `stride`, fields and type arguments, and its value witnesses
 applied to a value (`copy`, `move`, `assign`, `destroyCopy`), as code that
@@ -473,7 +474,27 @@ object's to its own class's or the nearest above's. Only a program with
 such a cast has an eraser for each of its error types; one it makes only as
 it runs, `Failed<T>` in code compiled once, goes to one eraser for them all,
 whose object's class is made at run time and asks the registry for the
-type's table of Error (#945).
+type's table of Error (#945). `throw e` of an `any Error & P` makes the
+object the same way, so the error is caught by its own type.
+
+The object is laid out as an existential's box is, with the error's type as
+its class's one argument, and is one where a box is asked (#948). `error as?
+any P` is the registry lookup above, on the object, and the existential
+shares it. An `any Error` in an existential, `let a: any Any = error`, is
+the object in a box of its own, and a cast of `a` asks the object: each cast
+function tests first for that box (SilGen.looksInErrors), in a program that
+puts an `any Error` in an existential anywhere, and in every unit of one
+built in units. `type(of: a)` and `a as? AnyObject` look in it in the
+runtime (`sable_box_dynamic_type`, `sable_box_held`), as
+`sable_existential_cast` does.
+
+`catch let e as T` and `error as? T` compare the object's class with that of
+T's errors, one comparison, where T is no class or is one that derives from
+no other and no other derives from. Where others derive from T, an object of
+any of them may be in the box made for its own class, so the object's class
+is asked for T (`metadata_is_subtype`, #949); and a T that derives from
+another may have been thrown as that one, so its object is asked where the
+comparison fails (SilGen.errorIs).
 
 **Generic code compiled once** (#297 stage 4). Every build specialises a
 generic function for each set of type arguments it is used with. Where a

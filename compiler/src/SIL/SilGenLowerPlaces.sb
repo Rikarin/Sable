@@ -1300,7 +1300,7 @@ extension FunctionLowering {
     /// The cast of an existential's box to a type, applied: the value as
     /// that type, or none (see SilGen.existentialCast).
     fn castBox(_ operand: BoundExpression, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
-        guard let cast = generator.existentialCast(target, at.syntax) else {
+        guard let cast = isAnyError(operand.type) ? generator.errorExistentialCast(target, at.syntax) : generator.existentialCast(target, at.syntax) else {
             return missing(at, "the cast from '\(operand.type.toDisplayString())' to '\(target.toDisplayString())'")
         }
 
@@ -1321,9 +1321,23 @@ extension FunctionLowering {
             return none
         }
 
-        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(StructExtractInst(existential, 0))]))
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [boxAsked(existential)]))
         end(existential)
         return result
+    }
+
+    /// The box a cast function is given of a borrowed existential, or of an
+    /// 'any Error', whose object is one (#948).
+    fn boxAsked(_ value: SilValue) -> SilValue =>
+        value.type == generator.anyErrorType() ? generator.errorAsBox(current!, value) : emit(StructExtractInst(value, 0))
+
+    /// Whether the 'any Error' given boxes one of the type, or an object of
+    /// a class derived from it: SilGen.errorIs, here.
+    fn errorIs(_ error: SilValue, _ wanted: SilType) -> SilValue {
+        var block = current!
+        let answer = generator.errorIs(function, &block, error, wanted)
+        current = block
+        return answer
     }
 
     /// An object, owned, asked by 'cast' whether its class conforms: put
@@ -1340,16 +1354,17 @@ extension FunctionLowering {
     /// castBox of a value already lowered, owned, which it ends: an object
     /// or an existential.
     fn castHeld(_ value: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
-        guard let cast = generator.existentialCast(target, at.syntax) else {
+        let isError = value.type == generator.anyErrorType()
+        guard let cast = isError ? generator.errorExistentialCast(target, at.syntax) : generator.existentialCast(target, at.syntax) else {
             destroy(value)
             return missing(at, "the cast to '\(target.toDisplayString())'")
         }
 
-        if SilType.isObjectReference(value.type) {
+        if !isError && SilType.isObjectReference(value.type) {
             return castObject(value, cast, at.syntax)
         }
 
-        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(StructExtractInst(value, 0))]))
+        let result = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [boxAsked(value)]))
         destroy(value)
         return result
     }
@@ -1449,6 +1464,14 @@ extension FunctionLowering {
     /// The value an owned existential holds, as the type it must be; a trap
     /// should it be another.
     fn unbox(_ existential: SilValue, _ target: TypeSymbol, _ at: BoundNode) -> SilValue? {
+        if existential.type == generator.anyErrorType(), let wanted = lowerType(target) {
+            let isOne = errorIs(existential, wanted)
+            _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isOne])), "a result that is not '\(target.toDisplayString())'"))
+            let error = generator.errorValue(current!, existential, wanted)
+            destroy(existential)
+            return error
+        }
+
         guard let made = generator.existentialCast(target, at.syntax), let result = made.type.result as? EnumType else {
             destroy(existential)
             return missing(at, "the result of '\(FunctionLowering.describe(at.syntax))' as '\(target.toDisplayString())'")
@@ -1529,11 +1552,8 @@ extension FunctionLowering {
             return missing(conversion, "the cast to '\(target.toDisplayString())'")
         }
 
-        let box = generator.errorBox(wanted)
-        let isOne = emit(BuiltinInst("class_is:\(box.name)", .bool, [error]))
-        let boxed = { () -> SilValue in
-            self.emit(LoadInst(self.emit(RefElementAddrInst(self.emit(UncheckedRefCastInst(error, box)), 0))))
-        }
+        let isOne = errorIs(error, wanted)
+        let boxed = { self.generator.errorValue(self.current!, error, wanted) }
 
         if !SilGen.givesOptional(conversion, sub(conversion.type)) {
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [isOne])), "cast to '\(target.toDisplayString())' failed"))
@@ -1704,15 +1724,16 @@ extension FunctionLowering {
         var metadata: SilValue
         if isExistential(conversion.operand.type) || isAnyError(conversion.operand.type) {
             let box = boxHolding(value)
-            metadata = emit(BuiltinInst("box_metadata", .metadata, [box]))
-            held = emit(BuiltinInst("box_project", SilGen.heldValue, [box, metadata]))
+            metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [box]))
+            held = emit(BuiltinInst("box_held", SilGen.heldValue, [box]))
         } else {
             guard let opaqueMetadata = metadataOf(sub(conversion.operand.type)), value.type is OpaqueType else {
                 end(value)
                 return missing(conversion, "the cast from '\(conversion.operand.type.toDisplayString())' to 'AnyObject'")
             }
 
-            metadata = opaqueMetadata
+            metadata = emit(BuiltinInst("opaque_type", .metadata, [value, opaqueMetadata]))
+            held = emit(BuiltinInst("opaque_held", SilGen.heldValue, [value, opaqueMetadata]))
         }
 
         let optional = SilGen.givesOptional(conversion, sub(conversion.type)) ? resultType as? EnumType : none

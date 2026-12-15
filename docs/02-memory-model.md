@@ -207,6 +207,11 @@ let owned = move buffer   // forces a move of a copyable type; 'buffer' is dead 
 Useful to suppress a retain when you know the source is dead, and to express
 transfer in APIs.
 
+Of an optional a test has narrowed (docs/03 §3.5), `move p` gives what it holds,
+and `p` is dead after it: the way to take a `@noncopy` value out of a local or
+a `consuming` parameter known to hold one. A parameter that is only lent, a
+field, and a variable a closure captures keep theirs, and say so.
+
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
 holds it: the field is dead until written again, and so is the whole local,

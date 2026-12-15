@@ -7,6 +7,8 @@ module Compiler.SIL
 // A pass that leaves SIL the verifier rejects is a compiler bug: the C#
 // throws a SilPassException, which here is an error type, thrown by
 // 'SilPassManager.run' (and 'verify'), which are 'throws(SilPassException)'.
+// Where nothing verifies (SilVerification.Never), such a bug is found by no
+// one here: the module goes on to the code generator as it is.
 // What the C# throws for an opt-level it does not know, an
 // ArgumentOutOfRangeException — a caller's mistake, not the SIL's — is a
 // 'fatalError' here.
@@ -39,8 +41,22 @@ public struct SilPassException: Error {
     }
 }
 
-/// Runs passes over a module, verifying after every one (docs/04 §2.1: "A
-/// SIL verifier runs after every pass in debug builds. Non-negotiable.").
+/// When the SIL verifier looks at a module (docs/05 §5.4, "When the SIL is
+/// verified"). It only reads the module: the code made is the same for any.
+public enum SilVerification {
+    /// Not at all: a plain optimised build, whose SIL is taken to be sound.
+    Never
+
+    /// As lowered, and once more after the last pass.
+    Ends
+
+    /// As lowered, and after every pass, so that a failure names the pass.
+    EachPass
+}
+
+/// Runs passes over a module, verifying as 'verification' says (docs/04
+/// §2.1: "A SIL verifier runs after every pass in debug builds.
+/// Non-negotiable.").
 public struct SilPassManager {
     /// The passes every build runs, in order, but a debug one: what keeps
     /// ARC's traffic down.
@@ -603,23 +619,34 @@ public struct SilPassManager {
         return reached
     }
 
-    /// Whether the verifier runs after every pass rather than once after
-    /// them all (docs/04 §2.1): in a debug build of the compiler, and with
-    /// 'SABLE_VERIFY_PASSES=1', which the test suites set for every
-    /// compilation they make, in process or not. Otherwise the passes'
-    /// result is verified once — after every pass, the verifier was two
-    /// thirds of the time an optimised standard library's passes took
-    /// (docs/05 §5.4) — and a failure names no pass: built again with the
-    /// variable set, it does.
-    public static var verifiesEachPass: Bool {
+    /// What 'SABLE_VERIFY_PASSES' asks for, whatever is built: '1', every
+    /// pass; 'once', as lowered and after the last pass, which the test
+    /// runner sets (tools/compiler-tests.py); none when it is not set, or
+    /// is empty. After every pass, the verifier was two thirds of the time
+    /// an optimised standard library's passes took (docs/05 §5.4).
+    public static var verificationAsked: SilVerification? {
         get {
-            #if DEBUG
-            return true
-            #else
             let value = Environment.variable("SABLE_VERIFY_PASSES")
-            return value == "1" || value == "true" || value == "yes"
-            #endif
+            if value == "1" || value == "true" || value == "yes" {
+                return .EachPass
+            }
+
+            return value == "once" ? .Ends : none
         }
+    }
+
+    /// When a module is verified: after every pass in a debug build of the
+    /// compiler; else as 'SABLE_VERIFY_PASSES' asks; else at the ends, but
+    /// for an 'optimised' program, which nobody asked to check (#923).
+    /// What the compiler interprets itself (a manifest, a build script,
+    /// source generators, the REPL) is unoptimised, whatever is built, and
+    /// always verified.
+    public static fn verification(optimised: Bool) -> SilVerification {
+        #if DEBUG
+        return .EachPass
+        #else
+        return SilPassManager.verificationAsked ?? (optimised ? .Never : .Ends)
+        #endif
     }
 
     /// Runs the passes over the module, in order.
@@ -633,8 +660,12 @@ public struct SilPassManager {
     /// 'jobs': how many threads a pass over each function on its own
     /// (SilFunctionPass) runs on, 0 for as many as there are workers; the
     /// result is the same for any number (docs/05 §5.4).
+    ///
+    /// 'verification': when the module is verified, as for an unoptimised
+    /// program when none is given. The module as lowered is the caller's to
+    /// verify, before it runs the passes.
     public static fn run(
-        _ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none, finished: ((String) -> ())? = none, jobs: Int = 1,
+        _ silModule: SilModule, _ passes: (any SilPass)[>..], _ afterEach: ((String, SilModule) -> ())? = none, finished: ((String) -> ())? = none, jobs: Int = 1, verification: SilVerification? = none,
     ) throws(SilPassException) {
         // A build without dynamic exclusivity checks loses them before the
         // passes, which then see the code as it runs.
@@ -643,7 +674,7 @@ public struct SilPassManager {
             finished?("drop checks")
         }
 
-        let each = SilPassManager.verifiesEachPass
+        let verifying = verification ?? SilPassManager.verification(optimised: false)
         for pass in passes {
             if let each = pass as? any SilFunctionPass {
                 SilPassManager.runFunctions(each, silModule, jobs: jobs)
@@ -656,12 +687,12 @@ public struct SilPassManager {
                 after(pass.name, silModule)
             }
 
-            if each {
+            if verifying == .EachPass {
                 try SilPassManager.verify(silModule, "the '\(pass.name)' pass", finished, jobs: jobs)
             }
         }
 
-        if !each {
+        if verifying == .Ends {
             try SilPassManager.verify(silModule, "the passes (SABLE_VERIFY_PASSES=1 names the one)", finished, jobs: jobs)
         }
     }

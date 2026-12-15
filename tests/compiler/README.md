@@ -148,7 +148,11 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 
 The command runs with `NO_COLOR=1` and the environment the runner was
-given (`sable run` and `build` find clang on `PATH`, as they do for a user).
+given (`sable run` and `build` find clang on `PATH`, as they do for a user),
+and `SABLE_VERIFY_PASSES=once` unless that sets it: the SIL of what a case
+builds is verified at every level, where a user's optimised build is not
+(docs/05 §5.4, "When the SIL is verified"). `env: SABLE_VERIFY_PASSES=` takes
+it away, and `=1` verifies after every pass.
 
 `sable test` runs tests at once and says each as it ends, so a case whose
 output keeps more than one `test ... ok` line sets `env: SABLE_TEST_STABLE=1`

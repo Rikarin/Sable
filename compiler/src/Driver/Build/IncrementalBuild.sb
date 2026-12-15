@@ -158,6 +158,17 @@ struct BuildSettings {
     /// Whether the program is optimised, whatever a library's own unit is.
     var optimisedProgram: Bool => optimisedProgramGiven ?? optimise
 
+    /// When the SIL of a unit is verified: never in an optimised build
+    /// nobody asked to check; a library's unit, as the program's that links
+    /// it is (docs/05 §5.4, "When the SIL is verified").
+    var verification: SilVerification => SilPassManager.verification(optimised: optimisedProgram)
+
+    /// Whether a build that would not be verified is asked to be
+    /// (SABLE_VERIFY_PASSES). The code is the same, but what an unverified
+    /// build left in a cache was never checked: this build is kept apart
+    /// from it, so that all it links was.
+    var verificationAsked: Bool => optimisedProgram && SilPassManager.verificationAsked != none
+
     /// The opt-level whose SIL passes run.
     var silLevel: String => !optimise ? "0" : native.optimise ? native.optLevel : "2"
 
@@ -209,6 +220,10 @@ struct BuildSettings {
             ]
             if plugin {
                 options.append("plugin=True")
+            }
+
+            if verificationAsked {
+                options.append("verified=True")
             }
 
             return options
@@ -652,7 +667,7 @@ struct IncrementalBuild {
         _ = IncrementalBuild.toolchain
         BuildTimings.end(timings, "toolchain", started)
 
-        let settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimise))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))"
+        let settingsKey = "\(IncrementalBuild.cacheVersion)|\(IncrementalBuild.toolchain)|\(settings.profile)|opt=\(IncrementalBuild.capital(settings.optimise))|debug=\(settings.debugDirectory ?? "")|exclusivity=\(IncrementalBuild.capital(settings.exclusivity))|overflow=\(IncrementalBuild.capital(settings.overflowChecks))|whole=\(IncrementalBuild.capital(settings.whole))|deny-reflection=\(IncrementalBuild.capital(settings.denyReflection))|arc=\(IncrementalBuild.capital(settings.arcChecks))|sil=\(settings.silLevel)|debug-assertions=\(IncrementalBuild.capital(settings.debugAssertions))|native=\(settings.native.key)|library=\(IncrementalBuild.libraryName(settings.library))|plugin=\(IncrementalBuild.capital(settings.plugin))|hot=\(IncrementalBuild.capital(settings.hotManifest != none))|patch=\(IncrementalBuild.capital(settings.hotPatch))\(settings.verificationAsked ? "|verified" : "")"
 
         // ---- Read and hash every file ---------------------------------------
         started = BuildTimings.start(timings)
@@ -2196,8 +2211,9 @@ struct IncrementalBuild {
         return asked
     }
 
-    /// Lowers one unit of 'compilation' — the trees it owns — verifies it,
-    /// runs the SIL passes the settings ask for, and writes it as LLVM IR.
+    /// Lowers one unit of 'compilation' — the trees it owns — verifies it
+    /// where the settings say ('verification'), runs the SIL passes they ask
+    /// for, and writes it as LLVM IR.
     /// 'library': a library's unit, whose debug information is relative to
     /// no program's directory. 'written': for the unit that sets up the
     /// globals, the program's sources, which give the files parsed from
@@ -2257,14 +2273,19 @@ struct IncrementalBuild {
         }
 
         let jobs = GlobalOptions.current.jobs ?? 0
-        let problems = timings == none ? SilVerifier.verify(silModule, jobs: jobs) : timings!.measure("verify", { SilVerifier.verify(silModule, jobs: jobs) })
-        if !problems.isEmpty {
-            var errors: String[>..] = []
-            for problem in problems {
-                errors.append("internal error: SIL verification failed: \(problem)")
-            }
+        let verification = settings.verification
+        if verification != .Never {
+            started = BuildTimings.start(timings)
+            let problems = SilVerifier.verify(silModule, jobs: jobs)
+            BuildTimings.end(timings, "verify", started)
+            if !problems.isEmpty {
+                var errors: String[>..] = []
+                for problem in problems {
+                    errors.append("internal error: SIL verification failed: \(problem)")
+                }
 
-            return LoweredUnit(none, "", errors)
+                return LoweredUnit(none, "", errors)
+            }
         }
 
         // The opt-level's SIL passes run on the unit as on a whole program
@@ -2273,7 +2294,7 @@ struct IncrementalBuild {
         if settings.debugDirectory == none || settings.silLevel != "0" {
             started = BuildTimings.start(timings)
             do {
-                try SilPassManager.run(silModule, SilPassManager.forLevel(settings.silLevel, none), finished: BuildTimings.lap(timings, "pass: "), jobs: jobs)
+                try SilPassManager.run(silModule, SilPassManager.forLevel(settings.silLevel, none), finished: BuildTimings.lap(timings, "pass: "), jobs: jobs, verification: verification)
             } catch {
                 return LoweredUnit(none, "", ["internal error: \(error)"])
             }

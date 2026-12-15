@@ -75,11 +75,12 @@ struct Pipeline {
     }
 
     /// The program lowered to SIL at 'optLevel': the standard library lowered only
-    /// where the program reaches it, verified, its unreachable functions
-    /// gone, then the passes of its opt-level. The first file is where the entry
-    /// point is looked for. With 'eachPass', the module after lowering and
-    /// after each pass; else after the last, unless not 'printing'. The
-    /// module too, when it compiled. The errors go to standard error.
+    /// where the program reaches it, verified but for an optimised build
+    /// (SilPassManager.verification), its unreachable functions gone, then
+    /// the passes of its opt-level. The first file is where the entry point
+    /// is looked for. With 'eachPass', the module after lowering and after
+    /// each pass; else after the last, unless not 'printing'. The module
+    /// too, when it compiled. The errors go to standard error.
     ///
     /// 'debug': for a build with debug information (the C#'s
     /// 'debugDirectory'), which at -O0 runs no pass: every local stays in
@@ -144,7 +145,8 @@ struct Pipeline {
     /// 'compile' once, its errors kept rather than written: the module, or
     /// none if it failed; the warnings about the program's own files; and
     /// the errors, each formatted (Pipeline.Compile's result), for the
-    /// caller to write after the warnings.
+    /// caller to write after the warnings. 'verifying': its SIL is verified
+    /// at any level, as a check of the compiler needs.
     static fn compileCollected(
         _ given: SourceFile[>..],
         optLevel: String = "0",
@@ -154,10 +156,11 @@ struct Pipeline {
         checkArc: Bool = false,
         denyReflection: Bool = false,
         library: Bool = false,
+        verifying: Bool = false,
         timings: BuildTimings? = none
     ) -> (SilModule?, String[>..], String[>..]) {
         let errors = PipelineErrors(true, collecting: true)
-        let result = Pipeline.compileOnce(given, false, optLevel, false, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, true, none, false, errors, timings: timings)
+        let result = Pipeline.compileOnce(given, false, optLevel, false, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, true, none, false, errors, timings: timings, verifying: verifying)
         return (result.2 ? none : result.1, result.3, errors.lines)
     }
 
@@ -188,6 +191,7 @@ struct Pipeline {
         _ collected: PipelineErrors? = none,
         timings: BuildTimings? = none,
         eachPassTo: ((String) -> Void)? = none,
+        verifying: Bool = false,
         madeAgain: Bool = false
     ) -> (String, SilModule?, Bool, String[>..]) {
         // A compile to be made again is made after the first has returned,
@@ -199,7 +203,7 @@ struct Pipeline {
         var warned = warning
         var again = madeAgain
         while true {
-            let (result, next) = Pipeline.attempt(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, warned, collected, timings: timings, eachPassTo: eachPassTo, madeAgain: again)
+            let (result, next) = Pipeline.attempt(given, eachPass, optLevel, printing, debug, checkExclusivity, checkOverflow, checkArc, denyReflection, library, paragraphs, profile, warned, collected, timings: timings, eachPassTo: eachPassTo, verifying: verifying, madeAgain: again)
             guard let made = next else {
                 return result
             }
@@ -243,6 +247,7 @@ struct Pipeline {
         _ collected: PipelineErrors?,
         timings: BuildTimings?,
         eachPassTo: ((String) -> Void)?,
+        verifying: Bool,
         madeAgain: Bool
     ) -> ((String, SilModule?, Bool, String[>..]), MakeAgain?) {
         // 'warning': none, the warnings are not wanted; true, they are
@@ -301,15 +306,19 @@ struct Pipeline {
             return ((unfinished(), none, true, warnings), none)
         }
 
-        started = BuildTimings.start(timings)
-        let problems = SilVerifier.verify(silModule)
-        BuildTimings.end(timings, "verify", started)
-        if !problems.isEmpty {
-            for problem in problems {
-                errors.internalError("internal error: SIL verification failed: \(problem)")
-            }
+        // SIL that is to be read is verified whatever the level.
+        let verification = SilPassManager.verification(optimised: optLevel != "0" && !printing && !verifying)
+        if verification != .Never {
+            started = BuildTimings.start(timings)
+            let problems = SilVerifier.verify(silModule)
+            BuildTimings.end(timings, "verify", started)
+            if !problems.isEmpty {
+                for problem in problems {
+                    errors.internalError("internal error: SIL verification failed: \(problem)")
+                }
 
-            return ((unfinished(), none, true, warnings), none)
+                return ((unfinished(), none, true, warnings), none)
+            }
         }
 
         if silModule.entryPoint == none && !library {
@@ -371,7 +380,7 @@ struct Pipeline {
             try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel, profile), writesPasses ? { passName, passed in
                 written("// after \(passName)\n")
                 written(SilPrinter.print(passed))
-            } : none, finished: BuildTimings.lap(timings, "pass: "), jobs: GlobalOptions.current.jobs ?? 0)
+            } : none, finished: BuildTimings.lap(timings, "pass: "), jobs: GlobalOptions.current.jobs ?? 0, verification: verification)
         } catch {
             errors.internalError("internal error: \(error)")
             return ((output.build(), none, true, warnings), none)

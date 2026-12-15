@@ -2419,7 +2419,9 @@ carries the dev and release entries prebuilt (`sable cache warm --into`),
 so a user's first build does not pay it — and every later build links the
 entry. To keep it down, a release build of the compiler verifies SIL once
 after the passes rather than after each (docs/04 §2.1): verifying after
-every pass was 2.4 s of the 3.6 s the standard library's passes took.
+every pass was 2.4 s of the 3.6 s the standard library's passes took. (An
+optimised program's is not verified at all since #923: "When the SIL is
+verified", below.)
 
 *Why a cold unspecialised `-O0` build was 1 s slower than specialised.*
 Not stage 6 (run-time class metadata): stage 7 (#297, a library's generic
@@ -3017,6 +3019,53 @@ into their bodies; what it takes from the cache today is that the library
 checks cleanly (§5.4, "The build cache").
 
 ---
+
+### When the SIL is verified
+
+The SIL verifier (docs/04 §2.1) looks for the compiler's own mistakes, not
+the program's. Since #923 an optimised build does not run it unless asked:
+
+| What is built | Verified |
+|---|---|
+| an unoptimised build (`sable build`, `-O0`, `-g`, hot reload and its patches), and the units of the libraries it links, which are compiled optimised | as lowered and after the last pass |
+| an optimised one (`--release`, a file at `-O1` and above, which is its default, `sable bench`), its libraries' units included | not at all |
+| `sable test` and `sable fuzz`, at any level | as lowered and after the last pass |
+| SIL that is to be read (`--emit sil`, `sable dump sil`), at any level | as lowered and after the last pass |
+| what the compiler interprets itself: a manifest, a build script, source generators, the REPL | as lowered, whatever the build's profile; the REPL's after its passes too |
+| anything, by a debug build of the compiler | as lowered and after every pass |
+
+`SABLE_VERIFY_PASSES` asks for more, of any build: `once` verifies as
+lowered and after the last pass, `1` as lowered and after every pass, so
+that a failure names the pass. `sable build --timings` says what it took
+(`verify`, and `pass: verify`).
+
+**For a bug report.** A verifier's failure is an internal error that stops
+the build. An optimised build that skips the verifier goes on with the same
+bad SIL, and what would have been that message may be clang rejecting the
+IR, or a program that leaks, crashes or answers wrongly. So when an
+optimised program misbehaves and its dev build does not, or the compiler or
+clang fails on it, build it again with the variable set and report what it
+says:
+
+```bash
+SABLE_VERIFY_PASSES=1 sable build --release
+```
+
+Nothing has to be cleaned first. The verifier only reads the SIL, so the
+code is the same with it and without; but an object in a cache says nothing
+of how it was made, so an optimised build asked to verify has `verified` in
+the keys of its units, its libraries' and its executable, finds only what
+was verified, and compiles the rest again.
+
+CI asks for `once` where a plain optimised build would go unchecked:
+`tools/compiler-tests.py` sets it for every command of `tests/compiler`
+(unless the variable is set already; a case that wants a user's build
+writes `env: SABLE_VERIFY_PASSES=`, and those of `tests/compiler/sil` ask
+for every pass), as do the builds of the compiler itself
+(`.github/actions/build-port`, `bootstrap.py stages`). The library's tests
+are `sable test`'s, and the fuzz targets of the compiler are built
+unoptimised, as debug builds of it. What `sable cache warm` puts in a
+release's package is a user's: the release profile's units unverified.
 
 ## 5.5 The registry
 

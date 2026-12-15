@@ -313,7 +313,7 @@ resize(width: 800, height: 600)    // both legal
 ```sable
 fn connect(host: String, port: Int = 443, timeout: Duration = .seconds(30)) { }
 fn sum(of values: Int...) -> Int { }
-fn tryParse(_ s: String, out value: Int) -> Bool { }   // 'out' = must assign
+fn tryParse(_ s: String, value: out Int) -> Bool { }   // 'out' = must assign
 fn scale(v: inout Vec3, by f: F32) { v.x *= f; v.y *= f; v.z *= f }
 ```
 
@@ -326,13 +326,15 @@ memberwise initialiser.
 
 ### Ownership modifiers
 
-An ownership modifier may be written before the parameter name or after the
-colon. The second form is preferred once a parameter has an external label,
-because `fn read(into buf: inout U8[])` reads better than
-`fn read(inout into buf: U8[])`.
+An ownership modifier — `inout`, `out`, `consuming` or `in` — is written after
+the colon, before the type, and nowhere else: only a label and the name come
+before the colon, `fn read(into buf: inout U8[])`. A modifier before them,
+`fn read(inout into buf: U8[])`, is an error, with the fix that moves it
+(S1018). `in name:` is no modifier but the label `in`: `fn build(in r: Region)`
+is called `build(in: arena)`.
 
 ```sable
-fn store(consuming h: FileHandle)   // takes ownership
+fn store(h: consuming FileHandle)   // takes ownership
 fn edit(v: inout Vec3)              // exclusive mutable access
 fn area(_ r: Rect&) -> F64          // shared: the caller's Rect, read in place
 fn pick(_ a: Node&, _ b: Node&) -> Node&   // root inferred as {a, b}

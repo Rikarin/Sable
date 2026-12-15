@@ -15,8 +15,8 @@ enum MemberContext {
     Enum
 }
 
-/// 'ref' or 'borrowing' skipped before a parameter or a type, and where it
-/// was with the whitespace after it.
+/// 'ref' or 'borrowing' skipped before a parameter or a type, or a modifier
+/// before a parameter's name, and where it was with the whitespace after it.
 struct RemovedWord {
     let kind: SableKind
     let span: TextSpan
@@ -1062,19 +1062,19 @@ extension Parser {
 
         // 'ref a: Node' and 'borrowing h: FileHandle' are not Sable: the words
         // are skipped, the first named by the error, all deleted by its fix.
-        var modifierItems: GreenNode[>..] = []
+        // Nor is 'inout v: Vec3': a modifier goes after the colon, where its
+        // fix moves it.
+        var early: RemovedWord[>..] = []
         var removed: RemovedWord[>..] = []
         while true {
             if Parser.isRemovedParameterModifier(currentKind) {
                 removed.append(removedKeyword())
             } else if Parser.isParameterModifier(currentKind) && !isInLabel() {
-                modifierItems.append(eatToken())
+                early.append(removedKeyword())
             } else {
                 break
             }
         }
-
-        let modifiers = GreenNode.list(modifierItems)
 
         // 'from source: T' has an external label; it may be a keyword.
         var label: GreenNode? = none
@@ -1090,7 +1090,7 @@ extension Parser {
             removed.append(removedKeyword())
         }
 
-        let typeModifier = Parser.isParameterModifier(currentKind) ? eatToken() : none
+        let writtenModifier = Parser.isParameterModifier(currentKind) ? eatToken() : none
         let typeStart = currentSpan.start
         var type: GreenNode
         if at(.AtToken) {
@@ -1098,6 +1098,12 @@ extension Parser {
             type = AttributedTypeSyntax.make(attributes: typeAttributes, type: parseType())
         } else {
             type = parseType()
+        }
+
+        var typeModifier = writtenModifier
+        if !early.isEmpty {
+            let name = label == none ? identifier.text : "\(label!.text) \(identifier.text)"
+            typeModifier = moveModifierToType(early, writtenModifier, name, colon.isMissing ? none : type, typeStart)
         }
 
         if !misplaced.isEmpty {
@@ -1137,7 +1143,7 @@ extension Parser {
             defaultValue = EqualsValueClauseSyntax.make(equalsToken: equals, value: parseExpression())
         }
 
-        return ParameterSyntax.make(attributes: attributes, modifiers: modifiers, label: label, identifier: identifier, colonToken: colon, typeModifierToken: typeModifier, type: type, ellipsisToken: ellipsis, defaultValue: defaultValue)
+        return ParameterSyntax.make(attributes: attributes, label: label, identifier: identifier, colonToken: colon, modifierToken: typeModifier, type: type, ellipsisToken: ellipsis, defaultValue: defaultValue)
     }
 
     /// A node's text without its outer trivia.
@@ -1146,11 +1152,67 @@ extension Parser {
         return Lexer.slice(full, node.leadingWidth, full.utf8Count - node.trailingWidth)
     }
 
-    /// Whether a parameter starts 'in name:', where 'in' is the label.
-    fn isInLabel() -> Bool {
-        return at(.InKeyword) && peekKind(1) == .IdentifierToken && peekKind(2) == .ColonToken
+    /// Reports the modifiers skipped before a parameter's name, 'inout v:
+    /// Vec3', with the fix that writes the one meant after the colon, and
+    /// gives the modifier the parameter is read with: the one written after
+    /// the colon if there is one, else the first before the name, missing.
+    /// 'name' is the parameter's label and name; 'type' none where there is
+    /// no colon to move the word after. Two that differ have no fix, as
+    /// which was meant is not known.
+    fn moveModifierToType(_ early: RemovedWord[>..], _ written: GreenNode?, _ name: String, _ type: GreenNode?, _ typeStart: Int) -> GreenNode {
+        let first = Parser.modifierText(early[0].kind)
+        var other: String? = none
+        var changes: TextChange[>..] = []
+        for word in early {
+            changes.append(TextChange(word.span, ""))
+            let text = Parser.modifierText(word.kind)
+            if text != first && other == none {
+                other = text
+            }
+        }
+
+        if let after = written, after.text != first && other == none {
+            other = after.text
+        }
+
+        var message = "'\(first)' is written after a parameter's colon, before its type"
+        var title: String? = none
+        if let another = other {
+            message += ", and a parameter takes one modifier: '\(first)' or '\(another)'"
+        } else if let meant = type {
+            let moved = "\(name): \(first) \(Parser.textOf(meant))"
+            message += ": '\(moved)'"
+            title = "Write '\(moved)'"
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierBeforeParameterName, TextSpan(start: early[0].span.start, length: first.utf8Count), message)
+        if let fix = title {
+            if written == none {
+                changes.append(TextChange(TextSpan(start: typeStart, length: 0), "\(first) "))
+            }
+
+            diagnostic.fixes = [DiagnosticFix(fix, changes)]
+        }
+
+        diagnostics.add(diagnostic)
+        return written ?? Tokens.missing(early[0].kind)
     }
 
+    static fn modifierText(_ kind: SableKind) -> String {
+        return match kind {
+            case .InoutKeyword     => "inout"
+            case .OutKeyword       => "out"
+            case .ConsumingKeyword => "consuming"
+            default                => "in"
+        }
+    }
+
+    /// Whether a parameter starts 'in name:', where 'in' is the label.
+    fn isInLabel() -> Bool {
+        return at(.InKeyword) && (peekKind(1) == .IdentifierToken || SyntaxFacts.isSoftKeyword(peekKind(1))) && peekKind(2) == .ColonToken
+    }
+
+    /// What a parameter's type may have before it, 'v: inout Vec3'.
     static fn isParameterModifier(_ kind: SableKind) -> Bool {
         return kind == .InoutKeyword || kind == .OutKeyword || kind == .ConsumingKeyword || kind == .InKeyword
     }
@@ -1161,7 +1223,7 @@ extension Parser {
         return kind == .RefKeyword || kind == .BorrowingKeyword
     }
 
-    /// Skips 'ref' or 'borrowing', and says where it was with the whitespace
+    /// Skips 'ref', 'borrowing' or a misplaced modifier, and says where it was with the whitespace
     /// after it, which the fix deletes with it.
     fn removedKeyword() -> RemovedWord {
         let kind = currentKind

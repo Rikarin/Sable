@@ -217,9 +217,9 @@ copies.
 ### `consuming`, `inout` and `T&` parameters
 
 ```sable
-fn consume(consuming h: FileHandle)   // callee takes ownership, caller's binding dies
+fn consume(h: consuming FileHandle)   // callee takes ownership, caller's binding dies
 fn peek(_ m: Matrix&)                 // the caller's storage, shared, for the call
-fn mutate(inout v: Vec3)              // exclusive mutable access for the call
+fn mutate(v: inout Vec3)              // exclusive mutable access for the call
 ```
 
 Sable has one reference type, `T&`, and a parameter that refers to its

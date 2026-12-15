@@ -3,9 +3,8 @@ module Compiler.SIL
 // src/Sable.SIL/TypeLayout.cs.
 //
 // The C# keeps each aggregate's layout in a ConditionalWeakTable, by the
-// type object; with no weak table (docs/selfhost.md, gap 4) nor hashing by
-// identity (gap 3), the layouts are kept by the type's serial, for as long
-// as the compiler runs, under a Mutex, as any thread may ask. Worked out
+// type object; with no weak table (docs/selfhost.md, gap 4), the layout is
+// kept on the type, under a Mutex, as any thread may ask. Worked out
 // each time it is asked for, a nested type's layout costs time exponential
 // in its depth. The pointer width is a [ThreadStatic] in the C#, each
 // thread's own: a ThreadLocal here, read only once some thread has asked
@@ -354,43 +353,31 @@ public struct TypeLayout {
 
     /// A struct's layout: its parts, a live byte first for one with a deinit.
     public static fn of(_ type: StructType) -> Aggregate {
-        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
+        if let known = TypeLayout.keeping.withLock({ _ in type.layoutKept }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(TypeLayout.structParts(type), type.isPacked, type.alignment)
-        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
+        TypeLayout.keeping.withLock({ _ in type.layoutKept = laidOut })
+        return laidOut
     }
 
     public static fn of(_ type: TupleType) -> Aggregate {
-        if let known = TypeLayout.aggregates.withLock({ $0[type.serial] }) {
+        if let known = TypeLayout.keeping.withLock({ _ in type.layoutKept }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(type.elements, false, 0)
-        return TypeLayout.kept(TypeLayout.aggregates, type.serial, laidOut)
+        TypeLayout.keeping.withLock({ _ in type.layoutKept = laidOut })
+        return laidOut
     }
 
-    /// The layouts of structs and tuples, and of objects, by their types'
-    /// serials: any thread lowering or emitting asks (the C#'s
+    /// Held while a layout kept on its type ('layoutKept', 'writtenKept') is
+    /// read or set: any thread lowering or emitting asks (the C#'s
     /// ConditionalWeakTable). Laid out outside the lock, as a part's layout
-    /// is asked for on the way; of two threads that lay one out at once,
-    /// the first kept is what both give.
-    static let aggregates: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
-    static let objects: Mutex<Dictionary<Int, Aggregate>> = Mutex([:])
-
-    /// The layout kept for the serial: this one, unless another thread kept
-    /// one first.
-    static fn kept(_ table: Mutex<Dictionary<Int, Aggregate>>, _ serial: Int, _ laidOut: Aggregate) -> Aggregate {
-        return table.withLock({ layouts in
-            if let known = layouts[serial] {
-                return known
-            }
-
-            layouts[serial] = laidOut
-            return laidOut
-        })
-    }
+    /// is asked for on the way; two threads that lay one out at once keep
+    /// the same.
+    public static let keeping: Mutex<Bool> = Mutex(true)
 
     /// The parts of an object as laid out: the header — its type, its count, its flags — then its fields.
     public static fn objectParts(_ type: ClassType) -> SilType[>..] {
@@ -404,12 +391,13 @@ public struct TypeLayout {
 
     /// An object's layout: the header, then the fields (whose offsets are from index 3 on).
     public static fn object(_ type: ClassType) -> Aggregate {
-        if let known = TypeLayout.objects.withLock({ $0[type.serial] }) {
+        if let known = TypeLayout.keeping.withLock({ _ in type.layoutKept }) {
             return known
         }
 
         let laidOut = TypeLayout.layOut(TypeLayout.objectParts(type), false, 0)
-        return TypeLayout.kept(TypeLayout.objects, type.serial, laidOut)
+        TypeLayout.keeping.withLock({ _ in type.layoutKept = laidOut })
+        return laidOut
     }
 
     /// Where a field of an object is, from its start, the header's bytes among them.
@@ -598,5 +586,28 @@ public struct TypeLayout {
         let align = (area.unit).max(other: TypeLayout.tagBytes(type))
         let end = area.count == 0 ? TypeLayout.tagBytes(type) : TypeLayout.areaOffset(type) + area.count * area.unit
         return (end + align - 1) / align * align
+    }
+}
+
+/// How an aggregate is laid out: its LLVM type ('llvm'); for each part, its
+/// index in the LLVM type ('slots') and its offset in bytes ('offsets'); its
+/// size, a multiple of its alignment; its alignment; and whether it is
+/// written as a packed LLVM struct, padding and all ('explicit'). The code
+/// generator's (LlvmEmitterLayout.sb), here as it is kept on the type.
+public struct AggregateLayout {
+    public let llvm: String
+    public let slots: Int[>..]
+    public let offsets: Int[>..]
+    public let size: Int
+    public let align: Int
+    public let explicit: Bool
+
+    public init(_ llvm: String, _ slots: Int[>..], _ offsets: Int[>..], _ size: Int, _ align: Int, _ explicit: Bool) {
+        self.llvm = llvm
+        self.slots = slots
+        self.offsets = offsets
+        self.size = size
+        self.align = align
+        self.explicit = explicit
     }
 }

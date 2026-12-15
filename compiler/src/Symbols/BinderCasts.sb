@@ -18,9 +18,11 @@ extension Binder {
 
     fn bindCast(_ syntax: CastExpressionSyntax) -> BoundExpression {
         let node = syntax.node
-        guard let target = bindCastTarget(syntax.type, syntax.expression) else {
+        guard let named = bindCastTarget(syntax.type, syntax.expression) else {
             return BoundError(node, [bindExpression(syntax.expression)])
         }
+
+        let target = valueType(named, syntax.type)
 
         // A plain 'as' says what type a value is to have, so the operand is
         // bound expecting it: 'none as Int?' is that type's none, and
@@ -523,6 +525,29 @@ extension Binder {
         }
 
         return sub(compilation.typeBinder.bindType(syntax, containingSymbol, scope))
+    }
+
+    /// The type of the value a cast or a pattern's 'let x as T' gives. A
+    /// protocol says what a value conforms to and is no value's type, so
+    /// 'Named' is S3066 and read as the 'any Named' meant (#984); 'is Named'
+    /// gives no value, and asks whether one conforms. 'AnyObject' is a type
+    /// as it is.
+    fn valueType(_ named: TypeSymbol, _ syntax: TypeSyntax) -> TypeSymbol {
+        let optional = named as? OptionalTypeSymbol
+        let constraint = optional?.underlyingType ?? named
+        guard constraint.typeKind == .Protocol, !ClassBound.isAnyObjectProtocol(constraint) else {
+            return named
+        }
+
+        let existential = ExistentialTypeSymbol(constraint)
+        let meant = optional == none ? existential as TypeSymbol : OptionalTypeSymbol(existential)
+        let refused = SableDiagnostic.error(
+            .ERR_InvalidCast,
+            syntax.node.span,
+            "'\(constraint.toDisplayString())' says what a value conforms to, and is not a type a value has: write '\(meant.toDisplayString())'"
+        )
+        diagnosticBag.add(optional == none ? QuickFixes.withFix(refused, "Add 'any'", [TextChange(TextSpan(start: syntax.node.span.start, length: 0), "any ")]) : refused)
+        return meant
     }
 
     // -----------------------------------------------------------------------

@@ -1982,6 +1982,10 @@ for the cases that conform, and `u as? (Dog | Int)` for a narrower union.
 After `x is AnyObject` an `x` whose type is no class is an `AnyObject`, the object
 it holds; one whose type is a class keeps it.
 
+A cast, and a pattern's `let x as T`, gives a value of the type named, so a
+protocol is written as its existential there: `x as? any Drawable`, not `x as?
+Drawable` (S3066). `is Drawable` gives no value, and asks whether one conforms.
+
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.
 

@@ -54,6 +54,7 @@ public struct ConformanceChecker {
     static let inferring: ThreadLocal<Inferring[>..]> = ThreadLocal { [] }
 
     public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ core: CoreTypes) {
+        let inheritsItself = ConformanceChecker.checkInheritsItself(type, diagnostics)
         if type.typeKind == .Protocol {
             return
         }
@@ -175,13 +176,8 @@ public struct ConformanceChecker {
             )
         }
 
-        if ConformanceChecker.inheritsItself(type) {
-            ConformanceChecker.report(
-                diagnostics,
-                .ERR_CircularInheritance,
-                type,
-                "'\(name)' inherits from itself"
-            )
+        // What it would override is not known.
+        if inheritsItself {
             return
         }
 
@@ -819,12 +815,6 @@ public struct ConformanceChecker {
     /// Failing that the declaration's own default applies, and failing that
     /// the conformance is not met.
     ///
-    /// A type that inherits from itself (S3026), directly or through
-    /// others, is still asked: the binder resolves associated types in
-    /// programs with errors. Each type in the chain is asked once, so a
-    /// cycle ends where it comes back round instead of overflowing the
-    /// stack.
-    ///
     /// Not in the C#, which keeps the answers for the binder's member
     /// lookups alone (Compilation.resolveAssociated): asked from anywhere
     /// but inside an inference, which may stop short where a cycle comes
@@ -839,8 +829,7 @@ public struct ConformanceChecker {
         }
 
         let version = NamedTypeSymbol.declarationVersion
-        var asked = Set<Symbol>()
-        let bound = ConformanceChecker.resolveAssociated(conformer, associated, &asked)
+        let bound = ConformanceChecker.workOutAssociated(conformer, associated)
         if keep {
             conformer.knowAssociated(associated, bound, version)
         }
@@ -848,7 +837,7 @@ public struct ConformanceChecker {
         return bound
     }
 
-    static fn resolveAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol, _ asked: inout Set<Symbol>) -> TypeSymbol? {
+    static fn workOutAssociated(_ conformer: NamedTypeSymbol, _ associated: TypeParameterSymbol) -> TypeSymbol? {
         for member in conformer.members(named: associated.name) {
             if let aliasSymbol = member as? AliasSymbol {
                 return aliasSymbol.aliasedType
@@ -864,11 +853,7 @@ public struct ConformanceChecker {
                 continue
             }
 
-            if asked.isEmpty {
-                asked.insert(conformer.originalDefinition)
-            }
-
-            if asked.insert(baseClass.originalDefinition), let inherited = ConformanceChecker.resolveAssociated(baseClass, associated, &asked) {
+            if let inherited = ConformanceChecker.workOutAssociated(baseClass, associated) {
                 return inherited
             }
         }
@@ -1761,38 +1746,21 @@ public struct ConformanceChecker {
         return found
     }
 
-    static fn inheritsItself(_ type: NamedTypeSymbol) -> Bool {
-        var seen: NamedTypeSymbol[>..] = []
-        var queue: NamedTypeSymbol[>..] = []
-
-        for baseType in type.baseTypes {
-            if let named = baseType as? NamedTypeSymbol {
-                queue.append(named)
-            }
+    /// A type whose base types lead back to it, through any constructions
+    /// of it and of others, is an error at each type on the way round,
+    /// which is written out where it is more than 'class A: A'.
+    static fn checkInheritsItself(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) -> Bool {
+        guard let way = type.wayRoundBaseTypes() else {
+            return false
         }
 
-        var next = 0
-        while next < queue.count {
-            let current = queue[next]
-            next += 1
-            if current.originalDefinition === type.originalDefinition {
-                return true
-            }
-
-            if seen.contains(where: { $0.equals(current) }) {
-                continue
-            }
-
-            seen.append(current)
-
-            for baseType in current.baseTypes {
-                if let named = baseType as? NamedTypeSymbol {
-                    queue.append(named)
-                }
-            }
+        var said = "'\(ConformanceChecker.written(type))' inherits from itself"
+        if way.count > 2 || way[0].isConstructed {
+            said += ": \(way.map({ $0.toDisplayString() }).joined(separator: " → "))"
         }
 
-        return false
+        ConformanceChecker.report(diagnostics, .ERR_CircularInheritance, type, said)
+        return true
     }
 
     static fn describe(_ function: FunctionSymbol) -> String {

@@ -550,10 +550,15 @@ extension Binder {
     }
 
     fn bindMatch(_ syntax: MatchExpressionSyntax, _ expectedType: TypeSymbol?, dropsValue: Bool = false) -> BoundExpression {
-        let subject = bindExpression(syntax.expression)
+        var asked: PatternSyntax[>..] = []
+        for arm in syntax.arms {
+            asked.append(contentsOf: MatchArmSyntax.cast(arm)?.patterns.toArray() ?? MatchCaseBlockSyntax.cast(arm)?.patterns.toArray() ?? [])
+        }
+
+        let subject = asAskedBy(asked, bindExpression(syntax.expression))
         var arms: BoundMatchArm[>..] = []
 
-        var resultType = expectedType
+        var given = GivenValues(expectedType)
         var sawValue = false
 
         // What the arms so far have left of the subject: a bare binding binds
@@ -581,15 +586,15 @@ extension Binder {
                 } else if let expression = ExpressionSyntax.cast(arm.body), dropsValue {
                     body = dropped(expression, bindDropped(expression))
                 } else if let expression = ExpressionSyntax.cast(arm.body) {
-                    var value = bindExpression(expression, expectedType: resultType)
+                    var value = bindGivenValue(expression, &given)
 
                     // An arm that never comes back, 'throw e' or 'fatal("…")',
                     // gives no value, so it says nothing of the match's type.
                     if value.type.equals(core.never) {
                         body = value
                     } else {
-                        let wanted = resultType ?? value.type
-                        resultType = wanted
+                        let wanted = given.type ?? value.type
+                        given.type = wanted
                         sawValue = true
 
                         if !value.type.equals(wanted) {
@@ -599,7 +604,7 @@ extension Binder {
                                 value = convert(value, wanted, expression.node)
                             } else {
                                 error(.ERR_MatchArmTypesDiffer, expression.node.span, "this arm gives '\(value.type.toDisplayString())' but earlier arms gave '\(wanted.toDisplayString())'")
-                                resultType = ErrorTypeSymbol.instance
+                                given.type = ErrorTypeSymbol.instance
                             }
                         }
 
@@ -652,7 +657,7 @@ extension Binder {
 
         var type: TypeSymbol = core.void
         if sawValue {
-            type = resultType ?? core.void
+            type = given.type ?? core.void
         } else if leaves {
             type = core.never
         }
@@ -676,7 +681,7 @@ extension Binder {
         }
 
         checkExhaustive(bound)
-        return bound
+        return sawValue ? finishGiven(bound, given) : bound
     }
 
     /// One of an arm's patterns. A bare 'let v', after arms that took some

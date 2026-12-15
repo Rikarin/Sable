@@ -690,45 +690,6 @@ extension Binder {
         return BoundConversion(expression.syntax, canonical, expression, .Identity)
     }
 
-    /// An optional binding a test narrowed to what it holds, read as the
-    /// optional it is declared, where an optional is asked for: inside
-    /// 'if p != none', 'p == none', 'p ?? 0' and 'if let v = p' still ask of
-    /// the optional. Narrowing adds what can be done with a binding, never
-    /// takes it away.
-    fn asDeclaredOptional(_ expression: BoundExpression) -> BoundExpression {
-        if !Binder.isNarrowedOptional(expression) {
-            return expression
-        }
-
-        if let local = expression as? BoundLocalAccess {
-            let declared = BoundLocalAccess(local.syntax, local.local)
-            record(local.syntax, declared)
-            return declared
-        }
-
-        if let parameter = expression as? BoundParameterAccess {
-            let declared = BoundParameterAccess(parameter.syntax, parameter.parameter)
-            record(parameter.syntax, declared)
-            return declared
-        }
-
-        return expression
-    }
-
-    /// Whether the expression reads an optional binding a test narrowed to
-    /// what it holds, which 'asDeclaredOptional' reads as the optional.
-    static fn isNarrowedOptional(_ expression: BoundExpression) -> Bool {
-        if let local = expression as? BoundLocalAccess {
-            return local.isNarrowed && !(local.type is OptionalTypeSymbol) && local.local.type is OptionalTypeSymbol
-        }
-
-        if let parameter = expression as? BoundParameterAccess {
-            return parameter.isNarrowed && !(parameter.type is OptionalTypeSymbol) && parameter.parameter.type is OptionalTypeSymbol
-        }
-
-        return false
-    }
-
     // -----------------------------------------------------------------------
     // Narrowing
     // -----------------------------------------------------------------------
@@ -880,7 +841,7 @@ extension Binder {
             whenTrue = bindExpression(syntax.whenTrue, expectedType: expectedType)
             var falseExpected = expectedType
             if falseExpected == none {
-                falseExpected = Binder.mayBeNone(syntax.whenFalse) ? Binder.optional(whenTrue.type) : whenTrue.type
+                falseExpected = Binder.mayBeNone(syntax.whenFalse) ? Binder.optional(whenTrue.type) : optionalAskedBy(syntax.whenFalse, [whenTrue], whenTrue.type) ?? whenTrue.type
             }
 
             whenFalse = bindExpression(syntax.whenFalse, expectedType: falseExpected)
@@ -1545,16 +1506,18 @@ extension Binder {
         // (SYNTAX.md §13: compound assignment derives from the binary one).
         let symbol = symbolOverride ?? (isCompound ? String(operatorToken.text.dropLast(1)) : operatorToken.text)
 
+        // 'p == none', 'p === none' and 'p ?? 0' ask of the optional 'p' is,
+        // narrowed or not.
+        let comparesNone = Binder.isEquality(kind) || kind == .ReferenceEqual || kind == .ReferenceNotEqual
+        if kind == .Coalesce || comparesNone && Binder.isNone(right) {
+            left = asDeclaredOptional(left)
+        } else if comparesNone && Binder.isNone(left) {
+            right = asDeclaredOptional(right)
+        }
+
         // After 'where T == Int' a T is an Int, operators and all.
         left = asCanonical(left)
         right = asCanonical(right)
-
-        // 'p == none' and 'p ?? 0' ask of the optional 'p' is, narrowed or not.
-        if kind == .Coalesce || Binder.isEquality(kind) && Binder.isNone(right) {
-            left = asDeclaredOptional(left)
-        } else if Binder.isEquality(kind) && Binder.isNone(left) {
-            right = asDeclaredOptional(right)
-        }
 
         if kind == .Coalesce {
             guard let optional = left.type as? OptionalTypeSymbol else {
@@ -1657,7 +1620,6 @@ extension Binder {
         // 'x == none' of an 'x' that cannot be none (#793): it would always
         // be false, so it is no comparison, and it says so rather than
         // naming the none's type, which nothing gave.
-        let comparesNone = Binder.isEquality(kind) || kind == .ReferenceEqual || kind == .ReferenceNotEqual
         if comparesNone && Binder.isNone(left) != Binder.isNone(right) {
             let value = Binder.isNone(left) ? right : left
             if !(value.type is OptionalTypeSymbol) && !value.type.isError {
@@ -1674,9 +1636,9 @@ extension Binder {
         // 'parent === none': the none is the other side's optional.
         if kind == .ReferenceEqual || kind == .ReferenceNotEqual {
             if Binder.isNone(right) && left.type is OptionalTypeSymbol {
-                right = convert(right, left.type, right.syntax)
+                right = convert(asNoneOf(right, left.type), left.type, right.syntax)
             } else if Binder.isNone(left) && right.type is OptionalTypeSymbol {
-                left = convert(left, right.type, left.syntax)
+                left = convert(asNoneOf(left, right.type), right.type, left.syntax)
             }
         }
 

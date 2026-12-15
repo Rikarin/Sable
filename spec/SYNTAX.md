@@ -953,9 +953,25 @@ Outside `@flags` no two cases share a value (S3142).
   value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
   (a piece may be a number), throwing `ParseError` for anything else.
 
+### Enum or union
+
 `enum` is a distinct declaration from `union` deliberately: an enum is a named
 integer, a union is a tagged sum. Conflating them (as Rust and Swift do) makes
-the C ABI story and the "just give me a bitfield" story both worse.
+the C ABI story and the "just give me a bitfield" story both worse. So:
+
+- **`enum`** where the cases are names and nothing more: a level, a mode, a
+  wire's code. Its cases have an order and integers, are listed and parsed
+  by name, may be a set (`@flags`), and have C's layout where the integer's
+  type is given. From another module a `match` on it needs no `default`.
+- **`union`** where a case carries values, if only one does, or where the
+  type is what an enum cannot be: generic, sized by its variant
+  (`union Node..`), `@noncopy` or `@inline_layout`.
+
+A union none of whose cases carries a value is reported by the lint
+`union_without_payload` (S3341). Changing one to an enum changes the text
+of a value by itself, `"\(direction)"`, from `Direction.East` to `East`; it
+drops `@frozen`, which an enum does not take; and a pattern or a case written
+with empty parentheses, `.East()`, is `.East`.
 
 ---
 

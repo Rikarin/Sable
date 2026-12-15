@@ -3425,7 +3425,8 @@ loaded in any test.
   reports private properties, constants and variables never read, and
   `unused_internal` (S3315) declarations not public that no file of their
   module uses, and the cases of an enum or a union not public that nothing
-  makes. Deprecated use, unknown and misplaced
+  makes. `union_without_payload` (S3341, #954) reports a union none of whose
+  cases carries a value, which is an enum. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

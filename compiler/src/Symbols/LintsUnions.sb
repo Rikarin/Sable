@@ -1,0 +1,299 @@
+module Compiler.Symbols
+
+// The 'union_without_payload' lint (#954): a union that is an enum.
+
+import Compiler.Syntax
+import Sable.Syntax
+
+/// 'union_without_payload': a union none of whose cases carries a value,
+/// which an enum says better: its cases are named integers, so it is
+/// ordered, listed and read back by what '@derive' writes, and
+/// '\(direction)' is the case's name.
+///
+/// Not reported is a union an enum cannot stand in for: a generic one, one
+/// sized by its variant ('Node..'), one with a 'where' clause, '@noncopy'
+/// or '@inline_layout'; one of no cases; nor one a program wrote. A
+/// '@frozen' one is: an enum needs no promise that its cases are all.
+///
+/// The fix changes the keyword, and is offered only where the program then
+/// means the same. The two differ in the text of a value by itself, which
+/// is 'Direction.North' of a union and 'North' of an enum. So it is offered
+/// for a union that is not public, whose every use is in the files of the
+/// run, where its text is its own ('format') or nothing makes one
+/// (UnionText), and whose attributes and protocols are none that see what
+/// kind of type it is.
+final class UnionWithoutPayloadLint: Lint {
+    init() { }
+
+    public override var name: String => "union_without_payload"
+    public override var code: ErrorCode => .LNT_UnionWithoutPayload
+    public override var defaultLevel: LintLevel => .Warn
+    public override var description: String => "a union none of whose cases carries a value, which 'enum' is for"
+
+    public override fn check(_ context: LintContext) {
+        if Compilation.isGenerated(context.tree) || UnusedDeclarations.isGenerated(context.tree) {
+            return
+        }
+
+        for node in context.tree.root.descendantNodes() {
+            guard let declaration = UnionDeclarationSyntax.cast(node), UnionWithoutPayloadLint.isEnum(declaration) else {
+                continue
+            }
+
+            guard let type = context.compilation.getDeclaredSymbol(node) as? NamedTypeSymbol else {
+                continue
+            }
+
+            var attributes: String[>..] = []
+            for attribute in declaration.attributes {
+                attributes.append(Compilation.attributeName(attribute))
+            }
+
+            let frozen = attributes.contains("frozen")
+            let message = "no case of the union '\(type.name)' carries a value, which is what a union is for; declare it with 'enum'\(frozen ? ", and without '@frozen', which an enum does not need" : "")"
+            let at = UnusedDeclarations.nameOf(node, type)
+            if !frozen && !UnionWithoutPayloadLint.hasParentheses(declaration) && UnionWithoutPayloadLint.meansTheSame(context, type, attributes) {
+                context.report(at, message, LintContext.fix("Declare '\(type.name)' with 'enum'", [TextChange(declaration.keyword.span, "enum")]))
+            } else {
+                context.report(at, message)
+            }
+        }
+    }
+
+    /// Whether a union has cases, none with a payload, and nothing in its
+    /// declaration an enum's cannot have.
+    static fn isEnum(_ declaration: UnionDeclarationSyntax) -> Bool {
+        if declaration.variableSizeToken != none || declaration.typeParameters != none || declaration.whereClause != none {
+            return false
+        }
+
+        for attribute in declaration.attributes {
+            let name = Compilation.attributeName(attribute)
+            if name == "noncopy" || name == "inline_layout" {
+                return false
+            }
+        }
+
+        var cases = 0
+        for member in declaration.members {
+            if let unionCase = UnionCaseDeclarationSyntax.cast(member) {
+                if let payload = unionCase.payload, payload.fields.count > 0 {
+                    return false
+                }
+
+                cases += 1
+            }
+        }
+
+        return cases > 0
+    }
+
+    /// Whether a case is written 'North()', which an enum's is not.
+    static fn hasParentheses(_ declaration: UnionDeclarationSyntax) -> Bool {
+        return declaration.members.contains(where: { UnionCaseDeclarationSyntax.cast($0)?.payload != none })
+    }
+
+    /// Whether the program means the same with the union an enum.
+    static fn meansTheSame(_ context: LintContext, _ type: NamedTypeSymbol, _ attributes: String[>..]) -> Bool {
+        let access = type.declaredAccessibility
+        if access != .Private && access != .Internal {
+            return false
+        }
+
+        // Another attribute may ask what kind of type it is: reflection, or
+        // a generator.
+        for name in attributes {
+            if name != "derive" && name != "allow" && name != "warn" && name != "deny" && name != "deprecated" {
+                return false
+            }
+        }
+
+        // Another protocol's members may write the value, as Error's do.
+        var ownText = false
+        for conformed in Conversions.supertypes(type) {
+            let name = conformed.name
+            if name == "Formattable" {
+                ownText = true
+            } else if name != "Equatable" && name != "Hashable" && name != "Comparable" && name != "Debug" && name != "Sendable" && name != "Copy" {
+                return false
+            }
+        }
+
+        // Nor may code an '#if' leaves out be looked into.
+        let uses = context.nameUses
+        if uses.inactive.contains(type.name) {
+            return false
+        }
+
+        // A test's arguments are written in its name.
+        for place in uses.places[type.name] ?? [] {
+            if UnionWithoutPayloadLint.inAttributedSignature(place.token) {
+                return false
+            }
+        }
+
+        let text = UnionText(type, ownText: ownText)
+        let moduleName = context.tree.moduleName ?? ""
+        for tree in context.compilation.syntaxTrees {
+            let header = tree.header
+            if (header.moduleName ?? "") != moduleName && !header.imports.contains(moduleName) {
+                continue
+            }
+
+            if text.isWritten(in: context.compilation.getSemanticModel(tree), tree) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Whether a name is in the parameters, or the attributes, of a
+    /// function that has any.
+    static fn inAttributedSignature(_ token: SyntaxToken) -> Bool {
+        var at = token.parent
+        while let node = at {
+            if AttributeSyntax.cast(node) != none {
+                return true
+            }
+
+            if BlockSyntax.cast(node) != none {
+                return false
+            }
+
+            if let function = FunctionDeclarationSyntax.cast(node) {
+                return !function.attributes.isEmpty
+            }
+
+            at = node.parent
+        }
+
+        return false
+    }
+}
+
+/// Whether a program may write a value of a union as text, or writes what
+/// only a union allows.
+///
+/// A string's hole of the union, or of a type that names it, writes it; so
+/// may a generic function or type given it ('print', 'Set'), and anything
+/// given it as an 'any'. Those are not looked into: each counts. An array,
+/// a tuple and a struct that hold one write it alike either way.
+struct UnionText {
+    let type: NamedTypeSymbol
+
+    /// Whether the union writes its own text: it is then the same, and only
+    /// the forms an enum has not are looked for.
+    let ownText: Bool
+
+    init(_ type: NamedTypeSymbol, ownText: Bool) {
+        self.type = type
+        self.ownText = ownText
+    }
+
+    fn isWritten(in model: SemanticModel, _ tree: SourceFile) -> Bool {
+        for root in model.getBoundRoots() {
+            if found(root.node) {
+                return true
+            }
+        }
+
+        // A parameter's default value is of no body.
+        for node in tree.root.descendantNodes() {
+            if let parameter = ParameterSyntax.cast(node), let value = parameter.defaultValue, let bound = model.getBoundNode(value.value.node), found(bound) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn found(_ node: BoundNode) -> Bool {
+        if isUnionsAlone(node) || !ownText && mayWrite(node) {
+            return true
+        }
+
+        for child in node.children {
+            if found(child) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// '.North()', which an enum's case is not written as.
+    fn isUnionsAlone(_ node: BoundNode) -> Bool {
+        if let pattern = node as? BoundUnionCasePattern, isCase(pattern.unionCase), let written = UnionCasePatternSyntax.cast(pattern.syntax) {
+            return written.argumentList != none
+        }
+
+        if let made = node as? BoundUnionCaseConstruction, isCase(made.unionCase) {
+            return InvocationExpressionSyntax.cast(made.syntax) != none
+        }
+
+        return false
+    }
+
+    fn isCase(_ unionCase: UnionCaseSymbol) -> Bool => unionCase.containingSymbol === type
+
+    fn mayWrite(_ node: BoundNode) -> Bool {
+        if let string = node as? BoundInterpolatedString {
+            return string.parts.contains(where: { names($0.type) })
+        }
+
+        if let hole = node as? BoundInterpolationHole {
+            return names(hole.value.type)
+        }
+
+        if let call = node as? BoundCall {
+            return names(call.substitution)
+        }
+
+        if let reference = node as? BoundFunctionReference {
+            return names(reference.substitution)
+        }
+
+        if let field = node as? BoundFieldAccess {
+            return names(field.substitution)
+        }
+
+        if let element = node as? BoundIndexAccess {
+            return names(element.substitution)
+        }
+
+        if let conversion = node as? BoundConversion {
+            return conversion.conversionKind == .Existential && names(conversion.operand.type)
+        }
+
+        return false
+    }
+
+    fn names(_ substitution: TypeSubstitution) -> Bool {
+        for parameter in substitution.parameters {
+            if let given = substitution.lookup(parameter), names(given) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a type is the union or has it in it: by its name, so that
+    /// one of another type that is named alike counts too.
+    fn names(_ other: TypeSymbol) -> Bool {
+        let shown = other.toDisplayString()
+        var word = ""
+        for c in shown {
+            if c.isLetter || c.isDigit || c == '_' {
+                word += .fromChar(character: c)
+            } else if word == type.name {
+                return true
+            } else {
+                word = ""
+            }
+        }
+
+        return word == type.name
+    }
+}

@@ -503,46 +503,6 @@ int64_t sable_string_compare(const SableString *a, const SableString *b) {
     return a->length < b->length ? -1 : a->length > b->length ? 1 : 0;
 }
 
-// ---- Searching (sable_string_split's)
-//
-// Where the needle first occurs in the haystack, or null. Each block of
-// sixteen candidate starts is tested at once on the needle's first and last
-// bytes, which rarely both match by chance; only a candidate that passes is
-// compared whole (Muła's "generic SIMD" search).
-static const char *find_bytes(const char *haystack, int64_t length, const char *needle, int64_t size) {
-    if (size > length) {
-        return NULL;
-    }
-
-    if (size == 1) {
-        return memchr(haystack, needle[0], (size_t)length);
-    }
-
-    int64_t i = 0;
-    sable_bytes16 first = (sable_bytes16){ 0 } + (uint8_t)needle[0];
-    sable_bytes16 last = (sable_bytes16){ 0 } + (uint8_t)needle[size - 1];
-    for (; i + size - 1 + 16 <= length; i += 16) {
-        sable_mask16 both = (sable_mask16)((load16(haystack + i) == first) & (load16(haystack + i + size - 1) == last));
-        // Only the candidates, by their bits: in text where the needle's
-        // first and last bytes often stand that far apart, most blocks
-        // have one or two.
-        for (uint64_t bits = mask16_bits(both); bits != 0; bits &= bits - 1) {
-            int k = __builtin_ctzll(bits) / MASK16_LANE_BITS;
-            if (memcmp(haystack + i + k + 1, needle + 1, (size_t)(size - 2)) == 0) {
-                return haystack + i + k;
-            }
-        }
-    }
-
-    for (; i + size <= length; i++) {
-        if (haystack[i] == needle[0] && memcmp(haystack + i, needle, (size_t)size) == 0) {
-            return haystack + i;
-        }
-    }
-
-    return NULL;
-}
-
 SableString *sable_string_concat(const SableString *a, const SableString *b) {
     SableString *s = new_string(a->length + b->length, a->count + b->count);
     copy_bytes_to(s->bytes, a->bytes, a->length);

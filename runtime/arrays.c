@@ -1665,80 +1665,35 @@ static inline const char *next_byte(const char *at, const char *end, char byte) 
     return NULL;
 }
 
+// The runs of the text between each of an ASCII separator, a byte that never
+// occurs inside another scalar's encoding: the parts are found with memchr,
+// counted first so that the array is made once at its size, and an ASCII
+// string's parts need no scalars counted. Another separator is searched for
+// in Sable (String+Runs.sb's pieces).
+//
+// Kept in C (#871): in Sable the same two passes took a tenth more
+// instructions on a line of four fields and seven in a hundred more on a long
+// text, as each part is stored with the array asked whether it is shared and
+// has room, and is made by a call that this has inlined.
 SableArray *sable_string_split(const SableString *s, int32_t separator) {
-    // An ASCII separator is a byte that never occurs inside another scalar's
-    // encoding: the parts are found with memchr, counted first so that the
-    // array is made once at its size, and an ASCII string's parts need no
-    // scalars counted.
-    if (separator < 0x80) {
-        int64_t n = 1;
-        for (const char *at = s->bytes, *end = s->bytes + s->length;
-             (at = next_byte(at, end, (char)separator)) != NULL; at++) {
-            n++;
-        }
-
-        SableArray *parts = sable_alloc(&string_array_metadata, (int64_t)sizeof(SableArray));
-        parts->elements = buffer_alloc(n * (int64_t)sizeof(SableString *));
-        parts->capacity = n;
-        bool ascii = s->count == s->length;
-        const char *start = s->bytes, *end = s->bytes + s->length;
-        for (int64_t i = 0; i < n; i++) {
-            const char *stop = i + 1 < n ? next_byte(start, end, (char)separator) : end;
-            int64_t length = stop - start;
-            ((SableString **)parts->elements)[i] = ascii ? make_counted(start, length, length) : make_string(start, length);
-            parts->count = i + 1;
-            start = stop + 1;
-        }
-
-        return parts;
+    int64_t n = 1;
+    for (const char *at = s->bytes, *end = s->bytes + s->length;
+         (at = next_byte(at, end, (char)separator)) != NULL; at++) {
+        n++;
     }
 
-    // Another is its encoding, found byte for byte as a whole scalar only.
-    char needle[4];
-    int size = separator <= 0x10FFFF ? encode(separator, needle) : 0;
-    SableArray *parts = NULL;
+    SableArray *parts = sable_alloc(&string_array_metadata, (int64_t)sizeof(SableArray));
+    parts->elements = buffer_alloc(n * (int64_t)sizeof(SableString *));
+    parts->capacity = n;
+    bool ascii = s->count == s->length;
     const char *start = s->bytes, *end = s->bytes + s->length;
-    for (;;) {
-        const char *stop = size == 0 ? NULL : find_bytes(start, end - start, needle, size);
-        SableString *part = make_string(start, (stop == NULL ? end : stop) - start);
-        *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
-        if (stop == NULL) {
-            return parts;
-        }
-
-        start = stop + size;
-    }
-}
-
-// ---- Joining (Sable.Text's floor) ------------------------------------
-
-// The parts with the separator between them, in one string made at its size:
-// what Sable.Text's joined and TextBuilder build on, linear in the result.
-SableString *sable_string_join(const SableArray *parts, const SableString *separator) {
-    int64_t n = parts == NULL ? 0 : parts->count;
-    SableString *const *pieces = n == 0 ? NULL : (SableString *const *)parts->elements;
-    int64_t length = 0, count = 0;
     for (int64_t i = 0; i < n; i++) {
-        length += pieces[i]->length;
-        count += pieces[i]->count;
+        const char *stop = i + 1 < n ? next_byte(start, end, (char)separator) : end;
+        int64_t length = stop - start;
+        ((SableString **)parts->elements)[i] = ascii ? make_counted(start, length, length) : make_string(start, length);
+        parts->count = i + 1;
+        start = stop + 1;
     }
 
-    if (n > 1) {
-        length += (n - 1) * separator->length;
-        count += (n - 1) * separator->count;
-    }
-
-    SableString *s = new_string(length, count);
-    char *end = s->bytes;
-    for (int64_t i = 0; i < n; i++) {
-        if (i > 0) {
-            memcpy(end, separator->bytes, (size_t)separator->length);
-            end += separator->length;
-        }
-
-        memcpy(end, pieces[i]->bytes, (size_t)pieces[i]->length);
-        end += pieces[i]->length;
-    }
-
-    return s;
+    return parts;
 }

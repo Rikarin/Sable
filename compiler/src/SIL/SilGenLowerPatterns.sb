@@ -377,6 +377,23 @@ extension FunctionLowering {
                 return
             }
 
+            // 'let o as AnyObject' on an existential or 'any Error': what its
+            // box holds, if that is an object (#941).
+            if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) && (value.type == generator.anyErrorType() || generator.isExistentialLayout(value.type)) {
+                let box = boxHolding(value)
+                let metadata = emit(BuiltinInst("box_metadata", .metadata, [box]))
+                let target = function.addBlock()
+                jump(CondBranchInst(isObjectType(metadata), target, [], failed, []))
+                current = target
+                if let local = test.local {
+                    let held = emit(BuiltinInst("box_project", SilGen.heldValue, [box, metadata]))
+                    bindLocal(local, emit(BuiltinInst("opaque_copy_as", .object, [held])), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
             // ... and on 'any Error': the object, if it boxes one.
             if value.type == generator.anyErrorType(), let tested = lowerType(test.testedType) {
                 let box = generator.errorBox(tested)
@@ -407,15 +424,22 @@ extension FunctionLowering {
                 return
             }
 
-            // ... and on 'any P': the value, if the existential's box holds one.
-            if generator.isExistentialLayout(value.type) {
-                let target = castTarget(test.testedType)
+            // ... and on 'any P': the value, if the existential's box holds
+            // one; and 'let n as any Named' on an object, put in a box for it,
+            // unless its type says it conforms (#941).
+            let target = castTarget(test.testedType)
+            let input = sub(test.inputType)
+            let boxed = ClassBound.isClass(input) && !(input is TypeParameterSymbol) && SilType.isObjectReference(value.type) && isExistential(target)
+                && !isSettledHere(input, target)
+            if boxed || generator.isExistentialLayout(value.type) {
                 guard let found = generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
                     fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
                     return
                 }
 
-                let cast = emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [emit(StructExtractInst(value, 0))]))
+                let cast = boxed
+                    ? castObject(emit(CopyValueInst(value)), found)
+                    : emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [emit(StructExtractInst(value, 0))]))
                 let someIndex = result.caseIndex("Some")
                 let bound = function.addBlock()
                 let payload = FunctionLowering.payload(bound, result.cases[someIndex].payload)

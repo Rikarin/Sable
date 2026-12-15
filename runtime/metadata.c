@@ -145,6 +145,12 @@ const SableTypeMetadata *sable_metadata_argument(const SableTypeMetadata *type, 
     return type_argument(type, index);
 }
 
+// Whether values of the type are objects, whose own class their headers
+// say: a class's, and 'Object''s, which an 'AnyObject' is (#938).
+static bool holds_object(const SableTypeMetadata *type) {
+    return type->kind == SABLE_KIND_CLASS || (type->kind == SABLE_KIND_OPAQUE && type_name_of(type) != NULL && strcmp(type_name_of(type), "Object") == 0);
+}
+
 // What an existential's box holds (docs/06 §6.2): its type's metadata — of
 // the object's own class, for an object, which may be a subclass of the
 // one the box was made for. A box's class has the held type as its one
@@ -156,7 +162,7 @@ const SableTypeMetadata *sable_box_value_metadata(const void *box) {
     }
 
     const SableTypeMetadata *held = type_argument(box_type, 0);
-    if (held->kind == SABLE_KIND_CLASS) {
+    if (holds_object(held)) {
         const void *object = *(const void *const *)((const char *)box + type_fields(box_type)[0].offset);
         return (*(const SableMetadata *const *)object)->type;
     }
@@ -258,7 +264,7 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
     }
 
     // Every object is an 'AnyObject', whose values are Objects (#938).
-    if (of->kind == SABLE_KIND_OPAQUE && type->kind == SABLE_KIND_CLASS && type_name_of(of) != NULL && strcmp(type_name_of(of), "Object") == 0) {
+    if (type->kind == SABLE_KIND_CLASS && of->kind != SABLE_KIND_CLASS && holds_object(of)) {
         return true;
     }
 
@@ -305,7 +311,7 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
 // A value's dynamic type, given the type parameter's metadata: for an
 // object, its own class's, which may be a subclass of the one given.
 const SableTypeMetadata *sable_opaque_type(const void *value, const SableTypeMetadata *type) {
-    if (type->kind == SABLE_KIND_CLASS) {
+    if (holds_object(type)) {
         const void *object = *(const void *const *)value;
         if (object != NULL) {
             return (*(const SableMetadata *const *)object)->type;

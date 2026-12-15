@@ -1305,11 +1305,12 @@ extension FunctionLowering {
         }
 
         // An object, not yet an existential: put in the box of its static
-        // class, which the cast asks as it asks any box holding an object —
-        // whether what it holds is of a class that conforms.
-        let kind = sub(operand.type).typeKind
-        if kind == .Class || kind == .Actor {
-            guard let value = expression(operand), value.type is ClassType else {
+        // class, or an 'AnyObject''s, which the cast asks as it asks any box
+        // holding an object — whether what it holds is of a class that
+        // conforms.
+        let known = sub(operand.type)
+        if known.typeKind == .Class || known.typeKind == .Actor || ClassBound.isAnyObjectProtocol(known) {
+            guard let value = expression(operand), SilType.isObjectReference(value.type) else {
                 return none
             }
 
@@ -1328,7 +1329,7 @@ extension FunctionLowering {
     /// An object, owned, asked by 'cast' whether its class conforms: put
     /// in the box of its static class first, as castBox does.
     fn castObject(_ value: SilValue, _ cast: (name: String, type: FunctionType)) -> SilValue {
-        let box = emit(AllocRefInst(generator.existentialBox(value.type as! ClassType)))
+        let box = emit(AllocRefInst(generator.existentialBox(value.type)))
         _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(box, 0)), .Init))
         let asked = emit(ApplyInst(emit(FunctionRefInst(cast.name, cast.type)), cast.type.result, [emit(UpcastInst(box, generator.existentialBoxRoot()))]))
         _ = emit(DestroyValueInst(box))
@@ -1343,7 +1344,7 @@ extension FunctionLowering {
             return missing(at, "the cast to '\(target.toDisplayString())'")
         }
 
-        if value.type is ClassType {
+        if SilType.isObjectReference(value.type) {
             return castObject(value, cast)
         }
 
@@ -1636,10 +1637,11 @@ extension FunctionLowering {
         let target = castTo(conversion)
         let known = sub(conversion.operand.type)
         if !ClassBound.isAnyObjectProtocol(target) {
-            // An object as an existential would be boxed as its class, known
-            // only as the program runs: not yet.
-            if target is ExistentialTypeSymbol {
-                return missing(conversion, "the cast from 'AnyObject' to '\(target.toDisplayString())'")
+            // 'object as? any Named': boxed, and the registry asked of its
+            // own class, as of a class's object (#941). An 'any Error' is no
+            // box and tables, but an object made for the error's type: not yet.
+            if let existential = target as? ExistentialTypeSymbol, existential.metatypeOf == none {
+                return isExistential(existential) ? existentialDowncast(conversion) : missing(conversion, "the cast from 'AnyObject' to '\(target.toDisplayString())'")
             }
 
             // An object is never a value of a type that is not a class.
@@ -1659,13 +1661,13 @@ extension FunctionLowering {
             return settledCast(conversion, value, .object, target)
         }
 
-        // What an existential's box holds, or a value only its metadata
-        // knows: an object if its type is a class's.
-        if isExistential(conversion.operand.type) || isOpaqueHere(conversion.operand.type) {
+        // What an existential's box or an 'any Error' holds, or a value only
+        // its metadata knows: an object if its type is a class's.
+        if isExistential(conversion.operand.type) || isAnyError(conversion.operand.type) || isOpaqueHere(conversion.operand.type) {
             return heldObjectCast(conversion)
         }
 
-        if isAnyError(conversion.operand.type) || known is TypeParameterSymbol {
+        if known is TypeParameterSymbol {
             return missing(conversion, "the cast from '\(conversion.operand.type.toDisplayString())' to '\(target.toDisplayString())'")
         }
 
@@ -1685,8 +1687,14 @@ extension FunctionLowering {
         return emit(BuiltinInst("or_Bool", .bool, [isClass, emit(BuiltinInst("metadata_equal", .bool, [metadata, emit(MetadataInst(.object))]))]))
     }
 
-    /// 'x as? AnyObject' of an existential, or of a value of unspecialised
-    /// code: the object, copied, where the value's dynamic type is a class.
+    /// The box a borrowed existential or 'any Error' keeps its value in:
+    /// an error is one itself, whose class has the error's type as its
+    /// argument, as a box's has.
+    fn boxHolding(_ value: SilValue) -> SilValue => value.type == generator.anyErrorType() ? value : emit(StructExtractInst(value, 0))
+
+    /// 'x as? AnyObject' of an existential, an 'any Error', or a value of
+    /// unspecialised code: the object, copied, where the value's dynamic
+    /// type is a class.
     fn heldObjectCast(_ conversion: BoundConversion) -> SilValue? {
         guard let resultType = lowerType(conversion.type), let value = borrow(conversion.operand) else {
             return none
@@ -1694,8 +1702,8 @@ extension FunctionLowering {
 
         var held = value
         var metadata: SilValue
-        if isExistential(conversion.operand.type) {
-            let box = emit(StructExtractInst(value, 0))
+        if isExistential(conversion.operand.type) || isAnyError(conversion.operand.type) {
+            let box = boxHolding(value)
             metadata = emit(BuiltinInst("box_metadata", .metadata, [box]))
             held = emit(BuiltinInst("box_project", SilGen.heldValue, [box, metadata]))
         } else {

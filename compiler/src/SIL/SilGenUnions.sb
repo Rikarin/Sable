@@ -310,7 +310,7 @@ extension FunctionLowering {
     /// smaller union's case for the member it holds. One that is @noncopy
     /// is moved out of the binding, as a read of it whole is.
     fn narrowedRead(_ expression: BoundExpression, _ whole: BoundExpression, _ cases: Int[>..]) -> SilValue? {
-        let moves = cases.count == 1 && isMoveOnly(expression)
+        let moves = isMoveOnly(expression)
         guard let value = moves ? self.expression(whole) : borrow(whole), let unionType = value.type as? EnumType else {
             return missing(expression, "a read of '\(expression.type.toDisplayString())' narrowed from '\(whole.type.toDisplayString())'")
         }
@@ -369,10 +369,15 @@ extension FunctionLowering {
             return narrowedToUnion(expression, value, unionType, cases)
         }
 
-        // One that cannot be copied is the union's no more: the union ends
-        // with nothing released (#962).
-        let payload = heldCase(value, unionType, cases[0])
-        if isOwned(value) && SilGen.isMoveOnly(payload.type) {
+        return payloadTaken(heldCase(value, unionType, cases[0]), value)
+    }
+
+    /// The payload a test has found an enum's value to hold, as a value of
+    /// its own, and the enum's ended: a copy, or, for one that cannot be
+    /// copied, the payload itself, which is then the enum's no more, and the
+    /// enum ends with nothing released (#962).
+    fn payloadTaken(_ payload: SilValue, _ value: SilValue) -> SilValue {
+        if SilGen.isMoveOnly(payload.type) && isOwned(value) {
             return emit(BuiltinInst("enum_take_payload", payload.type, [payload, unhold(value)]))
         }
 
@@ -415,6 +420,13 @@ extension FunctionLowering {
         let absent = function.addBlock()
         jump(SwitchEnumInst(value, targets, absent))
 
+        // A union that cannot be copied gives up what it holds, so it ends
+        // in each member's block and not once they have joined (#972).
+        let takes = isOwned(value) && SilGen.isMoveOnly(unionType)
+        if takes {
+            _ = unhold(value)
+        }
+
         for i in 0..<cases.count {
             current = blocks[i]
             let payload = FunctionLowering.payload(blocks[i], unionType.cases[cases[i]].payload!)
@@ -426,7 +438,7 @@ extension FunctionLowering {
                 return false
             }) ?? -1
 
-            branch(joined, emit(EnumInst(smaller, smallerCase, owned(payload))))
+            branch(joined, emit(EnumInst(smaller, smallerCase, takes ? payloadTaken(payload, value) : owned(payload))))
         }
 
         current = absent
@@ -434,7 +446,10 @@ extension FunctionLowering {
         jump(UnreachableInst())
 
         current = joined
-        end(value)
+        if !takes {
+            end(value)
+        }
+
         return result
     }
 
@@ -497,6 +512,12 @@ extension FunctionLowering {
 
     /// 'd is String' on a union: whether it holds that case.
     fn unionTypeTest(_ test: BoundTypeTest, _ unionType: StructuralUnionTypeSymbol) -> SilValue? {
+        // One narrowed to several members that cannot be copied is asked of
+        // the binding, which holds the same member (#972).
+        if let narrowed = narrowedUnion(test.operand), narrowed.cases.count > 1, isMoveOnly(test.operand) {
+            return typeTest(BoundTypeTest(test.syntax, core.bool, narrowed.whole, test.testedType))
+        }
+
         let index = unionCase(sub(test.operand.type), unionType, sub(test.testedType))
         // Not just whether it holds one case: asked of each that may hold
         // such a value (#949, #968), and no where none may.

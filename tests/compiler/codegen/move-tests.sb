@@ -2128,3 +2128,398 @@ fn main() {
     let other = move text
     print(text)
 }
+
+//=== what-a-noncopy-optional-holds-is-taken-or-lent
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #972: '(move p)!' and '(move p) ?? other' take the File out of the
+// optional; 'p!.n' and 'p?.n' lend it, and 'p' keeps it.
+module Test
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("close \(n)")
+    }
+
+    fn twice() -> Int {
+        return n * 2
+    }
+
+    mutating fn bump() {
+        n += 1
+    }
+}
+
+fn open(_ n: Int) -> File? {
+    return n > 0 ? File(n) : none
+}
+
+fn take(_ file: consuming File) -> Int {
+    return file.n
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+struct Holder {
+    var file: File?
+    let name: String
+}
+
+fn taken(_ n: Int) -> Int {
+    let p = open(n)
+    let q = (move p) ?? File(20)
+    return q.n
+}
+
+fn chosen(_ n: Int) -> Int {
+    let q: File? = open(n) ?? open(n + 5)
+    return q?.twice() ?? -1
+}
+
+fn forced() {
+    let p = open(2)
+    let q = (move p)!
+    print(q.n)
+    print(take(open(3)!))
+    print(open(4)!.n)
+}
+
+fn lent(_ p: File?) {
+    print(p?.n ?? 0)
+    print(p?.twice() ?? 0)
+}
+
+fn changed() {
+    var p = open(7)
+    p?.bump()
+    p!.bump()
+    p?.n += 1
+    print(p?.n ?? 0)
+    print(p!.n)
+    p = none
+    p?.bump()
+    print(p?.n ?? 0)
+}
+
+fn held() {
+    let holder = Holder { file: File(11), name: "holder" }
+    print(holder.file?.n ?? 0)
+    print(holder.file!.n)
+    print((move holder).name)
+}
+
+fn counted() -> some Sequence<Int> {
+    let p = open(12)
+    yield p?.n ?? 0
+    yield p!.n + 1
+}
+
+@main
+fn main() {
+    print(taken(1))
+    print(taken(0))
+    print(chosen(1))
+    print(chosen(0))
+    print(chosen(-5))
+    forced()
+    lent(File(5))
+    lent(none)
+    let p = open(6)
+    lent(p)
+    print((move p)?.n ?? 0)
+    changed()
+    held()
+    for n in counted() {
+        print(n)
+    }
+    print("done")
+}
+
+//=== a-pattern-takes-a-noncopy-value-whole
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #972: 'case let f' has the subject itself, moved or a temporary's, and
+// '.Some(let f)' or 'let f as File' what it holds; an arm that binds
+// nothing closes it.
+module Test
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("close \(n)")
+    }
+
+    fn twice() -> Int {
+        return n * 2
+    }
+
+    mutating fn bump() {
+        n += 1
+    }
+}
+
+fn open(_ n: Int) -> File? {
+    return n > 0 ? File(n) : none
+}
+
+fn take(_ file: consuming File) -> Int {
+    return file.n
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn whole(_ n: Int) -> Int {
+    let p = File(n)
+    return match move p {
+        case let f => f.n
+    }
+}
+
+fn either(_ n: Int) -> Int {
+    return match open(n) {
+        case none => 0
+        case let f => f.n
+    }
+}
+
+fn payload(_ n: Int) -> Int {
+    let p = open(n)
+    return match move p {
+        case .Some(let f) => take(f)
+        default           => 0
+    }
+}
+
+fn member(_ p: consuming File | Int) -> Int {
+    return match move p {
+        case let f as File => f.twice()
+        default            => 0
+    }
+}
+
+fn given(_ n: Int) -> File {
+    let p = File(n)
+    return match move p {
+        case let f => f
+    }
+}
+
+fn tested(_ n: Int) {
+    let p = open(n)
+    if case .Some(let f) = move p {
+        print(f.n)
+    } else {
+        print("none")
+    }
+    let q = File(n + 1)
+    if case let f = move q {
+        print(f.n)
+    }
+    print("tested")
+}
+
+fn loop() {
+    for n in 1...3 {
+        let p = File(n)
+        match move p {
+            case let f => {
+                if f.n == 1 {
+                    continue
+                }
+                if f.n == 2 {
+                    break
+                }
+                print(f.n)
+            }
+        }
+    }
+}
+
+@main
+fn main() {
+    print(whole(1))
+    print(either(2))
+    print(either(0))
+    print(payload(3))
+    print(payload(0))
+    print(member(File(4)))
+    print(member(4))
+    print(given(5).n)
+    tested(6)
+    tested(0)
+    loop()
+    let p = File(9)
+    print(match move p { case _ => "ignored" })
+    print("done")
+}
+
+//=== a-noncopy-union-is-moved-as-the-members-a-test-leaves
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #972: a union that may hold a File is moved and never copied, and
+// 'move p' narrowed to several members is the smaller union, which closes
+// the File it was given.
+module Test
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("close \(n)")
+    }
+
+    fn twice() -> Int {
+        return n * 2
+    }
+
+    mutating fn bump() {
+        n += 1
+    }
+}
+
+fn open(_ n: Int) -> File? {
+    return n > 0 ? File(n) : none
+}
+
+fn take(_ file: consuming File) -> Int {
+    return file.n
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn made(_ kind: Int) -> File | Int | String {
+    if kind == 0 {
+        return File(1)
+    }
+    if kind == 1 {
+        return 2
+    }
+    return "text" + "\(kind)"
+}
+
+fn told(_ rest: File | String) -> String {
+    if rest is File {
+        return "file \(rest.n)"
+    }
+    return rest
+}
+
+fn moved(_ kind: Int) -> String {
+    let p = made(kind)
+    if p is Int {
+        return "int"
+    }
+    let q = move p
+    return told(q)
+}
+
+fn given(_ kind: Int) -> String {
+    let p = made(kind)
+    if p is Int {
+        return "int"
+    }
+    if p is String {
+        return p
+    }
+    return "only \(p.n) \(take(move p))"
+}
+
+@main
+fn main() {
+    for kind in 0..<3 {
+        print(moved(kind))
+        print(given(kind))
+    }
+    var again: File | Int = File(5)
+    let first = again
+    again = 6
+    print(first is File)
+    print(again is File)
+}
+
+//=== a-noncopy-value-that-cannot-be-taken-says-why
+//@ run: check
+// #972: what is left is refused: a copy of the union, one lent as fewer
+// members than it may hold, and a guard on a binding that would be moved.
+module Test
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("close \(n)")
+    }
+
+    fn twice() -> Int {
+        return n * 2
+    }
+
+    mutating fn bump() {
+        n += 1
+    }
+}
+
+fn open(_ n: Int) -> File? {
+    return n > 0 ? File(n) : none
+}
+
+fn take(_ file: consuming File) -> Int {
+    return file.n
+}
+
+fn look(_ file: File) -> Int {
+    return file.n
+}
+
+fn told(_ rest: File | String) -> Bool {
+    return rest is File
+}
+
+fn narrowed(_ p: consuming File | Int | String) -> Bool {
+    if p is Int {
+        return false
+    }
+    return told(p)
+}
+
+fn copied(_ p: File | Int) -> File | Int {
+    return p
+}
+
+fn twice() -> Int {
+    let p = open(1)
+    let q = p!
+    return q.n + p!.n
+}
+
+fn guarded(_ p: consuming File) -> Int {
+    return match move p {
+        case let f where f.n > 1 => 1
+        case let f => f.n
+    }
+}

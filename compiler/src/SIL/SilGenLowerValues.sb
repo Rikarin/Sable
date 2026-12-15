@@ -1151,8 +1151,12 @@ extension FunctionLowering {
         if changesInPlace {
             place = address(receiver, &borrows)
             if let at = place {
-                received = emit(LoadInst(at))
+                received = looked(at)
             }
+        } else if isMoveOnly(receiver) {
+            // One that cannot be copied stays where it is, and the member is
+            // reached through what it lends (#972).
+            received = borrow(receiver)
         } else {
             received = expression(receiver)
         }
@@ -1160,6 +1164,12 @@ extension FunctionLowering {
         guard let value = received, let optional = value.type as? EnumType, let resultType = lowerType(chained.type) as? EnumType else {
             endAll(borrows)
             return received == none && changesInPlace ? none : missing(chained, "this '?.'")
+        }
+
+        // A temporary's value, or one moved, is the chain's own to end.
+        let lends = !changesInPlace && !value.type.isTrivial && !isOwned(value)
+        if !lends {
+            _ = unhold(value)
         }
 
         let someCase = optional.caseIndex("Some")
@@ -1177,13 +1187,21 @@ extension FunctionLowering {
         scopes.append([])
         var reachedThrough: BoundExpression
         if changesInPlace {
-            destroy(value)
+            end(value)
             reachedThrough = BoundPayloadPlace(receiver.syntax, unwrappedType, place!, someCase)
         } else {
             let temporary = LocalSymbol("$chained", core.unit, none, false)
-            slots[temporary] = newSlot(payload.type, "$chained")
-            bindLocal(temporary, payload, chained.syntax, declaration: true)
-            destroy(value)
+            if lends {
+                chainedLent[temporary] = payload
+            } else if SilGen.isMoveOnly(payload.type) {
+                slots[temporary] = newSlot(payload.type, "$chained")
+                bindLocal(temporary, payloadTaken(payload, value), chained.syntax, declaration: true)
+            } else {
+                slots[temporary] = newSlot(payload.type, "$chained")
+                bindLocal(temporary, payload, chained.syntax, declaration: true)
+                destroy(value)
+            }
+
             reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
         }
 
@@ -1198,10 +1216,17 @@ extension FunctionLowering {
 
         scopes.removeLast()
         current = absent
-        destroy(value)
+        if !lends {
+            end(value)
+        }
+
         branch(after, [emit(EnumInst(resultType, resultType.caseIndex("None"), none))])
 
         current = after
+        if lends {
+            end(value)
+        }
+
         endAll(borrows)
         return result
     }
@@ -1234,7 +1259,7 @@ extension FunctionLowering {
         if writesBack {
             place = address(root, &borrows)
             if let at = place {
-                loaded = emit(LoadInst(at))
+                loaded = looked(at)
             }
         } else {
             loaded = expression(root)
@@ -1263,7 +1288,7 @@ extension FunctionLowering {
         var through: BoundExpression
         if writesBack {
             // A value is changed where it is, in the optional's payload.
-            destroy(value)
+            end(value)
             through = BoundPayloadPlace(root.syntax, unwrappedType, place!, someCase)
         } else {
             let temporary = LocalSymbol("$chained", core.unit, none, true)
@@ -1312,7 +1337,7 @@ extension FunctionLowering {
         scopes.removeLast()
 
         current = absent
-        destroy(value)
+        end(value)
         if let wrapped = resultType {
             branch(after, [emit(EnumInst(wrapped, wrapped.caseIndex("None"), none))])
         } else {
@@ -1452,8 +1477,7 @@ extension FunctionLowering {
 
         // 'a ?? b' of two optionals is an optional: what the left holds, wrapped again.
         current = present
-        let unwrapped = owned(payload)
-        destroy(value)
+        let unwrapped = payloadTaken(payload, value)
         branch(after, [type == optional ? emit(EnumInst(optional, someCase, FunctionLowering.carried(unwrapped))) : unwrapped])
 
         current = absent

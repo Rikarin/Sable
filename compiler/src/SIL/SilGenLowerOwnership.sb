@@ -194,6 +194,10 @@ extension FunctionLowering {
             return none
         }
 
+        if !chainedLent.isEmpty, let access = expression as? BoundLocalAccess, let lent = chainedLent[access.local] {
+            return lent
+        }
+
         // What a narrowed one holds that is move-only, lent out of it (#962).
         if let lent = narrowedLent(expression) {
             return lent
@@ -203,6 +207,11 @@ extension FunctionLowering {
         // after, would run its deinit.
         if let place = moveOnlyPlace(expression) {
             return hold(emit(LoadBorrowInst(place)))
+        }
+
+        // And what 'x!' gives, which stays in 'x' (#972).
+        if let held = unwrappedLent(expression) {
+            return held
         }
 
         // So is an element of an array of them, 'handles[0].id' (#345):
@@ -246,6 +255,19 @@ extension FunctionLowering {
             return hold(inObject)
         }
 
+        // And one of what 'x!', or a test, finds in an optional: lent out
+        // of that, which is (#972).
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct, isMoveOnly(expression),
+            narrowedUnion(receiver) != none || (receiver as? BoundConversion)?.isForceUnwrap == true {
+            guard let holder = borrow(receiver), let structType = holder.type as? StructType, structType.fieldIndex(access.field.name) >= 0 else {
+                return none
+            }
+
+            let field = emit(StructExtractInst(holder, structType.fieldIndex(access.field.name)))
+            lentFrom[field] = holder
+            return field
+        }
+
         // So is one a closure captures, in its box. The box is held by the
         // variable's slot, or by the closure's context, for longer than this.
         if let captured = capturedMoveOnly(expression) {
@@ -277,6 +299,18 @@ extension FunctionLowering {
         }
 
         if narrowed {
+            // One narrowed to several members is of another layout, so the
+            // binding has none to lend, and to make one would be to move it.
+            if let several = narrowedUnion(expression), several.cases.count > 1, isMoveOnly(expression) {
+                generator.report(
+                    .ERR_CopyOfNoncopyable,
+                    expression.syntax.span,
+                    "a '\(several.whole.type.toDisplayString())' narrowed to '\(expression.type.toDisplayString())' is @noncopy, so it cannot be lent as that; "
+                    + "move it into a variable of its own first: 'let narrowed = move \(textOf(expression.syntax))'"
+                )
+                return none
+            }
+
             if let payload = self.expression(expression) {
                 return hold(payload)
             }
@@ -470,6 +504,11 @@ extension FunctionLowering {
 
     /// The slot of a move-only local or parameter, or none.
     fn moveOnlyPlace(_ expression: BoundExpression) -> AllocStackInst? {
+        // A narrowed one's slot holds the declared type, not its own.
+        if narrowedUnion(expression) != none {
+            return none
+        }
+
         if let local = expression as? BoundLocalAccess {
             if let slot = slots[local.local], !boxed.contains(local.local), SilGen.isMoveOnly(slot.elementType) {
                 return slot

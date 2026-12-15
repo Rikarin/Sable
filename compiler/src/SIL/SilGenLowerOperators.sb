@@ -855,8 +855,13 @@ extension FunctionLowering {
             scopes.append([])
             _ = hold(subject)
             let taken = takenPayload(arm, matched.subject, subject)
+            let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
             if arm.isDefault {
                 branch(body)
+            } else if whole {
+                // The binding has the subject itself, which is held no more:
+                // it cannot be copied (#972).
+                pattern(arm.patterns[0], unhold(subject), body, nextArm)
             } else if let binding = taken {
                 takePayload(binding, subject, body, nextArm)
             } else {
@@ -875,7 +880,7 @@ extension FunctionLowering {
             }
 
             _ = unhold(subject)
-            if taken == none {
+            if taken == none && !whole {
                 destroy(subject)
             }
 
@@ -1017,25 +1022,43 @@ extension FunctionLowering {
         return node.children.contains(where: { FunctionLowering.binds($0) })
     }
 
+    /// Whether a pattern is a binding of the whole subject, 'case let f',
+    /// and that a move-only value the pattern's statement owns: the binding
+    /// takes it, as it cannot have a copy (#972).
+    fn takesWhole(_ pattern: BoundPattern, _ subject: SilValue) -> Bool => pattern is BoundBindingPattern && isOwned(subject) && SilGen.isMoveOnly(subject.type)
+
     /// The binding an arm takes the payload of a moved subject into,
     /// rather than copy it out of the subject and destroy that ('match move
     /// value { case .Some(let v) => … }', #832): the arm's one pattern, with
     /// no guard, binds the whole payload of a case held by value. Another
     /// arm then has nothing to destroy. Not a temporary's: one copied out of
     /// what holds it, the passes borrow instead, and a take would keep the
-    /// copy.
+    /// copy; unless it is move-only, and cannot be copied (#972).
     fn takenPayload(_ arm: BoundMatchArm, _ written: BoundExpression, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
-        guard let moved = written as? BoundUnaryOperator, moved.operatorKind == .Move, !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none, isOwned(subject),
-            let enumType = subject.type as? EnumType else {
+        let moved = (written as? BoundUnaryOperator)?.operatorKind == .Move
+        guard moved || SilGen.isMoveOnly(subject.type), !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none else {
+            return none
+        }
+
+        return takenPayload(arm.patterns[0], subject)
+    }
+
+    /// The binding a pattern takes the whole payload of a case of an owned
+    /// subject into, if it is one that can.
+    fn takenPayload(_ pattern: BoundPattern, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
+        guard isOwned(subject), let enumType = subject.type as? EnumType else {
             return none
         }
 
         var found: (binding: BoundBindingPattern, caseIndex: Int)? = none
-        if let unionCase = arm.patterns[0] as? BoundUnionCasePattern, unionCase.payload.count == 1, unionCase.unionCase.payload.count == 1,
+        if let unionCase = pattern as? BoundUnionCasePattern, unionCase.payload.count == 1, unionCase.unionCase.payload.count == 1,
             let binding = unionCase.payload[0] as? BoundBindingPattern {
             found = (binding: binding, caseIndex: enumType.caseIndex(unionCase.unionCase.name))
-        } else if let somePattern = arm.patterns[0] as? BoundSomePattern, let binding = somePattern.payload as? BoundBindingPattern {
+        } else if let somePattern = pattern as? BoundSomePattern, let binding = somePattern.payload as? BoundBindingPattern {
             found = (binding: binding, caseIndex: enumType.caseIndex("Some"))
+        } else if let test = pattern as? BoundTypeTestPattern, let local = test.local, let tested = lowerType(test.testedType), SilGen.isMoveOnly(tested), generator.isUnion(enumType) {
+            // 'case let f as File' of a 'File | Int'.
+            found = (binding: BoundBindingPattern(test.syntax, test.testedType, local), caseIndex: enumType.cases.firstIndex(where: { $0.payload == tested }) ?? -1)
         }
 
         guard let taken = found, taken.caseIndex >= 0, let payloadType = enumType.cases[taken.caseIndex].payload, !payloadType.isTrivial,

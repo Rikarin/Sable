@@ -79,8 +79,9 @@ final class Loan {
 /// addresses, each its bytes and the values put in it. A scalar — an
 /// integer, a float, a Bool, a Char — is written as its bytes, little
 /// endian, as natively, so memory filled one way may be read another; any
-/// other value is kept as itself at its offset, and read back only as the
-/// type it was put there as. What natively would be undefined is a trap
+/// other value is kept as itself at its offset until the program moves part
+/// of it or reads it as another type, which writes it out as its bytes too
+/// (SilInterpreterBytes.sb). What natively would be undefined is a trap
 /// here: an address in no block, a block freed twice, a read of bytes no one
 /// wrote, a misaligned access.
 extension SilInterpreter {
@@ -135,6 +136,7 @@ extension SilInterpreter {
             return 0
         }
 
+        let size = TypeLayout.size(loan.element)
         let stride = TypeLayout.stride(loan.element) > 1 ? TypeLayout.stride(loan.element) : 1
         let at = (rawNext + 15) / 16 * 16
         rawNext = at + stride * loan.count + 16
@@ -153,9 +155,11 @@ extension SilInterpreter {
                 if let bytes = try SilInterpreter.encode(loan.element, value) {
                     block.copyIn(bytes, i * stride)
                     block.fillWritten(i * stride, bytes.count, true)
-                } else {
+                } else if size > 0 {
                     block.values[i * stride] = (type: loan.element, value: value)
                 }
+            } else if SilInterpreter.isNullWhenMissing(loan.element) {
+                block.values[i * stride] = (type: loan.element, value: none)
             }
         }
 
@@ -180,6 +184,8 @@ extension SilInterpreter {
             } else {
                 block.values[0] = (type: element, value: given)
             }
+        } else if SilInterpreter.isNullWhenMissing(element) {
+            block.values[0] = (type: element, value: none)
         }
 
         return at
@@ -196,15 +202,23 @@ extension SilInterpreter {
         }
 
         let stride = TypeLayout.stride(loan.element) > 1 ? TypeLayout.stride(loan.element) : 1
-        if loan.writes {
+        let size = TypeLayout.size(loan.element)
+
+        // A value of no bytes is as it was.
+        if loan.writes && size > 0 {
+            let isScalar = SilInterpreter.isRawScalar(loan.element)
             for i in 0..<loan.count {
+                // What is there by now is a value of the place's type,
+                // whatever it was put there as: a word of a reference's bits
+                // is a number, which holds nothing.
+                let at = i * stride
                 var value: AnyValue = none
-                if SilInterpreter.isRawScalar(loan.element) {
-                    if block.written[i * stride] {
-                        value = try SilInterpreter.decode(loan.element, block.bytes, i * stride)
-                    }
-                } else if let held = block.values[i * stride] {
+                if isScalar && block.allWritten(at, size) {
+                    value = try SilInterpreter.decode(loan.element, block.bytes, at)
+                } else if let held = block.values[at], held.type === loan.element || held.type == loan.element {
                     value = held.value
+                } else if !block.isUntouched(at, size) {
+                    value = try valueAt(loan.element, block, at, holes: true)
                 }
 
                 if let place = loan.place {
@@ -263,10 +277,8 @@ extension SilInterpreter {
                 let (source, sourceAt) = try rawRange(from, count)
                 let (target, targetAt) = try rawRange(to, count)
                 var moved: (offset: Int, held: (type: SilType, value: AnyValue))[>..] = []
-                for (offset, held) in source.values {
-                    if offset >= sourceAt && offset + TypeLayout.size(held.type) <= sourceAt + count {
-                        moved.append((offset: offset, held: held))
-                    }
+                for offset in try wholeWithin(source, sourceAt, count) {
+                    moved.append((offset: offset, held: source.values[offset]!))
                 }
 
                 var bytes: U8[>..] = []
@@ -276,7 +288,7 @@ extension SilInterpreter {
                     written.append(source.written[i])
                 }
 
-                SilInterpreter.forget(target, targetAt, count)
+                try forget(target, targetAt, count)
                 for i in 0..<count {
                     target.bytes[targetAt + i] = bytes[i]
                     target.written[targetAt + i] = written[i]
@@ -302,7 +314,7 @@ extension SilInterpreter {
                 }
 
                 let (block, at) = try rawRange(to, count)
-                SilInterpreter.forget(block, at, count)
+                try forget(block, at, count)
                 for i in at..<at + count {
                     block.bytes[i] = .truncating(value)
                 }
@@ -315,7 +327,7 @@ extension SilInterpreter {
                 let run = try SilInterpreter.elementsOf(operands[1])
                 if run.count > 0 {
                     let (block, at) = try rawRange(SilInterpreter.integer(operands[0]), run.count)
-                    SilInterpreter.forget(block, at, run.count)
+                    try forget(block, at, run.count)
                     for i in 0..<run.count {
                         block.bytes[at + i] = .truncating(SilInterpreter.integer(run.buffer!.elements[run.start + i]))
                     }
@@ -336,7 +348,7 @@ extension SilInterpreter {
                 if count > 0 {
                     let (block, at) = try rawRange(from, count)
                     if !block.allWritten(at, count) {
-                        throw SilTrap("reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
+                        try bare(block, at, count, "reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
                     }
 
                     let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
@@ -356,7 +368,7 @@ extension SilInterpreter {
                 if count > 0 {
                     let (block, at) = try rawRange(from, count)
                     if !block.allWritten(at, count) {
-                        throw SilTrap("reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
+                        try bare(block, at, count, "reading bytes at 0x\(SilInterpreter.hex(from)) that no one wrote")
                     }
 
                     let (array, last) = try writable(builtin.operands[0], SilInterpreter.reference(operands[0]), index + count - 1)
@@ -374,7 +386,7 @@ extension SilInterpreter {
                 let count = SilInterpreter.integer(operands[1])
                 if count > 0 {
                     let (block, at) = try rawRange(to, count)
-                    SilInterpreter.forget(block, at, count)
+                    try forget(block, at, count)
                     // From the system's secure source, as the C#'s
                     // cryptographic generator (SilInterpreter.Raw.cs:263):
                     // the library's default generator is that.
@@ -392,11 +404,11 @@ extension SilInterpreter {
                 let type = try concrete(builtin.operands[1].type)
                 let size = TypeLayout.size(type)
                 let (block, at) = try rawAccess(SilInterpreter.integer(operands[0]), type, size, builtin.name == "raw_init")
-                SilInterpreter.forget(block, at, size)
+                try forget(block, at, size)
                 if let bytes = try SilInterpreter.encode(type, operands[1]) {
                     block.copyIn(bytes, at)
                     block.fillWritten(at, size, true)
-                } else {
+                } else if size > 0 {
                     block.values[at] = (type: type, value: operands[1])
                 }
 
@@ -410,23 +422,36 @@ extension SilInterpreter {
                 let (block, at) = try rawAccess(address, type, size, builtin.name != "raw_load_unaligned")
                 if SilInterpreter.isRawScalar(type) {
                     if !block.allWritten(at, size) {
-                        throw SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
+                        try bare(block, at, size, "reading a \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
                     }
 
                     return try SilInterpreter.decode(type, block.bytes, at)
                 }
 
-                guard let held = block.values[at], held.type == type else {
+                let takes = builtin.name == "raw_take"
+                if let held = block.values[at], held.type == type {
+                    if takes {
+                        block.values.remove(at)
+                    } else {
+                        try retain(type, held.value)
+                    }
+
+                    return held.value
+                }
+
+                if size > 0 && block.isUntouched(at, size) {
                     throw SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(address)), which holds none")
                 }
 
-                if builtin.name == "raw_take" {
-                    block.values.remove(at)
+                // What is there was put there as another type, or in parts.
+                let made = try valueAt(type, block, at, holes: false)
+                if takes {
+                    try forget(block, at, size)
                 } else {
-                    try retain(type, held.value)
+                    try retain(type, made)
                 }
 
-                return held.value
+                return made
             }
 
             default => { }
@@ -472,6 +497,7 @@ extension SilInterpreter {
                 let (block, at) = try rawRange(SilInterpreter.integer(operands[0]), count)
                 let utf8 = (try text(operands[1])).utf8
                 let from = SilInterpreter.integer(operands[2])
+                try forget(block, at, count)
                 for i in 0..<count {
                     block.bytes[at + i] = utf8[from + i]
                 }
@@ -619,7 +645,7 @@ extension SilInterpreter {
     /// The C#'s local function 'Read' of AtomicBuiltin.
     fn atomicRead(_ block: RawBlock, _ at: Int, _ type: SilType, _ size: Int, _ address: Int) throws(SilTrap) -> AnyValue {
         if !block.allWritten(at, size) {
-            throw SilTrap("an atomic \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
+            try bare(block, at, size, "an atomic \(type.description) at 0x\(SilInterpreter.hex(address)), where nothing was written")
         }
 
         return try SilInterpreter.decode(type, block.bytes, at)
@@ -627,6 +653,7 @@ extension SilInterpreter {
 
     /// The C#'s local function 'Write' of AtomicBuiltin.
     fn atomicWrite(_ block: RawBlock, _ at: Int, _ type: SilType, _ size: Int, _ value: AnyValue) throws(SilTrap) {
+        try forget(block, at, size)
         block.copyIn((try SilInterpreter.encode(type, value))!, at)
         block.fillWritten(at, size, true)
     }
@@ -826,6 +853,10 @@ extension SilInterpreter {
 
         let at = address - block.start
         if at + count > block.bytes.count {
+            if addressed[address] != none {
+                throw SilTrap("memory is read or written at 0x\(SilInterpreter.hex(address)), the address of an object, a function or a type's metadata, \(SilInterpreter.noBytes)")
+            }
+
             throw SilTrap("\(count) bytes at 0x\(SilInterpreter.hex(address)) run past the end of its allocation of \(block.bytes.count)")
         }
 
@@ -859,17 +890,10 @@ extension SilInterpreter {
     }
 
     /// The values a run of bytes overlaps, forgotten: overwritten, as
-    /// natively, without being destroyed.
-    static fn forget(_ block: RawBlock, _ at: Int, _ count: Int) {
-        var gone: Int[>..] = []
-        for (offset, held) in block.values {
-            let size = TypeLayout.size(held.type)
-            if offset < at + count && offset + (size > 1 ? size : 1) > at {
-                gone.append(offset)
-            }
-        }
-
-        for offset in gone {
+    /// natively, without being destroyed. One that only part of is in the
+    /// run keeps the rest, as its bytes.
+    fn forget(_ block: RawBlock, _ at: Int, _ count: Int) throws(SilTrap) {
+        for offset in try wholeWithin(block, at, count) {
             block.values.remove(offset)
         }
 

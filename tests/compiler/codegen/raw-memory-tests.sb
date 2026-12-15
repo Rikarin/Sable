@@ -169,3 +169,285 @@ let p = RawPtr<Int>.allocate(count: 1)
 p.initialize(to: 1, at: 1)
 }
 }
+//=== references-as-words
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+final class Node {
+    var value: Int
+    init(_ value: Int) { self.value = value }
+    deinit { print("gone \(value)") }
+}
+// The elements of a bounded array, copied one by one into words of the
+// frame and put back in another order: their references moved, none counted.
+fn turned(_ nodes: inout Node[..8]) {
+    let count = nodes.count
+    var words: U64[8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    Memory.withPointer(to: &words) { frame in
+        nodes.withMutablePointer { start in
+            unsafe {
+                for i in 0..<count {
+                    NativeMemory.copy(from: start + i, to: frame.cast(to: U64.self) + i, byteCount: 8)
+                }
+
+                for i in 0..<count {
+                    let word = frame.cast(to: U64.self).load(at: count - 1 - i)
+                    (start + i).cast(to: U64.self).store(word)
+                }
+            }
+        }
+    }
+    print(words[0] != 0 && words[0] != words[1] && words[count] == 0)
+}
+// The words hold the references as the frame ends, and release nothing.
+fn looked(_ nodes: Node[>..]) -> Bool {
+    var words: U64[8] = [1, 1, 1, 1, 1, 1, 1, 1]
+    var more: (U64, U64) = (0, 0)
+    nodes.withPointer { start in
+        Memory.withPointer(to: &words) { frame in
+            unsafe { NativeMemory.copy(from: start, to: frame, byteCount: 24) }
+        }
+        Memory.withPointer(to: &more) { frame in
+            unsafe { NativeMemory.copy(from: start + 1, to: frame, byteCount: 16) }
+        }
+    }
+    return words[1] == more.0 && words[2] == more.1 && words[3] == 1
+}
+@main
+fn main() {
+    var nodes: Node[..8] = [Node(1), Node(2), Node(3)]
+    turned(&nodes)
+    print(nodes.map { $0.value })
+    let held: Node[>..] = [nodes[0], Node(4), nodes[2]]
+    print(looked(held))
+    print(held.map { $0.value })
+}
+//=== part-of-a-value
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+final class Node {
+    let value: Int
+    init(_ value: Int) { self.value = value }
+}
+final class Leaf: Equatable {
+    let name: String
+    init(_ name: String) { self.name = name }
+    operator == (a: Leaf, b: Leaf) -> Bool => a === b
+}
+struct Mixed {
+    var small: U8
+    var flag: Bool
+    var half: U16
+    var word: U32
+    var node: Node
+    var text: String
+    var count: I16
+}
+struct Two {
+    var low: U32
+    var high: U32
+}
+union Shape {
+    Empty
+    Square(side: U32)
+    Named(name: String, owner: Node)
+}
+struct Held {
+    var maybe: Node?
+    var nobody: Node?
+    var flag: Bool?
+    var char: Char?
+    var shape: Shape?
+    var result: Outcome
+    var list: Int[>..]
+    var nothing: Int[>..]
+    var view: Int[:]
+    var run: (Int) -> Int
+    var pair: (U8, String)
+    var bound: String[..3]
+    weak var back: Node?
+}
+union Outcome {
+    Done(Int)
+    Failed(String)
+}
+// A value moved a word at a time, then an odd run of bytes at a time, from
+// the last byte to the first, and an unaligned one past it: what each leaves
+// is the value, moved and not copied.
+fn carried<T>(_ value: T) -> T {
+    let size = MemoryLayout<T>.size
+    unsafe {
+        let from = NativeMemory.allocate(byteCount: size + 64, alignment: 16)
+        let to = NativeMemory.allocate(byteCount: size + 64, alignment: 16)
+        defer {
+            NativeMemory.deallocate(from)
+            NativeMemory.deallocate(to)
+        }
+
+        from.cast(to: T.self).initialize(to: value)
+        var i = 0
+        while i + 8 <= size {
+            to.storeBytes(of: from.load(as: U64.self, byteOffset: i), byteOffset: i + 1)
+            i += 8
+        }
+        while i < size {
+            to.storeBytes(of: from.load(at: i), byteOffset: i + 1)
+            i += 1
+        }
+        // Over itself, up and then down again.
+        NativeMemory.copy(from: to + 1, to: to + 4, byteCount: size)
+        var left = size
+        while left > 0 {
+            let n = left < 3 ? left : 3
+            left -= n
+            NativeMemory.copy(from: to + 4 + left, to: from + left, byteCount: n)
+        }
+        NativeMemory.copy(from: from, to: from + 16, byteCount: size)
+        return (from + 16).cast(to: T.self).move()
+    }
+}
+@main
+fn main() {
+    let node = Node(7)
+    let m = carried(Mixed(small: 200, flag: true, half: 0xBEEF, word: 0xCAFE_F00D, node: node, text: "a text", count: -3))
+    print("\(m.small) \(m.flag) \(m.half) \(m.word) \(m.node === node) \(m.text) \(m.count)")
+
+    // Half of a struct written over, and a word that spans its two fields.
+    var two = Two(low: 1, high: 2)
+    Memory.withPointer(to: &two) { at in
+        unsafe {
+            print(at.load(as: U64.self) == 0x2_0000_0001)
+            (at.cast(to: U32.self) + 1).store(9)
+            at.storeBytes(of: 5 as U8, byteOffset: 1)
+        }
+    }
+    print("\(two.low) \(two.high)")
+
+    // One field of a struct in memory, by itself: the others stay.
+    unsafe {
+        let p = RawPtr<Mixed>.allocate(count: 1)
+        p.initialize(to: m)
+        p.storeBytes(of: 0x1234 as U16, byteOffset: 2)
+        print(p.load(as: U8.self))
+        let again = p.load()
+        print("\(again.small) \(again.half) \(again.text) \(again.node.value)")
+        p.deinitialize()
+        p.deallocate()
+    }
+
+    let shapes: Shape[>..] = [.Empty, .Square(side: 4), .Named(name: "named", owner: node)]
+    for shape in shapes {
+        match carried(shape) {
+            case .Empty => print("empty")
+            case .Square(let side) => print("square \(side)")
+            case .Named(let name, let owner) => print("\(name) \(owner === node)")
+        }
+    }
+
+    let base = 10
+    let held = carried(Held(maybe: node, nobody: none, flag: none, char: 'x', shape: none, result: .Failed("why"), list: [1, 2, 3], nothing: [], view: [4, 5, 6, 7][1..<3], run: { $0 + base }, pair: (3, "three"), bound: ["p", "q"], back: node))
+    print("\(held.maybe === node) \(held.nobody == none) \(held.flag == none) \(held.char == 'x') \(held.shape == none) \(held.back === node)")
+    if case .Failed(let why) = held.result {
+        print(why)
+    }
+    print("\(held.list) \(held.nothing) \(held.view) \(held.run(1)) \(held.pair.0) \(held.pair.1) \(held.bound.count) \(held.bound[1])")
+    let leaf = Leaf("leaf")
+    let any: any Equatable = leaf
+    print(carried(any) is Leaf)
+    let type = carried((3 as U8, Node.self as Type)).1
+    print("\(type) \(type == Node.self)")
+    let lanes = carried(SIMD<F32, 3>([1.5, 2.5, 3.5]))
+    print(lanes[0] + lanes[1] * lanes[2])
+    print(carried(none as Bool??) == none)
+}
+//=== a-words-bits-and-an-enums-tag
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+final class Node {
+    let value: Int
+    init(_ value: Int) { self.value = value }
+}
+union Kind {
+    First
+    Second(U32)
+    Third(Node)
+}
+@main
+fn main() {
+    unsafe {
+        // A reference is the address ObjectIdentity has, wherever it is held.
+        let node = Node(3)
+        let p = RawPtr<Node?>.allocate(count: 2)
+        p.initialize(to: node)
+        p.initialize(to: none, at: 1)
+        let word = p.load(as: U64.self)
+        print(word != 0 && p.load(as: U64.self, byteOffset: 8) == 0)
+        // Written over a none: the same object, now held twice.
+        p.storeBytes(of: word, byteOffset: 8)
+        p.storeBytes(of: 0 as U64)
+        print(p.load() == none)
+        print(p.move(at: 1)?.value ?? 0)
+        p.deallocate()
+
+        let k = RawPtr<Kind>.allocate(count: 1)
+        k.initialize(to: .Second(0xABCD))
+        print(k.load(as: U8.self))
+        print(k.load(as: U32.self, byteOffset: 8))
+        k.storeBytes(of: 77 as U32, byteOffset: 8)
+        if case .Second(let n) = k.load() {
+            print(n)
+        }
+        k.storeBytes(of: 0 as U8)
+        if case .First = k.load() {
+            print("first")
+        }
+        k.deallocate()
+
+        let c = RawPtr<Char?>.allocate(count: 1)
+        c.initialize(to: none)
+        print(c.load(as: U32.self))
+        c.storeBytes(of: 0x41 as U32)
+        print(c.load() == 'A')
+        c.deallocate()
+    }
+}
+//=== the-interpreter-traps-on-bits-that-are-no-reference
+//@ run: interpret --steps 10000000
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+@main
+fn main() {
+    unsafe {
+        let p = RawPtr<String>.allocate(count: 1)
+        p.storeBytes(of: 12345 as U64)
+        print(p.load())
+    }
+}
+//=== the-interpreter-refuses-an-objects-own-bytes
+//@ run: interpret --steps 10000000
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+@main
+fn main() {
+    unsafe {
+        let p = RawPtr<String>.allocate(count: 1)
+        p.initialize(to: "text")
+        print(RawPtr<U64>(address: p.load(as: Int.self)).load())
+    }
+}
+//=== the-interpreter-traps-on-part-of-a-reference
+//@ run: interpret --steps 10000000
+//@ env: SABLE_CHECK_LEAKS=1
+module P
+@main
+fn main() {
+    var text = "whole"
+    Memory.withPointer(to: &text) { at in
+        unsafe { at.storeBytes(of: 1 as U8, byteOffset: 5) }
+    }
+}

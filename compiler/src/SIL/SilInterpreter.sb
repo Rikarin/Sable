@@ -178,6 +178,11 @@ public final class SilInterpreter {
         /// they keep alive no leak.
         var immortal: (type: SilType, object: Counted)[>..] = []
 
+        /// The last address given to an object, 0 before the first
+        /// (SilInterpreterBytes.sb): an object keeps its own from one
+        /// program of a session to the next.
+        var lastIdentity: Int = 0
+
         /// The globals' storage, made as each is first reached.
         var globals: Dictionary<String, Slot> = [:]
 
@@ -470,10 +475,6 @@ public final class SilInterpreter {
     /// leaked by design, and counted in 'liveObjects'.
     public var panicsCaught: Int = 0
 
-    /// The last object's 'object_address' (SilInterpreterRaw.sb): each is 16
-    /// past it, as allocations are aligned natively.
-    var nextIdentity: Int = 0x1000
-
     // SilInterpreterHeap.sb: the number each object made while a watch was
     // open was made with; the number of the last object made before each
     // open watch opened, innermost last; and how many have been made.
@@ -523,6 +524,12 @@ public final class SilInterpreter {
     var rawStarts: Int[>..] = []
     var rawNext: Int = 0x1_0000
     var loans: Loan[>..] = []
+
+    // SilInterpreterBytes.sb: what each address that a reference was
+    // written out as refers to; and the address given to each function,
+    // type's metadata and witness table, by name.
+    var addressed: Dictionary<Int, any Any> = [:]
+    var namedAddresses: Dictionary<String, Int> = [:]
 
     /// How deep the one thread is pinned (runtime/epochs.c); the raw blocks
     /// retired while it was pinned, to free as it unpins; the blocks
@@ -676,6 +683,10 @@ abstract class Counted: Hashable {
     var onStack: Bool = false
     var freed: Bool = false
 
+    /// Its address, given when first asked for (SilInterpreter.addressOf);
+    /// 0 until then.
+    var identity: Int = 0
+
     /// Its count reached zero past 'releaseNesting' nested releases: it
     /// waits to be destroyed.
     var deferred: Bool = false
@@ -754,9 +765,6 @@ final class HeapObject: Counted {
     /// The entry its weak references share, made when the first is.
     var side: WeakEntry? = none
 
-    /// Its 'object_address', given when first asked for; 0 until then.
-    var identity: Int = 0
-
     init(_ type: ClassType) {
         self.type = type
         fields = AnyValue[>..](repeating: none, count: type.fields.count)
@@ -770,6 +778,9 @@ final class HeapObject: Counted {
 final class WeakEntry {
     weak var target: HeapObject? = none
     var count: Int = 0
+
+    /// Its address, as an object's.
+    var identity: Int = 0
 
     init(_ target: HeapObject) {
         self.target = target
@@ -2650,15 +2661,7 @@ extension SilInterpreter {
 
             // A number for each object, given when first asked for, that no
             // other has: an address, natively (ObjectIdentity).
-            case "object_address" => {
-                let identified = try SilInterpreter.alive(operands[0]! as! HeapObject)
-                if identified.identity == 0 {
-                    nextIdentity += 16
-                    identified.identity = nextIdentity
-                }
-
-                return identified.identity
-            }
+            case "object_address" => return addressOf(try SilInterpreter.alive(operands[0]! as! HeapObject))
 
             case "ref_identical" => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
 

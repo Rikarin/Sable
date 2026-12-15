@@ -209,6 +209,11 @@ extension FunctionLowering {
             return hold(emit(LoadBorrowInst(place)))
         }
 
+        // So is the caller's, lent to be changed: an 'inout' parameter (#971).
+        if let place = lentPlace(expression) {
+            return hold(emit(LoadBorrowInst(place)))
+        }
+
         // And what 'x!' gives, which stays in 'x' (#972).
         if let held = unwrappedLent(expression) {
             return held
@@ -219,7 +224,7 @@ extension FunctionLowering {
         if let index = expression as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, let elementType = lowerType(expression.type), SilGen.isMoveOnly(elementType), sub(index.receiver.type) is ArrayTypeSymbol, !isInlineArray(index.receiver) {
             let elements = index.receiver
             let elementIndex = index.indices[0]
-            if let arrayPlace = moveOnlyPlace(elements) {
+            if let arrayPlace = moveOnlyPlace(elements) as SilValue? ?? lentPlace(elements) {
                 if let at = self.expression(elementIndex) {
                     return hold(emit(LoadBorrowInst(emit(BuiltinInst("array_element_addr", .address(elementType), [arrayPlace, at])))))
                 }
@@ -530,6 +535,27 @@ extension FunctionLowering {
         }
 
         return none
+    }
+
+    /// Where the caller keeps a move-only value the function is lent to
+    /// change: an 'inout' parameter's address, or 'self''s; or none.
+    fn lentPlace(_ expression: BoundExpression) -> SilValue? {
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return lentPlace(conversion.operand)
+        }
+
+        var place: SilValue? = none
+        if let access = expression as? BoundParameterAccess, !access.isNarrowed, FunctionLowering.isByAddress(access.parameter) {
+            place = parameters[access.parameter]
+        } else if expression is BoundSelfAccess {
+            place = selfAddress
+        }
+
+        guard let at = place, let address = at.type as? AddressType, SilGen.isMoveOnly(address.pointee) else {
+            return none
+        }
+
+        return at
     }
 
     /// A move-only local kept in a box, because a closure captures it — here

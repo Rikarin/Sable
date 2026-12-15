@@ -245,6 +245,10 @@ for an `inout` or `out` argument, while `peek(m)` takes the plain argument.
 Anywhere else `&expr` makes a reference value, root-checked like any other:
 `let first = &bag.items[0]` is an `Item&`.
 
+A `@noncopy` value an `inout` parameter refers to may be read, called on and
+passed on to what borrows it, and replaced, but not moved out: the caller
+still has it.
+
 ### Exclusivity
 
 Swift's law of exclusivity: while an `inout` access is in progress, no other

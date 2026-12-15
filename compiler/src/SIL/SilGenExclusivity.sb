@@ -233,7 +233,7 @@ extension FunctionLowering {
 
     static fn pathOf(_ expression: BoundExpression) -> AccessPath? {
         if let conversion = expression as? BoundConversion,
-            conversion.conversionKind == .Identity || conversion.conversionKind == .Reference || conversion.conversionKind == .Dereference {
+            conversion.conversionKind == .Identity || conversion.conversionKind == .Reference || conversion.conversionKind == .Dereference || conversion.isForceUnwrap {
             return FunctionLowering.pathOf(conversion.operand)
         }
 
@@ -336,6 +336,10 @@ extension FunctionLowering {
         return walk.found
     }
 
+    /// Where a @noncopy value a call is lent is: one that can be copied is,
+    /// before the call, and what the call changes is not what it was given.
+    fn lentPath(_ expression: BoundExpression) -> AccessPath? => isMoveOnly(expression) ? FunctionLowering.pathOf(expression) : none
+
     /// Reports a call whose accesses overlap, one of them a change.
     fn checkExclusivity(_ call: BoundCall, _ callee: FunctionSymbol, _ mutatingReceiver: Bool) {
         var accesses: CallAccess[>..] = []
@@ -343,6 +347,12 @@ extension FunctionLowering {
             accesses.append(CallAccess(path: selfPath, modify: true, what: "the call to the mutating '\(callee.name)' changes it", inClosure: false, syntax: receiver.syntax))
         } else if mutatingReceiver && call.receiver == none && !callee.isStatic && selfAddress != none {
             accesses.append(CallAccess(path: AccessPath(.SelfKey, [], "self"), modify: true, what: "the call to the mutating '\(callee.name)' changes it", inClosure: false, syntax: call.syntax))
+        }
+
+        var lends = false
+        if !mutatingReceiver, let receiver = call.receiver, let path = lentPath(receiver) {
+            accesses.append(CallAccess(path: path, modify: false, what: "the call to '\(callee.name)' is of a @noncopy value, so it is lent", inClosure: false, syntax: receiver.syntax))
+            lends = true
         }
 
         var i = 0
@@ -358,6 +368,9 @@ extension FunctionLowering {
                 }
 
                 accesses.append(CallAccess(path: path, modify: modifier == .InOut || modifier == .Out, what: what, inClosure: false, syntax: call.arguments[i].syntax))
+            } else if modifier != .Consuming, callee.functionKind != .Initializer, let path = lentPath(call.arguments[i]) {
+                accesses.append(CallAccess(path: path, modify: false, what: "argument \(i + 1) ('\(parameter.name)') is @noncopy, so it is lent", inClosure: false, syntax: call.arguments[i].syntax))
+                lends = true
             }
 
             i += 1
@@ -397,8 +410,8 @@ extension FunctionLowering {
                         .ERR_OverlappingAccess,
                         call.syntax.span,
                         "overlapping accesses to '\(shorter.text)' for the length of the call: \(first.what), and \(second.what); "
-                        + "to fix it, copy one into a local first ('var copy = \(second.path.text)' … then write it back), "
-                        + "or pass storage that does not overlap"
+                        + (lends ? "to fix it, read what the call needs of it into a local first, or pass storage that does not overlap"
+                            : "to fix it, copy one into a local first ('var copy = \(second.path.text)' … then write it back), or pass storage that does not overlap")
                     )
                     if let at = first.syntax {
                         diagnostic.related.append(.at(at, first.what))

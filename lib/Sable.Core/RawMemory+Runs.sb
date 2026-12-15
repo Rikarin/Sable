@@ -106,124 +106,141 @@ fn differ16(_ a: Int, _ b: Int) -> SIMDMask<16> {
     }
 }
 
-/// The 'length' bytes at 'from' copied to 'to', an element of 'stride'
-/// bytes at a time, from the first: 'to' is not after 'from' where they
-/// overlap.
+/// The 'length' bytes at 'from', elements of 'stride' bytes, moved to 'to',
+/// where they may overlap: more than 64 in one go, and fewer with no call.
+/// Those of elements of four bytes or more are moved one element at a time,
+/// and not as blocks: a block read over elements written just before, as an
+/// insertion in a short array reads them, waits for each of them.
 @inline(always)
-fn copyElements(_ to: Int, _ from: Int, _ length: Int, _ stride: Int) {
-    var i = 0
-    while i < length {
-        unsafe {
-            RawMemory.copy(to: to &+ i, from: from &+ i, stride)
-        }
-
-        i &+= stride
-    }
-}
-
-/// The 'length' bytes at 'from' moved to 'to', where they may overlap:
-/// up to 64 an element at a time, with no call, and more in one go.
-@inline(always)
-fn moveElements(_ to: Int, _ from: Int, _ length: Int, _ stride: Int) {
-    if length > 64 {
-        unsafe {
+fn moveBytes(_ to: Int, _ from: Int, _ length: Int, _ stride: Int) {
+    unsafe {
+        if length > 64 {
             RawMemory.copy(to: to, from: from, length)
+        } else if stride < 4 {
+            moveShort(to, from, length)
+        } else if to <= from {
+            var i = 0
+            while i < length {
+                RawMemory.copy(to: to &+ i, from: from &+ i, stride)
+                i &+= stride
+            }
+        } else {
+            var i = length
+            while i > 0 {
+                i &-= stride
+                RawMemory.copy(to: to &+ i, from: from &+ i, stride)
+            }
         }
-    } else if to <= from {
-        copyElements(to, from, length, stride)
-    } else {
-        copyElementsBack(to, from, length, stride)
     }
 }
 
-/// copyElements from the last element: 'to' is not before 'from' where
-/// they overlap.
+/// Up to 64 bytes moved, where they may overlap, as their first and their
+/// last 32, 16, 8 or 4, which cover them, all read before any is written.
 @inline(always)
-fn copyElementsBack(_ to: Int, _ from: Int, _ length: Int, _ stride: Int) {
-    var i = length
-    while i > 0 {
-        i &-= stride
+fn moveShort(_ to: Int, _ from: Int, _ length: Int) {
+    if length >= 32 {
+        moveEnds(to, from, length &- 32, SIMD<U8, 32>.self)
+    } else if length >= 16 {
+        moveEnds(to, from, length &- 16, SIMD<U8, 16>.self)
+    } else if length >= 8 {
+        moveEnds(to, from, length &- 8, U64.self)
+    } else if length >= 4 {
+        moveEnds(to, from, length &- 4, U32.self)
+    } else if length > 0 {
+        // One, two or three: the middle one is the first or the last where
+        // there are fewer.
         unsafe {
-            RawMemory.copy(to: to &+ i, from: from &+ i, stride)
+            let middle: U8 = RawMemory.load(from &+ length / 2)
+            moveEnds(to, from, length &- 1, U8.self)
+            RawMemory.initialize(to &+ length / 2, middle)
         }
     }
 }
 
-/// The 'left + right' bytes at 'base', whole elements of 'stride' bytes,
-/// rotated so that the first 'left' are last: what 'rotate' does but for
-/// one element brought round. Bytes are moved a side or a block of whole
-/// elements at a time, never part of an element, as the SIL interpreter
-/// keeps a value whole. Where the shorter side is up to 256 bytes it is set
-/// aside in the frame, the longer moved over it in one go, and the shorter
-/// put back after it: each byte moves once. Two longer sides are swapped
-/// into place a block of whole elements at a time through the frame,
-/// needing no memory of their own; only elements of more than 256 bytes are
-/// set aside in memory of their own. Out of line: the callers inline only
-/// the one-element case.
+/// The 'T' at 'from' and the one 'last' bytes after it moved to 'to'.
+@inline(always)
+fn moveEnds<T>(_ to: Int, _ from: Int, _ last: Int, _ type: T.Type) {
+    unsafe {
+        let a: T = RawMemory.loadUnaligned(from)
+        let b: T = RawMemory.loadUnaligned(from &+ last)
+        RawMemory.initializeUnaligned(to, a)
+        RawMemory.initializeUnaligned(to &+ last, b)
+    }
+}
+
+/// The 'left + right' bytes at 'base' rotated so that the first 'left' are
+/// last: what 'rotate' does but for one element brought round. While both
+/// sides are longer than 256 bytes, the shorter is swapped with as many
+/// bytes of the longer, those next to the other end of it, which puts them
+/// where they belong and leaves the rest to rotate the same way. Then the
+/// shorter side is set aside in the frame, the longer moved over it in one
+/// go, and the shorter put back after it. Out of line: the callers inline
+/// only the one-element case.
 @inline(never)
-fn rotateBytes(_ base: Int, _ left: Int, _ right: Int, stride: Int) {
-    let aside = left < right ? left : right
+fn rotateBytes(_ base: Int, _ left: Int, _ right: Int) {
+    var at = base
+    var a = left
+    var b = right
+    while a > 256 && b > 256 {
+        if a <= b {
+            // A B1 B2, |B1| = |A|: B1 A B2, and A B2 is left to rotate.
+            swapBytes(at, at &+ a, a)
+            at &+= a
+            b &-= a
+        } else {
+            // A1 A2 B, |A2| = |B|: A1 B A2, and A1 B is left to rotate.
+            swapBytes(at &+ a &- b, at &+ a, b)
+            a &-= b
+        }
+    }
+
     var block = (SIMD<U8, 64>(), SIMD<U8, 64>(), SIMD<U8, 64>(), SIMD<U8, 64>())
     unsafe {
         let frame = RawMemory.addressOf(&block)
-        if aside > 256 && stride <= 256 {
-            swapRotate(base, left, right, frame, 256 / stride * stride)
+        if a <= b {
+            RawMemory.copy(to: frame, from: at, a)
+            RawMemory.copy(to: at, from: at &+ a, b)
+            RawMemory.copy(to: at &+ b, from: frame, a)
         } else {
-            let scratch = aside <= 256 ? frame : RawMemory.allocate(aside, 16)
-            if left <= right {
-                RawMemory.copy(to: scratch, from: base, left)
-                RawMemory.copy(to: base, from: base &+ left, right)
-                RawMemory.copy(to: base &+ right, from: scratch, left)
-            } else {
-                RawMemory.copy(to: scratch, from: base &+ left, right)
-                RawMemory.copy(to: base &+ right, from: base, left)
-                RawMemory.copy(to: base, from: scratch, right)
-            }
-
-            if aside > 256 {
-                RawMemory.free(scratch)
-            }
+            RawMemory.copy(to: frame, from: at &+ a, b)
+            RawMemory.copy(to: at &+ b, from: at, a)
+            RawMemory.copy(to: at, from: frame, b)
         }
 
         RawMemory.addressEnd(&block)
     }
 }
 
-/// Two long sides rotated in place: the shorter swapped with as many bytes
-/// of the longer, those next to the other end of it, which puts them where
-/// they belong, and what is left rotated the same way, until a side is
-/// empty. Each side stays a whole number of elements.
-fn swapRotate(_ base: Int, _ left: Int, _ right: Int, _ scratch: Int, _ chunk: Int) {
-    var at = base
-    var a = left
-    var b = right
-    while a > 0 && b > 0 {
-        if a <= b {
-            // A B1 B2, |B1| = |A|: B1 A B2, and A B2 is left to rotate.
-            swapBytes(at, at &+ a, a, scratch, chunk)
-            at &+= a
-            b &-= a
-        } else {
-            // A1 A2 B, |A2| = |B|: A1 B A2, and A1 B is left to rotate.
-            swapBytes(at &+ a &- b, at &+ a, b, scratch, chunk)
-            a &-= b
-        }
+/// The 'length' bytes at the two addresses, which do not overlap, swapped:
+/// sixty-four a step, in the widest registers the processor has, then eight
+/// and then one.
+@vectorised
+fn swapBytes(_ a: Int, _ b: Int, _ length: Int) {
+    var i = 0
+    while i &+ 64 <= length {
+        swapValues(a &+ i, b &+ i, SIMD<U8, 64>.self)
+        i &+= 64
+    }
+
+    while i &+ 8 <= length {
+        swapValues(a &+ i, b &+ i, U64.self)
+        i &+= 8
+    }
+
+    while i < length {
+        swapValues(a &+ i, b &+ i, U8.self)
+        i &+= 1
     }
 }
 
-/// The 'length' bytes at the two addresses, which do not overlap, swapped
-/// through the scratch, 'chunk' bytes (whole elements) at a time.
-fn swapBytes(_ a: Int, _ b: Int, _ length: Int, _ scratch: Int, _ chunk: Int) {
-    var i = 0
-    while i < length {
-        let n = length &- i < chunk ? length &- i : chunk
-        unsafe {
-            RawMemory.copy(to: scratch, from: a &+ i, n)
-            RawMemory.copy(to: a &+ i, from: b &+ i, n)
-            RawMemory.copy(to: b &+ i, from: scratch, n)
-        }
-
-        i &+= n
+/// The 'T's at the two addresses swapped.
+@inline(always)
+fn swapValues<T>(_ a: Int, _ b: Int, _ type: T.Type) {
+    unsafe {
+        let x: T = RawMemory.loadUnaligned(a)
+        let y: T = RawMemory.loadUnaligned(b)
+        RawMemory.initializeUnaligned(a, y)
+        RawMemory.initializeUnaligned(b, x)
     }
 }
 

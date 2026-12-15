@@ -362,6 +362,17 @@ bool sable_metadata_is_subtype(const SableTypeMetadata *type, const SableTypeMet
         }
     }
 
+    // A value of one of a union's types is one of the union (#983).
+    if ((of->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        for (int64_t i = 0; i < of->argument_count; i++) {
+            if (sable_metadata_is_subtype(type, type_argument(of, i))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     for (const SableTypeMetadata *at = superclass_of(type); at != NULL; at = superclass_of(at)) {
         if (sable_metadata_equal(at, of)) {
             return true;
@@ -400,9 +411,30 @@ const SableTypeMetadata *sable_opaque_type(const void *value, const SableTypeMet
     return type;
 }
 
-// Where what sable_opaque_type gives the type of is: the value, or what the
-// existential or the 'any Error' it is holds.
+const SableTypeMetadata *sable_union_case_metadata(const void *value, const SableTypeMetadata *type);
+void *sable_union_case_payload(void *value, const SableTypeMetadata *type);
+
+// The type of what a value is asked by a cast or a test: its dynamic type,
+// and for a union, that of what it holds (#983).
+const SableTypeMetadata *sable_opaque_held_type(void *value, const SableTypeMetadata *type) {
+    while ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        const SableTypeMetadata *held = sable_union_case_metadata(value, type);
+        value = sable_union_case_payload(value, type);
+        type = held;
+    }
+
+    return sable_opaque_type(value, type);
+}
+
+// Where what sable_opaque_held_type gives the type of is: the value, or what
+// the existential, the 'any Error' or the union it is holds.
 void *sable_opaque_held(void *value, const SableTypeMetadata *type) {
+    while ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        const SableTypeMetadata *held = sable_union_case_metadata(value, type);
+        value = sable_union_case_payload(value, type);
+        type = held;
+    }
+
     bool boxed = type->kind == SABLE_KIND_EXISTENTIAL || is_any_error(type);
     void *box = boxed ? *(void *const *)value : NULL;
     return box == NULL ? value : sable_box_held(box);
@@ -540,8 +572,6 @@ void *sable_enum_payload(void *value, const SableTypeMetadata *type);
 void sable_enum_inject(void *value, int64_t tag, const SableTypeMetadata *type);
 void *sable_opaque_erase_error(void *value, const SableTypeMetadata *type);
 static bool is_error_object(const SableTypeMetadata *type);
-const SableTypeMetadata *sable_union_case_metadata(const void *value, const SableTypeMetadata *type);
-void *sable_union_case_payload(void *value, const SableTypeMetadata *type);
 
 // What boxes an error of each type unspecialised code may throw on as
 // 'any Error' (#297): registered by each image as it starts, as describers
@@ -990,6 +1020,16 @@ int64_t sable_callable_image(int64_t index) {
 static void *box_made(void *value, const SableTypeMetadata *type);
 
 void *sable_opaque_box(void *buffer, const SableTypeMetadata *type) {
+    // Of a union, the value it holds: no box holds a union (#983).
+    while ((type->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        const SableTypeMetadata *held = sable_union_case_metadata(buffer, type);
+        void *own = sable_opaque_alloc(held);
+        held->witnesses->initialize_with_take(own, sable_union_case_payload(buffer, type), held);
+        free(buffer);
+        buffer = own;
+        type = held;
+    }
+
     // An existential's value is in a box already: that one, taken.
     if (type->kind == SABLE_KIND_EXISTENTIAL) {
         void *held = *(void **)buffer;
@@ -1129,14 +1169,13 @@ bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) 
     }
 
     const SableTypeMetadata *held = sable_box_value_metadata(box);
-    // To a structural union: one of its cases' types, put in it.
+    // To a structural union: one of its cases' types, put in it, each asked
+    // for as a cast to it asks.
     if ((to->flags & SABLE_TYPE_STRUCTURAL) != 0) {
+        const SableTypeMetadata *instance = union_instance(to);
+        memset(into, 0, (size_t)to->size);
         for (int64_t i = 0; i < to->argument_count; i++) {
-            if (sable_metadata_is_subtype(held, type_argument(to, i))) {
-                const SableTypeMetadata *instance = union_instance(to), *type = type_argument(to, i);
-                int64_t from = type->alignment > (int64_t)sizeof(SableObject) ? type->alignment : (int64_t)sizeof(SableObject);
-                memset(into, 0, (size_t)to->size);
-                type->witnesses->initialize_with_copy(sable_enum_payload(into, instance), (char *)box + from, type);
+            if (sable_existential_cast(box, type_argument(to, i), sable_enum_payload(into, instance))) {
                 sable_enum_inject(into, i, instance);
                 return true;
             }

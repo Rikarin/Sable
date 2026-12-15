@@ -28,6 +28,31 @@ the exception, as what a throw of several error types widens to: a union with it
 is any error at all, so its other members are Errors too, and `Int | any Error`
 is refused (S3150).
 
+**An existential holds what the union holds.** A union put in an existential
+— an `any Any`, or in code generic over what it catches an `any Debug` or an
+`any Error` of a union of errors — is the value it holds, as the type that
+value has: no existential holds a union. Of
+
+```sable
+let u: Int | String = 3
+let a: any Any = u
+```
+
+`a` is the `any Any` that `3` is: `a is Int`, `a as? Int` is 3, `type(of: a)`
+is `Int`, its witnesses are Int's, and nothing tells it was ever a union's.
+That is so wherever the box is made: in generic code with `T` the union, in
+code compiled once for every type (docs/06 §6.2), and in another unit or
+package, as the code that asks the box cannot know which type was written
+where it was made. Only the value itself is so: an array, a tuple or an
+optional of unions is boxed as the type it is (a boxed `(Int | String)?` is
+no `Int`, as a boxed `Int?` is none).
+
+The other way, a value is one of a union where it is one of the union's
+types: `x is (Int | String)`, `x as? (Int | String)` and the patterns ask an
+existential for each of them in turn, and so get back a union that was put in,
+or any value that could have been. A `Type` agrees: `Int.self` is a subtype of
+`(Int | String).self`. `type(of: u)` of the union itself stays its static type.
+
 ---
 
 ## 3.2 Protocols and witness tables
@@ -492,6 +517,7 @@ The subtyping relation is deliberately small:
   T            <: any P        when T: P  (existential erasure, boxes)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
+  A | B        <: any Any                 (what the union holds, boxed: §3.1)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)

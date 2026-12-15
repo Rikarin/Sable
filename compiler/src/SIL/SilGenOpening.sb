@@ -265,6 +265,17 @@ extension SilGen {
             return
         }
 
+        // No box holds a union, but what it holds (#983).
+        if TypeMetadata.isStructuralUnion(described), let enumType = described as? EnumType {
+            for each in enumType.cases {
+                if let payload = each.payload {
+                    boxer(payload)
+                }
+            }
+
+            return
+        }
+
         let value = FlagsType.stored(described)
         let root = existentialBoxRoot()
         let box = existentialBox(value)
@@ -440,8 +451,10 @@ extension SilGen {
     /// values, to one of existentials (#297 stage 6): compiled once, given
     /// where the optional is (which it takes) or the array, the type's
     /// metadata and the existential's tables; each value is boxed by the
-    /// type's boxer.
-    fn manyEraser(_ erased: SilType, _ layout: StructType, _ tables: Int) -> (name: String, type: FunctionType) {
+    /// type's boxer. Where the type may be a union, each box is asked for
+    /// its metadata and, by the registry, the tables of the protocols
+    /// 'asked', as it holds what the union held (#983).
+    fn manyEraser(_ erased: SilType, _ layout: StructType, _ tables: Int, _ asked: NamedTypeSymbol[>..]?) -> (name: String, type: FunctionType) {
         let opaque = OpaqueType("E")
         let optional = erased as? EnumType
         var source: SilType = ArrayType(opaque)
@@ -451,7 +464,7 @@ extension SilGen {
             family = "optional"
         }
 
-        let name = "$erase$\(family)$\(SilGen.sanitise(layout.description))"
+        let name = "$erase$\(family)$\(SilGen.sanitise(layout.description))\(asked == none ? "" : "$held")"
         var parameterTypes: SilType[>..] = [source, .metadata]
         for _ in 0..<tables {
             parameterTypes.append(.witnessTable)
@@ -482,6 +495,13 @@ extension SilGen {
             let box = block.append(BuiltinInst("opaque_box", existentialBoxRoot(), [into, metadata]))
             var fields: SilValue[>..] = [box, metadata]
             fields.append(contentsOf: given)
+            if let protocols = asked {
+                fields = [box, block.append(BuiltinInst("box_metadata", .metadata, [box]))]
+                for protocolType in protocols {
+                    fields.append(block.append(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(protocolType.originalDefinition))", .witnessTable, [fields[1]])))
+                }
+            }
+
             return block.append(StructInst(layout, fields))
         }
 
@@ -558,8 +578,10 @@ extension FunctionLowering {
             return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
         }
 
-        let tables = erasedTables(elementType, protocols, metadata)
-        let eraser = generator.manyEraser(erased, layout, tables.count)
+        let asked = mayBeUnion(elementType)
+        let tables = asked ? [] : erasedTables(elementType, protocols, metadata)
+        generator.erasingAny = generator.erasingAny || protocols.isEmpty
+        let eraser = generator.manyEraser(erased, layout, tables.count, asked ? protocols : none)
         var passed = value
         if value.type != eraser.type.parameters[0] {
             passed = emit(BuiltinInst(value.type is AddressType ? "opaque_cast" : "opaque_borrow_as", eraser.type.parameters[0], [value]))
@@ -847,9 +869,8 @@ extension FunctionLowering {
         }
 
         let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
-        let tables = erasedTables(opened, protocols, metadata)
-        var fields: SilValue[>..] = [box, metadata]
-        fields.append(contentsOf: tables)
+        var fields: SilValue[>..] = [box]
+        fields.append(contentsOf: boxedAs(box, opened, metadata, protocols, { self.erasedTables(opened, protocols, metadata) }))
         return emit(StructInst(layout, fields))
     }
 

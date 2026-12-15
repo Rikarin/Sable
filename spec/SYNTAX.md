@@ -1978,6 +1978,9 @@ of the value it holds: `none` is no `T`, and `as!` of it traps.
 Of a structural union they ask the same of the value it holds, whichever case
 that is: of an `Int | Dog | Cat`, `u as? Cat`, `u is Animal`, `u as? any Named`
 for the cases that conform, and `u as? (Dog | Int)` for a narrower union.
+A union put in an existential is the value it holds (docs/03 §3.1): of
+`let a: any Any = u`, `a as? Cat` is the same Cat, and `x as? (Dog | Int)` of
+any existential or `any Error` is the value it holds, where that is one of them.
 
 After `x is AnyObject` an `x` whose type is no class is an `AnyObject`, the object
 it holds; one whose type is a class keeps it.

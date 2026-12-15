@@ -776,7 +776,7 @@ extension SilGen {
         let cast = SilFunction(name, type)
         let entry = cast.addBlock()
         let box = entry.addArgument(root)
-        if target.equals(core.anyError) {
+        if target.equals(core.anyError) || wanted == anyErrorType() {
             heldErrorCast(cast, entry, box, optional, at)
             madeBoxCast(cast, target, at)
             return (name: name, type: type)
@@ -786,6 +786,40 @@ extension SilGen {
         _ = joined.append(ReturnInst(joined.addArgument(optional)))
         let someIndex = optional.caseIndex("Some")
         let noneIndex = optional.caseIndex("None")
+
+        // A union: no box holds one, but a value of one of its types (#983),
+        // asked for in turn, in their cases' order, as the runtime asks.
+        if let unionType = StructuralUnionTypeSymbol.of(target), let enumType = wanted as? EnumType {
+            _ = silModule.add(cast)
+            var block = entry
+            for i in 0..<enumType.cases.count {
+                guard let payload = enumType.cases[i].payload, let member = unionType.cases.first(where: { c in
+                    self.lower(c).map({ $0 == payload }) ?? false
+                }),
+                    let heldCast = existentialCast(member, at), let heldOptional = heldCast.type.result as? EnumType else {
+                    continue
+                }
+
+                let held = block.append(ApplyInst(block.append(FunctionRefInst(heldCast.name, heldCast.type)), heldOptional, [box]))
+                let one = cast.addBlock()
+                let other = cast.addBlock()
+                let heldSome = heldOptional.caseIndex("Some")
+                let carried = FunctionLowering.payload(one, heldOptional.cases[heldSome].payload)
+                _ = block.append(SwitchEnumInst(held, [(caseIndex: heldSome, target: one)], other))
+                let own = carried.type.isTrivial ? carried : one.append(CopyValueInst(carried))
+                let made = one.append(EnumInst(enumType, i, own))
+                if !held.type.isTrivial {
+                    _ = one.append(DestroyValueInst(held))
+                    _ = other.append(DestroyValueInst(held))
+                }
+
+                _ = one.append(BranchInst(joined, [one.append(EnumInst(optional, someIndex, made))]))
+                block = other
+            }
+
+            _ = block.append(BranchInst(joined, [block.append(EnumInst(optional, noneIndex, none))]))
+            return (name: name, type: type)
+        }
 
         let layout = target is ExistentialTypeSymbol ? wanted as? StructType : none
         if let known = layout, let tabled = tabledProtocols(known) {

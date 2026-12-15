@@ -712,10 +712,16 @@ void sable_object_moved_out(void *pointer) {
 
 // The end of a deinited object there is more to than giving its block back.
 __attribute__((noinline)) static void release_rest(SableObject *object) {
+    // Those made before its deinit read as none since before it; its deinit
+    // may have made one more, which would name memory that is another's.
+    if (object_flags(object) & SABLE_HAS_SIDE) {
+        sable_weak_object_died(object);
+    }
+
     // Unowned references hold the memory, not the object, until they go;
     // the last of them, on another thread, frees it once it sees it deinited.
     uint32_t flags = __atomic_load_n(&object->flags, __ATOMIC_ACQUIRE);
-    if ((flags >> SABLE_UNOWNED_SHIFT) > 0 || (flags & SABLE_HAS_SIDE)) {
+    if ((flags >> SABLE_UNOWNED_SHIFT) > 0) {
         flags = __atomic_fetch_or(&object->flags, SABLE_DEINITED, __ATOMIC_ACQ_REL);
         if ((flags >> SABLE_UNOWNED_SHIFT) > 0) {
             return;

@@ -4299,9 +4299,11 @@ that commits across every resource enlisted in it, or across none.
 ### Data
 
 `Sable.Data` (#117) is the interface every database driver is written
-against, as `System.Data.Common` is .NET's and `database/sql` Go's; the
-drivers themselves (SQLite, PostgreSQL, MySQL, SQL Server: #610) and the
-query layer (#118) are `sable-db`'s, outside the standard library.
+against, as `System.Data.Common` is .NET's and `database/sql` Go's. The
+drivers themselves are outside the standard library, each a package of its
+own in [SableLang/Clients](https://github.com/SableLang/Clients):
+`sable-sqlite`, `sable-postgres`, `sable-mysql` and `sable-sqlserver`. So is
+the query layer, `sable-db`, which no driver is part of.
 
 - **Two sides, as Go splits them.** A driver implements four small
   protocols: `DataDriver` (opens connections from a `ConnectionString`),
@@ -4386,7 +4388,7 @@ query layer (#118) are `sable-db`'s, outside the standard library.
   and Sable.Transactions, all core.
 
 What a driver maps to each member, for the four .NET providers the
-clients repository's drivers follow:
+drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 
 | Capability | Npgsql | Microsoft.Data.Sqlite | MySqlConnector | Microsoft.Data.SqlClient | `Sable.Data` |
 |---|---|---|---|---|---|
@@ -4410,10 +4412,12 @@ clients repository's drivers follow:
 | Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
 | Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
 
-Not here, by design: a SQL dialect, a query builder or migrations (#118),
-schema metadata (`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's
-own API), notifications (`LISTEN`), and multiple result sets from one
-statement (a driver gives the first; batches are statements of their own).
+Not here, by design: a SQL dialect, a query builder or migrations (the
+query layer's, `sable-db` in
+[SableLang/Clients](https://github.com/SableLang/Clients)), schema metadata
+(`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's own API),
+notifications (`LISTEN`), and multiple result sets from one statement (a
+driver gives the first; batches are statements of their own).
 
 ### Dependency injection
 
@@ -6114,9 +6118,24 @@ Outside the standard set, in the registry but team-maintained:
 ```
 sable-ui            retained-mode UI, platform-native backends
 sable-graphics      a thin Vulkan/Metal/D3D12 abstraction
-sable-db            database drivers and a query builder
+sable-db            the query layer: a query builder and migrations
 sable-web           an HTTP server framework
 ```
+
+The clients are in [SableLang/Clients](https://github.com/SableLang/Clients),
+`sable-db` among them, one package for each, so that a program builds only
+those it uses (SableLang/Clients#2). Their modules have no `Sable.` prefix,
+which is the standard library's:
+
+```
+sable-postgres      PostgreSQL          sable-redis         Redis
+sable-sqlite        SQLite              sable-mqtt          MQTT
+sable-mysql         MySQL               sable-amqp          AMQP
+sable-sqlserver     SQL Server          sable-kafka         Kafka
+                                        sable-kubernetes    Kubernetes
+```
+
+The server and the client of its real-time hubs are packages there too.
 
 ### Naming conventions
 

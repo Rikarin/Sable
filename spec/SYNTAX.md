@@ -1979,6 +1979,9 @@ Of a structural union they ask the same of the value it holds, whichever case
 that is: of an `Int | Dog | Cat`, `u as? Cat`, `u is Animal`, `u as? any Named`
 for the cases that conform, and `u as? (Dog | Int)` for a narrower union.
 
+After `x is AnyObject` an `x` whose type is no class is an `AnyObject`, the object
+it holds; one whose type is a class keeps it.
+
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.
 

@@ -503,20 +503,8 @@ int64_t sable_string_compare(const SableString *a, const SableString *b) {
     return a->length < b->length ? -1 : a->length > b->length ? 1 : 0;
 }
 
-// ---- Searching
+// ---- Searching (sable_string_split's)
 //
-// Sixteen bytes at a time (sable_bytes16, above), a scalar loop after for
-// what is left. A UTF-8 needle found byte for byte starts at a
-// scalar's first byte, and matches scalar for scalar, so a byte search is a
-// scalar search; the interpreter searches by scalar and finds the same place.
-//
-// Kept in C (#871): Sable reads a string's bytes only through checked loads
-// (string_utf8_load_U64), whose four checks a step LLVM does not fold,
-// where these loads have none. find_bytes and its callers — string_find,
-// string_utf8_find_range, string_index_of, string_contains, and
-// string_utf8_find_any's loop — move to Sable with a load of a string's
-// bytes that has no check, once the release that builds compiler/ has one.
-
 // Where the needle first occurs in the haystack, or null. Each block of
 // sixteen candidate starts is tested at once on the needle's first and last
 // bytes, which rarely both match by chance; only a candidate that passes is
@@ -553,32 +541,6 @@ static const char *find_bytes(const char *haystack, int64_t length, const char *
     }
 
     return NULL;
-}
-
-// Where 'part' next occurs in 'text' at or after scalar 'from' (taken as 0
-// when negative): its scalar index, or -1. Sable.Text's find, contains,
-// replacing, splitting and occurrences are written over it.
-int64_t sable_string_find(const SableString *text, const SableString *part, int64_t from) {
-    if (from < 0) {
-        from = 0;
-    }
-
-    if (from > text->count) {
-        return -1;
-    }
-
-    if (part->length == 0) {
-        return from;
-    }
-
-    int64_t start = offset_of(text, from);
-    const char *found = find_bytes(text->bytes + start, text->length - start, part->bytes, part->length);
-    if (found == NULL) {
-        return -1;
-    }
-
-    int64_t offset = found - text->bytes;
-    return text->count == text->length ? offset : from + count_scalars(text->bytes + start, offset - start);
 }
 
 SableString *sable_string_concat(const SableString *a, const SableString *b) {
@@ -698,69 +660,6 @@ int64_t sable_string_compare_range(const SableString *a, int64_t aFrom, int64_t 
     }
 
     return aLength < bLength ? -1 : aLength > bLength ? 1 : 0;
-}
-
-// Where the part's range of bytes first occurs inside the text's range: a
-// byte offset in the text, or -1.
-int64_t sable_string_utf8_find_range(const SableString *text, int64_t from, int64_t to, const SableString *part, int64_t partFrom, int64_t partTo) {
-    int64_t size = partTo - partFrom;
-    if (size > to - from) {
-        return -1;
-    }
-
-    if (size == 0) {
-        return from;
-    }
-
-    const char *found = find_bytes(text->bytes + from, to - from, part->bytes + partFrom, size);
-    return found == NULL ? -1 : found - text->bytes;
-}
-
-// Where the first byte of the text's range is that is in one of the ranges of
-// bytes, each the least and the greatest of it: an offset in the text, or -1.
-// Up to four of them are tested at once, sixteen bytes at a time.
-int64_t sable_string_utf8_find_any(const SableString *text, int64_t from, int64_t to, const SableString *ranges) {
-    const char *bytes = text->bytes;
-    const uint8_t *pairs = (const uint8_t *)ranges->bytes;
-    int64_t count = ranges->length / 2;
-    if (count == 0 || from >= to) {
-        return -1;
-    }
-
-    if (count == 1 && pairs[0] == pairs[1]) {
-        const char *found = memchr(bytes + from, pairs[0], (size_t)(to - from));
-        return found == NULL ? -1 : found - bytes;
-    }
-
-    int64_t i = from;
-    if (count <= 4) {
-        sable_bytes16 low[4], span[4];
-        for (int k = 0; k < 4; k++) {
-            int64_t pair = k < count ? k : count - 1;
-            low[k] = (sable_bytes16){ 0 } + pairs[2 * pair];
-            span[k] = (sable_bytes16){ 0 } + (uint8_t)(pairs[2 * pair + 1] - pairs[2 * pair]);
-        }
-
-        for (; i + 16 <= to; i += 16) {
-            sable_bytes16 v = load16(bytes + i);
-            sable_mask16 in = (sable_mask16)((v - low[0] <= span[0]) | (v - low[1] <= span[1]) | (v - low[2] <= span[2]) | (v - low[3] <= span[3]));
-            uint64_t bits = mask16_bits(in);
-            if (bits != 0) {
-                return i + __builtin_ctzll(bits) / MASK16_LANE_BITS;
-            }
-        }
-    }
-
-    for (; i < to; i++) {
-        uint8_t byte = (uint8_t)bytes[i];
-        for (int64_t k = 0; k < count; k++) {
-            if ((uint8_t)(byte - pairs[2 * k]) <= (uint8_t)(pairs[2 * k + 1] - pairs[2 * k])) {
-                return i;
-            }
-        }
-    }
-
-    return -1;
 }
 
 // ---- Validating UTF-8
@@ -962,34 +861,6 @@ static int64_t first_invalid_utf8(const uint8_t *bytes, int64_t length) {
 
 bool sable_string_buffer_valid(const char *bytes, int64_t length) {
     return first_invalid_utf8((const uint8_t *)bytes, length) < 0;
-}
-
-// Where the scalar first occurs in the bytes, or null: its UTF-8 encoding
-// searched for byte for byte (Searching, above), which, as UTF-8 is
-// self-synchronising, is found only where the whole scalar is. A value that
-// is no scalar's is found nowhere.
-static const char *find_scalar(const char *bytes, int64_t length, int32_t scalar) {
-    if (scalar < 0 || scalar > 0x10FFFF) {
-        return NULL;
-    }
-
-    char needle[4];
-    return find_bytes(bytes, length, needle, encode(scalar, needle));
-}
-
-int64_t sable_string_index_of(const SableString *s, int32_t scalar) {
-    const char *found = find_scalar(s->bytes, s->length, scalar);
-    if (found == NULL) {
-        return -1;
-    }
-
-    // Of an ASCII string, scalars are bytes: nothing to count.
-    int64_t offset = found - s->bytes;
-    return s->count == s->length ? offset : count_scalars(s->bytes, offset);
-}
-
-bool sable_string_contains(const SableString *s, int32_t scalar) {
-    return find_scalar(s->bytes, s->length, scalar) != NULL;
 }
 
 // Unicode's White_Space property (PropList.txt, 16.0): the scalars

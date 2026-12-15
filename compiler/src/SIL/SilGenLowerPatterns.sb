@@ -321,14 +321,11 @@ extension FunctionLowering {
         }
 
         if let test = node as? BoundTypeTestPattern {
-            // 'let e as Base' on a union that may hold an object of the class
-            // in more than its own case: in each (#949).
-            if let unionType = value.type as? EnumType, generator.isUnion(value.type), let tested = lowerType(test.testedType) as? ClassType, tested != generator.anyErrorType() {
-                let cases = relatedCases(unionType, tested)
-                if cases.contains(where: { unionType.cases[$0].payload != tested as SilType }) {
-                    unionClassPattern(test, value, tested, cases, matched, failed)
-                    return
-                }
+            // 'let e as Base' on a union a case of which may hold one though
+            // it is another type's: each such case asked (#949, #968).
+            if let unionType = StructuralUnionTypeSymbol.of(sub(test.inputType)), generator.isUnion(value.type), asksCases(unionType, test.testedType) {
+                unionPattern(test, value, matched, failed)
+                return
             }
 
             // 'let e as IoError' on a union: the case that carries it.
@@ -563,58 +560,6 @@ extension FunctionLowering {
         }
 
         fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
-    }
-
-    /// The cases of a union that may hold an object of a class: its own,
-    /// that of a class derived from it, or of one it derives from.
-    fn relatedCases(_ unionType: EnumType, _ tested: ClassType) -> Int[>..] {
-        var related: Int[>..] = []
-        for i in 0..<unionType.cases.count {
-            if let carried = unionType.cases[i].payload as? ClassType, carried != generator.anyErrorType(), carried.isSubclassOf(tested) || tested.isSubclassOf(carried) {
-                related.append(i)
-            }
-        }
-
-        return related
-    }
-
-    /// 'let e as Base' on a union, where Base is a class: matched by each
-    /// case whose class is it or derives from it, and by one of a class it
-    /// derives from whose object is one.
-    fn unionClassPattern(_ test: BoundTypeTestPattern, _ value: SilValue, _ tested: ClassType, _ cases: Int[>..], _ matched: SilBlock, _ failed: SilBlock) {
-        let unionType = value.type as! EnumType
-        let found = function.addBlock()
-        let object = found.addArgument(tested)
-        var targets: (caseIndex: Int, target: SilBlock)[>..] = []
-        var candidates: (payload: SilValue, block: SilBlock)[>..] = []
-        for i in cases {
-            let target = function.addBlock()
-            targets.append((caseIndex: i, target: target))
-            candidates.append((payload: FunctionLowering.payload(target, unionType.cases[i].payload), block: target))
-        }
-
-        jump(SwitchEnumInst(value, targets, failed))
-        for (payload, block) in candidates {
-            current = block
-            if (payload.type as! ClassType).isSubclassOf(tested) {
-                branch(found, [emit(CopyValueInst(payload.type == tested ? payload : emit(UpcastInst(payload, tested))))])
-                continue
-            }
-
-            let one = function.addBlock()
-            jump(CondBranchInst(emit(BuiltinInst("class_is:\(tested.name)", .bool, [payload])), one, [], failed, []))
-            current = one
-            branch(found, [emit(CopyValueInst(emit(UncheckedRefCastInst(payload, tested))))])
-        }
-
-        current = found
-        if let local = test.local {
-            bindLocal(local, object, test.syntax)
-        } else {
-            destroy(object)
-        }
-
-        branch(matched)
     }
 
     /// Whether a value of the known type is one of the type asked for is

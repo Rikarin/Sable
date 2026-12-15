@@ -1975,6 +1975,10 @@ optional: S2002 says to write `.Some` and `.None`.
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 
+Of a structural union they ask the same of the value it holds, whichever case
+that is: of an `Int | Dog | Cat`, `u as? Cat`, `u is Animal`, `u as? any Named`
+for the cases that conform, and `u as? (Dog | Int)` for a narrower union.
+
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.
 

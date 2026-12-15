@@ -62,8 +62,10 @@ extension FunctionLowering {
             for member in left.cases {
                 cases.append(unionCase(sub(declared), unionType, member))
             }
-        } else {
+        } else if !asksCases(unionType, narrowed) {
             cases.append(unionCase(sub(declared), unionType, narrowed))
+        } else {
+            return none
         }
 
         return cases.contains(-1) ? none : (whole: whole, cases: cases)
@@ -111,6 +113,12 @@ extension FunctionLowering {
 
         let narrowed = sub(expression.type)
         var held = sub(binding.declared)
+        // A union narrowed to what several of its cases may hold, 'u is
+        // Named', or to another type than the case's own (#968).
+        if let unionType = StructuralUnionTypeSymbol.of((held as? OptionalTypeSymbol)?.underlyingType ?? held), !held.equals(narrowed) {
+            return unionHolds(unionType, narrowed) ? binding.whole : none
+        }
+
         if narrowed is OptionalTypeSymbol {
             return none
         }
@@ -204,6 +212,10 @@ extension FunctionLowering {
         }
 
         let narrowed = sub(expression.type)
+        if StructuralUnionTypeSymbol.of(heldType) != none {
+            return unionForced(held, heldType, narrowed, expression, "a narrowed value that is not '\(castTarget(narrowed).toDisplayString())'")
+        }
+
         if narrowedNever(narrowed, heldType) {
             return neverNarrowed(expression, held, narrowed)
         }
@@ -446,6 +458,12 @@ extension FunctionLowering {
     /// A value where a union of its type is wanted: the case for its type,
     /// carrying it.
     fn inject(_ conversion: BoundConversion) -> SilValue? {
+        // With 'any Error' in it, any error at all: one made of the value.
+        let given = sub(conversion.operand.type)
+        if let lowered = lowerType(conversion.type), lowered == generator.anyErrorType(), given.equals(core.anyError) || Conversions.satisfies(given, core.error) {
+            return expression(BoundConversion(conversion.syntax, core.anyError, conversion.operand, given.equals(core.anyError) ? .Identity : .Existential))
+        }
+
         guard let unionType = StructuralUnionTypeSymbol.of(sub(conversion.type)), let enumType = lowerType(conversion.type) as? EnumType else {
             return missing(conversion, "a value of the union '\(conversion.type.toDisplayString())'")
         }
@@ -480,28 +498,28 @@ extension FunctionLowering {
     /// 'd is String' on a union: whether it holds that case.
     fn unionTypeTest(_ test: BoundTypeTest, _ unionType: StructuralUnionTypeSymbol) -> SilValue? {
         let index = unionCase(sub(test.operand.type), unionType, sub(test.testedType))
-        // A class that more than its own case may hold an object of (#949).
-        if let tested = lowerType(test.testedType) as? ClassType, tested != generator.anyErrorType(), let cased = lowerType(test.operand.type) as? EnumType,
-            relatedCases(cased, tested).contains(where: { cased.cases[$0].payload != tested as SilType }) {
-            guard let object = borrow(test.operand) else {
+        // Not just whether it holds one case: asked of each that may hold
+        // such a value (#949, #968), and no where none may.
+        if index < 0 || asksCases(unionType, test.testedType) {
+            guard let held = borrow(test.operand) else {
                 return none
             }
 
-            let matched = function.addBlock()
+            let found = function.addBlock()
             let failed = function.addBlock()
             let after = function.addBlock()
-            let found = after.addArgument(.bool)
-            unionClassPattern(BoundTypeTestPattern(test.syntax, test.operand.type, test.testedType, none), object, tested, relatedCases(cased, tested), matched, failed)
-            current = matched
+            let answer = after.addArgument(.bool)
+            heldAs(test, unionType, held, castTarget(test.testedType), binds: false, found, failed)
+            current = found
             branch(after, emit(IntegerLiteralInst(.bool, 1)))
             current = failed
             branch(after, emit(IntegerLiteralInst(.bool, 0)))
             current = after
-            end(object)
-            return found
+            end(held)
+            return answer
         }
 
-        guard index >= 0, let value = borrow(test.operand), let enumType = value.type as? EnumType else {
+        guard let value = borrow(test.operand), let enumType = value.type as? EnumType else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
         }
 
@@ -518,5 +536,278 @@ extension FunctionLowering {
         current = joined
         end(value)
         return answer
+    }
+
+    /// Whether a value of a type, which may be one known only as the program
+    /// runs, may be one of the type asked for: the same type, a class and one
+    /// derived from it, an existential and what may be in it, a type that
+    /// conforms and its protocol's existential. A union may be what any of
+    /// its cases may, and a union or an optional asked for is had where what
+    /// it would hold is.
+    fn unionHolds(_ member: TypeSymbol, _ tested: TypeSymbol) -> Bool {
+        let held = castTarget(member)
+        let asked = castTarget(tested)
+        if held.equals(asked) {
+            return true
+        }
+
+        if let unionType = StructuralUnionTypeSymbol.of(held) {
+            return unionType.cases.contains(where: { unionHolds($0, asked) })
+        }
+
+        if let optional = asked as? OptionalTypeSymbol {
+            return unionHolds(held, optional.underlyingType)
+        }
+
+        if let wanted = StructuralUnionTypeSymbol.of(asked) {
+            return wanted.cases.contains(where: { unionHolds(held, $0) })
+        }
+
+        if held is ExistentialTypeSymbol || ClassBound.isAnyObjectProtocol(held) || isOpaqueHere(held) || isOpaqueHere(asked) {
+            return true
+        }
+
+        let isObject = ClassBound.isClass(held)
+        if ClassBound.isAnyObjectProtocol(asked) {
+            return isObject
+        }
+
+        if let existential = asked as? ExistentialTypeSymbol {
+            if existential.metatypeOf != none {
+                return lowerType(held) == .metadata
+            }
+
+            return isObject || Conversions.satisfies(held, existential.constraint)
+        }
+
+        guard let from = lowerType(held) as? ClassType, let to = lowerType(asked) as? ClassType else {
+            return false
+        }
+
+        return from.isSubclassOf(to) || to.isSubclassOf(from)
+    }
+
+    /// A value of a union with 'any Error' in it, 'NotFound | any Error',
+    /// which is lowered to any error at all, as the 'any Error' it is; none
+    /// for any other.
+    fn unionError(_ value: BoundExpression) -> BoundExpression? {
+        guard let lowered = lowerType(value.type), lowered == generator.anyErrorType() else {
+            return none
+        }
+
+        return BoundConversion(value.syntax, core.anyError, value, .Identity)
+    }
+
+    /// Whether a test of a union for a type asks more than whether it holds
+    /// the type's own case: another case may hold such a value.
+    fn asksCases(_ unionType: StructuralUnionTypeSymbol, _ tested: TypeSymbol) -> Bool {
+        let asked = sub(tested)
+        return unionType.cases.contains(where: { !$0.equals(asked) && unionHolds($0, asked) })
+    }
+
+    /// 'let e as Base' on a union where a case that is not Base's own may
+    /// hold one.
+    fn unionPattern(_ test: BoundTypeTestPattern, _ value: SilValue, _ matched: SilBlock, _ failed: SilBlock) {
+        let asked = castTarget(test.testedType)
+        guard let local = test.local else {
+            heldAs(test, sub(test.inputType), value, asked, binds: false, matched, failed)
+            return
+        }
+
+        guard let type = lowerType(asked) else {
+            fail(test.syntax, "the pattern '\(FunctionLowering.describe(test.syntax))'")
+            return
+        }
+
+        let found = function.addBlock()
+        let made = found.addArgument(type)
+        heldAs(test, sub(test.inputType), value, asked, binds: true, found, failed)
+        current = found
+        bindLocal(local, made, test.syntax)
+        branch(matched)
+    }
+
+    /// 'v as? String' and 'v as! String' of a union: what it holds, as the
+    /// type asked for; none, or a trap, where it holds no such value.
+    fn unionCast(_ conversion: BoundConversion) -> SilValue? {
+        let asked = castTo(conversion)
+        guard let result = lowerType(conversion.type), let type = lowerType(asked), let value = borrow(conversion.operand) else {
+            return missing(conversion, "the cast to '\(conversion.type.toDisplayString())'")
+        }
+
+        let known = sub(conversion.operand.type)
+        guard SilGen.givesOptional(conversion, sub(conversion.type)), let optional = result as? EnumType else {
+            return unionForced(value, known, asked, conversion, "cast to '\(asked.toDisplayString())' failed")
+        }
+
+        let found = function.addBlock()
+        let failed = function.addBlock()
+        let after = function.addBlock()
+        let made = found.addArgument(type)
+        let joined = after.addArgument(optional)
+        heldAs(conversion, known, value, asked, binds: true, found, failed)
+        current = found
+        branch(after, emit(EnumInst(optional, optional.caseIndex("Some"), made)))
+        current = failed
+        branch(after, emit(EnumInst(optional, optional.caseIndex("None"), none)))
+        current = after
+        end(value)
+        return joined
+    }
+
+    /// What a union's value, which it ends, holds, as a type it is said to
+    /// be: a trap, with 'message', where it is not.
+    fn unionForced(_ value: SilValue, _ known: TypeSymbol, _ asked: TypeSymbol, _ at: BoundNode, _ message: String) -> SilValue? {
+        let target = castTarget(asked)
+        guard let type = lowerType(target) else {
+            end(value)
+            return missing(at, "the cast to '\(target.toDisplayString())'")
+        }
+
+        let found = function.addBlock()
+        let failed = function.addBlock()
+        let made = found.addArgument(type)
+        heldAs(at, known, value, target, binds: true, found, failed)
+        current = failed
+        _ = emit(CondFailInst(emit(IntegerLiteralInst(.bool, 1)), message))
+        jump(UnreachableInst())
+        current = found
+        end(value)
+        return made
+    }
+
+    /// Goes to 'found' where a value of a type is one of the type asked for,
+    /// to 'failed' where not; the value stays the caller's. 'found' is given
+    /// it as that type, owned, where it 'binds' one.
+    fn heldAs(_ at: BoundNode, _ known: TypeSymbol, _ value: SilValue, _ asked: TypeSymbol, binds: Bool, _ found: SilBlock, _ failed: SilBlock) {
+        let held = value.type == generator.anyErrorType() ? core.anyError : castTarget(known)
+        guard unionHolds(held, asked) else {
+            branch(failed)
+            return
+        }
+
+        if held.equals(asked) {
+            // A copy, where the value is the caller's to end as well.
+            branch(found, binds ? [value.type.isTrivial ? value : emit(CopyValueInst(value))] : [])
+            return
+        }
+
+        // A union: each case that may hold one.
+        if let unionType = StructuralUnionTypeSymbol.of(held), let lowered = value.type as? EnumType {
+            var targets: (caseIndex: Int, target: SilBlock)[>..] = []
+            var payloads: (member: TypeSymbol, value: SilValue)[>..] = []
+            for member in unionType.cases where unionHolds(member, asked) {
+                let index = unionCase(held, unionType, member)
+                if index < 0 || targets.contains(where: { $0.caseIndex == index }) {
+                    continue
+                }
+
+                let target = function.addBlock()
+                targets.append((caseIndex: index, target: target))
+                payloads.append((member: member, value: FunctionLowering.payload(target, lowered.cases[index].payload)))
+            }
+
+            jump(SwitchEnumInst(value, targets, failed))
+            for i in 0..<targets.count {
+                current = targets[i].target
+                heldAs(at, payloads[i].member, payloads[i].value, asked, binds: binds, found, failed)
+            }
+
+            return
+        }
+
+        // An optional asked for: some of what it would hold.
+        if let optional = asked as? OptionalTypeSymbol {
+            wrapHeld(at, held, value, optional.underlyingType, asked, "Some", binds: binds, found, failed)
+            return
+        }
+
+        // A union asked for: the first of its types that the value is, its
+        // own before any other.
+        if let wanted = StructuralUnionTypeSymbol.of(asked) {
+            let own = wanted.cases.filter { $0.equals(held) }
+            let members = own.isEmpty ? wanted.cases.filter { unionHolds(held, $0) } : own
+            for i in 0..<members.count {
+                let next = i == members.count - 1 ? failed : function.addBlock()
+                wrapHeld(at, held, value, members[i], asked, none, binds: binds, found, next)
+                current = next
+            }
+
+            return
+        }
+
+        // An object as a class of its line.
+        if let from = value.type as? ClassType, from != generator.anyErrorType(), let to = lowerType(asked) as? ClassType, to != generator.anyErrorType() {
+            if from.isSubclassOf(to) {
+                branch(found, binds ? [emit(CopyValueInst(emit(UpcastInst(value, to))))] : [])
+                return
+            }
+
+            let isOne = function.addBlock()
+            jump(CondBranchInst(emit(BuiltinInst("class_is:\(to.name)", .bool, [value])), isOne, [], failed, []))
+            current = isOne
+            branch(found, binds ? [emit(CopyValueInst(emit(UncheckedRefCastInst(value, to))))] : [])
+            return
+        }
+
+        // A value whose type is known to conform, as the existential.
+        if let existential = asked as? ExistentialTypeSymbol, existential.metatypeOf == none, !(held is ExistentialTypeSymbol), !isOpaqueHere(held), !ClassBound.isClass(held) {
+            guard binds else {
+                branch(found)
+                return
+            }
+
+            let read = BoundLocalAccess(at.syntax, .synthesised("$held", core.unit, held))
+            evaluated[read] = value
+            let made = expression(BoundConversion(at.syntax, asked, read, .Existential))
+            evaluated.remove(read)
+            if let boxed = made {
+                branch(found, [owned(boxed)])
+            }
+
+            return
+        }
+
+        // Anything else as a pattern asks it, in a scope of its own.
+        let matched = function.addBlock()
+        let local = LocalSymbol.synthesised("$held", core.unit, asked)
+        scopes.append([])
+        pattern(BoundTypeTestPattern(at.syntax, held, asked, binds ? local : none), value, matched, failed)
+        current = matched
+        var arguments: SilValue[>..] = []
+        if binds, let bound = loadLocal(BoundLocalAccess(at.syntax, local)) {
+            arguments.append(bound)
+            runDefers(scopes.count - 1)
+        }
+
+        _ = scopes.removeLast()
+        branch(found, arguments)
+    }
+
+    /// heldAs of what an optional or a union asked for would hold, 'member',
+    /// put in its case: the one named, or the member's own.
+    fn wrapHeld(_ at: BoundNode, _ held: TypeSymbol, _ value: SilValue, _ member: TypeSymbol, _ asked: TypeSymbol, _ named: String?, binds: Bool, _ found: SilBlock, _ failed: SilBlock) {
+        guard binds else {
+            heldAs(at, held, value, castTarget(member), binds: false, found, failed)
+            return
+        }
+
+        guard let type = lowerType(member), let wrapper = lowerType(asked) as? EnumType else {
+            fail(at.syntax, "the cast to '\(asked.toDisplayString())'")
+            return
+        }
+
+        var index = -1
+        if let name = named {
+            index = wrapper.caseIndex(name)
+        } else if let unionType = StructuralUnionTypeSymbol.of(asked) {
+            index = unionCase(asked, unionType, member)
+        }
+
+        let inner = function.addBlock()
+        let made = inner.addArgument(type)
+        heldAs(at, held, value, castTarget(member), binds: true, inner, failed)
+        current = inner
+        branch(found, emit(EnumInst(wrapper, index, made)))
     }
 }

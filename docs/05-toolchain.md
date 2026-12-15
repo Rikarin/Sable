@@ -2252,6 +2252,15 @@ unit leading in place of an entry file (§5.2.2).
 The standard library's unit is compiled to an archive (`libsable_std.a`) and
 the runtime to another (`libsable_runtime.a`), each kept in the shared build
 cache below; a program's link takes its units' objects, then those archives.
+An archive holds nothing of the program it was first built for: what a
+library's code asks of every type that conforms to a protocol (a cast to
+`any Disposable`, a type opened as `Hashable`) it makes for the types it sees
+alone, and its entry's `.asks` says what it asked, which the program's units
+make for theirs (#953, docs/06 §6.2). A unit of the program's own keeps the
+same beside its object, and the unit the program starts in, compiled after
+the others, makes it for their types: it is compiled again when they ask for
+something else (`.asked`). A unit's key has its dependencies' entries, since
+what they ask is in their bodies.
 An unoptimised build of a single file (`sable build -O0`, `-g`, and `sable
 run` of either) is compiled the same way, the file its one unit, so that it
 compiles only itself against a warm cache; an optimised one is compiled
@@ -2638,7 +2647,8 @@ kept in `$SABLE_HOME/cache/<key>/`
 lazily the first time a target and profile need it. `target/` keeps only the
 project's own units. An entry is a directory: the archive, the object it
 archives (a static library C links takes that whole), the library's `.abi`
-record of the types it laid out, the library's interface `<unit>.sbi`
+record of the types it laid out, its `.asks` of a program's types (above),
+the library's interface `<unit>.sbi`
 (its symbols and SIL, `LibraryInterface`), for the standard library the
 declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
 made for and the profile of the build that made it.

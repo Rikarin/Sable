@@ -504,6 +504,32 @@ final class BuildUnit {
     /// A library unit's key in the shared cache.
     var entry: CacheKey? = none
 
+    /// Where what the unit asks of types it does not see is kept
+    /// (SilUnitInfo.asks), a line each; and, beside the object of the unit
+    /// the program starts in, what it made for the others (#953).
+    var asksPath: String => library?.asksPath ?? Path.withoutExtension(objectPath) + ".asks"
+    var askedPath: String => Path.withoutExtension(objectPath) + ".asked"
+
+    /// For one whose code tries each type that conforms to a protocol in
+    /// turn, what every unit declared when it was compiled.
+    var triedPath: String => Path.withoutExtension(objectPath) + ".tried"
+    var triesEach: Bool => asks.contains(where: { $0.hasPrefix("each\t") })
+
+    /// What it asked, once it is lowered or read.
+    var lines: String[>..]? = none
+
+    var asks: String[>..] {
+        get {
+            if let known = lines {
+                return known
+            }
+
+            let read = (try? File.readLines(asksPath)) ?? []
+            lines = read
+            return read
+        }
+    }
+
     /// What a library unit's files in its entry are named: 'std', or the
     /// package's name.
     var libraryName: String = "std"
@@ -548,6 +574,18 @@ struct LoweredUnit {
     /// What lowering said of the unit: among it, a library's generic code
     /// compiled once.
     var unit: SilUnitInfo? = none
+
+    /// What the unit asks of types it does not see (SilUnitInfo.asks).
+    var asks: String[>..] {
+        get {
+            var lines: String[>..] = []
+            for line in unit?.asks ?? SortedSet() {
+                lines.append(line)
+            }
+
+            return lines
+        }
+    }
 
     init(_ ir: String?, _ abi: String, _ errors: String[>..], alone: Bool = false) {
         self.ir = ir
@@ -1115,6 +1153,18 @@ struct IncrementalBuild {
             i -= 1
         }
 
+        // A unit makes what its libraries ask of its types (#953), which
+        // their code says: the standard library's is in its key, and a
+        // dependency's here.
+        var libraryEntries: String[>..] = []
+        for unit in own {
+            if let entry = unit.entry {
+                libraryEntries.append(entry.hash)
+            }
+        }
+
+        let dependencyEntries = libraryEntries.joined(separator: ",")
+
         // Every unit's declarations by the name each declares, once.
         var declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]> = [:]
         for d in 0..<own.count {
@@ -1169,7 +1219,7 @@ struct IncrementalBuild {
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : extensionShapes)\n\(standard.contentHash)\n\(seen)")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : extensionShapes)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1186,7 +1236,7 @@ struct IncrementalBuild {
                 unit.objectPath = Path.join(objects, unit.key + ".o")
                 unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
                 // Its warnings too, which a build that reuses it says again.
-                unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath) && File.exists(unit.warningsPath)
+                unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
             }
         }
 
@@ -1212,6 +1262,30 @@ struct IncrementalBuild {
                     break
                 }
             }
+        }
+
+        // A unit whose code tries each type that conforms to a protocol in
+        // turn has those of every unit, whose names it need not write: it is
+        // compiled again when one declares something else (#953).
+        let everyShape = IncrementalBuild.hash(unitShapes.joined(separator: "\n"))
+        for unit in own {
+            if !unit.isLibrary && unit !== entryUnit && unit.cached && unit.triesEach && (try? File.read(unit.triedPath)) != everyShape {
+                unit.cached = false
+                unit.lines = none
+            }
+        }
+
+        // It makes what the program's other units ask about each other's
+        // types (#953), which their keys do not say: it is compiled again
+        // when they ask for something else. What one compiled now will ask
+        // is taken to be as it was, and compared once it is known.
+        var asksKnown = true
+        for unit in own {
+            asksKnown = asksKnown && (unit.isLibrary || unit === entryUnit || unit.cached)
+        }
+
+        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own) {
+            entryUnit.cached = false
         }
 
         var stale: BuildUnit[>..] = []
@@ -1345,10 +1419,16 @@ struct IncrementalBuild {
                 k -= 1
             }
 
+            // The unit the program starts in last: what it makes for the
+            // others is what they ask.
             for unit in stale {
-                if !unit.isLibrary {
+                if !unit.isLibrary && unit !== own[0] {
                     ordered.append(unit)
                 }
+            }
+
+            if !own[0].isLibrary && !own[0].cached {
+                ordered.append(own[0])
             }
 
             // Each unit's clang starts as the unit is emitted, and runs
@@ -1374,7 +1454,8 @@ struct IncrementalBuild {
                 }
 
                 let lowered = IncrementalBuild.lower(
-                    compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings, written: entry ? sources : none,
+                    compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
+                    sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard), written: entry ? sources : none,
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary
                 )
@@ -1436,17 +1517,26 @@ struct IncrementalBuild {
                     compiled.append((unit: unit, face: face))
                 }
 
+                unit.lines = lowered.asks
                 let ir = lowered.ir!
                 let name = unit.name
                 if let kept = unit.library {
                     let native = settings.forLibrary.native
                     let abi = lowered.abi
+                    let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     clangs.start(name, library: true, waitsForTasks: true) {
-                        kept.write(abi, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
+                        kept.write(abi, asks, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
                     }
                 } else {
                     _ = try? File.write(unit.abiPath, lowered.abi)
+                    _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
+                    if entry {
+                        _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own))
+                    } else if unit.triesEach {
+                        _ = try? File.write(unit.triedPath, everyShape)
+                    }
+
                     let native = settings.native
                     let path = unit.objectPath
                     clangs.start(name, library: false) { NativeObjects.compileIr(ir, path, native, unit: name) }
@@ -1455,6 +1545,21 @@ struct IncrementalBuild {
 
             if let failed = clangs.finish() {
                 return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+            }
+
+            // A unit compiled now asks for what it did not before, of types
+            // the unit the program starts in answers for: that one is
+            // compiled too, the rest as they now are.
+            if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own) {
+                _ = try? File.remove(entryUnit.askedPath)
+                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
+                if !again.succeeded || again.kind != "incremental" {
+                    return again
+                }
+
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count, again.reused - stale.count)
+                outcome.warnings = again.warnings
+                return outcome
             }
         }
 
@@ -1948,6 +2053,149 @@ struct IncrementalBuild {
         return parts.joined(separator: "\n")
     }
 
+    /// Whether a file is one of these units'.
+    static fn filesOf(_ units: SourceFile[>..][>..]) -> (SourceFile) -> Bool {
+        var files = Set<SourceFile>()
+        for trees in units {
+            for tree in trees {
+                files.insert(tree)
+            }
+        }
+
+        let all = files
+        return { all.contains($0) }
+    }
+
+    /// The files whose types a unit makes what it asks for (SilUnit.sees):
+    /// its own, and those of the libraries its key has: for a library, those
+    /// it depends on, for a unit of the program, every one.
+    static fn filesSeen(_ unit: BuildUnit, _ own: BuildUnit[>..], _ plans: UnitPlan[>..], _ standard: BuildUnit) -> (SourceFile) -> Bool {
+        if unit === standard {
+            return IncrementalBuild.filesOf([unit.trees])
+        }
+
+        var seen: SourceFile[>..][>..] = [unit.trees, standard.trees]
+        let needs = IncrementalBuild.needsOf(unit, own, plans)
+        for other in own {
+            if other.isLibrary && other !== unit && (!unit.isLibrary || needs.contains(other.name)) {
+                seen.append(other.trees)
+            }
+        }
+
+        return IncrementalBuild.filesOf(seen)
+    }
+
+    /// The units a library depends on, directly or not.
+    static fn needsOf(_ unit: BuildUnit, _ own: BuildUnit[>..], _ plans: UnitPlan[>..]) -> Set<String> {
+        guard let at = own.firstIndex(where: { $0 === unit }), let owner = plans[at].packageUnit else {
+            return Set()
+        }
+
+        return Set(owner.dependencies)
+    }
+
+    /// What a unit of the program's own asks of types another answers for:
+    /// not what it tries in turn, which it has every type for.
+    static fn asksOfOthers(_ unit: BuildUnit) -> String[>..] => unit.asks.filter({ !$0.hasPrefix("each\t") })
+
+    /// What each unit of the program's own asks but the one it starts in,
+    /// as that one's '.asked' keeps it.
+    static fn asksBetween(_ own: BuildUnit[>..]) -> String {
+        let text = TextBuilder()
+        for unit in own {
+            if !unit.isLibrary && unit !== own[0] {
+                text.append("\(unit.name)\n")
+                for line in IncrementalBuild.asksOfOthers(unit) {
+                    text.append("\(line)\n")
+                }
+            }
+        }
+
+        return text.build()
+    }
+
+    /// Whether the unit the program starts in, kept, made what the others
+    /// ask now.
+    static fn answered(_ entry: BuildUnit, _ own: BuildUnit[>..]) -> Bool {
+        return (try? File.read(entry.askedPath)) == IncrementalBuild.asksBetween(own)
+    }
+
+    /// What other units ask that this one answers (#953): what the
+    /// libraries ask, each unit of the program for its own types, and a
+    /// library for its own what those it depends on ask. The unit the
+    /// program starts in has the rest: what the program's units ask of each
+    /// other's types, and a library of another's that neither sees.
+    static fn asksOf(_ unit: BuildUnit, _ own: BuildUnit[>..], _ plans: UnitPlan[>..], _ standard: BuildUnit) -> UnitAsks[>..] {
+        if unit === standard {
+            return []
+        }
+
+        let needs = IncrementalBuild.needsOf(unit, own, plans)
+        let mine = IncrementalBuild.filesOf([unit.trees])
+        var lines = SortedSet<String>()
+        var others: UnitAsks[>..] = []
+        for line in standard.asks {
+            lines.insert(line)
+        }
+
+        for asking in own {
+            if !asking.isLibrary || asking === unit || unit.isLibrary && !needs.contains(asking.name) {
+                continue
+            }
+
+            for line in asking.asks {
+                lines.insert(line)
+            }
+
+            if unit !== own[0] {
+                continue
+            }
+
+            let seen = IncrementalBuild.needsOf(asking, own, plans)
+            var apart: SourceFile[>..][>..] = []
+            for other in own {
+                if other.isLibrary && other !== asking && !seen.contains(other.name) && !IncrementalBuild.needsOf(other, own, plans).contains(asking.name) {
+                    apart.append(other.trees)
+                }
+            }
+
+            if !apart.isEmpty {
+                others.append(UnitAsks(asking.asks, IncrementalBuild.filesOf(apart)))
+            }
+        }
+
+        if unit === own[0] && !unit.isLibrary {
+            // Its own types for the program's other units', and each of
+            // theirs for all but its own.
+            for answering in own {
+                if answering.isLibrary {
+                    continue
+                }
+
+                var between = SortedSet<String>()
+                for asking in own {
+                    if !asking.isLibrary && asking !== unit && asking !== answering {
+                        for line in IncrementalBuild.asksOfOthers(asking) {
+                            between.insert(line)
+                        }
+                    }
+                }
+
+                if answering === unit {
+                    for line in between {
+                        lines.insert(line)
+                    }
+                } else if !between.isEmpty {
+                    others.append(UnitAsks(between.map({ $0 }), IncrementalBuild.filesOf([answering.trees])))
+                }
+            }
+        }
+
+        var asked: UnitAsks[>..] = [UnitAsks(lines.map({ $0 }), mine)]
+        asked.append(contentsOf: others)
+        return asked
+    }
+
     /// Lowers one unit of 'compilation' — the trees it owns — verifies it,
     /// runs the SIL passes the settings ask for, and writes it as LLVM IR.
     /// 'library': a library's unit, whose debug information is relative to
@@ -1955,10 +2203,10 @@ struct IncrementalBuild {
     /// globals, the program's sources, which give the files parsed from
     /// their interfaces as written. 'libraries': the library units lowered
     /// before this one, whose inlinable generic code an optimised build
-    /// copies in.
+    /// copies in. 'sees' and 'asked': SilUnit's.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
-        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, written: ProgramSources? = none,
+        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[>..] = [], written: ProgramSources? = none,
         leads: Bool = false, libraries: LibraryInterface[>..] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
@@ -1969,6 +2217,8 @@ struct IncrementalBuild {
         var started = BuildTimings.start(timings)
         let unit = SilUnit({ tree in owned.contains(tree) })
         unit.compilesGenerics = library
+        unit.sees = sees
+        unit.asked = asked
 
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }
@@ -2155,7 +2405,7 @@ struct IncrementalBuild {
             return .failed(errors)
         }
 
-        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none)
+        let lowered = IncrementalBuild.lower(compilation, .index(compilation), trees, true, settings.forLibrary, Pipeline.embeddedSources(trees, [program]), none, sees: IncrementalBuild.filesOf([trees]))
         if !lowered.errors.isEmpty {
             return .failed(lowered.errors)
         }
@@ -2163,7 +2413,7 @@ struct IncrementalBuild {
         let ir = lowered.ir!
         let native = settings.forLibrary.native
         let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
-        let written = unit.write(lowered.abi, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
+        let written = unit.write(lowered.abi, lowered.asks, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
         if !written.succeeded {
             return .failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
@@ -2193,6 +2443,9 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".o")
             _ = try? File.remove(stem + ".reads")
             _ = try? File.remove(stem + ".warnings")
+            _ = try? File.remove(stem + ".asks")
+            _ = try? File.remove(stem + ".asked")
+            _ = try? File.remove(stem + ".tried")
             _ = try? File.remove(marker)
         })
 

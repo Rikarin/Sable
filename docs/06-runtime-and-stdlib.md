@@ -879,13 +879,29 @@ its own the first time it is asked, with them asked and its bases the
 instance's; one bound to an array, an optional or a tuple of type parameters
 that must itself conform has no template. A value of such an instance is
 boxed in a class the runtime makes for it (`sable_opaque_box`). In a program
-built in units, one unit may make the instance and another open it: the unit
-that opens a type as a protocol, or casts to it, makes the templates of every
-generic type of the program that conforms. An entry for a requirement generic
+built in units, one unit may make the instance and another open it, or
+declare the type (below). An entry for a requirement generic
 over parameters of its own is compiled once for those too: their metadata and
 tables come among the type arguments'. A witness that asks for the conformance
 itself — a requirement left to the protocol's default, whose `Self` it is —
 takes it to have the template being made.
+
+**Opening and casting in a program built in units** (#953). A unit's object
+is linked again where its key is the same, and its key has the types its code
+names, not every one that conforms to a protocol it opens a type as or casts
+to; a library's is every program's. So a unit makes the tables, templates,
+boxers, describers and erasers of the types its key has alone — its own, and
+those of the libraries it is compiled against (`SilUnit.sees`) — and records
+what it asked about: the protocols opened and cast to, and the classes whose
+boxes it writes out (`SilUnitInfo.asks`, `SilGenUnitAsks.sb`). Others make
+the same for the rest (`SilUnit.asked`): each unit of the program for its own
+types, of what the libraries ask; and the unit the program starts in, which
+depends on every other's interface, of what the program's units ask of each
+other's types, and for a library's types that the library asking does not
+see. A cast to an instance of a generic protocol, below, has no registry to
+ask, and a library's has only the types its unit sees: a program with another
+is compiled whole. A unit of the program's own has every type there, and is
+compiled again when any unit declares something else.
 
 **Arrays, slices and optionals** conform by their extensions, where the type
 they are of does. Their metadata, made alike in every unit and as the program

@@ -1,0 +1,268 @@
+module Compiler.SIL
+
+// What a unit asks about types it may not see, and what other units make
+// for it (#953).
+//
+// The conformance registry finds only the tables that are made, so the code
+// that opens a type as a protocol, or casts to it, needs them made for
+// every type of the program that conforms. A unit's object is kept and
+// linked again where it is keyed the same, and its key says nothing of a
+// type its code does not name: a library's is kept for every program. So a
+// unit makes the tables of the types its key covers alone (SilUnit.sees) —
+// its own, and those of the libraries it is compiled against — and records
+// what it asked about (SilUnitInfo.asks). Another unit is given that
+// (SilUnit.asked) and makes the same for the types it answers for: each
+// unit of the program its own, for the libraries; and the one the program
+// starts in, which is keyed by what every other declares, the rest.
+//
+// A line of it is a kind and a qualified name, with tabs between:
+//
+//     open<TAB>boxes<TAB>describes<TAB>protocol   a type opened as it (openedProtocol)
+//     cast<TAB>protocol                           'as? any P' (castTarget)
+//     template<TAB>protocol                       what else an instance of a generic type is asked for
+//     describe<TAB>class                          a box that holds one written out (describeBoxed)
+//     erase<TAB>                                  'as? any Error' on a box (heldErrorCast)
+//     each<TAB>protocol                           code that tries each conforming type in turn
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What units asked about (SilUnitInfo.asks), and the files whose types
+/// the unit given it answers for.
+public struct UnitAsks {
+    public let lines: String[>..]
+    public let answers: (SourceFile) -> Bool
+
+    public init(_ lines: String[>..], _ answers: @escaping (SourceFile) -> Bool) {
+        self.lines = lines
+        self.answers = answers
+    }
+}
+
+extension SilGen {
+    /// Whether this unit makes what it asks of a type: one its object is
+    /// keyed by (SilUnit.sees).
+    fn sees(_ type: NamedTypeSymbol) -> Bool {
+        guard let visible = unit?.sees, let tree = compilation.fileOf(type.originalDefinition) else {
+            return true
+        }
+
+        return visible(tree)
+    }
+
+    /// Code that tries each type that conforms in turn, rather than asking
+    /// the registry ('as? any Repo<Order>', conformerDispatch): no other
+    /// unit can add to it. A library's has the types its unit sees, and a
+    /// program with another is compiled whole (refuseTried); a program's
+    /// has every one, and is compiled again when a unit declares something
+    /// else (IncrementalBuild).
+    fn noteTriesEach(_ constraint: TypeSymbol) {
+        guard let owner = unit, owner.sees != none else {
+            return
+        }
+
+        for part in CompositionTypeSymbol.partsOf(constraint) {
+            if let named = part as? NamedTypeSymbol {
+                triedEach.insert(SilGen.qualifiedName(named))
+            }
+        }
+    }
+
+    /// Records what this unit asked about types it does not see.
+    fn recordAsks(_ info: SilUnitInfo) {
+        guard unit?.sees != none else {
+            return
+        }
+
+        for opened in openedProtocols {
+            info.asks.insert("open\t\(opened.boxes ? 1 : 0)\t\(opened.describes ? 1 : 0)\t\(SilGen.qualifiedName(opened.protocolType))")
+        }
+
+        for target in castTargets {
+            info.asks.insert("cast\t\(SilGen.qualifiedName(target))")
+        }
+
+        for protocolType in askedProtocols() {
+            info.asks.insert("template\t\(SilGen.qualifiedName(protocolType))")
+        }
+
+        for described in describedBases {
+            info.asks.insert("describe\t\(SilGen.qualifiedName(described))")
+        }
+
+        if erasesHeldErrors {
+            info.asks.insert("erase\t")
+        }
+
+        for name in triedEach {
+            info.asks.insert("each\t\(name)")
+        }
+    }
+
+    /// Makes what other units asked about, for the types this one answers
+    /// for.
+    fn answerUnits() {
+        guard let owner = unit else {
+            return
+        }
+
+        for asks in owner.asked {
+            answer(asks)
+            lowerReached()
+        }
+    }
+
+    fn answer(_ asks: UnitAsks) {
+        var concrete: NamedTypeSymbol[>..] = []
+        var generic: NamedTypeSymbol[>..] = []
+
+        fn visit(_ members: Symbol[>..]) {
+            for member in members {
+                guard let type = member as? NamedTypeSymbol else {
+                    continue
+                }
+
+                let kind = type.typeKind
+                let hasValues = kind == .Struct || kind == .Class || kind == .Actor || kind == .Enum || kind == .Union
+                if hasValues, let tree = compilation.fileOf(type), asks.answers(tree) {
+                    if type.typeParameters.isEmpty {
+                        concrete.append(type)
+                    } else {
+                        generic.append(type)
+                    }
+                }
+
+                if type.typeParameters.isEmpty {
+                    visit(type.members)
+                }
+            }
+        }
+
+        for declared in compilation.modules {
+            visit(declared.members)
+        }
+
+        if concrete.isEmpty && generic.isEmpty {
+            return
+        }
+
+        var asked: NamedTypeSymbol[>..] = []
+        for line in asks.lines {
+            let parts = line.split(separator: '\t')
+            let kind = parts[0]
+            let name = parts[parts.count - 1]
+            if kind == "each" {
+                refuseTried(name, concrete)
+                refuseTried(name, generic)
+                continue
+            }
+
+            if kind == "erase" {
+                for type in concrete {
+                    if Conversions.satisfies(type, core.error), let value = lower(type) {
+                        errorEraser(value)
+                    }
+                }
+
+                continue
+            }
+
+            // One no module names is declared in a body: no other unit's
+            // type conforms to it.
+            guard let wanted = typeNamed(name) else {
+                continue
+            }
+
+            if wanted.typeKind == .Protocol {
+                asked.append(wanted)
+            }
+
+            for type in concrete {
+                if kind == "template" || type === wanted || !Conversions.satisfies(type, wanted) {
+                    continue
+                }
+
+                let at = type.declarations[0]
+                if kind == "open" {
+                    noteOpening()
+                    open(type, wanted, parts[1] == "1", parts[2] == "1", at)
+                } else if let value = lower(type) {
+                    if kind == "cast" {
+                        _ = witnessTable(type, value, wanted, at)
+                    } else if !SilType.mentionsOpaque(value) {
+                        describer(type, metadataType(type, value), at, debug: true)
+                    }
+                }
+            }
+        }
+
+        // A generic type's instances are asked for by its templates.
+        var names = Set<String>()
+        for protocolType in SilGen.protocolClosure(asked) {
+            names.insert(SilGen.qualifiedName(protocolType))
+        }
+
+        for type in generic {
+            if hasInstancesFor(type, names) {
+                _ = lowerProgramInstance(type)
+                for i in 0..<runtimeInstances.count {
+                    let instance = runtimeInstances[i]
+                    if instance.symbol.originalDefinition === type {
+                        _ = templates(type, instance.type, names)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /// Code of a library that tries each conforming type in turn has only
+    /// those its unit sees, and a type of the program is another: the unit
+    /// is not lowered on its own, and the program is compiled whole.
+    fn refuseTried(_ name: String, _ types: NamedTypeSymbol[>..]) {
+        for type in types {
+            if Conversions.supertypes(type).contains(where: { ($0 as? NamedTypeSymbol).map({ SilGen.qualifiedName($0) }) == name }) {
+                diagnosticBag.error(
+                    .ERR_NotLoweredYet, type.declarations[0].span,
+                    "'\(type.name)' conforms to '\(name)', each of whose types a library's code tries in turn, which its unit does not do for a program's"
+                )
+                return
+            }
+        }
+    }
+
+    /// The type of a qualified name (SilGen.qualifiedName), of a module's
+    /// or of a type's in one.
+    fn typeNamed(_ name: String) -> NamedTypeSymbol? {
+        for declared in compilation.modules {
+            if !name.hasPrefix(declared.name + ".") {
+                continue
+            }
+
+            var found: NamedTypeSymbol? = none
+            var missing = false
+            for part in String(name.dropFirst(declared.name.count + 1)).split(separator: '.') {
+                let named = found == none ? declared.members(named: part) : found!.members(named: part)
+                found = none
+                for member in named {
+                    if let type = member as? NamedTypeSymbol {
+                        found = type
+                    }
+                }
+
+                if found == none {
+                    missing = true
+                    break
+                }
+            }
+
+            if !missing, let type = found {
+                return type
+            }
+        }
+
+        return none
+    }
+}

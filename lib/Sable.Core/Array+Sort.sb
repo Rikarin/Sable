@@ -57,8 +57,60 @@ extension<Element> Element[:] {
     /// assert(words == ["fig", "pear", "banana"])
     /// ```
     public mutating fn sort(by before: (Element, Element) throws -> Bool) rethrows {
-        var scratch: Element[:] = []
-        try self.driftsort(0, self.count, &scratch, by: before)
+        if (Element.self).isNoncopyable {
+            var places = try self.places(by: before)
+            self.place(by: &places)
+        } else {
+            var scratch: Element[:] = []
+            try self.driftsort(0, self.count, &scratch, by: before)
+        }
+    }
+
+    // Where each element goes, for 'place', in the order the closure says:
+    // how elements that cannot be copied are sorted, each read where it is
+    // and moved once their order is known. A merge sort of their indices,
+    // so stable, O(n log n) comparisons, and one that throws has moved
+    // nothing.
+    fn places(by before: (Element, Element) throws -> Bool) rethrows -> (key: Int, index: Int)[>..] {
+        let n = self.count
+        var places: (key: Int, index: Int)[>..] = []
+        places.reserveCapacity(n)
+        for i in 0..<n {
+            places.append((key: i, index: i))
+        }
+
+        var merged = (key: Int, index: Int)[>..](repeating: (key: 0, index: 0), count: n)
+        var width = 1
+        while width < n {
+            var low = 0
+            while low < n {
+                let middle = (low + width).min(other: n)
+                let high = (middle + width).min(other: n)
+                var a = low
+                var b = middle
+                for at in low..<high {
+                    // The second run's goes first only where it is before
+                    // the first's.
+                    let second = a == middle || (b < high && (try before(self[places[b].index], self[places[a].index])))
+                    if second {
+                        merged[at] = places[b]
+                        b = b + 1
+                    } else {
+                        merged[at] = places[a]
+                        a = a + 1
+                    }
+                }
+
+                low = high
+            }
+
+            let last = places
+            places = merged
+            merged = last
+            width = width * 2
+        }
+
+        return places
     }
 
     /// Sorts in place by a key of each element, computed once for each,
@@ -100,35 +152,39 @@ extension<Element> Element[:] {
     /// assert(xs == [5, 4, 3, 2, 1])
     /// ```
     public mutating fn sortUnstable(by before: (Element, Element) throws -> Bool) rethrows {
-        let n = self.count
-        if n <= 20 {
-            try self.insertionSort(0, n, 1, by: before)
-            return
-        }
-
-        // An array in order, or strictly in the opposite order, is found
-        // in one pass and left, or reversed.
-        let descending = try before(self[1], self[0])
-        var end = 2
-        if descending {
-            while end < n && (try before(self[end], self[end - 1])) {
-                end = end + 1
-            }
+        if (Element.self).isNoncopyable {
+            try self.sort(by: before)
         } else {
-            while end < n && !(try before(self[end], self[end - 1])) {
-                end = end + 1
+            let n = self.count
+            if n <= 20 {
+                try self.insertionSort(0, n, 1, by: before)
+                return
             }
-        }
 
-        if end == n {
+            // An array in order, or strictly in the opposite order, is found
+            // in one pass and left, or reversed.
+            let descending = try before(self[1], self[0])
+            var end = 2
             if descending {
-                self.reverse(from: 0, to: n)
+                while end < n && (try before(self[end], self[end - 1])) {
+                    end = end + 1
+                }
+            } else {
+                while end < n && !(try before(self[end], self[end - 1])) {
+                    end = end + 1
+                }
             }
 
-            return
-        }
+            if end == n {
+                if descending {
+                    self.reverse(from: 0, to: n)
+                }
 
-        try self.quicksort(0, n, sortDepth(n), by: before)
+                return
+            }
+
+            try self.quicksort(0, n, sortDepth(n), by: before)
+        }
     }
 
     /// Sorts in place by a key of each element, computed once for each,
@@ -240,22 +296,42 @@ extension<Element> Element[:] {
         var start = 0
         while start < self.count {
             if keyed[start].index != start {
-                let held = self[start]
-                var j = start
-                while true {
-                    let source = keyed[j].index
-                    keyed[j].index = j
-                    if source == start {
-                        self[j] = held
-                        break
-                    }
+                if (Element.self).isNoncopyable {
+                    self.follow(start, &keyed)
+                } else {
+                    let held = self[start]
+                    var j = start
+                    while true {
+                        let source = keyed[j].index
+                        keyed[j].index = j
+                        if source == start {
+                            self[j] = held
+                            break
+                        }
 
-                    self[j] = self[source]
-                    j = source
+                        self[j] = self[source]
+                        j = source
+                    }
                 }
             }
 
             start = start + 1
+        }
+    }
+
+    // One cycle of 'place', of elements that cannot be copied: each swapped
+    // into its place, the first carried on to where the next came from.
+    mutating fn follow<K>(_ start: Int, _ keyed: inout (key: K, index: Int)[>..]) {
+        var j = start
+        while true {
+            let source = keyed[j].index
+            keyed[j].index = j
+            if source == start {
+                return
+            }
+
+            self.exchange(j, source)
+            j = source
         }
     }
 

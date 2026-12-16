@@ -4255,10 +4255,8 @@ fn looked(_ files: File[>..]) {
 }
 
 fn changed(_ files: inout File[>..]) {
-    files.swapAt(0, 1)
-    files.sort(by: { $0.n < $1.n })
-    files.reverse()
-    _ = files.remove(at: 0)
+    files.selectNth(0, by: { $0.n < $1.n })
+    files.partialSort(1, by: { $0.n < $1.n })
     files.append(contentsOf: files)
 }
 
@@ -4722,4 +4720,192 @@ fn main() {
     a = b = File(n: 5)
     let d = match a.n { case 1 => b = File(n: 4) default => File(n: 6) }
     print(d.n)
+}
+
+//=== an-array-of-noncopy-elements-moves-them-in-place
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1047: swapped, reversed, inserted, taken out and sorted, each element is
+// moved and destroyed once. A comparison that throws has moved none.
+module Test
+
+@noncopy struct File {
+    var n: Int
+    var name: String
+    init(_ n: Int) {
+        self.n = n
+        name = "f\(n)"
+    }
+
+    deinit { closed.append(n) }
+}
+
+// Four bytes and one byte, where a whole register would reach the next.
+@noncopy struct Flag {
+    var on: Bool
+    deinit { ended += 1 }
+}
+
+enum Refused: Error { Asked }
+
+var closed: Int[>..] = []
+var ended = 0
+
+fn files(_ numbers: Int[:]) -> File[>..] {
+    var files: File[>..] = []
+    for n in numbers {
+        files.append(File(n))
+    }
+
+    return files
+}
+
+fn show(_ what: String, _ files: File[:]) {
+    var line = "\(what):"
+    for file in files {
+        line += " \(file.n)/\(file.name)"
+    }
+
+    print("\(line); closed \(closed)")
+    closed.clear()
+}
+
+fn moved() {
+    var all = files([1, 2, 3, 4, 5])
+    all.swapAt(0, 4)
+    all.swapAt(2, 2)
+    show("swapped", all)
+    all.reverse()
+    show("reversed", all)
+    all[1...].reverse()
+    all[0..<3].swapAt(0, 2)
+    show("in a range", all)
+    all.insert(File(6), at: 2)
+    let last = File(7)
+    all.insert(last, at: 6)
+    all.insert(File(8), at: 0)
+    show("inserted", all)
+    let third = all.remove(at: 3)
+    show("removed \(third.n)", all)
+    all.remove(at: 0)
+    show("removed", all)
+    all.removeLast()
+    all.removeLast(1)
+    all.removeLast(0)
+    show("last two removed", all)
+    all.rotate(left: 1)
+    show("rotated", all)
+    print(all.partition(by: { $0.n < 4 }))
+    show("parted", all)
+}
+
+fn flags() {
+    var flags: Flag[>..] = []
+    for i in 0..<7 {
+        flags.append(Flag(on: i % 3 == 0))
+    }
+
+    flags.swapAt(0, 1)
+    flags.insert(Flag(on: true), at: 4)
+    flags.remove(at: 2)
+    flags.sort(by: { $0.on && !$1.on })
+    print("\(flags.map({ $0.on ? 1 : 0 })) \(ended)")
+}
+
+fn sorted() {
+    var few = files([3, 1, 2, 5, 4])
+    few.sort(by: { $0.n < $1.n })
+    show("sorted", few)
+    few.sort(byKey: { $0.n % 2 })
+    show("by a key, stable", few)
+    few.sortUnstable(by: { $0.n > $1.n })
+    show("the other way", few)
+    few.sortUnstable(byKey: { $0.name })
+    show("by name", few)
+    few[1..<4].sort(by: { $0.n > $1.n })
+    show("a range", few)
+    do {
+        try few.sort(by: { (a, b) in
+            if a.n == 4 || b.n == 4 {
+                throw Refused.Asked
+            }
+
+            return a.n < b.n
+        })
+    } catch {
+        show("a comparison that throws", few)
+    }
+
+    var empty: File[>..] = []
+    empty.sort(by: { $0.n < $1.n })
+    var many: File[>..] = []
+    var seed = 7
+    for _ in 0..<200 {
+        seed = (seed * 1103 + 12345) % 65536
+        many.append(File(seed % 100))
+    }
+
+    many.sort(by: { $0.n < $1.n })
+    var inOrder = true
+    var total = 0
+    for i in 1..<many.count {
+        inOrder = inOrder && many[i - 1].n <= many[i].n && many[i].name == "f\(many[i].n)"
+        total += many[i].n
+    }
+
+    print("\(inOrder) \(total + many[0].n) \(closed.count)")
+}
+
+fn main() {
+    moved()
+    print(closed)
+    closed.clear()
+    flags()
+    print(ended)
+    sorted()
+    print(closed.count)
+}
+
+//=== a-swap-outside-an-array-of-noncopy-elements-stops
+//@ agree: interpret
+// #1047: the index is checked before anything moves.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+    deinit { print("closed \(n)") }
+}
+
+fn main() {
+    var files: File[>..] = []
+    for n in 1...3 {
+        files.append(File(n: n))
+    }
+
+    files.swapAt(0, 3)
+    print("not reached")
+}
+
+//=== a-swap-in-an-array-of-noncopy-elements-a-slice-keeps-stops
+//@ agree: interpret
+// #1047: the slice holds the elements where they are.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+    deinit { print("closed \(n)") }
+}
+
+fn main() {
+    var files: File[>..] = []
+    for n in 1...3 {
+        files.append(File(n: n))
+    }
+
+    let kept = files[0..<2]
+    files.swapAt(0, 1)
+    print(kept.count)
+    print("not reached")
 }

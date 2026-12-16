@@ -234,9 +234,13 @@ to be read as; an optional is then what it holds, and a union stays the union.
 An array's members that only look at its elements (`map`, `reduce`, `forEach`,
 `contains(where:)`, `count(where:)`, `firstIndex(where:)`, ...) and a `for` over
 it lend each where it is, so an array of `@noncopy` values has them. One that
-gives out an element the array keeps, or moves them about by copying (`first`,
-`filter`, `sorted`, `swapAt`, `toArray`, ...), is an error where it is used
-(S3058); `removeLast()` takes an element out.
+gives out an element the array keeps (`first`, `filter`, `sorted`, `toArray`,
+...) is an error where it is used (S3058); `removeLast()` and `remove(at:)` take
+an element out. Those that put them in another place move them, and destroy
+none: `swapAt`, `reverse`, `rotate`, `insert(_:at:)`, which takes the element it
+is given, and `sort`, which compares the elements where they are and moves them
+once their order is known, so a comparison that throws leaves the array as it
+was.
 
 A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
 shares the array's buffer, and the elements end once, with whichever of the two

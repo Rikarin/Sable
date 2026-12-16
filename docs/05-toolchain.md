@@ -1404,14 +1404,17 @@ Studio's by itself, and `--sysroot` is needed only to use another.
 *The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
 link-time optimisation too, as lld reads bitcode. LLVM calls compiler-rt's
 builtins for what the machine has no instruction for (F16, 128-bit
-division), which neither Microsoft's CRT nor its linker has: from another
-machine the link takes the target's, the sysroot's
+division), which neither Microsoft's CRT nor its linker has: the link takes
+the target's, the sysroot's
 `clang_rt/clang_rt.builtins-<arch>.lib` (copied from LLVM's release for
 Windows, `lib/clang/<version>/lib/windows/`), or the one clang has for the
-triple; this machine's, which are not COFF, never. A static library is
-archived with the compiler's own `llvm-lib`. What is missing says so: no
-`lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
-headers, is a setup error naming the layout and the xwin command.
+triple, on Windows too, where the target's architecture may be another
+(#1076); this machine's for another target, never. A static library is
+archived with the compiler's own `llvm-lib`, the target's builtins in it.
+What is missing says so: no `lld-link`, a sysroot without the CRT
+(`msvcrt.lib`, `ucrt.lib`) or the headers, or a builtin the program calls
+and no builtins for the target, is a setup error naming the layout and the
+xwin command, or the file and where it goes.
 
 *In CI*, `windows-cross` makes the sysroot on the x86-64 Linux runner with
 xwin (a pinned release, checked against its SHA-256), adds compiler-rt's

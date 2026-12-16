@@ -5,6 +5,13 @@ module Sable.Time
 /// kind. What a log line, a file's time or a database row holds; `zoned`
 /// shows it in a time zone, `withOffset` at an offset.
 ///
+/// Every second an Int counts is a moment, from the year -292277022657 to
+/// 292277026596, and each can be read: its date and time in UTC, in any zone
+/// and at any offset, a local time that is past the last second as well.
+/// What counts from 1970 in smaller units holds less: `unixMilliseconds`
+/// and `durationSince` stop the program where their answer is not an Int,
+/// and so does an `adding` that goes past either end.
+///
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
 /// let moment = UtcDateTime.of(year: 2026, month: 11, day: 17, hour: 9, minute: 5, second: 3)!
 /// assert(moment.toString() == "2026-11-17T09:05:03Z" && moment.weekday == .Tuesday)
@@ -46,7 +53,7 @@ public struct UtcDateTime: Comparable, Hashable {
     var secondOfDay: Int => floorModulo(secondsSinceEpoch, 86400)
 
     /// The date and time in UTC.
-    public var local: LocalDateTime => .fromLocalSeconds(secondsSinceEpoch, nanosecond)
+    public var local: LocalDateTime => .fromSeconds(secondsSinceEpoch, 0, nanosecond)
 
     /// The date in UTC.
     public var date: Date => .fromDaysSinceEpoch(days)
@@ -66,21 +73,37 @@ public struct UtcDateTime: Comparable, Hashable {
     /// 1 for the first of January.
     public var dayOfYear: Int => date.dayOfYear
 
-    /// Milliseconds since the epoch, rounded towards minus infinity.
-    public var unixMilliseconds: Int => secondsSinceEpoch * 1000 + nanosecond / 1000000
+    /// Milliseconds since the epoch, rounded towards minus infinity. A
+    /// moment more than 292 million years from it has more than an Int
+    /// holds, and stops the program.
+    public var unixMilliseconds: Int {
+        get {
+            guard let total = joined(secondsSinceEpoch, 1000, nanosecond / 1000000) else {
+                fatalError("the moment is more than Int.max milliseconds from 1970")
+            }
 
-    public fn adding(_ duration: Duration) -> UtcDateTime {
-        let total = nanosecond + floorModulo(duration.totalNanoseconds, 1000000000)
-        return UtcDateTime {
-            secondsSinceEpoch: secondsSinceEpoch + floorDivide(duration.totalNanoseconds, 1000000000) + total / 1000000000,
-            nanosecond: total % 1000000000,
+            return total
         }
     }
 
-    public fn durationSince(_ earlier: UtcDateTime) -> Duration {
-        return Duration {
-            totalNanoseconds: (secondsSinceEpoch - earlier.secondsSinceEpoch) * 1000000000 + nanosecond - earlier.nanosecond
+    /// The moment so long after, or before it for a negative duration. Past
+    /// the last second, or before the first, there is none, and the program
+    /// stops.
+    public fn adding(_ duration: Duration) -> UtcDateTime {
+        let total = nanosecond + floorModulo(duration.totalNanoseconds, 1000000000)
+        let (seconds, isPast) = secondsSinceEpoch.overflowingAdd(floorDivide(duration.totalNanoseconds, 1000000000) + total / 1000000000)
+        if isPast {
+            fatalError("the moment is outside those a UtcDateTime holds, Int.min to Int.max seconds from 1970")
         }
+
+        return UtcDateTime { secondsSinceEpoch: seconds, nanosecond: total % 1000000000 }
+    }
+
+    /// The time from the earlier moment to this one, negative where it is
+    /// the later. More than the 292 years a Duration holds stops the
+    /// program.
+    public fn durationSince(_ earlier: UtcDateTime) -> Duration {
+        return span(days: days - earlier.days, seconds: secondOfDay - earlier.secondOfDay, nanoseconds: nanosecond - earlier.nanosecond)
     }
 
     /// The moment in the zone.
@@ -90,7 +113,7 @@ public struct UtcDateTime: Comparable, Hashable {
 
     /// The moment at the offset.
     public fn withOffset(_ offset: UtcOffset) -> OffsetDateTime {
-        return OffsetDateTime(local: .fromLocalSeconds(secondsSinceEpoch + offset.totalSeconds, nanosecond), offset: offset)
+        return OffsetDateTime(local: .fromSeconds(secondsSinceEpoch, offset.totalSeconds, nanosecond), offset: offset)
     }
 
     /// "2026-11-17T09:05:03Z": to the second.

@@ -21,6 +21,13 @@ module Compiler.CodeGen
 // that made it, which the manifest says nothing of, so they are always that
 // body's own, and it finishes in itself (#980).
 //
+// What is compiled takes nothing from the body of a function with a slot,
+// which a patch may give another while its caller runs on: none is copied
+// into a caller, and a caller assumes of it what its signature says
+// (HotSlots, #1070). What the caller's checks took from it — that it keeps no
+// closure it is given, what its result refers into — the table has beside the
+// slot, and a patch that says otherwise of it is refused.
+//
 // A patch (SilModule.hotPatch) is the unit compiled again, as a plugin is
 // (LlvmEmitter.Plugins.cs), but bound to the program rather than given its
 // own world: the functions of other units it calls, and every global, are
@@ -157,7 +164,8 @@ extension LlvmEmitter {
             stubs.append(type == "void" ? "  \(call)\n  ret void\n}\n" : "  %r = \(call)\n  ret \(type) %r\n}\n")
         }
 
-        // The table: its slots, the globals, and what of other units it calls, by name.
+        // The table: its slots, with what their callers were checked to bear of
+        // each, the globals, and what of other units it calls, by name.
         var entries: (name: String, address: String, slot: Bool)[>..] = []
         for s in slots {
             entries.append((name: "sable.\(s)", address: LlvmEmitter.hotSlot(s), slot: true))
@@ -182,15 +190,19 @@ extension LlvmEmitter {
         var index = 0
         for entry in entries {
             table.append("@\"sablehot.name.\(index)\" = private unnamed_addr constant [\(entry.name.utf8Count + 1) x i8] c\"\(entry.name)\\00\"\n")
+            if index < slots.count {
+                table.append(promises(slots[index], index, silModule))
+            }
+
             index += 1
         }
 
         var rows: String[>..] = []
         for i in 0..<entries.count {
-            rows.append("{ ptr, ptr, i64 } { ptr @\"sablehot.name.\(i)\", ptr \(entries[i].address), i64 \(entries[i].slot ? 1 : 0) }")
+            rows.append("{ ptr, ptr, i64, ptr } { ptr @\"sablehot.name.\(i)\", ptr \(entries[i].address), i64 \(entries[i].slot ? 1 : 0), ptr \(entries[i].slot ? "@\"sable.hot.promises.\(i)\"" : "null") }")
         }
 
-        table.append("@\"sablehot.table\" = private constant [\(entries.count) x { ptr, ptr, i64 }] [")
+        table.append("@\"sablehot.table\" = private constant [\(entries.count) x { ptr, ptr, i64, ptr }] [")
         table.append(rows.joined(separator: ", "))
         table.append("]\n")
         let manifest = (silModule.hotManifest ?? "").utf8Bytes()
@@ -215,6 +227,14 @@ extension LlvmEmitter {
         + "}\n"
         + "\n"
 
+    /// What the callers of a function were checked to bear of its body, as a
+    /// constant the table of slots, or a patch's of functions, points to: the
+    /// program refuses a patch that says more of one (#1070).
+    fn promises(_ name: String, _ index: Int, _ silModule: SilModule) -> String {
+        let text = silModule.unit?.promises[name] ?? ""
+        return "@\"sable.hot.promises.\(index)\" = private unnamed_addr constant [\(text.utf8Count + 1) x i8] c\"\(text)\\00\"\n"
+    }
+
     /// A patch's own functions, by name, exported for the program to put in
     /// its slots: 'sable_hot_functions', and how many.
     fn hotExports(_ silModule: SilModule) -> String {
@@ -230,14 +250,15 @@ extension LlvmEmitter {
         let text = TextBuilder()
         for i in 0..<declared.count {
             text.append("@\"sable.hot.export.\(i)\" = private unnamed_addr constant [\(declared[i].utf8Count + "sable.".count + 1) x i8] c\"sable.\(declared[i])\\00\"\n")
+            text.append(promises(declared[i], i, silModule))
         }
 
         var rows: String[>..] = []
         for i in 0..<declared.count {
-            rows.append("{ ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(declared[i])) }")
+            rows.append("{ ptr, ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(declared[i])), ptr @\"sable.hot.promises.\(i)\" }")
         }
 
-        text.append("@sable_hot_functions = \(export)constant [\(declared.count) x { ptr, ptr }] [")
+        text.append("@sable_hot_functions = \(export)constant [\(declared.count) x { ptr, ptr, ptr }] [")
         text.append(rows.joined(separator: ", "))
         text.append("]\n")
         text.append("@sable_hot_function_count = \(export)constant i64 \(declared.count)\n")

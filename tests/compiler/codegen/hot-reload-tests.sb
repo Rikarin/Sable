@@ -311,6 +311,331 @@ fn outer(_ n: Int, _ replace: () -> Void) -> Int {
     replace()
     return before * 100 + inner("", 1) + scale.scaled(1)
 }
+//=== what-a-caller-takes-of-a-function-is-not-what-its-body-was
+//@ steps
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 600
+// A patch comes while a function runs that calls others, and goes on to
+// call them (#1070). What it assumed of them must not be what their bodies
+// were: one keeps its argument now, which was made in the caller's frame
+// while it did not, one writes what it is handed, one lets go of a part of
+// it, one returns something else, and a deinit does something. A patch
+// whose function may keep the closure it is given, where the running caller
+// was let give it one that refers into its frame, is refused.
+sable build main.sb --hot -o main | -
+cd bodies
+sable build main.sb --emit patch -o patches/1.patch | -
+cd keeps
+sable build main.sb --emit patch -o patches/1.patch | -
+cd .
+env SABLE_HOT_PATCHES={case}/bodies/patches
+$ ./main
+env SABLE_HOT_PATCHES={case}/keeps/patches
+$ ./main
+//--- main.sb
+module Main
+
+import Sable.Interop
+
+final class Box {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+final class Ending {
+    init() { }
+
+    deinit {
+        ended()
+    }
+}
+
+struct Pair {
+    var left: Box
+    var right: Box
+}
+
+var held: Box? = none
+var gone = 0
+var kept: (() -> Int)? = none
+
+@main
+fn main() {
+    use()
+    print("held \(held?.n ?? -1)")
+    held = none
+    print("ended \(gone)")
+}
+
+fn use() {
+    for round in 0..<2 {
+        if round == 1 {
+            apply()
+        }
+
+        // What the callee keeps.
+        for i in 0..<2 {
+            let box = Box(round * 10 + i)
+            look(box)
+        }
+
+        // What it writes.
+        let box = Box(1)
+        let before = box.n
+        look(box)
+        touch(box)
+        print("touched \(before) \(box.n)")
+
+        // What it frees, of what the caller reads.
+        let pair = Pair(left: Box(2), right: Box(3))
+        print("pair \(sum(pair))")
+
+        // What its deinit does.
+        _ = Ending()
+
+        // What it returns, and what it does with a closure.
+        var count = round
+        let reference = &count
+        print("answer \(answer()) \(twice { reference + 1 })")
+    }
+}
+
+fn apply() {
+    do {
+        print("replaced \(try HotReload.applyPending() > 0)")
+    } catch .Incompatible(_, let reason) {
+        print("refused: \(reason.contains("'Main.twice' may keep"))")
+    } catch {
+        print("unexpected: \(error.description())")
+    }
+}
+
+fn look(_ box: Box) {
+    print("look \(box.n)")
+}
+
+fn touch(_ box: Box) { }
+
+fn sum(_ pair: Pair) -> Int {
+    return pair.left.n + pair.right.n
+}
+
+fn answer() -> Int => 1
+
+fn ended() { }
+
+fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() + f()
+}
+//--- bodies/main.sb
+module Main
+
+import Sable.Interop
+
+final class Box {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+final class Ending {
+    init() { }
+
+    deinit {
+        ended()
+    }
+}
+
+struct Pair {
+    var left: Box
+    var right: Box
+}
+
+var held: Box? = none
+var gone = 0
+var kept: (() -> Int)? = none
+
+@main
+fn main() {
+    use()
+    print("held \(held?.n ?? -1)")
+    held = none
+    print("ended \(gone)")
+}
+
+fn use() {
+    for round in 0..<2 {
+        if round == 1 {
+            apply()
+        }
+
+        // What the callee keeps.
+        for i in 0..<2 {
+            let box = Box(round * 10 + i)
+            look(box)
+        }
+
+        // What it writes.
+        let box = Box(1)
+        let before = box.n
+        look(box)
+        touch(box)
+        print("touched \(before) \(box.n)")
+
+        // What it frees, of what the caller reads.
+        let pair = Pair(left: Box(2), right: Box(3))
+        print("pair \(sum(pair))")
+
+        // What its deinit does.
+        _ = Ending()
+
+        // What it returns, and what it does with a closure.
+        var count = round
+        let reference = &count
+        print("answer \(answer()) \(twice { reference + 1 })")
+    }
+}
+
+fn apply() {
+    do {
+        print("replaced \(try HotReload.applyPending() > 0)")
+    } catch .Incompatible(_, let reason) {
+        print("refused: \(reason.contains("'Main.twice' may keep"))")
+    } catch {
+        print("unexpected: \(error.description())")
+    }
+}
+
+fn look(_ box: Box) {
+    if let last = held {
+        print("last \(last.n)")
+    }
+
+    held = box
+}
+
+fn touch(_ box: Box) {
+    box.n += 100
+}
+
+fn sum(_ pair: Pair) -> Int {
+    held = pair.right
+    return pair.left.n * 10
+}
+
+fn answer() -> Int => 2
+
+fn ended() {
+    gone += 1
+}
+
+fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() + f()
+}
+//--- keeps/main.sb
+module Main
+
+import Sable.Interop
+
+final class Box {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+final class Ending {
+    init() { }
+
+    deinit {
+        ended()
+    }
+}
+
+struct Pair {
+    var left: Box
+    var right: Box
+}
+
+var held: Box? = none
+var gone = 0
+var kept: (() -> Int)? = none
+
+@main
+fn main() {
+    use()
+    print("held \(held?.n ?? -1)")
+    held = none
+    print("ended \(gone)")
+}
+
+fn use() {
+    for round in 0..<2 {
+        if round == 1 {
+            apply()
+        }
+
+        // What the callee keeps.
+        for i in 0..<2 {
+            let box = Box(round * 10 + i)
+            look(box)
+        }
+
+        // What it writes.
+        let box = Box(1)
+        let before = box.n
+        look(box)
+        touch(box)
+        print("touched \(before) \(box.n)")
+
+        // What it frees, of what the caller reads.
+        let pair = Pair(left: Box(2), right: Box(3))
+        print("pair \(sum(pair))")
+
+        // What its deinit does.
+        _ = Ending()
+
+        // What it returns, and what it does with a closure.
+        var count = round
+        count += 1
+        print("answer \(answer() + count * 0) \(twice { 1 })")
+    }
+}
+
+fn apply() {
+    do {
+        print("replaced \(try HotReload.applyPending() > 0)")
+    } catch .Incompatible(_, let reason) {
+        print("refused: \(reason.contains("'Main.twice' may keep"))")
+    } catch {
+        print("unexpected: \(error.description())")
+    }
+}
+
+fn look(_ box: Box) {
+    print("look \(box.n)")
+}
+
+fn touch(_ box: Box) { }
+
+fn sum(_ pair: Pair) -> Int {
+    return pair.left.n + pair.right.n
+}
+
+fn answer() -> Int => 1
+
+fn ended() { }
+
+fn twice(_ f: @escaping () -> Int) -> Int {
+    kept = f
+    return f() + f()
+}
 //=== a-hot-unit-calls-its-functions-through-slots
 //@ run: build {file} --hot --emit llvm-ir
 //@ view: grep -o call void @sable_hot_register\(ptr @"sablehot\.table"|c"sable\.global\.M\.total\\00"|c"sable-plugin 1\\0A|sablehot

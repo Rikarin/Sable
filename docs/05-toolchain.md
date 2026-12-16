@@ -2970,6 +2970,24 @@ call on; one running finishes in its old body.
   the functions and types declared in the same body. None of these has a slot
   (`SilUnitInfo.declared`): a patch gives new bodies to what is declared at
   the level of a file or a type, and what is in such a body comes with it.
+- *What a caller assumes is the signature's.* Code compiled beside a
+  function's body is otherwise compiled by it: the body copied in, an object
+  made in the caller's frame as the callee does not keep it, a field not read
+  again as the callee does not write it. A patch may change each of these
+  while the caller runs, so in a program built with `--hot` every use of a
+  function with a slot is, to the passes, one of another unit's function
+  (compiler/src/SIL/HotSlots.sb): its body shows nothing (#1070). A hot build
+  gives up for it inlining and those savings between the program's own
+  functions, deinits included, so it allocates more and runs slower than a
+  release; the standard library, generic instances, and what a body declares
+  within it are optimised as ever, as no patch replaces them. A patch's own
+  functions are compiled for one another, as they come together.
+- *What a caller was checked against is held to.* That a function keeps no
+  closure it is given, and what its result or what it stores may refer into,
+  is inferred from its body (docs/04 §3.3), and lets a caller give it a
+  closure that refers into the caller's frame. These are beside each slot,
+  and a patch whose function keeps or refers into more is refused,
+  `PluginError.Incompatible`: what it would keep may be gone.
 - *Bodies only.* A patch carries the manifest of the program's files —
   their interfaces, the declarations' shapes — and one that differs (a
   signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:

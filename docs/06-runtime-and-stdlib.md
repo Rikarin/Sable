@@ -2032,7 +2032,7 @@ Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
                     requirements), Authorizer, ResourceHandler,
                     AuthorizationResult (why denied); UserManager (accounts
                     in a UserStore, passwords, second factors, passkeys by a
-                    RelyingParty), each challenge good once by a
+                    RelyingParty), each challenge and code good once by a
                     SingleUseStore (MemorySingleUseStore, one process's;
                     servers that share a key share a store)
 Sable.Diagnostics   Logger (structured, with the current span's ids;

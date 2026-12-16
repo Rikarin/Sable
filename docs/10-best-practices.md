@@ -553,14 +553,11 @@ machine, the release and the body of the loop.
 | a list of 1,000 class objects | 14,300 ns |
 | the same list in a region | 2,290 ns |
 
-So the plain form is not the slow one. Some are, in a hot loop, as of this
-release:
-
-- `enumerated()` took 2.7 times a counted `for i in 0..<n`.
-- `reduce` with a closure took 1.3 to 4.3 times a `for` loop.
-- `filter` and `map` each make an array. One loop makes none.
-
-Use these freely elsewhere, and a `for` in the loop the profile points at.
+So the plain form is not the slow one. Nor is `for (i, x) in xs.enumerated()`
+of an array, which costs what `for i in 0..<xs.count` does, or a `reduce` with
+its closure, which costs what a `for` does. `filter` and `map` each make an
+array, and one loop makes none: use them freely, and a `for` in the loop the
+profile points at.
 
 - **Look before you change.** `sable bench --counters` gives allocations,
   retains and releases, which are the same on every run where times are not.

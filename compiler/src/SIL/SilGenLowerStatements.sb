@@ -18,6 +18,13 @@ import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
 
+/// A loop over an array that was written as one over a sequence, and the
+/// variable each element's offset is given to, if one is.
+struct ArrayLoop {
+    let loop: BoundForEach
+    let offset: LocalSymbol?
+}
+
 extension FunctionLowering {
     /// Lowers a statement, in a lexical scope of its own when it is a
     /// nested block or binds names for one — a loop's variable, an 'if
@@ -54,8 +61,9 @@ extension FunctionLowering {
         }
 
         if let block = statement as? BoundBlock {
-            if let loop = overArray(block) {
-                forArray(loop)
+            if let found = overArray(block) {
+                locate(statement.syntax)
+                forArray(found.loop, offset: found.offset)
                 return
             }
 
@@ -826,25 +834,82 @@ extension FunctionLowering {
         current = after
     }
 
-    /// A loop of generic code over a Sequence, bound as one through its
-    /// iterator, where the sequence is an array of move-only values now: an
-    /// iterator's 'next()' gives a copy of each, so it is gone through where
-    /// it is, each element lent, as a loop written over one is (#1034).
+    /// A loop bound as one through an iterator that goes through an array:
+    /// one of generic code over a Sequence, where the sequence is an array
+    /// now, and one over 'xs.enumerated()'. An iterator's 'next()' gives a
+    /// copy of each element, in an optional; a loop over the array reads each
+    /// where it is (#1062), as one of move-only values has to be (#1034).
     /// None for any other statement.
-    fn overArray(_ block: BoundBlock) -> BoundForEach? {
+    fn overArray(_ block: BoundBlock) -> ArrayLoop? {
         guard block.locals.count == 1, block.locals[0].name == "$iterator", block.statements.count == 2, let making = (block.statements[0] as? BoundLocalDeclaration)?.initializer as? BoundCall,
-            let sequence = making.receiver, sub(sequence.type) is ArrayTypeSymbol, let array = lowerType(sequence.type), let element = ArrayType.elementOf(array), SilGen.isMoveOnly(element), let loop = block.statements[1] as? BoundWhile,
-            let each = (loop.condition as? BoundConditionBinding)?.local else {
+            let sequence = making.receiver, let loop = block.statements[1] as? BoundWhile, let each = (loop.condition as? BoundConditionBinding)?.local else {
             return none
         }
 
-        return BoundForEach(block.syntax, each, sequence, none, loop.body)
+        if let element = elementOfArray(sequence) {
+            if SilType.mentionsOpaque(element) && !SilGen.isMoveOnly(element) {
+                return none
+            }
+
+            return ArrayLoop(loop: BoundForEach(block.syntax, each, sequence, none, loop.body), offset: none)
+        }
+
+        guard let enumerated = sequence as? BoundCall, let array = enumerated.receiver, let element = elementOfArray(array), enumerated.function.name == "enumerated",
+            enumerated.arguments.isEmpty, enumerated.function.containingModule?.name == "Sable.Core",
+            !SilType.mentionsOpaque(element), !SilGen.isMoveOnly(element), let pair = each.type as? TupleTypeSymbol else {
+            return none
+        }
+
+        let at = block.syntax
+        fn named(_ name: String, _ type: TypeSymbol) -> LocalSymbol {
+            let local = LocalSymbol(name, core.unit, none, false)
+            local.typeResolver = { type }
+            return local
+        }
+
+        // 'for (i, x) in xs.enumerated()': the count and the element, each in
+        // its own variable. 'for pair in' has the two put together.
+        if each.name == "$element", let body = loop.body as? BoundBlock, body.statements.count == 2, let taken = body.statements[0] as? BoundPatternDeclaration,
+            let pattern = taken.pattern as? BoundTuplePattern, (taken.initializer as? BoundLocalAccess)?.local === each {
+            var statements: BoundStatement[>..] = []
+            var parts: LocalSymbol?[>..] = []
+            for part in pattern.elements {
+                if let binding = part as? BoundBindingPattern {
+                    parts.append(binding.local)
+                } else if part is BoundWildcardPattern {
+                    parts.append(none)
+                } else {
+                    let local = named("$element", part.inputType)
+                    parts.append(local)
+                    statements.append(BoundPatternDeclaration(taken.syntax, part, BoundLocalAccess(taken.syntax, local)))
+                }
+            }
+
+            statements.append(body.statements[1])
+            let item = parts[1] ?? named("$element", pattern.elements[1].inputType)
+            return ArrayLoop(loop: BoundForEach(at, item, array, none, BoundBlock(body.syntax, [], statements)), offset: parts[0])
+        }
+
+        let offset = named("$offset", pair.elementTypes[0])
+        let item = named("$element", pair.elementTypes[1])
+        let both = BoundTuple(at, pair, [BoundLocalAccess(at, offset), BoundLocalAccess(at, item)])
+        let body = BoundBlock(at, [each], [BoundLocalDeclaration(at, each, both), loop.body])
+        return ArrayLoop(loop: BoundForEach(at, item, array, none, body), offset: offset)
+    }
+
+    /// The type of an array's elements, where the expression is one here.
+    fn elementOfArray(_ sequence: BoundExpression) -> SilType? {
+        if !(sub(sequence.type) is ArrayTypeSymbol) {
+            return none
+        }
+
+        return lowerType(sequence.type).flatMap({ ArrayType.elementOf($0) })
     }
 
     /// 'for x in array': a counting loop over the array, or the slice, which
     /// is kept in a slot of its own so that every way out of the loop
-    /// releases it with the rest.
-    fn forArray(_ loop: BoundForEach) {
+    /// releases it with the rest. 'offset' is given each element's.
+    fn forArray(_ loop: BoundForEach, offset: LocalSymbol? = none) {
         // An array of move-only values is walked where it is, each element lent (#345).
         if loop.element != none, let moveOnly = lowerType(loop.sequence.type) as? ArrayType, SilGen.isMoveOnly(moveOnly) {
             if let place = moveOnlyPlace(loop.sequence) as SilValue? ?? lentPlace(loop.sequence) {
@@ -917,6 +982,10 @@ extension FunctionLowering {
             let value = emit(BuiltinInst("array_get", elementType, [again, emit(LoadInst(counter))]))
             destroy(again)
             bindLocal(element, value, loop.syntax)
+        }
+
+        if let counted = offset {
+            bindLocal(counted, emit(LoadInst(counter)), loop.syntax)
         }
 
         if let filter = loop.filter {

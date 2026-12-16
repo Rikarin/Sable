@@ -18,6 +18,9 @@ compile the same sources, this checkout's, library and runtime too:
   c         a program made here of C's calling conventions ('c_program'), as
             a program and as a library, for every target and those that
             differ from one of them by little else (EVERY)
+  plugins   a program made here (PLUGIN) as a plugin, as a program built for
+            hot reload and as a patch of it, for every target but WebAssembly:
+            each unit, the standard library's too, and what starts a plugin
 
 '--only compiler,examples' runs some of them; '--keep' leaves the files of
 those that agree too. Exits with 1 where any differs, or where one compiler
@@ -29,6 +32,7 @@ import argparse
 import concurrent.futures
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -129,6 +133,100 @@ def c_program(wasm):
     return "\n".join(out)
 
 
+# What a plugin, a hot program or a patch reaches of the runtime and of the
+# other units: functions of every kind of result and parameter, a class, what
+# a program calls by its type, globals set up at once, on first use and never,
+# a task, errors, a string, and vectors in a function compiled for each width.
+PLUGIN = """module Plugged
+
+import Sable.Collections
+import Sable.Text
+
+public protocol Filter {
+    fn apply(_ value: any Any) -> any Any
+}
+
+@reflectable(callable)
+public struct Upper: Filter {
+    public init() { }
+
+    public fn apply(_ value: any Any) -> any Any => "\\(value)".uppercased()
+}
+
+struct Large {
+    var a: Int
+    var b: F64
+    var c: String
+    var d: Int
+}
+
+struct Refused: Error {
+    let why: String
+}
+
+class Counter {
+    var count: Int = 0
+    weak var last: Counter? = none
+
+    fn next(_ by: Int) -> Int {
+        count += by
+        return count
+    }
+}
+
+class Doubled: Counter {
+    override fn next(_ by: Int) -> Int => super.next(by * 2)
+}
+
+var counter = 10
+var counters: Counter[>..] = []
+let names: Dictionary<String, Int> = ["one": 1, "two": 2]
+let table: Int[4] = [1, 2, 3, 4]
+
+@vectorised
+fn sum(_ values: I32[:]) -> Int {
+    var total = 0
+    for value in values {
+        total += Int(value)
+    }
+
+    return total
+}
+
+@vectorised
+fn doubled(_ values: SIMD<I32, 8>, _ by: Int) -> SIMD<I32, 8> => values + values
+
+fn flag(_ value: Bool, _ small: I8, _ half: F32) -> Bool => value && small > 0 && half > 0.5
+
+fn large(_ value: Large) -> Large => Large(a: value.d, b: value.b * 2.0, c: value.c + "!", d: value.a)
+
+fn refuses(_ value: Int) throws(Refused) -> String {
+    if value > counter {
+        throw Refused(why: "\\(value)")
+    }
+
+    return "\\(names["one"] ?? 0)"
+}
+
+fn generic<T: Equatable>(_ a: T, _ b: T) -> T? => a == b ? a : none
+
+async fn later(_ value: Int) -> Int => value + table[value & 3]
+
+async fn main() {
+    counters.append(Doubled())
+    counter += counters[0].next(2)
+    let add = { (n: Int) in n + counter }
+    print("\\(add(1)) \\(flag(true, 1, 0.75)) \\(sum([1, 2, 3]))")
+    print(large(Large(a: 1, b: 2.0, c: "three", d: 4)).c)
+    print((try? refuses(100)) ?? "refused")
+    print(doubled(SIMD<I32, 8>(repeating: 2), 1).reduceMax())
+    print(generic("a", "a") ?? "none")
+    print(await later(3))
+    print(Upper().apply("upper"))
+}
+"""
+
+
 class Comparison:
     def __init__(self, old, new, work, keep):
         self.compilers = {"old": old, "new": new}
@@ -147,8 +245,9 @@ class Comparison:
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf8", errors="replace")
         return done.returncode, done.stdout + done.stderr
 
-    def files(self, name, old, new, why=""):
-        """One program's, or unit's, two files: compared, and gone where they agree."""
+    def files(self, name, old, new, why="", but=None):
+        """One program's, or unit's, two files: compared, and gone where they
+        agree. 'but': what each compiler has of its own."""
         if not old.exists() and not new.exists():
             self.neither.append((name, why))
             return
@@ -157,6 +256,8 @@ class Comparison:
             print(f"  {name}: only the {'old' if old.exists() else 'new'} compiler wrote IR\n{why}")
             return
         a, b = old.read_bytes(), new.read_bytes()
+        if but:
+            a, b = but.sub(b"", a), but.sub(b"", b)
         if a == b:
             self.same += 1
             self.bytes += len(a)
@@ -193,6 +294,38 @@ class Comparison:
         if code != 0:
             sys.exit("tools/llvm/stand-in-clang.sb: " + said)
         return str(stand_in)
+
+    def plugins(self):
+        """The units a build of PLUGIN hands clang, in each of its forms."""
+        stand_in = self.stand_in()
+        source = self.work / "plugged.sb"
+        source.write_text(PLUGIN, encoding="utf8", newline="\n")
+        # The hash of the compiler in a manifest, and where it unpacked the library.
+        own = re.compile(rb"toolchain [0-9a-f]{64}|home-plugins-(old|new)")
+        for side in self.compilers:
+            shutil.rmtree(self.work / ("home-plugins-" + side), ignore_errors=True)
+        for target in TARGETS:
+            if target.startswith("wasm32"):
+                continue
+            for form, options in {"plugin": ["--emit", "plugin"], "hot": ["--hot"], "patch": ["--emit", "patch"]}.items():
+                for debug in [[], ["-g"]]:
+                    name = f"{form}{''.join(debug)}-{target}"
+                    units = {}
+
+                    def build(side):
+                        units[side] = self.work / side / name
+                        shutil.rmtree(units[side], ignore_errors=True)
+                        units[side].mkdir(parents=True)
+                        return self.sable(side, ["build", str(source), "--target", target, "-o", str(self.work / ("plugged-" + side))] + options + debug,
+                                          home="home-plugins-" + side, CC=stand_in, SABLE_IR_OUT=str(units[side]))
+
+                    with concurrent.futures.ThreadPoolExecutor(2) as both:
+                        (_, said), _ = both.map(build, ["old", "new"])
+                    names = sorted({p.name for side in units.values() for p in side.iterdir()})
+                    if not names:
+                        self.neither.append((name, "\n".join(said.strip().splitlines()[:6])))
+                    for unit in names:
+                        self.files(f"{name}/{unit}", units["old"] / unit, units["new"] / unit, but=own)
 
     def compiler(self):
         """compiler/ is a package: its units are what its build hands clang."""
@@ -231,7 +364,7 @@ def main():
     parser.add_argument("old")
     parser.add_argument("new")
     parser.add_argument("--work", default="target/compare-ir")
-    parser.add_argument("--only", default="compiler,modules,examples,targets,c")
+    parser.add_argument("--only", default="compiler,modules,examples,targets,c,plugins")
     parser.add_argument("--wide", default=",".join(WIDE))
     parser.add_argument("--module", action="append", help="these library modules alone")
     parser.add_argument("--keep", action="store_true")
@@ -271,6 +404,8 @@ def main():
                 # host's clang to do for every target.
                 comparison.program(f"c-library-{target}", ["build", str(source), "--target", target, "--emit", "plugin"], "-o",
                                    CC=stand_in, SABLE_IR_OUT=str(standard))
+    if "plugins" in parts:
+        comparison.plugins()
     for name, why in comparison.neither:
         print(f"  {name}: neither compiler wrote IR\n    " + why.replace("\n", "\n    "))
     print(f"{comparison.same} alike, {comparison.bytes / 1e6:.0f} MB; {len(comparison.different)} different; "

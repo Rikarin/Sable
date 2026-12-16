@@ -911,6 +911,19 @@ itself — a requirement left to the protocol's default, whose `Self` it is —
 takes it to have the template being made. One that holds a value of a type
 nothing gives the metadata of has no template either.
 
+Which conformances such an instance has, the runtime works out as it makes
+its metadata, from what the generic type's shape lists: those that always
+hold, and those that hold where its type arguments are what the extension
+asks. A **record can ask** three things of an argument
+(`SableShapeRequirement`): that it conforms to a protocol (`where T: P`), that
+it is a type (`where T == Int`), and that it is the same as another (`where A
+== B`); any number of them together. The template of one that names a type is
+made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
+conforms is one. What a record cannot ask — something of an associated type
+(`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
+a generic protocol, a class — an instance made at run time does not conform
+by; one whose type arguments are known as it is compiled does.
+
 **Opening and casting in a program built in units** (#953). A unit's object
 is linked again where its key is the same, and its key has the types its code
 names, not every one that conforms to a protocol it opens a type as or casts
@@ -926,10 +939,13 @@ other's types, and for a library's types that the library asking does not
 see. An instance of a generic type is found by its template, and where there is
 none the unit that names the instance makes its tables, whoever asks (#1011):
 of a class with a superclass or that may have a subclass, of a type not laid
-out at run time, and of a conformance no record says (`where T == Int`), which
-an instance has only where its type arguments are known as it is compiled; and
-where a witness is copied for each type, the unit that found no template for it
-says so to the others. A cast to an instance of a generic protocol, below, has no registry to
+out at run time, and of a conformance no record says (`where T.Item == Int`),
+which an instance has only where its type arguments are known as it is
+compiled; and where a witness is copied for each type, the unit that found no
+template for it says so to those that depend on it. The units say which
+instances they name too, and the one the program starts in makes the tables of
+those whose unit was not told (#1031): it is compiled again when a unit names
+another instance of such a type, and of no other. A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.

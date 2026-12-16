@@ -134,6 +134,7 @@ extension SilGen {
         while changed {
             changed = silModule.unit != none && lowerProgramInstances()
             changed = instanceTables() || changed
+            changed = tabledForOthers() || changed
             // The protocols asked about, worked out again only once making
             // a table has asked about more: what they are made of only
             // grows. Each instance worked them out anew (#706).
@@ -322,13 +323,23 @@ extension SilGen {
         return taken
     }
 
+    /// Whether a requirement says what an argument is, not what it conforms
+    /// to.
+    static fn pins(_ requirement: ArgumentRequirement<SilType>) -> Bool {
+        if case .Conforms(_, _) = requirement {
+            return false
+        }
+
+        return true
+    }
+
     /// Makes the template tables of a generic type's conformances to the
     /// protocols named that it has not been asked for yet: true when there
     /// was one.
     fn templates(_ definition: NamedTypeSymbol, _ type: NominalType, _ wanted: Set<String>) -> Bool {
         var made = false
         let protocols = SilGen.protocolSymbols(definition)
-        var conformances: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+        var conformances: (protocolName: String, requirements: ArgumentRequirement<SilType>[>..])[>..] = []
         for conditional in type.conditionalConformances {
             conformances.append(conditional)
         }
@@ -339,14 +350,14 @@ extension SilGen {
                 continue
             }
 
-            let unconditional: (argument: Int, protocolName: String)[>..] = []
+            let unconditional: ArgumentRequirement<SilType>[>..] = []
             conformances.append((protocolName: protocolName, requirements: unconditional))
         }
 
         // A protocol refined is tabled before the ones that refine it, whose
         // tables point at its: ordered by how many protocols each closes
         // over, those alike in the order they came.
-        var ordered: (rank: Int, protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+        var ordered: (rank: Int, protocolName: String, requirements: ArgumentRequirement<SilType>[>..])[>..] = []
         for conformance in conformances {
             if !wanted.contains(conformance.protocolName) {
                 continue
@@ -370,18 +381,50 @@ extension SilGen {
                 continue
             }
 
-            if !conformance.requirements.allSatisfy({ $0.argument < definition.typeParameters.count && protocols[$0.protocolName] != none }) {
+            var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
+            var known = true
+            for requirement in conformance.requirements {
+                if case .Conforms(let argument, let protocolName) = requirement {
+                    if argument < definition.typeParameters.count, let wanted = protocols[protocolName] {
+                        requirements.append((parameter: definition.typeParameters[argument], protocolType: wanted))
+                    } else {
+                        known = false
+                    }
+                }
+            }
+
+            if !known {
                 continue
             }
 
             made = true
             templatesMade.insert(TypePairKey(definition, protocolType))
-            var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
-            for requirement in conformance.requirements {
-                requirements.append((parameter: definition.typeParameters[requirement.argument], protocolType: protocols[requirement.protocolName]!))
+
+            // The type it is made of: one that conforms 'where T == Int' is
+            // that instance, whose witnesses its members are.
+            // What is asked of a parameter that is another is asked of that
+            // one.
+            var served: Bool
+            if !conformance.requirements.contains(where: { r in SilGen.pins(r) }) {
+                served = templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements)
+            } else if let pinned = SilGen.pinnedParameters(definition, conformance.protocolName) {
+                for requirement in requirements {
+                    if let stands = pinned[requirement.parameter] as? TypeParameterSymbol {
+                        requirements.append((parameter: stands, protocolType: requirement.protocolType))
+                    }
+                }
+
+                var arguments: TypeSymbol[>..] = []
+                for parameter in definition.typeParameters {
+                    arguments.append(pinned[parameter] ?? parameter)
+                }
+
+                served = templateTable(definition, definition.construct(arguments), type, protocolType, requirements)
+            } else {
+                served = false
             }
 
-            if !templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements) {
+            if !served {
                 _ = untemplated.insert(SilGen.templateKey(SilGen.qualifiedName(definition), conformance.protocolName))
             }
 
@@ -649,7 +692,7 @@ extension SilGen {
             let symbols = SilGen.protocolSymbols(definition)
             let protocolName = SilGen.qualifiedName(protocolType)
             var conditional = false
-            var requirements: (argument: Int, protocolName: String)[>..] = []
+            var requirements: ArgumentRequirement<TypeSymbol>[>..] = []
             for each in SilGen.conditionalProtocols(definition) {
                 if each.protocolName == protocolName {
                     conditional = true
@@ -663,7 +706,7 @@ extension SilGen {
             }
 
             for requirement in requirements {
-                guard let each = symbols[requirement.protocolName] else {
+                guard case .Conforms(_, let wanted) = requirement, let each = symbols[wanted] else {
                     return false
                 }
 

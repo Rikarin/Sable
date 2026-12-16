@@ -1299,7 +1299,7 @@ struct IncrementalBuild {
             asksKnown = asksKnown && (unit.isLibrary || unit === entryUnit || unit.cached)
         }
 
-        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own) {
+        if asksKnown && entryUnit.cached && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
             entryUnit.cached = false
         }
 
@@ -1470,7 +1470,8 @@ struct IncrementalBuild {
 
                 let lowered = IncrementalBuild.lower(
                     compilation, index, unit.trees, unit.isLibrary, unit.isLibrary ? settings.forLibrary : settings, embedded, timings,
-                    sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard), written: entry ? sources : none,
+                    sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
+                    named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary
                 )
@@ -1547,7 +1548,7 @@ struct IncrementalBuild {
                     _ = try? File.write(unit.abiPath, lowered.abi)
                     _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
                     if entry {
-                        _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own))
+                        _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
                     } else if unit.triesEach {
                         _ = try? File.write(unit.triedPath, everyShape)
                     }
@@ -1565,7 +1566,7 @@ struct IncrementalBuild {
             // A unit compiled now asks for what it did not before, of types
             // the unit the program starts in answers for: that one is
             // compiled too, the rest as they now are.
-            if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own) {
+            if entryUnit.cached && !entryUnit.isLibrary && !IncrementalBuild.answered(entryUnit, own, plans, standard) {
                 _ = try? File.remove(entryUnit.askedPath)
                 let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
                 if !again.succeeded || again.kind != "incremental" {
@@ -2099,13 +2100,67 @@ struct IncrementalBuild {
     }
 
     /// What a unit of the program's own asks of types another answers for:
-    /// not what it tries in turn, which it has every type for.
-    static fn asksOfOthers(_ unit: BuildUnit) -> String[>..] => unit.asks.filter({ !$0.hasPrefix("each\t") })
+    /// not what it tries in turn, which it has every type for, nor the
+    /// instances it names (namedByOthers).
+    static fn asksOfOthers(_ unit: BuildUnit) -> String[>..] => unit.asks.filter({ !$0.hasPrefix("each\t") && !$0.hasPrefix("named\t") })
+
+    /// The instances of generic types the units but the one the program
+    /// starts in name, each with what that unit was told no template serves,
+    /// or found so: what it made the tables of itself (#1031). The standard
+    /// library's unit says none.
+    static fn namedByOthers(_ own: BuildUnit[>..], _ plans: UnitPlan[>..], _ standard: BuildUnit) -> NamedInstances[>..] {
+        var all: NamedInstances[>..] = []
+        for unit in own {
+            if unit === own[0] || unit === standard {
+                continue
+            }
+
+            let needs = IncrementalBuild.needsOf(unit, own, plans)
+            var told = Set<String>()
+            for asking in own {
+                if asking === unit || asking.isLibrary && (!unit.isLibrary || needs.contains(asking.name)) {
+                    for line in asking.asks where line.hasPrefix("instance\t") {
+                        told.insert(line)
+                    }
+                }
+            }
+
+            for line in standard.asks where line.hasPrefix("instance\t") {
+                told.insert(line)
+            }
+
+            all.append(NamedInstances(unit.asks.filter({ $0.hasPrefix("named\t") }), told: told))
+        }
+
+        return all
+    }
 
     /// What each unit of the program's own asks but the one it starts in,
-    /// as that one's '.asked' keeps it.
-    static fn asksBetween(_ own: BuildUnit[>..]) -> String {
+    /// as that one's '.asked' keeps it; with the instances any names of a
+    /// type with a conformance no template serves, the only ones it makes
+    /// something for: to name one of another type asks nothing of it.
+    static fn asksBetween(_ own: BuildUnit[>..], _ plans: UnitPlan[>..], _ standard: BuildUnit) -> String {
+        var unserved: Dictionary<String, Set<String>> = [:]
+        for unit in own {
+            for line in unit.asks where line.hasPrefix("instance\t") {
+                let type = String(line.split(separator: '\t')[1])
+                var lines = unserved[type] ?? Set()
+                lines.insert(line)
+                unserved[type] = lines
+            }
+        }
+
         let text = TextBuilder()
+        if !unserved.isEmpty {
+            for others in IncrementalBuild.namedByOthers(own, plans, standard) {
+                for line in others.lines {
+                    if let lines = unserved[String(line.split(separator: '\t')[1])], !lines.allSatisfy({ others.told.contains($0) }) {
+                        text.append("\(line)\n")
+                    }
+                }
+            }
+        }
+
         for unit in own {
             if !unit.isLibrary && unit !== own[0] {
                 text.append("\(unit.name)\n")
@@ -2120,8 +2175,8 @@ struct IncrementalBuild {
 
     /// Whether the unit the program starts in, kept, made what the others
     /// ask now.
-    static fn answered(_ entry: BuildUnit, _ own: BuildUnit[>..]) -> Bool {
-        return (try? File.read(entry.askedPath)) == IncrementalBuild.asksBetween(own)
+    static fn answered(_ entry: BuildUnit, _ own: BuildUnit[>..], _ plans: UnitPlan[>..], _ standard: BuildUnit) -> Bool {
+        return (try? File.read(entry.askedPath)) == IncrementalBuild.asksBetween(own, plans, standard)
     }
 
     /// What other units ask that this one answers (#953): what the
@@ -2208,10 +2263,11 @@ struct IncrementalBuild {
     /// globals, the program's sources, which give the files parsed from
     /// their interfaces as written. 'libraries': the library units lowered
     /// before this one, whose inlinable generic code an optimised build
-    /// copies in. 'sees' and 'asked': SilUnit's.
+    /// copies in. 'sees', 'asked' and 'named': SilUnit's.
     static fn lower(
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
-        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[>..] = [], written: ProgramSources? = none,
+        _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[>..] = [], named: NamedInstances[>..] = [],
+        written: ProgramSources? = none,
         leads: Bool = false, libraries: LibraryInterface[>..] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
@@ -2224,6 +2280,7 @@ struct IncrementalBuild {
         unit.compilesGenerics = library
         unit.sees = sees
         unit.asked = asked
+        unit.named = named
 
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }

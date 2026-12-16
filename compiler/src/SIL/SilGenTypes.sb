@@ -417,8 +417,8 @@ extension SilGen {
         if let named = symbol as? NamedTypeSymbol {
             nominal.conformances.append(contentsOf: SilGen.declaredProtocols(named.originalDefinition))
             for conditional in SilGen.conditionalProtocols(named.originalDefinition) {
-                if !nominal.conformances.contains(conditional.protocolName) {
-                    nominal.conditionalConformances.append(conditional)
+                if !nominal.conformances.contains(conditional.protocolName), let requirements = loweredRequirements(conditional.requirements) {
+                    nominal.conditionalConformances.append((protocolName: conditional.protocolName, requirements: requirements))
                 }
             }
 
@@ -1641,7 +1641,7 @@ extension SilGen {
     /// Adds to the conformances of a type whose arguments are known those no
     /// record of a declaration says: by the condition of a protocol's
     /// extension, or of a base class's, where it meets that; by one of its
-    /// own that no record can say ('where T == Int', #1011); and what a
+    /// own that no record can say ('where T.Item == Int', #1011); and what a
     /// generic base class conforms to, as the type's own, for only the type
     /// is named, so the tables are its, and no instance's of the base class
     /// are made for it (#978).
@@ -1682,25 +1682,104 @@ extension SilGen {
         return roots.isEmpty ? roots : SilGen.protocolClosure(roots)
     }
 
-    /// What a constrained extension asks of the type's arguments, each a
-    /// conformance to a protocol, by index, as a record says it; none where
-    /// it asks anything else ('where T == Int').
-    static fn recordedRequirements(_ extended: ExtensionSymbol, _ parameters: TypeParameterSymbol[>..]) -> (argument: Int, protocolName: String)[>..]? {
-        if !extended.sameTypeRequirements.isEmpty {
-            return none
-        }
-
-        var requirements: (argument: Int, protocolName: String)[>..] = []
-        for requirement in extended.conformanceRequirements {
-            guard let parameter = requirement.subject as? TypeParameterSymbol, let index = parameters.firstIndex(where: { $0 === parameter }),
-                let protocolType = requirement.constraint as? NamedTypeSymbol, protocolType.typeKind == .Protocol, protocolType.typeParameters.isEmpty else {
+    /// What a constrained extension asks of the type's arguments, as a
+    /// record says it, each by index: that it conforms to a protocol, is a
+    /// type, or is the same as another. None where it asks anything else
+    /// ('where T.Item == Int', 'where A == B[>..]').
+    static fn recordedRequirements(_ extended: ExtensionSymbol, _ parameters: TypeParameterSymbol[>..]) -> ArgumentRequirement<TypeSymbol>[>..]? {
+        fn index(_ type: TypeSymbol) -> Int? {
+            guard let parameter = type as? TypeParameterSymbol, !parameter.isValue else {
                 return none
             }
 
-            requirements.append((argument: index, protocolName: SilGen.qualifiedName(protocolType)))
+            return parameters.firstIndex(where: { $0 === parameter })
+        }
+
+        var requirements: ArgumentRequirement<TypeSymbol>[>..] = []
+        for requirement in extended.sameTypeRequirements {
+            if let left = index(requirement.left), let right = index(requirement.right) {
+                requirements.append(.Same(argument: left, other: right))
+            } else if let left = index(requirement.left), !SilGen.mentions(requirement.right, parameters) {
+                requirements.append(.Is(argument: left, type: requirement.right))
+            } else if let right = index(requirement.right), !SilGen.mentions(requirement.left, parameters) {
+                requirements.append(.Is(argument: right, type: requirement.left))
+            } else {
+                return none
+            }
+        }
+
+        for requirement in extended.conformanceRequirements {
+            guard let argument = index(requirement.subject) else {
+                return none
+            }
+
+            for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                guard let protocolType = part as? NamedTypeSymbol, protocolType.typeKind == .Protocol, protocolType.typeParameters.isEmpty else {
+                    return none
+                }
+
+                requirements.append(.Conforms(argument: argument, protocolName: SilGen.qualifiedName(protocolType)))
+            }
         }
 
         return requirements
+    }
+
+    /// What a record asks of type arguments, its types lowered; none where
+    /// one cannot be.
+    fn loweredRequirements(_ requirements: ArgumentRequirement<TypeSymbol>[>..]) -> ArgumentRequirement<SilType>[>..]? {
+        var made: ArgumentRequirement<SilType>[>..] = []
+        for requirement in requirements {
+            match requirement {
+                case .Conforms(let argument, let protocolName) => made.append(.Conforms(argument: argument, protocolName: protocolName))
+                case .Same(let argument, let other)            => made.append(.Same(argument: argument, other: other))
+                case .Is(let argument, let type) => {
+                    guard let wanted = lower(type) else {
+                        return none
+                    }
+
+                    made.append(.Is(argument: argument, type: wanted))
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// What a conformance a record says makes of the type's own parameters,
+    /// by 'where T == Int' and 'where A == B': the type its one template is
+    /// made of ('templates'), as every instance that has the conformance is
+    /// one of it. None where two of its conditions make something else of
+    /// them, which one template cannot serve.
+    static fn pinnedParameters(_ definition: NamedTypeSymbol, _ protocolName: String) -> Dictionary<TypeParameterSymbol, TypeSymbol>? {
+        var all: Dictionary<TypeParameterSymbol, TypeSymbol>? = none
+        for conditional in SilGen.conditionalProtocols(definition) where conditional.protocolName == protocolName {
+            var known: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            var same: (left: TypeParameterSymbol, right: TypeParameterSymbol)[>..] = []
+            for requirement in conditional.requirements {
+                match requirement {
+                    case .Is(let argument, let type)    => known[definition.typeParameters[argument]] = type
+                    case .Same(let argument, let other) => same.append((left: definition.typeParameters[argument], right: definition.typeParameters[other]))
+                    case .Conforms(_, _)                => continue
+                }
+            }
+
+            let whole = SilGen.settled(known, same)
+            if let before = all {
+                var alike = before.count == whole.count
+                for (parameter, type) in before {
+                    alike = alike && (whole[parameter]?.equals(type) ?? false)
+                }
+
+                if !alike {
+                    return none
+                }
+            }
+
+            all = whole
+        }
+
+        return all ?? [:]
     }
 
     /// The protocols among a type's base types, its extensions' too.
@@ -1751,12 +1830,11 @@ extension SilGen {
 
     /// The protocols a generic type's constrained extensions conform it to
     /// ('extension Box: P where T: P'), with those they refine, each with
-    /// what its type arguments must conform to, by index. One whose
-    /// requirements are not all a type parameter's conformance to a
-    /// protocol ('where T == Int') is left out: no record says so, and an
+    /// what it asks of its type arguments. One that asks what no record says
+    /// ('where T.Item == Int', recordedRequirements) is left out: an
     /// instance whose arguments are known has it (protocolsUnrecorded).
-    public static fn conditionalProtocols(_ type: NamedTypeSymbol) -> (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] {
-        var found: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+    public static fn conditionalProtocols(_ type: NamedTypeSymbol) -> (protocolName: String, requirements: ArgumentRequirement<TypeSymbol>[>..])[>..] {
+        var found: (protocolName: String, requirements: ArgumentRequirement<TypeSymbol>[>..])[>..] = []
         let parameters = type.typeParameters
         for extended in type.extensions {
             guard extended.isConstrained, let requirements = SilGen.recordedRequirements(extended, parameters) else {
@@ -1792,14 +1870,14 @@ extension SilGen {
     /// where it meets 'Self: R', and meets that where its arguments are what
     /// its conformance to R asks. One with another condition is left out, as
     /// above: it is found of an instance whose arguments are known.
-    static fn addUnderConditions(_ type: NamedTypeSymbol, _ found: inout (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..]) {
+    static fn addUnderConditions(_ type: NamedTypeSymbol, _ found: inout (protocolName: String, requirements: ArgumentRequirement<TypeSymbol>[>..])[>..]) {
         let under = SilGen.protocolsUnderConditions(type)
         if under.isEmpty {
             return
         }
 
         // What each protocol the type has asks of its arguments.
-        var asks: Dictionary<String, (argument: Int, protocolName: String)[>..]> = [:]
+        var asks: Dictionary<String, ArgumentRequirement<TypeSymbol>[>..]> = [:]
         for each in found {
             asks[each.protocolName] = each.requirements
         }

@@ -1307,11 +1307,15 @@ const SableWitnessTable *sable_witness_table_cached(SableWitnessCacheEntry **cac
 //   allows, as C lays a struct out.
 //
 // Its copy and destroy go to the active case's payload or each field.
-// What a type argument must conform to for a conditional conformance to
-// hold: 'extension Box: P where T: P' requires argument 0 conform to P.
+// What a type argument must be for a conditional conformance to hold:
+// 'extension Box: P where T: P' requires argument 0 conform to P, 'where T ==
+// Int' that it is Int, and 'where A == B' that argument 0 is argument 1.
+enum { SHAPE_REQUIRES_PROTOCOL = -1, SHAPE_REQUIRES_TYPE = -2 };
+
 typedef struct SableShapeRequirement {
-    int64_t argument;
-    SableRef protocol; // const SableProtocol *
+    int32_t argument;
+    int32_t same;    // SHAPE_REQUIRES_*, or the argument it is the same as
+    SableRef wanted; // const SableProtocol *, const SableTypeMetadata *, or null
 } SableShapeRequirement;
 
 // A conformance a generic type's declaration has: one that always holds
@@ -1353,9 +1357,22 @@ static inline const char *shape_part_labels(const SableAggregateShape *shape, in
     return labels == NULL ? NULL : sable_ref(labels + index);
 }
 
+static bool meets_requirement(const SableTypeMetadata *type, const SableShapeRequirement *requirement) {
+    if (requirement->argument >= type->argument_count || requirement->same >= type->argument_count) {
+        return false;
+    }
+
+    const SableTypeMetadata *argument = type_argument(type, requirement->argument);
+    if (requirement->same == SHAPE_REQUIRES_PROTOCOL) {
+        return sable_type_conformance(argument, SABLE_REF(requirement->wanted)) != NULL;
+    }
+
+    return sable_metadata_equal(argument, requirement->same == SHAPE_REQUIRES_TYPE ? SABLE_REF(requirement->wanted) : type_argument(type, requirement->same));
+}
+
 // The conformance records of an instance of a generic type made at run time
 // (#297): each its declaration has that holds for these arguments — a
-// conditional one where each argument it constrains conforms — as the
+// conditional one where each argument it constrains is what it asks — as the
 // compiler gives an instance it knows the arguments of. The registry finds
 // its declaration's template tables (sable_register_template).
 static void instance_conformances(SableTypeMetadata *type, const SableAggregateShape *shape) {
@@ -1373,9 +1390,7 @@ static void instance_conformances(SableTypeMetadata *type, const SableAggregateS
         const SableShapeConformance *conformance = (const SableShapeConformance *)SABLE_REF(shape->conformances) + i;
         bool holds = true;
         for (int64_t j = 0; j < conformance->requirement_count && holds; j++) {
-            const SableShapeRequirement *requirement = (const SableShapeRequirement *)SABLE_REF(conformance->requirements) + j;
-            holds = requirement->argument < type->argument_count
-                    && sable_type_conformance(type_argument(type, requirement->argument), SABLE_REF(requirement->protocol)) != NULL;
+            holds = meets_requirement(type, (const SableShapeRequirement *)SABLE_REF(conformance->requirements) + j);
         }
 
         if (holds) {

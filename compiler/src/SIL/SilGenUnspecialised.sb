@@ -302,7 +302,8 @@ extension SilGen {
     /// The type parameters of a function, or of the type it is a member of,
     /// that its 'where' clause, or its extension's, says are another type:
     /// no parameter of its code compiled once, which reads each as the type
-    /// it is.
+    /// it is. Of two that are the same ('where A == B'), the second is the
+    /// first.
     static fn fixedParameters(_ symbol: FunctionSymbol) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
         var requirements = symbol.sameTypeRequirements
         if let extended = SilGen.extensionOf(symbol) {
@@ -324,6 +325,7 @@ extension SilGen {
 
         var known: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
         var order: TypeParameterSymbol[>..] = []
+        var same: (left: TypeParameterSymbol, right: TypeParameterSymbol)[>..] = []
         for requirement in requirements {
             let left = requirement.left
             let right = requirement.right
@@ -331,6 +333,11 @@ extension SilGen {
             // 'S.Element == Element' makes the associated type the parameter
             // (CanonicalType), not the parameter it.
             if (left is TypeParameterSymbol || left is DependentMemberTypeSymbol) && (right is TypeParameterSymbol || right is DependentMemberTypeSymbol) {
+                if let first = left as? TypeParameterSymbol, let second = right as? TypeParameterSymbol, all.contains(where: { $0 === first }),
+                    all.contains(where: { $0 === second }) {
+                    same.append((left: first, right: second))
+                }
+
                 continue
             }
 
@@ -355,7 +362,42 @@ extension SilGen {
             }
         }
 
-        return known
+        return same.isEmpty ? known : SilGen.settled(known, same)
+    }
+
+    /// The types type parameters are, with those that are the same as one
+    /// another: the second as the first, or both as the type either is.
+    static fn settled(
+        _ given: Dictionary<TypeParameterSymbol, TypeSymbol>, _ same: (left: TypeParameterSymbol, right: TypeParameterSymbol)[>..]
+    ) -> Dictionary<TypeParameterSymbol, TypeSymbol> {
+        fn settle(_ parameter: TypeParameterSymbol, _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> TypeSymbol {
+            var at: TypeSymbol = parameter
+            while let next = at as? TypeParameterSymbol, let made = map[next] {
+                at = made
+            }
+
+            return at
+        }
+
+        var known = given
+        for (left, right) in same {
+            let first = settle(left, known)
+            let second = settle(right, known)
+            if let parameter = second as? TypeParameterSymbol {
+                if !first.equals(parameter) {
+                    known[parameter] = first
+                }
+            } else if let parameter = first as? TypeParameterSymbol {
+                known[parameter] = second
+            }
+        }
+
+        var whole: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+        for (parameter, _) in known {
+            whole[parameter] = settle(parameter, known)
+        }
+
+        return whole
     }
 
     /// Reads associated types with the requirements in force inside a

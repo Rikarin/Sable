@@ -437,6 +437,114 @@ struct LastingBorrow {
     }
 }
 
+/// Where a range of an array's or a slice's place is lent to be changed
+/// ('array_lend_range', until 'array_return_range'): what is written through
+/// the range is written in the place's own buffer, by instructions that are
+/// not given the place. So what is read of the place meanwhile has to be a
+/// copy that holds the buffer: the first write through the range then makes
+/// the range's its own, and 'xs[1...].copy(from: xs[..<n])' copies what 'xs'
+/// held as the call was made, not what the call has put there.
+struct LentRanges {
+    var lends: BuiltinInst[>..] = []
+    var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+
+    init(_ function: SilFunction) {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let lend = instruction as? BuiltinInst, PromoteToStack.lendsRange(lend) {
+                    lends.append(lend)
+                }
+            }
+        }
+
+        if lends.isEmpty {
+            return
+        }
+
+        for block in function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+    }
+
+    /// Whether a range of the storage at the address may be lent where the
+    /// instruction is.
+    fn reaches(_ address: SilValue, _ block: SilBlock, _ index: Int) -> Bool {
+        return lends.contains(where: { LentRanges.overlaps($0.operands[0], address) && reaches($0, block, index) })
+    }
+
+    /// Whether a range is lent where the instruction is: back from it, the
+    /// lend is come to before the return of it.
+    private fn reaches(_ lend: BuiltinInst, _ block: SilBlock, _ index: Int) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: (block: SilBlock, before: Int)[>..] = [(block: block, before: index)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var returned = false
+            var i = next.before - 1
+            while i >= 0 && !returned {
+                let instruction = next.block.instructions[i]
+                if instruction === lend {
+                    return true
+                }
+
+                if let given = instruction as? BuiltinInst, given.name == "array_return_range" || given.name == "slice_return_range", given.operands[0] === lend.operands[0] {
+                    returned = true
+                }
+
+                i -= 1
+            }
+
+            if returned {
+                continue
+            }
+
+            for predecessor in predecessors[next.block] ?? [] {
+                if seen.insert(predecessor) {
+                    pending.append((block: predecessor, before: predecessor.instructions.count))
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether two addresses may be of storage one of which is in the other:
+    /// not where each is of a slot, or a parameter, of its own, nor where
+    /// one is and the other is in an object, nor in different fields of
+    /// objects.
+    private static fn overlaps(_ a: SilValue, _ b: SilValue) -> Bool {
+        let first = BorrowLoads.exclusiveOf(a)
+        let second = BorrowLoads.exclusiveOf(b)
+        if let slot = second {
+            return BorrowLoads.sameStorage(first, slot)
+        }
+
+        if first != none {
+            return false
+        }
+
+        if let field = LentRanges.fieldOf(a), let other = LentRanges.fieldOf(b) {
+            return field.fieldIndex == other.fieldIndex
+        }
+
+        return true
+    }
+
+    private static fn fieldOf(_ address: SilValue) -> RefElementAddrInst? {
+        if let element = address as? StructElementAddrInst {
+            return LentRanges.fieldOf(element.address)
+        }
+
+        if let element = address as? TupleElementAddrInst {
+            return LentRanges.fieldOf(element.address)
+        }
+
+        return address as? RefElementAddrInst
+    }
+}
+
 /// Reads a value out of storage without copying it, where the copy was
 /// only ever borrowed: 'load [copy]' … 'destroy_value' becomes
 /// 'load_borrow' … 'end_borrow' — a retain and a release fewer.
@@ -470,11 +578,12 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
+        let lent = LentRanges(function)
         var returning: Set<SilBlock>? = none
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
-                guard let load = block.instructions[i] as? LoadInst, load.kind == .Copy else {
+                guard let load = block.instructions[i] as? LoadInst, load.kind == .Copy, !lent.reaches(load.address, block, i) else {
                     i += 1
                     continue
                 }

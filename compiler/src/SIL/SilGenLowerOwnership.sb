@@ -140,10 +140,10 @@ extension FunctionLowering {
         }
     }
 
-    /// An inline array, borrowed, viewed as a slice to borrow: the array
-    /// held until the slice is 'end'ed.
-    fn inlineView(_ array: SilValue) -> SilValue {
-        let slice = hold(emit(BuiltinInst("slice_of", SliceType((array.type as! FixedArrayType).element), [array])))
+    /// An array, borrowed, viewed as a slice to borrow: the array held
+    /// until the slice is 'end'ed.
+    fn heldView(_ array: SilValue) -> SilValue {
+        let slice = hold(emit(BuiltinInst("slice_of", SliceType(ArrayType.elementOf(array.type)!), [array])))
         lentFrom[slice] = array
         return slice
     }
@@ -389,26 +389,46 @@ extension FunctionLowering {
             return hold(emit(LoadBorrowInst(emit(GlobalAddrInst(global.name, global.type)))))
         }
 
-        // A range of an inline array, for a use: lent where it is, when it can be.
-        if let inlineRange = expression as? BoundIndexAccess, let rangeOfInline = slicingRange(inlineRange), !isInlineArray(inlineRange.receiver), let receiverType = lowerType(inlineRange.receiver.type), receiverType is FixedArrayType {
-            guard let viewedArray = borrow(inlineRange.receiver), let viewedType = viewedArray.type as? FixedArrayType else {
+        // A range of an array, for a use: lent where it is, when it can be,
+        // as the whole of one is below.
+        if let ranging = expression as? BoundIndexAccess, let range = slicingRange(ranging), !isInlineArray(ranging.receiver), let receiverType = lowerType(ranging.receiver.type),
+            receiverType is FixedArrayType || (receiverType is ArrayType || receiverType is SliceType) && !function.type.isAsync {
+            // Where it traps is where the range is written.
+            let around = location
+            locate(ranging.syntax)
+            defer {
+                location = around
+            }
+
+            guard let viewedArray = borrow(ranging.receiver), let element = ArrayType.elementOf(viewedArray.type) else {
                 return none
             }
 
-            guard let bounds = rangeBounds(rangeOfInline, { self.emit(BuiltinInst("array_count", .int, [viewedArray])) as SilValue }) else {
+            guard let bounds = rangeBounds(range, { self.emit(BuiltinInst("array_count", .int, [viewedArray])) as SilValue }) else {
                 end(viewedArray)
                 return none
             }
 
-            let ranged = hold(emit(BuiltinInst("array_slice", SliceType(viewedType.element), [viewedArray, bounds.0, bounds.1])))
+            let ranged = hold(emit(BuiltinInst("array_slice", SliceType(element), [viewedArray, bounds.0, bounds.1])))
             lentFrom[ranged] = viewedArray
             return ranged
         }
 
-        // An inline array viewed as a slice, for a use: lent where it is, when it can be.
-        if let arrayView = expression as? BoundConversion, arrayView.conversionKind == .Identity, isArrayView(arrayView), !isInlineArray(arrayView.operand), let operandType = lowerType(arrayView.operand.type), operandType is FixedArrayType {
+        // An array viewed as a slice, for a use: lent where it is, when it
+        // can be, as a borrow of it can be for as long as the use lasts
+        // (BorrowLoads), and the view of that (BorrowHeld, #1068). Where
+        // the function is async neither is, and the view holds the array;
+        // and BorrowViews settles which views of a local are borrowed.
+        if let arrayView = expression as? BoundConversion, arrayView.conversionKind == .Identity, isArrayView(arrayView), !isInlineArray(arrayView.operand), let operandType = lowerType(arrayView.operand.type),
+            operandType is FixedArrayType || operandType is ArrayType && !function.type.isAsync {
             if let viewed = borrow(arrayView.operand) {
-                return inlineView(viewed)
+                if let load = viewed as? LoadInst, load.address is AllocStackInst, load.type is ArrayType {
+                    let slice = hold(emit(BuiltinInst("slice_of", SliceType(ArrayType.elementOf(load.type)!), [viewed])))
+                    end(viewed)
+                    return slice
+                }
+
+                return heldView(viewed)
             }
 
             return none

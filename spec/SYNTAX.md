@@ -1690,6 +1690,8 @@ after, name the overload without a type: `Thing.init(seed:)`,
 `move(from:to:)`, `join(_:with:)` (`_:` for a parameter with no label),
 `point.moved(by:)`. Every parameter is written, defaulted or not. No
 overload of those labels is S3007; a name that is no function's is S3020.
+In a method of its type, a method named alone is `self`'s: `moved` is
+`self.moved`, as in a call.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits

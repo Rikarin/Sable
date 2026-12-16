@@ -16,7 +16,7 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean
 sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
@@ -388,6 +388,35 @@ and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there.
+
+*What is kept.* `sable fuzz --status [target]` reads `target/fuzz/` and says
+what is there, building and running nothing, so it does so on every system: a
+row for each target with its last run and how long it took, how many inputs
+that tried and how many edges of the program they reached, the corpus's
+inputs, the inputs that fail and in brackets how many different failures they
+are, the slow ones, and the size. Each run is a line of `runs.tsv`, beside
+`summary.txt`: when it began, its seconds, the inputs tried and the edges,
+taken from libFuzzer's own progress. An input's `.txt` begins with `passes
+now` once a run has found that it fails no more, and it is not counted as
+failing. A target that has something kept and no function any more is said to
+have none. For one target each failure follows: what it says, its smallest
+input (the minimised copy, if that is smaller) and the command that replays it.
+
+`--status --coverage` replays one target's corpus and seeds, all of them and
+not what fails, in the counting build of `sable test --coverage`, and gives
+its report: the lines and branches reached, file by file, with `--cover`,
+`--cobertura` and `--lcov` (by default `target/fuzz/<target>/lcov.info`, so
+that the tests' own report stays).
+
+`--clean [target]` deletes the corpus and the slow inputs and, when no target
+is named, the builds, which serve them all; it says how many and how much.
+Failing inputs stay, as one may be the only copy of a bug: `--clean --crashes`
+deletes them too. The seeds in the package's `fuzz/` are never touched.
+`--clean --fixed` runs each failing input again, by itself and within the
+run's `-timeout`, and deletes those that pass now with their `.min` and
+`.txt`; an input whose minimised copy still fails stays. The corpus keeps
+every input it has and gains the smallest of each failure fixed, so that it
+goes on being tried. It needs only what `--replay` does.
 
 *Values.* A target may take parameters of any types that conform to
 `Sable.Testing.Arbitrary`, `@derive(Arbitrary)`'s among them. They are made of

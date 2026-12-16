@@ -27,6 +27,16 @@
 //@ run: fuzz --duration -1m
 //=== a-duration-in-days-is-refused
 //@ run: fuzz --duration 8d
+//=== status-and-clean-are-commands-of-their-own
+//@ run: fuzz --status --clean
+//=== coverage-goes-with-status
+//@ run: fuzz --coverage
+//=== a-coverage-file-goes-with-coverage
+//@ run: fuzz --status --lcov a.info
+//=== crashes-goes-with-clean
+//@ run: fuzz --crashes
+//=== clean-takes-crashes-or-fixed
+//@ run: fuzz --clean --crashes --fixed
 //=== the-command-is-listed
 //@ run: fuzz --help
 //=== a-value-of-a-type-that-is-not-arbitrary-is-refused
@@ -229,6 +239,218 @@ fn allocates(_ data: U8[:]) {
             fatalError("not what was written")
         }
     }
+}
+
+@main
+fn main() {
+}
+//=== what-is-kept-is-said-and-cleared
+//@ steps
+// '--status' and '--clean' (#1003) read and delete files, and build and run
+// nothing, so on any system. Two inputs of one failure, one not run yet, one
+// that passes now and a slow one; a target whose function is gone; a run
+// long enough ago to be said by its day. '--clean' keeps what fails, and
+// the builds unless every target is cleared; '--crashes' keeps the seeds.
+write target/fuzz/Bytes.findsFuzz/corpus/a "abc"
+write target/fuzz/Bytes.findsFuzz/corpus/b "abcd"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-1 "FUZZY!"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-1.min "FUZZ"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-1.txt "fatal error: found it\n  at t.sb:24:9\n"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-2 "FUZZY"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-2.txt "fatal error: found it\n  at t.sb:24:9\n"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-3 "new"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-4 "x"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-4.txt "passes now; it said:\nfatal error: old\n"
+write target/fuzz/Bytes.findsFuzz/crashes/slow-unit-5 "slow"
+write target/fuzz/Bytes.findsFuzz/runs.tsv "began\tseconds\tinputs\tedges\n2026-01-05T12:00:00Z\t40\t10\t12\n2026-01-06T12:00:00Z\t5400\t120456\t3912\n"
+write target/fuzz/Bytes.gone/crashes/crash-9 "zz"
+write target/fuzz/build/replay "0123456789"
+write fuzz/Bytes.findsFuzz/seed "seed"
+sable fuzz t.sb --status
+sable fuzz t.sb --status findsFuzz
+sable fuzz t.sb --status nothing
+sable fuzz t.sb --clean other
+sable fuzz t.sb --clean findsFuzz
+files .
+sable fuzz t.sb --clean
+files .
+sable fuzz t.sb --clean findsFuzz --crashes
+sable fuzz t.sb --clean --crashes
+sable fuzz t.sb --clean
+files .
+//--- t.sb
+module Bytes
+
+import Sable.Concurrency
+import Sable.Time
+
+fn starts(_ data: U8[:], _ with: String) -> Bool {
+    if data.count < with.utf8Count {
+        return false
+    }
+
+    for (i, byte) in with.utf8.enumerated() {
+        if data[i] != byte {
+            return false
+        }
+    }
+
+    return true
+}
+
+@fuzz
+fn findsFuzz(_ data: U8[:]) {
+    if starts(data, "FUZZ") {
+        fatalError("found it")
+    } else if starts(data, "HANG") {
+        while true {
+            Thread.sleep(.milliseconds(10))
+        }
+    }
+}
+
+@fuzz
+fn other(_ data: U8[:]) {
+}
+
+@main
+fn main() {
+}
+//=== the-package-a-directory-is-in-has-its-targets
+//@ steps
+write target/fuzz/Pkg.parses/crashes/crash-1 "x"
+sable fuzz --status
+sable fuzz --clean --crashes
+sable fuzz --status
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "pkg",
+    version: "0.1.0",
+}
+//--- src/lib.sb
+module Pkg
+
+struct Inner {
+    @fuzz
+    static fn within(_ data: U8[:]) {
+    }
+}
+//--- tests/parse.sb
+module Pkg
+
+@fuzz
+fn parses(_ data: U8[:]) {
+}
+//=== what-the-saved-inputs-of-one-target-reach
+//@ steps
+//@ env: SABLE_TEST_STABLE=1
+// '--status --coverage' (#1003) runs the corpus and the seeds of one target
+// alone in the counting build: not its failing inputs, which would end a
+// process before its counts are written.
+write target/fuzz/Bytes.findsFuzz/corpus/a "abc"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-1 "FUZZ"
+write fuzz/Bytes.findsFuzz/seed "FUZ"
+sable fuzz t.sb --status --coverage findsFuzz | grep -o (?m)^[^;\n]+
+files target/fuzz/Bytes.findsFuzz
+sable fuzz t.sb --status --coverage other
+sable fuzz t.sb --status --coverage
+//--- t.sb
+module Bytes
+
+import Sable.Concurrency
+import Sable.Time
+
+fn starts(_ data: U8[:], _ with: String) -> Bool {
+    if data.count < with.utf8Count {
+        return false
+    }
+
+    for (i, byte) in with.utf8.enumerated() {
+        if data[i] != byte {
+            return false
+        }
+    }
+
+    return true
+}
+
+@fuzz
+fn findsFuzz(_ data: U8[:]) {
+    if starts(data, "FUZZ") {
+        fatalError("found it")
+    } else if starts(data, "HANG") {
+        while true {
+            Thread.sleep(.milliseconds(10))
+        }
+    }
+}
+
+@fuzz
+fn other(_ data: U8[:]) {
+}
+
+@main
+fn main() {
+}
+//=== only-what-passes-now-is-cleared-as-fixed
+//@ steps
+//@ requires: os:linux|macos sanitizers
+//@ stderr: none
+// '--clean --fixed' (#1003), where only '--replay' runs too: crash-fails and
+// the hang fail still, so they stay; so does crash-min, whose minimised copy
+// does. Of the two of one failure that pass now, the smallest joins the
+// corpus, which keeps its own, one with the same name among them.
+write target/fuzz/Bytes.findsFuzz/corpus/a "abc"
+write target/fuzz/Bytes.findsFuzz/corpus/crash-fixed "another"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-fails "FUZZ"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-min "fuzzy"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-min.min "FUZZ"
+write target/fuzz/Bytes.findsFuzz/crashes/timeout-hangs "HANG"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-fixed "fixed"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-fixed.txt "fatal error: old\n"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-larger "fixed too"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-larger.txt "fatal error: old\n"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-other "more"
+write target/fuzz/Bytes.findsFuzz/crashes/crash-other.min "m"
+sable fuzz t.sb --clean --fixed findsFuzz -- -timeout=2
+files target/fuzz/Bytes.findsFuzz
+file target/fuzz/Bytes.findsFuzz/corpus/crash-fixed target/fuzz/Bytes.findsFuzz/corpus/crash-fixed-again target/fuzz/Bytes.findsFuzz/corpus/crash-other.min
+sable fuzz t.sb --status findsFuzz | grep ^fatal
+//--- t.sb
+module Bytes
+
+import Sable.Concurrency
+import Sable.Time
+
+fn starts(_ data: U8[:], _ with: String) -> Bool {
+    if data.count < with.utf8Count {
+        return false
+    }
+
+    for (i, byte) in with.utf8.enumerated() {
+        if data[i] != byte {
+            return false
+        }
+    }
+
+    return true
+}
+
+@fuzz
+fn findsFuzz(_ data: U8[:]) {
+    if starts(data, "FUZZ") {
+        fatalError("found it")
+    } else if starts(data, "HANG") {
+        while true {
+            Thread.sleep(.milliseconds(10))
+        }
+    }
+}
+
+@fuzz
+fn other(_ data: U8[:]) {
 }
 
 @main

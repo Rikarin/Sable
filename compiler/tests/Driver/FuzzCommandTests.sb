@@ -19,7 +19,9 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
+import Sable.Process
 import Sable.Testing
+import Sable.Time
 
 let fuzzTargets = """
     module Bytes
@@ -243,4 +245,93 @@ fn withoutLibFuzzerItSaysSo() {
     expect(apple.contains("brew install llvm"), apple)
     expect(apple.contains("sable fuzz --replay"), apple)
     expect(FuzzBuild.missingLibFuzzer("clang", (major: 18, apple: false), .Linux).contains("libclang-rt"))
+}
+
+/// What '--status' says a run tried and reached: libFuzzer's own progress,
+/// of one process and of several, whose numbers only grow.
+@test
+fn whatARunTriedAndReached() {
+    var progress = FuzzProgress()
+    for line in ["INFO: Seed: 1", "#2\tINITED cov: 5 ft: 6 corp: 1/1b", "#1031: cov: 3911 ft: 4012 corp: 388 exec/s 12", "#9 NEW cov: 7", "# no number", "stat: #5000 cov: 9000"] {
+        progress.see(line)
+    }
+
+    expect(progress.inputs == 1031 && progress.edges == 3911, "\(progress.inputs) \(progress.edges)")
+}
+
+/// Each run is a line of 'runs.tsv', and '--status' reads the last.
+@test
+fn aRunIsALineOfItsFile() throws {
+    try withTemporaryDirectory({ root in
+        let file = Path.join(root, "runs.tsv")
+        expect(FuzzRun.last(file) == none)
+        for (i, began) in ["2026-01-05T12:00:00Z", "2026-01-06T12:00:00Z"].enumerated() {
+            FuzzRun(began: try UtcDateTime.parse(began), seconds: 60 * i, inputs: 10 + i, edges: 20).add(to: file)
+        }
+
+        let last = require(FuzzRun.last(file))
+        expect(last.began.iso8601() == "2026-01-06T12:00:00Z" && last.seconds == 60 && last.inputs == 11 && last.edges == 20)
+        expect(try File.readLines(file).count == 3)
+    })
+}
+
+@test
+fn howLongAgoAndForHowLong() throws {
+    let now = try UtcDateTime.parse("2026-03-20T12:00:00Z")
+    for (began, said) in [("2026-03-20T11:59:30Z", "just now"), ("2026-03-20T11:18:00Z", "42 m ago"), ("2026-03-20T09:30:00Z", "2 h ago"), ("2026-03-17T12:00:00Z", "3 days ago")] {
+        expect(FuzzCommand.ago(try UtcDateTime.parse(began), now) == said, began)
+    }
+
+    let lasting = [0, 59, 60, 1800, 3600, 5400].map { FuzzCommand.lasting($0) }
+    expect(lasting == ["0 s", "59 s", "1 m", "30 m", "1 h", "1 h 30 m"], "\(lasting)")
+    expect([0, 999, 1000, 1204567].map({ FuzzCommand.grouped($0) }) == ["0", "999", "1,000", "1,204,567"])
+}
+
+/// '--clean --fixed' (#1003) with the replay build's own 'main', around a
+/// target in C, so that it is tried where no fuzz build is made: what fails
+/// or hangs stays, with one whose minimised copy fails; of the two of one
+/// failure that pass, the smallest joins the corpus, which loses nothing.
+@test
+fn onlyWhatPassesNowIsCleared() throws {
+    try skip(if: !NativeBuild.isAvailable(), "no clang to build the target with")
+    try withTemporaryDirectory({ root in
+        let source = Path.join(root, "replay.c")
+        let program = Path.join(root, "replay" + NativeTarget.host.executableSuffix)
+        try File.write(source, FuzzBuild.shim + """
+            static char given[16];
+            static int count;
+            void sable_harness_fuzz_begin(void) { count = 0; }
+            void sable_harness_fuzz_push(uint8_t byte) { if (count < 15) { given[count++] = (char)byte; } }
+            void sable_harness_fuzz_run(int64_t target) {
+                given[count] = 0;
+                if (given[0] == 'F' && target == 3) { fprintf(stderr, "fatal error: found it\\n"); exit(134); }
+                while (given[0] == 'H') { }
+            }
+
+            """)
+        let built = try Process.run(NativeBuild.compilerPath, ["-Wno-everything", "-DSABLE_FUZZ_REPLAY", source, "-o", program])
+        require(built.succeeded, built.errors)
+
+        let layout = FuzzLayout.of(root, "M.f")
+        try Directory.create(layout.crashes, recursive: true)
+        try Directory.create(layout.corpus, recursive: true)
+        for (name, text) in [("a", "abc"), ("crash-fixed", "another")] {
+            try File.write(Path.join(layout.corpus, name), text)
+        }
+
+        for (name, text) in [
+            ("crash-fails", "FUZZ"), ("crash-min", "fuzzy"), ("crash-min.min", "FUZZ"), ("timeout-hangs", "HANG"), ("crash-fixed", "fixed"), ("crash-fixed.txt", "fatal error: old"),
+            ("crash-larger", "fixed too"), ("crash-larger.txt", "fatal error: old"), ("crash-other", "more"), ("crash-other.min", "m"),
+        ] {
+            try File.write(Path.join(layout.crashes, name), text)
+        }
+
+        FuzzCommand.cleanFixed(layout, program, .Replay, 3, ["-timeout=2"])
+        expect(fileNames(layout.savedCorpus()) == ["a", "crash-fixed", "crash-fixed-again", "crash-other.min"], "\(layout.savedCorpus())")
+        expect(try File.read(Path.join(layout.corpus, "crash-fixed")) == "another")
+        expect(try File.read(Path.join(layout.corpus, "crash-fixed-again")) == "fixed")
+        let left = ["crash-fails", "crash-fails.txt", "crash-min", "crash-min.min", "crash-min.txt", "timeout-hangs", "timeout-hangs.txt"]
+        expect(fileNames(FuzzLayout.files(layout.crashes)) == left, "\(FuzzLayout.files(layout.crashes))")
+        expect(layout.savedCrashes().map({ FuzzFailure.of($0).signature }) == ["fatal error: found it", "fatal error: found it", "hangs: stopped after 2 s"])
+    })
 }

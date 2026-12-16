@@ -144,6 +144,9 @@ arguments.
 
 ### `any P` — existentials
 
+The existential is always written with `any`: a protocol's name alone is what a
+value conforms to, not the type of one (S3068).
+
 ```
 struct Existential {
     witness: *WitnessTable

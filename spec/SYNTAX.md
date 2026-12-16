@@ -236,6 +236,12 @@ P & Q               // protocol composition
 Foo<T, U>           // generic instantiation
 ```
 
+A protocol by its name alone is no type a value has: wherever a type is that of
+a value (a parameter, a result, a variable, a field, an element, a type
+argument), it is written `any P`, and `P` is S3068. It stands alone in a list of
+conformances, in a constraint, after `some` and after `is`. `AnyObject` is a
+type as it is.
+
 A tuple's labels name its elements and change nothing else: a tuple converts
 to one of the same element types, in the same order, with labels added or
 taken away, so `let p: (from: Int, to: Int) = (1, 3)` holds, `(Int, Int)` takes
@@ -2040,7 +2046,8 @@ it holds; one whose type is a class keeps it.
 
 A cast, and a pattern's `let x as T`, gives a value of the type named, so a
 protocol is written as its existential there: `x as? any Drawable`, not `x as?
-Drawable` (S3066). `is Drawable` gives no value, and asks whether one conforms.
+Drawable` (S3068, §4). `is Drawable` gives no value, and asks whether one
+conforms.
 
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.

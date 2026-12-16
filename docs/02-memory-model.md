@@ -226,6 +226,10 @@ of an array's elements. A class and a closure share theirs, so it is lent out
 of them and never taken. An `any P` may be copied, and what it holds with it,
 so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
 
+A generic parameter is given a type that may be copied unless it says
+`~Copyable` (docs/03 §3.4), so any of these, `File[]` and `File | Int` as much
+as `File`, is refused where it is given (S3204).
+
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
 holds it: the field is dead until written again, and so is the whole local,

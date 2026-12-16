@@ -1516,10 +1516,17 @@ extension FunctionTypeSymbol {
 /// Whether a type may be copied (TypeSymbol.cs:684, Copyability).
 public struct Copyability {
     /// True for a move-only type: one declared '@noncopy', or a parameter
-    /// that allows one, or what holds either.
+    /// that allows one, or what holds either, as the lowering has it
+    /// (SilGen.isMoveOnly). A class shares what it holds, and a slice only
+    /// views it.
     public static fn isNoncopyable(_ type: TypeSymbol) -> Bool {
+        var walked = HeldTypes()
+        return Copyability.isNoncopyable(type, &walked)
+    }
+
+    static fn isNoncopyable(_ type: TypeSymbol, _ walked: inout HeldTypes) -> Bool {
         if let named = type as? NamedTypeSymbol {
-            return named.isNoncopyable
+            return Copyability.holdsNoncopyable(named, &walked)
         }
 
         if let parameter = type as? TypeParameterSymbol {
@@ -1527,11 +1534,58 @@ public struct Copyability {
         }
 
         if let optional = type as? OptionalTypeSymbol {
-            return Copyability.isNoncopyable(optional.underlyingType)
+            return Copyability.isNoncopyable(optional.underlyingType, &walked)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.arrayKind != .Slice && Copyability.isNoncopyable(array.elementType, &walked)
         }
 
         if let tuple = type as? TupleTypeSymbol {
-            return tuple.elementTypes.contains(where: { Copyability.isNoncopyable($0) })
+            for element in tuple.elementTypes {
+                if Copyability.isNoncopyable(element, &walked) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol {
+            for member in structural.cases {
+                if Copyability.isNoncopyable(member, &walked) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a struct or a union is declared '@noncopy', or holds in a
+    /// field or a case what is.
+    static fn holdsNoncopyable(_ type: NamedTypeSymbol, _ walked: inout HeldTypes) -> Bool {
+        if type.isNoncopyable {
+            return true
+        }
+
+        guard type.typeKind == .Struct || type.typeKind == .Union, walked.enter(type, { (argument, inner) in Copyability.isNoncopyable(argument, &inner) }) else {
+            return false
+        }
+
+        let substitution = type.isConstructed ? .forType(type) : TypeSubstitution.empty
+        for member in type.originalDefinition.members {
+            if let field = member as? FieldSymbol {
+                if !field.isStatic && !field.isComputed && Copyability.isNoncopyable(substitution.apply(field.type), &walked) {
+                    return true
+                }
+            } else if let unionCase = member as? UnionCaseSymbol {
+                for payload in unionCase.payload {
+                    if Copyability.isNoncopyable(substitution.apply(payload.type), &walked) {
+                        return true
+                    }
+                }
+            }
         }
 
         return false

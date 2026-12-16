@@ -3229,10 +3229,11 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, not built yet)
+## 5.8 LLVM in the compiler (a design, its stage 2 built)
 
-*Issue #926. Nothing of this section is how Sable works today: the compiler
-writes LLVM IR as text and runs the machine's clang on it. What exists is a
+*Issue #926. The compiler still writes LLVM IR as text and runs the
+machine's clang on it. What exists is the builder that the emitter's files
+move onto (below, "The builder"), a
 prototype, `compiler/src/CodeGen/LlvmPrototype.sb`, which does nothing
 unless `SABLE_LLVM_PROTOTYPE` names an LLVM library, and `tools/llvm/`,
 which by hand makes `sable-llvm` for Windows and Linux x64 from LLVM
@@ -3441,6 +3442,7 @@ Found by running it (LLVM 23), not only by reading its headers:
 
 | Need | The C API | So |
 |---|---|---|
+| a part of a part of an aggregate (`extractvalue`, `insertvalue` of several indices, as the emitter writes for a union's payload) | one index a call | an instruction a step, or two functions in the shim |
 | functions, blocks, instructions, flags, atomics, COMDATs, inline and module assembly, operand bundles | yes | calls |
 | attributes; metadata kinds, nodes that name themselves; module flags | yes (`captures(none)` and its like take an integer encoding) | calls |
 | debug information | yes, `DIBuilder`; not tried by the prototype | calls |
@@ -3494,6 +3496,114 @@ the whole port. The two are compared function by function after the same
 clean-up passes, blocks in the order branches name them and constants by
 their contents, as was done for the prototype: 10,273 of the unit's 10,347
 functions and 4,509 of the subset's 4,512 came out identical that way.
+
+### The builder
+
+`compiler/src/CodeGen/LlvmBuilder.sb`. The emitter says in calls what it
+wants, and no file that uses it knows that text is written:
+
+```
+let sum = builder.binary(.Add, left, right, wraps: .NoSigned)
+let held = builder.load(.pointer, address, facts: [.NonNull, .Storage(.Reference)])
+builder.branch(if: builder.compare(.Equal, held, builder.null()), absent, present)
+```
+
+- **`LlvmModule`**, one a module: the functions it declares and the
+  intrinsics called. **`LlvmBuilder`**, one a function: constants, arithmetic,
+  vectors and aggregates, memory, calls, blocks. Each method's comment names
+  the C function that will do it, and `LlvmBuilderTests.sb` checks that
+  `tools/llvm/exports.txt` has it.
+- **`LlvmValue`, `LlvmBlock`, `LlvmMetadata`** are a word each, which only
+  the builder that gave it can read: an index into its table now, LLVM's own
+  pointer in stage 6. No class and no string is made for a value, and passing
+  one counts no references. A value knows its type, so the emitter gives a
+  type only where LLVM asks for one (a load, a call's result, a constant).
+- **`LlvmType`** (`compiler/src/SIL/LlvmType.sb`) says what a type is made of
+  and belongs to no module, since a SIL type keeps its layout for every
+  thread. `LlvmEmitter.llvmType(_:)` gives a SIL type's. LLVM's own types
+  belong to a context: the second implementation keeps a table from these to
+  those.
+- **`LlvmFact`** is an instruction's metadata and **`LlvmAttribute`** a
+  function's, a result's or a parameter's promise: enums, not text.
+- **`LlvmName`** is only for the order the text numbers its temporaries in
+  (see below); LLVM needs none.
+
+There is no way in for text. What has no method yet gets one, with its C
+function's name, by the file that first needs it. Missing on purpose, because
+the three files moved do not show their shape: defining a function and its
+parameters, a phi whose values come later (to be `phi(type)` and
+`addIncoming`, which is how the C API does it), places in the source as more
+than the bridge's text, module variables, inline assembly, `tail` calls,
+storage whose size is known only at run time, a `getelementptr` that is not
+`inbounds`.
+
+What it costs, `compiler/` in release (five rounds in turn, best): emit took
+45.0 s of processor time and 600 million objects before, 40.4 s and 539
+million after. `compiler/` has few of the instructions the three files write,
+so that is the types: `llvmType` keeps a union's as a struct's was kept
+already, and asking for one makes no text. The builder itself was measured
+beside the emitter's way on its own, four common instructions over and over:
+48 ns an instruction against 44, and 0.2 objects against 1.9. So keep it
+lean: the text implementation writes pieces together where it can and reads
+its output once a method; written piece by piece it took 1.7 times as long
+as text.
+
+There is one class and no protocol: stage 6 has two implementations to look
+at and can choose; now a protocol would be a call through a table, for one.
+
+### Moving a file
+
+1. Build the compiler from the sources as they are and keep it: the *old*.
+2. Go through the file function by function, from those that call the fewest
+   others. `name(value)` becomes `value(value)`; `let x = fresh()` and the
+   `line("\(x) = ...")` that follows become one call; `line("\(result()) =
+   ...")` becomes `define(instruction, builder....)`, the last thing done;
+   `LlvmEmitter.type` becomes `llvmType`, `accessAlignText` `accessAlign`;
+   `newLabel`, `br` and `continueAt` become `block`, `branch` and `start`.
+   A helper that gave a name gives an `LlvmValue`, and is called through
+   `builder.text(of:)` by files not moved yet; where most of its callers are
+   not moved, leave it for the file that has them.
+3. Build the new compiler and compare, from the repository's root:
+
+   ```bash
+   python -I -X utf8 tools/llvm/compare-ir.py <old sable> <new sable>
+   ```
+
+   `--only targets --wide Sable.Crypto` and the like is enough while working;
+   before committing, all of it. It names the first line that differs.
+4. Drop from the bridge what has no caller left.
+
+**The bridge**, `LlvmBuilderBridge.sb`, is all that text and builder share: a
+value as text and back, `value(_:)` and `define(_:_:)` over
+`FunctionEmitter.names`, the builder's output and counters under the names the
+text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
+`fresh`, `newLabel`, `line`), types and alignments as text. Besides it
+`LlvmEmitter` still writes `LlvmModule`'s two lists into the module and
+`FunctionEmitter.intrinsic` adds to one. **Stage 5 removes it**, and the
+compiler then says of each use that it is gone.
+
+Files can go side by side: each meets the others only through the bridge and
+`FunctionEmitter.names`. Two people add the same method to the builder sooner
+or later; the second to merge takes the first's. Best settled by one, before
+the rest of stage 3: `FunctionEmitter.sb` itself, since functions, parameters
+and phis are there.
+
+What surprised:
+
+- **The order of names.** The text numbers a temporary when its name is
+  asked for, often before its operands' instructions are written: `let x =
+  fresh()`, then a helper that writes lines, then `x`'s own. Built in order
+  the numbers would differ. `builder.name()` takes the number early and
+  `as:` gives it to the instruction. Five places of `LlvmEmitterInstructions`
+  needed it. Watch for a `result()` or `fresh()` left of a call in the same
+  string.
+- **Constants.** `integerValue(_:)` is how code asks whether an operand is
+  known as it is compiled, instead of parsing its name. LLVM's builder folds
+  more than the emitter does, so in stage 6 more values will be constants.
+- **Spellings LLVM treats alike** but the text does not: a zero is `0`,
+  `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
+  `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
+  nothing is `{}` as a part and `{  }` as a type.
 
 ### What else reads or writes the text
 
@@ -3573,7 +3683,7 @@ today.
 | # | What | Risk | Gain | Done when |
 |---|---|---|---|---|
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
-| 2 | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
+| 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 | `FunctionEmitter` and `FunctionEmitterInstructions`, `Numeric`, `Builtins`, `BuiltinsMore` (9,700 lines), an issue a file | size | none | as 2 |
 | 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Facts`, `Hot`, `Plugins` (7,400), three issues | C's calling conventions on targets not at hand | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |

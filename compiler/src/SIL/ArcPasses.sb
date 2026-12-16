@@ -362,6 +362,81 @@ final class KeptUses {
     }
 }
 
+/// What a copy read of storage, made a borrow, must last through: nothing on
+/// the way to where the copy is destroyed may write the storage or free it.
+/// A field of an object that is itself borrowed from storage, the outer
+/// borrow ended before the copy is destroyed ('program.ops[pc]' of a class's
+/// field each turn of a loop, 'holder.items.first' (#1054)): that end sinks to
+/// the destroy, where nothing on the way writes the storage it is of; so do
+/// the ends of what it was borrowed out of, in turn.
+struct LastingBorrow {
+    let load: LoadInst
+    let uses: Uses
+    let slot: SilValue?
+    let owner: SilValue?
+
+    /// The ends to move, the innermost borrow's first.
+    var sunk: EndBorrowInst[>..] = []
+
+    init(_ load: LoadInst, _ uses: Uses) {
+        self.load = load
+        self.uses = uses
+        slot = BorrowLoads.exclusiveOf(load.address)
+        owner = BorrowLoads.owner(load.address)
+    }
+
+    /// False when the instruction may write or free what the borrow, or one
+    /// whose end is sunk, is of. An outer borrow's end is sunk only where
+    /// 'sinks' says the way to the destroy is one way.
+    mutating fn outlasts(_ instruction: SilInstruction, sinks: Bool) -> Bool {
+        if sinks, let ended = instruction as? EndBorrowInst, let outer = outermost(), ended.borrowed === outer {
+            sunk.append(ended)
+            return true
+        }
+
+        if BorrowLoads.mayWrite(instruction, slot, owner, load, uses) {
+            return false
+        }
+
+        // A view of the value read, or a copy of it, released: nothing is
+        // freed, the outer objects' storage included.
+        if let released = instruction as? DestroyValueInst, BorrowLoads.sharesWith(released.value, load) {
+            return true
+        }
+
+        for end in sunk {
+            let outer = end.borrowed as! LoadBorrowInst
+            if BorrowLoads.mayWrite(instruction, BorrowLoads.exclusiveOf(outer.address), BorrowLoads.owner(outer.address)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The next borrow whose end may sink: the one the value read, or the
+    /// last sunk, was read out of.
+    fn outermost() -> LoadBorrowInst? {
+        if let last = sunk.last {
+            return BorrowLoads.owner((last.borrowed as! LoadBorrowInst).address) as? LoadBorrowInst
+        }
+
+        return owner as? LoadBorrowInst
+    }
+
+    /// Moves the ends to after the destroy.
+    fn sink(to destroy: DestroyValueInst) {
+        let block = destroy.block!
+        var at: SilInstruction = destroy
+        for end in sunk {
+            SilEdit.remove(end.block!, end)
+            block.instructions.insert(end, at: SilEdit.indexOf(block.instructions, at) + 1)
+            end.block = block
+            at = end
+        }
+    }
+}
+
 /// Reads a value out of storage without copying it, where the copy was
 /// only ever borrowed: 'load [copy]' … 'destroy_value' becomes
 /// 'load_borrow' … 'end_borrow' — a retain and a release fewer.
@@ -628,11 +703,10 @@ public final class BorrowLoads: SilFunctionPass {
             return none
         }
 
-        let slot = BorrowLoads.exclusiveOf(load.address)
-        let owner = BorrowLoads.owner(load.address)
+        var lasting = LastingBorrow(load, uses)
         var k = index + 1
         while k < block.instructions.count - 1 {
-            if BorrowLoads.mayWrite(block.instructions[k], slot, owner, load, uses) {
+            if !lasting.outlasts(block.instructions[k], sinks: true) {
                 return none
             }
 
@@ -641,7 +715,7 @@ public final class BorrowLoads: SilFunctionPass {
 
         k = 0
         while k < end {
-            if BorrowLoads.mayWrite(joinBlock.instructions[k], slot, owner, load, uses) {
+            if !lasting.outlasts(joinBlock.instructions[k], sinks: false) {
                 return none
             }
 
@@ -684,7 +758,7 @@ public final class BorrowLoads: SilFunctionPass {
 
             var j = 0
             while j < next.instructions.count - 1 {
-                if BorrowLoads.mayWrite(next.instructions[j], slot, owner, load, uses) {
+                if !lasting.outlasts(next.instructions[j], sinks: false) {
                     return none
                 }
 
@@ -723,6 +797,7 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
+        lasting.sink(to: joinDestroy)
         return joinDestroy
     }
 
@@ -789,38 +864,17 @@ public final class BorrowLoads: SilFunctionPass {
             }
         }
 
-        let slot = BorrowLoads.exclusiveOf(load.address)
-        let owner = BorrowLoads.owner(load.address)
-        // A field of an object borrowed from storage, the borrow ended before
-        // the copy is destroyed — 'program.ops[pc]' of a class's field each
-        // turn of a loop: the borrow's end sinks to the destroy, where
-        // nothing on the way writes the storage it is of.
-        var sunk: EndBorrowInst? = none
+        var lasting = LastingBorrow(load, uses)
         var k = index + 1
         while k < end {
-            let instruction = block.instructions[k]
-            if sunk == none, let outer = owner as? LoadBorrowInst, let ended = instruction as? EndBorrowInst, ended.borrowed === outer {
-                sunk = ended
-                k += 1
-                continue
-            }
-
-            if BorrowLoads.mayWrite(instruction, slot, owner, load, uses) {
-                return none
-            }
-
-            if sunk != none, let outer = owner as? LoadBorrowInst, BorrowLoads.mayWrite(instruction, BorrowLoads.exclusiveOf(outer.address), BorrowLoads.owner(outer.address)) {
+            if !lasting.outlasts(block.instructions[k], sinks: true) {
                 return none
             }
 
             k += 1
         }
 
-        if let moved = sunk {
-            SilEdit.remove(block, moved)
-            block.instructions.insert(moved, at: SilEdit.indexOf(block.instructions, ending) + 1)
-        }
-
+        lasting.sink(to: ending)
         return ending
     }
 
@@ -1763,10 +1817,16 @@ public final class ForwardCopies: SilFunctionPass {
         return true
     }
 
-    /// An element of an array, or its count, read out of 'array': a load, and a retain of what is loaded.
+    /// An element of an array, or its count, read out of 'array' or a view
+    /// of it: a load, and a retain of what is loaded; or the array viewed,
+    /// which is a part of it taken out, as a field is (#1054).
     static fn readsElementOf(_ instruction: SilInstruction, _ array: SilValue) -> Bool {
-        guard let builtin = instruction as? BuiltinInst, builtin.name == "array_get" || builtin.name == "array_get_borrowed" || builtin.name == "array_count", !builtin.operands.isEmpty else {
+        guard let builtin = instruction as? BuiltinInst, builtin.name == "array_get" || builtin.name == "array_get_borrowed" || builtin.name == "array_count" || builtin.name == "slice_of_borrowed", !builtin.operands.isEmpty else {
             return false
+        }
+
+        if let view = builtin.operands[0] as? BuiltinInst, view.name == "slice_of_borrowed" {
+            return view.operands[0] === array
         }
 
         return builtin.operands[0] === array

@@ -3469,3 +3469,169 @@ fn main() {
 //@ source: is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place
 //@ run: dump sil -O --function Test.Node.emptyLive --function Test.Node.countLive --function Test.Node.emptyAdd --function Test.Node.emptyDrain
 //@ view: grep ^sil @|load \[|load_borrow|slice_of|copy_value|destroy_value
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+// What #916 left (#1054): through another object's field the outer borrow
+// ends before the view of the array is released, and a struct's field was
+// copied out of a borrow of the whole struct. Each is now read where it is, as
+// 'count == 0' is, and so is the array 'first' and 'last' look in. Nothing
+// is retained but the elements 'first' and 'last' give, 4 for each turn: was
+// 10, an array for every member but the indexing.
+module Test
+
+import Sable.Collections
+
+final class Item {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Inner {
+    var pad = 0
+    var items: Item[>..] = []
+    var byName: [String: Item] = [:]
+}
+
+struct Outer {
+    var inner = Inner()
+}
+
+final class Holder {
+    var items: Item[>..] = []
+    init() { }
+}
+
+final class Owner {
+    var holder = Holder()
+    var inner = Inner()
+    var outer = Outer()
+    var pair: (Item[>..], Int) = ([], 0)
+    init() { }
+
+    @inline(never) fn objectEmpty() -> Bool => holder.items.isEmpty
+    @inline(never) fn objectFirst() -> Bool => holder.items.first == none
+    @inline(never) fn objectLast() -> Bool => holder.items.last == none
+    @inline(never) fn objectIndex() -> Bool => holder.items[0].name.isEmpty
+    @inline(never) fn structEmpty() -> Bool => inner.items.isEmpty
+    @inline(never) fn structFirst() -> Bool => inner.items.first == none
+    @inline(never) fn structLast() -> Bool => inner.items.last == none
+    @inline(never) fn structIndex() -> Bool => inner.items[0].name.isEmpty
+    @inline(never) fn structMap() -> Bool => inner.byName.isEmpty
+    @inline(never) fn deepEmpty() -> Bool => outer.inner.items.isEmpty
+    @inline(never) fn tupleEmpty() -> Bool => pair.0.isEmpty
+}
+
+@main
+fn main() {
+    let owner = Owner()
+    owner.holder.items.append(Item("a"))
+    owner.inner.items.append(Item("b"))
+    var empty = 0
+    for _ in 0..<100 {
+        empty += owner.objectEmpty() ? 1 : 0
+        empty += owner.objectFirst() ? 1 : 0
+        empty += owner.objectLast() ? 1 : 0
+        empty += owner.objectIndex() ? 1 : 0
+        empty += owner.structEmpty() ? 1 : 0
+        empty += owner.structFirst() ? 1 : 0
+        empty += owner.structLast() ? 1 : 0
+        empty += owner.structIndex() ? 1 : 0
+        empty += owner.structMap() ? 1 : 0
+        empty += owner.deepEmpty() ? 1 : 0
+        empty += owner.tupleEmpty() ? 1 : 0
+    }
+
+    print(empty)
+}
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place-counted
+//@ source: an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place-in-optimised-sil
+//@ source: an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+//@ run: dump sil -O --function Test.Owner.objectEmpty --function Test.Owner.objectFirst --function Test.Owner.objectIndex --function Test.Owner.structEmpty --function Test.Owner.structLast --function Test.Owner.deepEmpty --function Test.Owner.tupleEmpty
+//@ view: grep ^sil @|load \[copy|slice_of|copy_value|array_get|destroy_value
+//=== an-array-read-out-of-an-object-outlives-what-changes-the-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The borrow is made only where nothing on the way writes what it is of:
+// each of these changes the object while the array, or an element of it, is
+// held.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Inner {
+    var pad = 0
+    var items: Item[>..] = []
+}
+
+final class Holder {
+    var items: Item[>..] = []
+    var inner = Inner()
+    init() { }
+}
+
+final class Owner {
+    var holder = Holder()
+    var inner = Inner()
+    init() { }
+
+    @inline(never) fn replace() {
+        inner.items = []
+        holder = Holder()
+    }
+
+    @inline(never) fn look(_ xs: Item[:]) -> Int {
+        replace()
+        return xs[0].name + xs.count
+    }
+
+    @inline(never) fn next() -> Int {
+        replace()
+        return 0
+    }
+
+    @inline(never) fn structLent() -> Int => look(inner.items)
+    @inline(never) fn objectLent() -> Int => look(holder.items)
+    @inline(never) fn deepLent() -> Int => look(holder.inner.items)
+    @inline(never) fn index() -> Int => holder.inner.items[next()].name
+
+    @inline(never) fn kept() -> Int {
+        let xs = inner.items
+        replace()
+        return xs[0].name
+    }
+
+    @inline(never) fn first() -> Int {
+        let x = holder.items.first!
+        replace()
+        return x.name
+    }
+
+    @inline(never) fn firstOr() -> Int => holder.items.first?.name ?? next()
+}
+
+fn main() {
+    let asked: ((Owner) -> Int)[>..] = [
+        { $0.structLent() },
+        { $0.objectLent() },
+        { $0.deepLent() },
+        { $0.index() },
+        { $0.kept() },
+        { $0.first() },
+        { $0.firstOr() },
+    ]
+    for (i, ask) in asked.enumerated() {
+        let owner = Owner()
+        owner.inner.items.append(Item(10 * i + 1))
+        owner.holder.items.append(Item(10 * i + 2))
+        owner.holder.inner.items.append(Item(10 * i + 3))
+        print("is \(ask(owner))")
+    }
+}

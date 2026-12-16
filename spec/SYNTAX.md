@@ -1208,6 +1208,9 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   an `any Source<T>` or a `some Source<T>` makes `T` an `Int`. Two
   conformances that say two types say nothing, and an overload that fits
   without this is chosen over one that needs it.
+- An argument given for a reference says what the place is of: `first(xs)`, for
+  `fn first<T>(_ items: T[>..]&) -> T` and an `Int[>..]`, makes `T` an `Int`. An
+  overload that takes the value is chosen over it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 

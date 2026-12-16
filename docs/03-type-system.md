@@ -443,7 +443,9 @@ does not, by the types it derives from or conforms to: with
 `class Ints: Box<Int>`, `show(Ints())` for `fn show<T>(_ box: Box<T>)` makes
 `T` an `Int`, and so does a type conforming to `Source<Int>` given for an
 `any Source<T>`. Two conformances that would give different types say
-nothing. An overload that fits without this is chosen over one that needs it.
+nothing. A `T&` parameter takes the place an argument names, so `T` is what the
+place is of. An overload that fits without either is chosen over one that needs
+it.
 
 Inference goes both ways. A generic call, initialiser or static member
 whose type parameters its arguments do not settle takes them from the type

@@ -717,7 +717,7 @@ extension FunctionLowering {
 
         // A place where a reference is wanted, or '&x': its address.
         if kind == .Reference {
-            return ExpressionCase(referenceTo(conversion.operand))
+            return ExpressionCase(isShared(conversion.operand) ? copied(conversion.operand) : referenceTo(conversion.operand))
         }
 
         // An object as one of its superclasses: the same object, owned as that.
@@ -1121,12 +1121,11 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = borrow(callNode.arguments[i]) else {
+            guard let value = lentArgument(callNode.arguments[i], thick.signature, &borrows) else {
                 return none
             }
 
             arguments.append(value)
-            borrows.append(value)
         }
 
         return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax)
@@ -1755,6 +1754,154 @@ extension FunctionLowering {
             return found
         }
 
+        // A variable closures share, in its box, or a part of one: where it
+        // is, for as long as the variable's slot, or this closure's context,
+        // holds the box (#1071).
+        if isShared(bound), let held = sharedPlace(bound), (held.type as? AddressType)?.pointee == lowerType(bound.type) {
+            refersToShared = true
+            return held
+        }
+
+        return copied(bound)
+    }
+
+    /// Whether a place is a variable that closures share, kept in a box
+    /// because one changes it, or a stored part of such a variable.
+    fn isShared(_ bound: BoundExpression) -> Bool {
+        if let local = bound as? BoundLocalAccess {
+            if let info = closure, let captured = info.captures[.Of(local.local)] {
+                return captured.boxed
+            }
+
+            return boxed.contains(local.local)
+        }
+
+        if let parameter = bound as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(parameter.parameter)] {
+            return captured.boxed
+        }
+
+        if let access = bound as? BoundFieldAccess, let receiver = access.receiver {
+            return !access.field.isComputed && !access.field.isStatic && sub(receiver.type).typeKind == .Struct && !isInlineType(receiver.type) && isShared(receiver)
+        }
+
+        if let element = bound as? BoundTupleElementAccess {
+            return isShared(element.receiver)
+        }
+
+        return false
+    }
+
+    /// Where a place that 'isShared' is, in its box: an address that holds
+    /// the box no longer than what holds it already does.
+    fn sharedPlace(_ bound: BoundExpression) -> SilValue? {
+        if let access = bound as? BoundFieldAccess, let receiver = access.receiver {
+            guard let holder = sharedPlace(receiver), let structType = (holder.type as? AddressType)?.pointee as? StructType else {
+                return none
+            }
+
+            let index = structType.fieldIndex(access.field.name)
+            return index < 0 ? none : emit(StructElementAddrInst(holder, index))
+        }
+
+        if let element = bound as? BoundTupleElementAccess {
+            guard let holder = sharedPlace(element.receiver), (holder.type as? AddressType)?.pointee is TupleType else {
+                return none
+            }
+
+            return emit(TupleElementAddrInst(holder, element.index))
+        }
+
+        // The variable that keeps the box: the closure's context, or a slot.
+        var keeper: SilValue? = none
+        if let local = bound as? BoundLocalAccess {
+            if let info = closure, let captured = info.captures[.Of(local.local)] {
+                keeper = emit(RefElementAddrInst(context!, captured.field))
+            } else {
+                keeper = slots[local.local]
+            }
+        } else if let parameter = bound as? BoundParameterAccess, let info = closure, let captured = info.captures[.Of(parameter.parameter)] {
+            keeper = emit(RefElementAddrInst(context!, captured.field))
+        }
+
+        guard let at = keeper, let box = (at.type as? AddressType)?.pointee as? ClassType, let value = box.boxed else {
+            return none
+        }
+
+        return emit(BuiltinInst("box_address", .address(value), [at]))
+    }
+
+    /// An argument that is a reference, for a call of the type.
+    ///
+    /// One of a variable closures share is of the variable where what the
+    /// call gives may refer into it, read for the length of the call, so
+    /// that a closure the call runs may not change it meanwhile. Otherwise
+    /// it is of a copy, which no closure can change under the callee, and
+    /// which nobody can tell from the variable: a 'T&' parameter only reads.
+    fn referenceArgument(_ argument: BoundExpression, _ type: FunctionType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        var place: BoundExpression? = none
+        if let conversion = argument as? BoundConversion, conversion.conversionKind == .Reference {
+            place = conversion.operand
+        } else if let unary = argument as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+            place = unary.operand
+        }
+
+        if let named = place {
+            var made: SilValue?
+            if isShared(named) {
+                made = passesCopy(lowerType(named.type), type) ? copied(named) : referenceTo(named)
+            } else {
+                made = expression(argument)
+            }
+
+            guard let referred = made else {
+                return none
+            }
+
+            if referred.type is AddressType {
+                beginAccess(referred, modify: false, &borrows)
+            }
+
+            return referred
+        }
+
+        guard let reference = expression(argument) else {
+            return none
+        }
+
+        // A reference made before, which may be to such a variable.
+        if refersToShared, let address = reference.type as? AddressType {
+            if passesCopy(address.pointee, type) {
+                let slot = newSlot(address.pointee, none)
+                store(emit(LoadInst(reference)), slot)
+                return slot
+            }
+
+            borrows.append(AccessMarker(reference, false))
+        }
+
+        return reference
+    }
+
+    /// Whether a call of the type can be given a copy of what a reference is
+    /// to: where that can be copied, and nothing the call gives refers to it.
+    fn passesCopy(_ referred: SilType?, _ type: FunctionType) -> Bool {
+        guard let copied = referred, !SilGen.isMoveOnly(copied) else {
+            return false
+        }
+
+        return !FunctionLowering.keepsReferences(type)
+    }
+
+    /// Whether what a call gives, or puts in what it is lent, may refer to
+    /// what its arguments refer to.
+    static fn keepsReferences(_ type: FunctionType) -> Bool {
+        return RootChecker.holdsReference(type.result) || type.parameters.contains(where: {
+            ($0 as? AddressType).map({ RootChecker.holdsReference($0.pointee) }) ?? false
+        })
+    }
+
+    /// A value in a slot of its own, and the slot.
+    fn copied(_ bound: BoundExpression) -> SilValue? {
         guard let value = expression(bound) else {
             return none
         }

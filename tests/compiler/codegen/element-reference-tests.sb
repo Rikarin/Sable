@@ -289,3 +289,272 @@ fn main() { f(Plain(), { r in &r[0] })
     var rows: Row[>..] = []
     h(&rows, Plain())
     print(g(&rows, Plain()).id) }
+//=== a-reference-to-a-variable-a-closure-captures-is-the-variable
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// '&z' of a 'z' that a closure changes was to a copy of it, so a write
+// through it was lost (#1071).
+module Test
+
+struct Z {
+    var v: Int
+    var name: String = "z"
+    var at: (Int, Int) = (1, 2)
+}
+
+fn part(_ z: Z&) -> Int& => &z.v
+
+fn first<T>(_ xs: T[>..]&) -> T& => &xs[0]
+
+@inline(never)
+fn read(_ z: Z&, _ change: () -> Void) -> String {
+    let before = z.name
+    change()
+    return "\(before) \(z.name)"
+}
+
+fn whole() {
+    var z = Z(v: 1)
+    let bump = { z.v += 1 }
+    let r = &z
+    r.v = 9
+    bump()
+    print("\(z.v) \(r.v)")
+    r.name = "other \(r.v)"
+    print(z.name)
+    z.name = "third \(z.v)"
+    print(r.name)
+}
+
+fn field() {
+    var z = Z(v: 1)
+    let bump = { z.v += 1 }
+    let r = &z.v
+    r = 9
+    bump()
+    print(z.v)
+    let t = &z.at.1
+    t = 5
+    print(z.at)
+}
+
+fn element() {
+    var xs: Int[>..] = [1, 2]
+    let bump = { xs[0] += 1 }
+    let r = &xs[0]
+    r = 9
+    bump()
+    print(xs[0])
+}
+
+fn given() {
+    var z = Z(v: 1)
+    let bump = { z.v += 1 }
+    let r = part(z)
+    bump()
+    print(r)
+    let q = part(z)
+    bump()
+    print("\(q) \(r)")
+    var xs: Int[>..] = [1, 2]
+    let more = { xs.append(3) }
+    let f = first(xs)
+    print(f)
+    more()
+    print("\(first(xs)) \(xs.count)")
+}
+
+fn inAClosure() {
+    var z = Z(v: 1)
+    let bump = {
+        let r = &z.v
+        r = 9
+        z.v += 1
+        print(r)
+    }
+    bump()
+    print(z.v)
+}
+
+// What a call is given is as it was for the length of it.
+fn lent() {
+    var z = Z(v: 1, name: "a name that is kept on the heap")
+    let change = { z.name = "another that is kept on the heap" }
+    print(read(z, change))
+    let r = &z
+    let back = { z.name = "a third that is kept on the heap" }
+    print(read(r, back))
+    print(r.name)
+}
+
+fn turns() {
+    var all: (() -> Int)[>..] = []
+    for i in 0..<3 {
+        var n = i
+        let r = &n
+        r += 10
+        all.append({
+            n += 1
+            return n
+        })
+        r += 10
+    }
+
+    for f in all {
+        print("\(f()) \(f())")
+    }
+}
+
+@main
+fn main() {
+    whole()
+    field()
+    element()
+    given()
+    inAClosure()
+    lent()
+    turns()
+}
+//=== a-reference-to-a-variable-a-closure-captures-is-the-variable-optimised
+//@ source: a-reference-to-a-variable-a-closure-captures-is-the-variable
+//@ run: run -O2
+//=== what-was-read-of-a-captured-variable-stays-whatever-a-reference-writes
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Z {
+    var name: String
+    var items: String[>..]
+}
+
+@inline(never)
+fn long(_ n: Int) -> String => "a string too long to be held in place \(n)"
+
+final class Keep {
+    var change: () -> Void = { }
+}
+
+// A binding of the variable is what it was, whatever is written through a
+// reference to it after.
+fn held(_ keep: Keep) {
+    var z = Z(name: long(1), items: [long(2)])
+    keep.change = { z.name = long(3) }
+    let r = &z
+    let before = z.name
+    let items = z.items
+    r.name = long(4)
+    r.items = [long(5)]
+    print(before)
+    print(items[0])
+    let again = r.name
+    keep.change()
+    print(again)
+    print(z.name)
+    print(r.name)
+    print(r.items[0])
+}
+
+fn local() {
+    var s = long(6)
+    let change = { s = long(7) }
+    let r = &s
+    let before = s
+    r = long(8)
+    print(before)
+    let now = r
+    change()
+    print(now)
+    print(r)
+    change()
+    print(s)
+}
+
+fn loop() -> Int {
+    var n = 0
+    let add = { n += 1 }
+    let r = &n
+    for _ in 0..<10 {
+        r += 2
+        add()
+        r += n
+    }
+
+    return n
+}
+
+@main
+fn main() {
+    let keep = Keep()
+    for _ in 0..<2 {
+        held(keep)
+    }
+
+    keep.change()
+    local()
+    print(loop())
+}
+//=== what-was-read-of-a-captured-variable-stays-whatever-a-reference-writes-optimised
+//@ source: what-was-read-of-a-captured-variable-stays-whatever-a-reference-writes
+//@ run: run -O2
+//=== a-reference-into-what-a-closure-captures-is-held-from-the-closure
+//@ run: check -q
+// A closure may grow the array an element is in, and no operand of its call
+// says so. One that got where it is not followed may be run by any call.
+module Test
+fn lost() -> Int& {
+    var z = 1
+    let bump = { z += 1 }
+    bump()
+    return &z
+}
+fn first(_ xs: Int[>..]&) -> Int& => &xs[0]
+fn escapes(_ f: @escaping () -> Void) -> () -> Void => f
+fn called() {
+    var xs: Int[>..] = [1, 2]
+    let more = { xs.append(3) }
+    let r = &xs[0]
+    more()
+    r = 2
+    let q = first(xs)
+    more()
+    print(q)
+}
+fn changed() {
+    var xs: Int[>..] = [1, 2]
+    let more = { xs.append(3) }
+    more()
+    let q = first(xs)
+    xs.append(4)
+    print(q)
+}
+fn noise() { print("x") }
+fn escaped() {
+    var xs: Int[>..] = [1, 2]
+    let more = escapes({ xs.append(3) })
+    let q = first(xs)
+    noise()
+    print(q)
+    more()
+}
+fn inside() {
+    var xs: Int[>..] = [1, 2]
+    let more = {
+        let r = &xs[0]
+        r = 2
+    }
+    more()
+}
+struct Z { var v: Int
+  mutating fn f() -> Int& {
+    each({ self.v += 1 })
+    return &self.v
+  }
+}
+@inline(never)
+fn each(_ a: () -> Void) { a(); a() }
+fn g(_ z: inout Z) -> Int& {
+    each({ z.v += 1 })
+    return &z.v
+}
+fn main() { lost(); called(); changed(); escaped(); inside() }

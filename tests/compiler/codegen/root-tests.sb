@@ -531,6 +531,173 @@ fn main() {
     object(keeper)
     print(items[0].value + keeper.items[0].value)
 }
+//=== an-array-a-closure-captures-is-kept-with-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// What was put in an array a closure captures, which can hold no reference,
+// says nothing of what the closure captured: the array's box is the
+// closure's as much as the variable's, so a call may keep it.
+module Test
+
+import Sable.Concurrency
+
+@immutable
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct Book {
+    var title: String
+    var notes: Note[>..] = []
+}
+
+final class Keep {
+    var run: () -> String = { "" }
+}
+
+fn kept(_ f: @escaping () -> String) -> () -> String => f
+
+fn notes(_ count: Int) -> (name: Note, n: Int)[>..] {
+    var all: (name: Note, n: Int)[>..] = []
+    for i in 0..<count {
+        all.append((name: Note("note \(i)"), n: i))
+    }
+
+    return all
+}
+
+fn parallel() {
+    var checked: (name: Note, n: Int)[>..] = []
+    checked.append((name: Note("a"), n: 1))
+    checked.append((name: Note("b"), n: 2))
+    let lists = unsafe {
+        (0..<checked.count).parallel.withDegree(2).map { i in
+            return (items: [checked[i].name] as Note[>..], kept: checked[i].n)
+        }
+    }
+
+    print("\(lists[0].items[0].text) \(lists[1].items[0].text) \(lists[1].kept)")
+    let optional = unsafe { (0..<3).parallel.withDegree(2).map { i in i < checked.count ? checked[i].name : none } }
+    print("\(optional[1]?.text ?? "-") \(optional[2]?.text ?? "-")")
+    let odd = unsafe { (0..<checked.count).parallel.withDegree(2).filter { i in checked[i].n % 2 == 1 } }
+    print(odd)
+    let sum = unsafe { (0..<checked.count).parallel.withDegree(2).reduce(0, { total, i in total + checked[i].n }, combine: { a, b in a + b }) }
+    print(sum)
+    let seen = Atomic(0)
+    unsafe { (0..<checked.count).parallel.withDegree(2).forEach { i in seen.add(checked[i].n) } }
+    print(seen.load())
+    let nested = unsafe {
+        (0..<checked.count).parallel.withDegree(2).map { i in
+            let name = { checked[i].name }
+            return name()
+        }
+    }
+
+    print(nested[1].text)
+}
+
+// A field of a captured variable, an element set, one put in and one taken
+// out, and an 'inout' parameter's box.
+fn sequential(_ lent: inout Note[>..]) {
+    var book = Book(title: "book")
+    book.notes.append(Note("first"))
+    var all = notes(3)
+    all[0] = (name: Note("set"), n: 9)
+    all.insert((name: Note("put"), n: 8), at: 1)
+    all.removeLast()
+    let keep = Keep()
+    keep.run = { "\(book.title) \(book.notes[0].text) \(all[0].name.text) \(all[1].n) \(all.count)" }
+    book.title = "changed"
+    print(keep.run())
+    let inner = kept({
+        let again = kept({ all[all.count - 1].name.text })
+        return again()
+    })
+    print(inner())
+    let note = Note("a class")
+    var one: Note? = none
+    one = note
+    print(kept({ "\(note.text) \(one?.text ?? "-")" })())
+    lent.append(Note("lent"))
+    let count = kept([copy = lent] { "\(copy.count)" })
+    print(count())
+}
+
+@main
+fn main() {
+    parallel()
+    var list: Note[>..] = []
+    sequential(&list)
+    print(list[0].text)
+}
+//=== a-reference-in-an-array-a-closure-captures-goes-where-the-closure-does
+//@ run: check -q
+// What an array a closure captures was given, where it can hold a reference,
+// is what the closure captured: kept, or given back, it outlives 'n'.
+module Test
+
+struct View {
+    let n: Int&
+}
+
+fn each<T>(_ count: Int, _ f: @escaping (Int) -> T) -> T[>..] => (0..<count).map(f)
+
+fn kept(_ f: @escaping () -> Int) -> () -> Int => f
+
+final class Keep {
+    var run: () -> Int = { 0 }
+}
+
+fn inTheResult() -> View[>..] {
+    var n = 1
+    var views: View[>..] = []
+    views.append(View(n: n))
+    return each(views.count, { i in views[i] })
+}
+
+fn inAnArray() -> () -> Int {
+    var n = 1
+    var all: Int&[>..] = []
+    all.append(n)
+    return kept({ all[0] })
+}
+
+fn inAnObject(_ keep: Keep) {
+    var n = 1
+    var all: Int&[>..] = []
+    all.append(n)
+    keep.run = { all[0] }
+}
+
+fn inAnOptional() -> () -> Int {
+    var n = 1
+    var one: Int&? = none
+    one = &n
+    return kept({ one.map({ r in r + 0 }) ?? 0 })
+}
+
+fn inAClosureOfItsOwn() -> () -> Int {
+    var n = 1
+    var all: Int&[>..] = []
+    all.append(n)
+    return kept({
+        let inner = kept({ all[0] })
+        return inner()
+    })
+}
+
+fn main() {
+    let keep = Keep()
+    inAnObject(keep)
+    print(inTheResult()[0].n)
+    print(inAnArray()())
+    print(inAnOptional()())
+    print(inAClosureOfItsOwn()())
+}
 //=== a-reference-a-call-keeps-is-used-while-its-root-lives
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1

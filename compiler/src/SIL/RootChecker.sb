@@ -446,6 +446,102 @@ public struct RootChecker {
         return false
     }
 
+    /// What the address of a captured variable's value is rooted in, in the
+    /// function that declares the variable: the slot its box is kept in; or,
+    /// of an 'inout' parameter or 'self', the box itself, which is copied
+    /// back out to the caller's storage, and let go, as the function
+    /// returns. None for another address, and for a variable that may hold a
+    /// reference, which is rooted in what was put in it.
+    static fn boxedVariable(_ element: RefElementAddrInst) -> Anchor? {
+        guard let boxType = element.reference.type as? ClassType, let value = boxType.boxed, !RootChecker.holdsReference(value) else {
+            return none
+        }
+
+        var box = element.reference
+        if let copied = box as? CopyValueInst {
+            box = copied.value
+        }
+
+        if box is AllocRefInst {
+            return .Value(box, "the box a closure here shares the caller's variable in, which is copied back")
+        }
+
+        if let load = box as? LoadInst, let slot = load.address as? AllocStackInst {
+            return .Local(slot)
+        }
+
+        if let load = box as? LoadBorrowInst, let slot = load.address as? AllocStackInst {
+            return .Local(slot)
+        }
+
+        return none
+    }
+
+    /// What may run a closure that captures one of the variables, and so
+    /// change it with no operand that says so: the values that hold its box,
+    /// or a closure that does, and whether one of them got where it is not
+    /// followed - kept by a call, put in an object or an array, returned -
+    /// so that any call may (#1071).
+    static fn capturers(_ slots: Set<AllocStackInst>, _ uses: Uses) -> (holders: Set<SilValue>, escaped: Bool) {
+        var holders = Set<SilValue>()
+        var escaped = false
+        var pending: SilValue[>..] = []
+        fn hold(_ value: SilValue) {
+            if holders.insert(value) {
+                pending.append(value)
+            }
+        }
+
+        for slot in slots {
+            for user in uses.of(slot) {
+                if user is LoadInst || user is LoadBorrowInst {
+                    hold(user)
+                }
+            }
+        }
+
+        while !pending.isEmpty {
+            let holder = pending.removeLast()
+            for user in uses.of(holder) {
+                if user is RefElementAddrInst || user is EndBorrowInst || user is DestroyValueInst || user is DestroyAddrInst || user is DeallocStackInst {
+                    continue
+                }
+
+                if user is CopyValueInst || user is UncheckedRefCastInst || user is PartialApplyInst || user is LoadInst || user is LoadBorrowInst {
+                    hold(user)
+                } else if let store = user as? StoreInst {
+                    if store.value !== holder {
+                        continue
+                    }
+
+                    if let slot = store.address as? AllocStackInst {
+                        hold(slot)
+                    } else if let captured = store.address as? RefElementAddrInst, captured.reference is AllocRefInst {
+                        hold(captured.reference)
+                    } else {
+                        escaped = true
+                    }
+                } else if let apply = user as? ApplyInst {
+                    if RootChecker.keeps(apply.arguments, apply.lent, holder) {
+                        escaped = true
+                    }
+                } else if let tryApply = user as? TryApplyInst {
+                    if RootChecker.keeps(tryApply.arguments, tryApply.lent, holder) {
+                        escaped = true
+                    }
+                } else {
+                    escaped = true
+                }
+            }
+        }
+
+        return (holders: holders, escaped: escaped)
+    }
+
+    /// Whether a call is given a closure by an argument it may keep.
+    static fn keeps(_ arguments: SilValue[>..], _ lent: Int[>..], _ closure: SilValue) -> Bool =>
+        (0..<arguments.count).contains(where: { arguments[$0] === closure && !lent.contains($0) })
+
     /// Whether a builtin's name is an array's element where it is.
     static fn isElementAddress(_ name: String) -> Bool => name == "array_element_addr" || name == "array_element_addr_unique" || name == "array_element_ref"
 
@@ -1077,6 +1173,12 @@ public struct RootChecker {
                 return add(element, of(element.address))
             }
 
+            // A variable closures share is in a box of its own: rooted where
+            // the variable is, which is as long as the box is held here.
+            if let element = instruction as? RefElementAddrInst, let boxed = RootChecker.boxedVariable(element) {
+                return add(element, [boxed])
+            }
+
             // A closure's context holds what it captured: rooted where that is.
             if let element = instruction as? RefElementAddrInst, let context = contexts.of(element.reference) {
                 return add(element, of(context))
@@ -1104,6 +1206,11 @@ public struct RootChecker {
 
             if let element = instruction as? RefElementAddrInst {
                 return add(element, [Anchor.Heap])
+            }
+
+            // A variable closures share, in its box: rooted where what keeps the box is.
+            if RootChecker.isBuiltin(instruction, "box_address") {
+                return add(instruction, of(instruction.operands[0]))
             }
 
             // An element where it is, in the buffer of the array at the place: rooted where the array is.
@@ -1200,7 +1307,9 @@ public struct RootChecker {
                 }
 
                 var grew = hold(held, arraySlots)
-                if let access = SharedStorage.accessOf(arrayBuiltin), access.modify, let box = RootChecker.boxAt(access.address, contexts), add(box, held) {
+                // Nothing is put in the box of an array that can hold no reference: 'held' is then only where that array is.
+                if let access = SharedStorage.accessOf(arrayBuiltin), access.modify, let array = access.address.type as? AddressType, RootChecker.holdsReference(array.pointee),
+                    let box = RootChecker.boxAt(access.address, contexts), add(box, held) {
                     grew = true
                 }
 
@@ -3139,11 +3248,12 @@ public struct RootChecker {
 
             if owned.isEmpty || roots.contains(.Heap) {
                 if let keeper = held.kept, reported.insert(keeper) {
+                    let captured = roots.contains(.Captures) && !roots.contains(.Heap)
                     diagnostics.error(
                         .ERR_ElementReferenceKept,
                         RootChecker.spanOf(keeper, source),
-                        "a reference into an element of an object's or a global's array is used only where it is made: "
-                        + "another reference to the object, or any code, may change the array while it is kept. "
+                        "a reference into an element of \(captured ? "a captured variable's array" : "an object's or a global's array") is used only where it is made: "
+                        + "\(captured ? "another closure that shares the variable" : "another reference to the object, or any code"), may change the array while it is kept. "
                         + "To fix it: change the element where it is ('obj.items[i].v = 1'), or copy it out and store it back"
                     )
                 }
@@ -3151,7 +3261,16 @@ public struct RootChecker {
                 continue
             }
 
-            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : RootChecker.referredTypes(reference.type)) {
+            // Those of them a closure captures: in a box.
+            var shared = Set<AllocStackInst>()
+            for anchor in owned {
+                if case .Local(let slot) = anchor, RootChecker.isBox(slot.elementType) {
+                    shared.insert(slot)
+                }
+            }
+
+            let capturers = shared.isEmpty ? (holders: Set<SilValue>(), escaped: false) : RootChecker.capturers(shared, uses)
+            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : RootChecker.referredTypes(reference.type), capturers) {
                 if !reported.insert(conflict) {
                     continue
                 }
@@ -3167,6 +3286,22 @@ public struct RootChecker {
                 var at = "earlier"
                 if let location = made.location {
                     at = "line \(location.line)"
+                }
+
+                // A call that is given nothing of the root: of a closure that
+                // captures it, or that may run one.
+                let runsClosure = !shared.isEmpty && !conflict.operands.contains(where: { operand in
+                    (anchors[operand] ?? Set()).contains(where: { owned.contains($0) })
+                })
+
+                if runsClosure {
+                    diagnostics.error(
+                        .ERR_OverlappingAccess,
+                        RootChecker.spanOf(conflict, source),
+                        "a closure that captures \(root) may run here, and change it, while a reference into \(root), made at \(at), is still in use: the element it refers to may move, or go. "
+                        + "To fix it: make this call after the reference's last use, or take the reference again after it"
+                    )
+                    break
                 }
 
                 if !exclusive {
@@ -3474,7 +3609,7 @@ public struct RootChecker {
     /// 'changesOnly': only those that may change an array of it that has
     /// what the reference is to.
     static fn conflicts(_ function: SilFunction, _ made: SilInstruction, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
-        _ anchors: Dictionary<SilValue, Set<Anchor>>, changesOnly referred: SilType[>..]?) -> SilInstruction[>..] {
+        _ anchors: Dictionary<SilValue, Set<Anchor>>, changesOnly referred: SilType[>..]?, _ capturers: (holders: Set<SilValue>, escaped: Bool)) -> SilInstruction[>..] {
         let changesOnly = referred != none
         // Backward: whether a use of a holder is ahead, with no remaking between.
         var liveIn: Dictionary<SilBlock, Bool> = [:]
@@ -3538,11 +3673,18 @@ public struct RootChecker {
                 // A call given the reference, 'both(first(xs), &xs)', is a use of
                 // it, and of the root by its other arguments too.
                 let given = used.contains(instruction) && (instruction is ApplyInst || instruction is TryApplyInst)
-                if !given && (!ahead[j + 1] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst {
+                if !given && (!ahead[j + 1] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst
+                    || RootChecker.isBuiltin(instruction, "access_end") {
                     continue
                 }
 
+                // A call that may run a closure that captures the root.
                 let operands = instruction.operands
+                if instruction is ApplyInst || instruction is TryApplyInst, capturers.escaped && ahead[j + 1] || operands.contains(where: { capturers.holders.contains($0) }) {
+                    found.append(instruction)
+                    continue
+                }
+
                 if (0..<operands.count).contains(where: { i in
                     !holders.contains(operands[i]) && (anchors[operands[i]] ?? Set()).contains(where: { roots.contains($0) })
                         && (!changesOnly || RootChecker.changes(instruction, i, referred))

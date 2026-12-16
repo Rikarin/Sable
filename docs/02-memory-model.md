@@ -448,6 +448,20 @@ print(r)
 An element of a `T[k]`, an inline array of a fixed size, is where the array
 is and goes nowhere: a reference to one is as one to a field.
 
+A variable that a closure captures and changes is shared with it, and a
+reference to it, or to a field of it, is the variable itself all the same:
+`let r = &n; r = 9; bump(); print(n)` sees both writes. A closure that
+captures an array may change it with nothing at the call to say so, so a
+reference into an element of such an array holds it from every call that may
+run one: the closure's own, one it is passed to, and, where a closure has
+been given to something that keeps it, any call at all (S3062). In the
+closure's own body such a reference is used only where it is made (S3067).
+
+A call is lent such a variable as it is when the call begins: a `T&`
+parameter reads a copy, which nothing the callee runs can change, unless what
+the call gives may refer to its arguments. Then the parameter is the variable,
+read until the call returns (§2.3, "Exclusivity").
+
 The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the
 root between. Rooted in an object, or a global, the access cannot be proved

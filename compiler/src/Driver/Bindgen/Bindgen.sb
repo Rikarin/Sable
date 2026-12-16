@@ -218,6 +218,10 @@ final class BindgenContext {
 
     var objcProtocols: [String: ClangNode] = [:]
 
+    /// The properties' messages of an object that may be null where clang's
+    /// spelling of the type does not say so, by id.
+    var objcNullable: Set<String> = Set()
+
     /// Those the binding declares a type for: the headers' own.
     var objcBound: Set<String> = Set()
 
@@ -923,7 +927,65 @@ struct Bindgen {
 
     /// A node's 'type'.'qualType'.
     static fn qualType(_ node: ClangNode) -> String {
-        return ClangJson.string(ClangJson.get(node, "type"), "qualType") ?? ""
+        return Bindgen.spelling(ClangJson.get(node, "type"))
+    }
+
+    /// A type as clang spells it, without the macro it names before one
+    /// whose attributes a function-like macro gives: a property's
+    /// 'API_AVAILABLE(macos(10.14)) A *' is 'A *'. The macro's name is there
+    /// with its arguments or without, and not in what the type comes to
+    /// ('desugaredQualType'), as a qualifier or an attribute would be.
+    static fn spelling(_ type: ClangNode?) -> String {
+        var spelled = ClangJson.string(type, "qualType") ?? ""
+        guard let plain = ClangJson.string(type, "desugaredQualType") else {
+            return spelled
+        }
+
+        while let after = Bindgen.afterMacro(spelled) {
+            let (name, rest) = after
+            if let (kept, _) = Bindgen.afterMacro(plain), kept == name {
+                break
+            }
+
+            spelled = rest
+        }
+
+        return spelled
+    }
+
+    /// The name a type's spelling starts with, where another follows it, past
+    /// the name's arguments where it has some, and the spelling from there.
+    static fn afterMacro(_ spelled: String) -> (String, String)? {
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        var at = 0
+        while at < n && Bindgen.isWord(bytes[at]) {
+            at += 1
+        }
+
+        let name = Lexer.slice(spelled, 0, at)
+        if at == 0 || ["const", "volatile", "restrict", "struct", "union", "enum", "unsigned", "signed", "short", "long"].contains(name) {
+            return none
+        }
+
+        if at < n && bytes[at] == 0x28 {
+            var depth = 0
+            while at < n {
+                depth += bytes[at] == 0x28 ? 1 : bytes[at] == 0x29 ? -1 : 0
+                at += 1
+                if depth == 0 {
+                    break
+                }
+            }
+        }
+
+        // A qualifier may follow a type's own name: 'id _Nullable'.
+        let rest = at + 1 < n && bytes[at] == 0x20 && Bindgen.isWord(bytes[at + 1]) ? Lexer.slice(spelled, at + 1, n) : ""
+        if rest.isEmpty || ["const", "volatile", "restrict", "__restrict", "_Null", "_Nonnull", "_Complex"].contains(where: { rest.hasPrefix($0) }) {
+            return none
+        }
+
+        return (name, rest)
     }
 
     /// A record's fields.

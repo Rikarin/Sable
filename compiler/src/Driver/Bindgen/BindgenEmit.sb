@@ -7,6 +7,7 @@ module Main
 
 import Compiler.Syntax
 import Sable.Collections
+import Sable.IO
 import Sable.Text
 
 extension Bindgen {
@@ -691,6 +692,7 @@ extension Bindgen {
                 var why = ClangJson.has(method, "variadic") ? "it takes variable arguments (...)" : none
                 // An object that may be null ('_Nullable') is optional, sent as null where it is none;
                 // one that may not, or of no qualifier, is the object.
+                let nullable = context.objcNullable.contains(ClangJson.id(method))
                 var types: String[>..] = []
                 var optional: Bool[>..] = []
                 for parameter in parameters {
@@ -701,13 +703,13 @@ extension Bindgen {
                     let mapped = Bindgen.map(ClangJson.get(parameter, "type"), context, unbindable)
                     if let type = mapped.sable {
                         types.append(type)
-                        optional.append(objects.contains(type) && Bindgen.isNullable(ClangJson.string(ClangJson.get(parameter, "type"), "qualType") ?? ""))
+                        optional.append(objects.contains(type) && (nullable || Bindgen.isNullable(Bindgen.qualType(parameter))))
                     } else {
                         why = "its parameter '\(ClangJson.string(parameter, "name") ?? "")' is \(mapped.reason ?? "")"
                     }
                 }
 
-                let returnedSpelling = ClangJson.string(ClangJson.get(method, "returnType"), "qualType") ?? "void"
+                let returnedSpelling = ClangJson.get(method, "returnType").map { Bindgen.spelling($0) } ?? "void"
                 let returned = Bindgen.strip(returnedSpelling)
                 var result: String? = none
                 if why == none && returned == "instancetype" {
@@ -790,7 +792,7 @@ extension Bindgen {
                 var declaredResult = result
                 let send = "\(sender)(\(arguments.joined(separator: ", ")))"
                 var sending = result == none ? send : "return \(send)"
-                if let type = result, objects.contains(type), Bindgen.isNullable(returnedSpelling) {
+                if let type = result, objects.contains(type), nullable || Bindgen.isNullable(returnedSpelling) {
                     declaredResult = type + "?"
                     sending = "let sent = \(send)\n            return sent.isNull ? none : sent"
                 }
@@ -847,6 +849,49 @@ extension Bindgen {
         }
 
         return categories
+    }
+
+    /// The messages of the container's properties that take or give an object
+    /// that may be null, where the type is spelled with a macro's name: clang
+    /// leaves the nullability out of that spelling and says only that there
+    /// is one, so what is written of the property in its header says which.
+    static fn noteNullable(_ container: ClangNode, _ file: String?, _ context: BindgenContext) {
+        var text: U8[>..]? = none
+        let members = ClangJson.objects(container, "inner")
+        for property in members {
+            let type = ClangJson.get(property, "type")
+            guard ClangJson.kind(property) == "ObjCPropertyDecl", Bindgen.spelling(type) != ClangJson.string(type, "qualType"), let path = file else {
+                continue
+            }
+
+            let from = ClangJson.int(ClangJson.get(ClangJson.get(property, "range"), "begin"), "offset")
+            let place = ClangJson.int(ClangJson.get(property, "loc"), "offset")
+            if text == none {
+                text = (try? File.readBytes(path)) ?? []
+            }
+
+            guard let bytes = text, let start = from, let end = place, start >= 0, start < end, end <= bytes.count else {
+                continue
+            }
+
+            var words = Set<String>()
+            for word in String.fromUtf8Lossy(bytes[start..<end]).split(omittingEmpty: true, where: { !($0.isLetter || $0 == '_') }) {
+                words.insert("\(word)")
+            }
+
+            // One that is 'null_resettable' takes null and never gives it.
+            let resettable = words.contains("null_resettable")
+            if !resettable && !words.contains("nullable") && !words.contains("_Nullable") && !words.contains("__nullable") {
+                continue
+            }
+
+            for method in members {
+                if ClangJson.kind(method) == "ObjCMethodDecl" && ClangJson.has(method, "isImplicit") && ClangJson.int(ClangJson.get(method, "loc"), "offset") == place
+                    && (!resettable || Bindgen.nameOf(method).hasSuffix(":")) {
+                    context.objcNullable.insert(ClangJson.id(method))
+                }
+            }
+        }
     }
 
     /// How much a declaration of a class or protocol says: 2 where it has

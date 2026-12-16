@@ -14,15 +14,22 @@ module Sable.Math.Tensors
 //   consumer owns the struct: it calls the struct's deleter once, when it
 //   is done, from any thread, and the reference goes then. The tensor is a
 //   value, so the consumer must not write the elements: the versioned
-//   struct says so (its read-only flag); a write by Sable code to the
-//   tensor afterwards is made to a copy, never seen through the struct.
+//   struct says so (its read-only flag), the legacy one cannot; a write by
+//   Sable code to the tensor afterwards is made to a copy, never seen
+//   through the struct.
 // - Taken in (`fromDLPack`), the struct is the producer's, and the tensor
 //   owns it from then on: its elements are a foreign array of the struct's
 //   memory (Sable.Core's Array+Foreign.sb), nothing copied, and the
 //   struct's deleter is called when the last reference to them goes — at
-//   once where they had to be copied (strides no layout has, or marked
-//   read-only and asked for as a Tensor, which writes). The producer must
-//   not free or write them meanwhile.
+//   once where they had to be copied (strides no layout has, or read-only
+//   and asked for as a Tensor, which writes). The producer must not free or
+//   write them meanwhile. A struct is taken, or given back, once.
+// - Read-only is what a versioned struct's flag says, and any struct this
+//   program's runtime made: a legacy one it knows by its deleter (#1078).
+//   A shared library written in Sable has a runtime of its own, whose legacy
+//   struct cannot be told from a C library's, so a write to a Tensor of it
+//   is to that library's elements, whatever else there holds them: two such
+//   libraries hand each other the versioned struct.
 
 /// Traps where pointers are not 64 bits (wasm32 under WASI): the structs are
 /// read and written at their 64-bit offsets.
@@ -32,11 +39,12 @@ fn checkDLPackPlatform() {
     }
 }
 
-/// Where a DLPack struct's DLTensor is, and its deleter and flags.
+/// Where a DLPack struct's DLTensor is, its deleter, and whether its
+/// elements may not be written.
 struct DLPackFields {
     let tensor: Int
     let deleter: Int
-    let flags: U64
+    let isReadOnly: Bool
 }
 
 /// The fields of a struct at an address, of the kind 'versioned' says.
@@ -53,10 +61,10 @@ unsafe fn dlpackFields(_ managed: RawPtr<Opaque>, versioned: Bool) -> DLPackFiel
             preconditionFailure("a DLPack tensor of version \(major), not 1")
         }
 
-        return DLPackFields(tensor: managed.address + 32, deleter: bytes.load(as: Int.self, byteOffset: 16), flags: bytes.load(as: U64.self, byteOffset: 24))
+        return DLPackFields(tensor: managed.address + 32, deleter: bytes.load(as: Int.self, byteOffset: 16), isReadOnly: (bytes.load(as: U64.self, byteOffset: 24) & 1) != 0)
     }
 
-    return DLPackFields(tensor: managed.address, deleter: bytes.load(as: Int.self, byteOffset: 56), flags: 0)
+    return DLPackFields(tensor: managed.address, deleter: bytes.load(as: Int.self, byteOffset: 56), isReadOnly: dlpackIsOwn(managed.address))
 }
 
 /// What a DLTensor says: its elements' first offset in the foreign array
@@ -136,7 +144,9 @@ extension TensorView where T: DLPackElement {
     /// A view of a DLPack struct's elements, whatever its strides (negative
     /// ones too), nothing copied: the view owns the struct from now on, and
     /// its deleter is called when the last reference to the elements goes.
-    /// Traps for a struct not on the CPU, or not of T's type.
+    /// They are only read through a view, so they may be shared with the
+    /// tensor or view of this program that the struct was made of. The
+    /// struct is taken once: its address is no one's afterwards. Traps for a struct not on the CPU, or not of T's type.
     public unsafe static fn fromDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true) -> TensorView<T> {
         let fields = dlpackFields(managed, versioned: versioned)
         let layout = dlpackLayout(fields.tensor, T.self)
@@ -170,7 +180,10 @@ extension Tensor where T: DLPackElement {
     /// DLManagedTensorVersioned, read-only, or the legacy DLManagedTensor
     /// where 'versioned' is false. The consumer owns the struct and calls
     /// its deleter once, when it is done; the elements stay good till then,
-    /// whatever is done to the tensor.
+    /// whatever is done to the tensor. It must not write them, which the
+    /// tensor, its copies and the array it was made of may share, a literal's
+    /// in memory that cannot be written; only the versioned struct can say
+    /// so.
     ///
     /// ```sable
     /// let t = Tensor<F32>(shape: [2, 3], elements: [1, 2, 3, 4, 5, 6])
@@ -185,14 +198,27 @@ extension Tensor where T: DLPackElement {
     /// A tensor of a DLPack struct's elements: nothing copied where they lie
     /// row-major or column-major and may be written; the tensor owns the
     /// struct from then on and its deleter is called when the last
-    /// reference to the elements goes. Where they lie otherwise, or are
-    /// marked read-only, they are copied and the deleter called at once.
-    /// Traps for a struct not on the CPU, or not of T's type.
+    /// reference to the elements goes: a write to the tensor is then to the
+    /// producer's memory. Where they lie otherwise, or are read-only, they
+    /// are copied and the deleter called at once: so are those of a struct
+    /// `toDLPack` made, of either kind, which other values may hold. (Not a
+    /// legacy struct from a shared library with a Sable runtime of its own,
+    /// which is as any other library's: have it hand out the versioned one.)
+    /// The struct is taken once: its address is no one's afterwards. Traps
+    /// for a struct not on the CPU, or not of T's type.
+    ///
+    /// ```sable
+    /// let t = Tensor<F64>(shape: [2], elements: [1, 2])
+    /// unsafe {
+    ///     var taken = Tensor<F64>.fromDLPack(t.toDLPack(versioned: false), versioned: false)
+    ///     taken[0] = 99
+    ///     assert(taken[0] == 99 && t[0] == 1)
+    /// }
+    /// ```
     public unsafe static fn fromDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true) -> Tensor<T> {
         let fields = dlpackFields(managed, versioned: versioned)
         let layout = dlpackLayout(fields.tensor, T.self)
-        let readOnly = (fields.flags & 1) != 0
-        if !readOnly && layout.offset == 0 && layout.count == elementCount(layout.shape) {
+        if !fields.isReadOnly && layout.offset == 0 && layout.count == elementCount(layout.shape) {
             for order in [TensorLayout.RowMajor, TensorLayout.ColumnMajor] {
                 if TensorView<T>(storage: [], offset: 0, shape: layout.shape, strides: layout.strides).isLaid(order) {
                     let elements = T[>..](adopting: RawPtr(address: layout.start), count: layout.count, release: RawPtr(address: fields.deleter), context: managed)
@@ -229,6 +255,9 @@ public unsafe fn deleteDLPack(_ managed: RawPtr<Opaque>, versioned: Bool = true)
 // The runtime's (runtime/dlpack.c).
 @builtin("dlpack_export")
 fn dlpackExport(_ cell: Int, _ data: Int, _ rank: Int, _ shape: Int, _ strides: Int, _ code: Int, _ bits: Int, _ versioned: Bool) -> Int
+
+@extern("c", "sable_dlpack_is_own")
+unsafe fn dlpackIsOwn(_ managed: Int) -> Bool
 
 @builtin("dlpack_delete")
 fn dlpackDelete(_ managed: Int, _ versioned: Bool)

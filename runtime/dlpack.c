@@ -83,7 +83,7 @@ static void dlpack_delete_versioned(SableDLManagedTensorVersioned *self) {
 // moved in: the struct keeps its reference. 'versioned' makes a
 // DLManagedTensorVersioned, marked read-only (a Sable tensor is a value:
 // what shares its buffer must not see it change); else a DLManagedTensor,
-// which has no such mark. Null, the reference let go of, when C has no
+// which has no such mark: sable_dlpack_is_own knows one of these. Null, the reference let go of, when C has no
 // memory for it.
 int64_t sable_dlpack_export(int64_t at, int64_t start, int64_t ndim, int64_t shape_at, int64_t strides_at, int64_t code, int64_t bits, bool versioned) {
     void **cell = (void **)(intptr_t)at;
@@ -130,6 +130,16 @@ int64_t sable_dlpack_export(int64_t at, int64_t start, int64_t ndim, int64_t sha
     return (int64_t)(intptr_t)block;
 }
 
+// Whether a legacy DLManagedTensor is one sable_dlpack_export made, by its
+// deleter: its elements are a Sable array's, which other values may hold, and
+// the struct has no flag to say that they are read-only. One made by another
+// copy of the runtime, in a shared library of its own, has that copy's
+// deleter, and is any other library's here.
+bool sable_dlpack_is_own(int64_t at) {
+    const SableDLManagedTensor *self = (const SableDLManagedTensor *)(intptr_t)at;
+    return self->deleter == dlpack_delete;
+}
+
 // A DLPack struct's deleter called, as its consumer does when done with it:
 // for a library's own tests of what it hands out, and for code that gives a
 // struct back unused. 'versioned' says which kind it is.
@@ -156,6 +166,11 @@ void sable_dlpack_delete(int64_t at, bool versioned) {
 
 int64_t sable_dlpack_export(int64_t at, int64_t start, int64_t ndim, int64_t shape_at, int64_t strides_at, int64_t code, int64_t bits, bool versioned) {
     (void)at, (void)start, (void)ndim, (void)shape_at, (void)strides_at, (void)code, (void)bits, (void)versioned;
+    sable_trap("DLPack is unsupported where pointers are 32 bits (WASI)");
+}
+
+bool sable_dlpack_is_own(int64_t at) {
+    (void)at;
     sable_trap("DLPack is unsupported where pointers are 32 bits (WASI)");
 }
 

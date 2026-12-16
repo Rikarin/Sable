@@ -3568,7 +3568,14 @@ A `Tensor` owns its elements and is a value, copied on write.
   tensor afterwards is to a copy. `fromDLPack` takes one in: its elements a
   foreign array (below), the struct's deleter called when the last reference
   goes; copied, and the deleter called at once, where no layout fits the
-  strides or a tensor is asked for of read-only elements. Of the CPU and
+  strides or a tensor is asked for of read-only elements. Read-only are those
+  a versioned struct's flag says are, and those of any struct the program's
+  own runtime made, which the tensor, its copies and its array may hold: a
+  legacy one is known by its deleter (#1078). A `TensorView`, which is only
+  read, shares them. Another library's legacy struct is written through, and
+  so is one from a shared library with a Sable runtime of its own, whose
+  deleter is at another address: between two of those, the versioned struct.
+  A struct is taken once. Of the CPU and
   DLPackElement's types (integers, floats, BF16); unsupported, a trap, where
   pointers are 32 bits (WASI).
 - `Array2D<T>` and `Array3D<T>` are rectangular arrays of any element, for

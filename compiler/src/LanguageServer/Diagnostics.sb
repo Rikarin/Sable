@@ -52,41 +52,21 @@ extension LanguageServer {
     /// are begun at once, each on a thread of its own.
     fn diagnose() {
         let snapshot = workspace.current
-        var documents: LspDocument[>..] = []
-        for (_, document) in snapshot.documents {
-            if document.isOpen || diagnoseClosed {
-                documents.append(document)
-            }
-        }
-
-        documents.sort(by: { a, b in
-            if a.isOpen != b.isOpen {
-                return a.isOpen
-            }
-
-            let order = compareText(snapshot.keyOf(a), snapshot.keyOf(b))
-            if order != 0 {
-                return order < 0
-            }
-
-            return compareText(a.uri, b.uri) < 0
-        })
+        let documents = documentsInTurn(snapshot)
 
         // Every package the round reaches is built meanwhile, as many at
         // once as the cache builds (the C# awaits them in turn, each built
         // on the thread pool as fast as the C# builds).
-        var keys: String[>..] = []
-        for document in documents {
-            let key = snapshot.keyOf(document)
-            if !keys.contains(key) {
-                keys.append(key)
+        var keys = Set<String>()
+        for (_, key) in documents {
+            if keys.insert(key) {
                 _ = try? readyAnalysis(snapshot, key)
             }
         }
 
         var diagnosed: (document: LspDocument, analysis: Analysis)[>..] = []
         var changedAny = false
-        for document in documents {
+        for (document, key) in documents {
             if interrupted {
                 return
             }
@@ -95,7 +75,7 @@ extension LanguageServer {
             // of it changes: the ended build logged the panic.
             var ready: Analysis? = none
             do {
-                ready = try readyAnalysis(snapshot, snapshot.keyOf(document))
+                ready = try readyAnalysis(snapshot, key)
             } catch {
                 continue
             }
@@ -167,6 +147,34 @@ extension LanguageServer {
         // The library's names, for completion, once the first diagnostics
         // are out of the way (Diagnostics.cs 84).
         _ = libraryReady()
+    }
+
+    /// The documents a round reports, in its order, each with its package:
+    /// worked out once for a snapshot, as every request that comes ends the
+    /// round, and the next starts over.
+    fn documentsInTurn(_ snapshot: LspSnapshot) -> (document: LspDocument, key: String)[>..] {
+        if let known = turns, known.generation == snapshot.generation, known.closed == diagnoseClosed {
+            return known.documents
+        }
+
+        var documents: (document: LspDocument, key: String)[>..] = []
+        for (_, document) in snapshot.documents {
+            if document.isOpen || diagnoseClosed {
+                documents.append((document: document, key: snapshot.keyOf(document)))
+            }
+        }
+
+        documents.sort(by: { a, b in
+            if a.document.isOpen != b.document.isOpen {
+                return a.document.isOpen
+            }
+
+            let order = compareText(a.key, b.key)
+            return order != 0 ? order < 0 : compareText(a.document.uri, b.document.uri) < 0
+        })
+
+        turns = (generation: snapshot.generation, closed: diagnoseClosed, documents: documents)
+        return documents
     }
 
     /// Everything wrong with a document: its type errors, then — once it

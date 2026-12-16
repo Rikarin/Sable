@@ -1,0 +1,221 @@
+module Main
+
+// Where a name leads, answered from an analysis there already is. Building
+// the analysis of a package takes seconds where it is large, and any edit, a
+// comment too, makes the one there is out of date; a click on a name is not
+// to wait for that. So a position in a document as it is now is looked up in
+// the newest analysis, whatever it is of: in the same text, moved; in an
+// edited member, by binding the member as it is against that analysis (as
+// completion does, Completion.sb editContext). What it finds is given where
+// it is now, and only if it is still there under its name. Anything else
+// waits for this snapshot's analysis.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// A position as an analysis has it: the model to ask, and the token there,
+/// of the tree the model is of.
+struct KnownPlace {
+    let analysis: Analysis
+    let model: SemanticModel
+    let token: SyntaxToken
+    let root: SyntaxNode
+
+    /// Whether the model is of one member, as it is now, against an older
+    /// compilation.
+    let speculative: Bool
+}
+
+extension LanguageServer {
+    /// A position of a document in the newest analysis that can answer for
+    /// it: its package's; or another's that compiles this very file, as a
+    /// program's has its dependencies'. None where no analysis can yet.
+    fn knownPlace(_ snapshot: LspSnapshot, _ document: LspDocument, _ offset: Int) -> KnownPlace? {
+        guard let token = SemanticModel.findToken(document.file.root, offset) else {
+            return none
+        }
+
+        let key = snapshot.keyOf(document)
+        if let newest = analyses.latestOf(key) {
+            if newest.contains(document.file) {
+                return KnownPlace(analysis: newest, model: newest.model(document.file), token: token, root: document.file.root, speculative: false)
+            }
+
+            if let older = newest.snapshot.find(document.uri), newest.contains(older.file) {
+                return LanguageServer.placeIn(newest, older, document, token)
+            }
+        }
+
+        for (other, analysis) in analyses.latest {
+            if other != key && analysis.contains(document.file) {
+                return KnownPlace(analysis: analysis, model: analysis.model(document.file), token: token, root: document.file.root, speculative: false)
+            }
+        }
+
+        return none
+    }
+
+    /// A token of a document as it is, in an analysis that has an older text
+    /// of it.
+    static fn placeIn(_ analysis: Analysis, _ older: LspDocument, _ document: LspDocument, _ token: SyntaxToken) -> KnownPlace? {
+        let model = analysis.model(older.file)
+        let at = token.span.start
+        if let own = SemanticModel.findMember(document.file.root, at) {
+            guard let original = LanguageServer.counterpart(older.file.root, own) else {
+                return none
+            }
+
+            if original.fullText != own.fullText {
+                return KnownPlace(analysis: analysis, model: model.getSpeculativeModel(original, own), token: token, root: document.file.root, speculative: true)
+            }
+
+            return LanguageServer.placeAt(analysis, model, older, at - own.fullSpan.start + original.fullSpan.start, token)
+        }
+
+        // A type's header, an import, a case: outside what was edited.
+        guard let there = LanguageServer.unmoved(document.text, older.text, at) else {
+            return none
+        }
+
+        return LanguageServer.placeAt(analysis, model, older, there, token)
+    }
+
+    static fn placeAt(_ analysis: Analysis, _ model: SemanticModel, _ older: LspDocument, _ offset: Int, _ token: SyntaxToken) -> KnownPlace? {
+        guard let old = SemanticModel.findToken(older.file.root, offset), old.span.start == offset, old.text == token.text else {
+            return none
+        }
+
+        return KnownPlace(analysis: analysis, model: model, token: old, root: older.file.root, speculative: false)
+    }
+
+    /// Where an offset of one text is in another, if it is before or after
+    /// all that differs between the two.
+    static fn unmoved(_ text: String, _ other: String, _ offset: Int) -> Int? {
+        let a = text.utf8Bytes()
+        let b = other.utf8Bytes()
+        let least = a.count < b.count ? a.count : b.count
+        var before = 0
+        while before < least && a[before] == b[before] {
+            before += 1
+        }
+
+        if offset < before {
+            return offset
+        }
+
+        var after = 0
+        while after < least - before && a[a.count - 1 - after] == b[b.count - 1 - after] {
+            after += 1
+        }
+
+        return offset >= a.count - after ? offset + b.count - a.count : none
+    }
+
+    /// The declaration in another text of the file that a declaration is:
+    /// the one of its kind, name and parameters, in declarations that are as
+    /// its own are, wherever it stands among them; where there are several,
+    /// or its parameters changed, the one at its place (mapMember).
+    static fn counterpart(_ root: SyntaxNode, _ node: SyntaxNode) -> SyntaxNode? {
+        var path: SyntaxNode[>..] = []
+        var at = node
+        while let parent = LanguageServer.syntaxParent(at) {
+            path.append(at)
+            at = parent
+        }
+
+        var found: SyntaxNode[>..] = [root]
+        for step in path.reversed() {
+            let name = LanguageServer.nameOf(step)
+            let parameters = LanguageServer.parametersOf(step)
+            var next: SyntaxNode[>..] = []
+            for parent in found {
+                for child in LanguageServer.childNodes(parent) {
+                    if child.kind == step.kind && LanguageServer.nameOf(child) == name && LanguageServer.parametersOf(child) == parameters {
+                        next.append(child)
+                    }
+                }
+            }
+
+            found = next
+        }
+
+        return found.count == 1 ? found[0] : LanguageServer.mapMember(root, node)
+    }
+
+    /// Where a symbol an analysis has is declared, in the files as they are
+    /// now; none where its declaration cannot be told to be there still.
+    fn locationNow(_ snapshot: LspSnapshot, _ document: LspDocument, _ analysis: Analysis, _ symbol: Symbol) -> JsonValue? {
+        guard let declaration = symbol.declarations.first else {
+            return none
+        }
+
+        let name = Symbol.nameTokenOf(symbol, declaration)
+        let span = name?.span ?? declaration.span
+        if declaration.root == document.file.root {
+            return LanguageServer.location(document, span)
+        }
+
+        guard let tree = analysis.treeOf(declaration) else {
+            return none
+        }
+
+        var current = snapshot.documents[LspWorkspace.fullPath(tree.path)]
+        if let owner = analysis.documentOf(declaration) {
+            guard let now = snapshot.find(owner.uri) else {
+                return none
+            }
+
+            current = now
+        }
+
+        // A file of the library's, or of a dependency's the workspace has not.
+        guard let now = current else {
+            return locationOf(analysis, symbol)
+        }
+
+        if now.file === tree || now.text == tree.parsed.text {
+            return LanguageServer.location(now, span)
+        }
+
+        guard let wanted = name, let moved = LanguageServer.spanNow(symbol, declaration, wanted, now.file.root) else {
+            return none
+        }
+
+        return LanguageServer.location(now, moved)
+    }
+
+    static fn location(_ document: LspDocument, _ span: TextSpan) -> JsonValue {
+        return object([member("uri", text(document.uri)), member("range", Lsp.range(document.lines.rangeOf(span)))])
+    }
+
+    /// Where a declaration's name is in a later text of its file.
+    static fn spanNow(_ symbol: Symbol, _ declaration: SyntaxNode, _ name: SyntaxToken, _ root: SyntaxNode) -> TextSpan? {
+        // A parameter or a local: in the member it is in, if that is the
+        // same up to it.
+        if let own = SemanticModel.findMember(declaration.root, name.span.start), own != declaration {
+            guard let later = LanguageServer.counterpart(root, own) else {
+                return none
+            }
+
+            let start = name.span.start - own.fullSpan.start
+            let end = start + name.span.length
+            let was = own.fullText
+            let now = later.fullText
+            if now.utf8Count < end || TextSpan(start: 0, length: end).of(was) != TextSpan(start: 0, length: end).of(now) {
+                return none
+            }
+
+            return TextSpan(start: later.fullSpan.start + start, length: name.span.length)
+        }
+
+        guard let later = LanguageServer.counterpart(root, declaration) else {
+            return none
+        }
+
+        return Symbol.nameTokenOf(symbol, later)?.span
+    }
+}

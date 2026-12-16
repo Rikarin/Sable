@@ -101,16 +101,18 @@ static inline void lock_wake_timed(void *mutex) {
 // The pause between is short on ARM ('yield'): a thread that waits out the
 // holder awake there only passes the lock to and fro, where asleep it leaves
 // the holder to take it again and again. On x86, where a sleep and its wake
-// cost more, the pause is twice as long each time instead, up to a
-// microsecond or so: long enough for the holder to take the lock many times
-// over with no one else at its cache line. Once it is that long, the thread
-// lets any other run between two pauses: with more threads than cores that
-// may be the holder (#931). And the lock is looked at before it is tried
-// (mutex_looks_free), as a try that fails takes the line from the holder too.
+// cost more, the pause is twice as long each time instead, up to some
+// microseconds: long enough for the holder to take the lock many times over
+// with no one else at its cache line. With an eighth of that, eight threads
+// at one lock took half as much of the processor's time again (#871). From
+// LOCK_YIELDS_FROM pauses on, the thread lets any other run between two: with
+// more threads than cores that may be the holder (#931). And the lock is
+// looked at before it is tried (mutex_looks_free), as a try that fails takes
+// the line from the holder too.
 #if defined(__aarch64__)
-enum { LOCK_SPINS = 40, LOCK_FIRST_PAUSES = 8, LOCK_MOST_PAUSES = 8, LOCK_YIELDS = false };
+enum { LOCK_SPINS = 40, LOCK_FIRST_PAUSES = 8, LOCK_MOST_PAUSES = 8, LOCK_YIELDS_FROM = 9 };
 #else
-enum { LOCK_SPINS = 24, LOCK_FIRST_PAUSES = 1, LOCK_MOST_PAUSES = 32, LOCK_YIELDS = true };
+enum { LOCK_SPINS = 14, LOCK_FIRST_PAUSES = 1, LOCK_MOST_PAUSES = 256, LOCK_YIELDS_FROM = 16 };
 #endif
 
 static inline void lock_pause(void) {
@@ -129,10 +131,12 @@ static __attribute__((noinline)) void lock_acquire_held(void *mutex) {
             lock_pause();
         }
 
+        if (pauses >= LOCK_YIELDS_FROM) {
+            thread_yield();
+        }
+
         if (pauses < LOCK_MOST_PAUSES) {
             pauses *= 2;
-        } else if (LOCK_YIELDS) {
-            thread_yield();
         }
 
         if (mutex_looks_free(mutex) && mutex_try_lock(mutex)) {

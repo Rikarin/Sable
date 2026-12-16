@@ -7,8 +7,7 @@ module Compiler.CodeGen
 //
 // The C#'s local functions in Inline (Pointee, RootOf, BytesOf) are
 // methods here, named for it ('inlinePointee', 'inlineRoot',
-// 'inlineBytesOf'). C#'s BigInteger is Sable.Math's BigInt; a double's
-// 'X16' is its IEEE bits as 16 upper-case hexadecimal digits. The C#'s
+// 'inlineBytesOf'). C#'s BigInteger is Sable.Math's BigInt. The C#'s
 // LastIndexOf and int.Parse of a builtin's name are 'numericLastIndex' and
 // 'numericParse', as the interpreter's are not visible from here.
 
@@ -16,6 +15,46 @@ import Compiler.SIL
 import Sable.Collections
 import Sable.Math
 import Sable.Text
+
+/// The LLVM types the numeric builtins ask for often, each made once.
+struct NumericTypes {
+    /// Holds every value of every integer type, a U128's as an I128's.
+    @immortal
+    static let i129: LlvmType = .integer(129)
+
+    @immortal
+    static let checked8: LlvmType = .structure([.i8, .i1])
+
+    @immortal
+    static let checked16: LlvmType = .structure([.i16, .i1])
+
+    @immortal
+    static let checked32: LlvmType = .structure([.i32, .i1])
+
+    @immortal
+    static let checked64: LlvmType = .structure([.i64, .i1])
+
+    @immortal
+    static let checked128: LlvmType = .structure([.i128, .i1])
+
+    /// A string's header and the runtime's SABLE_FRAME_TEXT bytes.
+    @immortal
+    static let frameText: LlvmType = .structure([RuntimeRecord.stringHeader, .array(32, .i8)])
+
+    /// An inline array's count, and where its first element is.
+    @immortal
+    static let inlineHead: LlvmType = .structure([.i64, .pointer])
+
+    /// What a checked operation on integers of so many bits gives: the
+    /// result, and whether it overflowed.
+    static fn checked(_ bits: Int) -> LlvmType => match bits {
+        case 8  => NumericTypes.checked8
+        case 16 => NumericTypes.checked16
+        case 32 => NumericTypes.checked32
+        case 64 => NumericTypes.checked64
+        default => NumericTypes.checked128
+    }
+}
 
 extension FunctionEmitter {
     /// A block's header, length and capacity: where its bytes start.
@@ -28,14 +67,25 @@ extension FunctionEmitter {
     static fn inlineRoot(_ slot: SilValue) -> StructType => (slot.type as! AddressType).pointee as! StructType
 
     /// Where an element or a value to copy is: a view as it is, a block's bytes.
-    fn inlineBytesOf(_ value: SilValue, _ name: String) -> String {
-        if value.type is InlinePointerType {
-            return name
-        }
+    fn inlineBytesOf(_ value: SilValue) -> LlvmValue {
+        let given = self.value(value)
+        return value.type is InlinePointerType ? given : inlineBytes(given)
+    }
 
-        let bytes = fresh()
-        line("\(bytes) = getelementptr inbounds i8, ptr \(name), i64 \(FunctionEmitter.inlineBytesOffset)")
-        return bytes
+    /// A block's bytes, past its header.
+    fn inlineBytes(_ block: LlvmValue) -> LlvmValue => builder.advance(block, by: builder.integer(.i64, FunctionEmitter.inlineBytesOffset), .i8)
+
+    /// The bytes an empty value has past a block's header, made zero.
+    fn clearInline(_ block: LlvmValue, _ size: Int) {
+        if size > 0 {
+            let bytes = inlineBytes(block)
+            builder.call(
+                "llvm.memset.p0.i64",
+                .void,
+                [bytes, builder.integer(.i8, 0), builder.integer(.i64, size), builder.boolean(false)],
+                attributes: LlvmAttributes(parameters: [[.Aligned(16)]])
+            )
+        }
     }
 
     /// Where a character last is in a name, or -1: the C#'s LastIndexOf.
@@ -65,17 +115,18 @@ extension FunctionEmitter {
 
     /// The inline-layout builtins: views are byte pointers; fixed fields
     /// are reached by offset, the rest by the runtime's walk.
-    fn inline(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
-        let bytesOffset = FunctionEmitter.inlineBytesOffset
+    fn inline(_ builtin: BuiltinInst) {
+        let builder = self.builder
         let name = builtin.name
+        let given = builtin.operands.map { self.value($0) }
         if name.hasPrefix("inline_field.") {
             let owner = FunctionEmitter.inlinePointee(builtin.operands[0]) as! StructType
             let layout = InlineLayout.of(owner)
             let slot = layout.slotOf(FunctionEmitter.numericParse(name.slice(from: "inline_field.".count, to: name.count)))
             if layout.slots[slot].isFixed {
-                line("\(result()) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(layout.slots[slot].offset)")
+                define(builtin, builder.advance(given[0], by: builder.integer(.i64, layout.slots[slot].offset), .i8))
             } else {
-                line("\(result()) = call ptr \(emitter.fieldFunction(owner, slot))(ptr \(operands[0]))")
+                define(builtin, builder.call(pointer(emitter.fieldFunction(owner, slot)), .pointer, [given[0]]))
             }
 
             return
@@ -83,15 +134,13 @@ extension FunctionEmitter {
 
         // The only reference all its life (SoleBlockSlots): its bytes, its header unread.
         if name == "inline_unique" && soleBlockSlots.contains(builtin.operands[0]) {
-            let block = fresh()
-            line("\(block) = load ptr, ptr \(operands[0])")
-            line("\(result()) = getelementptr inbounds i8, ptr \(block), i64 \(bytesOffset)")
+            define(builtin, inlineBytes(builder.load(.pointer, given[0])))
             return
         }
 
         match name {
             case "inline_new" => {
-                line("\(result()) = call ptr @sable_inline_new(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)))")
+                define(builtin, builder.call("sable_inline_new", .pointer, [inlineLayout(builtin.type)]))
                 return
             }
 
@@ -101,20 +150,16 @@ extension FunctionEmitter {
             // than the count, and an array of bytes is aligned to 1.
             case "inline_new_stack" => {
                 let room = FunctionEmitter.frameBlockRoom
+                let bytesOffset = FunctionEmitter.inlineBytesOffset
                 let layout = InlineLayout.of(builtin.type as! StructType)
 
                 // One nothing reads the header of (StackHeaders.findBlocks):
                 // its empty value's bytes alone written, where a block's
                 // are, and room for no more, as it never grows.
                 if bareBlocks.blocks.contains(builtin) {
-                    let frame = scratch("[\(bytesOffset + layout.emptySize) x i8]", align: 16)
-                    if layout.emptySize > 0 {
-                        let bytes = fresh()
-                        line("\(bytes) = getelementptr inbounds i8, ptr \(frame), i64 \(bytesOffset)")
-                        line("call void @llvm.memset.p0.i64(ptr align 16 \(bytes), i8 0, i64 \(layout.emptySize), i1 false)")
-                    }
-
-                    names[builtin] = frame
+                    let frame = scratch(.array(bytesOffset + layout.emptySize, .i8), align: 16)
+                    clearInline(frame, layout.emptySize)
+                    define(builtin, frame)
                     return
                 }
 
@@ -124,226 +169,174 @@ extension FunctionEmitter {
                 // whose empty value does not fit starts on the heap.
                 if soleBlocks.contains(builtin) {
                     if layout.emptySize > room {
-                        line("\(result()) = call ptr @sable_inline_new(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)))")
+                        define(builtin, builder.call("sable_inline_new", .pointer, [inlineLayout(builtin.type)]))
                         return
                     }
 
-                    let frame = scratch("[\(bytesOffset + room) x i8]", align: 16)
-                    let strong = fresh()
-                    let flags = fresh()
-                    let length = fresh()
-                    let capacity = fresh()
-                    line("store ptr @sable_frame_block_metadata, ptr \(frame), align 16")
+                    let frame = scratch(.array(bytesOffset + room, .i8), align: 16)
+                    builder.store(builder.named("sable_frame_block_metadata"), frame, align: 16)
                     // The header's words, where the target's pointer size puts
                     // them; the length and the capacity are at 16 and 24 on
                     // every target, an Int64 being aligned to 8.
-                    line("\(strong) = getelementptr inbounds %SableObjectHeader, ptr \(frame), i32 0, i32 1")
-                    line("store i32 1, ptr \(strong), align 4")
-                    line("\(flags) = getelementptr inbounds %SableObjectHeader, ptr \(frame), i32 0, i32 2")
-                    line("store i32 8, ptr \(flags), align 4") // SABLE_STACK
-                    line("\(length) = getelementptr inbounds i8, ptr \(frame), i64 16")
-                    line("store i64 \(layout.emptySize), ptr \(length), align 16")
-                    line("\(capacity) = getelementptr inbounds i8, ptr \(frame), i64 24")
-                    line("store i64 \(room), ptr \(capacity), align 8")
-                    if layout.emptySize > 0 {
-                        let bytes = fresh()
-                        line("\(bytes) = getelementptr inbounds i8, ptr \(frame), i64 \(bytesOffset)")
-                        line("call void @llvm.memset.p0.i64(ptr align 16 \(bytes), i8 0, i64 \(layout.emptySize), i1 false)")
-                    }
-
-                    names[builtin] = frame
+                    builder.store(builder.integer(.i32, 1), builder.partAddress(frame, RuntimeRecord.objectHeader, [1]), align: 4)
+                    builder.store(builder.integer(.i32, 8), builder.partAddress(frame, RuntimeRecord.objectHeader, [2]), align: 4) // SABLE_STACK
+                    builder.store(builder.integer(.i64, layout.emptySize), builder.advance(frame, by: builder.integer(.i64, 16), .i8), align: 16)
+                    builder.store(builder.integer(.i64, room), builder.advance(frame, by: builder.integer(.i64, 24), .i8), align: 8)
+                    clearInline(frame, layout.emptySize)
+                    define(builtin, frame)
                     return
                 }
 
-                let memory = scratch("[\(bytesOffset + room) x i8]", align: 16)
-                line("\(result()) = call ptr @sable_inline_new_stack(ptr \(memory), ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)), i64 \(room))")
+                let memory = scratch(.array(bytesOffset + room, .i8), align: 16)
+                define(builtin, builder.call("sable_inline_new_stack", .pointer, [memory, inlineLayout(builtin.type), builder.integer(.i64, room)]))
                 return
             }
 
             case "inline_base" => {
-                line("\(result()) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(bytesOffset)")
+                define(builtin, inlineBytes(given[0]))
                 return
             }
 
             // Already the only reference, and not immortal: its bytes, with no call.
             case "inline_unique" => {
-                let block = fresh()
-                let strongField = fresh()
-                let strong = fresh()
-                let flagsField = fresh()
-                let flags = fresh()
-                let immortal = fresh()
-                let isImmortal = fresh()
-                let sole = fresh()
-                let fast = fresh()
-                let start = newLabel("sole")
-                let slow = newLabel("copy")
-                let done = newLabel("unique")
-                line("\(block) = load ptr, ptr \(operands[0])")
-                line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(block), i32 0, i32 1")
-                line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
-                line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(block), i32 0, i32 2")
-                line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
-                line("\(immortal) = and i32 \(flags), 1")
-                line("\(isImmortal) = icmp ne i32 \(immortal), 0")
-                line("\(sole) = icmp eq i32 \(strong), 1")
-                let ok = fresh()
-                let notImmortal = fresh()
-                line("\(notImmortal) = xor i1 \(isImmortal), true")
-                line("\(ok) = and i1 \(sole), \(notImmortal)")
-                line("br i1 \(ok), label %\(start), label %\(slow)")
-                continueAt(start)
-                line("\(fast) = getelementptr inbounds i8, ptr \(block), i64 \(bytesOffset)")
-                line("br label %\(done)")
-                continueAt(slow)
-                let called = fresh()
-                line("\(called) = call ptr @sable_inline_unique(ptr \(operands[0]))")
-                line("br label %\(done)")
-                continueAt(done)
-                line("\(result()) = phi ptr [ \(fast), %\(start) ], [ \(called), %\(slow) ]")
+                let start = builder.block("sole")
+                let slow = builder.block("copy")
+                let done = builder.block("unique")
+                let zero = builder.integer(.i32, 0)
+                let one = builder.integer(.i32, 1)
+                let block = builder.load(.pointer, given[0])
+                let strong = builder.load(.i32, builder.partAddress(block, RuntimeRecord.objectHeader, [1]), align: 4, ordering: .Acquire)
+                let flags = builder.load(.i32, builder.partAddress(block, RuntimeRecord.objectHeader, [2]), align: 4, ordering: .Monotonic)
+                let isImmortal = builder.compare(.NotEqual, builder.binary(.And, flags, one), zero)
+                let sole = builder.compare(.Equal, strong, one)
+                let fastName = builder.name()
+                let okName = builder.name()
+                let notImmortal = builder.binary(.Xor, isImmortal, builder.boolean(true))
+                builder.branch(if: builder.binary(.And, sole, notImmortal, as: okName), start, slow)
+                builder.start(start)
+                let fast = builder.advance(block, by: builder.integer(.i64, FunctionEmitter.inlineBytesOffset), .i8, as: fastName)
+                builder.branch(done)
+                builder.start(slow)
+                let called = builder.call("sable_inline_unique", .pointer, [given[0]])
+                builder.branch(done)
+                builder.start(done)
+                define(builtin, builder.phi(.pointer, [(value: fast, from: start), (value: called, from: slow)]))
                 return
             }
 
             case "inline_copy" => {
-                line("\(result()) = call ptr @sable_inline_copy(ptr \(emitter.inlineLayoutGlobal(builtin.type as! StructType)), ptr \(operands[0]))")
+                define(builtin, builder.call("sable_inline_copy", .pointer, [inlineLayout(builtin.type), given[0]]))
                 return
             }
 
             case "inline_load" => {
-                let type = builtin.type
-                if type == .bool {
-                    let b = fresh()
-                    line("\(b) = load i8, ptr \(operands[0]), align 1")
-                    line("\(result()) = trunc i8 \(b) to i1")
+                if builtin.type == .bool {
+                    define(builtin, builder.convert(.Truncate, builder.load(.i8, given[0], align: 1), to: .i1))
                 } else {
-                    line("\(result()) = load \(LlvmEmitter.type(type)), ptr \(operands[0]), align 1")
+                    define(builtin, builder.load(LlvmEmitter.llvmType(builtin.type), given[0], align: 1))
                 }
 
                 return
             }
 
             case "inline_store" => {
-                let type = builtin.operands[1].type
-                if type == .bool {
-                    let b = fresh()
-                    line("\(b) = zext i1 \(operands[1]) to i8")
-                    line("store i8 \(b), ptr \(operands[0]), align 1")
-                } else {
-                    line("store \(LlvmEmitter.type(type)) \(operands[1]), ptr \(operands[0]), align 1")
-                }
-
+                builder.store(inlineScalar(builtin.operands[1]), given[0], align: 1)
                 return
             }
 
             case "inline_count", "inline_first" => {
-                let head = fresh()
-                line("\(head) = call { i64, ptr } \(emitter.inlineHead(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType))(ptr \(operands[0]))")
-                line("\(result()) = extractvalue { i64, ptr } \(head), \(name == "inline_count" ? 0 : 1)")
+                let head = builder.call(pointer(emitter.inlineHead(inlineArray(builtin.operands[0]))), NumericTypes.inlineHead, [given[0]])
+                define(builtin, builder.part(head, [name == "inline_count" ? 0 : 1]))
                 return
             }
 
             case "inline_next" => {
-                names[builtin] = emitter.inlineNext(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType, operands[1], { self.fresh() }, { text in self.line(text) })
+                define(builtin, inlineNext(inlineArray(builtin.operands[0]), given[1]))
                 return
             }
 
             case "inline_at" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_inline_at(ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType)), ptr \(operands[0]), i64 \(operands[1]))")
+                define(builtin, builder.call("sable_inline_at", .pointer, [inlineArrayLayout(builtin.operands[0]), given[0], given[1]]))
                 return
             }
 
             case "inline_append" => {
-                let array = FunctionEmitter.inlinePointee(builtin.operands[1]) as! InlineArrayType
+                let array = inlineArray(builtin.operands[1])
                 let element = builtin.operands[2]
-                var pointer = ""
-                var size = 0
+                var place: LlvmValue
+                var size: LlvmValue
                 if let scalar = InlineLayout.scalar(element.type) {
                     // A scalar is stored as its bytes: through memory.
-                    pointer = scratch(element.type == .bool ? "i8" : LlvmEmitter.type(element.type))
-                    if element.type == .bool {
-                        let b = fresh()
-                        line("\(b) = zext i1 \(operands[2]) to i8")
-                        line("store i8 \(b), ptr \(pointer), align 1")
-                    } else {
-                        line("store \(LlvmEmitter.type(element.type)) \(operands[2]), ptr \(pointer), align 1")
-                    }
-
-                    size = scalar.width
+                    place = scratch(element.type == .bool ? .i8 : LlvmEmitter.llvmType(element.type))
+                    builder.store(inlineScalar(element), place, align: 1)
+                    size = builder.integer(.i64, scalar.width)
                 } else {
-                    pointer = inlineBytesOf(element, operands[2])
-                    size = -1
+                    // The element's size, found by the walker made for its layout.
+                    place = inlineBytesOf(element)
+                    let after = builder.call(pointer(emitter.skipFunction(array.element as! StructType)), .pointer, [place])
+                    let start = builder.convert(.PointerToInteger, place, to: .i64)
+                    let end = builder.convert(.PointerToInteger, after, to: .i64)
+                    size = builder.binary(.Subtract, end, start)
                 }
 
-                // The element's size, and where the array ends, found by the walkers made for these layouts.
-                if size < 0 {
-                    let after = fresh()
-                    let start = fresh()
-                    let end = fresh()
-                    line("\(after) = call ptr \(emitter.skipFunction(array.element as! StructType))(ptr \(pointer))")
-                    line("\(start) = ptrtoint ptr \(pointer) to i64")
-                    line("\(end) = ptrtoint ptr \(after) to i64")
-                    let measured = fresh()
-                    line("\(measured) = sub i64 \(end), \(start)")
-                    let arrayEnd = fresh()
-                    line("\(arrayEnd) = call ptr \(emitter.arraySkipFunction(array))(ptr \(operands[1]))")
-                    siteForRuntime()
-                    line("call void @sable_inline_append_at(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(array)), ptr \(operands[1]), ptr \(arrayEnd), ptr \(pointer), i64 \(measured))")
-                } else {
-                    let arrayEnd = fresh()
-                    line("\(arrayEnd) = call ptr \(emitter.arraySkipFunction(array))(ptr \(operands[1]))")
-                    siteForRuntime()
-                    line("call void @sable_inline_append_at(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(array)), ptr \(operands[1]), ptr \(arrayEnd), ptr \(pointer), i64 \(size))")
-                }
-
+                // And where the array ends, by the array's.
+                let arrayEnd = builder.call(pointer(emitter.arraySkipFunction(array)), .pointer, [given[1]])
+                siteForRuntime()
+                let root = inlineLayout(FunctionEmitter.inlineRoot(builtin.operands[0]))
+                builder.call("sable_inline_append_at", .void, [given[0], root, inlineArrayLayout(builtin.operands[1]), given[1], arrayEnd, place, size])
                 return
             }
 
             case "inline_assign_string" => {
                 siteForRuntime()
-                line("call void @sable_inline_assign_string(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[1]) as! InlineArrayType)), ptr \(operands[1]), ptr \(operands[2]))")
+                let root = inlineLayout(FunctionEmitter.inlineRoot(builtin.operands[0]))
+                builder.call("sable_inline_assign_string", .void, [given[0], root, inlineArrayLayout(builtin.operands[1]), given[1], given[2]])
                 return
             }
 
             case "inline_assign" => {
                 siteForRuntime()
-                line("call void @sable_inline_assign(ptr \(operands[0]), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlineRoot(builtin.operands[0]))), ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlinePointee(builtin.operands[1]) as! StructType)), ptr \(operands[1]), ptr \(inlineBytesOf(builtin.operands[2], operands[2])))")
+                let root = inlineLayout(FunctionEmitter.inlineRoot(builtin.operands[0]))
+                let assigned = inlineLayout(FunctionEmitter.inlinePointee(builtin.operands[1]))
+                builder.call("sable_inline_assign", .void, [given[0], root, assigned, given[1], inlineBytesOf(builtin.operands[2])])
                 return
             }
 
             case "inline_ref_get" => {
-                line("\(result()) = call ptr @sable_inline_ref_get(ptr \(operands[0]), i32 \((FunctionEmitter.inlinePointee(builtin.operands[0]) as! RelativeReferenceType).width))")
+                define(builtin, builder.call("sable_inline_ref_get", .pointer, [given[0], builder.integer(.i32, FunctionEmitter.inlineReferenceWidth(builtin.operands[0]))]))
                 return
             }
 
             case "inline_is_null" => {
-                line("\(result()) = icmp eq ptr \(operands[0]), null")
+                define(builtin, builder.compare(.Equal, given[0], builder.null()))
                 return
             }
 
             case "inline_ref_set" => {
                 siteForRuntime()
-                line("call void @sable_inline_ref_set(ptr \(operands[0]), ptr \(operands[1]), i32 \((FunctionEmitter.inlinePointee(builtin.operands[1]) as! RelativeReferenceType).width), ptr \(operands[2]))")
+                builder.call("sable_inline_ref_set", .void, [given[0], given[1], builder.integer(.i32, FunctionEmitter.inlineReferenceWidth(builtin.operands[1])), given[2]])
                 return
             }
 
             case "inline_ref_clear" => {
-                line("store i\((FunctionEmitter.inlinePointee(builtin.operands[0]) as! RelativeReferenceType).width * 8) 0, ptr \(operands[0]), align 1")
+                builder.store(builder.integer(.integer(FunctionEmitter.inlineReferenceWidth(builtin.operands[0]) * 8), 0), given[0], align: 1)
                 return
             }
 
             case "inline_to_string" => {
-                line("\(result()) = call ptr @sable_inline_to_string(ptr \(emitter.inlineArrayGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! InlineArrayType)), ptr \(operands[0]))")
+                define(builtin, builder.call("sable_inline_to_string", .pointer, [inlineArrayLayout(builtin.operands[0]), given[0]]))
                 return
             }
 
             case "inline_bytes" => {
-                line("\(result()) = call ptr @sable_inline_bytes(ptr \(emitter.inlineLayoutGlobal(FunctionEmitter.inlinePointee(builtin.operands[0]) as! StructType)), ptr \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
+                let viewed = inlineLayout(FunctionEmitter.inlinePointee(builtin.operands[0]))
+                define(builtin, builder.call("sable_inline_bytes", .pointer, [viewed, given[0], pointer(emitter.arrayMetadata(ArrayType(.u8)))]))
                 return
             }
 
             case "inline_from" => {
-                line("\(result()) = call ptr @sable_inline_from(ptr \(operands[0]))")
+                define(builtin, builder.call("sable_inline_from", .pointer, [given[0]]))
                 return
             }
 
@@ -353,10 +346,19 @@ extension FunctionEmitter {
         fatalError("no LLVM lowering for builtin \"\(name)\"")
     }
 
-    /// 'result = fcmp predicate t a, b'.
-    fn floatCompare(_ result: String, _ predicate: String, _ t: String, _ a: String, _ b: String) {
-        line("\(result) = fcmp \(predicate) \(t) \(a), \(b)")
-    }
+    /// The runtime's description of an inline struct's layout.
+    fn inlineLayout(_ type: SilType) -> LlvmValue => pointer(emitter.inlineLayoutGlobal(type as! StructType))
+
+    /// And of the inline array's a view is of.
+    fn inlineArrayLayout(_ view: SilValue) -> LlvmValue => pointer(emitter.inlineArrayGlobal(inlineArray(view)))
+
+    fn inlineArray(_ view: SilValue) -> InlineArrayType => FunctionEmitter.inlinePointee(view) as! InlineArrayType
+
+    /// The bytes of the offset a relative reference is.
+    static fn inlineReferenceWidth(_ view: SilValue) -> Int => (FunctionEmitter.inlinePointee(view) as! RelativeReferenceType).width
+
+    /// A number as inline memory holds it: a Bool a byte.
+    fn inlineScalar(_ value: SilValue) -> LlvmValue => value.type == .bool ? builder.convert(.ZeroExtend, self.value(value), to: .i8) : self.value(value)
 
     /// A float's or a double's IEEE 754-2019 minimum or maximum on x86-64,
     /// which has no instruction for it below AVX-512: LLVM 18 tests the
@@ -371,54 +373,41 @@ extension FunctionEmitter {
     /// Where either is a constant once LLVM has inlined and folded
     /// ('llvm.is.constant'), the intrinsic is kept: LLVM sees a constant is
     /// no NaN and no zero, and makes it one instruction, as in a clamp.
-    fn x86Extremum(_ minimum: Bool, _ t: String, _ bitsType: String, _ floatBits: Int, _ a: String, _ b: String, _ result: String) {
-        let isConstant = intrinsic("llvm.is.constant.f\(floatBits)", "i1", [t])
-        let aConstant = fresh()
-        let bConstant = fresh()
-        let constant = fresh()
-        let known = fresh()
-        line("\(aConstant) = call i1 \(isConstant)(\(t) \(a))")
-        line("\(bConstant) = call i1 \(isConstant)(\(t) \(b))")
-        line("\(constant) = or i1 \(aConstant), \(bConstant)")
-        line("\(known) = call \(t) @llvm.\(minimum ? "minimum" : "maximum").f\(floatBits)(\(t) \(a), \(t) \(b))")
-        let compare = minimum ? "olt" : "ogt"
-        let ab = fresh()
-        let ba = fresh()
-        let first = fresh()
-        let second = fresh()
-        let firstBits = fresh()
-        let secondBits = fresh()
-        let either = fresh()
-        floatCompare(ab, compare, t, a, b)
-        line("\(first) = select i1 \(ab), \(t) \(a), \(t) \(b)")
-        floatCompare(ba, compare, t, b, a)
-        line("\(second) = select i1 \(ba), \(t) \(b), \(t) \(a)")
-        line("\(firstBits) = bitcast \(t) \(first) to \(bitsType)")
-        line("\(secondBits) = bitcast \(t) \(second) to \(bitsType)")
-        line("\(either) = or \(bitsType) \(firstBits), \(secondBits)")
-        var bits = either
+    fn x86Extremum(_ minimum: Bool, _ type: LlvmType, _ floatBits: Int, _ a: LlvmValue, _ b: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        let bitsType = LlvmType.integer(floatBits)
+        let isConstant = "llvm.is.constant.f\(floatBits)"
+        let aConstant = builder.callIntrinsic(isConstant, .i1, [a])
+        let bConstant = builder.callIntrinsic(isConstant, .i1, [b])
+        let constant = builder.binary(.Or, aConstant, bConstant)
+        let known = builder.call("llvm.\(minimum ? "minimum" : "maximum").f\(floatBits)", type, [a, b])
+        let nearer: LlvmFloatComparison = minimum ? .Less : .Greater
+        let ab = builder.compareFloats(nearer, a, b)
+        let baName = builder.name()
+        let first = builder.select(ab, a, b)
+        let ba = builder.compareFloats(nearer, b, a, as: baName)
+        let second = builder.select(ba, b, a)
+        let firstBits = builder.convert(.Bits, first, to: bitsType)
+        let secondBits = builder.convert(.Bits, second, to: bitsType)
+        var bits = builder.binary(.Or, firstBits, secondBits)
         if !minimum {
-            let both = fresh()
-            let sign = fresh()
-            bits = fresh()
-            let magnitude = floatBits == 32 ? "2147483647" : "9223372036854775807"
-            line("\(both) = and \(bitsType) \(firstBits), \(secondBits)")
-            line("\(sign) = or \(bitsType) \(both), \(magnitude)")
-            line("\(bits) = and \(bitsType) \(either), \(sign)")
+            let both = builder.binary(.And, firstBits, secondBits)
+            let sign = builder.binary(.Or, both, builder.integer(bitsType, floatBits == 32 ? 2147483647 : .max))
+            bits = builder.binary(.And, bits, sign)
         }
 
-        let expanded = fresh()
-        line("\(expanded) = bitcast \(bitsType) \(bits) to \(t)")
-        line("\(result) = select i1 \(constant), \(t) \(known), \(t) \(expanded)")
+        let expanded = builder.convert(.Bits, bits, to: type)
+        return builder.select(constant, known, expanded, as: name)
     }
 
     /// The numeric protocols' builtins (SilBuiltins.IsNumericIntrinsic), at
     /// every width: each an LLVM intrinsic or a few instructions. Also a
     /// number converted to its own type, which is itself.
-    fn numericIntrinsic(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+    fn numericIntrinsic(_ builtin: BuiltinInst) -> Bool {
         let name = builtin.name
         if (name.hasPrefix("wrap_") || name.hasPrefix("convert_")) && builtin.operands[0].type == builtin.type {
-            names[builtin] = operands[0]
+            define(builtin, value(builtin.operands[0]))
             return true
         }
 
@@ -430,297 +419,230 @@ extension FunctionEmitter {
         let op = name.slice(from: 0, to: separator)
         let typeName = name.slice(from: separator + 1, to: name.count)
         let type = SilType.numbers.first(where: { $0.description == typeName })!
-        let t = LlvmEmitter.type(type)
-
         if type == .bf16 || type == .f16 && LlvmEmitter.halfBits {
             return bitsFloatIntrinsic(op, type, builtin)
         }
 
+        let given = builtin.operands.map { self.value($0) }
+        let t = LlvmEmitter.llvmType(type)
+        var made: LlvmValue? = none
         if let floatBits = SilType.floatBits(type) {
-            let suffix = "f\(floatBits)"
-            let bitsType = "i\(floatBits)"
-            if (op == "minimum" || op == "maximum") && (floatBits == 32 || floatBits == 64) && emitter.target.triple.hasPrefix("x86_64") {
-                x86Extremum(op == "minimum", t, bitsType, floatBits, operands[0], operands[1], result())
-                return true
-            }
+            made = floatIntrinsic(op, t, floatBits, given)
+        } else {
+            made = integerIntrinsic(op, type, t, given, builtin.type)
+        }
 
-            match op {
-                case "sqrt", "floor", "ceil", "trunc", "round" => {
-                    line("\(result()) = call \(t) @llvm.\(op).\(suffix)(\(t) \(operands[0]))")
-                    return true
-                }
-
-                // To nearest, ties to even: 'nearbyint', which rounds by
-                // the current mode, and Sable never changes it from that.
-                // Not 'roundeven': where the machine has no instruction for
-                // it (x86-64 before SSE4.1) it is a call to C's roundeven,
-                // which Microsoft's C runtime does not have; nearbyint it has.
-                case "round_even" => {
-                    line("\(result()) = call \(t) @llvm.nearbyint.\(suffix)(\(t) \(operands[0]))")
-                    return true
-                }
-
-                case "copysign", "minimum", "maximum" => {
-                    line("\(result()) = call \(t) @llvm.\(op).\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]))")
-                    return true
-                }
-
-                case "fma" => {
-                    line("\(result()) = call \(t) @llvm.fma.\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]), \(t) \(operands[2]))")
-                    return true
-                }
-
-                // libm's, for a double or a float; a half's through the
-                // float it widens to exactly, the remainder exact in either.
-                case "remainder" => {
-                    if floatBits == 64 {
-                        line("\(result()) = call double @remainder(double \(operands[0]), double \(operands[1]))")
-                        return true
-                    }
-
-                    var left = operands[0]
-                    var right = operands[1]
-                    if floatBits == 16 {
-                        left = fresh()
-                        right = fresh()
-                        line("\(left) = fpext half \(operands[0]) to float")
-                        line("\(right) = fpext half \(operands[1]) to float")
-                    }
-
-                    let remainder = floatBits == 16 ? fresh() : result()
-                    line("\(remainder) = call float @remainderf(float \(left), float \(right))")
-                    if floatBits == 16 {
-                        line("\(result()) = fptrunc float \(remainder) to half")
-                    }
-
-                    return true
-                }
-
-                // The power is clamped to what moves any float from its
-                // least to beyond its greatest, so that it fits an i32.
-                //
-                // A half's is scaled as the float it widens to exactly,
-                // then narrowed: LLVM 18 expands a half's ldexp, where the
-                // machine has no half arithmetic (AArch64 without FP16),
-                // into a 16-bit shift of the exponent its instruction
-                // selection cannot select, as it does a half's frexp. The
-                // float's range holds any half scaled into the half's, so
-                // the one rounding is the narrowing's, as the half's own.
-                case "scale" => {
-                    let low = fresh()
-                    let clamped = fresh()
-                    let power = fresh()
-                    line("\(low) = call i64 @llvm.smax.i64(i64 \(operands[1]), i64 -100000)")
-                    line("\(clamped) = call i64 @llvm.smin.i64(i64 \(low), i64 100000)")
-                    line("\(power) = trunc i64 \(clamped) to i32")
-                    if floatBits == 16 {
-                        let wide = fresh()
-                        let scaled = fresh()
-                        line("\(wide) = fpext half \(operands[0]) to float")
-                        line("\(scaled) = call float @llvm.ldexp.f32.i32(float \(wide), i32 \(power))")
-                        line("\(result()) = fptrunc float \(scaled) to half")
-                        return true
-                    }
-
-                    line("\(result()) = call \(t) @llvm.ldexp.\(suffix).i32(\(t) \(operands[0]), i32 \(power))")
-                    return true
-                }
-
-                // frexp's significand is in [0.5, 1); its exponent, one
-                // less, is the one for [1, 2). A zero, an infinity or a
-                // NaN has none: Int.min for a zero and Int.max for the
-                // others, as C's 'ilogb' and .NET's 'ILogB' say.
-                //
-                // A half's is the float's it widens to exactly: LLVM 18
-                // expands a half's frexp, where the machine has no half
-                // arithmetic (AArch64 without FP16), into a 16-bit shift
-                // its instruction selection cannot then select.
-                case "exponent" => {
-                    let parts = fresh()
-                    let exponent = fresh()
-                    let less = fresh()
-                    let wide = fresh()
-                    let magnitude = fresh()
-                    let finite = fresh()
-                    let isZero = fresh()
-                    let unlessZero = fresh()
-                    var frexpType = t
-                    var frexpSuffix = suffix
-                    var frexpOperand = operands[0]
-                    if floatBits == 16 {
-                        frexpOperand = fresh()
-                        frexpType = "float"
-                        frexpSuffix = "f32"
-                        line("\(frexpOperand) = fpext half \(operands[0]) to float")
-                    }
-
-                    line("\(parts) = call { \(frexpType), i32 } @llvm.frexp.\(frexpSuffix).i32(\(frexpType) \(frexpOperand))")
-                    line("\(exponent) = extractvalue { \(frexpType), i32 } \(parts), 1")
-                    line("\(less) = sub i32 \(exponent), 1")
-                    line("\(wide) = sext i32 \(less) to i64")
-                    line("\(magnitude) = call \(t) @llvm.fabs.\(suffix)(\(t) \(operands[0]))")
-                    floatCompare(finite, "olt", t, magnitude, FunctionEmitter.floatInfinity)
-                    floatCompare(isZero, "oeq", t, magnitude, FunctionEmitter.floatZero)
-                    line("\(unlessZero) = select i1 \(finite), i64 \(wide), i64 \(Int.max)")
-                    line("\(result()) = select i1 \(isZero), i64 \(Int.min), i64 \(unlessZero)")
-                    return true
-                }
-
-                // The next float up: a NaN or +infinity is itself, a zero
-                // of either sign the least positive float, and otherwise
-                // the bits counted one away from zero for a positive
-                // value, one toward it for a negative.
-                case "next_up" => {
-                    let bits = fresh()
-                    let up = fresh()
-                    let down = fresh()
-                    let positive = fresh()
-                    let stepped = fresh()
-                    let isZero = fresh()
-                    let fromZero = fresh()
-                    let isStuck = fresh()
-                    let value = fresh()
-                    line("\(bits) = bitcast \(t) \(operands[0]) to \(bitsType)")
-                    line("\(up) = add \(bitsType) \(bits), 1")
-                    line("\(down) = sub \(bitsType) \(bits), 1")
-                    floatCompare(positive, "ogt", t, operands[0], FunctionEmitter.floatZero)
-                    line("\(stepped) = select i1 \(positive), \(bitsType) \(up), \(bitsType) \(down)")
-                    floatCompare(isZero, "oeq", t, operands[0], FunctionEmitter.floatZero)
-                    line("\(fromZero) = select i1 \(isZero), \(bitsType) 1, \(bitsType) \(stepped)")
-                    line("\(value) = bitcast \(bitsType) \(fromZero) to \(t)")
-                    floatCompare(isStuck, "ueq", t, operands[0], FunctionEmitter.floatInfinity)
-                    line("\(result()) = select i1 \(isStuck), \(t) \(operands[0]), \(t) \(value)")
-                    return true
-                }
-
-                default => { }
-            }
-
+        guard let result = made else {
             return false
         }
 
+        define(builtin, result)
+        return true
+    }
+
+    fn floatIntrinsic(_ op: String, _ t: LlvmType, _ floatBits: Int, _ given: LlvmValue[>..]) -> LlvmValue? {
+        let builder = self.builder
+        if (op == "minimum" || op == "maximum") && (floatBits == 32 || floatBits == 64) && emitter.target.triple.hasPrefix("x86_64") {
+            return x86Extremum(op == "minimum", t, floatBits, given[0], given[1])
+        }
+
+        match op {
+            case "sqrt", "floor", "ceil", "trunc", "round", "copysign", "minimum", "maximum", "fma" => {
+                return builder.call("llvm.\(op).f\(floatBits)", t, given)
+            }
+
+            // To nearest, ties to even: 'nearbyint', which rounds by
+            // the current mode, and Sable never changes it from that.
+            // Not 'roundeven': where the machine has no instruction for
+            // it (x86-64 before SSE4.1) it is a call to C's roundeven,
+            // which Microsoft's C runtime does not have; nearbyint it has.
+            case "round_even" => {
+                return builder.call("llvm.nearbyint.f\(floatBits)", t, given)
+            }
+
+            // libm's, for a double or a float; a half's through the
+            // float it widens to exactly, the remainder exact in either.
+            case "remainder" => {
+                if floatBits == 64 {
+                    return builder.call("remainder", .double, given)
+                }
+
+                if floatBits == 32 {
+                    return builder.call("remainderf", .float, given)
+                }
+
+                let left = builder.convert(.FloatExtend, given[0], to: .float)
+                let right = builder.convert(.FloatExtend, given[1], to: .float)
+                return builder.convert(.FloatTruncate, builder.call("remainderf", .float, [left, right]), to: .half)
+            }
+
+            // The power is clamped to what moves any float from its
+            // least to beyond its greatest, so that it fits an i32.
+            //
+            // A half's is scaled as the float it widens to exactly,
+            // then narrowed: LLVM 18 expands a half's ldexp, where the
+            // machine has no half arithmetic (AArch64 without FP16),
+            // into a 16-bit shift of the exponent its instruction
+            // selection cannot select, as it does a half's frexp. The
+            // float's range holds any half scaled into the half's, so
+            // the one rounding is the narrowing's, as the half's own.
+            case "scale" => {
+                let low = builder.call("llvm.smax.i64", .i64, [given[1], builder.integer(.i64, -100000)])
+                let clamped = builder.call("llvm.smin.i64", .i64, [low, builder.integer(.i64, 100000)])
+                let power = builder.convert(.Truncate, clamped, to: .i32)
+                if floatBits == 16 {
+                    let wide = builder.convert(.FloatExtend, given[0], to: .float)
+                    return builder.convert(.FloatTruncate, builder.call("llvm.ldexp.f32.i32", .float, [wide, power]), to: .half)
+                }
+
+                return builder.call("llvm.ldexp.f\(floatBits).i32", t, [given[0], power])
+            }
+
+            // frexp's significand is in [0.5, 1); its exponent, one
+            // less, is the one for [1, 2). A zero, an infinity or a
+            // NaN has none: Int.min for a zero and Int.max for the
+            // others, as C's 'ilogb' and .NET's 'ILogB' say.
+            //
+            // A half's is the float's it widens to exactly: LLVM 18
+            // expands a half's frexp, where the machine has no half
+            // arithmetic (AArch64 without FP16), into a 16-bit shift
+            // its instruction selection cannot then select.
+            case "exponent" => {
+                // The widening comes first and is numbered last.
+                let names = (0..<8).map { _ in builder.name() }
+                let half = floatBits == 16
+                let wider = half ? builder.convert(.FloatExtend, given[0], to: .float) : given[0]
+                let parts = builder.call("llvm.frexp.f\(half ? 32 : floatBits).i32", .structure([half ? .float : t, .i32]), [wider], as: names[0])
+                let exponent = builder.part(parts, [1], as: names[1])
+                let less = builder.binary(.Subtract, exponent, builder.integer(.i32, 1), as: names[2])
+                let wide = builder.convert(.SignExtend, less, to: .i64, as: names[3])
+                let magnitude = builder.call("llvm.fabs.f\(floatBits)", t, [given[0]], as: names[4])
+                let finite = builder.compareFloats(.Less, magnitude, builder.float(t, .infinity), as: names[5])
+                let isZero = builder.compareFloats(.Equal, magnitude, builder.float(t, 0.0), as: names[6])
+                let unlessZero = builder.select(finite, wide, builder.integer(.i64, .max), as: names[7])
+                return builder.select(isZero, builder.integer(.i64, .min), unlessZero)
+            }
+
+            // The next float up: a NaN or +infinity is itself, a zero
+            // of either sign the least positive float, and otherwise
+            // the bits counted one away from zero for a positive
+            // value, one toward it for a negative.
+            case "next_up" => {
+                let bitsType = LlvmType.integer(floatBits)
+                let zero = builder.float(t, 0.0)
+                let one = builder.integer(bitsType, 1)
+                let bits = builder.convert(.Bits, given[0], to: bitsType)
+                let up = builder.binary(.Add, bits, one)
+                let down = builder.binary(.Subtract, bits, one)
+                let positive = builder.compareFloats(.Greater, given[0], zero)
+                let stepped = builder.select(positive, up, down)
+                let isZero = builder.compareFloats(.Equal, given[0], zero)
+                let fromZero = builder.select(isZero, one, stepped)
+                let isStuckName = builder.name()
+                let value = builder.convert(.Bits, fromZero, to: t)
+                let isStuck = builder.compareFloats(.UnorderedEqual, given[0], builder.float(t, .infinity), as: isStuckName)
+                return builder.select(isStuck, given[0], value)
+            }
+
+            default => {
+                return none
+            }
+        }
+    }
+
+    /// 'made': the type of what the builtin gives.
+    fn integerIntrinsic(_ op: String, _ type: SilType, _ t: LlvmType, _ given: LlvmValue[>..], _ made: SilType) -> LlvmValue? {
+        let builder = self.builder
         let info = SilType.integerInfo(type)!
         let bitWidth = info.bits
         let signed = info.signed
         let s = signed ? "s" : "u"
         match op {
             case "count_leading_zeros", "count_trailing_zeros", "count_ones" => {
-                let intrinsicName = op == "count_leading_zeros" ? "ctlz" : op == "count_trailing_zeros" ? "cttz" : "ctpop"
-                let counted = bitWidth == 64 ? result() : fresh()
-                line(intrinsicName == "ctpop"
-                    ? "\(counted) = call \(t) @llvm.ctpop.\(t)(\(t) \(operands[0]))"
-                    : "\(counted) = call \(t) @llvm.\(intrinsicName).\(t)(\(t) \(operands[0]), i1 false)")
-                if bitWidth != 64 {
-                    line("\(result()) = \(bitWidth < 64 ? "zext" : "trunc") \(t) \(counted) to i64")
-                }
-
-                return true
+                let counted = op == "count_ones"
+                    ? builder.call("llvm.ctpop.i\(bitWidth)", t, given)
+                    : builder.call("llvm.\(op == "count_leading_zeros" ? "ctlz" : "cttz").i\(bitWidth)", t, [given[0], builder.boolean(false)])
+                return bitWidth == 64 ? counted : builder.convert(bitWidth < 64 ? .ZeroExtend : .Truncate, counted, to: .i64)
             }
 
             case "byte_swap", "bit_reverse" => {
                 // A byte has nothing to swap with.
                 if op == "byte_swap" && bitWidth == 8 {
-                    names[builtin] = operands[0]
-                    return true
+                    return given[0]
                 }
 
-                line("\(result()) = call \(t) @llvm.\(op == "byte_swap" ? "bswap" : "bitreverse").\(t)(\(t) \(operands[0]))")
-                return true
+                return builder.call("llvm.\(op == "byte_swap" ? "bswap" : "bitreverse").i\(bitWidth)", t, given)
             }
 
             // A funnel shift of the value with itself, which takes the
             // count modulo the width: the Int's low bits, as the width
             // is a power of two, whatever its sign.
             case "rotate_left", "rotate_right" => {
-                var count = operands[1]
-                if bitWidth != 64 {
-                    count = fresh()
-                    line("\(count) = \(bitWidth < 64 ? "trunc" : "zext") i64 \(operands[1]) to \(t)")
-                }
-
-                line("\(result()) = call \(t) @llvm.\(op == "rotate_left" ? "fshl" : "fshr").\(t)(\(t) \(operands[0]), \(t) \(operands[0]), \(t) \(count))")
-                return true
+                let count = bitWidth == 64 ? given[1] : builder.convert(bitWidth < 64 ? .Truncate : .ZeroExtend, given[1], to: t)
+                return builder.call("llvm.\(op == "rotate_left" ? "fshl" : "fshr").i\(bitWidth)", t, [given[0], given[0], count])
             }
 
             case "add_overflow", "sub_overflow", "mul_overflow" => {
-                let pair = fresh()
-                let value = fresh()
-                let overflowed = fresh()
-                line("\(pair) = call { \(t), i1 } \(FunctionEmitter.overflowFunction(s + op.slice(from: 0, to: 3), t))(\(t) \(operands[0]), \(t) \(operands[1]))")
-                line("\(value) = extractvalue { \(t), i1 } \(pair), 0")
-                line("\(overflowed) = extractvalue { \(t), i1 } \(pair), 1")
-                let tuple = builtin.type as! TupleType
-                let layout = LlvmEmitter.layoutOf(tuple)
-                let first = fresh()
-                line("\(first) = insertvalue \(LlvmEmitter.type(tuple)) \(layout.explicit ? "zeroinitializer" : "poison"), \(t) \(value), \(layout.slots[0])")
-                line("\(result()) = insertvalue \(LlvmEmitter.type(tuple)) \(first), i1 \(overflowed), \(layout.slots[1])")
-                return true
+                let pair = builder.call(FunctionEmitter.overflowFunction(s + op.slice(from: 0, to: 3), bitWidth), NumericTypes.checked(bitWidth), given)
+                let value = builder.part(pair, [0])
+                let overflowed = builder.part(pair, [1])
+                let layout = LlvmEmitter.layoutOf(made as! TupleType)
+                let first = builder.setPart(layout.explicit ? builder.zero(layout.llvm) : builder.poison(layout.llvm), [layout.slots[0]], value)
+                return builder.setPart(first, [layout.slots[1]], overflowed)
             }
 
             case "add_saturating", "sub_saturating" => {
-                line("\(result()) = call \(t) @llvm.\(s)\(op.slice(from: 0, to: 3)).sat.\(t)(\(t) \(operands[0]), \(t) \(operands[1]))")
-                return true
+                return builder.call("llvm.\(s)\(op.slice(from: 0, to: 3)).sat.i\(bitWidth)", t, given)
             }
 
             // The product at twice the width, shifted down by one.
             case "mul_high" => {
-                let wide = "i\(bitWidth * 2)"
-                let left = fresh()
-                let right = fresh()
-                let product = fresh()
-                let high = fresh()
-                let extend = signed ? "sext" : "zext"
-                line("\(left) = \(extend) \(t) \(operands[0]) to \(wide)")
-                line("\(right) = \(extend) \(t) \(operands[1]) to \(wide)")
-                line("\(product) = mul \(wide) \(left), \(right)")
-                line("\(high) = \(signed ? "ashr" : "lshr") \(wide) \(product), \(bitWidth)")
-                line("\(result()) = trunc \(wide) \(high) to \(t)")
-                return true
+                let wide = LlvmType.integer(bitWidth * 2)
+                let left = builder.convert(signed ? .SignExtend : .ZeroExtend, given[0], to: wide)
+                let right = builder.convert(signed ? .SignExtend : .ZeroExtend, given[1], to: wide)
+                let product = builder.binary(.Multiply, left, right)
+                let high = builder.binary(signed ? .ShiftRightArithmetic : .ShiftRightLogical, product, builder.integer(wide, bitWidth))
+                return builder.convert(.Truncate, high, to: t)
             }
 
-            default => { }
+            default => {
+                return none
+            }
         }
-
-        return false
     }
 
     /// The sized integers and F32 (Int and F64 have their own cases):
     /// arithmetic that traps on overflow, as Int's does, comparisons by
     /// signedness, and conversions between any two numeric types that trap
     /// when the value does not fit.
-    fn numeric(_ builtin: BuiltinInst, _ operands: String[>..], _ makeResult: () -> String) -> Bool {
+    fn numeric(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
         let name = builtin.name
         if name.hasPrefix("convert_") {
             if name == "convert_Int_F64" || name == "convert_F64_Int" {
                 return false
             }
 
-            convert(builtin.operands[0].type, builtin.type, operands[0], makeResult())
+            define(builtin, convert(builtin.operands[0].type, builtin.type, value(builtin.operands[0]), as: builder.name()))
             return true
         }
 
         if name.hasPrefix("wrap_") {
-            wrap(builtin.operands[0].type, builtin.type, operands[0], makeResult())
+            define(builtin, wrap(builtin.operands[0].type, builtin.type, value(builtin.operands[0]), as: builder.name()))
             return true
         }
 
         // overflow-checks = false: LLVM's own arithmetic, which wraps.
         if name.hasPrefix(SilBuiltins.wrappingPrefix) {
-            let wt = LlvmEmitter.type(builtin.type)
-            let wresult = makeResult()
+            let first = value(builtin.operands[0])
             let arithmetic = name.slice(from: SilBuiltins.wrappingPrefix.count, to: FunctionEmitter.numericLastIndex('_', name))
             match arithmetic {
-                case "neg" => line("\(wresult) = sub \(wt) 0, \(operands[0])")
-
-                case "abs" => {
-                    let negated = fresh()
-                    let negative = fresh()
-                    line("\(negated) = sub \(wt) 0, \(operands[0])")
-                    line("\(negative) = icmp slt \(wt) \(operands[0]), 0")
-                    line("\(wresult) = select i1 \(negative), \(wt) \(negated), \(wt) \(operands[0])")
+                case "neg" => define(builtin, builder.binary(.Subtract, builder.integer(LlvmEmitter.llvmType(builtin.type), 0), first))
+                case "abs" => define(builtin, magnitude(LlvmEmitter.llvmType(builtin.type), first, as: builder.name()))
+                default => {
+                    let operation: LlvmBinary = arithmetic == "add" ? .Add : arithmetic == "sub" ? .Subtract : .Multiply
+                    define(builtin, builder.binary(operation, first, value(builtin.operands[1]), wraps: builtin.noOverflow ? .NoSigned : .Wraps))
                 }
-
-                default => line("\(wresult) = \(arithmetic)\(builtin.noOverflow ? " nsw" : "") \(wt) \(operands[0]), \(operands[1])")
             }
 
             return true
@@ -741,296 +663,238 @@ extension FunctionEmitter {
             return false
         }
 
-        let t = LlvmEmitter.type(type)
-        let result = makeResult()
+        let given = builtin.operands.map { self.value($0) }
+        let made = builder.name()
+        if op == "print" {
+            printNumber(type, given[0])
+            return true
+        }
 
-        // A BF16 is computed as the float it widens to exactly and
-        // narrowed back, as the interpreter computes it: a float has room
-        // enough that the two roundings never disagree. So is an F16 on
-        // wasm32, which is its bits too (LlvmEmitter.halfBits), but for
-        // its sign, which is a bit of them.
-        let half = type == .f16 && LlvmEmitter.halfBits
-        if type == .bf16 || half {
-            let widened = { (value: String) in half ? self.halfToFloat(value) : self.bf16ToFloat(value) }
-            let narrowed = { (value: String) in
-                if half {
-                    self.floatToHalf(value, result)
-                } else {
-                    self.floatToBf16(value, result)
-                }
-            }
-
-            match op {
-                case "add", "sub", "mul", "div", "rem", "min", "max" => {
-                    let a = widened(operands[0])
-                    let b = widened(operands[1])
-                    let computed = fresh()
-                    line(op == "min" || op == "max"
-                        ? "\(computed) = call float @llvm.\(op == "min" ? "minnum" : "maxnum").f32(float \(a), float \(b))"
-                        : "\(computed) = f\(op) float \(a), \(b)")
-                    narrowed(computed)
-                    return true
-                }
-
-                case "neg", "abs" => {
-                    if half {
-                        line(op == "neg" ? "\(result) = xor i16 \(operands[0]), -32768" : "\(result) = and i16 \(operands[0]), 32767")
-                        return true
-                    }
-
-                    let a = widened(operands[0])
-                    let computed = fresh()
-                    line(op == "neg" ? "\(computed) = fneg float \(a)" : "\(computed) = call float @llvm.fabs.f32(float \(a))")
-                    narrowed(computed)
-                    return true
-                }
-
-                case "print", "string_from" => {
-                    let a = widened(operands[0])
-                    let suffix = type.description.lowercased()
-                    line(op == "print"
-                        ? "call void @sable_print_\(suffix)(float \(a))"
-                        : "\(result) = call ptr @sable_string_from_\(suffix)(float \(a))")
-                    return true
-                }
-
-                default => { }
-            }
-
-            if op.hasPrefix("cmp_") {
-                let a = widened(operands[0])
-                let b = widened(operands[1])
-                let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
-                line("\(result) = fcmp \(predicate) float \(a), \(b)")
-                return true
-            }
-
+        guard let result = SilType.isFloat(type) ? floatArithmetic(op, type, given, builtin.reassociate, made) : integerArithmetic(op, type, given, builtin.inBounds, made) else {
             return false
         }
 
-        if let floatBits = SilType.floatBits(type) {
-            let suffix = "f\(floatBits)"
-            match op {
-                case "add", "sub", "mul", "div", "rem" => {
-                    line("\(result) = f\(op)\(builtin.reassociate ? " reassoc" : "") \(t) \(operands[0]), \(operands[1])")
-                    return true
-                }
+        define(builtin, result)
+        return true
+    }
 
-                case "neg" => {
-                    line("\(result) = fneg \(t) \(operands[0])")
-                    return true
-                }
+    /// The absolute value of an integer that is not the least, or wraps.
+    fn magnitude(_ type: LlvmType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let zero = builder.integer(type, 0)
+        let negated = builder.binary(.Subtract, zero, value)
+        let negative = builder.compare(.SignedLess, value, zero)
+        return builder.select(negative, negated, value, as: name)
+    }
 
-                case "abs" => {
-                    line("\(result) = call \(t) @llvm.fabs.\(suffix)(\(t) \(operands[0]))")
-                    return true
-                }
+    /// Whether a float is its bits: a BF16, computed as the float it
+    /// widens to exactly and narrowed back, as the interpreter computes it:
+    /// a float has room enough that the two roundings never disagree. So is
+    /// an F16 on wasm32, which is its bits too (LlvmEmitter.halfBits), but
+    /// for its sign, which is a bit of them.
+    static fn isBits(_ type: SilType) -> Bool => type == .bf16 || type == .f16 && LlvmEmitter.halfBits
 
-                case "min", "max" => {
-                    line("\(result) = call \(t) @llvm.\(op == "min" ? "minnum" : "maxnum").\(suffix)(\(t) \(operands[0]), \(t) \(operands[1]))")
-                    return true
-                }
-
-                // The runtime takes an F16 as the float it widens to
-                // exactly, and writes the digits an F16 needs.
-                case "print", "string_from" => {
-                    var value = operands[0]
-                    if type == .f16 {
-                        value = fresh()
-                        line("\(value) = fpext half \(operands[0]) to float")
-                    }
-
-                    line(op == "print"
-                        ? "call void @sable_print_\(suffix)(float \(value))"
-                        : "\(result) = call ptr @sable_string_from_\(suffix)(float \(value))")
-                    return true
-                }
-
-                default => { }
-            }
-
-            if op.hasPrefix("cmp_") {
-                let predicate = FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count))
-                floatCompare(result, predicate, t, operands[0], operands[1])
-                return true
-            }
-
-            return false
+    /// The float a narrower one widens to exactly: a float as it is.
+    fn widenToFloat(_ type: SilType, _ value: LlvmValue) -> LlvmValue {
+        if type == .bf16 {
+            return bf16ToFloat(value)
         }
 
+        if type == .f16 {
+            return LlvmEmitter.halfBits ? halfToFloat(value) : builder.convert(.FloatExtend, value, to: .float)
+        }
+
+        return value
+    }
+
+    /// The operations on a float narrower than F64, but for printing.
+    fn floatArithmetic(_ op: String, _ type: SilType, _ given: LlvmValue[>..], _ reassociates: Bool, _ name: LlvmName) -> LlvmValue? {
+        let builder = self.builder
+        let isBits = FunctionEmitter.isBits(type)
+        if isBits && type == .f16 && (op == "neg" || op == "abs") {
+            return op == "neg"
+                ? builder.binary(.Xor, given[0], builder.integer(.i16, -32768), as: name)
+                : builder.binary(.And, given[0], builder.integer(.i16, 32767), as: name)
+        }
+
+        // The runtime takes an F16 as the float it widens to
+        // exactly, and writes the digits an F16 needs.
+        if op == "string_from" {
+            return builder.call("sable_string_from_\(type.description.lowercased())", .pointer, [widenToFloat(type, given[0])], as: name)
+        }
+
+        let operands = isBits ? given.map { self.widenToFloat(type, $0) } : given
+        if op.hasPrefix("cmp_") {
+            return builder.compareFloats(FunctionEmitter.floatPredicate(op.slice(from: 4, to: op.count)), operands[0], operands[1], as: name)
+        }
+
+        let t = isBits ? .float : LlvmEmitter.llvmType(type)
+        let suffix = isBits || type == .f32 ? "f32" : "f16"
+        let computed = isBits ? builder.name() : name
+        var result: LlvmValue
+        match op {
+            case "add", "sub", "mul", "div", "rem" => {
+                let operation: LlvmBinary = match op {
+                    case "add" => .FloatAdd
+                    case "sub" => .FloatSubtract
+                    case "mul" => .FloatMultiply
+                    case "div" => .FloatDivide
+                    default    => .FloatRemainder
+                }
+
+                result = builder.binary(operation, operands[0], operands[1], reassociates: reassociates && !isBits, as: computed)
+            }
+
+            case "min", "max" => result = builder.call("llvm.\(op)num.\(suffix)", t, operands, as: computed)
+
+            case "neg" => result = builder.negateFloat(operands[0], as: computed)
+
+            case "abs" => result = builder.call("llvm.fabs.\(suffix)", t, operands, as: computed)
+
+            default => {
+                return none
+            }
+        }
+
+        if !isBits {
+            return result
+        }
+
+        return type == .f16 ? floatToHalf(result, as: name) : floatToBf16(result, as: name)
+    }
+
+    /// The operations on an integer other than Int, but for printing.
+    /// 'inBounds': the divisor was checked before the loop, neither 0 nor
+    /// -1 (VersionLoops).
+    fn integerArithmetic(_ op: String, _ type: SilType, _ given: LlvmValue[>..], _ inBounds: Bool, _ name: LlvmName) -> LlvmValue? {
+        let builder = self.builder
+        let t = LlvmEmitter.llvmType(type)
         let info = SilType.integerInfo(type)!
         let bits = info.bits
         let signed = info.signed
-        let s = signed ? "s" : "u"
-        let min = signed ? -(BigInt(1) << (bits - 1)) : BigInt(0)
         match op {
             case "add", "sub", "mul" => {
-                checked(s + op, t, operands[0], operands[1], result)
-                return true
+                return checked((signed ? "s" : "u") + op, bits, given[0], given[1], as: name)
             }
 
             case "neg" => {
-                checked("\(s)sub", t, "0", operands[0], result)
-                return true
+                return checked(signed ? "ssub" : "usub", bits, builder.integer(t, 0), given[0], as: name)
             }
 
             case "div", "rem" => {
-                // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
-                if builtin.inBounds {
-                    line("\(result) = \(s)\(op) \(t) \(operands[0]), \(operands[1])")
-                    return true
+                if !inBounds {
+                    trapIf(builder.compare(.Equal, given[1], builder.integer(t, 0)), "division by zero")
+                    if signed {
+                        let isMin = builder.compare(.Equal, given[0], builder.integer(t, wide: FunctionEmitter.bounds(bits, true).low))
+                        let isMinusOne = builder.compare(.Equal, given[1], builder.integer(t, -1))
+                        trapIf(builder.binary(.And, isMin, isMinusOne), "integer overflow")
+                    }
                 }
 
-                let zero = fresh()
-                line("\(zero) = icmp eq \(t) \(operands[1]), 0")
-                trapIf(zero, "division by zero")
-                if signed {
-                    let isMin = fresh()
-                    let isMinusOne = fresh()
-                    let both = fresh()
-                    line("\(isMin) = icmp eq \(t) \(operands[0]), \(min)")
-                    line("\(isMinusOne) = icmp eq \(t) \(operands[1]), -1")
-                    line("\(both) = and i1 \(isMin), \(isMinusOne)")
-                    trapIf(both, "integer overflow")
-                }
-
-                line("\(result) = \(s)\(op) \(t) \(operands[0]), \(operands[1])")
-                return true
+                let operation: LlvmBinary = op == "div" ? (signed ? .DivideSigned : .DivideUnsigned) : signed ? .RemainderSigned : .RemainderUnsigned
+                return builder.binary(operation, given[0], given[1], as: name)
             }
 
             case "shl", "shr" => {
-                let outside = fresh()
-                line("\(outside) = icmp uge \(t) \(operands[1]), \(bits)")
-                trapIf(outside, "shift out of range")
-                let instruction = op == "shl" ? "shl" : signed ? "ashr" : "lshr"
-                line("\(result) = \(instruction) \(t) \(operands[0]), \(operands[1])")
-                return true
+                trapIf(builder.compare(.UnsignedGreaterOrEqual, given[1], builder.integer(t, bits)), "shift out of range")
+                let operation: LlvmBinary = op == "shl" ? .ShiftLeft : signed ? .ShiftRightArithmetic : .ShiftRightLogical
+                return builder.binary(operation, given[0], given[1], as: name)
             }
 
             case "and", "or", "xor" => {
-                line("\(result) = \(op) \(t) \(operands[0]), \(operands[1])")
-                return true
+                return builder.binary(op == "and" ? .And : op == "or" ? .Or : .Xor, given[0], given[1], as: name)
             }
 
             case "not" => {
-                line("\(result) = xor \(t) \(operands[0]), -1")
-                return true
+                return builder.binary(.Xor, given[0], builder.integer(t, -1), as: name)
             }
 
             case "abs" => {
-                let isMin = fresh()
-                line("\(isMin) = icmp eq \(t) \(operands[0]), \(min)")
-                trapIf(isMin, "integer overflow")
-                let negated = fresh()
-                let negative = fresh()
-                line("\(negated) = sub \(t) 0, \(operands[0])")
-                line("\(negative) = icmp slt \(t) \(operands[0]), 0")
-                line("\(result) = select i1 \(negative), \(t) \(negated), \(t) \(operands[0])")
-                return true
+                trapIf(builder.compare(.Equal, given[0], builder.integer(t, wide: FunctionEmitter.bounds(bits, signed).low)), "integer overflow")
+                return magnitude(t, given[0], as: name)
             }
 
             case "min", "max" => {
-                let less = fresh()
-                line("\(less) = icmp \(s)lt \(t) \(operands[0]), \(operands[1])")
-                let whenLess = op == "min" ? operands[0] : operands[1]
-                let otherwise = op == "min" ? operands[1] : operands[0]
-                line("\(result) = select i1 \(less), \(t) \(whenLess), \(t) \(otherwise)")
-                return true
+                let less = builder.compare(signed ? .SignedLess : .UnsignedLess, given[0], given[1])
+                return op == "min" ? builder.select(less, given[0], given[1], as: name) : builder.select(less, given[1], given[0], as: name)
             }
 
-            case "print", "string_from" => {
-                // 128 bits go to the runtime as two halves, low first.
-                if bits == 128 {
-                    let low = fresh()
-                    let shifted = fresh()
-                    let high = fresh()
-                    line("\(low) = trunc i128 \(operands[0]) to i64")
-                    line("\(shifted) = lshr i128 \(operands[0]), 64")
-                    line("\(high) = trunc i128 \(shifted) to i64")
-                    let function = "\(op == "print" ? "sable_print" : "sable_string_from")_\(signed ? "i128" : "u128")"
-                    line(op == "print"
-                        ? "call void @\(function)(i64 \(low), i64 \(high))"
-                        : "\(result) = call ptr @\(function)(i64 \(low), i64 \(high))")
-                    return true
-                }
-
-                let wide = widen(t, bits, signed, operands[0])
-                let unsignedWide = !signed && bits == 64
-                if op == "print" {
-                    line("call void @sable_print_\(unsignedWide ? "uint" : "int")(i64 \(wide))")
-                } else {
-                    line("\(result) = call ptr @sable_string_from_\(unsignedWide ? "uint" : "int")(i64 \(wide))")
-                }
-
-                return true
+            case "string_from" => {
+                let function = "sable_string_from_\(FunctionEmitter.printedAs(bits, signed))"
+                return builder.call(function, .pointer, printed(bits, signed, given[0]), as: name)
             }
 
             default => { }
         }
 
         if op.hasPrefix("cmp_") {
-            let relation = op.slice(from: 4, to: op.count)
-            let predicate = relation == "eq" || relation == "ne" ? relation : s + relation
-            line("\(result) = icmp \(predicate) \(t) \(operands[0]), \(operands[1])")
-            return true
+            return builder.compare(FunctionEmitter.integerPredicate(op.slice(from: 4, to: op.count), signed), given[0], given[1], as: name)
         }
 
-        return false
+        return none
+    }
+
+    fn printNumber(_ type: SilType, _ value: LlvmValue) {
+        if let info = SilType.integerInfo(type) {
+            builder.call("sable_print_\(FunctionEmitter.printedAs(info.bits, info.signed))", .void, printed(info.bits, info.signed, value))
+        } else {
+            builder.call("sable_print_\(type.description.lowercased())", .void, [widenToFloat(type, value)])
+        }
+    }
+
+    /// What the runtime's functions that write an integer's digits call the
+    /// type they take: 64 bits but for an integer of 128.
+    static fn printedAs(_ bits: Int, _ signed: Bool) -> String => bits == 128 ? (signed ? "i128" : "u128") : signed || bits < 64 ? "int" : "uint"
+
+    /// The integer as they are given it: 128 bits as two halves, low first.
+    fn printed(_ bits: Int, _ signed: Bool, _ value: LlvmValue) -> LlvmValue[>..] {
+        if bits != 128 {
+            return [widen(bits, signed, value)]
+        }
+
+        let low = builder.convert(.Truncate, value, to: .i64)
+        let high = builder.binary(.ShiftRightLogical, value, builder.integer(.i128, 64))
+        return [low, builder.convert(.Truncate, high, to: .i64)]
     }
 
     /// A float comparison's predicate, by the relation in its builtin's name.
-    static fn floatPredicate(_ relation: String) -> String {
-        match relation {
-            case "eq" => return "oeq"
-            case "ne" => return "une"
-            case "lt" => return "olt"
-            case "le" => return "ole"
-            case "gt" => return "ogt"
-            default   => return "oge"
-        }
+    static fn floatPredicate(_ relation: String) -> LlvmFloatComparison => match relation {
+        case "eq" => .Equal
+        case "ne" => .UnorderedNotEqual
+        case "lt" => .Less
+        case "le" => .LessOrEqual
+        case "gt" => .Greater
+        default   => .GreaterOrEqual
+    }
+
+    /// An integer comparison's.
+    static fn integerPredicate(_ relation: String, _ signed: Bool) -> LlvmComparison => match relation {
+        case "eq" => .Equal
+        case "ne" => .NotEqual
+        case "lt" => signed ? .SignedLess : .UnsignedLess
+        case "le" => signed ? .SignedLessOrEqual : .UnsignedLessOrEqual
+        case "gt" => signed ? .SignedGreater : .UnsignedGreater
+        default   => signed ? .SignedGreaterOrEqual : .UnsignedGreaterOrEqual
     }
 
     /// A number's text written into the frame (PromoteToStack): a string's
     /// header and the runtime's SABLE_FRAME_TEXT bytes, room for the text
     /// of any integer of 64 bits or any float, as the heap's blocks are
     /// aligned. A narrower float comes as the float it widens to exactly.
-    fn textInFrame(_ builtin: BuiltinInst, _ value: String, _ result: String) {
+    fn textInFrame(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        let given = value(builtin.operands[0])
         let type = builtin.operands[0].type
-        let memory = scratch("{ %SableStringHeader, [32 x i8] }", align: LlvmEmitter.heapAlign)
-        if type == .f64 {
-            line("\(result) = call ptr @sable_string_from_f64_in(ptr \(memory), double \(value))")
-            return
+        let memory = scratch(NumericTypes.frameText, align: LlvmEmitter.heapAlign)
+        if let integer = SilType.integerInfo(type) {
+            let wide = widen(integer.bits, integer.signed, given)
+            return builder.call("sable_string_from_\(integer.signed ? "int" : "uint")_in", .pointer, [memory, wide], as: name)
         }
 
-        if SilType.isFloat(type) {
-            var widened = value
-            if type == .f16 && LlvmEmitter.halfBits {
-                widened = halfToFloat(value)
-            } else if type == .f16 {
-                widened = fresh()
-                line("\(widened) = fpext half \(value) to float")
-            } else if type == .bf16 {
-                widened = bf16ToFloat(value)
-            }
-
-            line("\(result) = call ptr @sable_string_from_\(type.description.lowercased())_in(ptr \(memory), float \(widened))")
-            return
-        }
-
-        let integer = SilType.integerInfo(type)!
-        let wide = widen(LlvmEmitter.type(type), integer.bits, integer.signed, value)
-        line("\(result) = call ptr @sable_string_from_\(integer.signed ? "int" : "uint")_in(ptr \(memory), i64 \(wide))")
+        return builder.call("sable_string_from_\(type.description.lowercased())_in", .pointer, [memory, widenToFloat(type, given)], as: name)
     }
 
-    fn widen(_ t: String, _ bits: Int, _ signed: Bool, _ value: String) -> String {
-        if bits == 64 {
-            return value
-        }
-
-        let wide = fresh()
-        line("\(wide) = \(signed ? "sext" : "zext") \(t) \(value) to i64")
-        return wide
-    }
+    fn widen(_ bits: Int, _ signed: Bool, _ value: LlvmValue) -> LlvmValue => bits == 64 ? value : builder.convert(signed ? .SignExtend : .ZeroExtend, value, to: .i64)
 
     /// The function a checked operation calls: LLVM's intrinsic, except a
     /// signed I128 multiply, which LLVM lowers to compiler-rt's
@@ -1039,23 +903,22 @@ extension FunctionEmitter {
     /// unsigned multiply of the sizes, which LLVM writes out. (Not a
     /// multiply checked by a division back: LLVM sees what that is, and
     /// calls '__muloti4' for it.)
-    static fn overflowFunction(_ intrinsic: String, _ t: String) -> String =>
-        intrinsic == "smul" && t == "i128" ? "@sable_smul_overflow_i128" : "@llvm.\(intrinsic).with.overflow.\(t)"
+    static fn overflowFunction(_ operation: String, _ bits: Int) -> String =>
+        operation == "smul" && bits == 128 ? "sable_smul_overflow_i128" : "llvm.\(operation).with.overflow.i\(bits)"
 
-    /// Checked arithmetic at any width.
-    fn checked(_ intrinsic: String, _ t: String, _ left: String, _ right: String, _ result: String) {
-        let pair = fresh()
-        let overflowed = fresh()
-        line("\(pair) = call { \(t), i1 } \(FunctionEmitter.overflowFunction(intrinsic, t))(\(t) \(left), \(t) \(right))")
-        line("\(overflowed) = extractvalue { \(t), i1 } \(pair), 1")
-        trapIf(overflowed, "integer overflow")
-        line("\(result) = extractvalue { \(t), i1 } \(pair), 0")
+    /// Checked arithmetic at any width: 'operation' as the intrinsics call
+    /// it, 'sadd', then a trap on its overflow flag.
+    fn checked(_ operation: String, _ bits: Int, _ left: LlvmValue, _ right: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
+        let pair = builder.call(FunctionEmitter.overflowFunction(operation, bits), NumericTypes.checked(bits), [left, right])
+        trapIf(builder.part(pair, [1]), "integer overflow")
+        return builder.part(pair, [0], as: name)
     }
 
     /// A numeric conversion: trapping when the value does not fit the target.
-    fn convert(_ from: SilType, _ to: SilType, _ value: String, _ result: String) {
-        let fromType = LlvmEmitter.type(from)
-        let toType = LlvmEmitter.type(to)
+    fn convert(_ from: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
+        let toType = LlvmEmitter.llvmType(to)
         let fromInteger = SilType.integerInfo(from)
         let toInteger = SilType.integerInfo(to)
 
@@ -1064,25 +927,11 @@ extension FunctionEmitter {
         // past a double's 53 bits rounded twice, as the interpreter does):
         // nothing is asked of the machine's bfloat but the conversions.
         if from == .bf16 && to != .bf16 {
-            if to == .f64 {
-                line("\(result) = fpext float \(bf16ToFloat(value)) to double")
-                return
-            }
-
-            let wide = bf16ToDouble(value)
-            convert(.f64, to, wide, result)
-            return
+            return to == .f64 ? builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name) : convert(.f64, to, bf16ToDouble(value), as: name)
         }
 
         if to == .bf16 && from != .bf16 {
-            var wide = value
-            if from != .f64 {
-                wide = fresh()
-                convert(from, .f64, value, wide)
-            }
-
-            doubleToBf16(wide, result)
-            return
+            return doubleToBf16(from == .f64 ? value : convert(from, .f64, value, as: builder.name()), as: name)
         }
 
         // An F16 on wasm32, its bits (LlvmEmitter.halfBits), is converted
@@ -1091,192 +940,125 @@ extension FunctionEmitter {
         // 2^24, past which any is past the F16's greatest value either way.
         if LlvmEmitter.halfBits && from == .f16 && to != .f16 {
             if to == .f64 {
-                line("\(result) = call double \(intrinsic("llvm.convert.from.fp16.f64", "double", ["i16"]))(i16 \(value))")
-                return
+                return halfToDouble(value, as: name)
             }
 
-            if to == .f32 {
-                line("\(result) = call float \(intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"]))(i16 \(value))")
-                return
-            }
-
-            convertFloat(.f32, shown: from, to, halfToFloat(value), result)
-            return
+            return to == .f32 ? halfToFloat(value, as: name) : convertFloat(.f32, shown: from, to, halfToFloat(value), as: name)
         }
 
         if LlvmEmitter.halfBits && to == .f16 && from != .f16 && (fromInteger?.bits ?? 0) != 128 {
             if from == .f64 {
-                doubleToHalf(value, result)
-                return
+                return doubleToHalf(value, as: name)
             }
 
-            var single = value
-            if from != .f32 {
-                single = fresh()
-                convert(from, .f32, value, single)
-            }
-
-            floatToHalf(single, result)
-            return
+            return floatToHalf(from == .f32 ? value : convert(from, .f32, value, as: builder.name()), as: name)
         }
 
         if let source = fromInteger, let target = toInteger {
             // Through i129, which holds every value of every type here,
             // a U128's as well as an I128's.
-            let wide = fresh()
-            line("\(wide) = \(source.signed ? "sext" : "zext") \(fromType) \(value) to i129")
+            let wide = builder.convert(source.signed ? .SignExtend : .ZeroExtend, value, to: NumericTypes.i129)
             let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
-            let under = fresh()
-            let over = fresh()
-            let outside = fresh()
-            line("\(under) = icmp slt i129 \(wide), \(low)")
-            line("\(over) = icmp sgt i129 \(wide), \(high)")
-            line("\(outside) = or i1 \(under), \(over)")
-            trapIf(outside, "\(from.description) does not fit in \(to.description)")
-            line("\(result) = trunc i129 \(wide) to \(toType)")
-            return
+            let under = builder.compare(.SignedLess, wide, builder.integer(NumericTypes.i129, wide: low))
+            let over = builder.compare(.SignedGreater, wide, builder.integer(NumericTypes.i129, wide: high))
+            trapIf(builder.binary(.Or, under, over), "\(from.description) does not fit in \(to.description)")
+            return builder.convert(.Truncate, wide, to: toType, as: name)
         }
 
-        // A 128-bit integer to a half is a call to compiler-rt's
-        // '__floattihf', which not every C library has. An F16 overflows
-        // past 65520, so a value of up to 2^17 either way goes through an
-        // i32 and a float, both exact, and is rounded once; any other is
-        // as far past the F16's greatest value, an infinity of its sign.
-        if let source = fromInteger, source.bits == 128, to == .f16 {
-            let signedWide = source.signed
-            let small = fresh()
-            let narrow = fresh()
-            let asFloat = fresh()
-            let rounded = fresh()
-            let negative = fresh()
-            let infinite = fresh()
-            if signedWide {
-                let biased = fresh()
-                line("\(biased) = add i128 \(value), 131072")
-                line("\(small) = icmp ule i128 \(biased), 262144")
-            } else {
-                line("\(small) = icmp ule i128 \(value), 131072")
-            }
-
-            line("\(narrow) = trunc i128 \(value) to i32")
-            line("\(asFloat) = \(signedWide ? "sitofp" : "uitofp") i32 \(narrow) to float")
-            line("\(negative) = icmp slt i128 \(value), 0")
-            if LlvmEmitter.halfBits {
-                floatToHalf(asFloat, rounded)
-                line("\(infinite) = select i1 \(signedWide ? negative : "false"), i16 -1024, i16 31744")
-                line("\(result) = select i1 \(small), i16 \(rounded), i16 \(infinite)")
-                return
-            }
-
-            line("\(rounded) = fptrunc float \(asFloat) to half")
-            line("\(infinite) = select i1 \(signedWide ? negative : "false"), half 0xHFC00, half 0xH7C00")
-            line("\(result) = select i1 \(small), half \(rounded), half \(infinite)")
-            return
+        if let source = fromInteger {
+            return source.bits == 128 && to == .f16
+                ? wideToHalf(source.signed, value, as: name)
+                : builder.convert(source.signed ? .SignedToFloat : .UnsignedToFloat, value, to: toType, as: name)
         }
 
-        if let source = fromInteger, toInteger == none {
-            line("\(result) = \(source.signed ? "sitofp" : "uitofp") \(fromType) \(value) to \(toType)")
-            return
+        if toInteger != none {
+            return convertFloat(from, shown: from, to, value, as: name)
         }
 
-        if fromInteger == none, toInteger != none {
-            convertFloat(from, shown: from, to, value, result)
-            return
-        }
+        return builder.convert(SilType.floatBits(from)! < SilType.floatBits(to)! ? .FloatExtend : .FloatTruncate, value, to: toType, as: name)
+    }
 
-        line("\(result) = \(SilType.floatBits(from)! < SilType.floatBits(to)! ? "fpext" : "fptrunc") \(fromType) \(value) to \(toType)")
+    /// A 128-bit integer to a half is a call to compiler-rt's
+    /// '__floattihf', which not every C library has. An F16 overflows
+    /// past 65520, so a value of up to 2^17 either way goes through an
+    /// i32 and a float, both exact, and is rounded once; any other is
+    /// as far past the F16's greatest value, an infinity of its sign.
+    fn wideToHalf(_ signed: Bool, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
+        let limit = 131072
+        let smallName = builder.name()
+        let narrowName = builder.name()
+        let singleName = builder.name()
+        let roundedName = builder.name()
+        let negativeName = builder.name()
+        let infiniteName = builder.name()
+        let small = signed
+            ? builder.compare(.UnsignedLessOrEqual, builder.binary(.Add, value, builder.integer(.i128, limit)), builder.integer(.i128, 2 * limit), as: smallName)
+            : builder.compare(.UnsignedLessOrEqual, value, builder.integer(.i128, limit), as: smallName)
+        let narrow = builder.convert(.Truncate, value, to: .i32, as: narrowName)
+        let single = builder.convert(signed ? .SignedToFloat : .UnsignedToFloat, narrow, to: .float, as: singleName)
+        let below = builder.compare(.SignedLess, value, builder.integer(.i128, 0), as: negativeName)
+        let negative = signed ? below : builder.boolean(false)
+        let half = LlvmEmitter.llvmType(.f16)
+        let rounded = LlvmEmitter.halfBits ? floatToHalf(single, as: roundedName) : builder.convert(.FloatTruncate, single, to: half, as: roundedName)
+        let lowest = LlvmEmitter.halfBits ? builder.integer(half, -1024) : builder.half(bits: 0xFC00)
+        let highest = LlvmEmitter.halfBits ? builder.integer(half, 31744) : builder.half(bits: 0x7C00)
+        let infinite = builder.select(negative, lowest, highest, as: infiniteName)
+        return builder.select(small, rounded, infinite, as: name)
     }
 
     /// A float to an integer, trapping where it does not fit: 'shown' is
     /// the type the trap names, the F16 a float on wasm32 widened from.
-    fn convertFloat(_ from: SilType, shown: SilType, _ to: SilType, _ value: String, _ result: String) {
-        let fromType = LlvmEmitter.type(from)
-        let toType = LlvmEmitter.type(to)
+    fn convertFloat(_ from: SilType, shown: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
+        let fromType = LlvmEmitter.llvmType(from)
         let target = SilType.integerInfo(to)!
 
         // Out of range, or NaN, has no integer; fptosi would give poison.
         let (low, high) = FunctionEmitter.bounds(target.bits, target.signed)
-        let lowFloat = FunctionEmitter.floatBound(low, shown)
-        let highFloat = FunctionEmitter.floatBound(high + BigInt(1), shown)
-        let aboveLow = fresh()
-        let belowHigh = fresh()
-        let inside = fresh()
-        let outside = fresh()
-        floatCompare(aboveLow, "oge", fromType, value, lowFloat)
-        floatCompare(belowHigh, "olt", fromType, value, highFloat)
-        line("\(inside) = and i1 \(aboveLow), \(belowHigh)")
-        line("\(outside) = xor i1 \(inside), true")
+        let aboveLow = builder.compareFloats(.GreaterOrEqual, value, builder.float(fromType, FunctionEmitter.floatBound(low, shown)))
+        let belowHigh = builder.compareFloats(.Less, value, builder.float(fromType, FunctionEmitter.floatBound(high + BigInt(1), shown)))
+        let inside = builder.binary(.And, aboveLow, belowHigh)
+        let outside = builder.binary(.Xor, inside, builder.boolean(true))
         trapIf(outside, "\(shown.description) does not fit in \(to.description)")
-        line("\(result) = \(target.signed ? "fptosi" : "fptoui") \(fromType) \(value) to \(toType)")
+        return builder.convert(target.signed ? .FloatToSigned : .FloatToUnsigned, value, to: LlvmEmitter.llvmType(to), as: name)
     }
 
     /// 'unchecked as': an integer keeps its low bits, extended by its own
     /// sign when it widens; a float to an integer goes toward zero and
     /// saturates at the target's bounds, NaN giving zero. The other
     /// conversions cannot fail, and are the checked ones.
-    fn wrap(_ from: SilType, _ to: SilType, _ given: String, _ result: String) {
-        var value = given
-        let fromType = LlvmEmitter.type(from)
-        let toType = LlvmEmitter.type(to)
-        let fromInteger = SilType.integerInfo(from)
-        let toInteger = SilType.integerInfo(to)
+    fn wrap(_ from: SilType, _ to: SilType, _ value: LlvmValue, as name: LlvmName) -> LlvmValue {
+        let builder = self.builder
 
         // A BF16 is converted as the double it widens to exactly, and
         // to one through a double, rounded once from there (an integer
         // past a double's 53 bits rounded twice, as the interpreter does):
         // nothing is asked of the machine's bfloat but the conversions.
         if from == .bf16 && to != .bf16 {
-            if to == .f64 {
-                line("\(result) = fpext float \(bf16ToFloat(value)) to double")
-                return
-            }
-
-            let wide = bf16ToDouble(value)
-            wrap(.f64, to, wide, result)
-            return
+            return to == .f64 ? builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name) : wrap(.f64, to, bf16ToDouble(value), as: name)
         }
 
         if to == .bf16 && from != .bf16 {
-            var wide = value
-            if from != .f64 {
-                wide = fresh()
-                wrap(from, .f64, value, wide)
-            }
-
-            doubleToBf16(wide, result)
-            return
+            return doubleToBf16(from == .f64 ? value : wrap(from, .f64, value, as: builder.name()), as: name)
         }
 
-        if let source = fromInteger, let target = toInteger {
-            let op = target.bits < source.bits ? "trunc" : target.bits > source.bits ? (source.signed ? "sext" : "zext") : "bitcast"
-            line("\(result) = \(op) \(fromType) \(value) to \(toType)")
-            return
+        guard let target = SilType.integerInfo(to) else {
+            return convert(from, to, value, as: name)
         }
 
-        if fromInteger == none, let target = toInteger {
-            // LLVM's saturating conversion, which is this: one instruction
-            // where the machine's saturates so (AArch64's fcvtzs), and
-            // elsewhere the compares it would be written with. A half is
-            // widened first, exactly, as a vector of them is.
-            var source = from
-            if from == .f16 {
-                source = .f32
-                if LlvmEmitter.halfBits {
-                    value = halfToFloat(value)
-                } else {
-                    let widened = fresh()
-                    line("\(widened) = fpext half \(value) to float")
-                    value = widened
-                }
-            }
-
-            let sourceType = LlvmEmitter.type(source)
-            let callee = intrinsic("llvm.\(target.signed ? "fptosi" : "fptoui").sat.i\(target.bits).\(FunctionEmitter.elementSuffix(source))", toType, [sourceType])
-            line("\(result) = call \(toType) \(callee)(\(sourceType) \(value))")
-            return
+        let toType = LlvmEmitter.llvmType(to)
+        if let source = SilType.integerInfo(from) {
+            let conversion: LlvmConversion = target.bits < source.bits ? .Truncate : target.bits == source.bits ? .Bits : source.signed ? .SignExtend : .ZeroExtend
+            return builder.convert(conversion, value, to: toType, as: name)
         }
 
-        convert(from, to, value, result)
+        // LLVM's saturating conversion, which is this: one instruction
+        // where the machine's saturates so (AArch64's fcvtzs), and
+        // elsewhere the compares it would be written with. A half is
+        // widened first, exactly, as a vector of them is.
+        let intrinsic = "llvm.\(target.signed ? "fptosi" : "fptoui").sat.i\(target.bits).f\(from == .f64 ? 64 : 32)"
+        return builder.callIntrinsic(intrinsic, toType, [widenToFloat(from, value)], as: name)
     }
 
     static fn bounds(_ bits: Int, _ signed: Bool) -> (low: BigInt, high: BigInt) {
@@ -1288,34 +1070,15 @@ extension FunctionEmitter {
         return (low: BigInt(0), high: (one << bits) - one)
     }
 
-    /// A double's IEEE bits as LLVM writes a float constant: '0x' and 16
-    /// upper-case hexadecimal digits.
-    static fn hex(_ value: F64) -> String {
-        let digits: Char[>..] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
-        let bits = value.bits
-        var text = "0x"
-        var shift = 60
-        while shift >= 0 {
-            text += "\(digits[Int.truncating((bits >> U64(shift)) & 15)])"
-            shift -= 4
-        }
-
-        return text
-    }
-
     /// An integer bound, a power of two, as a constant of the float type
     /// compared with it: an infinity of its sign where the type cannot
     /// reach it (an F16 past 65504, an F32 at 2^128), which compares with
     /// every finite value of the type as the bound would.
-    static var floatZero: String => FunctionEmitter.hex(0.0)
-
-    static var floatInfinity: String => FunctionEmitter.hex(.infinity)
-
-    static fn floatBound(_ bound: BigInt, _ type: SilType) -> String {
+    static fn floatBound(_ bound: BigInt, _ type: SilType) -> F64 {
         let value = F64.converting(bound)
         let largest = type == .f16 ? 65504.0 : type == .f32 ? 3.4028234663852886e38 : .greatestFiniteMagnitude
         let magnitude = value < 0.0 ? -value : value
-        return FunctionEmitter.hex(magnitude > largest ? value < 0.0 ? -F64.infinity : .infinity : value)
+        return magnitude > largest ? value < 0.0 ? -F64.infinity : .infinity : value
     }
 
     /// An array's count, read through 'headed': the empty array's, null, is
@@ -1323,7 +1086,7 @@ extension FunctionEmitter {
     /// empty. Every count of an array — a test's, a write's, an append's, a
     /// pop's — is read in these words, so that LLVM reads it once and knows
     /// an index a probe checked is in range for the write after it (#366).
-    fn count(_ array: String) -> String => countOf(headed(array))
+    fn count(_ array: LlvmValue) -> LlvmValue => countOf(headed(array))
 
     /// The count in the header 'headed' gave, frozen: a plain load would be
     /// merged with a load on another arm — the inline count of 'if spilled
@@ -1331,14 +1094,9 @@ extension FunctionEmitter {
     /// select of the two addresses, which reads from memory a count LLVM
     /// knew on that arm (small-vec, #366). A freeze costs no instruction
     /// and is the same value for every read of the same count.
-    fn countOf(_ headed: String) -> String {
-        let field = fresh()
-        let stored = fresh()
-        let count = fresh()
-        line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(headed), i32 0, i32 1")
-        line("\(stored) = load i64, ptr \(field), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(count) = freeze i64 \(stored)")
-        return count
+    fn countOf(_ headed: LlvmValue) -> LlvmValue {
+        let field = builder.partAddress(headed, RuntimeRecord.arrayHeader, [1])
+        return builder.freeze(builder.load(.i64, field, facts: LoadFacts.header))
     }
 
     /// An array's header to read, without a branch: its own, or for the
@@ -1346,28 +1104,29 @@ extension FunctionEmitter {
     /// strong count are 0 — which no fast path takes. The same words
     /// wherever an array is asked of, so that LLVM reads a count once for a
     /// test and a change of it (#179).
-    fn headed(_ array: String) -> String {
-        let isNull = fresh()
-        let safe = fresh()
-        line("\(isNull) = icmp eq ptr \(array), null")
-        line("\(safe) = select i1 \(isNull), ptr @sable_empty_array_count, ptr \(array)")
-        return safe
+    fn headed(_ array: LlvmValue) -> LlvmValue {
+        let isNull = builder.compare(.Equal, array, builder.null())
+        return builder.select(isNull, builder.named("sable_empty_array_count"), array)
     }
+
+    /// Where an array's elements start, as its header says.
+    fn elements(_ array: LlvmValue) -> LlvmValue =>
+        builder.load(.pointer, builder.partAddress(array, RuntimeRecord.arrayHeader, [3]), facts: LoadFacts.header)
 
     /// Room for one more element: in place when the array is the only
     /// reference to a buffer with room left, through the runtime — which
     /// copies or grows it — otherwise.
-    fn appendSlot(_ slot: String, _ arrayType: ArrayType) -> String => appendSlot(slot, arrayType, none, none)
+    fn appendSlot(_ slot: LlvmValue, _ arrayType: ArrayType) -> LlvmValue => appendSlot(slot, arrayType, none, none)!
 
     /// The same, with what 'place' does with the room done on each path,
     /// and 'afterGrowing' after it on the runtime's: the room is then not
     /// returned.
-    fn appendSlot(_ slot: String, _ arrayType: ArrayType, _ place: ((String) -> ())?, _ afterGrowing: (() -> ())?) -> String {
-        let loaded = fresh()
-        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        let fast = newLabel("append")
-        let slow = newLabel("grow")
-        let done = newLabel("appended")
+    fn appendSlot(_ slot: LlvmValue, _ arrayType: ArrayType, _ place: ((LlvmValue) -> ())?, _ afterGrowing: (() -> ())?) -> LlvmValue? {
+        let builder = self.builder
+        let loaded = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        let fast = builder.block("append")
+        let slow = builder.block("grow")
+        let done = builder.block("appended")
 
         // The empty array, null, is the runtime's, by a branch LLVM folds
         // where it knows the array (a new one, empty, appended to at
@@ -1375,46 +1134,37 @@ extension FunctionEmitter {
         // append to an array that has elements stays the straight path
         // (stack). A heavier weight, 1 in 1001, laid out text-search's
         // split worse (+0.47%); none at all, small-vec's appends (#366).
-        let isNull = fresh()
-        let check = newLabel("room")
-        line("\(isNull) = icmp eq ptr \(loaded), null")
-        line("br i1 \(isNull), label %\(slow), label %\(check), !prof !{!\"branch_weights\", i32 1, i32 10}")
-        continueAt(check)
+        let check = builder.block("room")
+        builder.branch(if: builder.compare(.Equal, loaded, builder.null()), slow, check, facts: [.Weights(1, 10)])
+        builder.start(check)
 
         // The count read as every count is (Count), through the header Headed gives, which LLVM folds to the array's own here.
         let array = headed(loaded)
         let count = countOf(array)
-        let countField = fresh()
-        let capacityField = fresh()
-        let capacity = fresh()
-        let strongField = fresh()
-        let room = fresh()
-        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
-        line("\(capacity) = load i64, ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-        line("\(room) = icmp ult i64 \(count), \(capacity)")
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        let countField = builder.partAddress(array, RuntimeRecord.arrayHeader, [1])
+        let capacityField = builder.partAddress(array, RuntimeRecord.arrayHeader, [2])
+        let capacity = builder.load(.i64, capacityField, facts: LoadFacts.headerLength)
+        let strongName = builder.name()
+        let room = builder.compare(.UnsignedLess, count, capacity)
+        let strongField = builder.partAddress(array, RuntimeRecord.objectHeader, [1], as: strongName)
         branchIfSole(room, strongField, fast, slow, false)
 
-        continueAt(fast)
-        let elementsField = fresh()
-        let elements = fresh()
-        let direct = fresh()
-        let grown = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(direct) = \(elementAt(arrayType.element, elements, count))")
-        line("\(grown) = add nuw i64 \(count), 1")
-        line("store i64 \(grown), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        builder.start(fast)
+        let elements = self.elements(array)
+        let directName = builder.name()
+        let grownName = builder.name()
+        let direct = elementAddress(arrayType.element, elements, count, as: directName)
+        let grown = builder.binary(.Add, count, builder.integer(.i64, 1), wraps: .NoUnsigned, as: grownName)
+        builder.store(grown, countField, facts: LoadFacts.header)
         if let placeAt = place {
             placeAt(direct)
         }
 
-        line("br label %\(done)")
+        builder.branch(done)
 
-        continueAt(slow)
-        let called = fresh()
-        line("\(called) = call ptr @sable_array_append_slot(ptr \(slot), ptr \(arrayMetadataText(arrayType)))")
+        builder.start(slow)
+        let calledName = builder.name()
+        let called = builder.call("sable_array_append_slot", .pointer, [slot, arrayMetadataOf(arrayType)], as: calledName)
         if let placeAt = place {
             placeAt(called)
         }
@@ -1423,150 +1173,109 @@ extension FunctionEmitter {
             grew()
         }
 
-        line("br label %\(done)")
+        builder.branch(done)
 
-        continueAt(done)
-        if place != none {
-            return ""
-        }
-
-        let element = fresh()
-        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(called), %\(slow) ]")
-        return element
+        builder.start(done)
+        return place == none ? builder.phi(.pointer, [(value: direct, from: fast), (value: called, from: slow)]) : none
     }
 
     /// The last element, moved out, for 'removeLast': the count lowered in
     /// place when the array is the only reference to a buffer that is not
     /// empty, through the runtime — which copies it, or traps — otherwise.
     /// A stack's pop is then a few instructions, as an append is.
-    fn lastSlot(_ slot: String, _ arrayType: ArrayType, share: (() -> ())? = none) -> String {
-        let loaded = fresh()
-        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        let fast = newLabel("pop")
-        let slow = newLabel("popslow")
-        let done = newLabel("popped")
+    fn lastSlot(_ slot: LlvmValue, _ arrayType: ArrayType, share: (() -> ())? = none) -> LlvmValue {
+        let builder = self.builder
+        let loaded = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        let fast = builder.block("pop")
+        let slow = builder.block("popslow")
+        let done = builder.block("popped")
 
         // The empty array's constant header holds none: the runtime's, which traps.
         let array = headed(loaded)
         let count = countOf(array)
-        let countField = fresh()
-        let strongField = fresh()
-        let nonEmpty = fresh()
-        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-        line("\(nonEmpty) = icmp sgt i64 \(count), 0")
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        let countField = builder.partAddress(array, RuntimeRecord.arrayHeader, [1])
+        let strongName = builder.name()
+        let nonEmpty = builder.compare(.SignedGreater, count, builder.integer(.i64, 0))
+        let strongField = builder.partAddress(array, RuntimeRecord.objectHeader, [1], as: strongName)
         branchIfSole(nonEmpty, strongField, fast, slow, false)
 
-        continueAt(fast)
-        let elementsField = fresh()
-        let elements = fresh()
-        let lowered = fresh()
-        let direct = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(lowered) = sub nsw i64 \(count), 1")
-        line("store i64 \(lowered), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(direct) = \(elementAt(arrayType.element, elements, lowered))")
-        line("br label %\(done)")
+        builder.start(fast)
+        let elements = self.elements(array)
+        let lowered = builder.binary(.Subtract, count, builder.integer(.i64, 1), wraps: .NoSigned)
+        builder.store(lowered, countField, facts: LoadFacts.header)
+        let direct = elementAddress(arrayType.element, elements, lowered)
+        builder.branch(done)
 
-        continueAt(slow)
-        let called = fresh()
+        builder.start(slow)
+        let calledName = builder.name()
         siteForRuntime()
-        line("\(called) = call ptr @sable_array_remove_last(ptr \(slot), ptr \(arrayMetadataText(arrayType)))")
+        let called = builder.call("sable_array_remove_last", .pointer, [slot, arrayMetadataOf(arrayType)], as: calledName)
         if let shared = share {
             shared()
         }
 
-        let from = currentLabel
-        line("br label %\(done)")
+        let from = builder.here()
+        builder.branch(done)
 
-        continueAt(done)
-        let element = fresh()
-        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(called), %\(from) ]")
-        return element
+        builder.start(done)
+        return builder.phi(.pointer, [(value: direct, from: fast), (value: called, from: from)])
     }
 
-    /// A buffer retained, unless it is an array literal's, which is immortal and is never counted.
-    fn retainBuffer(_ buffer: String) {
-        if !buffer.hasPrefix("@.array.") {
-            line("call void @sable_retain(ptr \(buffer))")
+    /// A buffer retained, unless it is an array literal's, a variable of the
+    /// module, which is immortal and is never counted.
+    fn retainBuffer(_ buffer: LlvmValue) {
+        if !builder.isVariable(buffer) {
+            builder.call("sable_retain", .void, [buffer])
         }
-    }
-
-    /// Part of a slice: 0 its buffer, 1 where its run starts, 2 its count.
-    fn slicePart(_ slice: String, _ type: SliceType, _ part: Int) -> String {
-        let value = fresh()
-        line("\(value) = extractvalue \(LlvmEmitter.type(type)) \(slice), \(part)")
-        return value
     }
 
     /// Where a slice's run starts, as an integer ('array_address',
     /// 'slice_address'): 0 for no buffer, as for the empty array.
-    fn runAddress(_ slice: String, _ type: SliceType) -> String {
-        let buffer = slicePart(slice, type, 0)
-        let start = slicePart(slice, type, 1)
-        let isNull = fresh()
-        let from = currentLabel
-        let read = newLabel("elements")
-        let done = newLabel("addressed")
-        line("\(isNull) = icmp eq ptr \(buffer), null")
-        line("br i1 \(isNull), label %\(done), label %\(read)")
-        continueAt(read)
-        let elementsField = fresh()
-        let first = fresh()
-        let element = fresh()
-        let address = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
-        line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(element) = \(elementAt(type.element, first, start))")
-        line("\(address) = ptrtoint ptr \(element) to i64")
-        line("br label %\(done)")
-        continueAt(done)
-        let made = fresh()
-        line("\(made) = phi i64 [ 0, %\(from) ], [ \(address), %\(read) ]")
-        return made
+    fn runAddress(_ slice: LlvmValue, _ type: SliceType) -> LlvmValue {
+        let builder = self.builder
+        let buffer = builder.part(slice, [0])
+        let start = builder.part(slice, [1])
+        let from = builder.here()
+        let read = builder.block("elements")
+        let done = builder.block("addressed")
+        builder.branch(if: builder.compare(.Equal, buffer, builder.null()), done, read)
+        builder.start(read)
+        let first = elements(buffer)
+        let elementName = builder.name()
+        let addressName = builder.name()
+        let element = elementAddress(type.element, first, start, as: elementName)
+        let address = builder.convert(.PointerToInteger, element, to: .i64, as: addressName)
+        builder.branch(done)
+        builder.start(done)
+        return builder.phi(.i64, [(value: builder.integer(.i64, 0), from: from), (value: address, from: read)])
     }
 
-    /// A slice of its parts.
-    fn makeSlice(_ type: SliceType, _ buffer: String, _ start: String, _ count: String) -> String {
-        let llvmType = LlvmEmitter.type(type)
-        let withBuffer = fresh()
-        let withStart = fresh()
-        let whole = fresh()
-        line("\(withBuffer) = insertvalue \(llvmType) undef, ptr \(buffer), 0")
-        line("\(withStart) = insertvalue \(llvmType) \(withBuffer), i64 \(start), 1")
-        line("\(whole) = insertvalue \(llvmType) \(withStart), i64 \(count), 2")
-        return whole
+    /// A slice of its parts: its buffer, where its run starts, its count.
+    fn makeSlice(_ type: SliceType, _ buffer: LlvmValue, _ start: LlvmValue, _ count: LlvmValue) -> LlvmValue {
+        let withBuffer = builder.setPart(builder.undefined(LlvmEmitter.llvmType(type)), [0], buffer)
+        return builder.setPart(builder.setPart(withBuffer, [1], start), [2], count)
     }
 
     /// A slice's element's address, the index checked against the slice's
     /// count — not its buffer's — inline, with no call. A slice with
     /// elements has a buffer.
-    fn sliceElement(_ slice: String, _ index: String, _ type: SliceType, check: Bool = true, elements: Int = 1) -> String {
-        let buffer = slicePart(slice, type, 0)
-        let start = slicePart(slice, type, 1)
+    fn sliceElement(_ slice: LlvmValue, _ index: LlvmValue, _ type: SliceType, check: Bool = true, elements: Int = 1) -> LlvmValue {
+        let buffer = builder.part(slice, [0])
+        let start = builder.part(slice, [1])
         if check {
-            indexTraps(index, slicePart(slice, type, 2), elements)
+            indexTraps(index, builder.part(slice, [2]), elements)
         }
 
-        let elementsField = fresh()
-        let first = fresh()
-        let position = fresh()
-        let element = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
-        line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(position) = add i64 \(start), \(index)")
-        line("\(element) = \(elementAt(type.element, first, position))")
-        return element
+        let first = self.elements(buffer)
+        return elementAddress(type.element, first, builder.binary(.Add, start, index))
     }
 
     /// A slice's element's address to write: the runtime makes the slice
     /// the only reference to its run first, and checks the index.
-    fn sliceMutableElement(_ slot: String, _ index: String, _ type: SliceType) -> String {
-        let element = fresh()
+    fn sliceMutableElement(_ slot: LlvmValue, _ index: LlvmValue, _ type: SliceType) -> LlvmValue {
+        let name = builder.name()
         siteForRuntime()
-        line("\(element) = call ptr @sable_slice_mutable_element(ptr \(slot), ptr \(arrayMetadataText(ArrayType(type.element))), i64 \(index))")
-        return element
+        return builder.call("sable_slice_mutable_element", .pointer, [slot, arrayMetadataOf(ArrayType(type.element)), index], as: name)
     }
 
     /// An array's place made the only reference to its buffer, the check
@@ -1574,47 +1283,36 @@ extension FunctionEmitter {
     /// has one reference, is unique already — and the call only for the
     /// rest: a shared buffer, which it copies, or a mapped file's bytes,
     /// which are never the array's.
-    fn makeUnique(_ slot: String, _ arrayType: ArrayType) {
-        let metadata = arrayMetadataText(arrayType)
-        let array = fresh()
-        let isNull = fresh()
-        line("\(array) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        line("\(isNull) = icmp eq ptr \(array), null")
-        let check = newLabel("shared")
-        let copy = newLabel("copy")
-        let done = newLabel("unique")
-        line("br i1 \(isNull), label %\(done), label %\(check)")
-        continueAt(check)
-        let typeField = fresh()
-        let type = fresh()
-        let strongField = fresh()
-        let own = fresh()
-        line("\(typeField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 0")
-        line("\(type) = load ptr, ptr \(typeField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(own) = icmp eq ptr \(type), \(metadata)")
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+    fn makeUnique(_ slot: LlvmValue, _ arrayType: ArrayType) {
+        let builder = self.builder
+        let metadata = arrayMetadataOf(arrayType)
+        let array = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        let isNull = builder.compare(.Equal, array, builder.null())
+        let check = builder.block("shared")
+        let copy = builder.block("copy")
+        let done = builder.block("unique")
+        builder.branch(if: isNull, done, check)
+        builder.start(check)
+        let type = builder.load(.pointer, builder.partAddress(array, RuntimeRecord.objectHeader, [0]), facts: LoadFacts.header)
+        let strongName = builder.name()
+        let own = builder.compare(.Equal, type, metadata)
+        let strongField = builder.partAddress(array, RuntimeRecord.objectHeader, [1], as: strongName)
         branchIfSole(own, strongField, done, copy, false)
-        continueAt(copy)
-        line("call void @sable_array_make_unique(ptr \(slot), ptr \(metadata))")
-        line("br label %\(done)")
-        continueAt(done)
+        builder.start(copy)
+        builder.call("sable_array_make_unique", .void, [slot, metadata])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// An element's address, its index checked against the count — inline, with no call.
-    fn inlineElement(_ array: String, _ index: String, _ elementType: SilType, check: Bool = true, elements: Int = 1) -> String {
+    fn inlineElement(_ array: LlvmValue, _ index: LlvmValue, _ elementType: SilType, check: Bool = true, elements: Int = 1) -> LlvmValue {
         // An index proved in range is not checked again: an array with an
         // element in range is not the empty one, null.
         if check {
             indexTraps(index, count(array), elements)
         }
 
-        let elementsField = fresh()
-        let first = fresh()
-        let element = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-        line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(element) = \(elementAt(elementType, first, index))")
-        return element
+        return elementAddress(elementType, self.elements(array), index)
     }
 
     /// An element's address to write: in place when the array is the only
@@ -1623,53 +1321,35 @@ extension FunctionEmitter {
     /// ('count'), through the empty array's constant header, whose strong
     /// count of 0 no fast path takes, so that LLVM reads it once for a probe
     /// and the write after it, and knows the probe's index is in range.
-    fn mutableElement(_ slot: String, _ index: String, _ arrayType: ArrayType, share: (() -> ())? = none) -> String {
-        let loaded = fresh()
-        line("\(loaded) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        let fast = newLabel("inplace")
-        let slow = newLabel("cow")
-        let done = newLabel("element")
+    fn mutableElement(_ slot: LlvmValue, _ index: LlvmValue, _ arrayType: ArrayType, share: (() -> ())? = none) -> LlvmValue {
+        let builder = self.builder
+        let loaded = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        let fast = builder.block("inplace")
+        let slow = builder.block("cow")
+        let done = builder.block("element")
         let array = headed(loaded)
         let count = countOf(array)
-        let strongField = fresh()
-        let inRange = fresh()
-        line("\(inRange) = icmp ult i64 \(index), \(count)")
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
+        let strongName = builder.name()
+        let inRange = builder.compare(.UnsignedLess, index, count)
+        let strongField = builder.partAddress(array, RuntimeRecord.objectHeader, [1], as: strongName)
         branchIfSole(inRange, strongField, fast, slow, true)
 
-        continueAt(fast)
-        let elementsField = fresh()
-        let elements = fresh()
-        let direct = fresh()
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-        line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(direct) = \(elementAt(arrayType.element, elements, index))")
-        line("br label %\(done)")
+        builder.start(fast)
+        let direct = elementAddress(arrayType.element, elements(array), index)
+        builder.branch(done)
 
-        continueAt(slow)
-        let copied = fresh()
+        builder.start(slow)
+        let copiedName = builder.name()
         siteForRuntime()
-        line("\(copied) = call ptr @sable_array_mutable_element(ptr \(slot), ptr \(arrayMetadataText(arrayType)), i64 \(index))")
+        let copied = builder.call("sable_array_mutable_element", .pointer, [slot, arrayMetadataOf(arrayType), index], as: copiedName)
         if let shared = share {
             shared()
         }
 
-        let from = currentLabel
-        line("br label %\(done)")
+        let from = builder.here()
+        builder.branch(done)
 
-        continueAt(done)
-        let element = fresh()
-        line("\(element) = phi ptr [ \(direct), %\(fast) ], [ \(copied), %\(from) ]")
-        return element
-    }
-
-    /// Checked arithmetic: the intrinsic, then a trap on its overflow flag.
-    fn overflowing(_ intrinsic: String, _ left: String, _ right: String, _ result: String) {
-        let pair = fresh()
-        let overflowed = fresh()
-        line("\(pair) = call { i64, i1 } @llvm.\(intrinsic).with.overflow.i64(i64 \(left), i64 \(right))")
-        line("\(overflowed) = extractvalue { i64, i1 } \(pair), 1")
-        trapIf(overflowed, "integer overflow")
-        line("\(result) = extractvalue { i64, i1 } \(pair), 0")
+        builder.start(done)
+        return builder.phi(.pointer, [(value: direct, from: fast), (value: copied, from: from)])
     }
 }

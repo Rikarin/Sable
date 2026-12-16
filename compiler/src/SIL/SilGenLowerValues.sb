@@ -837,12 +837,13 @@ extension FunctionLowering {
     /// that type's own, a named type's or an Optional's. Any other
     /// subscript is itself.
     ///
-    /// Only a requirement has a witness: a subscript a protocol's extension
-    /// gives, by a FromEnd or a range, is its own getter. An array's is the
-    /// one an array extension gives that meets it ('subscript(key:)'); its
-    /// elements are its own indexing (asArrayIndexing).
+    /// Only a requirement has a witness, and what an extension gives for one
+    /// (#1059): a subscript a protocol's extension adds, by a FromEnd or a
+    /// range, is its own getter. An array's is the one an array extension
+    /// gives that meets it ('subscript(key:)'); its elements are its own
+    /// indexing (asArrayIndexing).
     fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ receiver: BoundExpression) -> FunctionSymbol {
-        guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !(subscriptFunction.containingSymbol is ExtensionSymbol) else {
+        guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !SilGen.isExtensionOnly(subscriptFunction) else {
             return subscriptFunction
         }
 
@@ -860,23 +861,30 @@ extension FunctionLowering {
 
     /// A protocol's property, used on a T that stands for a known type now:
     /// that type's own field — a named type's, an Optional's, or the one an
-    /// array extension gives arrays or slices of its kind (#882). None for
-    /// any other property.
+    /// array extension gives arrays or slices of its kind (#882) — or else
+    /// the default the nearest protocol's extension gives, a refining
+    /// protocol's before the requirement's own, as the witness table has it.
+    /// So for what an extension gives for a requirement, which is used where
+    /// the type has no better (#1059). None for any other property, and
+    /// where the property is itself the one.
     fn propertyWitness(_ property: FieldSymbol, _ receiver: BoundExpression) -> FieldSymbol? {
-        guard !property.isStatic, let owner = property.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol else {
+        guard !property.isStatic, SilGen.protocolRequiring(property) != none else {
             return none
         }
 
         let known = sub(receiver.type)
+        var found: FieldSymbol? = none
         if let array = known as? ArrayTypeSymbol {
-            return generator.arrayProperty(array, property)
+            found = generator.arrayProperty(array, property) ?? generator.arrayDefaultProperty(array, property)
+        } else if let concrete = nominal(known), concrete.typeKind != .Protocol {
+            found = SilGen.findField(concrete, meeting: property) ?? SilGen.defaultProperty(concrete, property)
         }
 
-        guard let concrete = nominal(known), concrete.typeKind != .Protocol else {
+        guard let own = found, own !== property else {
             return none
         }
 
-        return SilGen.findField(concrete, meeting: property)
+        return own
     }
 
     /// A protocol's subscript used where Self is now an array: the array's
@@ -888,7 +896,7 @@ extension FunctionLowering {
     /// one giving other than an element.
     fn asArrayIndexing(_ index: BoundIndexAccess) -> BoundIndexAccess? {
         guard let subscriptFunction = index.subscriptFunction, let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol,
-            !(subscriptFunction.containingSymbol is ExtensionSymbol), let array = sub(index.receiver.type) as? ArrayTypeSymbol,
+            !SilGen.isExtensionOnly(subscriptFunction), let array = sub(index.receiver.type) as? ArrayTypeSymbol,
             generator.arraySubscript(array, subscriptFunction) == none else {
             return none
         }
@@ -924,8 +932,7 @@ extension FunctionLowering {
     /// optional's Optional's (#884).
     fn staticRequirementWitness(_ access: BoundFieldAccess) -> BoundFieldAccess? {
         let property = access.field
-        let ofProtocol = (property.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol || (property.containingSymbol as? ExtensionSymbol)?.extendedType.typeKind == .Protocol
-        guard property.isStatic, ofProtocol, let on = access.receiver as? BoundTypeExpression, !SilGen.isExtensionOnly(property) else {
+        guard property.isStatic, let on = access.receiver as? BoundTypeExpression, SilGen.protocolRequiring(property) != none else {
             return none
         }
 
@@ -970,7 +977,7 @@ extension FunctionLowering {
     /// that refines the requirement's and the type conforms to, before the
     /// requirement's own.
     fn defaultStaticField(_ requirement: FieldSymbol, _ known: TypeSymbol) -> FieldSymbol? {
-        guard let protocolType = requirement.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
+        guard let protocolType = SilGen.protocolRequiring(requirement) else {
             return none
         }
 

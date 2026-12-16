@@ -3899,11 +3899,12 @@ run and one tree):
 | With `FunctionEmitterInstructions`, without `Numeric` | 41.5 s | 503 million |
 | The same, on a machine with other work | 67.9 s | 532 million |
 | With `LlvmEmitterWitnesses` | 66.6 s | 530 million |
+| Both, built by 0.17.0, on a busier machine still | 54.8 s | 458 million |
+| With `FunctionEmitterBuiltins` | 54.5 s | 456 million |
 
 On a machine others use, the time of one build moves by a fifth from run to
-run, more than a file's move does (the objects do not move at all): the four rounds
-with and without `FunctionEmitterInstructions` overlap, 41.5–44.4 s and
-43.1–44.3 s. A program
+run, more than a file's move does (the objects do not move at all): the rounds of
+each pair of rows overlap, the last pair's 54.8–66.3 s and 54.5–65.7 s. A program
 of the file's own work, emitted in a second and some twenty times by each
 compiler in turn, says more: 1,500 functions of arrays, slices and numbers
 took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before (medians of 22;
@@ -3964,11 +3965,13 @@ text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
 `fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
 types, alignments, facts and attributes as text. Its second half is
 `FunctionEmitter.sb`'s, `FunctionEmitterNumeric.sb`'s and
-`FunctionEmitterInstructions.sb`'s helpers over text, some fifty-five of one
+`FunctionEmitterInstructions.sb`'s helpers over text, some fifty of one
 line each: traps and index checks, ownership, an array's frame block, metadata
 and witnesses of opaque types, slices' parts and elements, an array's count,
-its room for one more and its last element, what other threads reach (`share`,
-`branchIfSole` and their like), constants, and halves that are their bits.
+its room for one more and its last element, what other threads reach (`share`
+and its like), constants, and halves that are their bits. A few go the other
+way, typed, over text of a file not moved yet: `inlineNext`, `lendHeader`, and
+what hands a builtin on (`builtinMore`, `simd`, `fixedBuiltin`).
 Its third is `LlvmEmitterWitnesses.sb`'s: a moved function that makes a
 variable or a function gives its **name**, without the `@`, and is called
 `trapMessageName`, `classMetadataName` and so on; `trapMessage` and
@@ -4036,8 +4039,7 @@ text there has to be called through `text(_:)` until that file has moved too):
 
 | File | Lines | Calls | What the builder has not yet, that it needs |
 |---|---:|---|---|
-| `FunctionEmitterBuiltins` | 1,510 | `Numeric` (32), `Metadata`, `Simd`, `InlineArrays`, `CAbi` (one each, whole) | inline assembly (2) |
-| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51) | none found |
+| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Witnesses`' `arrayMetadata` (8) | none found |
 | `LlvmEmitterMetadata` | 1,580 | none but names | a reference relative to its own place and a field's offset as parts of a variable (21 of them); `appending` linkage (1); `RuntimeRecord.typeMetadata`'s parts |
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
 | `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
@@ -4052,6 +4054,16 @@ array's elements are `elements(_:)`; the rest has the name it had, and gives
 its value where it took a result's name. `numeric`, `numericIntrinsic` and
 `inline` take the builtin alone and define what it gives.
 
+`FunctionEmitterBuiltins` has moved (#1039). One of the runtime's functions is
+called by `callRuntime(_:_:_:as:)`, which extends a `Bool` it is given or gives
+as C does: no `zeroext` is written at a call. `callRuntime(builtin, name,
+arguments)` defines what it gives as the builtin's value too, and
+`callForAddress` the same of an address, an Int to Sable. `BuiltinsMore` has
+many of these. A string's length and bytes are `textLength` and `textBytes`.
+It hands `BuiltinsMore`, `Metadata`, `Simd` and `InlineArrays` their builtins
+through the bridge (`builtinMore(_:)`, `simd(_:)`, `fixedBuiltin(_:)`): each
+of those goes as its file takes the builtin alone.
+
 `ownership` is the one helper nearly all share, and is moved: `ownership(builder,
 what, type, value)`. The bridge has it over text, with a builder made for each
 call, for `Metadata` (6); `FunctionEmitter.own` over
@@ -4064,7 +4076,7 @@ when that gives a name, the call loses it.
 1. `Instructions`, `Numeric` and `Witnesses`, by three. They call each other
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
-2. After `Numeric` and `Instructions`: `Builtins`, `BuiltinsMore`, and `Simd`
+2. After `Numeric` and `Instructions`: `BuiltinsMore`, and `Simd`
    with `InlineArrays`. After `Witnesses`: `Metadata`, and `Vectorised` with
    `Plugins` and `Hot`. `CAbi` goes with any of them. Six at most.
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
@@ -4075,10 +4087,10 @@ other waits for it or takes it from the owner's branch:
 | Method | Owner | Also needs it |
 |---|---|---|
 | a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | there: `offsetOf`, `difference` | `Metadata`, as parts of a variable (`LlvmInitializer`) |
-| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` (done) | `Metadata`, `Plugins`, `Hot`, `Debug`; `Builtins` one or two |
+| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` (done) | `Metadata`, `Plugins`, `Hot`, `Debug` |
 | `dllexport` (`LLVMSetDLLStorageClass`) | `CAbi` | `Plugins`, `Hot` |
 
-Inline assembly (`LLVMGetInlineAsm`) is `Builtins`' alone, and `tail` calls
+Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and `tail` calls
 (`LLVMSetTailCall`) `Vectorised`'s, `Plugins`' and `Hot`'s, which go together.
 `memset` and `memcpy` need no method: they are `call`s, whose attributes say
 an address's alignment. Attributes seen only in `LlvmEmitter`'s declarations
@@ -4163,7 +4175,7 @@ today.
 |---|---|---|---|---|
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 (`FunctionEmitter`, `Numeric`, `Instructions` done) | `Builtins`, `BuiltinsMore` (3,150 lines left), an issue a file | size | none | as 2 |
+| 3 (`FunctionEmitter`, `Numeric`, `Instructions`, `Builtins` done) | `BuiltinsMore` (1,640 lines left), an issue a file | size | none | as 2 |
 | 4 (`LlvmEmitterWitnesses` done) | `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Hot`, `Plugins` (5,700 left), three issues | C's calling conventions on targets not at hand | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |

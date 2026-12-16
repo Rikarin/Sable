@@ -58,7 +58,7 @@ extension FunctionEmitter {
     fn pointer(_ value: SilValue) -> LlvmValue => builder.value(.pointer, name(value))
 
     /// The same of one that reaches a phi, whose type it has.
-    fn incoming(_ value: SilValue, _ phi: LlvmValue) -> LlvmValue => builder.value(builder.values[phi.handle].type, name(value))
+    fn incoming(_ value: SilValue, _ phi: LlvmValue) -> LlvmValue => builder.value(builder.type(of: phi), name(value))
 
     /// Says what a SIL value is in LLVM.
     fn define(_ value: SilValue, _ made: LlvmValue) {
@@ -120,17 +120,6 @@ extension FunctionEmitter {
         output.append(label)
         output.append(":\n")
         builder.current = label
-    }
-
-    /// Where a field of an object is.
-    fn fieldAddress(_ name: String, _ object: String, _ classType: ClassType, _ index: Int) {
-        // Where its metadata, made at run time, says (#297).
-        if classType.isLaidOutAtRunTime {
-            line("\(name) = call ptr @sable_field_address(ptr \(object), i64 \(index), ptr \(opaqueMetadataText(classType)))")
-            return
-        }
-
-        line("\(name) = getelementptr inbounds \(LlvmEmitter.objectType(classType)), ptr \(object), i32 0, i32 \(LlvmEmitter.objectSlot(classType, index))")
     }
 
     fn trapIf(_ condition: String, _ message: String) {
@@ -238,18 +227,12 @@ extension FunctionEmitter {
         share(type, builder.value(LlvmEmitter.llvmValueType(type), value))
     }
 
-    fn shareValue(_ share: BuiltinInst, _ operand: String) -> String => text(shareValue(share, pointer(operand)))
-
     fn shareInto(_ owner: String, _ share: () -> (), _ mayBeNull: Bool) {
         shareInto(pointer(owner), share, mayBeNull)
     }
 
     fn shareIntoArray(_ slot: String, _ element: SilType, _ value: String) {
         shareIntoArray(pointer(slot), element, builder.value(LlvmEmitter.llvmValueType(element), value))
-    }
-
-    fn branchIfSole(_ also: String, _ strongField: String, _ yes: String, _ no: String, _ shared: Bool) {
-        branchIfSole(builder.value(.i1, also), pointer(strongField), builder.block(named: yes), builder.block(named: no), shared)
     }
 
     // ---- Constants ------------------------------------------------------
@@ -290,8 +273,6 @@ extension FunctionEmitter {
 
     fn makeSlice(_ type: SliceType, _ buffer: String, _ start: String, _ count: String) -> String => text(makeSlice(type, pointer(buffer), index(start), index(count)))
 
-    fn runAddress(_ slice: String, _ type: SliceType) -> String => text(runAddress(self.slice(type, slice), type))
-
     fn sliceElement(_ slice: String, _ index: String, _ type: SliceType, check: Bool = true, elements: Int = 1) -> String =>
         text(sliceElement(self.slice(type, slice), self.index(index), type, check: check, elements: elements))
 
@@ -325,6 +306,44 @@ extension FunctionEmitter {
 
     fn mutableElement(_ slot: String, _ index: String, _ arrayType: ArrayType, share: (() -> ())? = none) -> String =>
         text(mutableElement(pointer(slot), self.index(index), arrayType, share: share))
+}
+
+// The builtins' functions not moved, which FunctionEmitterBuiltins.sb calls:
+// each given its operands, and giving its result, as text.
+extension FunctionEmitter {
+    fn operandTexts(_ builtin: BuiltinInst) -> String[>..] => builtin.operands.map { self.name($0) }
+
+    /// What names a builtin's value as the next temporary.
+    fn resultText(_ builtin: BuiltinInst) -> () -> String => {
+        let made = self.fresh()
+        self.names[builtin] = made
+        return made
+    }
+
+    /// Asked of every builtin, so that its operands are made text only
+    /// where it, or the first of them, is an inline array's.
+    fn fixedBuiltin(_ builtin: BuiltinInst) -> Bool {
+        var isFixed = builtin.type is FixedArrayType
+        if !isFixed && !builtin.operands.isEmpty {
+            let first = builtin.operands[0].type
+            isFixed = first is FixedArrayType || (first as? AddressType)?.pointee is FixedArrayType
+        }
+
+        return isFixed && fixedBuiltin(builtin, operandTexts(builtin), resultText(builtin))
+    }
+
+    fn simd(_ builtin: BuiltinInst) {
+        simd(builtin, operandTexts(builtin), resultText(builtin))
+    }
+
+    fn builtinMore(_ builtin: BuiltinInst) {
+        let operands = operandTexts(builtin)
+        if !metadataBuiltin(builtin, operands) {
+            builtinMore(builtin, operands, resultText(builtin))
+        }
+    }
+
+    fn lendHeader(_ elements: LlvmValue, _ count: LlvmValue) -> LlvmValue => pointer(lendHeader(text(elements), text(count)))
 }
 
 extension LlvmText {

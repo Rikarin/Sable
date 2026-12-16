@@ -1,19 +1,12 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/LlvmEmitter.cs, lines 5594-6951: FunctionEmitter's
-// Builtin, from its start through the second switch's cases up to
-// 'string_buffer_make'. The rest of that switch, and what follows it (the
-// comparisons, and the error for a builtin with no lowering), is
-// 'builtinMore' (FunctionEmitterBuiltinsMore.sb), which the second match's
-// default arm calls.
+// The builtins a function calls by name, up to the strings' buffers: the
+// rest are in FunctionEmitterBuiltinsMore.sb, which the last arm of the
+// match calls. The runtime's functions are called as C calls them
+// ('callRuntime').
 //
-// The C#'s local function 'Result' is the closure 'result'. A C# case with a
-// 'when' guard is a 'case let x where ...' arm, in the same place, so that the
-// order in which the arms are tried is the C#'s. 'SilBuiltins.BlackBox' and
-// 'Coverage.Builtin' are matched by their text, "black_box" and
-// "coverage_hit": a pattern is a literal here. The two 'ref_is_unique'
-// cases are one arm calling 'refIsUniqueArray' or 'refIsUnique', after the
-// match. The C#'s 'Continue' is 'continueAt' ('continue' is a keyword).
+// 'SilBuiltins.BlackBox' and 'Coverage.Builtin' are matched by their text,
+// "black_box" and "coverage_hit": a pattern is a literal here.
 
 import Compiler.SIL
 import Sable.Collections
@@ -21,32 +14,10 @@ import Sable.Text
 
 extension FunctionEmitter {
     fn builtin(_ builtin: BuiltinInst) {
-        var operands: String[>..] = []
-        for operand in builtin.operands {
-            operands.append(name(operand))
-        }
-
-        let result = {
-            let made = self.fresh()
-            self.names[builtin] = made
-            return made
-        }
-
         // The runtime's C function of a '@builtin' no table has (#751),
         // passed what it is given as C takes it.
         if builtin.name.hasPrefix(SilBuiltins.runtimePrefix) {
-            var passed: String[>..] = []
-            for i in 0..<operands.count {
-                passed.append("\(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.operands[i].type)!, parameter: true)) \(operands[i])")
-            }
-
-            let call = "@\(builtin.name)(\(passed.joined(separator: ", ")))"
-            if builtin.type == .unit {
-                line("call void \(call)")
-            } else {
-                line("\(result()) = call \(LlvmEmitter.runtimeCallType(SilBuiltins.runtimeKind(builtin.type)!)) \(call)")
-            }
-
+            callRuntime(builtin, builtin.name, builtin.operands.map { self.value($0) })
             return
         }
 
@@ -56,7 +27,7 @@ extension FunctionEmitter {
         }
 
         // An inline array's (#304): its elements where it is.
-        if fixedBuiltin(builtin, operands, result) {
+        if fixedBuiltin(builtin) {
             return
         }
 
@@ -65,73 +36,27 @@ extension FunctionEmitter {
             return
         }
 
-        // Bytes read as an integer: the last byte's index checked as an
-        // element's would be, and a negative offset refused, so that all
-        // of them are in the slice; then one load, aligned or not.
         if builtin.name.hasPrefix("bytes_load_") {
-            let integer = LlvmEmitter.type(builtin.type)
-            let width = SilType.integerInfo(builtin.type)!.bits / 8
-            let first = builtin.operands[0].type is ArrayType
-                ? inlineElement(operands[0], operands[1], (builtin.operands[0].type as! ArrayType).element, elements: width)
-                : sliceElement(operands[0], operands[1], builtin.operands[0].type as! SliceType, elements: width)
-            line("\(result()) = load \(integer), ptr \(first), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
+            loadFromBytes(builtin)
             return
         }
 
-        // An integer written as bytes: the slice made the only reference to
-        // its run and the last byte's index checked, as writing that byte
-        // would, then one store.
         if builtin.name.hasPrefix("bytes_store_") {
-            let integer = LlvmEmitter.type(builtin.operands[2].type)
-            let width = SilType.integerInfo(builtin.operands[2].type)!.bits / 8
-            if let bytes = (builtin.operands[0].type as! AddressType).pointee as? ArrayType {
-                if !builtin.name.hasPrefix("bytes_store_array_unique_") {
-                    makeUnique(operands[0], bytes)
-                }
-
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0])")
-                let start = inlineElement(array, operands[1], bytes.element, elements: width)
-                line("store \(integer) \(operands[2]), ptr \(start), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
-                return
-            }
-
-            let written = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-            var first: String
-            if builtin.name.hasPrefix("bytes_store_unique_") {
-                // The only reference to its buffer already (an array's
-                // place viewed in place): the index checked, and no call.
-                let slice = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(written)), ptr \(operands[0])")
-                first = sliceElement(slice, operands[1], written, elements: width)
-            } else {
-                negativeOffsetTraps(operands[1])
-                let lastIndex = fresh()
-                let from = fresh()
-                line("\(lastIndex) = add i64 \(operands[1]), \(width - 1)")
-                let last = sliceMutableElement(operands[0], lastIndex, written)
-                line("\(from) = getelementptr inbounds i8, ptr \(last), i64 \(1 - width)")
-                first = from
-            }
-
-            line("store \(integer) \(operands[2]), ptr \(first), align 1, !tbaa \(LlvmEmitter.tbaaScalar)")
+            storeAsBytes(builtin)
             return
         }
 
         if builtin.name.hasPrefix("bitcast_") {
             // A BF16's bits, and an F16's on wasm32 (LlvmEmitter.halfBits),
             // are the value itself.
-            if LlvmEmitter.type(builtin.operands[0].type) == LlvmEmitter.type(builtin.type) {
-                names[builtin] = operands[0]
-                return
-            }
-
-            line("\(result()) = bitcast \(LlvmEmitter.type(builtin.operands[0].type)) \(operands[0]) to \(LlvmEmitter.type(builtin.type))")
+            let given = value(builtin.operands[0])
+            let type = LlvmEmitter.llvmType(builtin.type)
+            define(builtin, LlvmEmitter.llvmType(builtin.operands[0].type) == type ? given : builder.convert(.Bits, given, to: type))
             return
         }
 
         if SimdBuiltins.isSimd(builtin.name) {
-            simd(builtin, operands, result)
+            simd(builtin)
             return
         }
 
@@ -153,166 +78,41 @@ extension FunctionEmitter {
             return
         }
 
+        let builder = self.builder
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
+        // An operand that is an address, or an object's, held as an Int.
+        let address = { (index: Int) in self.rawAddress(given(index)) }
         match builtin.name {
             // A task: its root frame's start, resume and drop functions,
             // what the start is given, its priority, and whether it is detached.
-            case "task_spawn" => {
-                let handle = fresh()
-                line("\(handle) = call ptr @sable_task_spawn(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]), ptr \(operands[3]), i64 \(operands[4]), i1 zeroext \(operands[5]))")
-                line("\(result()) = ptrtoint ptr \(handle) to i64")
-                return
-            }
-
-            case "task_priority" => {
-                line("\(result()) = call i64 @sable_task_priority()")
-                return
-            }
-
-            case "task_timed_begin" => {
-                line("call void @sable_task_timed_begin()")
-                return
-            }
-
-            case "task_timed_end" => {
-                line("call void @sable_task_timed_end()")
-                return
-            }
-
-            case "task_timed_woken" => {
-                line("\(result()) = call zeroext i1 @sable_task_timed_woken()")
-                return
-            }
-
-            case "task_spawn_cancelled" => {
-                line("call void @sable_task_spawn_cancelled()")
-                return
-            }
-
-            case "task_handler_push" => {
-                line("call void @sable_task_handler_push(ptr \(operands[0]), ptr \(operands[1]))")
-                return
-            }
-
-            case "task_handler_pop" => {
-                line("call void @sable_task_handler_pop()")
-                return
-            }
+            case "task_spawn" => callForAddress(builtin, "sable_task_spawn", [given(0), given(1), given(2), given(3), given(4), given(5)])
+            case "task_priority", "task_timed_begin", "task_timed_end", "task_timed_woken", "task_spawn_cancelled", "task_handler_pop", "task_is_cancelled",
+                "task_run_until_main", "epoch_pin", "epoch_unpin", "epoch_advance", "random_bits", "trust_load" => callRuntime(builtin, "sable_\(builtin.name)", [])
+            case "task_handler_push", "task_main_browser", "string_concat", "string_compare" => callRuntime(builtin, "sable_\(builtin.name)", [given(0), given(1)])
+            case "print_String"                                                              => callRuntime(builtin, "sable_print_string", [given(0)])
 
             // Groups, by handle: their children, in the order they finish.
-            case "task_group_new" => {
-                let group = fresh()
-                line("\(group) = call ptr @sable_group_new()")
-                line("\(result()) = ptrtoint ptr \(group) to i64")
-                return
-            }
-
-            case "task_group_add" => {
-                let group = fresh()
-                let task = fresh()
-                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(task) = inttoptr i64 \(operands[1]) to ptr")
-                line("call void @sable_group_add(ptr \(group), ptr \(task))")
-                return
-            }
-
-            case "task_group_take" => {
-                let group = fresh()
-                let task = fresh()
-                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(task) = call ptr @sable_group_take(ptr \(group))")
-                line("\(result()) = ptrtoint ptr \(task) to i64")
-                return
-            }
-
-            case "task_group_free" => {
-                let group = fresh()
-                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
-                line("call void @sable_group_free(ptr \(group))")
-                return
-            }
-
-            case "async_group_wait" => {
-                let group = fresh()
-                line("\(group) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call zeroext i1 @sable_group_wait(ptr \(group))")
-                return
-            }
-
-            case "task_release", "task_cancel" => {
-                let handle = fresh()
-                line("\(handle) = inttoptr i64 \(operands[0]) to ptr")
-                line("call void @sable_\(builtin.name)(ptr \(handle))")
-                return
-            }
+            case "task_group_new"              => callForAddress(builtin, "sable_group_new", [])
+            case "task_group_add"              => callRuntime(builtin, "sable_group_add", [address(0), address(1)])
+            case "task_group_take"             => callForAddress(builtin, "sable_group_take", [address(0)])
+            case "task_group_free"             => callRuntime(builtin, "sable_group_free", [address(0)])
+            case "async_group_wait"            => callRuntime(builtin, "sable_group_wait", [address(0)])
+            case "task_release", "task_cancel" => callRuntime(builtin, "sable_\(builtin.name)", [address(0)])
 
             // The places a task waits (AsyncLowering): each says whether it must suspend.
-            case "async_wait" => {
-                let handle = fresh()
-                line("\(handle) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call zeroext i1 @sable_task_wait(ptr \(handle))")
-                return
-            }
-
-            case "async_yield" => {
-                line("\(result()) = call zeroext i1 @sable_task_yield()")
-                return
-            }
-
-            case "async_sleep" => {
-                line("\(result()) = call zeroext i1 @sable_task_sleep(i64 \(operands[0]))")
-                return
-            }
-
-            case "async_frame_free" => {
-                line("call void @sable_frame_free(ptr \(operands[0]))")
-                return
-            }
-
-            case "task_is_cancelled" => {
-                line("\(result()) = call zeroext i1 @sable_task_is_cancelled()")
-                return
-            }
-
-            case "task_drain" => {
-                line("call void @sable_tasks_drain()")
-                return
-            }
-
-            case "object_moved_out" => {
-                line("call void @sable_object_moved_out(ptr \(operands[0]))")
-                return
-            }
-
-            case "object_unmade" => {
-                line("call void @sable_object_unmade(ptr \(operands[0]))")
-                return
-            }
-
-            case "task_run_until_main" => {
-                line("call void @sable_task_run_until_main()")
-                return
-            }
-
-            // A browser's async entry: its frame and its finish, polled by the runtime.
-            case "task_main_browser" => {
-                line("\(result()) = call i64 @sable_task_main_browser(ptr \(operands[0]), ptr \(operands[1]))")
-                return
-            }
+            case "async_wait"                                                                      => callRuntime(builtin, "sable_task_wait", [address(0)])
+            case "async_yield"                                                                     => callRuntime(builtin, "sable_task_yield", [])
+            case "async_sleep"                                                                     => callRuntime(builtin, "sable_task_sleep", [given(0)])
+            case "async_frame_free"                                                                => callRuntime(builtin, "sable_frame_free", [given(0)])
+            case "task_drain"                                                                      => callRuntime(builtin, "sable_tasks_drain", [])
+            case "object_moved_out", "object_unmade", "string_count", "trust_free", "coverage_hit" => callRuntime(builtin, "sable_\(builtin.name)", [given(0)])
 
             // A buffer unmarked as shared where it is the only reference to
             // it: the runtime looks, as the empty array has none.
-            case "array_unshare" => {
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                line("call void @sable_array_unshare(ptr \(array))")
-                return
-            }
+            case "array_unshare" => callRuntime(builtin, "sable_array_unshare", [builder.load(.pointer, given(0), facts: LoadFacts.reference)])
 
             // A value crossing from one task to another: its objects shared.
-            case "share" => {
-                share(builtin.operands[0].type, operands[0])
-                return
-            }
+            case "share" => share(builtin.operands[0].type, given(0))
 
             // A value about to be stored into an object, or what storage
             // inside it holds now: shared too, if the object is — its
@@ -320,7 +120,6 @@ extension FunctionEmitter {
             // SABLE_IMMORTAL (1), which any thread reaches. The object
             // itself, or the array's buffer or the box in a slot.
             case "share_into", "share_into_at" => {
-                var owner = operands[0]
                 let inSlot = builtin.operands[0].type is AddressType
                 // An object made here with no header is never shared
                 // (StackHeaders): nothing to look at, nor any word to read.
@@ -328,23 +127,13 @@ extension FunctionEmitter {
                     return
                 }
 
-                if inSlot {
-                    owner = fresh()
-                    line("\(owner) = load ptr, ptr \(operands[0])")
-                }
-
+                let owner = inSlot ? builder.load(.pointer, given(0)) : given(0)
                 if builtin.operands.count == 3 {
-                    let described = builtin.operands[2]
-                    shareInto(owner, {
-                        self.line("call void @sable_opaque_share(ptr \(operands[1]), ptr \(self.name(described)))")
-                    }, true)
+                    shareInto(owner, { self.callRuntime("sable_opaque_share", .void, [given(1), given(2)]) }, true)
                     return
                 }
 
-                shareInto(owner, {
-                    self.share(FunctionEmitter.shareable(builtin), self.shareValue(builtin, operands[1]))
-                }, inSlot)
-                return
+                shareInto(owner, { self.share(FunctionEmitter.shareable(builtin), self.shareValue(builtin, given(1))) }, inSlot)
             }
 
             // Into a global, which every thread reaches: if there are any
@@ -360,93 +149,58 @@ extension FunctionEmitter {
                     return
                 }
 
-                let threads = fresh()
-                let several = fresh()
-                let shareLabel = newLabel("share")
-                let after = newLabel("shared")
-                line("\(threads) = load atomic i8, ptr @sable_threaded monotonic, align 1")
-                line("\(several) = icmp ne i8 \(threads), 0")
-                line("br i1 \(several), label %\(shareLabel), label %\(after)")
-                continueAt(shareLabel)
-                share(FunctionEmitter.shareable(builtin), shareValue(builtin, operands[0]))
-                line("br label %\(after)")
-                continueAt(after)
-                return
+                let sharing = builder.block("share")
+                let after = builder.block("shared")
+                let threads = builder.load(.i8, builder.named("sable_threaded"), align: 1, ordering: .Monotonic)
+                builder.branch(if: builder.compare(.NotEqual, threads, builder.integer(.i8, 0)), sharing, after)
+                builder.start(sharing)
+                share(FunctionEmitter.shareable(builtin), shareValue(builtin, given(0)))
+                builder.branch(after)
+                builder.start(after)
             }
 
             // Raw memory (RawPtr, NativeMemory): addresses as Ints. The
             // runtime allocates at any alignment; bytes are moved and
             // filled by LLVM's own memmove and memset.
-            case "raw_alloc" => {
-                let room = fresh()
-                line("\(room) = call ptr @sable_raw_alloc(i64 \(operands[0]), i64 \(operands[1]))")
-                line("\(result()) = ptrtoint ptr \(room) to i64")
-                return
-            }
-
-            case "raw_free" => {
-                line("call void @sable_raw_free(ptr \(rawAddress(operands[0])))")
-                return
-            }
-
-            case "raw_copy" => {
-                line("call void @llvm.memmove.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])), i64 \(operands[2]), i1 false)")
-                return
-            }
-
-            case "raw_fill" => {
-                line("call void @llvm.memset.p0.i64(ptr \(rawAddress(operands[0])), i8 \(operands[1]), i64 \(operands[2]), i1 false)")
-                return
-            }
+            case "raw_alloc" => callForAddress(builtin, "sable_raw_alloc", [given(0), given(1)])
+            case "raw_free"  => callRuntime(builtin, "sable_raw_free", [address(0)])
+            case "raw_copy"  => builder.call("llvm.memmove.p0.p0.i64", .void, [address(0), address(1), given(2), builder.boolean(false)])
+            case "raw_fill"  => builder.call("llvm.memset.p0.i64", .void, [address(0), given(1), given(2), builder.boolean(false)])
 
             case "raw_from_bytes" => {
                 let type = builtin.operands[1].type as! SliceType
-                let someLabel = newLabel("bytes")
-                let after = newLabel("after")
-                let empty = fresh()
-                let count = slicePart(operands[1], type, 2)
-                line("\(empty) = icmp eq i64 \(count), 0")
-                line("br i1 \(empty), label %\(after), label %\(someLabel)")
-                continueAt(someLabel)
-                let first = sliceElement(operands[1], "0", type, check: false)
-                line("call void @llvm.memcpy.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(first), i64 \(count), i1 false)")
-                line("br label %\(after)")
-                continueAt(after)
-                return
+                let empty = builder.name()
+                let count = builder.part(given(1), [2])
+                whereAny(count, as: empty) {
+                    let first = self.sliceElement(given(1), builder.integer(.i64, 0), type, check: false)
+                    self.copyBytes(to: address(0), from: first, count)
+                }
             }
 
             case "array_append_raw" => {
                 let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
                 siteForRuntime()
-                line("call void @sable_array_append_raw(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), ptr \(rawAddress(operands[1])), i64 \(operands[2]))")
-                return
+                callRuntime(builtin, "sable_array_append_raw", [given(0), arrayMetadataOf(arrayType), address(1), given(2)])
             }
 
             // The slice made the only reference to its run first, as a
             // write of its first byte would.
             case "bytes_from_raw" => {
-                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let empty = fresh()
-                let someLabel = newLabel("bytes")
-                let after = newLabel("after")
-                line("\(empty) = icmp eq i64 \(operands[3]), 0")
-                line("br i1 \(empty), label %\(after), label %\(someLabel)")
-                continueAt(someLabel)
-                let first = sliceMutableElement(operands[0], operands[1], type)
-                line("call void @llvm.memcpy.p0.p0.i64(ptr \(first), ptr \(rawAddress(operands[2])), i64 \(operands[3]), i1 false)")
-                line("br label %\(after)")
-                continueAt(after)
-                return
+                let type = FunctionEmitter.sliceAt(builtin.operands[0])
+                whereAny(given(3), as: builder.name()) {
+                    let first = self.sliceMutableElement(given(0), given(1), type)
+                    self.copyBytes(to: first, from: address(2), given(3))
+                }
             }
 
             // A value at an address: copied out (retained), moved out (as
             // it is), or moved in. An opaque one through its buffer, by its
             // value witnesses. Aligned as its type is, or to a byte.
             case "raw_load", "raw_load_unaligned", "raw_take" => {
-                let at = rawAddress(operands[0])
+                let at = address(0)
                 if LlvmEmitter.held(builtin.type) {
-                    let buffer = opaqueBufferText(builtin.type)
-                    names[builtin] = buffer
+                    let buffer = opaqueBuffer(builtin.type)
+                    define(builtin, buffer)
                     if builtin.name == "raw_take" {
                         opaqueMove(builtin.type, buffer, at)
                     } else {
@@ -457,1046 +211,755 @@ extension FunctionEmitter {
                 }
 
                 let align = builtin.name == "raw_load_unaligned" ? 1 : TypeLayout.align(builtin.type).max(other: 1)
-                let type = LlvmEmitter.type(builtin.type)
-                let value = result()
+                let type = LlvmEmitter.llvmType(builtin.type)
+                let name = builder.name()
                 // Frozen (LlvmEmitterFacts.sb): raw memory may never have
                 // been written, and its undefined bits would make the
                 // value, passed on as 'noundef', undefined behaviour. A
                 // reference read so is the program's to have put there.
-                if type == "ptr" {
-                    line("\(value) = load ptr, ptr \(at), align \(align)")
-                } else {
-                    let loaded = fresh()
-                    line("\(loaded) = load \(type), ptr \(at), align \(align)")
-                    line("\(value) = freeze \(type) \(loaded)")
-                }
-
+                let value = type.kind == .Pointer
+                    ? builder.load(type, at, align: align, as: name)
+                    : builder.freeze(builder.load(type, at, align: align), as: name)
+                define(builtin, value)
                 if builtin.name != "raw_take" {
                     own(true, builtin.type, value)
                 }
-
-                return
             }
 
             case "raw_init", "raw_init_unaligned" => {
-                let at = rawAddress(operands[0])
+                let at = address(0)
                 let type = builtin.operands[1].type
                 // Whose the memory is, and which threads reach it, no one knows: shared.
                 if !type.isTrivial {
-                    share(type, operands[1])
+                    share(type, given(1))
                 }
 
                 if LlvmEmitter.held(type) {
-                    opaqueMove(type, at, operands[1])
+                    opaqueMove(type, at, given(1))
                     return
                 }
 
-                let align = builtin.name == "raw_init_unaligned" ? 1 : TypeLayout.align(type).max(other: 1)
-                line("store \(LlvmEmitter.type(type)) \(operands[1]), ptr \(at), align \(align)")
-                return
+                builder.store(given(1), at, align: builtin.name == "raw_init_unaligned" ? 1 : TypeLayout.align(type).max(other: 1))
             }
 
             // Actors: where the running task is, by identity (an actor
             // object's address, 1 for the main actor, 0 for anywhere), and
             // a hop to one — a place the task may suspend.
-            case "address_to_int" => {
-                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
-                return
-            }
-
+            //
             // Where a value, an array's elements or a slice's are, for C,
             // and the end of it: for the passes, not for the machine.
-            case "address_begin" => {
-                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
-                return
-            }
-
-            case "address_end", "slice_end", "forget" => {
-                return
-            }
-
-            case "enum_take_payload" => {
-                names[builtin] = operands[0]
-                return
-            }
-
-            // The slice made the only reference to its run first: the check
-            // inline (no buffer, or one of its own kind or lent from the
-            // frame with one reference, is unique already), the runtime's
-            // copy only for the rest.
-            case "array_address" => {
-                let addressed = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let metadata = arrayMetadataText(ArrayType(addressed.element))
-                let held = fresh()
-                let isNull = fresh()
-                let check = newLabel("shared")
-                let copy = newLabel("copy")
-                let done = newLabel("unique")
-                line("\(held) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                line("\(isNull) = icmp eq ptr \(held), null")
-                line("br i1 \(isNull), label %\(done), label %\(check)")
-                continueAt(check)
-                let typeField = fresh()
-                let type = fresh()
-                let own = fresh()
-                let lent = fresh()
-                let either = fresh()
-                let strongField = fresh()
-                line("\(typeField) = getelementptr inbounds %SableObjectHeader, ptr \(held), i32 0, i32 0")
-                line("\(type) = load ptr, ptr \(typeField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(own) = icmp eq ptr \(type), \(metadata)")
-                line("\(lent) = icmp eq ptr \(type), @sable_lent_array_metadata")
-                line("\(either) = or i1 \(own), \(lent)")
-                line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(held), i32 0, i32 1")
-                branchIfSole(either, strongField, done, copy, false)
-                continueAt(copy)
-                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(metadata))")
-                line("br label %\(done)")
-                continueAt(done)
-                let slice = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(addressed)), ptr \(operands[0])")
-                names[builtin] = runAddress(slice, addressed)
-                return
-            }
+            case "address_to_int", "address_begin", "object_address" => define(builtin, builder.convert(.PointerToInteger, given(0), to: .i64))
+            case "address_end", "slice_end", "forget"                => { }
+            case "enum_take_payload"                                 => define(builtin, given(0))
+            case "array_address"                                     => define(builtin, changedRunAddress(given(0), FunctionEmitter.sliceAt(builtin.operands[0])))
 
             // An inline array's view lent to change: the only reference
             // to its run already (LendInlineArrays.uniqueWrites).
             case "array_address_unique" => {
-                let addressed = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let slice = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(addressed)), ptr \(operands[0])")
-                names[builtin] = runAddress(slice, addressed)
-                return
+                let addressed = FunctionEmitter.sliceAt(builtin.operands[0])
+                define(builtin, runAddress(builder.load(LlvmEmitter.llvmType(addressed), given(0)), addressed))
             }
 
-            case "slice_address" => {
-                names[builtin] = runAddress(operands[0], builtin.operands[0].type as! SliceType)
-                return
-            }
+            case "slice_address" => define(builtin, runAddress(given(0), builtin.operands[0].type as! SliceType))
 
             // A function's C entry: emitted with the exported functions'.
             case "c_address" => {
                 let entry = (builtin.operands[0] as! FunctionRefInst).function
                 emitter.cEntries.insert(entry)
-                line("\(result()) = ptrtoint ptr @\(LlvmEmitter.cEntry(entry)) to i64")
-                return
+                define(builtin, builder.convert(.PointerToInteger, builder.named(LlvmEmitter.cEntry(entry)), to: .i64))
             }
 
-            case "task_actor_current" => {
-                let actorPointer = fresh()
-                line("\(actorPointer) = call ptr @sable_actor_current()")
-                line("\(result()) = ptrtoint ptr \(actorPointer) to i64")
-                return
-            }
-
-            case "async_hop" => {
-                let actorPointer = fresh()
-                line("\(actorPointer) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call zeroext i1 @sable_actor_hop(ptr \(actorPointer))")
-                return
-            }
+            case "task_actor_current" => callForAddress(builtin, "sable_actor_current", [])
+            case "async_hop"          => callRuntime(builtin, "sable_actor_hop", [address(0)])
 
             // Locks and conditions, by handle (runtime/locks.c).
-            case "lock_new", "rwlock_new", "condition_new" => {
-                let lock = fresh()
-                line("\(lock) = call ptr @sable_\(builtin.name)()")
-                line("\(result()) = ptrtoint ptr \(lock) to i64")
-                return
-            }
-
-            case "lock_free", "lock_acquire", "lock_acquire_later", "lock_release", "condition_free", "condition_signal", "condition_broadcast", "rwlock_free", "rwlock_write", "rwlock_write_done" => {
-                line("call void @sable_\(builtin.name)(ptr \(rawAddress(operands[0])))")
-                return
-            }
-
-            case "lock_try_acquire" => {
-                line("\(result()) = call zeroext i1 @sable_lock_try_acquire(ptr \(rawAddress(operands[0])))")
-                return
-            }
+            case "lock_new", "rwlock_new", "condition_new" => callForAddress(builtin, "sable_\(builtin.name)", [])
 
             // Epochs (runtime/epochs.c): what a lock-free collection reads its
             // shared pointers under, and frees what it unlinked through.
-            case "epoch_pin", "epoch_unpin" => {
-                line("call void @sable_\(builtin.name)()")
-                return
-            }
-
-            case "epoch_retire" => {
-                line("call void @sable_epoch_retire(ptr \(rawAddress(operands[0])))")
-                return
-            }
-
-            case "epoch_advance" => {
-                line("\(result()) = call i64 @sable_epoch_advance()")
-                return
+            case "lock_free", "lock_acquire", "lock_acquire_later", "lock_release", "condition_free", "condition_signal", "condition_broadcast", "rwlock_free", "rwlock_write",
+                "rwlock_write_done", "epoch_retire" => callRuntime(builtin, "sable_\(builtin.name)", [address(0)])
+            case "lock_try_acquire" => {
+                let name = builder.name()
+                define(builtin, callRuntime("sable_lock_try_acquire", .i1, [address(0)], as: name))
             }
 
             case "rwlock_read" => {
-                let counted = fresh()
-                line("\(counted) = call ptr @sable_rwlock_read(ptr \(rawAddress(operands[0])))")
-                line("\(result()) = ptrtoint ptr \(counted) to i64")
-                return
+                let name = builder.name()
+                let counted = callRuntime("sable_rwlock_read", .pointer, [address(0)], as: name)
+                define(builtin, builder.convert(.PointerToInteger, counted, to: .i64))
             }
 
-            case "rwlock_read_done" => {
-                line("call void @sable_rwlock_read_done(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])))")
-                return
-            }
-
-            case "condition_wait" => {
-                line("call void @sable_condition_wait(ptr \(rawAddress(operands[0])), ptr \(rawAddress(operands[1])), i64 \(operands[2]))")
-                return
-            }
+            case "rwlock_read_done" => callRuntime(builtin, "sable_rwlock_read_done", [address(0), address(1)])
+            case "condition_wait"   => callRuntime(builtin, "sable_condition_wait", [address(0), address(1), given(2)])
 
             // Wait lists, by handle: what a channel's receivers park in.
-            case "task_waitlist_new" => {
-                let list = fresh()
-                line("\(list) = call ptr @sable_waitlist_new()")
-                line("\(result()) = ptrtoint ptr \(list) to i64")
-                return
-            }
-
-            case "task_waitlist_free", "task_waitlist_wake", "task_waitlist_wake_one", "task_waitlist_grant" => {
-                let list = fresh()
-                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
-                line("call void @sable_\(builtin.name.slice(from: 5, to: builtin.name.count))(ptr \(list))")
-                return
-            }
+            case "task_waitlist_new" => callForAddress(builtin, "sable_waitlist_new", [])
+            case "task_waitlist_free", "task_waitlist_wake", "task_waitlist_wake_one", "task_waitlist_grant", "task_waitlist_ticket" =>
+                callRuntime(builtin, "sable_\(builtin.name.slice(from: 5, to: builtin.name.count))", [address(0)])
 
             // A socket to be ready (the reactor), and work on the blocking pool.
-            case "async_io_wait" => {
-                line("\(result()) = call zeroext i1 @sable_task_io_wait(i64 \(operands[0]), i1 zeroext \(operands[1]))")
-                return
-            }
-
-            case "async_blocking" => {
-                line("\(result()) = call zeroext i1 @sable_task_blocking(ptr \(operands[0]), ptr \(operands[1]))")
-                return
-            }
+            case "async_io_wait"  => callRuntime(builtin, "sable_task_io_wait", [given(0), given(1)])
+            case "async_blocking" => callRuntime(builtin, "sable_task_blocking", [given(0), given(1)])
 
             // Sockets (runtime/net.c), by handle: each builtin the runtime's
             // function of its name, a slice its buffer, start and count,
             // and an array given the metadata to make it with. And threads
             // (runtime/parallel.c), and their and tasks' locals.
-            case "thread_local_find" => {
-                define(builtin, findThreadLocal(value(builtin.operands[0])))
-                return
-            }
+            case "thread_local_find" => define(builtin, findThreadLocal(given(0)))
 
             // A call site's callee counted (SIL's CallProfile.cs): a closure by its code.
-            case "profile_count" => {
-                line("call void @sable_profile_count(ptr @sable_profile_table, i64 \(operands[0]), ptr \(text(code(builtin.operands[1]))))")
-                return
-            }
-
+            case "profile_count" => callRuntime(builtin, "sable_profile_count", [builder.named("sable_profile_table"), given(0), code(builtin.operands[1])])
             case "function_is" => {
-                line("\(result()) = icmp eq ptr \(text(code(builtin.operands[0]))), \(operands[1])")
-                return
+                let name = builder.name()
+                define(builtin, builder.compare(.Equal, code(builtin.operands[0]), given(1), as: name))
             }
 
-            case "closure_context_borrowed" => {
-                line("\(result()) = extractvalue { ptr, ptr } \(operands[0]), 1")
-                return
-            }
-
+            case "closure_context_borrowed" => define(builtin, builder.part(given(0), [1]))
             case "closure_context" => {
-                let context = result()
-                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
+                let context = builder.part(given(0), [1])
+                define(builtin, context)
                 own(true, .object, context)
-                return
             }
 
-            // Freed here: none remembered is found again (FindThreadLocal).
+            // Freed here: none remembered is found again (findThreadLocal).
             case "thread_local_free" => {
-                line("store i64 0, ptr \(text(threadLocalCache().key))")
-                line("call void @sable_thread_local_free(i64 \(operands[0]))")
-                return
+                builder.store(builder.integer(.i64, 0), threadLocalCache().key)
+                callRuntime(builtin, "sable_thread_local_free", [given(0)])
             }
 
             // A call into the runtime and no more: its C function, given
             // the operands, an address as a pointer.
             case let runtimeCall where SilBuiltins.runtimeCall(runtimeCall) != none => {
-                let (callResult, callParameters) = SilBuiltins.runtimeCall(runtimeCall)!
-                var passed: String[>..] = []
-                var i = 0
-                for kind in callParameters {
-                    passed.append(kind == 'p' ? "ptr \(rawAddress(operands[i]))" : "\(LlvmEmitter.runtimeCallType(kind, parameter: true)) \(operands[i])")
-                    i += 1
+                let (made, parameters) = SilBuiltins.runtimeCall(runtimeCall)!
+                var passed: LlvmValue[>..] = []
+                for kind in parameters {
+                    passed.append(kind == 'p' ? address(passed.count) : given(passed.count))
                 }
 
-                let call = "@sable_\(runtimeCall)(\(passed.joined(separator: ", ")))"
-                match callResult {
-                    case 'v' => line("call void \(call)")
-                    case 'p' => {
-                        let pointer = fresh()
-                        line("\(pointer) = call ptr \(call)")
-                        line("\(result()) = ptrtoint ptr \(pointer) to i64")
-                    }
-
-                    default => line("\(result()) = call \(LlvmEmitter.runtimeCallType(callResult)) \(call)")
+                if made == 'p' {
+                    callForAddress(builtin, "sable_\(runtimeCall)", passed)
+                } else {
+                    callRuntime(builtin, "sable_\(runtimeCall)", passed)
                 }
-
-                return
             }
 
             case let net where net.hasPrefix("net_") || net.hasPrefix("thread_") || net.hasPrefix("task_local_") => {
-                var passed: String[>..] = []
-                for i in 0..<operands.count {
-                    let type = builtin.operands[i].type
-                    if let slice = type as? SliceType {
-                        passed.append("ptr \(slicePart(operands[i], slice, 0))")
-                        passed.append("i64 \(slicePart(operands[i], slice, 1))")
-                        passed.append("i64 \(slicePart(operands[i], slice, 2))")
+                var passed: LlvmValue[>..] = []
+                for operand in builtin.operands {
+                    let value = self.value(operand)
+                    if operand.type is SliceType {
+                        passed.append(builder.part(value, [0]))
+                        passed.append(builder.part(value, [1]))
+                        passed.append(builder.part(value, [2]))
                     } else {
-                        passed.append((type == .int ? "i64 " : type == .bool ? "i1 zeroext " : "ptr ") + operands[i])
+                        passed.append(value)
                     }
                 }
 
                 if let made = builtin.type as? ArrayType {
-                    passed.append("ptr \(emitter.arrayMetadata(made))")
+                    passed.append(pointer(emitter.arrayMetadata(made)))
                 }
 
-                let call = "@sable_\(net)(\(passed.joined(separator: ", ")))"
-                if builtin.type == .unit {
-                    line("call void \(call)")
-                } else if builtin.type == .int {
-                    line("\(result()) = call i64 \(call)")
-                } else if builtin.type == .bool {
-                    line("\(result()) = call zeroext i1 \(call)")
+                callRuntime(builtin, "sable_\(net)", passed)
+            }
+
+            case "async_park"             => callRuntime(builtin, "sable_task_park", [address(0)])
+            case "async_park_cancellable" => callRuntime(builtin, "sable_task_park_cancellable", [address(0), given(1)])
+
+            // Asked of the registry: each protocol's descriptor, looked up
+            // in the records of the object's class and its superclasses.
+            case let conformance where conformance.hasPrefix("class_conforms:") => {
+                let object = given(0)
+                var all: LlvmValue? = none
+                for protocolName in conformance.slice(from: "class_conforms:".count, to: conformance.count).split(separator: '&') {
+                    let conforms = callRuntime("sable_conforms", .i1, [object, pointer(emitter.protocolDescriptor(protocolName))])
+                    all = all.map { builder.binary(.And, $0, conforms) } ?? conforms
+                }
+
+                define(builtin, all!)
+            }
+
+            // A global set up as the program starts: its 'global_addr' set it up.
+            case let setUp where setUp == SilBuiltins.globalSetUp => {}
+
+            // A field of an object, read from the variable that keeps it.
+            case let kept where SilBuiltins.keptField(kept) != none => {
+                let object = builder.load(.pointer, given(0), facts: LoadFacts.reference)
+                define(builtin, fieldAddress(object, (builtin.operands[0].type as! AddressType).pointee as! ClassType, SilBuiltins.keptField(kept)!))
+            }
+
+            // A global set up on first use: its deinit, run as the program ends.
+            case let atExit where atExit == SilBuiltins.globalAtExit => callRuntime(builtin, "sable_global_at_exit", [given(0)])
+            case let test where test.hasPrefix("class_is:") => {
+                let target = function.owningModule!.findType(test.slice(from: "class_is:".count, to: test.count))! as! ClassType
+                let metadata = builder.load(.pointer, given(0), facts: LoadFacts.headerWord)
+                let wanted = pointer(emitter.classMetadata(target))
+
+                // A class nothing in the whole program inherits from is its
+                // object's class exactly, or not: one comparison, which a
+                // speculatively devirtualised call is guarded by.
+                define(builtin, emitter.isLeaf(target) ? builder.compare(.Equal, metadata, wanted) : callRuntime("sable_class_is", .i1, [metadata, wanted]))
+            }
+
+            // Exclusivity markers: kept in checked builds, gone in the others.
+            case let marker where marker.hasPrefix("access_") => {
+                // A table's global is checked for the store that sets it, which
+                // is not emitted (StaticObjects.stores): nothing writes it.
+                if let global = builtin.operands[0] as? GlobalAddrInst, marker == "access_check_modify", emitter.staticObjects.tableGlobals.contains(global.global) {
+                    return
+                }
+
+                if !emitter.checkExclusivity {
+                    return
+                }
+
+                if marker.hasPrefix("access_check_") {
+                    checkAccess(builtin.operands[0], marker == "access_check_modify")
+                } else if marker == "access_end" {
+                    endAccess(given(0))
                 } else {
-                    line("\(result()) = call ptr \(call)")
-                }
-
-                return
-            }
-
-            case "async_park" => {
-                let list = fresh()
-                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call zeroext i1 @sable_task_park(ptr \(list))")
-                return
-            }
-
-            case "async_park_cancellable" => {
-                let list = fresh()
-                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call zeroext i1 @sable_task_park_cancellable(ptr \(list), i64 \(operands[1]))")
-                return
-            }
-
-            case "task_waitlist_ticket" => {
-                let list = fresh()
-                line("\(list) = inttoptr i64 \(operands[0]) to ptr")
-                line("\(result()) = call i64 @sable_waitlist_ticket(ptr \(list))")
-                return
-            }
-
-            // Coverage.Builtin.
-            case "coverage_hit" => {
-                line("call void @sable_coverage_hit(i64 \(operands[0]))")
-                return
-            }
-
-            default => { }
-        }
-
-        // Asked of the registry: each protocol's descriptor, looked up
-        // in the records of the object's class and its superclasses.
-        if metadataBuiltin(builtin, operands) {
-            return
-        }
-
-        if builtin.name.hasPrefix("class_conforms:") {
-            var all: String? = none
-            for protocolName in builtin.name.slice(from: "class_conforms:".count, to: builtin.name.count).split(separator: '&') {
-                let conforms = fresh()
-                line("\(conforms) = call zeroext i1 @sable_conforms(ptr \(operands[0]), ptr \(emitter.protocolDescriptor(protocolName)))")
-                if let sofar = all {
-                    let both = fresh()
-                    line("\(both) = and i1 \(sofar), \(conforms)")
-                    all = both
-                } else {
-                    all = conforms
+                    beginAccess(builtin.operands[0], given(0), marker == "access_begin_modify")
                 }
             }
 
-            names[builtin] = all!
-            return
-        }
+            case "add_Int"          => define(builtin, checked("sadd", 64, given(0), given(1), as: builder.name()))
+            case "sub_Int"          => define(builtin, checked("ssub", 64, given(0), given(1), as: builder.name()))
+            case "mul_Int"          => define(builtin, checked("smul", 64, given(0), given(1), as: builder.name()))
+            case "neg_Int"          => define(builtin, checked("ssub", 64, builder.integer(.i64, 0), given(0), as: builder.name()))
+            case "wrapping_add_Int" => define(builtin, builder.binary(.Add, given(0), given(1)))
+            case "wrapping_sub_Int" => define(builtin, builder.binary(.Subtract, given(0), given(1)))
+            case "wrapping_mul_Int" => define(builtin, builder.binary(.Multiply, given(0), given(1)))
 
-        // A global set up on first use: its deinit, run as the program ends.
-        if builtin.name == SilBuiltins.globalAtExit {
-            line("call void @sable_global_at_exit(ptr \(operands[0]))")
-            return
-        }
-
-        // A global set up as the program starts: its 'global_addr' set it up.
-        if builtin.name == SilBuiltins.globalSetUp {
-            return
-        }
-
-        // A field of an object, read from the variable that keeps it.
-        if let field = SilBuiltins.keptField(builtin.name) {
-            let object = fresh()
-            line("\(object) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-            fieldAddress(result(), object, (builtin.operands[0].type as! AddressType).pointee as! ClassType, field)
-            return
-        }
-
-        if builtin.name.hasPrefix("class_is:") {
-            let target = function.owningModule!.findType(builtin.name.slice(from: "class_is:".count, to: builtin.name.count))! as! ClassType
-            let metadata = fresh()
-            line("\(metadata) = load ptr, ptr \(operands[0])\(LlvmText.facts(LoadFacts.headerWord))")
-
-            // A class nothing in the whole program inherits from is its
-            // object's class exactly, or not: one comparison, which a
-            // speculatively devirtualised call is guarded by.
-            if emitter.isLeaf(target) {
-                line("\(result()) = icmp eq ptr \(metadata), \(emitter.classMetadata(target))")
-            } else {
-                line("\(result()) = call zeroext i1 @sable_class_is(ptr \(metadata), ptr \(emitter.classMetadata(target)))")
-            }
-
-            return
-        }
-
-        // Exclusivity markers: kept in checked builds, gone in the others.
-        if builtin.name.hasPrefix("access_") {
-            // A table's global is checked for the store that sets it, which
-            // is not emitted (StaticObjects.stores): nothing writes it.
-            if let global = builtin.operands[0] as? GlobalAddrInst, builtin.name == "access_check_modify", emitter.staticObjects.tableGlobals.contains(global.global) {
-                return
-            }
-
-            if emitter.checkExclusivity && builtin.name.hasPrefix("access_check_") {
-                checkAccess(builtin.operands[0], builtin.name == "access_check_modify")
-            } else if emitter.checkExclusivity && builtin.name == "access_end" {
-                endAccess(value(builtin.operands[0]))
-            } else if emitter.checkExclusivity {
-                beginAccess(builtin.operands[0], value(builtin.operands[0]), builtin.name == "access_begin_modify")
-            }
-
-            return
-        }
-
-        match builtin.name {
-            case "add_Int", "sub_Int", "mul_Int" => {
-                let op = builtin.name.slice(from: 0, to: 3)
-                let intrinsic = op == "add" ? "sadd" : op == "sub" ? "ssub" : "smul"
-                define(builtin, checked(intrinsic, 64, value(builtin.operands[0]), value(builtin.operands[1]), as: builder.name()))
-                return
-            }
-
-            case "neg_Int" => {
-                define(builtin, checked("ssub", 64, builder.integer(.i64, 0), value(builtin.operands[0]), as: builder.name()))
-                return
-            }
-
-            case "wrapping_add_Int", "wrapping_sub_Int", "wrapping_mul_Int" => {
-                line("\(result()) = \(builtin.name.slice(from: 9, to: 12)) i64 \(operands[0]), \(operands[1])")
-                return
-            }
-
-            // The iteration, when this one overflowed and it is the first:
-            // a select and a min, which vectorise. The overflow is worked
-            // out in plain arithmetic, as the vectoriser takes no
-            // with.overflow intrinsic: a sum overflowed when it has the
-            // sign of neither operand, a difference when the operands'
-            // signs differ and it has the second's; a product is made in
-            // 128 bits and must fit back in 64; an I32's in 64 bits, back in 32.
-            case let overflowAt where overflowAt.hasPrefix("overflow_at_") => {
-                let overflowed = fresh()
-                let t = LlvmEmitter.type(builtin.operands[0].type)
-                let op = builtin.name.slice(from: 12, to: 15)
-                let outside = op == "mul" ? byPowerOfTwo(builtin) : none
-                if let outside = outside {
-                    line("\(overflowed) = icmp ne \(t) \(text(outside)), 0")
-                } else if op == "mul" {
-                    let w = "i\(SilType.integerInfo(builtin.operands[0].type)!.bits * 2)"
-                    let left = fresh()
-                    let right = fresh()
-                    let wide = fresh()
-                    let narrow = fresh()
-                    let back = fresh()
-                    line("\(left) = sext \(t) \(operands[0]) to \(w)")
-                    line("\(right) = sext \(t) \(operands[1]) to \(w)")
-                    line("\(wide) = mul \(w) \(left), \(right)")
-                    line("\(narrow) = trunc \(w) \(wide) to \(t)")
-                    line("\(back) = sext \(t) \(narrow) to \(w)")
-                    line("\(overflowed) = icmp ne \(w) \(back), \(wide)")
-                } else {
-                    line("\(overflowed) = icmp slt \(t) \(text(overflowBits(op == "add", value(builtin.operands[0]), value(builtin.operands[1])))), 0")
-                }
-
-                let at = fresh()
-                line("\(at) = select i1 \(overflowed), i64 \(operands[2]), i64 9223372036854775807")
-                line("\(result()) = call i64 @llvm.smin.i64(i64 \(operands[3]), i64 \(at))")
-                return
-            }
-
-            // Whether an operation overflowed so far, as a running 'or' in
-            // its own width, which vectorises in lanes no wider than the
-            // operation's: of a sum or a difference, the bits whose sign
-            // says so (above); of a product, its high half made in twice
-            // the width, which is its low half's sign where it fits, xor
-            // that sign: not zero where it overflowed. Of a product by a
-            // power of two, the high bits of an addition (ByPowerOfTwo),
-            // as no vector unit multiplies 64-bit lanes into 128 bits.
-            case let running where running.hasPrefix("overflowed_") => {
-                let t = LlvmEmitter.type(builtin.operands[0].type)
-                let op = builtin.name.slice(from: 11, to: 14)
-                var bits: String
-                let outside = op == "mul" ? byPowerOfTwo(builtin) : none
-                if let outside = outside {
-                    bits = text(outside)
-                } else if op == "mul" {
-                    let n = SilType.integerInfo(builtin.operands[0].type)!.bits
-                    let w = "i\(n * 2)"
-                    let left = fresh()
-                    let right = fresh()
-                    let wide = fresh()
-                    let shifted = fresh()
-                    let high = fresh()
-                    let low = fresh()
-                    let sign = fresh()
-                    bits = fresh()
-                    line("\(left) = sext \(t) \(operands[0]) to \(w)")
-                    line("\(right) = sext \(t) \(operands[1]) to \(w)")
-                    line("\(wide) = mul \(w) \(left), \(right)")
-                    line("\(shifted) = lshr \(w) \(wide), \(n)")
-                    line("\(high) = trunc \(w) \(shifted) to \(t)")
-                    line("\(low) = trunc \(w) \(wide) to \(t)")
-                    line("\(sign) = ashr \(t) \(low), \(n - 1)")
-                    line("\(bits) = xor \(t) \(high), \(sign)")
-                } else {
-                    bits = text(overflowBits(op == "add", value(builtin.operands[0]), value(builtin.operands[1])))
-                }
-
-                line("\(result()) = or \(t) \(operands[2]), \(bits)")
-                return
-            }
-
-            // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
-            case let divide where (divide == "div_Int" || divide == "rem_Int") && builtin.inBounds => {
-                line("\(result()) = \(builtin.name.hasPrefix("div") ? "sdiv" : "srem") i64 \(operands[0]), \(operands[1])")
-                return
-            }
+            case let overflowAt where overflowAt.hasPrefix("overflow_at_") => define(builtin, overflowTurn(builtin))
+            case let running where running.hasPrefix("overflowed_")        => define(builtin, overflowSoFar(builtin))
 
             case "div_Int", "rem_Int" => {
-                let zero = fresh()
-                line("\(zero) = icmp eq i64 \(operands[1]), 0")
-                trapIf(zero, "division by zero")
+                // [in_bounds]: the divisor was checked before the loop, neither 0 nor -1 (VersionLoops).
+                if !builtin.inBounds {
+                    trapIf(builder.compare(.Equal, given(1), builder.integer(.i64, 0)), "division by zero")
 
-                // Int.min / -1 does not fit.
-                let isMin = fresh()
-                let isMinusOne = fresh()
-                let both = fresh()
-                line("\(isMin) = icmp eq i64 \(operands[0]), -9223372036854775808")
-                line("\(isMinusOne) = icmp eq i64 \(operands[1]), -1")
-                line("\(both) = and i1 \(isMin), \(isMinusOne)")
-                trapIf(both, "integer overflow")
+                    // Int.min / -1 does not fit.
+                    let isMin = builder.compare(.Equal, given(0), builder.integer(.i64, .min))
+                    let isMinusOne = builder.compare(.Equal, given(1), builder.integer(.i64, -1))
+                    trapIf(builder.binary(.And, isMin, isMinusOne), "integer overflow")
+                }
 
-                let op = builtin.name.hasPrefix("div") ? "sdiv" : "srem"
-                line("\(result()) = \(op) i64 \(operands[0]), \(operands[1])")
-                return
+                define(builtin, builder.binary(builtin.name == "div_Int" ? .DivideSigned : .RemainderSigned, given(0), given(1)))
             }
 
             case "shl_Int", "shr_Int" => {
-                let outside = fresh()
-                line("\(outside) = icmp uge i64 \(operands[1]), 64")
-                trapIf(outside, "shift out of range")
-                let op = builtin.name.hasPrefix("shl") ? "shl" : "ashr"
-                line("\(result()) = \(op) i64 \(operands[0]), \(operands[1])")
-                return
+                trapIf(builder.compare(.UnsignedGreaterOrEqual, given(1), builder.integer(.i64, 64)), "shift out of range")
+                define(builtin, builder.binary(builtin.name == "shl_Int" ? .ShiftLeft : .ShiftRightArithmetic, given(0), given(1)))
             }
 
             // Which is never made a branch of: said to be one no guess would serve.
-            case "select_Int" => {
-                line("\(result()) = select i1 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), !unpredictable \(LlvmEmitter.unpredictable)")
-                return
-            }
+            case "select_Int"          => define(builtin, builder.select(given(0), given(1), given(2), facts: [.Unpredictable]))
+            case "and_Int", "and_Bool" => define(builtin, builder.binary(.And, given(0), given(1)))
+            case "or_Int", "or_Bool"   => define(builtin, builder.binary(.Or, given(0), given(1)))
+            case "xor_Int", "xor_Bool" => define(builtin, builder.binary(.Xor, given(0), given(1)))
+            case "not_Int"             => define(builtin, builder.binary(.Xor, given(0), builder.integer(.i64, -1)))
+            case "not_Bool"            => define(builtin, builder.binary(.Xor, given(0), builder.boolean(true)))
 
-            case "and_Int", "or_Int", "xor_Int" => {
-                line("\(result()) = \(builtin.name.slice(from: 0, to: builtin.name.indexOf(character: '_')!)) i64 \(operands[0]), \(operands[1])")
-                return
-            }
+            case "add_F64" => define(builtin, builder.binary(.FloatAdd, given(0), given(1), reassociates: builtin.reassociate))
+            case "sub_F64" => define(builtin, builder.binary(.FloatSubtract, given(0), given(1), reassociates: builtin.reassociate))
+            case "mul_F64" => define(builtin, builder.binary(.FloatMultiply, given(0), given(1), reassociates: builtin.reassociate))
+            case "div_F64" => define(builtin, builder.binary(.FloatDivide, given(0), given(1), reassociates: builtin.reassociate))
+            case "rem_F64" => define(builtin, builder.binary(.FloatRemainder, given(0), given(1), reassociates: builtin.reassociate))
+            case "neg_F64" => define(builtin, builder.negateFloat(given(0)))
 
-            case "not_Int" => {
-                line("\(result()) = xor i64 \(operands[0]), -1")
-                return
-            }
-
-            case "and_Bool", "or_Bool", "xor_Bool" => {
-                line("\(result()) = \(builtin.name.slice(from: 0, to: builtin.name.indexOf(character: '_')!)) i1 \(operands[0]), \(operands[1])")
-                return
-            }
-
-            case "not_Bool" => {
-                line("\(result()) = xor i1 \(operands[0]), true")
-                return
-            }
-
-            case "add_F64", "sub_F64", "mul_F64", "div_F64", "rem_F64" => {
-                line("\(result()) = f\(builtin.name.slice(from: 0, to: 3))\(builtin.reassociate ? " reassoc" : "") double \(operands[0]), \(operands[1])")
-                return
-            }
-
-            case "neg_F64" => {
-                line("\(result()) = fneg double \(operands[0])")
-                return
-            }
-
-            case "print_String" => {
-                line("call void @sable_print_string(ptr \(operands[0]))")
-                return
-            }
-
-            case "cmp_eq_String", "cmp_ne_String" => {
-                // The same object, or lengths that differ, decide it without a call.
-                let equal = builtin.name.hasPrefix("cmp_eq") ? result() : fresh()
-                let same = fresh()
-                let leftLength = fresh()
-                let rightLength = fresh()
-                let leftField = fresh()
-                let rightField = fresh()
-                let lengths = fresh()
-                let start = currentLabel
-                let measure = newLabel("lengths")
-                let bytes = newLabel("bytes")
-                let decided = newLabel("compared")
-                line("\(same) = icmp eq ptr \(operands[0]), \(operands[1])")
-                line("br i1 \(same), label %\(decided), label %\(measure)")
-                continueAt(measure)
-                line("\(leftField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(rightField) = getelementptr inbounds %SableStringHeader, ptr \(operands[1]), i32 0, i32 1")
-                line("\(leftLength) = load i64, ptr \(leftField)")
-                line("\(rightLength) = load i64, ptr \(rightField)")
-                line("\(lengths) = icmp eq i64 \(leftLength), \(rightLength)")
-                line("br i1 \(lengths), label %\(bytes), label %\(decided)")
-                continueAt(bytes)
-                let called = fresh()
-                let literal = builtin.operands.first(where: { $0 is StringLiteralInst }) as? StringLiteralInst
-                let count = literal?.value.utf8Count ?? 0
-                if count >= 1 && count <= 16 {
-                    // A literal of at most 16 bytes, which the other has as
-                    // many of: compared in at most two loads of each, the
-                    // second overlapping the first where the count is no
-                    // power of two, and no call. The literal's loads fold.
-                    let width = count >= 8 ? 8 : count >= 4 ? 4 : count >= 2 ? 2 : 1
-                    var offsets: Int[>..] = [0]
-                    if count != width {
-                        offsets.append(count - width)
-                    }
-
-                    var halves: String[>..] = []
-                    for offset in offsets {
-                        var loaded: String[>..] = []
-                        for operand in operands {
-                            let base = fresh()
-                            let at = fresh()
-                            let value = fresh()
-                            line("\(base) = getelementptr inbounds %SableStringHeader, ptr \(operand), i64 1")
-                            line("\(at) = getelementptr inbounds i8, ptr \(base), i64 \(offset)")
-                            line("\(value) = load i\(width * 8), ptr \(at), align 1")
-                            loaded.append(value)
-                        }
-
-                        let half = fresh()
-                        line("\(half) = icmp eq i\(width * 8) \(loaded[0]), \(loaded[1])")
-                        halves.append(half)
-                    }
-
-                    if halves.count == 1 {
-                        line("\(called) = and i1 \(halves[0]), true")
-                    } else {
-                        line("\(called) = and i1 \(halves[0]), \(halves[1])")
-                    }
-                } else {
-                    line("\(called) = call zeroext i1 @sable_string_equal(ptr \(operands[0]), ptr \(operands[1]))")
-                }
-
-                line("br label %\(decided)")
-                continueAt(decided)
-                line("\(equal) = phi i1 [ true, %\(start) ], [ false, %\(measure) ], [ \(called), %\(bytes) ]")
-                if builtin.name.hasPrefix("cmp_ne") {
-                    line("\(result()) = xor i1 \(equal), true")
-                }
-
-                return
-            }
-
-            case "string_concat" => {
-                line("\(result()) = call ptr @sable_string_concat(ptr \(operands[0]), ptr \(operands[1]))")
-                return
-            }
+            case "cmp_eq_String", "cmp_ne_String" => equalStrings(builtin)
 
             // Each object an '@immortal' global holds.
-            case "make_immortal" => {
-                emitter.ownership(builder, .Immortal, builtin.operands[0].type, value(builtin.operands[0]))
-                return
-            }
-
-            case "ref_identical" => {
-                line("\(result()) = icmp eq ptr \(operands[0]), \(operands[1])")
-                return
-            }
-
-            case "object_address" => {
-                line("\(result()) = ptrtoint ptr \(operands[0]) to i64")
-                return
-            }
+            case "make_immortal" => emitter.ownership(builder, .Immortal, builtin.operands[0].type, value(builtin.operands[0]))
+            case "ref_identical" => define(builtin, builder.compare(.Equal, given(0), given(1)))
 
             // An empty assembly statement given the slot, that may read
             // and write any memory: LLVM must store the value before and
             // load it after, knowing nothing of either. (SilBuiltins.blackBox.)
-            case "black_box" => {
-                line("call void asm sideeffect \"\", \"r,~{memory}\"(ptr \(operands[0]))")
-                return
-            }
+            case "black_box" => builder.callAssembly("", constraints: "r,~{memory}", .void, [given(0)], hasSideEffects: true)
 
             // An empty assembly statement whose result is its operand, in a
             // register: nothing is stored, and LLVM knows nothing of it.
-            case "value_barrier" => {
-                line("\(result()) = call i64 asm \"\", \"=r,0\"(i64 \(operands[0]))")
-                return
-            }
+            case "value_barrier" => define(builtin, builder.callAssembly("", constraints: "=r,0", .i64, [given(0)]))
 
             // The condition, expected false: LLVM weights the branches on
             // it, so that what it guards is laid out and allocated cold.
-            case "unlikely" => {
-                line("\(result()) = call i1 @llvm.expect.i1(i1 \(operands[0]), i1 false)")
-                return
-            }
-
-            // An array's buffer, the only reference to it: the empty
-            // array, which has none, is. (Otherwise, below: the only
-            // reference, and not immortal: free to change in place.)
+            case "unlikely" => define(builtin, builder.call("llvm.expect.i1", .i1, [given(0), builder.boolean(false)]))
             case "ref_is_unique" => {
                 if let address = builtin.operands[0].type as? AddressType, address.pointee is ArrayType {
-                    refIsUniqueArray(builtin, operands, result)
-                    return
+                    define(builtin, refIsUniqueArray(given(0)))
+                } else {
+                    define(builtin, refIsUnique(builtin.operands[0]))
                 }
-
-                refIsUnique(builtin, operands, result)
-                return
             }
 
             // The pieces in an array in the frame, joined by one call.
             case "string_concat_many" => {
-                let pieces = scratch("[\(operands.count) x ptr]")
-                for i in 0..<operands.count {
-                    let at = fresh()
-                    line("\(at) = getelementptr inbounds [\(operands.count) x ptr], ptr \(pieces), i64 0, i64 \(i)")
-                    line("store ptr \(operands[i]), ptr \(at)")
+                let count = builtin.operands.count
+                let type = LlvmType.array(count, .pointer)
+                let pieces = scratch(type)
+                let start = builder.integer(.i64, 0)
+                for i in 0..<count {
+                    builder.store(given(i), builder.partAddress(pieces, type, after: start, [], element: builder.integer(.i64, i)))
                 }
 
-                line("\(result()) = call ptr @sable_string_concat_many(i64 \(operands.count), ptr \(pieces))")
-                return
-            }
-
-            case "string_count" => {
-                line("\(result()) = call i64 @sable_string_count(ptr \(operands[0]))")
-                return
+                callRuntime(builtin, "sable_string_concat_many", [builder.integer(.i64, count), pieces])
             }
 
             // The process's seed, set as the runtime starts: a load, not a
             // call, since every Hasher made reads it.
-            case "hash_seed" => {
-                line("\(result()) = load i64, ptr @sable_hash_seed")
-                return
-            }
+            case "hash_seed" => define(builtin, builder.load(.i64, builder.named("sable_hash_seed")))
 
             // Bits, or bytes, from the operating system's random source:
             // the runtime traps rather than give weak ones.
-            case "random_bits" => {
-                line("\(result()) = call i64 @sable_random_bits()")
-                return
-            }
-
-            case "raw_random", "raw_secure_zero" => {
-                let called = builtin.name == "raw_random" ? "random_fill" : "secure_zero"
-                line("call void @sable_\(called)(ptr \(rawAddress(operands[0])), i64 \(operands[1]))")
-                return
-            }
+            case "raw_random"      => callRuntime(builtin, "sable_random_fill", [address(0), given(1)])
+            case "raw_secure_zero" => callRuntime(builtin, "sable_secure_zero", [address(0), given(1)])
 
             // The same over a slice of bytes, made the only reference to
             // its run first, as a write of its first byte would.
             case "bytes_random", "bytes_secure_zero" => {
-                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let called = builtin.name == "bytes_random" ? "random_fill" : "secure_zero"
-                let slice = fresh()
-                let empty = fresh()
-                let anyLabel = newLabel("bytes")
-                let after = newLabel("after")
-                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
-                let count = slicePart(slice, type, 2)
-                line("\(empty) = icmp eq i64 \(count), 0")
-                line("br i1 \(empty), label %\(after), label %\(anyLabel)")
-                continueAt(anyLabel)
-                let first = sliceMutableElement(operands[0], "0", type)
-                line("call void @sable_\(called)(ptr \(first), i64 \(count))")
-                line("br label %\(after)")
-                continueAt(after)
-                return
+                let type = FunctionEmitter.sliceAt(builtin.operands[0])
+                let sliceName = builder.name()
+                let empty = builder.name()
+                let count = builder.part(builder.load(LlvmEmitter.llvmType(type), given(0), as: sliceName), [2])
+                whereAny(count, as: empty) {
+                    let first = self.sliceMutableElement(given(0), builder.integer(.i64, 0), type)
+                    self.callRuntime(builtin.name == "bytes_random" ? "sable_random_fill" : "sable_secure_zero", .void, [first, count])
+                }
             }
 
-            // Bytes read from a socket into a slice, made the only
-            // reference to its run first: none read into an empty one.
-            case "bytes_net_read", "bytes_net_receive", "bytes_net_receive_many", "bytes_file_read" => {
-                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let slice = fresh()
-                let empty = fresh()
-                let anyLabel = newLabel("bytes")
-                let after = newLabel("after")
-                let read = fresh()
-                let noneLabel = newLabel("none")
-                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
-                let count = slicePart(slice, type, 2)
-                line("\(empty) = icmp eq i64 \(count), 0")
-                line("br i1 \(empty), label %\(noneLabel), label %\(anyLabel)")
-                continueAt(anyLabel)
-                let first = sliceMutableElement(operands[0], "0", type)
-                let called = builtin.name == "bytes_net_read" ? "sable_net_read_into"
-                    : builtin.name == "bytes_net_receive" ? "sable_net_receive_into"
-                    : builtin.name == "bytes_file_read" ? "sable_file_read_into"
-                    : "sable_net_receive_many"
-                let slot = builtin.name == "bytes_net_receive_many" || builtin.name == "bytes_file_read" ? ", i64 \(operands[2])" : ""
-                line("\(read) = call i64 @\(called)(i64 \(operands[1]), ptr \(first), i64 \(count)\(slot))")
-                let from = currentLabel
-                line("br label %\(after)")
-                continueAt(noneLabel)
-                line("br label %\(after)")
-                continueAt(after)
-                line("\(result()) = phi i64 [ \(read), %\(from) ], [ 0, %\(noneLabel) ]")
-                return
-            }
+            case "bytes_net_read"         => define(builtin, readInto(builtin, "sable_net_read_into"))
+            case "bytes_net_receive"      => define(builtin, readInto(builtin, "sable_net_receive_into"))
+            case "bytes_net_receive_many" => define(builtin, readInto(builtin, "sable_net_receive_many"))
+            case "bytes_file_read"        => define(builtin, readInto(builtin, "sable_file_read_into"))
 
             // UTF-8 as UTF-16 or the other way, from a slice to another from
             // an index on, made the only reference to its run.
             case "utf8_to_utf16", "utf16_to_utf8" => {
-                let type = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-                let first = sliceMutableElement(operands[0], operands[2], type)
-                let slice = fresh()
-                let room = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(type)), ptr \(operands[0])")
-                let count = slicePart(slice, type, 2)
-                line("\(room) = sub i64 \(count), \(operands[2])")
-                let sourceType = builtin.operands[1].type as! SliceType
-                let buffer = slicePart(operands[1], sourceType, 0)
-                let start = slicePart(operands[1], sourceType, 1)
-                let length = slicePart(operands[1], sourceType, 2)
-                line("\(result()) = call i64 @sable_\(builtin.name)(ptr \(buffer), i64 \(start), i64 \(length), ptr \(first), i64 \(room))")
-                return
+                let type = FunctionEmitter.sliceAt(builtin.operands[0])
+                let first = sliceMutableElement(given(0), given(2), type)
+                let sliceName = builder.name()
+                let roomName = builder.name()
+                let count = builder.part(builder.load(LlvmEmitter.llvmType(type), given(0), as: sliceName), [2])
+                let room = builder.binary(.Subtract, count, given(2), as: roomName)
+                let source = given(1)
+                let buffer = builder.part(source, [0])
+                let start = builder.part(source, [1])
+                let length = builder.part(source, [2])
+                callRuntime(builtin, "sable_\(builtin.name)", [buffer, start, length, first, room])
             }
 
             // Each build of a '@vectorised' function its own registers' size.
-            case "vector_bytes" => {
-                line("\(result()) = add i64 0, \(LlvmEmitter.vectorBytes(suffix))")
-                return
-            }
+            case "vector_bytes" => define(builtin, builder.binary(.Add, builder.integer(.i64, 0), builder.integer(.i64, LlvmEmitter.vectorBytes(suffix))))
 
-            case "trust_load" => {
-                line("\(result()) = call i64 @sable_trust_load()")
-                return
-            }
-
-            case "trust_free" => {
-                line("call void @sable_trust_free(i64 \(operands[0]))")
-                return
-            }
-
-            case "string_compare" => {
-                line("\(result()) = call i64 @sable_string_compare(ptr \(operands[0]), ptr \(operands[1]))")
-                return
-            }
-
-            case "string_count_range" => {
-                line("\(result()) = call i64 @sable_string_count_range(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-                return
-            }
-
+            case "string_count_range" => callRuntime(builtin, "sable_string_count_range", [given(0), given(1), given(2)])
             case "string_at" => {
                 siteForRuntime()
-                line("\(result()) = call i32 @sable_string_at(ptr \(operands[0]), i64 \(operands[1]))")
-                return
+                callRuntime(builtin, "sable_string_at", [given(0), given(1)])
             }
 
             case "string_slice" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_string_slice(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-                return
+                callRuntime(builtin, "sable_string_slice", [given(0), given(1), given(2)])
             }
 
-            case "string_cursor_scalar", "string_cursor_next" => {
-                define(builtin, asciiOrCall(builtin))
-                return
-            }
+            case "string_cursor_scalar", "string_cursor_next" => define(builtin, asciiOrCall(builtin))
 
             // The UTF-8 length is the header's: no call.
-            case "string_utf8_count" => {
-                let lengthField = fresh()
-                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(result()) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                return
-            }
+            case "string_utf8_count" => define(builtin, textLength(given(0)))
 
             // A byte of the text, read in place after the length is
             // checked, as an array's element is: what the Unicode tables,
             // kept as string literals, are read with, many times a lookup.
             // No C to move (#871): the primitive Sable's own are over.
             case "string_utf8_at" => {
-                let lengthField = fresh()
-                let length = fresh()
-                let outside = fresh()
-                let bytes = fresh()
-                let at = fresh()
-                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(outside) = icmp uge i64 \(operands[1]), \(length)")
-                trapIf(outside, "string index out of range")
-                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
-                line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
-                line("\(result()) = load i8, ptr \(at)")
-                return
+                trapIf(builder.compare(.UnsignedGreaterOrEqual, given(1), textLength(given(0))), "string index out of range")
+                define(builtin, builder.load(.i8, builder.advance(textBytes(given(0)), by: given(1), .i8)))
             }
 
             // The bytes as a slice: copied out into a buffer the slice is
             // the whole of, or lent where they are, through a header in the
             // frame whose count of two makes a write copy them first.
             case "string_utf8_bytes", "string_utf8_lend" => {
-                let lengthField = fresh()
-                let length = fresh()
-                let bytes = fresh()
-                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
-                let type = builtin.type as! SliceType
-                if builtin.name == "string_utf8_lend" {
-                    names[builtin] = makeSlice(type, lendHeader(bytes, length), "0", length)
-                    return
-                }
-
-                let copied = fresh()
-                line("\(copied) = call ptr @sable_array_from_elements(ptr \(bytes), i64 \(length), ptr \(elementsMetadata(.u8)))")
-                names[builtin] = makeSlice(type, copied, "0", length)
-                return
+                let length = textLength(given(0))
+                let bytes = textBytes(given(0))
+                let buffer = builtin.name == "string_utf8_lend"
+                    ? lendHeader(bytes, length)
+                    : callRuntime("sable_array_from_elements", .pointer, [bytes, length, arrayMetadataOf(ArrayType(.u8))])
+                define(builtin, makeSlice(builtin.type as! SliceType, buffer, builder.integer(.i64, 0), length))
             }
 
             // Eight bytes of the text as one number, the first the lowest.
             case "string_utf8_load_U64" => {
-                let lengthField = fresh()
-                let length = fresh()
-                let negative = fresh()
-                let end = fresh()
-                let past = fresh()
-                let outside = fresh()
-                let bytes = fresh()
-                let at = fresh()
-                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(end) = add i64 \(operands[1]), 8")
-                line("\(negative) = icmp slt i64 \(operands[1]), 0")
-                line("\(past) = icmp ugt i64 \(end), \(length)")
-                line("\(outside) = or i1 \(negative), \(past)")
-                trapIf(outside, "string index out of range")
-                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
-                line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
-                line("\(result()) = load i64, ptr \(at), align 1")
-                return
+                let length = textLength(given(0))
+                let negativeName = builder.name()
+                let end = builder.binary(.Add, given(1), builder.integer(.i64, 8))
+                let negative = builder.compare(.SignedLess, given(1), builder.integer(.i64, 0), as: negativeName)
+                let past = builder.compare(.UnsignedGreater, end, length)
+                trapIf(builder.binary(.Or, negative, past), "string index out of range")
+                define(builtin, builder.load(.i64, builder.advance(textBytes(given(0)), by: given(1), .i8), align: 1))
             }
 
-            // The last eight bytes, or all of them where there are fewer: a
-            // load that ends where they do, and starts in the header before
-            // them, what it read of which is shifted out.
-            case "string_utf8_last_U64" => {
-                let lengthField = fresh()
-                let length = fresh()
-                let bytes = fresh()
-                let from = fresh()
-                let at = fresh()
-                let loaded = fresh()
-                let missing = fresh()
-                let isShort = fresh()
-                let missingBits = fresh()
-                let shift = fresh()
-                let shifted = fresh()
-                let isEmpty = fresh()
-                line("\(lengthField) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i32 0, i32 1")
-                line("\(length) = load i64, ptr \(lengthField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
-                line("\(from) = sub i64 \(length), 8")
-                line("\(at) = getelementptr i8, ptr \(bytes), i64 \(from)")
-                line("\(loaded) = load i64, ptr \(at), align 1")
-                line("\(missing) = sub i64 8, \(length)")
-                line("\(isShort) = icmp slt i64 \(length), 8")
-                line("\(missingBits) = and i64 \(missing), 7")
-                let bits = fresh()
-                line("\(bits) = shl i64 \(missingBits), 3")
-                line("\(shift) = select i1 \(isShort), i64 \(bits), i64 0")
-                line("\(shifted) = lshr i64 \(loaded), \(shift)")
-                line("\(isEmpty) = icmp eq i64 \(length), 0")
-                line("\(result()) = select i1 \(isEmpty), i64 0, i64 \(shifted)")
-                return
-            }
+            case "string_utf8_last_U64" => define(builtin, lastBytes(given(0)))
 
-            // The rest of the switch, from 'string_buffer_make' on, and what
-            // follows it: FunctionEmitterBuiltinsMore.sb.
-            default => {
-                builtinMore(builtin, operands, result)
-                return
-            }
+            // The rest, from the strings' buffers on.
+            default => builtinMore(builtin)
         }
     }
 
-    /// The C#'s 'case "ref_is_unique" when builtin.Operands[0].Type is
-    /// AddressType { Pointee: ArrayType }': an array's buffer, the only
-    /// reference to it: the empty array, which has none, is. An immortal
-    /// one is not, as its count is never 1.
-    fn refIsUniqueArray(_ _builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
-        let array = fresh()
-        let isNull = fresh()
-        let empty = newLabel("unique.empty")
-        let check = newLabel("unique.check")
-        let done = newLabel("unique.done")
-        line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-        line("\(isNull) = icmp eq ptr \(array), null")
-        line("br i1 \(isNull), label %\(empty), label %\(check)")
-        continueAt(empty)
-        line("br label %\(done)")
-        continueAt(check)
-        let strongField = fresh()
-        let strong = fresh()
-        let sole = fresh()
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
-        line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
-        line("\(sole) = icmp eq i32 \(strong), 1")
-        line("br label %\(done)")
-        continueAt(done)
-        line("\(result()) = phi i1 [ true, %\(empty) ], [ \(sole), %\(check) ]")
+    // ---- The runtime's functions ----------------------------------------
+
+    /// A builtin that is a call of one of the runtime's functions and no
+    /// more: what it gives is the builtin's value, where that has one.
+    fn callRuntime(_ builtin: BuiltinInst, _ function: String, _ arguments: LlvmValue[>..]) {
+        if builtin.type == .unit {
+            callRuntime(function, .void, arguments)
+        } else {
+            define(builtin, callRuntime(function, LlvmEmitter.llvmValueType(builtin.type), arguments))
+        }
     }
 
-    /// The C#'s plain 'case "ref_is_unique"': the only reference, free to
+    /// The same of one that gives an address, which is an Int to Sable.
+    fn callForAddress(_ builtin: BuiltinInst, _ function: String, _ arguments: LlvmValue[>..]) {
+        define(builtin, builder.convert(.PointerToInteger, callRuntime(function, .pointer, arguments), to: .i64))
+    }
+
+    /// Calls one of the runtime's functions as C does: a Bool it is given,
+    /// or gives, is extended.
+    @discardable
+    fn callRuntime(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[>..], as name: LlvmName = .Next) -> LlvmValue {
+        var parameters: LlvmAttribute[>..][>..] = []
+        for i in 0..<arguments.count {
+            if builder.type(of: arguments[i]).isBoolean {
+                while parameters.count < i {
+                    parameters.append([])
+                }
+
+                parameters.append([.ZeroExtended])
+            }
+        }
+
+        if !parameters.isEmpty {
+            return builder.call(function, result, arguments, attributes: LlvmAttributes(result: result.isBoolean ? [.ZeroExtended] : [], parameters: parameters), as: name)
+        }
+
+        return builder.call(function, result, arguments, attributes: result.isBoolean ? ValueAttributes.boolean : none, as: name)
+    }
+
+    // ---- Bytes ----------------------------------------------------------
+
+    /// The slice in a place.
+    static fn sliceAt(_ slot: SilValue) -> SliceType => (slot.type as! AddressType).pointee as! SliceType
+
+    /// Done only where there are any bytes, as one writes no byte of none.
+    fn whereAny(_ count: LlvmValue, as name: LlvmName, _ body: () -> ()) {
+        let filled = builder.block("bytes")
+        let after = builder.block("after")
+        builder.branch(if: builder.compare(.Equal, count, builder.integer(.i64, 0), as: name), after, filled)
+        builder.start(filled)
+        body()
+        builder.branch(after)
+        builder.start(after)
+    }
+
+    fn copyBytes(to: LlvmValue, from: LlvmValue, _ count: LlvmValue) {
+        builder.call("llvm.memcpy.p0.p0.i64", .void, [to, from, count, builder.boolean(false)])
+    }
+
+    /// Bytes read as an integer: the last byte's index checked as an
+    /// element's would be, and a negative offset refused, so that all
+    /// of them are in the slice; then one load, aligned or not.
+    fn loadFromBytes(_ builtin: BuiltinInst) {
+        let bytes = value(builtin.operands[0])
+        let index = value(builtin.operands[1])
+        let width = SilType.integerInfo(builtin.type)!.bits / 8
+        let first = builtin.operands[0].type is ArrayType
+            ? inlineElement(bytes, index, (builtin.operands[0].type as! ArrayType).element, elements: width)
+            : sliceElement(bytes, index, builtin.operands[0].type as! SliceType, elements: width)
+        define(builtin, builder.load(LlvmEmitter.llvmType(builtin.type), first, align: 1, facts: StorageFacts.number))
+    }
+
+    /// An integer written as bytes: the slice made the only reference to
+    /// its run and the last byte's index checked, as writing that byte
+    /// would, then one store.
+    fn storeAsBytes(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        let index = value(builtin.operands[1])
+        let written = value(builtin.operands[2])
+        let width = SilType.integerInfo(builtin.operands[2].type)!.bits / 8
+        var first: LlvmValue
+        if let bytes = (builtin.operands[0].type as! AddressType).pointee as? ArrayType {
+            if !builtin.name.hasPrefix("bytes_store_array_unique_") {
+                makeUnique(slot, bytes)
+            }
+
+            first = inlineElement(builder.load(.pointer, slot), index, bytes.element, elements: width)
+        } else if builtin.name.hasPrefix("bytes_store_unique_") {
+            // The only reference to its buffer already (an array's
+            // place viewed in place): the index checked, and no call.
+            let type = FunctionEmitter.sliceAt(builtin.operands[0])
+            first = sliceElement(builder.load(LlvmEmitter.llvmType(type), slot), index, type, elements: width)
+        } else {
+            negativeOffsetTraps(index)
+            let lastIndex = builder.binary(.Add, index, builder.integer(.i64, width - 1))
+            let name = builder.name()
+            let last = sliceMutableElement(slot, lastIndex, FunctionEmitter.sliceAt(builtin.operands[0]))
+            first = builder.advance(last, by: builder.integer(.i64, 1 - width), .i8, as: name)
+        }
+
+        builder.store(written, first, align: 1, facts: StorageFacts.number)
+    }
+
+    /// Where the run of the slice in a place starts, to be changed through
+    /// its address. The slice is made the only reference to its run first:
+    /// the check inline (no buffer, or one of its own kind or lent from the
+    /// frame with one reference, is unique already), the runtime's copy only
+    /// for the rest.
+    fn changedRunAddress(_ slot: LlvmValue, _ type: SliceType) -> LlvmValue {
+        let builder = self.builder
+        let metadata = arrayMetadataOf(ArrayType(type.element))
+        let check = builder.block("shared")
+        let copy = builder.block("copy")
+        let done = builder.block("unique")
+        let held = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        builder.branch(if: builder.compare(.Equal, held, builder.null()), done, check)
+        builder.start(check)
+        let kind = builder.load(.pointer, builder.partAddress(held, RuntimeRecord.objectHeader, [0]), facts: LoadFacts.header)
+        let own = builder.compare(.Equal, kind, metadata)
+        let lent = builder.compare(.Equal, kind, builder.named("sable_lent_array_metadata"))
+        let either = builder.binary(.Or, own, lent)
+        branchIfSole(either, builder.partAddress(held, RuntimeRecord.objectHeader, [1]), done, copy, false)
+        builder.start(copy)
+        callRuntime("sable_slice_make_unique", .void, [slot, metadata])
+        builder.branch(done)
+        builder.start(done)
+        return runAddress(builder.load(LlvmEmitter.llvmType(type), slot), type)
+    }
+
+    /// Bytes read from a socket or a file into a slice, made the only
+    /// reference to its run first: none read into an empty one. How many.
+    fn readInto(_ builtin: BuiltinInst, _ function: String) -> LlvmValue {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        let type = FunctionEmitter.sliceAt(builtin.operands[0])
+        let sliceName = builder.name()
+        let emptyName = builder.name()
+        let readName = builder.name()
+        let filled = builder.block("bytes")
+        let after = builder.block("after")
+        let nothing = builder.block("none")
+        let zero = builder.integer(.i64, 0)
+        let count = builder.part(builder.load(LlvmEmitter.llvmType(type), slot, as: sliceName), [2])
+        builder.branch(if: builder.compare(.Equal, count, zero, as: emptyName), nothing, filled)
+        builder.start(filled)
+        var passed: LlvmValue[>..] = [value(builtin.operands[1]), sliceMutableElement(slot, zero, type), count]
+        if builtin.operands.count == 3 {
+            passed.append(value(builtin.operands[2]))
+        }
+
+        let read = callRuntime(function, .i64, passed, as: readName)
+        let from = builder.here()
+        builder.branch(after)
+        builder.start(nothing)
+        builder.branch(after)
+        builder.start(after)
+        return builder.phi(.i64, [(value: read, from: from), (value: zero, from: nothing)])
+    }
+
+    // ---- Overflow in a loop ---------------------------------------------
+
+    /// The iteration, when this one overflowed and it is the first:
+    /// a select and a min, which vectorise. The overflow is worked
+    /// out in plain arithmetic, as the vectoriser takes no
+    /// with.overflow intrinsic: a sum overflowed when it has the
+    /// sign of neither operand, a difference when the operands'
+    /// signs differ and it has the second's; a product is made in
+    /// 128 bits and must fit back in 64; an I32's in 64 bits, back in 32.
+    fn overflowTurn(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        let type = LlvmEmitter.llvmType(builtin.operands[0].type)
+        let left = value(builtin.operands[0])
+        let right = value(builtin.operands[1])
+        let op = builtin.name.slice(from: 12, to: 15)
+        var overflowed: LlvmValue
+        if op != "mul" {
+            overflowed = builder.compare(.SignedLess, overflowBits(op == "add", left, right), builder.integer(type, 0), as: name)
+        } else if let outside = byPowerOfTwo(builtin) {
+            overflowed = builder.compare(.NotEqual, outside, builder.integer(type, 0), as: name)
+        } else {
+            let product = doubled(left, right, type)
+            let back = builder.convert(.SignExtend, builder.convert(.Truncate, product, to: type), to: builder.type(of: product))
+            overflowed = builder.compare(.NotEqual, back, product, as: name)
+        }
+
+        let at = builder.select(overflowed, value(builtin.operands[2]), builder.integer(.i64, .max))
+        return builder.call("llvm.smin.i64", .i64, [value(builtin.operands[3]), at])
+    }
+
+    /// A product made in twice the operands' width.
+    fn doubled(_ left: LlvmValue, _ right: LlvmValue, _ type: LlvmType) -> LlvmValue {
+        let wide = LlvmType.integer(type.count * 2)
+        let first = builder.convert(.SignExtend, left, to: wide)
+        return builder.binary(.Multiply, first, builder.convert(.SignExtend, right, to: wide))
+    }
+
+    /// Whether an operation overflowed so far, as a running 'or' in
+    /// its own width, which vectorises in lanes no wider than the
+    /// operation's: of a sum or a difference, the bits whose sign
+    /// says so (above); of a product, its high half made in twice
+    /// the width, which is its low half's sign where it fits, xor
+    /// that sign: not zero where it overflowed. Of a product by a
+    /// power of two, the high bits of an addition (byPowerOfTwo),
+    /// as no vector unit multiplies 64-bit lanes into 128 bits.
+    fn overflowSoFar(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        let type = LlvmEmitter.llvmType(builtin.operands[0].type)
+        let left = value(builtin.operands[0])
+        let right = value(builtin.operands[1])
+        let op = builtin.name.slice(from: 11, to: 14)
+        var bits: LlvmValue
+        if op != "mul" {
+            bits = overflowBits(op == "add", left, right)
+        } else if let outside = byPowerOfTwo(builtin) {
+            bits = outside
+        } else {
+            let product = doubled(left, right, type)
+            let shifted = builder.binary(.ShiftRightLogical, product, builder.integer(builder.type(of: product), type.count))
+            let high = builder.convert(.Truncate, shifted, to: type)
+            let low = builder.convert(.Truncate, product, to: type)
+            bits = builder.binary(.Xor, high, builder.binary(.ShiftRightArithmetic, low, builder.integer(type, type.count - 1)))
+        }
+
+        return builder.binary(.Or, value(builtin.operands[2]), bits)
+    }
+
+    // ---- Strings --------------------------------------------------------
+
+    /// A string's length in UTF-8, its header's.
+    fn textLength(_ text: LlvmValue) -> LlvmValue =>
+        builder.load(.i64, builder.partAddress(text, RuntimeRecord.stringHeader, [1]), facts: LoadFacts.headerLength)
+
+    /// Where a string's bytes start, after its header.
+    fn textBytes(_ text: LlvmValue) -> LlvmValue => builder.advance(text, by: builder.integer(.i64, 1), RuntimeRecord.stringHeader)
+
+    /// Whether two strings are equal, or are not. The same object, or
+    /// lengths that differ, decide it without a call.
+    fn equalStrings(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let left = value(builtin.operands[0])
+        let right = value(builtin.operands[1])
+        let equalName = builder.name()
+        let sameName = builder.name()
+        let leftLengthName = builder.name()
+        let rightLengthName = builder.name()
+        let start = builder.here()
+        let measure = builder.block("lengths")
+        let bytes = builder.block("bytes")
+        let decided = builder.block("compared")
+        builder.branch(if: builder.compare(.Equal, left, right, as: sameName), decided, measure)
+        builder.start(measure)
+        let leftField = builder.partAddress(left, RuntimeRecord.stringHeader, [1])
+        let rightField = builder.partAddress(right, RuntimeRecord.stringHeader, [1])
+        let leftLength = builder.load(.i64, leftField, as: leftLengthName)
+        let rightLength = builder.load(.i64, rightField, as: rightLengthName)
+        builder.branch(if: builder.compare(.Equal, leftLength, rightLength), bytes, decided)
+        builder.start(bytes)
+        let calledName = builder.name()
+        let literal = builtin.operands.first(where: { $0 is StringLiteralInst }) as? StringLiteralInst
+        let count = literal?.value.utf8Count ?? 0
+        let called = count >= 1 && count <= 16
+            ? equalBytes(left, right, count, as: calledName)
+            : callRuntime("sable_string_equal", .i1, [left, right], as: calledName)
+        builder.branch(decided)
+        builder.start(decided)
+        let equal = builder.phi(.i1, [(value: builder.boolean(true), from: start), (value: builder.boolean(false), from: measure), (value: called, from: bytes)], as: equalName)
+        define(builtin, builtin.name == "cmp_ne_String" ? builder.binary(.Xor, equal, builder.boolean(true)) : equal)
+    }
+
+    /// Whether two strings of as many bytes, at most 16, as one that is a
+    /// literal has, are equal: compared in at most two loads of each, the
+    /// second overlapping the first where the count is no power of two, and
+    /// no call. The literal's loads fold.
+    fn equalBytes(_ left: LlvmValue, _ right: LlvmValue, _ count: Int, as name: LlvmName) -> LlvmValue {
+        let width = count >= 8 ? 8 : count >= 4 ? 4 : count >= 2 ? 2 : 1
+        let first = equalPart(left, right, 0, width)
+        let second = count == width ? builder.boolean(true) : equalPart(left, right, count - width, width)
+        return builder.binary(.And, first, second, as: name)
+    }
+
+    /// Whether the bytes at an offset, as many as the width, are the same in both.
+    fn equalPart(_ left: LlvmValue, _ right: LlvmValue, _ offset: Int, _ width: Int) -> LlvmValue {
+        let builder = self.builder
+        let type = LlvmType.integer(width * 8)
+        let by = builder.integer(.i64, offset)
+        let first = builder.load(type, builder.advance(textBytes(left), by: by, .i8), align: 1)
+        let second = builder.load(type, builder.advance(textBytes(right), by: by, .i8), align: 1)
+        return builder.compare(.Equal, first, second)
+    }
+
+    /// A string's last eight bytes as one number, or all of them where there
+    /// are fewer: a load that ends where they do, and starts in the header
+    /// before them, what it read of which is shifted out.
+    fn lastBytes(_ text: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let zero = builder.integer(.i64, 0)
+        let eight = builder.integer(.i64, 8)
+        let length = textLength(text)
+        let bytes = textBytes(text)
+        let from = builder.binary(.Subtract, length, eight)
+        let loaded = builder.load(.i64, builder.advance(bytes, by: from, .i8, inBounds: false), align: 1)
+        let missing = builder.binary(.Subtract, eight, length)
+        let isShort = builder.compare(.SignedLess, length, eight)
+        let missingBytes = builder.binary(.And, missing, builder.integer(.i64, 7))
+        let shiftName = builder.name()
+        let shiftedName = builder.name()
+        let isEmptyName = builder.name()
+        let bits = builder.binary(.ShiftLeft, missingBytes, builder.integer(.i64, 3))
+        let shift = builder.select(isShort, bits, zero, as: shiftName)
+        let shifted = builder.binary(.ShiftRightLogical, loaded, shift, as: shiftedName)
+        return builder.select(builder.compare(.Equal, length, zero, as: isEmptyName), zero, shifted)
+    }
+
+    // ---- Uniqueness -----------------------------------------------------
+
+    /// Whether the buffer of the array in a place has no other reference to
+    /// it: the empty array, which has none, is. An immortal one is not, as
+    /// its count is never 1.
+    fn refIsUniqueArray(_ slot: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let empty = builder.block("unique.empty")
+        let check = builder.block("unique.check")
+        let done = builder.block("unique.done")
+        let array = builder.load(.pointer, slot, facts: LoadFacts.reference)
+        builder.branch(if: builder.compare(.Equal, array, builder.null()), empty, check)
+        builder.start(empty)
+        builder.branch(done)
+        builder.start(check)
+        let strong = builder.load(.i32, builder.partAddress(array, RuntimeRecord.objectHeader, [1]), align: 4, ordering: .Acquire)
+        let sole = builder.compare(.Equal, strong, builder.integer(.i32, 1))
+        builder.branch(done)
+        builder.start(done)
+        return builder.phi(.i1, [(value: builder.boolean(true), from: empty), (value: sole, from: check)])
+    }
+
+    /// Whether the object in a place has no other reference to it: free to
     /// change in place. An immortal object's count is never 1.
-    fn refIsUnique(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
-        var objectPointer = fresh()
-        let strongField = fresh()
-        let strong = fresh()
-        line("\(objectPointer) = load ptr, ptr \(operands[0])")
+    fn refIsUnique(_ slot: SilValue) -> LlvmValue {
+        let builder = self.builder
+        var object = builder.load(.pointer, value(slot))
+        let strongFieldName = builder.name()
+        let strongName = builder.name()
         // An empty array holds no buffer: it is read as a header of its own, counted once.
-        if let address = builtin.operands[0].type as? AddressType, let held = address.pointee as? StructType, held.fields.count == 1, held.fields[0].type is ArrayType {
-            let alone = scratch("%SableObjectHeader", align: 8)
-            let aloneStrong = fresh()
-            line("\(aloneStrong) = getelementptr inbounds %SableObjectHeader, ptr \(alone), i32 0, i32 1")
-            line("store i32 1, ptr \(aloneStrong)")
-            let isNone = fresh()
-            line("\(isNone) = icmp eq ptr \(objectPointer), null")
-            let buffer = fresh()
-            line("\(buffer) = select i1 \(isNone), ptr \(alone), ptr \(objectPointer)")
-            objectPointer = buffer
+        if let address = slot.type as? AddressType, let held = address.pointee as? StructType, held.fields.count == 1, held.fields[0].type is ArrayType {
+            let alone = scratch(RuntimeRecord.objectHeader, align: 8)
+            builder.store(builder.integer(.i32, 1), builder.partAddress(alone, RuntimeRecord.objectHeader, [1]))
+            object = builder.select(builder.compare(.Equal, object, builder.null()), alone, object)
         }
 
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(objectPointer), i32 0, i32 1")
-        line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
-        line("\(result()) = icmp eq i32 \(strong), 1")
+        let strong = builder.load(.i32, builder.partAddress(object, RuntimeRecord.objectHeader, [1], as: strongFieldName), align: 4, ordering: .Acquire, as: strongName)
+        return builder.compare(.Equal, strong, builder.integer(.i32, 1))
     }
 }

@@ -4603,3 +4603,123 @@ fn main() {
     print("\(view.map({ $0.n }).count) \(view.contains(where: { $0.n == 2 })) \(view.reduce(0, { $0 + $1.n }))")
     print("end")
 }
+//=== a-noncopy-value-assigned-in-an-arm-is-moved-once
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// An assignment whose value nothing reads is only a store, where it is an arm
+// of a 'match' or a branch of an 'if' too (#1058): it was made a value of its
+// own, a second move of what was stored.
+module Test
+
+@noncopy struct File { var n: Int
+    operator + (a: File, b: Int) -> File => File(n: a.n + b)
+    deinit { print("closed \(n)") } }
+@noncopy struct Page2 { var file: File
+    var k: Int }
+class Box { var file = File(n: 10)
+    var name = "a" }
+enum E: Error { Bad }
+fn open(_ n: Int) throws -> File { if n < 0 { throw E.Bad }
+    return File(n: n) }
+fn element(_ k: Int) {
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    match k {
+        case 1 => files[0] = File(n: 3)
+        default => print("none")
+    }
+    print(files[0].n)
+}
+fn both(_ k: Int) {
+    var page = Page2(file: File(n: 1), k: k)
+    match k {
+        case 1 => page.file = File(n: 4)
+        default => page.file = File(n: 5)
+    }
+    print(page.file.n)
+}
+fn object(_ k: Int, _ box: Box?) {
+    match k {
+        case 1 => box?.file = File(n: 11)
+        case 2 => box!.file = File(n: 12)
+        default => box?.name = "b"
+    }
+    print(box!.file.n)
+}
+fn compound(_ k: Int) {
+    var file = File(n: 20)
+    match k {
+        case 1 => file += 1
+        default => file += 2
+    }
+    print(file.n)
+}
+fn branches(_ k: Int) {
+    var file = File(n: 30)
+    let run = { (f: inout File) -> () in f = File(n: 31) }
+    run(&file)
+    if k == 1 { file = File(n: 32) } else { file = File(n: 33) }
+    _ = if k == 1 { file = File(n: 34) } else { file = File(n: 35) }
+    _ = match k { case 1 => file = File(n: 36) default => file = File(n: 37) }
+    match k { case 1 => if k == 1 { file = File(n: 38) } else { file = File(n: 39) } default => match k { case 2 => file = File(n: 40) default => file = File(n: 41) } }
+    print(file.n)
+}
+fn tries(_ k: Int) throws {
+    var file = File(n: 50)
+    file = try open(51)
+    match k { case 1 => file = try open(52) default => file = try! open(53) }
+    if k == 2 { file = File(n: 56) }
+    _ = try open(-1) catch { file = File(n: 54)
+        File(n: 55) }
+    print(file.n)
+}
+fn check(_ k: Int) throws { if k == 2 { throw E.Bad } }
+fn only(_ file: inout File) => file = File(n: 60)
+fn strings(_ k: Int) { var s = "a"
+    match k { case 1 => s = "b\(k)" default => s = "c\(k)" }
+    print(s) }
+fn main() {
+    element(1); element(2); both(1); both(2); object(1, Box()); object(2, Box()); object(3, Box())
+    compound(1); compound(2); branches(1); branches(2)
+    try! tries(1)
+    try! tries(2)
+    var f = File(n: 59)
+    only(&f)
+    strings(1)
+}
+//=== an-assignment-in-an-arm-nothing-reads-makes-no-value
+//@ run: dump sil -O0 --function Test.name
+//@ view: grep ^sil @|copy_value|load \[|alloc_stack
+// What can be copied has none made either: no copy of the string, and no slot.
+module Test
+
+fn name(_ k: Int, _ given: String) -> String {
+    var s = ""
+    match k {
+        case 1 => s = given
+        default => s = "none"
+    }
+
+    return s
+}
+
+fn main() {
+    print(name(1, "a"))
+}
+//=== the-value-of-an-assignment-of-a-noncopy-value-is-refused
+//@ run: check
+module Test
+
+@noncopy struct File { var n: Int
+    deinit { print("closed \(n)") } }
+fn main() {
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    let c = files[0] = File(n: 3)
+    print(c.n)
+    var a = File(n: 4)
+    var b = File(n: 4)
+    a = b = File(n: 5)
+    let d = match a.n { case 1 => b = File(n: 4) default => File(n: 6) }
+    print(d.n)
+}

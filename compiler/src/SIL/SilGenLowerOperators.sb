@@ -810,14 +810,14 @@ extension FunctionLowering {
     /// A 'match': arms tried in order, each pattern in turn, then the guard.
     /// The binder has checked it is exhaustive, so failing every arm cannot
     /// happen. The subject lives until an arm is chosen.
-    fn matchValue(_ matched: BoundMatch) -> SilValue? {
+    fn matchValue(_ matched: BoundMatch, discarded: Bool = false) -> SilValue? {
         guard var subject = expression(matched.subject) else {
             return none
         }
 
         let resultType = lowerType(matched.type)
         var producesValue = false
-        if let lowered = resultType, lowered != .unit, !matched.type.equals(core.never) {
+        if !discarded, let lowered = resultType, lowered != .unit, !matched.type.equals(core.never) {
             producesValue = true
         }
 
@@ -876,7 +876,7 @@ extension FunctionLowering {
                     }
                 }
             } else if let value = arm.body as? BoundExpression {
-                if let armValue = armResult(value, scopes.count - 1), current != none {
+                if let armValue = armResult(value, scopes.count - 1, kept: producesValue), current != none {
                     if !producesValue {
                         destroy(armValue)
                         runDefers(scopes.count - 1)
@@ -996,11 +996,36 @@ extension FunctionLowering {
     /// An arm's value: a local that ends with the arm (one of the scopes
     /// from 'depth' on holds it), named alone, is taken out of its slot
     /// rather than copied and then destroyed (#841), as the type a test has
-    /// narrowed it to.
-    fn armResult(_ value: BoundExpression, _ depth: Int) -> SilValue? {
+    /// narrowed it to. Where the arm's value is not kept, an assignment is
+    /// only a store (#1058).
+    fn armResult(_ value: BoundExpression, _ depth: Int, kept: Bool) -> SilValue? {
         if let access = value as? BoundLocalAccess, let slot = movedSlot(access), !slot.elementType.isTrivial, !views.contains(access.local), asyncLets[access.local] == none,
             endsFrom(slot, depth) {
             return narrowedTaken(access, emit(LoadInst(slot, .Take)))
+        }
+
+        return kept ? expression(value) : discarded(value)
+    }
+
+    /// An expression whose value nothing reads, as a statement's: what is
+    /// left of it to destroy. An assignment's value is not made, so one of
+    /// a @noncopy value moves it once; nor is it where the assignment is
+    /// what an arm or a branch of the expression gives (#1058).
+    fn discarded(_ value: BoundExpression) -> SilValue? {
+        if let assigning = value as? BoundAssignment {
+            return onActorFor(assigning, { self.assignment(assigning) })
+        }
+
+        if let matched = value as? BoundMatch {
+            return matchValue(matched, discarded: true)
+        }
+
+        if let ifExpression = value as? BoundIfExpression {
+            return ifValue(ifExpression, discarded: true)
+        }
+
+        if let unsafeExpression = value as? BoundUnsafeExpression {
+            return unsafeValue(unsafeExpression, discarded: true)
         }
 
         return expression(value)
@@ -1140,12 +1165,12 @@ extension FunctionLowering {
     /// 'if c { a } else { b }' as a value: the condition branches, as for
     /// the statement, and each branch's last line goes to the join as its
     /// value, after the branch's defers have run.
-    fn ifValue(_ ifExpression: BoundIfExpression) -> SilValue? {
+    fn ifValue(_ ifExpression: BoundIfExpression, discarded: Bool = false) -> SilValue? {
         guard let resultType = lowerType(ifExpression.type) else {
             return missing(ifExpression, "an 'if' of type '\(ifExpression.type.toDisplayString())'")
         }
 
-        let producesValue = resultType != .unit && !ifExpression.type.equals(core.never)
+        let producesValue = !discarded && resultType != .unit && !ifExpression.type.equals(core.never)
         let after = function.addBlock()
         var result: SilArgument? = none
         if producesValue {
@@ -1207,12 +1232,12 @@ extension FunctionLowering {
 
     /// 'unsafe { … }' as a value: its block runs where it is, and its last
     /// line goes to the join as the value, after its defers have run.
-    fn unsafeValue(_ unsafeExpression: BoundUnsafeExpression) -> SilValue? {
+    fn unsafeValue(_ unsafeExpression: BoundUnsafeExpression, discarded: Bool = false) -> SilValue? {
         guard let resultType = lowerType(unsafeExpression.type) else {
             return missing(unsafeExpression, "an 'unsafe' block of type '\(unsafeExpression.type.toDisplayString())'")
         }
 
-        let producesValue = resultType != .unit && !unsafeExpression.type.equals(core.never)
+        let producesValue = !discarded && resultType != .unit && !unsafeExpression.type.equals(core.never)
         let after = function.addBlock()
         var result: SilArgument? = none
         if producesValue {
@@ -1249,7 +1274,7 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = armResult(last.expression, ends), current != none else {
+            guard let value = armResult(last.expression, ends, kept: producesValue), current != none else {
                 break
             }
 
@@ -1380,7 +1405,7 @@ extension FunctionLowering {
                 }
             }
 
-            let alternative = current == none ? none : expression(fallback)
+            let alternative = current == none ? none : (result == none ? discarded(fallback) : expression(fallback))
             if tryExpression.fallbackBody != none {
                 if current != none {
                     runDefers(scopes.count - 1)

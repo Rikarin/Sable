@@ -257,6 +257,11 @@ thrown on, and one whose `where` does not hold gives it back for the next.
 In a `?.` chain each step is lent out of the one before: `h?.file?.n` and
 `h?.file == none` borrow, and `h?.file?.bump()` changes the file in `h`.
 
+An assignment of one moves it to where it is stored, and leaves no value: to use
+`files[0] = f` as one (`let c = files[0] = f`) would be a copy (S3058). One whose
+value nothing reads, an arm of a `match` or a branch of an `if` among them, is
+only the store.
+
 A generic parameter is given a type that may be copied unless it says
 `~Copyable` (docs/03 §3.4), so any of these, `File[]` and `File | Int` as much
 as `File`, is refused where it is given (S3204).

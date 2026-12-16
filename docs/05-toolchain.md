@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stage 2 built)
+## 5.8 LLVM in the compiler (a design, its stage 2 built, stage 3 begun)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -3795,8 +3795,9 @@ builder.branch(if: builder.compare(.Equal, held, builder.null()), absent, presen
 ```
 
 - **`LlvmModule`**, one a module: the functions it declares and the
-  intrinsics called. **`LlvmBuilder`**, one a function: constants, arithmetic,
-  vectors and aggregates, memory, calls, blocks. Each method's comment names
+  intrinsics called. **`LlvmBuilder`**, one a function: its definition,
+  constants, arithmetic, vectors and aggregates, memory, calls, blocks, places
+  in the source and a debugger's variables. Each method's comment names
   the C function that will do it, and `LlvmBuilderTests.sb` checks that
   `tools/llvm/exports.txt` has it.
 - **`LlvmValue`, `LlvmBlock`, `LlvmMetadata`** are a word each, which only
@@ -3814,25 +3815,66 @@ builder.branch(if: builder.compare(.Equal, held, builder.null()), absent, presen
 - **`LlvmName`** is only for the order the text numbers its temporaries in
   (see below); LLVM needs none.
 
-There is no way in for text. What has no method yet gets one, with its C
-function's name, by the file that first needs it. Missing on purpose, because
-the three files moved do not show their shape: defining a function and its
-parameters, a phi whose values come later (to be `phi(type)` and
-`addIncoming`, which is how the C API does it), places in the source as more
-than the bridge's text, module variables, inline assembly, `tail` calls,
-storage whose size is known only at run time, a `getelementptr` that is not
-`inbounds`.
+A function is built in this order:
 
-What it costs, `compiler/` in release (five rounds in turn, best): emit took
-45.0 s of processor time and 600 million objects before, 40.4 s and 539
-million after. `compiler/` has few of the instructions the three files write,
-so that is the types: `llvmType` keeps a union's as a struct's was kept
-already, and asking for one makes no text. The builder itself was measured
-beside the emitter's way on its own, four common instructions over and over:
-48 ns an instruction against 44, and 0.2 objects against 1.9. So keep it
-lean: the text implementation writes pieces together where it can and reads
-its output once a method; written piece by piece it took 1.7 times as long
-as text.
+```
+let given = builder.define(name, .i64, [(type: .pointer, name: "p0")], attributes: promised, linkage: .Hidden)
+builder.place(entry)                // the blocks, in the order they are printed in
+builder.place(loop)
+builder.open(loop)
+let index = builder.phi(.i64)       // its values come later
+builder.open(entry)                 // written in any order
+...
+builder.addIncoming(index, next, from: step)
+builder.complete(attributes: [.NoInline], inComdat: true)
+```
+
+- `define` gives the parameters as values; what is known of the function only
+  once its code is (its target features, its COMDAT) is said to `complete`.
+- A block is `place`d and then `open`ed, for those of SIL, or `start`ed after
+  the one being written, for those a helper makes. `atEnd` is for an edge's
+  own block.
+- `phi(type)` with `addIncoming` is for values that come later; `phi(type,
+  ways)` where they are all there.
+- `place` is the source's place of what follows (`none` for none, and
+  always so inside `atEntry`); `declareVariable` names a variable for a
+  debugger, with the steps to it from its slot.
+- `slot(type)` is storage made where the function starts, `slot(bytes:align:)`
+  the same of a size known only then, and `whereUsed` marks one that shares
+  memory with others never live at once.
+
+There is no way in for text. What has no method yet gets one, with its C
+function's name, by the file that first needs it ("The files left", below).
+
+What it costs, emit's processor time and the objects it makes, of `compiler/`
+in release (rounds in turn, the best of each; a stage's two rows are of one
+run and one tree):
+
+| | Time | Objects |
+|---|---:|---:|
+| Before stage 2 | 45.0 s | 600 million |
+| Stage 2 | 40.4 s | 539 million |
+| Stage 2, measured again | 37.9 s | 541 million |
+| With `FunctionEmitter` | 37.3 s | 531 million |
+
+Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
+kept already, and asking for one makes no text. Of the objects left, 55% are
+made after a function's last instruction, where `LlvmLifetimes` goes over its
+text, so stage 5 has the next gain.
+
+The builder was measured beside the emitter's old way on its own too, four
+common instructions over and over: 45 ns an instruction against 40 (stage 2:
+47 against 43), and 0.2 objects against 1.9. So keep it lean: the text
+implementation writes pieces together where it can and reads its output once a
+method; written piece by piece it took 1.7 times as long as text. And keep the
+bridge lean: the move first came out slower than stage 2, by
+
+- asking a SIL type's LLVM type for values that only pass through (`llvmType`
+  asks a dozen questions): where text is turned into a value, its type is
+  found only where something reads it;
+- facts and attributes made into text for one instruction: the two loads that
+  all have them are the builder's already (`loaded`);
+- arrays growing from nothing in every function: `define` makes room at once.
 
 There is one class and no protocol: stage 6 has two implementations to look
 at and can choose; now a protocol would be a call through a table, for one.
@@ -3846,9 +3888,9 @@ at and can choose; now a protocol would be a call through a table, for one.
    ...")` becomes `define(instruction, builder....)`, the last thing done;
    `LlvmEmitter.type` becomes `llvmType`, `accessAlignText` `accessAlign`;
    `newLabel`, `br` and `continueAt` become `block`, `branch` and `start`.
-   A helper that gave a name gives an `LlvmValue`, and is called through
-   `builder.text(of:)` by files not moved yet; where most of its callers are
-   not moved, leave it for the file that has them.
+   A helper takes and gives `LlvmValue`; for callers in files not moved it has
+   a form of the same name over text in the bridge, or of its name and `Text`
+   where only the result would tell them apart.
 3. Build the new compiler and compare, from the repository's root:
 
    ```bash
@@ -3857,22 +3899,22 @@ at and can choose; now a protocol would be a call through a table, for one.
 
    `--only targets --wide Sable.Crypto` and the like is enough while working;
    before committing, all of it. It names the first line that differs.
-4. Drop from the bridge what has no caller left.
+4. Drop from the bridge what has no caller left, the text forms of helpers
+   first: calling one from a moved file is the sign that it was missed.
 
 **The bridge**, `LlvmBuilderBridge.sb`, is all that text and builder share: a
 value as text and back, `value(_:)` and `define(_:_:)` over
 `FunctionEmitter.names`, the builder's output and counters under the names the
 text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
-`fresh`, `newLabel`, `line`), types and alignments as text. Besides it
-`LlvmEmitter` still writes `LlvmModule`'s two lists into the module and
-`FunctionEmitter.intrinsic` adds to one. **Stage 5 removes it**, and the
-compiler then says of each use that it is gone.
-
-Files can go side by side: each meets the others only through the bridge and
-`FunctionEmitter.names`. Two people add the same method to the builder sooner
-or later; the second to merge takes the first's. Best settled by one, before
-the rest of stage 3: `FunctionEmitter.sb` itself, since functions, parameters
-and phis are there.
+`fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
+types, alignments, facts and attributes as text. Its second half is
+`FunctionEmitter.sb`'s helpers over text, some forty of one line each:
+traps and index checks, ownership, weak references, an array's frame block,
+metadata and witnesses of opaque types, and floats that are their bits.
+Besides it `LlvmEmitter` still writes `LlvmModule`'s two lists into the module
+and `FunctionEmitter.intrinsic` adds to one, and `FunctionEmitter.own` hands
+the builder's output to `LlvmEmitter.ownership`, which writes text. **Stage 5
+removes it**, and the compiler then says of each use that it is gone.
 
 What surprised:
 
@@ -3883,6 +3925,13 @@ What surprised:
   `as:` gives it to the instruction. Five places of `LlvmEmitterInstructions`
   needed it. Watch for a `result()` or `fresh()` left of a call in the same
   string.
+- **A value in a string.** `"... \(opaqueSize(type)) ..."` still compiles
+  when `opaqueSize` gives an `LlvmValue`, and writes `LlvmValue(handle: 7)`.
+  So a helper whose result changes gets another name for its text, and
+  `grep -r 'Llvm[A-Z][A-Za-z]*(' ` over the IR finds any left.
+- **Places.** Text added to `entryAllocas` and `extra` had no place in the
+  source and `line`'s had one: `atEntry` sets none, `atEnd` keeps it, and
+  `unreachable(placed: false)` is for after a trap.
 - **Constants.** `integerValue(_:)` is how code asks whether an operand is
   known as it is compiled, instead of parsing its name. LLVM's builder folds
   more than the emitter does, so in stage 6 more values will be constants.
@@ -3890,6 +3939,54 @@ What surprised:
   `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
   `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
   nothing is `{}` as a part and `{  }` as a type.
+
+### The files left
+
+Lines, and the calls into other files not moved (a helper that takes or gives
+text there has to be called through `text(_:)` until that file has moved too):
+
+| File | Lines | Calls | What the builder has not yet, that it needs |
+|---|---:|---|---|
+| `FunctionEmitterInstructions` | 2,030 | `ownership` (1), `Vectorised`'s `buildCallee` (2) | the address of a field as a constant, and a difference of constants (an object's size less its header's, 4); `switch`es whose cases go to blocks of their own (`atEnd`) |
+| `FunctionEmitterNumeric` | 1,680 | `Witnesses`' inline arrays' globals (21, names), `branchIfSole` (4) | a `half` constant spelt `0xHFC00` (2), as `float(_:_:)` does not yet |
+| `FunctionEmitterBuiltins` | 1,510 | `Numeric` (32), `Instructions`' `share` family (9), `Metadata`, `Simd`, `InlineArrays`, `CAbi` (one each, whole) | inline assembly (2) |
+| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Instructions`' `share` family (7), `Witnesses`' `arrayMetadata` (8) | none found |
+| `LlvmEmitterWitnesses` | 1,290 | `Metadata`'s `typeMetadataGlobal` (1) | variables and constants of the module; helper functions by `define` (15) |
+| `LlvmEmitterMetadata` | 1,580 | `ownership` (6), `trapMessage` (10) | the module's constants (21), with offsets and differences of addresses in them |
+| `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
+| `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
+| `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
+| `LlvmEmitterCAbi` | 840 | none but names | `byval`, `dllexport`; an export's name on wasm is `.Named` |
+| `LlvmEmitterPlugins`, `Hot` | 990 | each other | `tail` calls, the module's variables, `dllexport` |
+
+`ownership` is the one helper nearly all share. It stays as it is for callers
+(`FunctionEmitter.own`, or `emitter.ownership(output, ...)`), so no file waits
+for it; `Witnesses` moves it, and then mends its ten calls elsewhere.
+
+**Side by side, in three rounds:**
+
+1. `Instructions`, `Numeric` and `Witnesses`, by three. They call each other
+   least and the rest call them most: 140 calls of the second round would be
+   converted twice if `Numeric` came after it.
+2. After `Numeric` and `Instructions`: `Builtins`, `BuiltinsMore`, and `Simd`
+   with `InlineArrays`. After `Witnesses`: `Metadata`, and `Vectorised` with
+   `Plugins` and `Hot`. `CAbi` goes with any of them. Six at most.
+3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
+
+Two would add the same methods in these places, so each has an owner, and the
+other waits for it or takes it from the owner's branch:
+
+| Method | Owner | Also needs it |
+|---|---|---|
+| a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | `Instructions` | `Witnesses` (an alignment, 1), `Metadata` |
+| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` | `Metadata`, `Plugins`, `Hot`, `Debug`; `Numeric` and `Builtins` one or two, left as text till then |
+| `dllexport` (`LLVMSetDLLStorageClass`) | `CAbi` | `Plugins`, `Hot` |
+
+Inline assembly (`LLVMGetInlineAsm`) is `Builtins`' alone, and `tail` calls
+(`LLVMSetTailCall`) `Vectorised`'s, `Plugins`' and `Hot`'s, which go together.
+`memset` and `memcpy` need no method: they are `call`s, whose attributes say
+an address's alignment. Attributes seen only in `LlvmEmitter`'s declarations
+(`nocapture`, `allockind` and their like) are stage 5's.
 
 ### What else reads or writes the text
 
@@ -3970,8 +4067,8 @@ today.
 |---|---|---|---|---|
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 | `FunctionEmitter` and `FunctionEmitterInstructions`, `Numeric`, `Builtins`, `BuiltinsMore` (9,700 lines), an issue a file | size | none | as 2 |
-| 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Facts`, `Hot`, `Plugins` (7,400), three issues | C's calling conventions on targets not at hand | none | as 2 |
+| 3 (`FunctionEmitter` done) | `FunctionEmitterInstructions`, `Numeric`, `Builtins`, `BuiltinsMore` (6,850 lines left), an issue a file | size | none | as 2 |
+| 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Hot`, `Plugins` (7,000), three issues | C's calling conventions on targets not at hand | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |

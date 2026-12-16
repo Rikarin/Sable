@@ -43,7 +43,8 @@ extension FunctionLowering {
         // leaves an optional as its payload: an optional is an enum like a
         // union, and the narrowed read is its 'Some' case.
         if let optional = sub(declared) as? OptionalTypeSymbol {
-            if sub(expression.type).equals(sub(optional.underlyingType)), let lowered = lowerType(optional) as? EnumType {
+            // 'x is Dog?' of a 'Dog??' holds of 'none' too: 'narrowedCast'.
+            if !narrowedToOptional(expression, optional), sub(expression.type).equals(sub(optional.underlyingType)), let lowered = lowerType(optional) as? EnumType {
                 return (whole: whole, cases: [lowered.caseIndex("Some")])
             }
 
@@ -70,6 +71,12 @@ extension FunctionLowering {
 
         return cases.contains(-1) ? none : (whole: whole, cases: cases)
     }
+
+    /// Whether a read of a binding is as the optional a test asked it for,
+    /// 'x is Dog?': what it holds, or 'none', as one (#1043). Not lowering's
+    /// own locals, which are read as what they hold and have no type.
+    fn narrowedToOptional(_ expression: BoundExpression, _ declared: TypeSymbol) -> Bool =>
+        expression.type is OptionalTypeSymbol && !declared.isError && !isOpaqueHere(expression.type) && !isOpaqueHere(declared)
 
     /// A read of a binding of a class that a test has narrowed to a
     /// subclass, 'item is Derived': the binding as declared.
@@ -113,6 +120,11 @@ extension FunctionLowering {
 
         let narrowed = sub(expression.type)
         var held = sub(binding.declared)
+        // 'puppy is Dog?' of a 'Puppy?', which 'none' is as well (#1043).
+        if narrowedToOptional(expression, held), !held.equals(narrowed) {
+            return isExistential(held) ? none : binding.whole
+        }
+
         // A union narrowed to what several of its cases may hold, 'u is
         // Named', or to another type than the case's own (#968).
         if let unionType = StructuralUnionTypeSymbol.of((held as? OptionalTypeSymbol)?.underlyingType ?? held), !held.equals(narrowed) {
@@ -205,6 +217,10 @@ extension FunctionLowering {
     fn narrowedConverted(_ expression: BoundExpression, _ value: SilValue, _ declared: TypeSymbol) -> SilValue? {
         var held = value
         var heldType = sub(declared)
+        if narrowedToOptional(expression, heldType) {
+            return unionForced(owned(value), heldType, sub(expression.type), expression, "a narrowed value that is not '\(expression.type.toDisplayString())'")
+        }
+
         if let optional = heldType as? OptionalTypeSymbol, let optionalType = value.type as? EnumType {
             guard let payload = narrowedPayload(expression, value, optionalType, [optionalType.caseIndex("Some")]) else {
                 return none
@@ -598,6 +614,11 @@ extension FunctionLowering {
             return unionType.cases.contains(where: { unionHolds($0, asked) })
         }
 
+        // An optional is a 'none' of any other, and may be what it holds.
+        if let optional = held as? OptionalTypeSymbol {
+            return asked is OptionalTypeSymbol || unionHolds(optional.underlyingType, asked)
+        }
+
         if let optional = asked as? OptionalTypeSymbol {
             return unionHolds(held, optional.underlyingType)
         }
@@ -820,6 +841,17 @@ extension FunctionLowering {
             && (genericMetadata.isEmpty || !SilGen.mentions(wanted, metadataParameters()) && !SilGen.mentions(known, metadataParameters()))
     }
 
+    /// Whether a cast or a test asks a value whose type is known for an
+    /// optional that type is not, 'is Dog?' of a 'Puppy?' (#1043). An
+    /// existential's box, which may hold an optional, is asked by the cast
+    /// function.
+    fn asksOptional(_ type: TypeSymbol, _ asked: TypeSymbol) -> Bool {
+        let known = sub(type)
+        let wanted = sub(asked)
+        return wanted is OptionalTypeSymbol && !known.equals(wanted) && !isExistential(type) && !isAnyError(type) && !(known is TypeParameterSymbol) && !isOpaqueHere(type)
+            && !isOpaqueHere(wanted) && (genericMetadata.isEmpty || !SilGen.mentions(wanted, metadataParameters()) && !SilGen.mentions(known, metadataParameters()))
+    }
+
     /// Goes to 'found' where a value of a type is one of the type asked for,
     /// to 'failed' where not; the value stays the caller's. 'found' is given
     /// it as that type, owned, where it 'binds' one.
@@ -833,6 +865,28 @@ extension FunctionLowering {
         if held.equals(asked) {
             // A copy, where the value is the caller's to end as well.
             branch(found, binds ? [value.type.isTrivial ? value : emit(CopyValueInst(value))] : [])
+            return
+        }
+
+        // An optional: what it holds, and 'none' as the 'none' of the one
+        // asked for, if it is one.
+        if let optional = held as? OptionalTypeSymbol, let lowered = value.type as? EnumType {
+            let present = function.addBlock()
+            let empty = function.addBlock()
+            let index = lowered.caseIndex("Some")
+            let payload = FunctionLowering.payload(present, lowered.cases[index].payload)
+            jump(SwitchEnumInst(value, [(caseIndex: index, target: present)], empty))
+            current = empty
+            if !(asked is OptionalTypeSymbol) {
+                branch(failed)
+            } else if binds, let wrapper = lowerType(asked) as? EnumType {
+                branch(found, emit(EnumInst(wrapper, wrapper.caseIndex("None"), none)))
+            } else {
+                branch(found)
+            }
+
+            current = present
+            heldAs(at, optional.underlyingType, payload, asked, binds: binds, found, failed)
             return
         }
 
@@ -866,8 +920,9 @@ extension FunctionLowering {
             return
         }
 
-        // An optional asked for: some of what it would hold.
-        if let optional = asked as? OptionalTypeSymbol {
+        // An optional asked for: some of what it would hold. A box may hold
+        // an optional itself.
+        if let optional = asked as? OptionalTypeSymbol, !isExistential(held) {
             wrapHeld(at, held, value, optional.underlyingType, asked, "Some", binds: binds, found, failed)
             return
         }

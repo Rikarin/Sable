@@ -533,6 +533,12 @@ not, in an `else`, after an `if` that leaves, in the other branch of `?:` and to
 right of `||`. `a && b` that held says what both do, and `a || b` that did not, what
 neither being so does.
 
+**An optional type is asked of what is held.** `x is T?` holds where `x` is `none`, and
+where what it holds is a `T`: a `Puppy?` is always a `Dog?`, and a `Dog?` is a `Puppy?`
+where it holds a `Puppy` or nothing. `x as? T?`, `x as! T?` and `case let t as T?` ask the
+same, and give `none` as a `T?` of `none`. `x is T` of an optional holds only where it
+holds a `T`.
+
 Narrowing adds what can be done with a binding and never takes anything away. A
 test that says less than is known, as `puppy is Dog` of a `Puppy`, leaves the type
 what it is (and an optional one is what it holds). One that says something else, as

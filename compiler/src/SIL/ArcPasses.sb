@@ -451,10 +451,12 @@ struct LentRanges {
     var lends: BuiltinInst[>..] = []
     var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
 
-    init(_ function: SilFunction) {
+    /// Of inline arrays, whose elements stay where they are and are changed
+    /// there, or of those that keep theirs in a buffer.
+    init(_ function: SilFunction, inline: Bool = false) {
         for block in function.blocks {
             for instruction in block.instructions {
-                if let lend = instruction as? BuiltinInst, PromoteToStack.lendsRange(lend) {
+                if let lend = instruction as? BuiltinInst, inline ? lend.name.hasPrefix("fixed_lend_mut") : PromoteToStack.lendsRange(lend) {
                     lends.append(lend)
                 }
             }
@@ -492,7 +494,7 @@ struct LentRanges {
                     return true
                 }
 
-                if let given = instruction as? BuiltinInst, given.name == "array_return_range" || given.name == "slice_return_range", given.operands[0] === lend.operands[0] {
+                if let given = instruction as? BuiltinInst, given.name == "array_return_range" || given.name == "slice_return_range" || given.name == "fixed_restore", given.operands[0] === lend.operands[0] {
                     returned = true
                 }
 
@@ -513,38 +515,90 @@ struct LentRanges {
         return false
     }
 
-    /// Whether two addresses may be of storage one of which is in the other:
-    /// not where each is of a slot, or a parameter, of its own, nor where
-    /// one is and the other is in an object, nor in different fields of
-    /// objects.
-    private static fn overlaps(_ a: SilValue, _ b: SilValue) -> Bool {
-        let first = BorrowLoads.exclusiveOf(a)
-        let second = BorrowLoads.exclusiveOf(b)
-        if let slot = second {
-            return BorrowLoads.sameStorage(first, slot)
+    /// Whether two addresses, or values borrowed from what is at one, may be
+    /// of storage one of which is in the other: not where each is of a slot,
+    /// a parameter, a global or a value of its own, nor where one is and the
+    /// other is in an object, nor in different fields, or elements known to
+    /// be different. One that comes from elsewhere, a reference kept or given
+    /// back, may be of anything.
+    static fn overlaps(_ a: SilValue, _ b: SilValue) -> Bool {
+        let (first, inFirst) = LentRanges.partOf(a)
+        let (second, inSecond) = LentRanges.partOf(b)
+        guard LentRanges.isKnown(first), LentRanges.isKnown(second) else {
+            return true
         }
 
-        if first != none {
+        if let field = first as? RefElementAddrInst, let other = second as? RefElementAddrInst {
+            if field.fieldIndex != other.fieldIndex {
+                return false
+            }
+        } else if !BorrowLoads.sameStorage(first, second) {
             return false
         }
 
-        if let field = LentRanges.fieldOf(a), let other = LentRanges.fieldOf(b) {
-            return field.fieldIndex == other.fieldIndex
+        // From the whole down: -1 is an element that is not known.
+        var i = 1
+        while i <= inFirst.count && i <= inSecond.count {
+            let one = inFirst[inFirst.count - i]
+            let another = inSecond[inSecond.count - i]
+            if one != another && one >= 0 && another >= 0 {
+                return false
+            }
+
+            i += 1
         }
 
         return true
     }
 
-    private static fn fieldOf(_ address: SilValue) -> RefElementAddrInst? {
-        if let element = address as? StructElementAddrInst {
-            return LentRanges.fieldOf(element.address)
+    /// The storage an address, or a value borrowed from one, is of or is a
+    /// part of, and which part of it, innermost first: a field's index, or an
+    /// element's where it is a literal.
+    private static fn partOf(_ value: SilValue) -> (root: SilValue, path: I64[>..]) {
+        var root = value
+        var path: I64[>..] = []
+        while true {
+            if let element = root as? StructElementAddrInst {
+                path.append(I64(element.fieldIndex))
+                root = element.address
+            } else if let element = root as? TupleElementAddrInst {
+                path.append(I64(element.element))
+                root = element.address
+            } else if let payload = root as? EnumPayloadAddrInst {
+                path.append(-1)
+                root = payload.address
+            } else if let field = root as? StructExtractInst {
+                path.append(I64(field.fieldIndex))
+                root = field.operands[0]
+            } else if let element = root as? TupleExtractInst {
+                path.append(I64(element.element))
+                root = element.operands[0]
+            } else if let load = root as? LoadInst {
+                root = load.address
+            } else if let borrow = root as? LoadBorrowInst {
+                root = borrow.address
+            } else if let element = root as? BuiltinInst, RootChecker.isElementAddress(element.name) || element.name.hasPrefix("array_get") {
+                path.append(LentRanges.literal(element.operands[1]) ?? -1)
+                root = element.operands[0]
+            } else {
+                return (root: root, path: path)
+            }
+        }
+    }
+
+    static fn literal(_ value: SilValue) -> I64? => (value as? IntegerLiteralInst).map({ I64($0.value) })
+
+    private static fn isKnown(_ root: SilValue) -> Bool {
+        if let parameter = root as? SilArgument {
+            return parameter.block === parameter.block.function.entry
         }
 
-        if let element = address as? TupleElementAddrInst {
-            return LentRanges.fieldOf(element.address)
+        // A value a call gave, or a literal, is its own.
+        if let made = root as? BuiltinInst {
+            return made.name == "array_literal" || made.name == "fixed_repeating"
         }
 
-        return address as? RefElementAddrInst
+        return root is AllocStackInst || root is GlobalAddrInst || root is RefElementAddrInst || root is ApplyInst
     }
 }
 
@@ -588,6 +642,7 @@ public final class BorrowLoads: SilFunctionPass {
         }
 
         let lent = LentRanges(function)
+        let inPlace = LentRanges(function, inline: true)
         var returning: Set<SilBlock>? = none
         for block in function.blocks {
             var i = 0
@@ -612,7 +667,9 @@ public final class BorrowLoads: SilFunctionPass {
                     }
                 }
 
-                guard let found = ends else {
+                // Read while a range of it is lent where it is, for a call
+                // to change (#1105): borrowed no longer than until the call.
+                guard let found = ends, !inPlace.reaches(load.address, block, i) || BorrowLoads.onlyLent(load, uses) || !BorrowLoads.changedInPlace(block, i, found) else {
                     i += 1
                     continue
                 }
@@ -629,6 +686,44 @@ public final class BorrowLoads: SilFunctionPass {
                 i += 1
             }
         }
+    }
+
+    /// Whether a value is used only for copies of its elements, made there,
+    /// and for views of it, which were made only where nothing changes what
+    /// they are of meanwhile (LendInlineArrays).
+    static fn onlyLent(_ value: SilValue, _ uses: Uses) -> Bool {
+        return uses.of(value).allSatisfy({ user in
+            if let builtin = user as? BuiltinInst {
+                match builtin.name {
+                    case "fixed_lend", "fixed_lend_slice", "slice_of", "array_slice", "array_count" => return true
+                    case "array_get_borrowed"                                                       => return BorrowLoads.onlyLent(builtin, uses)
+                    default                                                                         => return false
+                }
+            }
+
+            return user is DestroyValueInst
+        })
+    }
+
+    /// Whether a view an inline array is lent through may be written between
+    /// a load and the destroys of what it read: there is a call, or anything
+    /// else given the view's place.
+    static fn changedInPlace(_ block: SilBlock, _ index: Int, _ ends: DestroyValueInst[>..]) -> Bool {
+        guard ends.count == 1, ends[0].block === block else {
+            return true
+        }
+
+        var i = index + 1
+        while !(block.instructions[i] === ends[0]) {
+            let instruction = block.instructions[i]
+            if instruction is ApplyInst || instruction is TryApplyInst || instruction.operands.contains(where: { (($0.type as? AddressType)?.pointee) is SliceType }) {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
     }
 
     /// The destroys of a load that its block branches on: one at the top of

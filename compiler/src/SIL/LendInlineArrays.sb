@@ -45,7 +45,10 @@ import Sable.Collections
 /// the call, so nothing else reaches it while the view is lent
 /// ('fixed_lend_mut', its count one): a write through the view changes the
 /// array where it is, and 'fixed_restore' has nothing to do but for what
-/// the callee put in the view's place.
+/// the callee put in the view's place. But a view to read that was taken
+/// before the call began may be of the same array, 'f[1...].copy(from:
+/// f[..<4])': one used while a place it may overlap is lent to change stays
+/// a copy, as it was when it was taken (#1105).
 public final class LendInlineArrays: SilFunctionPass {
     var cached: (silModule: SilModule, summaries: Dictionary<String, Bool[>..]>)[>..] = []
 
@@ -68,6 +71,10 @@ public final class LendInlineArrays: SilFunctionPass {
 
         let summaries = summariesOf(silModule)
         let switches = BlockSwitches(function)
+        let changes = function.blocks.contains(where: { b in
+            b.instructions.contains(where: { ($0 as? BuiltinInst)?.name.hasPrefix("fixed_lend_mut") ?? false })
+        })
+
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
@@ -86,6 +93,11 @@ public final class LendInlineArrays: SilFunctionPass {
                 if change {
                     view.rename("fixed_lend_mut")
                     LendInlineArrays.uniqueWrites(view, uses)
+                    i += 1
+                    continue
+                }
+
+                if changes && LendInlineArrays.changedMeanwhile(view, used, function) {
                     i += 1
                     continue
                 }
@@ -112,6 +124,82 @@ public final class LendInlineArrays: SilFunctionPass {
                 i = SilEdit.indexOf(block.instructions, view) + 1
             }
         }
+    }
+
+    /// Whether what holds a view to read is used while the array it is of,
+    /// or a part of it, may be lent to change: after the lend, before what
+    /// was lent is given back.
+    static fn changedMeanwhile(_ view: BuiltinInst, _ used: Set<SilInstruction>, _ function: SilFunction) -> Bool {
+        if view.name == "string_utf8_bytes" {
+            return false
+        }
+
+        for block in function.blocks {
+            for (index, instruction) in block.instructions.enumerated() {
+                if let lend = instruction as? BuiltinInst, lend.name.hasPrefix("fixed_lend_mut"), !LendInlineArrays.apart(lend, view), LentRanges.overlaps(lend.operands[0], view.operands[0]),
+                    LendInlineArrays.usedBeforeRestore(lend, block, index + 1, used) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether two ranges of one array, each from one literal to another, have
+    /// no element in common: those lent to change, and those read.
+    static fn apart(_ lend: BuiltinInst, _ view: BuiltinInst) -> Bool {
+        guard lend.operands.count == 3, view.operands.count == 3 else {
+            return false
+        }
+
+        if let end = LentRanges.literal(view.operands[2]), let start = LentRanges.literal(lend.operands[1]), end <= start {
+            return LendInlineArrays.sameArray(lend, view)
+        }
+
+        if let end = LentRanges.literal(lend.operands[2]), let start = LentRanges.literal(view.operands[1]), end <= start {
+            return LendInlineArrays.sameArray(lend, view)
+        }
+
+        return false
+    }
+
+    /// Whether what is lent and what is read have the same type, so that
+    /// where one is the other, or a part of it, they are one array.
+    static fn sameArray(_ lend: BuiltinInst, _ view: BuiltinInst) -> Bool => (lend.operands[0].type as? AddressType)?.pointee == view.operands[0].type
+
+    /// Whether one of the uses comes after the lend and before its place is
+    /// given back.
+    static fn usedBeforeRestore(_ lend: BuiltinInst, _ block: SilBlock, _ start: Int, _ used: Set<SilInstruction>) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: (block: SilBlock, start: Int)[>..] = [(block: block, start: start)]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            var restored = false
+            var i = next.start
+            while i < next.block.instructions.count && !restored {
+                let instruction = next.block.instructions[i]
+                if let restore = instruction as? BuiltinInst, restore.name == "fixed_restore", restore.operands[0] === lend.operands[0] {
+                    restored = true
+                } else if used.contains(instruction) && !(instruction is DestroyValueInst || instruction is DestroyAddrInst || instruction is DeallocStackInst || instruction is EndBorrowInst) {
+                    return true
+                }
+
+                i += 1
+            }
+
+            if restored {
+                continue
+            }
+
+            for successor in next.block.successors {
+                if seen.insert(successor) {
+                    pending.append((block: successor, start: 0))
+                }
+            }
+        }
+
+        return false
     }
 
     /// The uses of a value borrowed from what is lent: its destroys gone,

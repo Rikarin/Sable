@@ -577,6 +577,7 @@ extension FunctionLowering {
         }
 
         let firstArgument = arguments.count
+        var readArguments: Int[>..] = []
         for i in 0..<passed {
             // A value of a type parameter's type, to unspecialised code: borrowed where it is.
             // So is an optional or a tuple of them, laid out at run time.
@@ -597,6 +598,7 @@ extension FunctionLowering {
                     return none
                 }
 
+                readArguments.append(arguments.count)
                 arguments.append(genericArgument)
                 continue
             }
@@ -682,6 +684,7 @@ extension FunctionLowering {
                     return none
                 }
 
+                readArguments.append(arguments.count)
                 arguments.append(referred)
                 if referred.type is AddressType {
                     beginAccess(referred, modify: false, &borrows)
@@ -908,7 +911,7 @@ extension FunctionLowering {
             }
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments)
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments)
         if let written = genericOutPlace {
             return shareWritten(takeOut(invoked, written.slot), back)
         }
@@ -975,15 +978,24 @@ extension FunctionLowering {
     /// 'hopBack': after a call into an actor, where the task ran before, to
     /// hop back to on either way out. 'lent': the arguments the callee's type
     /// says it does not keep, closures given to parameters not '@escaping'
-    /// (ApplyInst.lent).
+    /// (ApplyInst.lent). 'reads': those it only reads through (ApplyInst.reads).
     fn invoke(
         _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[>..], _ borrows: inout SilValue[>..], _ at: SyntaxNode, cannotThrow: Bool = false,
-        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[>..] = []
+        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[>..] = [],
+        reads readOnly: Int[>..] = []
     ) -> SilValue? {
         beginAccesses(borrows)
+
+        // A reference an argument is, borrowed as any value is, is only read through too.
+        var reads = readOnly
+        for i in 0..<arguments.count where arguments[i].type is AddressType && borrows.contains(where: { $0 === arguments[i] }) {
+            reads.append(i)
+        }
+
         guard let thrown = type.thrown else {
             let apply = ApplyInst(reference, type.result, arguments)
             apply.lent = lentGiven
+            apply.reads = reads
             _ = emit(apply)
             if let hop = back {
                 var applied: SilValue? = none
@@ -1024,6 +1036,7 @@ extension FunctionLowering {
 
         let tryApply = TryApplyInst(reference, type.result, arguments, normal, errorBlock)
         tryApply.lent = lentGiven
+        tryApply.reads = reads
         jump(tryApply)
 
         current = errorBlock

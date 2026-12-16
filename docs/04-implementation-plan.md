@@ -688,7 +688,8 @@ end of the latest, are inline too; each function finds the thread's
 accesses once, where it starts, and gives the runtime the trap's place, as
 a thread-local reached at every access is a call on macOS (#346). Storage is a range of bytes (the interpreter: a path
 of object, field and elements), so a struct overlaps its fields. An array
-element passes inout through `array_element_addr` — `bump(&values[0])`,
+element passes inout through `array_element_addr` (`array_element_ref` is
+its read-only form, which leaves a shared buffer alone) — `bump(&values[0])`,
 `bump(&box.items[0])` — and the access is to the whole array, which may not
 change while the element is lent. The markers and checks are kept in debug
 and `-O0` builds and dropped from optimised ones unless

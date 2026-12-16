@@ -439,8 +439,8 @@ w = &other                          // a 'var' is rebound, to another that write
 A store to a reference — a call that returns one, a `let` that holds one —
 writes what it refers to; a store to a `var` that holds one rebinds it.
 
-An element of an array, `&xs[i]` or `&self.items[i]`, is referred to where
-it is: the array is made the only reference to its buffer, and the
+An element of an array that may be written, `&xs[i]` or `&self.items[i]`, is
+referred to where it is: the array is made the only reference to its buffer, and the
 reference is the element's address in it. That address is good only while
 the array does not change, so the reference holds an access to the variable
 it is rooted in, from where it is made to its last use, as an `inout`
@@ -452,6 +452,13 @@ scope ends is too. Rooted in an object's array, or a global's, the access
 cannot be proved — another reference to the object may grow the array — so
 such a reference is used where it is made and not kept in a variable,
 passed on or returned (S3067).
+
+One that may only be read, `&items[i]` of a `T&` parameter or a `let`, is
+referred to where it is too, and the array is neither copied nor changed:
+`fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }`. The reference
+only reads, and so may anything else meanwhile; changing the variable it is
+rooted in before its last use is S3062. An element of a `T[k]` is where the
+array is, as a field is, and holds nothing.
 
 ```sable
 let r = chunk.at(0)

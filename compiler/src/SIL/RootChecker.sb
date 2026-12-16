@@ -431,7 +431,7 @@ public struct RootChecker {
     }
 
     /// Whether a builtin's name is an array's element where it is.
-    static fn isElementAddress(_ name: String) -> Bool => name == "array_element_addr" || name == "array_element_addr_unique"
+    static fn isElementAddress(_ name: String) -> Bool => name == "array_element_addr" || name == "array_element_addr_unique" || name == "array_element_ref"
 
     /// Whether a value is the builtin of the name.
     static fn isBuiltin(_ value: SilValue, _ name: String) -> Bool {
@@ -2828,9 +2828,14 @@ public struct RootChecker {
     /// reach the same array — so such a reference is used only where it is
     /// made: kept in a variable, passed to a call or returned, it is an
     /// error (S3067).
+    ///
+    /// One that only reads — '&items[0]' of a 'T&' parameter's array, and
+    /// what a call gives that may be such a one — holds its root to not
+    /// being changed: reading it meanwhile is nothing to the reference.
     static fn checkExclusive(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ summaries: Dictionary<String, Set<Int>>,
         _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
-        if function.exclusiveReferences.isEmpty {
+        let given = RootChecker.givenElements(function)
+        if function.exclusiveReferences.isEmpty && function.sharedReferences.isEmpty && given.isEmpty {
             return
         }
 
@@ -2847,12 +2852,31 @@ public struct RootChecker {
 
         let uses = Uses(function)
         var reported = Set<SilInstruction>()
+        var checked: (reference: SilValue, exclusive: Bool, into: SilValue[>..])[>..] = []
         for reference in function.exclusiveReferences {
+            checked.append((reference: reference, exclusive: true, into: [reference]))
+        }
+
+        for reference in function.sharedReferences {
+            checked.append((reference: reference, exclusive: false, into: [reference]))
+        }
+
+        for (reference, into) in given where !function.exclusiveReferences.contains(reference) {
+            checked.append((reference: reference, exclusive: false, into: into))
+        }
+
+        for (reference, exclusive, into) in checked {
             guard present.contains(reference), let made = RootChecker.made(reference) else {
                 continue
             }
 
-            let roots = anchors[reference] ?? Set()
+            var roots = Set<Anchor>()
+            for place in into {
+                for anchor in anchors[place] ?? Set() {
+                    roots.insert(anchor)
+                }
+            }
+
             let held = RootChecker.holders(reference, uses, summaries, anchors)
             var owned = Set<Anchor>()
             var first: Anchor? = none
@@ -2878,7 +2902,7 @@ public struct RootChecker {
                 continue
             }
 
-            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors) {
+            for conflict in RootChecker.conflicts(function, made, held.used, held.holders, owned, anchors, changesOnly: exclusive ? none : RootChecker.referredTypes(reference.type)) {
                 if !reported.insert(conflict) {
                     continue
                 }
@@ -2896,6 +2920,16 @@ public struct RootChecker {
                     at = "line \(location.line)"
                 }
 
+                if !exclusive {
+                    diagnostics.error(
+                        .ERR_OverlappingAccess,
+                        RootChecker.spanOf(conflict, source),
+                        "\(root) is changed while a reference into an array of it, made at \(at), is still in use: the element it refers to may move, or go. "
+                        + "To fix it: change \(root) after the reference's last use, or take the reference again after this"
+                    )
+                    break
+                }
+
                 diagnostics.error(
                     .ERR_OverlappingAccess,
                     RootChecker.spanOf(conflict, source),
@@ -2905,6 +2939,159 @@ public struct RootChecker {
                 break
             }
         }
+    }
+
+    /// The references calls give that may be to an element of an array an
+    /// argument lends, 'first(xs)', with the arguments: each holds what they
+    /// are rooted in to not being changed until its last use. Told by types
+    /// alone, not by what the callee does, so that it is the same for a
+    /// closure, a requirement and a function of another package: an element
+    /// of one of the arrays the argument's type holds may be, or hold, what
+    /// the result refers to.
+    static fn givenElements(_ function: SilFunction) -> (reference: SilValue, into: SilValue[>..])[>..] {
+        var found: (reference: SilValue, into: SilValue[>..])[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var arguments: SilValue[>..] = []
+                var result: SilValue
+                if let apply = instruction as? ApplyInst {
+                    arguments = apply.arguments
+                    result = apply
+                } else if let tryApply = instruction as? TryApplyInst, tryApply.normal.arguments.count == 1 {
+                    arguments = tryApply.arguments
+                    result = tryApply.normal.arguments[0]
+                } else {
+                    continue
+                }
+
+                let referred = RootChecker.referredTypes(result.type)
+                if referred.isEmpty {
+                    continue
+                }
+
+                let into = arguments.filter({ RootChecker.lendsElements($0.type, referred) })
+
+                if !into.isEmpty {
+                    found.append((reference: result, into: into))
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The types of what a value of the type refers to: 'T' of a 'T&', and
+    /// of a struct, a tuple or an enum that holds one.
+    static fn referredTypes(_ type: SilType) -> SilType[>..] {
+        var found: SilType[>..] = []
+        var seen = Set<SilType>()
+        RootChecker.referredTypes(type, &found, &seen)
+        return found
+    }
+
+    static fn referredTypes(_ type: SilType, _ found: inout SilType[>..], _ seen: inout Set<SilType>) {
+        if let address = type as? AddressType {
+            found.append(address.pointee)
+            return
+        }
+
+        if !(type is StructType || type is TupleType || type is EnumType) || type.isTrivial && !RootChecker.holdsReference(type, bare: true) || !seen.insert(type) {
+            return
+        }
+
+        for part in RootChecker.parts(type) {
+            RootChecker.referredTypes(part, &found, &seen)
+        }
+    }
+
+    /// The types of the parts of a struct, a tuple or an enum, where it is.
+    static fn parts(_ type: SilType) -> SilType[>..] {
+        if let structType = type as? StructType {
+            return structType.isInline ? [] : structType.fields.map({ $0.type })
+        }
+
+        if let tuple = type as? TupleType {
+            return tuple.elements.map({ $0 })
+        }
+
+        if let enumType = type as? EnumType {
+            return enumType.cases.compactMap({ $0.payload })
+        }
+
+        return []
+    }
+
+    /// Whether what is at an address of the type has an array with an
+    /// element that may be, or hold, one of those referred to.
+    static fn lendsElements(_ type: SilType, _ referred: SilType[>..]) -> Bool {
+        guard let lent = type as? AddressType else {
+            return false
+        }
+
+        return referred.contains(where: { wanted in
+            var looked = Set<SilType>()
+            return RootChecker.mayHold(lent.pointee, wanted, false, &looked)
+        })
+    }
+
+    /// Whether an element of an array a value of the type holds may be what
+    /// is wanted, or have it as a part. 'inElement': whether the value is in
+    /// an element already. What an object holds is not the value's.
+    static fn mayHold(_ type: SilType, _ wanted: SilType, _ inElement: Bool, _ seen: inout Set<SilType>) -> Bool {
+        if inElement && (type == wanted || type is OpaqueType || wanted is OpaqueType) {
+            return true
+        }
+
+        if type is ArrayType || type is SliceType || type is FixedArrayType {
+            var moves = true
+            if let inline = type as? FixedArrayType {
+                moves = inline.isBounded
+            }
+
+            return RootChecker.mayHold(ArrayType.elementOf(type)!, wanted, inElement || moves, &seen)
+        }
+
+        // What was looked into outside any element is looked into again in one.
+        if !seen.insert(inElement ? AddressType(type) : type) {
+            return false
+        }
+
+        return RootChecker.parts(type).contains(where: { RootChecker.mayHold($0, wanted, inElement, &seen) })
+    }
+
+    /// Whether an instruction may change what is at an address it is given:
+    /// a store there, a builtin not known only to read, or a call that takes
+    /// it 'inout'. Taking the value out is the liveness check's.
+    ///
+    /// Only of an array with an element that may be what is referred to:
+    /// 'h.n = 1' is nothing to a reference into 'h.items'.
+    static fn changes(_ instruction: SilInstruction, _ operand: Int, _ referred: SilType[>..]?) -> Bool {
+        if !RootChecker.lendsElements(instruction.operands[operand].type, referred ?? []) {
+            return false
+        }
+
+        if let store = instruction as? StoreInst {
+            return store.address === instruction.operands[operand] && !(store.value === instruction.operands[operand])
+        }
+
+        if let builtin = instruction as? BuiltinInst {
+            match builtin.name {
+                case "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_element_ref", "array_slice", "array_slice_borrowed", "array_shares", "array_capacity",
+                    "access_check_read", "access_begin_read", "access_end", "address_to_int", "opaque_borrow_as", "simd_load" => return false
+                default => return !builtin.name.hasPrefix("bytes_load_")
+            }
+        }
+
+        // The callee's value is the first operand.
+        if let apply = instruction as? ApplyInst {
+            return !apply.reads.contains(operand - 1)
+        }
+
+        if let tryApply = instruction as? TryApplyInst {
+            return !tryApply.reads.contains(operand - 1)
+        }
+
+        return instruction is StoreWeakInst || instruction is StoreUnownedInst
     }
 
     /// The instruction that makes a reference, or that the block argument holding it follows.
@@ -2969,6 +3156,13 @@ public struct RootChecker {
                     hold(user)
                 } else if (user is StructExtractInst || user is TupleExtractInst) && RootChecker.holdsReference(user.type) {
                     hold(user)
+                } else if let switched = user as? SwitchEnumInst, switched.value === holder {
+                    // 'if let r = find(xs)': the case's payload.
+                    for c in switched.cases {
+                        if c.target.arguments.count == 1 && RootChecker.holdsReference(c.target.arguments[0].type) {
+                            hold(c.target.arguments[0])
+                        }
+                    }
                 } else if let branch = user as? BranchInst {
                     keep(branch)
                     for i in 0..<branch.operands.count {
@@ -3027,9 +3221,12 @@ public struct RootChecker {
 
     /// The instructions that use the reference's root while it is in use:
     /// after it is made, on a path to a use of what holds it that does not
-    /// pass where it is made again, and not themselves such a use.
+    /// pass where it is made again, and not themselves such a use, but for a call that is given the root as well.
+    /// 'changesOnly': only those that may change an array of it that has
+    /// what the reference is to.
     static fn conflicts(_ function: SilFunction, _ made: SilInstruction, _ used: Set<SilInstruction>, _ holders: Set<SilValue>, _ roots: Set<Anchor>,
-        _ anchors: Dictionary<SilValue, Set<Anchor>>) -> SilInstruction[>..] {
+        _ anchors: Dictionary<SilValue, Set<Anchor>>, changesOnly referred: SilType[>..]?) -> SilInstruction[>..] {
+        let changesOnly = referred != none
         // Backward: whether a use of a holder is ahead, with no remaking between.
         var liveIn: Dictionary<SilBlock, Bool> = [:]
         fn liveOut(_ block: SilBlock) -> Bool {
@@ -3089,12 +3286,17 @@ public struct RootChecker {
                     break
                 }
 
-                if !ahead[j + 1] || used.contains(instruction) || instruction is DeallocStackInst || instruction is DestroyAddrInst {
+                // A call given the reference, 'both(first(xs), &xs)', is a use of
+                // it, and of the root by its other arguments too.
+                let given = used.contains(instruction) && (instruction is ApplyInst || instruction is TryApplyInst)
+                if !given && (!ahead[j + 1] || used.contains(instruction)) || instruction is DeallocStackInst || instruction is DestroyAddrInst {
                     continue
                 }
 
-                if instruction.operands.contains(where: { o in
-                    !holders.contains(o) && (anchors[o] ?? Set()).contains(where: { roots.contains($0) })
+                let operands = instruction.operands
+                if (0..<operands.count).contains(where: { i in
+                    !holders.contains(operands[i]) && (anchors[operands[i]] ?? Set()).contains(where: { roots.contains($0) })
+                        && (!changesOnly || RootChecker.changes(instruction, i, referred))
                 }) {
                     found.append(instruction)
                 }

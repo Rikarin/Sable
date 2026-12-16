@@ -407,6 +407,30 @@ chunk.items.append(Node(v: 9)) // error[S3062]: 'chunk' is used while a referenc
 s.v = 3
 ```
 
+An element of an array that may only be read — `&items[i]` of a `T&`
+parameter, of a `let` — is referred to where it is as well, and the buffer is
+left as it is: shared or not, it is neither copied nor changed, and the
+reference only reads. So reading the variable meanwhile is nothing to the
+reference, which holds it only to *not being changed*. That matters to who
+calls: what a function that is not `mutating` returns may be such a
+reference, so a call's result holds each variable its arguments lend, of a
+type with an array whose elements could be, or hold, what the result refers
+to, until its last use. That is read off the types alone, the same for a
+closure, a requirement and a function of another package.
+
+```sable
+fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }
+
+var xs = [1, 2]
+let r = first(xs)
+print(xs.count)                // reading is fine
+xs.append(3)                   // error[S3062]: 'xs' is changed while a reference into an array of it is in use
+print(r)
+```
+
+An element of a `T[k]`, an inline array of a fixed size, is where the array
+is and goes nowhere: a reference to one is as one to a field.
+
 The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the
 root between. Rooted in an object, or a global, the access cannot be proved

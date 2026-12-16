@@ -1,0 +1,291 @@
+//@ run: run
+// A reference to an element of an array that is only read, and to one of an
+// inline array (docs/02 §2.4, #1037).
+//=== an-element-of-an-array-only-read-is-referred-to-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct H { var name: String
+    var items: Int[>..] }
+struct Row { var id: Int
+    var text: String }
+fn i(_ items: Int[>..]&) -> Int& { return &items[0] }
+fn slice(_ items: Int[:]&) -> Int& { return &items[1] }
+fn fixed(_ items: Int[3]&) -> Int& { return &items[2] }
+fn plain(_ items: Int[]&) -> Int& { return &items[0] }
+fn held(_ h: H&) -> Int& { return &h.items[0] }
+fn bounded(_ items: Int[..4]&) -> Int& { return &items[0] }
+fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }
+fn text(_ rows: Row[>..]&, _ at: Int) -> String& { return &rows[at].text }
+fn nested(_ rows: Int[>..][>..]&) -> Int& { return &rows[1][0] }
+fn pick(_ a: Int[>..]&, _ b: Int[>..]&, _ left: Bool) -> Int& { return left ? &a[0] : &b[0] }
+fn maybe(_ items: Row[>..]&, _ at: Int) -> Row&? { return at < items.count ? &items[at] : none }
+fn total(_ items: Int[>..]&) -> Int {
+    var sum = 0
+    for i in 0..<items.count {
+        let e = &items[i]
+        sum += e
+    }
+    return sum
+}
+fn eat(_ rows: consuming Row[>..]) -> Int { return rows.count }
+fn main() {
+    let xs: Int[>..] = [4, 5]
+    print("\(i(xs))")
+    let part = xs[0...]
+    print("\(slice(part)) \(slice(xs[0...]))")
+    let three: Int[3] = [1, 2, 3]
+    print("\(fixed(three))")
+    let many: Int[] = [8, 9]
+    print("\(plain(many))")
+    let h = H(name: "h", items: [6])
+    print("\(held(h))")
+    let b: Int[..4] = [7]
+    print("\(bounded(b))")
+    let more: Int[>..] = [11, 12]
+    let deep: Int[>..][>..] = [[1], [2]]
+    print(first(xs))
+    var rows: Row[>..] = [Row(id: 1, text: "the first one, long enough for the heap \(xs.count)"), Row(id: 2, text: "two")]
+    let copy = rows
+    let t = text(rows, 0)
+    print("\(t) \(rows.count)")
+    rows[0].text = "changed"
+    print("\(text(rows, 0)) \(copy[0].text)")
+    print("\(nested(deep))")
+    print("\(pick(xs, more, false))")
+    if let row = maybe(rows, 1) { print(row.text) }
+    print("\(total(xs))")
+    let kept = text(copy, 0)
+    let n = eat(copy)
+    print("\(kept) \(n)")
+    let own = &copy[1]
+    print("\(own.text) \(copy.count)")
+}
+//=== what-a-call-gives-is-the-element-through-generics-closures-and-throws
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+struct Row { var id: Int
+    var text: String }
+final class Box { var items: Row[>..] = []
+    let fixed: Row[>..] = [Row(id: 3, text: "in a let field")] }
+protocol Source { fn at(_ rows: Row[>..]&, _ i: Int) -> Row& }
+struct Plain: Source { fn at(_ rows: Row[>..]&, _ i: Int) -> Row& { return &rows[i] } }
+struct Late: Source { fn at(_ rows: Row[>..]&, _ i: Int) -> Row& { return &rows[rows.count - 1 - i] } }
+fn row(_ rows: Row[>..]&, _ i: Int) -> Row& { return &rows[i] }
+enum Oops: Error { Empty }
+fn checked(_ rows: Row[>..]&) throws -> Row& {
+    if rows.isEmpty { throw Oops.Empty }
+    return &rows[0]
+}
+fn part(_ rows: Row[:]&) -> String& { return &rows[0].text }
+fn through(_ rows: Row[>..]&, _ body: (Row[>..]&) -> Row&) -> Row& { return body(rows) }
+fn gen<S: Source>(_ s: S, _ rows: Row[>..]&) -> Row& { return s.at(rows, 0) }
+fn last<T>(_ xs: T[>..]&) -> T& { return &xs[xs.count - 1] }
+fn eat(_ rows: consuming Row[>..]) -> Int { return rows.count }
+fn longest(_ rows: Row[>..]&) -> Row& {
+    var best = &rows[0]
+    for i in 1..<rows.count {
+        if rows[i].text.count > best.text.count { best = &rows[i] }
+    }
+    return best
+}
+fn make(_ n: Int) -> Row[>..] {
+    var rows: Row[>..] = []
+    for i in 0..<n { rows.append(Row(id: i, text: "row number \(i) with a text long enough")) }
+    return rows
+}
+fn main() {
+    var rows = make(4)
+    print(longest(rows).text)
+    let box = Box()
+    box.items = make(3)
+    let w = row(box.items, 1)
+    box.items = []
+    print(w.text)
+    print((&box.fixed[0]).text)
+    do { print(try checked(rows).id) ; print(try checked(box.items).id) } catch { print("empty") }
+    let s = part(rows[1..<3])
+    rows.append(Row(id: 9, text: "more"))
+    print(s)
+    print(through(rows, { r in &r[2] }).text)
+    print(gen(Late(), rows).text)
+    print(gen(Plain(), rows).text)
+    print(last(rows).text)
+    let words: String[>..] = ["a heap string of some length, one", "a heap string of some length, two"]
+    let one = last(words)
+    let again = words
+    print("\(one) \(again.count)")
+    let shared = rows
+    let k = longest(shared)
+    rows.clear()
+    let n = eat(shared)
+    print("\(k.text) \(n)")
+    var total = 0
+    for i in 0..<words.count { let each = &words[i]
+        total += each.count }
+    print(total)
+    let pair = (words, 1)
+    let p = &pair.0[1]
+    print(p)
+}
+//=== the-buffer-is-neither-copied-nor-made-unique
+//@ run: dump sil -O0
+//@ view: grep -o builtin "array_(element|make)[a-z_]*"|sil @Test\.[a-z]+ :
+module Test
+fn only(_ items: Int[>..]&) -> Int& { return &items[0] }
+fn change(_ items: inout Int[>..]) -> Int& { return &items[0] }
+fn main() {
+    var xs: Int[>..] = [1, 2]
+    print(only(xs))
+    print(change(&xs))
+}
+//=== an-element-of-a-fixed-array-is-written-where-it-is
+//@ agree: interpret
+module Test
+struct S { var a: Int[3]
+    var b: Int[2][2] }
+fn main() {
+    var xs: Int[3] = [1, 2, 3]
+    let r = &xs[0]
+    r = 5
+    xs[1] = 9
+    print("\(xs[0]) \(r) \(xs[1])")
+    var s = S(a: [1, 2, 3], b: [[1, 2], [3, 4]])
+    let q = &s.b[1][0]
+    q = 30
+    let p = &s.a[2]
+    p += 1
+    print("\(s.b[1][0]) \(s.a[2])")
+    var ys: Int[..4] = [1, 2]
+    let w = &ys[1]
+    w = 7
+    print("\(ys[1])")
+}
+//=== a-reference-in-a-hole-is-what-it-refers-to
+//@ agree: interpret
+module Test
+struct Z { var v: Int }
+fn main() {
+    let n = 5
+    let r = &n
+    let z = Z(v: 3)
+    let q = &z
+    print("\(r) \(r:3) \(q) \(q.v)")
+}
+//=== such-a-reference-only-reads
+//@ run: check
+module Test
+fn write(_ items: Int[>..]&) {
+    let r = &items[0]
+    r = 4
+}
+fn i(_ items: Int[>..]&) -> Int& { return &items[0] }
+fn main() {
+    var xs: Int[>..] = [1]
+    write(xs)
+    i(xs) = 3
+}
+//=== the-array-is-not-changed-while-the-reference-is-used
+//@ run: check
+module Test
+struct Row { var id: Int
+    var text: String }
+final class Box { var items: Int[>..] = [1] }
+fn i(_ items: Int[>..]&) -> Int& { return &items[0] }
+fn text(_ rows: Row[>..]&) -> String& { return &rows[0].text }
+fn add(_ xs: inout Int[>..]) { xs.append(1) }
+fn size(_ xs: Int[>..]&) -> Int => xs.count
+fn write(_ items: Int[>..]&) { print(items.count) }
+fn gone() -> Int& { let xs: Int[>..] = [1]
+    return i(xs) }
+fn same() -> Int& { let xs: Int[>..] = [1]
+    return &xs[0] }
+fn main() {
+    var xs: Int[>..] = [1]
+    let r = i(xs)
+    print(size(xs))
+    xs.append(2)
+    print(r)
+    let s = i(xs)
+    add(&xs)
+    print(s)
+    let t = i(xs)
+    xs = [2]
+    print(t)
+    let u = i(xs)
+    xs[0] = 3
+    print(u)
+    var rows: Row[>..] = [Row(id: 1, text: "a")]
+    let v = text(rows)
+    rows.clear()
+    print(v)
+    let box = Box()
+    let w = i(box.items)
+    box.items = []
+    print(w)
+    print(i(box.items))
+    let moved = i(xs)
+    let ys = move xs
+    print(moved)
+    print(ys.count)
+}
+//=== nor-while-a-call-may-have-given-one
+//@ run: check
+module Test
+struct Row { var id: Int
+    var text: String }
+struct Holder { var rows: Row[>..]
+    var n: Int }
+protocol Source { fn at(_ rows: Row[>..]&, _ i: Int) -> Row& }
+fn any<S: Source>(_ s: S, _ rows: Row[>..]&) -> Row& { return s.at(rows, 0) }
+fn maybe(_ rows: Row[>..]&) -> Row&? { return rows.isEmpty ? none : &rows[0] }
+fn name(_ h: Holder&) -> Int& { return &h.n }
+fn f<S: Source>(_ s: S, _ body: (Row[>..]&) -> Row&) {
+    var rows: Row[>..] = [Row(id: 1, text: "a")]
+    let a = s.at(rows, 0)
+    print(rows.count)
+    rows.clear()
+    print(a.id)
+    let b = body(rows)
+    print(rows.count)
+    _ = body(rows)
+    rows.clear()
+    print(b.id)
+    if let c = maybe(rows) {
+        rows.clear()
+        print(c.id)
+    }
+    var h = Holder(rows: rows, n: 1)
+    let n = name(h)
+    h.n = 4
+    print(n)
+    for _ in 0..<2 {
+        let r = any(s, rows)
+        print(r.id)
+        rows.append(Row(id: 2, text: "b"))
+    }
+    var small: Int[..4] = [1]
+    let z = &small[0]
+    print(small.count)
+    print(z)
+}
+fn both(_ a: Row&, _ rows: inout Row[>..]) {
+    rows.clear()
+    print(a.id)
+}
+fn read(_ a: Row&, _ rows: Row[>..]&) -> Int { return a.id + rows.count }
+fn h(_ rows: inout Row[>..], _ s: Plain) {
+    print(read(s.at(rows, 0), rows))
+    both(s.at(rows, 0), &rows)
+}
+fn g(_ rows: inout Row[>..], _ s: Plain) -> Row& {
+    let r = s.at(rows, 0)
+    rows.clear()
+    return r
+}
+struct Plain: Source { fn at(_ rows: Row[>..]&, _ i: Int) -> Row& { return &rows[i] } }
+fn main() { f(Plain(), { r in &r[0] })
+    var rows: Row[>..] = []
+    h(&rows, Plain())
+    print(g(&rows, Plain()).id) }

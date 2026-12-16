@@ -4738,3 +4738,102 @@ fn main() {
 //@ source: an-array-handed-over-retains-none-of-its-elements
 //@ run: dump sil -O --function Test.appended --function Test.walked
 //@ view: grep ^sil @|ref_is_unique|array_take|array_append|load \[copy|slice_of|destroy_value
+//=== an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A list that keeps the chunk it found last, read through a 'var' field of
+// the object that holds it: looked for anew on a way of its own, by a call
+// that writes the list's fields and none of the holder's, so the list is
+// read where the field holds it and retained by neither way (#1090). Where
+// the call may write the field, the list is kept, as it was.
+module Test
+
+final class Chunked<Element> {
+    var chunks: Element[>..][>..] = []
+    var hit = 0
+    var start = 0
+    var end = 0
+    weak var owner: Owner? = none
+
+    init(_ chunks: Element[>..][>..]) { self.chunks = chunks }
+    deinit { print("a list gone") }
+
+    @inline(never)
+    fn find(_ index: Int) {
+        var at = 0
+        var first = 0
+        while first + chunks[at].count <= index {
+            first += chunks[at].count
+            at += 1
+        }
+
+        hit = at
+        start = first
+        end = first + chunks[at].count
+    }
+
+    @inline(never)
+    fn findAndReplace(_ index: Int) {
+        find(index)
+        if index == 3 { owner?.held = Chunked([["new"]]) }
+    }
+
+    @inline(always)
+    fn at(_ index: Int) -> Element {
+        if index < start || index >= end { find(index) }
+        return chunks[hit][index - start]
+    }
+
+    @inline(always)
+    fn atReplacing(_ index: Int) -> Element {
+        if index < start || index >= end { findAndReplace(index) }
+        return chunks[hit][index - start]
+    }
+}
+
+final class Owner {
+    var held: Chunked<String>
+    let kept: Chunked<String>
+    var total = 0
+
+    init(_ held: Chunked<String>, _ kept: Chunked<String>) {
+        self.held = held
+        self.kept = kept
+    }
+
+    @inline(never)
+    fn throughVar(_ count: Int) {
+        for i in 0..<count { total += held.at(i).utf8.count }
+    }
+
+    @inline(never)
+    fn throughLet(_ count: Int) {
+        for i in 0..<count { total += kept.at(i).utf8.count }
+    }
+
+    @inline(never)
+    fn replacing(_ index: Int) -> String {
+        return held.atReplacing(index)
+    }
+}
+
+fn chunks() -> String[>..][>..] {
+    return [["one", "two"], ["three of them, and longer", "four"], ["five"]]
+}
+
+fn main() {
+    let owner = Owner(Chunked(chunks()), Chunked(chunks()))
+    for _ in 0..<100 { owner.throughVar(5) }
+    print(owner.total)
+    for _ in 0..<100 { owner.throughLet(5) }
+    print(owner.total)
+    owner.held.owner = owner
+    print(owner.replacing(4) + owner.replacing(0))
+    print(owner.replacing(3))
+    print(owner.held.chunks[0][0])
+}
+//=== an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields-counted
+//@ source: an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations

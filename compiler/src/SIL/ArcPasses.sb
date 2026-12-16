@@ -564,7 +564,13 @@ struct LentRanges {
 /// The naive lowering reads every local, and every element of an array,
 /// this way; it is the commonest copy there is.
 public final class BorrowLoads: SilFunctionPass {
-    public init() { }
+    /// Whether a call that writes fields is asked which: a summary more to
+    /// make ('spares'), for the run after the inliner, which is the last.
+    let asksFields: Bool
+
+    public init(asksFields: Bool = false) {
+        self.asksFields = asksFields
+    }
 
     public var name: String => "borrow-loads"
 
@@ -896,13 +902,13 @@ public final class BorrowLoads: SilFunctionPass {
 
             if elsewhere.contains(where: { u in
                 !between.contains(u.block!)
-                    || !(u is BuiltinInst || u is UncheckedRefCastInst || u is UpcastInst || u is StructExtractInst || u is ClassMethodInst || u is ApplyInst)
+                    || !(u is BuiltinInst || u is UncheckedRefCastInst || u is UpcastInst || u is StructExtractInst || u is RefElementAddrInst || u is ClassMethodInst || u is ApplyInst)
             }) {
                 return none
             }
 
             if elsewhere.contains(where: { u in
-                (u is UncheckedRefCastInst || u is UpcastInst || u is StructExtractInst) && !u.type.isTrivial
+                ((u is UncheckedRefCastInst || u is UpcastInst || u is StructExtractInst) && !u.type.isTrivial || u is RefElementAddrInst)
                     && uses.of(u).contains(where: { d in !(d.block! === u.block!) || d.isTerminator || Uses.consumes(d, u) })
             }) {
                 return none
@@ -1240,10 +1246,12 @@ public final class BorrowLoads: SilFunctionPass {
         // array lent to it, as 'same(pool, ...)', stays in its field while it runs (BorrowFields.summarise).
         if let apply = instruction as? ApplyInst, let reference = apply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
+                && !BorrowLoads.spares(silModule, instruction, borrowed)
         }
 
         if let tryApply = instruction as? TryApplyInst, let reference = tryApply.callee as? FunctionRefInst {
             return BorrowLoads.writesOf(silModule, instruction, reference.function) && BorrowLoads.writesBorrowed(silModule, instruction, reference.function, borrowed, uses)
+                && !BorrowLoads.spares(silModule, instruction, borrowed)
         }
 
         return true
@@ -1296,6 +1304,18 @@ public final class BorrowLoads: SilFunctionPass {
         return returning.valueOrDefault(callee, true) || BorrowLoads.lends(call, value, known)
     }
 
+    /// Whether a call writes fields of objects, and none of them the one the
+    /// value was read out of (ObjectWrites, #526): 'list.find(i)', which
+    /// moves the list's own cursor, leaves 'owner.list' holding the list it
+    /// was called on (#1090).
+    static fn spares(_ silModule: SilModule?, _ call: SilInstruction, _ borrowed: SilValue?) -> Bool {
+        guard let load = borrowed as? LoadInst, let known = silModule, BorrowLoads.isSummarised(known), let writes = BorrowLoads.fieldsSummary.value, let field = ObjectWrites.fieldOf(load.address) else {
+            return false
+        }
+
+        return writes.spares(call, field)
+    }
+
     /// True when 'call' may be given 'value' or something borrowed from it:
     /// an operand that is the value or made from it, through any number of
     /// instructions. A use that makes no value — a store, a branch's
@@ -1344,31 +1364,35 @@ public final class BorrowLoads: SilFunctionPass {
         let outerModule = BorrowLoads.summarised.value
         let outerWrites = BorrowLoads.writesSummary.value
         let outerReturning = BorrowLoads.returningSummary.value
+        let outerFields = BorrowLoads.fieldsSummary.value
         SilPassManager.runFunctions(self, silModule, jobs: 1)
         BorrowLoads.summarised.value = outerModule
         BorrowLoads.writesSummary.value = outerWrites
         BorrowLoads.returningSummary.value = outerReturning
+        BorrowLoads.fieldsSummary.value = outerFields
     }
 
     /// The module this run is over, what each of its functions may write,
     /// and on a way that returns: what each thread that runs it holds.
-    var summary: (silModule: SilModule, writes: FieldWrites, returning: FieldWrites)? = none
+    var summary: (silModule: SilModule, writes: FieldWrites, returning: FieldWrites, fields: ObjectWrites?)? = none
 
     public fn prepare(_ silModule: SilModule) {
         let writes = BorrowFields.summarise(silModule)
-        summary = (silModule: silModule, writes: writes, returning: BorrowFields.summariseReturning(silModule, writes))
+        summary = (silModule: silModule, writes: writes, returning: BorrowFields.summariseReturning(silModule, writes), fields: asksFields ? .summarise(silModule, writes) : none)
     }
 
     public fn enter() {
         BorrowLoads.summarised.value = summary?.silModule
         BorrowLoads.writesSummary.value = summary?.writes
         BorrowLoads.returningSummary.value = summary?.returning
+        BorrowLoads.fieldsSummary.value = summary?.fields
     }
 
     public fn leave() {
         BorrowLoads.summarised.value = none
         BorrowLoads.writesSummary.value = none
         BorrowLoads.returningSummary.value = none
+        BorrowLoads.fieldsSummary.value = none
     }
 
     // What the module this run of the pass is over may write; outside a run, every call may write.
@@ -1377,6 +1401,9 @@ public final class BorrowLoads: SilFunctionPass {
 
     // The same of what each may write on a way that returns (BorrowFields.summariseReturning).
     static let returningSummary: ThreadLocal<FieldWrites?> = ThreadLocal { none }
+
+    // Which fields each may write; none where this run does not ask.
+    static let fieldsSummary: ThreadLocal<ObjectWrites?> = ThreadLocal { none }
 
     static fn isSummarised(_ silModule: SilModule) -> Bool {
         if let current = BorrowLoads.summarised.value {

@@ -79,6 +79,14 @@ module hands on, though, beside what it declares. The qualified name stays the
 declaring module's. Importing what is handed on already is no error, and a
 `public import` is never an unused one.
 
+A name is first the file's own module's, then one an import names by itself
+(`import A.{ f }`), then one of any module imported whole, and last Sable.Core's.
+Among the imports none comes before another: functions two modules have by one
+name overload one another (§5), and a call that fits both alike is an error
+(S3008), as is naming any type, alias, constant or variable that two have
+(S2003). It is said where the name is used, not where the modules are imported;
+`A.f` says which, and so does importing the one by its name.
+
 What a module does not declare `public` (or `package`, within the workspace) has
 no name outside it. An import cannot name it (S3040), and as Sable.Core is
 imported by nobody, a name it keeps to itself is not there at all (S2002).
@@ -623,7 +631,9 @@ copies share it.
 ### Overloading
 
 Overloading on parameter types, counts and labels is allowed. Overloading on
-return type alone is not. Resolution order: exact match → label match →
+return type alone is not. Functions of one name of several modules a file imports
+overload one another as if one module had them, in whatever order they are
+imported; those of the file's own module are found before any (§1). Resolution order: exact match → label match →
 implicit widening → protocol conformance → generic. A label left out of a call
 is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
 `find(x: Int)`.

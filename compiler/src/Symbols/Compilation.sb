@@ -748,7 +748,7 @@ public final class Compilation {
             if let items = importing.items {
                 for item in items.items {
                     if item.nameToken.kind == SableKind.StarToken.raw {
-                        scope.imports.append(moduleSymbol)
+                        scope.bring(moduleSymbol)
                         through[through.count - 1].wholly = true
                         continue
                     }
@@ -760,7 +760,7 @@ public final class Compilation {
                     }
 
                     let aliasSymbol = item.aliasName?.text ?? item.nameToken.text
-                    scope.importedNames[aliasSymbol] = found[0]
+                    scope.bring(found, as: aliasSymbol)
                 }
 
                 continue
@@ -769,14 +769,15 @@ public final class Compilation {
             if let aliasSymbol = importing.aliasName {
                 scope.importAliases[aliasSymbol.text] = moduleSymbol
             } else {
-                scope.imports.append(moduleSymbol)
+                scope.bring(moduleSymbol)
             }
         }
 
         // After all the file says itself, which comes first.
+        let own = Set(scope.importedNames.map { $0.0 })
         var handed = Set<String>()
         for (giver, wholly) in through {
-            handOn(giver, scope, wholly, &handed)
+            handOn(giver, scope, wholly, own, &handed)
         }
     }
 
@@ -784,8 +785,9 @@ public final class Compilation {
     /// import's: each as if it stood in the file itself (spec/SYNTAX.md §1),
     /// and so the members of extensions. An import of names out of the
     /// module, or under an alias, brings no other name into scope, and so
-    /// nor does what is handed on: not 'wholly'.
-    fn handOn(_ giver: ModuleSymbol, _ scope: FileScope, _ wholly: Bool, _ handed: inout Set<String>) {
+    /// nor does what is handed on: not 'wholly'. 'own' are the names the file
+    /// imports itself.
+    fn handOn(_ giver: ModuleSymbol, _ scope: FileScope, _ wholly: Bool, _ own: Set<String>, _ handed: inout Set<String>) {
         if handed.contains(giver.name) || !wholly && handed.contains("(" + giver.name) {
             return
         }
@@ -815,19 +817,20 @@ public final class Compilation {
                         }
 
                         let written = item.aliasName?.text ?? item.nameToken.text
-                        if scope.importedNames[written] == none, let found = membersGiven(by: given, named: item.nameToken.text).first {
-                            scope.importedNames[written] = found
+                        let found = membersGiven(by: given, named: item.nameToken.text)
+                        if !own.contains(written) && !found.isEmpty {
+                            scope.bring(found, as: written)
                         }
                     }
                 } else if wholly, let aliased = importing.aliasName, scope.importAliases[aliased.text] == none {
                     scope.importAliases[aliased.text] = given
                 }
 
-                if whole && !isOwn && !scope.imports.contains(where: { $0 === given }) {
-                    scope.imports.append(given)
+                if whole && !isOwn {
+                    scope.bring(given)
                 }
 
-                handOn(given, scope, whole, &handed)
+                handOn(given, scope, whole, own, &handed)
             }
         }
     }
@@ -840,26 +843,15 @@ public final class Compilation {
             return own
         }
 
-        let scope = scopeGiven(by: giver)
-        if let named = scope.importedNames[name] {
-            return [named]
-        }
-
-        for given in scope.imports {
-            let found = given.members(named: name).filter { $0.declaredAccessibility == .Public }
-            if !found.isEmpty {
-                return found
-            }
-        }
-
-        return []
+        let (named, whole) = scopeGiven(by: giver).imported(name)
+        return (named.isEmpty ? whole : named).filter { $0.declaredAccessibility == .Public }
     }
 
     /// What a file has from a module it imports, beyond the module itself.
     fn scopeGiven(by giver: ModuleSymbol) -> FileScope {
         let scope = FileScope(syntaxTrees[0], giver)
         var handed = Set<String>()
-        handOn(giver, scope, true, &handed)
+        handOn(giver, scope, true, Set(), &handed)
         return scope
     }
 

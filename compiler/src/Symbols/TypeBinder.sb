@@ -964,11 +964,14 @@ public final class TypeBinder {
             }
         }
 
-        // 'factorial(5)': what the function it calls returns.
+        // 'factorial(5)': what the function it calls returns, where those of
+        // the name all return the same: which one is called is not known yet.
         if let invocation = InvocationExpressionSyntax.cast(node), let callee = IdentifierNameSyntax.cast(invocation.expression.node) {
-            if let function = lookupValue(callee.identifier.text, context, scope) as? FunctionSymbol, function.typeParameters.isEmpty {
+            let overloads = valuesNamed(callee.identifier.text, context, scope)
+            if let function = overloads.first as? FunctionSymbol, function.typeParameters.isEmpty {
                 let returned = function.returnType
-                return returned.isError ? none : returned
+                let same = overloads.allSatisfy({ ($0 as? FunctionSymbol)?.returnType.equals(returned) ?? true })
+                return returned.isError || !same ? none : returned
             }
         }
 
@@ -978,39 +981,52 @@ public final class TypeBinder {
     /// The function or stored value a name means where a constant's value is
     /// written: a member of an enclosing type, the module's, an import's,
     /// the core's.
-    public fn lookupValue(_ name: String, _ context: Symbol, _ scope: FileScope?) -> Symbol? {
+    public fn lookupValue(_ name: String, _ context: Symbol, _ scope: FileScope?, reportAt span: TextSpan? = none) -> Symbol? {
+        return valuesNamed(name, context, scope, reportAt: span).first
+    }
+
+    /// All that 'lookupValue' has one of: the overloads of a function.
+    fn valuesNamed(_ name: String, _ context: Symbol, _ scope: FileScope?, reportAt span: TextSpan? = none) -> Symbol[>..] {
         var at = context.containingSymbol
         while let symbol = at {
-            if let type = symbol as? NamedTypeSymbol, let member = TypeBinder.value(Visibility.reached(type.members(named: name), scope), false) {
-                return member
+            if let type = symbol as? NamedTypeSymbol {
+                let members = TypeBinder.values(Visibility.reached(type.members(named: name), scope), false)
+                if !members.isEmpty {
+                    return members
+                }
             }
 
             at = symbol.containingSymbol
         }
 
         if let fileScope = scope {
-            if let own = TypeBinder.value(fileScope.moduleSymbol.members(named: name), false) {
+            let own = TypeBinder.values(fileScope.moduleSymbol.members(named: name), false)
+            if !own.isEmpty {
                 return own
             }
 
-            for unit in fileScope.imports {
-                if let imported = TypeBinder.value(unit.members(named: name), true) {
+            let (named, whole) = fileScope.imported(name)
+            for given in [named, whole] {
+                let imported = TypeBinder.values(given, true)
+                if !imported.isEmpty {
+                    // Of two modules' values neither is meant, and whoever
+                    // asks with a place to say so says it here.
+                    if let at = span, let (first, second) = Visibility.clash(given.filter { $0.declaredAccessibility == .Public }) {
+                        diagnosticBag.add(Visibility.givenTwice(first, second, at))
+                    }
+
                     return imported
                 }
             }
         }
 
-        return TypeBinder.value(compilation.core.unit.members(named: name), true)
+        return TypeBinder.values(compilation.core.unit.members(named: name), true)
     }
 
-    static fn value(_ members: Symbol[>..], _ publicOnly: Bool) -> Symbol? {
-        for member in members {
-            if (member is FunctionSymbol || member is FieldSymbol) && (!publicOnly || member.declaredAccessibility == .Public) {
-                return member
-            }
-        }
-
-        return none
+    static fn values(_ members: Symbol[>..], _ publicOnly: Bool) -> Symbol[>..] {
+        return members.filter({ member in
+            (member is FunctionSymbol || member is FieldSymbol) && (!publicOnly || member.declaredAccessibility == .Public)
+        })
     }
 
     /// Aliases being resolved right now, to catch a cycle.
@@ -2536,34 +2552,22 @@ public final class TypeBinder {
                 return moduleMember
             }
 
-            if let imported = fileScope.importedNames[name] {
-                if Visibility.isVisible(imported, scope, compilation) {
-                    return imported
+            let (named, whole) = fileScope.imported(name)
+            var candidates = visibleFrom(fileScope, named, &hidden)
+            if candidates.isEmpty {
+                // A name imported by itself that is no type's is that still.
+                if let other = named.first(where: { Visibility.isVisible($0, scope, compilation) }) {
+                    return other
                 }
 
-                hidden = hidden ?? imported
+                candidates = visibleFrom(fileScope, whole, &hidden)
             }
 
-            var fromImports: Symbol? = none
-            for unit in fileScope.imports {
-                guard let candidate = TypeBinder.findTypeMember(visibleFrom(fileScope, unit.members(named: name), &hidden)) else {
-                    continue
+            if let found = candidates.first {
+                if let other = candidates.first(where: { Visibility.areRivals(found, $0) }) {
+                    diagnosticBag.add(Visibility.givenTwice(found, other, span))
                 }
 
-                if let earlier = fromImports, earlier !== candidate {
-                    diagnosticBag.error(
-                        .ERR_AmbiguousName,
-                        span,
-                        "'\(name)' is ambiguous between "
-                        + "'\(earlier.qualifiedName)' and '\(candidate.qualifiedName)'"
-                    )
-                    return earlier
-                }
-
-                fromImports = candidate
-            }
-
-            if let found = fromImports {
                 return found
             }
         }
@@ -2819,7 +2823,7 @@ public final class TypeBinder {
                 return none
             }
 
-            guard let field = lookupValue(name.identifier.text, context, scope) as? FieldSymbol, field.isConstant else {
+            guard let field = lookupValue(name.identifier.text, context, scope, reportAt: name.node.span) as? FieldSymbol, field.isConstant else {
                 return none
             }
 
@@ -2966,7 +2970,9 @@ public final class TypeBinder {
         }
 
         if let name = IdentifierNameSyntax.cast(node) {
-            guard let other = lookupValue(name.identifier.text, context, scope) as? FieldSymbol, TypeBinder.isConstant(other) else {
+            // In the size itself; a constant's own value is bound where it is written, and said there.
+            let written = visiting.isEmpty ? name.node.span as TextSpan? : none
+            guard let other = lookupValue(name.identifier.text, context, scope, reportAt: written) as? FieldSymbol, TypeBinder.isConstant(other) else {
                 return none
             }
 

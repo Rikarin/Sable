@@ -947,7 +947,9 @@ of a class with a superclass or that may have a subclass, of a type not laid
 out at run time, and of a conformance no record says (`where T.Item == Int`),
 which an instance has only where its type arguments are known as it is
 compiled; and where a witness is copied for each type, the unit that found no
-template for it says so to those that depend on it. The units say which
+template for it says so to those that depend on it. An instance of a type
+declared in a function's body, which no other unit can name, has the tables
+of what its own unit sees that it conforms to made there. The units say which
 instances they name too, and the one the program starts in makes the tables of
 those whose unit was not told (#1031): it is compiled again when a unit names
 another instance of such a type, and of no other. An array's or optional's

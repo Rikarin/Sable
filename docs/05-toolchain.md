@@ -3645,6 +3645,9 @@ of a program of C functions, whose emitting took as long.
 time is not settled: two rounds on a machine full of other work gave 68.7 and
 69.4 s before, 77.9 and 58.2 s after, and the SIL passes, which did not
 change, moved the same way (151.7 and 153.3 s, 159.9 and 135.8 s).
+`LlvmEmitterSimd` with `LlvmEmitterInlineArrays` made 5% fewer of a program of
+vectors and inline arrays (3.89 million against 4.11) in the same time (197 ms
+and 195, medians of 18), and took no longer over `compiler/`.
 
 Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
 kept already, and asking for one makes no text. Of the objects left, 55% are
@@ -3711,12 +3714,8 @@ text files know (`output`, `entryAllocas`, `currentLabel`, `dbg`,
 `fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
 types, alignments and facts as text. Its second half is
 `FunctionEmitter.sb`'s, `FunctionEmitterNumeric.sb`'s and
-`FunctionEmitterInstructions.sb`'s helpers over text, some twenty of one
-line each, for `Simd` and `InlineArrays`: traps and index checks,
-ownership, metadata and witnesses of opaque types, slices' parts and elements,
-an array's element, a number's literal, and halves that are their bits. A few
-go the other way, typed, over text of a file not moved yet: `lendHeader`, and
-what hands a builtin on (`simd`, `fixedBuiltin`).
+`FunctionEmitterInstructions.sb`'s helpers over text, one line each, that a
+file of stage 5 or the bridge itself still calls.
 Its third is `LlvmEmitterWitnesses.sb`'s: a moved function that makes a
 variable or a function gives its **name**, without the `@`, and is called
 `trapMessageName`, `classMetadataName` and so on; `classMetadata` and
@@ -3726,9 +3725,8 @@ on text stay as they are. A moved file writes
 `pointer(emitter.classMetadata(type))`, which compiles too.
 `LlvmModule.print` puts `LlvmEmitterCAbi.sb`'s functions among the
 declarations, where the text has always had them.
-Besides it `LlvmEmitter` still writes `LlvmModule`'s lists into the module
-and `FunctionEmitter.intrinsic` adds to one. **Stage 5
-removes it**, and the compiler then says of each use that it is gone.
+Besides it `LlvmEmitter` still writes `LlvmModule`'s lists into the module.
+**Stage 5 removes it**, and the compiler then says of each use that it is gone.
 
 What surprised:
 
@@ -3792,13 +3790,7 @@ What surprised:
 
 ### The files left
 
-Lines, and the calls into other files not moved (a helper that takes or gives
-text there has to be called through `text(_:)` until that file has moved too):
-
-| File | Lines | Calls | What the builder has not yet, that it needs |
-|---|---:|---|---|
-| `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
-| `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
+Only stage 5's: `LlvmEmitter`, `LlvmEmitterDebug` and `LlvmLifetimes`.
 
 `FunctionEmitterNumeric` has moved (#1028), and what it is called for is
 typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
@@ -3812,9 +3804,7 @@ called by `callRuntime(_:_:_:as:)`, which extends a `Bool` it is given or gives
 as C does: no `zeroext` is written at a call. `callRuntime(builtin, name,
 arguments)` defines what it gives as the builtin's value too, and
 `callForAddress` the same of an address, an Int to Sable. A string's length and
-bytes are `textLength` and `textBytes`. It hands `Simd` and `InlineArrays` their
-builtins through the bridge (`simd(_:)`, `fixedBuiltin(_:)`): each of those goes
-as its file takes the builtin alone.
+bytes are `textLength` and `textBytes`.
 
 `FunctionEmitterBuiltinsMore` has moved (#1040), the last of stage 3. Most of it
 is calls of the runtime, and one arm has all that are the builtin's name and
@@ -3831,6 +3821,19 @@ C's `...`, and `keep` is `llvm.compiler.used`. What it says of a C function is
 one value, `CFunctionType`, of which its declaration, its calls and its
 definition are made. `cEntry` gives a name as it did. `runtimeType` is
 `runtimeCallType` typed; only `Builtins` and `LlvmEmitter` ask for the text.
+
+`LlvmEmitterSimd` and `LlvmEmitterInlineArrays` have moved (#1041). A lane-wise
+helper takes the value alone and asks the builder for its type
+(`type(of:)`): only `laneWise`, `reduce` and `convertLanes` are still given
+the SIL type, which says whether a lane is signed, or a BF16 and not an I16.
+`builder.vector(type, every: constant)` is a constant vector
+(`LLVMConstVector`), and no table here had said that it was needed;
+`everyLane(value, 7)` is an integer's, of a value's type, and `picked(value,
+mask)` a shuffle of one vector. `simd(_:)` and `fixedBuiltin(_:)` take the
+builtin alone. `lendHeader(elements, count)` is typed, for a string's bytes
+too. `laneWise` and `convertLanes` take a name for their result that some
+paths leave unused, as the text did: stage 5 drops it, and the numbers change
+once.
 
 `LlvmEmitterMetadata` has moved (#1056). What makes a record gives its name:
 `typeMetadataName`, `aggregateShapeName`, `protocolDescriptorName`,
@@ -3873,7 +3876,7 @@ text calls the typed one.
 1. `Instructions`, `Numeric` and `Witnesses`, by three. They call each other
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
-2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays`. After
+2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays` (done). After
    `Witnesses`: `Vectorised` with `Plugins` and `Hot` (done).
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
@@ -3971,7 +3974,7 @@ today.
 | 1 | The packaging repository, shim and four libraries (all four made and checked by github.com/SableLang/LLVM's CI; no release made yet) | none left | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
-| 4 (`LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot` done) | `Simd`, `InlineArrays` (1,710 left), an issue | size | none | as 2 |
+| 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |

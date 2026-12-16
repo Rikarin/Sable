@@ -4,6 +4,12 @@ module Compiler.Symbols
 // closed for any type but an 'any P', which 'Or<any Named>', 'Box<any Named>'
 // and 'f(named)' would put in it. A union written whole is checked where it
 // is written (TypeBinder.bindUnion).
+//
+// What a declaration writes is asked as it is given its arguments. What its
+// body passes them on to, a function it calls or a type it makes, is known
+// once the bodies are bound, so that is asked last (checkGenericCalls), by
+// following the calls with the arguments in place; a library's are followed
+// where its symbols say a body leads to such a union (UnionArguments.asking).
 
 import Compiler.Syntax
 import Sable.Collections
@@ -30,6 +36,67 @@ struct GenericUses {
             add(part)
         }
     }
+}
+
+/// What a generic declaration's body passes its type parameters on to.
+struct PassedOn {
+    var calls: (function: Symbol, given: TypeSubstitution)[>..] = []
+    var uses: GenericUses = GenericUses()
+
+    mutating fn add(_ function: Symbol, _ given: TypeSubstitution) {
+        if !given.isEmpty && given.parameters.contains(where: { given.lookup($0).map({ PassedOn.mentionsParameter($0) }) ?? false }) {
+            calls.append((function: function, given: given))
+        }
+    }
+
+    mutating fn add(_ node: BoundNode) {
+        if let call = node as? BoundCall {
+            add(call.function, call.substitution)
+        } else if let reference = node as? BoundFunctionReference {
+            add(reference.function, reference.substitution)
+        } else if let element = node as? BoundIndexAccess, let function = element.subscriptFunction {
+            add(function, element.substitution)
+        } else if let access = node as? BoundFieldAccess, access.field.isComputed, let declaredIn = access.field.containingSymbol as? ExtensionSymbol, let receiver = access.receiver {
+            add(access.field, PassedOn.given(declaredIn.extendedType, (receiver as? BoundTypeExpression)?.referencedType ?? receiver.type))
+        }
+
+        if let expression = node as? BoundExpression, let named = expression.type as? NamedTypeSymbol, named.isConstructed, !uses.types.contains(where: { $0.equals(named) }),
+            PassedOn.mentionsParameter(named) {
+            uses.add(named)
+        }
+
+        for child in node.children {
+            add(child)
+        }
+    }
+
+    /// What the parameters of the type an extension is of stand for on a
+    /// value that has a property of it.
+    static fn given(_ extended: NamedTypeSymbol, _ type: TypeSymbol) -> TypeSubstitution {
+        if extended.originalDefinition.extendedOptional != none, let optional = type as? OptionalTypeSymbol {
+            return TypeSubstitution([extended.originalDefinition.typeParameters[0]: optional.underlyingType])
+        }
+
+        if let named = type as? NamedTypeSymbol, named.originalDefinition === extended.originalDefinition {
+            return .forType(named)
+        }
+
+        return Compilation.matchArray(extended, type) ?? .empty
+    }
+
+    static fn mentionsParameter(_ type: TypeSymbol) -> Bool {
+        return type is TypeParameterSymbol || type is DependentMemberTypeSymbol || type.componentTypes.contains(where: { PassedOn.mentionsParameter($0) })
+    }
+}
+
+/// A declaration given an existential for a type parameter, whose own unions
+/// that leaves closed: whether its body passes it on to one that is not.
+struct UnionQuestion {
+    let declaration: Symbol
+    let given: TypeSubstitution
+    let equivalence: TypeEquivalence
+    let span: TextSpan
+    let anchor: SyntaxNode?
 }
 
 extension TypeBinder {
@@ -80,7 +147,18 @@ extension TypeBinder {
         }
 
         var seen: Symbol[>..] = []
-        guard let found = openUnion(declaration, given, .forSymbol(context), &seen) else {
+        let equivalence: TypeEquivalence = .forSymbol(context)
+        guard let found = openUnion(declaration, given, equivalence, &seen) else {
+            if !diagnosticBag.isSuppressed && hasBodies(declaration) {
+                unionQuestions.append(UnionQuestion(
+                    declaration: declaration,
+                    given: given,
+                    equivalence: equivalence,
+                    span: span,
+                    anchor: at ?? diagnosticBag.anchor
+                ))
+            }
+
             return
         }
 
@@ -120,6 +198,191 @@ extension TypeBinder {
         return none
     }
 
+    /// Whether the bodies of a declaration are to be looked into: one of the
+    /// program's, or one of a library's its symbols say may lead to a union.
+    fn hasBodies(_ declaration: Symbol) -> Bool {
+        if !compilation.isTakenFromInterface(declaration) {
+            return declaration.isDeclared
+        }
+
+        if compilation.interfaceLibrary!.asking.contains(declaration) {
+            return true
+        }
+
+        guard let type = declaration as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.members.contains(where: { compilation.interfaceLibrary!.asking.contains($0) })
+    }
+
+    /// S3150 where a declaration's body passes an existential it is given on
+    /// to a function or a type whose union that makes open, at any depth.
+    /// Asked once the bodies are bound: one that is not yet is bound here.
+    public fn checkGenericCalls() {
+        while !unionQuestions.isEmpty {
+            let questions = unionQuestions
+            unionQuestions = []
+            for question in questions {
+                var asked: (declaration: Symbol, given: TypeSymbol[>..])[>..] = []
+                var path: Symbol[>..] = []
+                guard let found = passedToUnion(question.declaration, question.given, question.equivalence, &path, &asked) else {
+                    continue
+                }
+
+                // What was asked on the way to it has not been answered.
+                for each in asked {
+                    _ = unionsAsked[each.declaration]?.removeLast()
+                }
+
+                var diagnostic = SableDiagnostic.error(
+                    .ERR_OpenExistentialInUnion,
+                    question.span,
+                    "'\(question.declaration.name)' leads to '\(found.owner.name)', whose union '\(found.written.toDisplayString())' is here '\(found.made.toDisplayString())': \(found.why)"
+                )
+                if let there = found.owner.declaredHere("'\(found.owner.name)' has the union '\(found.written.toDisplayString())'") {
+                    diagnostic.related.append(there)
+                }
+
+                diagnosticBag.add(diagnostic.anchoredAt(question.anchor))
+            }
+        }
+    }
+
+    /// The first open union a declaration's bodies, or what they call, lead
+    /// to. Each instance is asked about once, so one that calls itself with
+    /// the same arguments ends; one that grows its arguments each time round,
+    /// as 'struct Grows<T> { next: Grows<(T, T)>? }' may, is given up after a
+    /// few of them on the 'path'.
+    fn passedToUnion(
+        _ declaration: Symbol,
+        _ given: TypeSubstitution,
+        _ equivalence: TypeEquivalence,
+        _ path: inout Symbol[>..],
+        _ asked: inout (declaration: Symbol, given: TypeSymbol[>..])[>..]
+    ) -> (owner: Symbol, written: TypeSymbol, made: TypeSymbol, why: String)? {
+        if asked.count > 500 || path.count(where: { $0 === declaration }) > 3 {
+            return none
+        }
+
+        path.append(declaration)
+        defer {
+            _ = path.removeLast()
+        }
+
+        var arguments: TypeSymbol[>..] = []
+        for parameter in given.parameters.sorted(by: { $0.serial < $1.serial }) {
+            arguments.append(given.lookup(parameter)!)
+        }
+
+        let known = unionsAsked[declaration] ?? []
+        if known.contains(where: { TypeSymbol.same($0, arguments) }) {
+            return none
+        }
+
+        unionsAsked[declaration, default: []].append(arguments)
+        asked.append((declaration: declaration, given: arguments))
+
+        let passed = passedOn(declaration)
+        var next: (declaration: Symbol, given: TypeSubstitution)[>..] = []
+        for call in passed.calls {
+            var map: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for parameter in call.given.parameters {
+                map[parameter] = given.apply(call.given.lookup(parameter)!)
+            }
+
+            next.append((declaration: call.function, given: TypeSubstitution(map)))
+        }
+
+        var types = passed.uses.types
+        types.append(contentsOf: genericUses(declaration).types)
+        for type in types {
+            if let made = given.apply(type) as? NamedTypeSymbol {
+                next.append((declaration: made.originalDefinition, given: .forType(made)))
+            }
+        }
+
+        for each in next {
+            guard each.given.parameters.contains(where: { TypeBinder.mentionsExistential(each.given.lookup($0)!) }) else {
+                continue
+            }
+
+            for written in genericUses(each.declaration).unions {
+                let made = each.given.apply(written)
+                if let why = whyOpen(made, equivalence) {
+                    return (owner: each.declaration, written: written, made: made, why: why)
+                }
+            }
+
+            if let found = passedToUnion(each.declaration, each.given, equivalence, &path, &asked) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    /// What a declaration's body, or the bodies of a type's members, pass
+    /// their type parameters on to; found once.
+    fn passedOn(_ declaration: Symbol) -> PassedOn {
+        if let known = passedOnBy[declaration] {
+            return known
+        }
+
+        var passed = PassedOn()
+        for node in boundBodies(of: declaration) {
+            passed.add(node)
+        }
+
+        if let type = declaration as? NamedTypeSymbol {
+            for member in type.members {
+                if (member.containingSymbol as? ExtensionSymbol)?.isConstrained ?? false {
+                    continue
+                }
+
+                for node in boundBodies(of: member) {
+                    passed.add(node)
+                }
+            }
+        }
+
+        passedOnBy[declaration] = passed
+        return passed
+    }
+
+    /// The bound bodies of a function or a property: its file's model's
+    /// where that has bound them, or else of its declaration alone.
+    fn boundBodies(of symbol: Symbol) -> BoundNode[>..] {
+        if symbol is NamedTypeSymbol || symbol is AliasSymbol || !hasBodies(symbol) {
+            return []
+        }
+
+        guard let declaration = symbol.declarations.first, let tree = compilation.treeOf(declaration) else {
+            return []
+        }
+
+        var model = compilation.getSemanticModel(tree)
+        if !model.bodiesBound {
+            var member: SyntaxNode? = none
+            var at: SyntaxNode? = declaration
+            while let node = at {
+                if SemanticModel.isBindableMember(node) {
+                    member = node
+                }
+
+                at = node.parent
+            }
+
+            guard let found = member else {
+                return []
+            }
+
+            model = model.getMemberModel(found)
+        }
+
+        return model.bodies(of: declaration, symbol as? FieldSymbol)
+    }
+
     static fn mentionsExistential(_ type: TypeSymbol) -> Bool {
         return type is ExistentialTypeSymbol || type.componentTypes.contains(where: { TypeBinder.mentionsExistential($0) })
     }
@@ -136,6 +399,9 @@ extension TypeBinder {
             uses.add(aliasSymbol.aliasedType)
         } else if let function = declaration as? FunctionSymbol {
             addUses(of: function, &uses)
+        } else if let property = declaration as? FieldSymbol {
+            uses.add(property.type)
+            addUses(writtenIn: property, property, &uses)
         } else if let type = declaration as? NamedTypeSymbol {
             for baseType in type.baseTypes {
                 uses.add(baseType)
@@ -182,7 +448,7 @@ extension TypeBinder {
     /// them. One it cannot tell here, as it names a type parameter of a
     /// function inside, is left to where that is used.
     fn addUses(writtenIn symbol: Symbol, _ context: Symbol, _ uses: inout GenericUses) {
-        guard let declaration = symbol.declaringSyntaxKnown.first, let scope = compilation.fileScopeOf(declaration) else {
+        guard hasBodies(symbol), let declaration = symbol.declarations.first, let scope = compilation.fileScopeOf(declaration) else {
             return
         }
 
@@ -212,17 +478,20 @@ extension TypeBinder {
 }
 
 extension Binder {
-    /// S3150 where what a function is given for its type parameters, called
-    /// or taken as a value, makes a union of its open. Its type's are checked
-    /// where the type is given them, but for a member of an extension's.
-    fn checkUnions(_ function: FunctionSymbol, _ given: TypeSubstitution, _ syntax: SyntaxNode) {
-        if diagnosticBag.isSuppressed {
+    /// S3150 where what a function, or a property of an extension's, is given
+    /// for its type parameters, called, read or taken as a value, makes a
+    /// union of its open. Its type's are checked where the type is given
+    /// them, but for a member of an extension's. In a default value put in at
+    /// a call, it is the call that gives them; a field's is the type's own.
+    fn checkUnions(_ member: Symbol, _ given: TypeSubstitution, _ written: SyntaxNode) {
+        if diagnosticBag.isSuppressed || defaultsBeingBound.contains(where: { FieldDeclarationSyntax.cast($0.key) != none }) {
             return
         }
 
-        if function.containingSymbol is ExtensionSymbol {
-            compilation.typeBinder.checkUnions(function, given, syntax.span, containingSymbol, syntax)
-        } else if !function.typeParameters.isEmpty {
+        let syntax = defaultOriginCall ?? written
+        if member.containingSymbol is ExtensionSymbol {
+            compilation.typeBinder.checkUnions(member, given, syntax.span, containingSymbol, syntax)
+        } else if let function = member as? FunctionSymbol, !function.typeParameters.isEmpty {
             var own: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
             for typeParameter in function.typeParameters {
                 own[typeParameter] = given.lookup(typeParameter)
@@ -230,5 +499,144 @@ extension Binder {
 
             compilation.typeBinder.checkUnions(function, TypeSubstitution(own), syntax.span, containingSymbol, syntax)
         }
+    }
+}
+
+/// Which declarations of a library have a body that may lead to a union with
+/// a type parameter in it, for its symbols to say (LibrarySymbols): told by
+/// the names they write, so some that do not are among them, and cost a
+/// look at their source.
+enum UnionArguments {
+    /// The members, by their declarations, of the files.
+    static fn asking(_ compilation: Compilation, _ files: SourceFile[>..]) -> Set<SyntaxNode> {
+        var names = Set<String>()
+        for symbol in compilation.interfaceLibrary?.asking ?? Set<Symbol>() {
+            UnionArguments.note(symbol.name, symbol.containingSymbol?.name, &names)
+        }
+
+        // Most files, and the standard library's all, write none.
+        var found = Set<SyntaxNode>()
+        for file in files {
+            if !file.text.contains("|") {
+                continue
+            }
+
+            let parameters = UnionArguments.parameters(file.root)
+            for member in UnionArguments.members(file.root) {
+                if UnionArguments.writesUnion(member.node, parameters) {
+                    found.insert(member.node)
+                    UnionArguments.note(member.name, member.type, &names)
+                }
+            }
+        }
+
+        if names.isEmpty {
+            return found
+        }
+
+        // Then those that name one of these, until none is added.
+        var parts: (node: SyntaxNode, name: String?, type: String?)[>..] = []
+        var words: Set<String>[>..] = []
+        for file in files {
+            for member in UnionArguments.members(file.root) {
+                parts.append(member)
+                var written = Set<String>()
+                for token in member.node.descendantTokens() {
+                    if token.kind == SableKind.IdentifierToken.raw {
+                        written.insert(token.text)
+                    }
+                }
+
+                words.append(written)
+            }
+        }
+
+        var grew = true
+        while grew {
+            grew = false
+            for i in 0..<parts.count {
+                if !found.contains(parts[i].node) && !words[i].isDisjoint(with: names) {
+                    found.insert(parts[i].node)
+                    UnionArguments.note(parts[i].name, parts[i].type, &names)
+                    grew = true
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn note(_ name: String?, _ type: String?, _ names: inout Set<String>) {
+        if let written = name {
+            names.insert(written)
+        }
+
+        if let written = type {
+            names.insert(written)
+        }
+    }
+
+    /// The names a file's generics give their type parameters, and those of
+    /// associated types.
+    static fn parameters(_ root: SyntaxNode) -> Set<String> {
+        var names = Set(["Element", "Self"])
+        for node in root.descendantNodes() {
+            if let parameter = GenericParameterSyntax.cast(node) {
+                names.insert(parameter.identifier.text)
+            } else if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
+                names.insert(associated.identifier.text)
+            }
+        }
+
+        return names
+    }
+
+    /// Each member, alias and case of a file, with its name and its type's.
+    static fn members(_ root: SyntaxNode) -> (node: SyntaxNode, name: String?, type: String?)[>..] {
+        var found: (node: SyntaxNode, name: String?, type: String?)[>..] = []
+        UnionArguments.addMembers(root, none, &found)
+        return found
+    }
+
+    static fn addMembers(_ node: SyntaxNode, _ type: String?, _ into: inout (node: SyntaxNode, name: String?, type: String?)[>..]) {
+        for child in node.childNodes {
+            if let function = FunctionDeclarationSyntax.cast(child) {
+                into.append((node: child, name: function.identifier.text, type: type))
+            } else if let aliased = AliasDeclarationSyntax.cast(child) {
+                into.append((node: child, name: aliased.identifier.text, type: type))
+            } else if let field = FieldDeclarationSyntax.cast(child) {
+                into.append((node: child, name: field.declarator.pattern.node.text.trimmed(), type: type))
+            } else if SemanticModel.isBindableMember(child) || UnionCaseDeclarationSyntax.cast(child) != none {
+                into.append((node: child, name: none, type: type))
+            } else {
+                UnionArguments.addMembers(child, UnionArguments.typeName(child) ?? type, &into)
+            }
+        }
+    }
+
+    static fn typeName(_ node: SyntaxNode) -> String? {
+        if let extended = ExtensionDeclarationSyntax.cast(node) {
+            return extended.type.node.descendantTokens().first(where: { $0.kind == SableKind.IdentifierToken.raw })?.text
+        }
+
+        return StructDeclarationSyntax.cast(node)?.identifier.text
+            ?? ClassDeclarationSyntax.cast(node)?.identifier.text
+            ?? ActorDeclarationSyntax.cast(node)?.identifier.text
+            ?? UnionDeclarationSyntax.cast(node)?.identifier.text
+            ?? ProtocolDeclarationSyntax.cast(node)?.identifier.text
+    }
+
+    /// Whether a union with one of the parameters in it is written, but for
+    /// what a function throws, whose members are Errors.
+    static fn writesUnion(_ node: SyntaxNode, _ parameters: Set<String>) -> Bool {
+        if ThrowsSpecSyntax.cast(node) != none {
+            return false
+        }
+
+        if UnionTypeSyntax.cast(node) != none, node.descendantTokens().contains(where: { parameters.contains($0.text) }) {
+            return true
+        }
+
+        return node.childNodes.contains(where: { UnionArguments.writesUnion($0, parameters) })
     }
 }

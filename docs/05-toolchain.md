@@ -2016,7 +2016,10 @@ reading resolves against the units read before it. They read back as symbols
 with no syntax that write back to the same bytes, and describe every
 declaration of Sable.Core as the bound ones do (`LibraryInterfaceTests`).
 Default arguments, initial values and accessors are not in the symbols:
-they are expressions and functions, in the SIL or the source. The SIL is
+they are expressions and functions, in the SIL or the source. The symbols say which
+declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
+#1000): those alone are parsed and bound where a program gives one an existential
+(S3150), and the standard library has none. The SIL is
 `SilPrinter`'s text, Brotli-compressed: `Pipeline.CoreInterface`'s holds
 every function of the unit's files lowered as a unit of a program compiled
 separately, what `CompileAgainst` links in; a build's (`std.sbi`, a

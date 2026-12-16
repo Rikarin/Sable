@@ -28,7 +28,11 @@ the exception, as what a throw of several error types widens to: a union with it
 is any error at all, so its other members are Errors too, and `Int | any Error`
 is refused (S3150). `Int | (any P)?` is refused as well, and a type argument that
 makes such a union is refused where it is written: `Or<any P>` with `alias Or<T> =
-T | Int`, and a generic type or function that has a union with its parameter in it.
+T | Int`, and a generic type or function that has a union with its parameter in it,
+or whose body passes its parameter on to one that has, at any depth: `outer(p)` of an
+`any P` where `fn outer<T>(_ x: T) { inner(x) }` and `inner<T>` writes a `T | Int`. The
+error is at the call the program writes, and names the function whose union it is. A
+call through a protocol's requirement is not followed to the types that conform.
 
 **An existential holds what the union holds.** A union put in an existential
 — an `any Any`, or in code generic over what it catches an `any Debug` or an

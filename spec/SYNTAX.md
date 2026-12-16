@@ -1561,6 +1561,27 @@ Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 `- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
 (derived from the binary operator automatically).
 
+An operator takes type parameters of its own, and a `where` clause, as a
+function does, so an operand can be of any type that conforms to a protocol
+without being boxed:
+
+```sable
+extension Money {
+    operator * <N: Numeric>(a: Money, by: N) -> Money => a.times(by)
+    operator * <N>(by: N, a: Money) -> Money where N: Numeric => a * by
+    operator <  <N: Numeric>(a: Money, limit: N) -> Bool => a.isBelow(limit)
+}
+```
+
+The type parameters are inferred from the operands. Where an operator of the
+name that the operands' types have is generic, the one called is chosen from
+all of them, of either operand's type, as a function's overloads are: an
+exact one wins over a generic one, and two that fit alike are ambiguous
+(S3008). A generic `==` gives `!=`, and a generic `<` the other three, where
+it gives a `Bool`, and a generic operator meets a protocol's requirement as a
+generic method does, one with as many type parameters. A `<` is written apart
+from its type parameters, `operator < <N>(…)`: `<<` is the shift.
+
 A compound assignment evaluates what its target is made of once, before the
 right side: `xs[next()] += f()` calls `next` once, then reads the element,
 calls `f`, and stores where it read. A target that is part of a place with

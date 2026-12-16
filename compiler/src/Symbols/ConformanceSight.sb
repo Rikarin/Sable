@@ -31,7 +31,35 @@ public struct ConformanceSight {
 
     /// That of the protocol a property is a requirement of.
     public init(_ conformer: NamedTypeSymbol, meeting requirement: FieldSymbol) {
-        self.init(conformer, ConformanceSight.protocolOf(requirement))
+        self.init(conformer, ConformanceSight.protocolOf(requirement), asking: requirement)
+    }
+
+    /// That of what a member asks for: a requirement of the protocol, or a
+    /// default of it named in its place.
+    public init(_ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol?, asking member: Symbol) {
+        if let ext = ConformanceSight.extensionOfItsOwn(member) {
+            self.init(declaredIn: ext.file)
+        } else {
+            self.init(conformer, proto)
+        }
+    }
+
+    /// The protocol's extension a member is in, where its module conforms
+    /// the protocol to another and is not the protocol's: 'mine()', called
+    /// in 'extension P: Mine' of the program, is Mine's requirement, met for
+    /// a type of P's module by what the program's file sees (#1049).
+    static fn extensionOfItsOwn(_ member: Symbol) -> ExtensionSymbol? {
+        var at = member.containingSymbol
+        if !(at is ExtensionSymbol) && !(at is NamedTypeSymbol) {
+            at = at?.containingSymbol
+        }
+
+        guard let ext = at as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol, !ext.isAtHome,
+            ext.extendedType.originalDefinition.extensions.contains(where: { $0.declaringModule === ext.declaringModule }) else {
+            return none
+        }
+
+        return ext
     }
 
     /// The protocol a property is a requirement of, or, as an extension's,
@@ -86,12 +114,14 @@ public struct ConformanceSight {
     /// The file that says a type, or a class it derives from, conforms to a
     /// protocol: what names the protocol before what names one refining it,
     /// and the type's own declaration before its extensions, its module's
-    /// first.
+    /// first. Where only an extension of a protocol leads there
+    /// ('extension P: Mine', of a type that is a P), what says it is that
+    /// extension, whoever conforms the type to P (#1049).
     static fn siteOf(_ conformer: NamedTypeSymbol, _ proto: NamedTypeSymbol) -> SourceFile? {
         var type: NamedTypeSymbol? = conformer
         while let at = type?.originalDefinition {
             if at.extendedArray != none {
-                return at.file
+                return ConformanceSight.siteOf(array: at, proto)
             }
 
             for direct in [true, false] {
@@ -123,6 +153,51 @@ public struct ConformanceSight {
             type = ConformanceSight.superclassOf(at)
         }
 
+        type = conformer
+        while let at = type?.originalDefinition {
+            if let ext = ConformanceSight.extensionLeading(at.baseTypes, proto) {
+                return ext.file
+            }
+
+            type = ConformanceSight.superclassOf(at)
+        }
+
+        return none
+    }
+
+    /// The same for the type an array extension declares its members on.
+    static fn siteOf(array carrier: NamedTypeSymbol, _ proto: NamedTypeSymbol) -> SourceFile? {
+        if ConformanceSight.names(carrier.baseTypes, proto, false) {
+            return carrier.file
+        }
+
+        return ConformanceSight.extensionLeading(carrier.baseTypes, proto)?.file ?? carrier.file
+    }
+
+    /// The last extension of a protocol on the way from these types to a
+    /// protocol they lead to only through one.
+    static fn extensionLeading(_ given: TypeSymbol[>..], _ proto: NamedTypeSymbol) -> ExtensionSymbol? {
+        var pending: (type: TypeSymbol, through: ExtensionSymbol?)[>..] = given.map({ (type: $0, through: none) })
+        var visited = Set<Symbol>()
+        var next = 0
+        while next < pending.count {
+            let at = pending[next]
+            next += 1
+            for part in CompositionTypeSymbol.partsOf(at.type) {
+                guard let named = (part as? NamedTypeSymbol)?.originalDefinition, named.typeKind == .Protocol, visited.insert(named) else {
+                    continue
+                }
+
+                if named === proto {
+                    return at.through
+                }
+
+                for base in named.baseTypes {
+                    pending.append((type: base, through: named.extensionGiving(base) ?? at.through))
+                }
+            }
+        }
+
         return none
     }
 
@@ -145,7 +220,7 @@ public struct ConformanceSight {
     }
 
     /// Whether one of the types is the protocol, or, where not 'direct',
-    /// a protocol refining it.
+    /// a protocol refining it by its own declaration.
     static fn names(_ given: TypeSymbol[>..], _ proto: NamedTypeSymbol, _ direct: Bool) -> Bool {
         var pending = given
         var visited = Set<Symbol>()
@@ -161,7 +236,7 @@ public struct ConformanceSight {
                 }
 
                 if !direct {
-                    pending.append(contentsOf: named.baseTypes)
+                    pending.append(contentsOf: named.extensions.isEmpty ? named.baseTypes : named.baseTypes.filter({ named.extensionGiving($0) == none }))
                 }
             }
         }
@@ -171,16 +246,47 @@ public struct ConformanceSight {
 }
 
 extension Compilation {
+    /// Whether a module imports another, or imports one that does: whether
+    /// it was written against it.
+    fn imports(_ name: String, _ other: String) -> Bool {
+        if importedBy == none {
+            var made: Dictionary<String, Set<String>> = [:]
+            for tree in syntaxTrees {
+                for imported in tree.header.imports {
+                    made[tree.moduleName ?? Compilation.impliedEntryModule, default: Set<String>()].insert(imported)
+                }
+            }
+
+            importedBy = made
+        }
+
+        var pending: String[>..] = [name]
+        var visited = Set<String>()
+        while !pending.isEmpty {
+            let at = pending.removeLast()
+            for imported in importedBy![at] ?? Set<String>() where visited.insert(imported) {
+                if imported == other {
+                    return true
+                }
+
+                pending.append(imported)
+            }
+        }
+
+        return false
+    }
+
     /// The members an array has by a name that may meet the requirement
     /// 'proto' makes of it: those the file that conforms such arrays to it
     /// sees.
-    public fn arrayMembersMeeting(_ array: ArrayTypeSymbol, _ name: String, _ proto: NamedTypeSymbol?) -> Symbol[>..] {
+    public fn arrayMembersMeeting(_ array: ArrayTypeSymbol, _ requirement: Symbol, _ proto: NamedTypeSymbol?) -> Symbol[>..] {
+        let name = requirement.name
         let found = arrayMembersNamed(array, name)
-        guard let wanted = proto, !found.allSatisfy({ ConformanceSight.isPlain($0) }), let carrier = arrayConformer(array, wanted) else {
+        guard let wanted = proto, !found.allSatisfy({ ConformanceSight.isPlain($0) }), let site = ConformanceSight.extensionOfItsOwn(requirement)?.file ?? arraySite(array, wanted) else {
             return found
         }
 
-        return arrayMembersSeen(array, name, carrier.file)
+        return arrayMembersSeen(array, name, site)
     }
 
     /// Whether a default an extension of a protocol gives may meet the
@@ -190,18 +296,30 @@ extension Compilation {
             return true
         }
 
-        var sight = ConformanceSight(declaredIn: arrayConformer(array, proto)?.file)
+        var sight = ConformanceSight(declaredIn: arraySite(array, proto))
         return sight.counts(member)
     }
 
-    /// The array extension that conforms such arrays to a protocol, or to
-    /// one refining it where none does plainly.
-    fn arrayConformer(_ array: ArrayTypeSymbol, _ proto: NamedTypeSymbol) -> NamedTypeSymbol? {
+    /// The file that conforms such arrays to a protocol: the array
+    /// extension's that names it, or one refining it where none does
+    /// plainly, or that of the protocol's extension that leads there.
+    fn arraySite(_ array: ArrayTypeSymbol, _ proto: NamedTypeSymbol) -> SourceFile? {
+        let wanted = proto.originalDefinition
+        let conforms = { (carrier: NamedTypeSymbol) in
+            Compilation.matchArray(carrier, array).map({ Compilation.unmet(carrier, $0, none) == none }) ?? false
+        }
+
         for direct in [true, false] {
             for carrier in arrayExtensions {
-                if ConformanceSight.names(carrier.baseTypes, proto.originalDefinition, direct), let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution, none) == none {
-                    return carrier
+                if ConformanceSight.names(carrier.baseTypes, wanted, direct) && conforms(carrier) {
+                    return carrier.file
                 }
+            }
+        }
+
+        for carrier in arrayExtensions {
+            if let ext = ConformanceSight.extensionLeading(carrier.baseTypes, wanted), conforms(carrier) {
+                return ext.file
             }
         }
 

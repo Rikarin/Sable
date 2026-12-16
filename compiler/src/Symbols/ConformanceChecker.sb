@@ -41,6 +41,26 @@ struct ConformanceSite {
 
     /// What its requirements are read in: the extension, or the type.
     let within: Symbol
+
+    /// The program, which says what modules import.
+    let program: Compilation
+
+    /// The site of what one of a protocol's base types asks: where an
+    /// extension gives it ('extension P: Mine'), and the conformance to P is
+    /// of a module that does not import the extension's, the extension is
+    /// at fault, not a type that never heard of it (#1049).
+    fn through(_ proto: NamedTypeSymbol, _ base: TypeSymbol) -> ConformanceSite {
+        guard let ext = proto.extensionGiving(base), let home = ext.declaringModule else {
+            return self
+        }
+
+        let written = (at as? ExtensionSymbol)?.declaringModule ?? at.containingModule
+        if let here = written, here === home || program.imports(here.name, home.name) {
+            return self
+        }
+
+        return ConformanceSite(pinned: pinned, at: ext, name: name, within: within, program: program)
+    }
 }
 
 /// Checks that a type does what its base list says it does.
@@ -56,7 +76,8 @@ public struct ConformanceChecker {
     /// What inference is asking now (the C#'s s_inferring).
     static let inferring: ThreadLocal<Inferring[>..]> = ThreadLocal { [] }
 
-    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ core: CoreTypes) {
+    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ program: Compilation) {
+        let core = program.core
         let inheritsItself = ConformanceChecker.checkInheritsItself(type, diagnostics)
         if type.typeKind == .Protocol {
             return
@@ -77,7 +98,7 @@ public struct ConformanceChecker {
                 if conformances.contains(where: { $0.equals(baseType) }) {
                     // A non-generic protocol is one symbol in every list
                     // that names it: which of them this is says where.
-                    let site = ConformanceChecker.siteOf(type, baseType, conformances.count(where: { $0 === baseType }), duplicate: true)
+                    let site = ConformanceChecker.siteOf(type, baseType, program, conformances.count(where: { $0 === baseType }), duplicate: true)
                     ConformanceChecker.report(
                         diagnostics,
                         .ERR_DuplicateConformance,
@@ -98,7 +119,7 @@ public struct ConformanceChecker {
                         diagnostics,
                         .ERR_DuplicateConformance,
                         type,
-                        "'\(ConformanceChecker.siteOf(type, baseType).name)' already conforms to '\(baseType.toDisplayString())'"
+                        "'\(ConformanceChecker.siteOf(type, baseType, program).name)' already conforms to '\(baseType.toDisplayString())'"
                     )
                     continue
                 }
@@ -138,7 +159,7 @@ public struct ConformanceChecker {
                 )
             } else if named.typeKind == .Protocol {
                 var seen: NamedTypeSymbol[>..] = []
-                let site = ConformanceChecker.siteOf(type, baseType)
+                let site = ConformanceChecker.siteOf(type, baseType, program)
                 ConformanceChecker.checkProtocol(type, named, site, diagnostics, ConformanceChecker.hasBuiltins(type, core), &seen)
             } else if named.typeKind == .Class && (type.typeKind == .Class || type.typeKind == .Actor) {
                 classBases += 1
@@ -184,7 +205,7 @@ public struct ConformanceChecker {
             return
         }
 
-        ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core))
+        ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
@@ -201,7 +222,7 @@ public struct ConformanceChecker {
     /// finds: it counts the entries of the type's base list that are this
     /// conformance before the one asked about, the type's own declaration's
     /// first, then each extension's.
-    static fn siteOf(_ type: NamedTypeSymbol, _ conformance: TypeSymbol, _ occurrence: Int = 0, duplicate: Bool = false) -> ConformanceSite {
+    static fn siteOf(_ type: NamedTypeSymbol, _ conformance: TypeSymbol, _ program: Compilation, _ occurrence: Int = 0, duplicate: Bool = false) -> ConformanceSite {
         var requirements: SameTypeRequirement[>..] = []
         var at: Symbol = type
         var within: Symbol = type
@@ -227,7 +248,7 @@ public struct ConformanceChecker {
         }
 
         if requirements.isEmpty {
-            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type), within: within)
+            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type), within: within, program: program)
         }
 
         let own = { (candidate: TypeSymbol) -> TypeParameterSymbol? in
@@ -248,7 +269,7 @@ public struct ConformanceChecker {
         }
 
         let pinned = map.isEmpty ? .empty : TypeSubstitution(map)
-        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned), within: within)
+        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned), within: within, program: program)
     }
 
     /// A conformer as its diagnostics name it: an array extension's the
@@ -1095,12 +1116,12 @@ public struct ConformanceChecker {
     /// A subclass may meet the condition of a protocol's extension that its
     /// base class, which conforms to the protocol, does not: it is then held
     /// to what the extension conforms it to.
-    static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool) {
+    static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool, _ program: Compilation) {
         guard type.typeKind == .Class || type.typeKind == .Actor, let base = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol).map({ $0.typeKind == .Class || $0.typeKind == .Actor }) ?? false }) else {
             return
         }
 
-        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type)
+        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type, program: program)
         var seen: NamedTypeSymbol[>..] = []
         for supertype in Conversions.supertypes(base) {
             guard let proto = supertype as? NamedTypeSymbol, proto.typeKind == .Protocol else {
@@ -1111,7 +1132,7 @@ public struct ConformanceChecker {
             for refined in proto.originalDefinition.baseTypes where proto.conditionOf(refined) != none {
                 if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol, !Conversions.satisfies(base, parent, .forSymbol(type)),
                     ConformanceChecker.mayHave(type, proto, refined, site) {
-                    ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
+                    ConformanceChecker.checkProtocol(type, parent, site.through(proto.originalDefinition, refined), diagnostics, hasBuiltins, &seen)
                 }
             }
         }
@@ -1137,13 +1158,21 @@ public struct ConformanceChecker {
         let arguments = TypeSubstitution.forType(given)
         let proto = given.originalDefinition
 
+        // What a protocol's extension leaves unmet is said of the first type
+        // it is found on, not of every type that conforms to the protocol.
+        let blamed = (site.at as? ExtensionSymbol).flatMap({ $0.extendedType.typeKind == .Protocol ? $0 : none })
+        if let told = blamed?.refusedFor, told != site.name {
+            return
+        }
+
+        let before = diagnostics.count
         for refined in proto.baseTypes {
             if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
                 if !ConformanceChecker.mayHave(type, given, refined, site) {
                     continue
                 }
 
-                ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
+                ConformanceChecker.checkProtocol(type, parent, site.through(proto, refined), diagnostics, hasBuiltins, &seen)
             }
         }
 
@@ -1206,6 +1235,10 @@ public struct ConformanceChecker {
             }
 
             ConformanceChecker.checkProperty(type, proto, arguments, site, field, diagnostics, hasBuiltins)
+        }
+
+        if let ext = blamed, diagnostics.count > before {
+            ext.refusedFor = site.name
         }
     }
 
@@ -1473,7 +1506,12 @@ public struct ConformanceChecker {
         }
 
         let expected = site.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, type)))
-        if site.pinned.apply(candidate.type).equals(expected) || candidate.type.isError || expected.isError {
+        var given = candidate.type
+        if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+            given = ConformanceChecker.defaultView(ext, type).apply(given)
+        }
+
+        if site.pinned.apply(given).equals(expected) || candidate.type.isError || expected.isError {
             if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
                 ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
             }
@@ -1623,10 +1661,38 @@ public struct ConformanceChecker {
     /// in Matches).
     static fn actualType(_ type: TypeSymbol, _ candidate: FunctionSymbol, _ view: TypeSubstitution, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            return ConformanceChecker.substituteSelf(type, ext.extendedType, conformer)
+            return ConformanceChecker.defaultView(ext, conformer).apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
         }
 
         return view.apply(type)
+    }
+
+    /// What a generic protocol's parameters are in a default an extension of
+    /// it gives a conformer: a 'fn h() -> T' of 'extension P' is an 'h() ->
+    /// Int' to a 'struct N: P<Int>'. Of several instances it conforms by,
+    /// the first that the extension is for, as lowering takes
+    /// (SilGen.instanceGiving).
+    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+        let owner = ext.extendedType.originalDefinition
+        if owner.typeParameters.isEmpty {
+            return .empty
+        }
+
+        let own = TypeBinder.ownConstruction(conformer)
+        var first: NamedTypeSymbol? = none
+        for supertype in Conversions.supertypes(own) {
+            guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === owner, instance.typeArguments.count == owner.typeParameters.count else {
+                continue
+            }
+
+            if ext.unmet(by: conformer.extendedSelf, through: instance, none) == none {
+                return .forType(instance)
+            }
+
+            first = first ?? instance
+        }
+
+        return first.map({ TypeSubstitution.forType($0) }) ?? .empty
     }
 
     /// A witness of an array's conformance declared by another array

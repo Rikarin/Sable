@@ -91,6 +91,12 @@ generator ask one rule (`ConformanceSight.sb`). The conformance itself is seen
 everywhere, whatever a file imports: a generic given the type by a module that
 knows of the conformance works in a library that does not.
 
+A protocol's extension declares a conformance too, of every type that conforms
+to the protocol: `extension Named: Mine` in App.B makes `Dot` a `Mine` by what
+App.B's file sees, its default among it, though `Dot: Named` is App.A's. What
+it leaves unmet is reported at the extension, unless the module of the type
+imports the extension's, and so was written against it.
+
 The escape hatch for the third-party case is a wrapper struct:
 
 ```sable

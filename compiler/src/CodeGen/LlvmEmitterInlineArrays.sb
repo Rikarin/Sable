@@ -24,27 +24,11 @@ import Sable.Text
 extension FunctionEmitter {
     /// Where an inline array's elements start: its storage, or past a
     /// bounded one's count.
-    fn fixedElements(_ array: String, _ type: FixedArrayType) -> String {
-        if !type.isBounded {
-            return array
-        }
-
-        let elements = fresh()
-        line("\(elements) = getelementptr inbounds \(LlvmEmitter.type(type)), ptr \(array), i32 0, i32 1")
-        return elements
-    }
+    fn fixedElements(_ array: LlvmValue, _ type: FixedArrayType) -> LlvmValue => type.isBounded ? builder.partAddress(array, LlvmEmitter.llvmType(type), [1]) : array
 
     /// How many elements an inline array has: a fixed one's count, a
     /// bounded one's first word.
-    fn fixedCount(_ array: String, _ type: FixedArrayType) -> String {
-        if !type.isBounded {
-            return "\(type.count)"
-        }
-
-        let count = fresh()
-        line("\(count) = load i64, ptr \(array), align 8")
-        return count
-    }
+    fn fixedCount(_ array: LlvmValue, _ type: FixedArrayType) -> LlvmValue => type.isBounded ? builder.load(.i64, array, align: 8) : builder.integer(.i64, type.count)
 
     /// Whether an element is its bits alone, laid out as LLVM lays out its
     /// type: copied by copying them, with nothing to retain.
@@ -53,140 +37,117 @@ extension FunctionEmitter {
     /// Room made at the end of a bounded inline array for so many more
     /// elements, not negative, its count raised: past its bound traps, as
     /// an append does. Where they go: the count before.
-    fn fixedRoom(_ array: String, _ type: FixedArrayType, _ added: String) -> String {
+    fn fixedRoom(_ array: LlvmValue, _ type: FixedArrayType, _ added: LlvmValue) -> LlvmValue {
         let count = fixedCount(array, type)
-        let room = fresh()
-        let full = fresh()
-        let grown = fresh()
-        line("\(room) = sub nsw i64 \(type.count), \(count)")
-        line("\(full) = icmp sgt i64 \(added), \(room)")
-        trapIf(full, "inline array is full")
-        line("\(grown) = add nuw nsw i64 \(count), \(added)")
-        line("store i64 \(grown), ptr \(array), align 8")
+        let room = builder.binary(.Subtract, builder.integer(.i64, type.count), count, wraps: .NoSigned)
+        trapIf(builder.compare(.SignedGreater, added, room), "inline array is full")
+        builder.store(builder.binary(.Add, count, added, wraps: .Never), array, align: 8)
         return count
     }
 
     /// An element's address, its index checked against the count unless
     /// proved in range.
-    fn fixedElement(_ array: String, _ type: FixedArrayType, _ index: String, _ check: Bool) -> String {
+    fn fixedElement(_ array: LlvmValue, _ type: FixedArrayType, _ index: LlvmValue, _ check: Bool) -> LlvmValue {
         if check {
             indexTraps(index, fixedCount(array, type), 1)
         }
 
-        let element = fresh()
-        line("\(element) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(index)")
-        return element
+        return fixedPlace(array, type, index)
+    }
+
+    /// Where an inline array's element of that index is, or would be.
+    fn fixedPlace(_ array: LlvmValue, _ type: FixedArrayType, _ index: LlvmValue) -> LlvmValue {
+        let name = builder.name()
+        return builder.advance(fixedElements(array, type), by: index, LlvmEmitter.llvmPartType(type.element), as: name)
     }
 
     /// The object metadata the runtime's array code is given for elements
     /// of the type.
-    fn elementsMetadata(_ element: SilType) -> String => arrayMetadataText(ArrayType(element))
+    fn elementsMetadata(_ element: SilType) -> LlvmValue => arrayMetadataOf(ArrayType(element))
+
+    /// A slice of a buffer of its own that so many of the elements are
+    /// copied out into.
+    fn copiedSlice(_ type: SliceType, _ elements: () -> LlvmValue, _ count: LlvmValue, _ element: SilType) -> LlvmValue {
+        let name = builder.name()
+        let copied = builder.call("sable_array_from_elements", .pointer, [elements(), count, elementsMetadata(element)], as: name)
+        return makeSlice(type, copied, builder.integer(.i64, 0), count)
+    }
 
     /// A header in the frame that lends a run of elements as a buffer
     /// ('sable_lent_array_metadata'): count one, its elements the run
     /// itself. A slice of it is a view of the run where it is.
-    fn lendHeader(_ elements: String, _ count: String, change: Bool = false) -> String {
-        let header = scratch("%SableArrayHeader", align: LlvmEmitter.heapAlign)
-        let typeField = fresh()
-        let strongField = fresh()
-        let flagsField = fresh()
-        let countField = fresh()
-        let capacityField = fresh()
-        let elementsField = fresh()
-        line("\(typeField) = getelementptr inbounds %SableObjectHeader, ptr \(header), i32 0, i32 0")
-        line("store ptr @sable_lent_array_metadata, ptr \(typeField)")
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(header), i32 0, i32 1")
-        line("store i32 \(change ? 1 : 2), ptr \(strongField)")
+    fn lendHeader(_ elements: LlvmValue, _ count: LlvmValue, change: Bool = false) -> LlvmValue {
+        let builder = self.builder
+        let header = scratch(RuntimeRecord.arrayHeader, align: LlvmEmitter.heapAlign)
+        builder.store(builder.named("sable_lent_array_metadata"), builder.partAddress(header, RuntimeRecord.objectHeader, [0]))
+        builder.store(builder.integer(.i32, change ? 1 : 2), builder.partAddress(header, RuntimeRecord.objectHeader, [1]))
         // SABLE_STACK: never freed.
-        line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(header), i32 0, i32 2")
-        line("store i32 8, ptr \(flagsField)")
-        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(header), i32 0, i32 1")
-        line("store i64 \(count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(header), i32 0, i32 2")
-        line("store i64 \(count), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(header), i32 0, i32 3")
-        line("store ptr \(elements), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        builder.store(builder.integer(.i32, 8), builder.partAddress(header, RuntimeRecord.objectHeader, [2]))
+        builder.store(count, builder.partAddress(header, RuntimeRecord.arrayHeader, [1]), facts: LoadFacts.header)
+        builder.store(count, builder.partAddress(header, RuntimeRecord.arrayHeader, [2]), facts: LoadFacts.header)
+        builder.store(elements, builder.partAddress(header, RuntimeRecord.arrayHeader, [3]), facts: LoadFacts.header)
         return header
     }
 
     /// Traps where a header in the frame that lent @noncopy elements is
     /// held by more than it was as the lend began: by a slice the callee
     /// kept, which the frame's end would leave with nothing.
-    fn trapIfKept(_ header: String, change: Bool) {
-        let strongField = fresh()
-        let strong = fresh()
-        let kept = fresh()
-        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(header), i32 0, i32 1")
-        line("\(strong) = load i32, ptr \(strongField)")
-        line("\(kept) = icmp ne i32 \(strong), \(change ? 1 : 2)")
-        trapIf(kept, LendInlineArrays.keptMoveOnly)
+    fn trapIfKept(_ header: LlvmValue, change: Bool) {
+        let strong = builder.load(.i32, builder.partAddress(header, RuntimeRecord.objectHeader, [1]))
+        trapIf(builder.compare(.NotEqual, strong, builder.integer(.i32, change ? 1 : 2)), LendInlineArrays.keptMoveOnly)
     }
 
     /// The range [from, to) checked against a count, as a slice's is.
-    fn rangeTraps(_ from: String, _ to: String, _ count: String) {
-        let negative = fresh()
-        let past = fresh()
-        let backwards = fresh()
-        let either = fresh()
-        let outside = fresh()
-        line("\(negative) = icmp slt i64 \(from), 0")
-        line("\(past) = icmp sgt i64 \(to), \(count)")
-        line("\(backwards) = icmp sgt i64 \(from), \(to)")
-        line("\(either) = or i1 \(negative), \(past)")
-        line("\(outside) = or i1 \(either), \(backwards)")
-        trapIf(outside, "array slice out of range")
+    fn rangeTraps(_ from: LlvmValue, _ to: LlvmValue, _ count: LlvmValue) {
+        let negative = builder.compare(.SignedLess, from, builder.integer(.i64, 0))
+        let past = builder.compare(.SignedGreater, to, count)
+        let backwards = builder.compare(.SignedGreater, from, to)
+        let either = builder.binary(.Or, negative, past)
+        trapIf(builder.binary(.Or, either, backwards), "array slice out of range")
     }
 
     /// A value read from an element's place: copied (retained) into its
     /// own, or, borrowed, the element where it is.
-    fn readElement(_ builtin: BuiltinInst, _ element: String, _ borrowed: Bool, _ result: () -> String) {
-        let type = builtin.type
+    fn readElement(_ type: SilType, _ element: LlvmValue, _ borrowed: Bool) -> LlvmValue {
         if LlvmEmitter.held(type) {
             if borrowed {
-                names[builtin] = element
-            } else {
-                let buffer = opaqueBufferText(type)
-                names[builtin] = buffer
-                opaqueWitness(type, LlvmEmitter.copyWitness, [buffer, element])
+                return element
             }
 
-            return
+            let buffer = opaqueBuffer(type)
+            opaqueWitness(type, LlvmEmitter.copyWitness, [buffer, element])
+            return buffer
         }
 
-        if type == .unit {
-            names[builtin] = "zeroinitializer"
-            return
-        }
-
-        let value = result()
-        line("\(value) = load \(LlvmEmitter.type(type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(type)))")
+        let value = loadElement(type, element)
         if !borrowed {
             own(true, type, value)
         }
+
+        return value
+    }
+
+    /// The element at the address, as it is there; a Unit's has no bytes.
+    fn loadElement(_ type: SilType, _ element: LlvmValue) -> LlvmValue {
+        let read = LlvmEmitter.llvmType(type)
+        return type == .unit ? builder.zero(read) : builder.load(read, element, facts: StorageFacts.of(LlvmEmitter.storage(of: read)))
     }
 
     /// A value moved out of an element's place, which is left as storage to
     /// fill.
-    fn takeElement(_ builtin: BuiltinInst, _ element: String, _ result: () -> String) {
-        let type = builtin.type
+    fn takeElement(_ type: SilType, _ element: LlvmValue) -> LlvmValue {
         if LlvmEmitter.held(type) {
-            let buffer = opaqueBufferText(type)
-            names[builtin] = buffer
+            let buffer = opaqueBuffer(type)
             opaqueMove(type, buffer, element)
-            return
+            return buffer
         }
 
-        if type == .unit {
-            names[builtin] = "zeroinitializer"
-            return
-        }
-
-        line("\(result()) = load \(LlvmEmitter.type(type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(type)))")
+        return loadElement(type, element)
     }
 
     /// A value stored into an element's place, what was there destroyed
     /// after.
-    fn assignElement(_ type: SilType, _ element: String, _ value: String) {
+    fn assignElement(_ type: SilType, _ element: LlvmValue, _ value: LlvmValue) {
         if LlvmEmitter.held(type) {
             opaqueWitness(type, LlvmEmitter.assignWithTakeWitness, [element, value])
             return
@@ -196,14 +157,8 @@ extension FunctionEmitter {
             return
         }
 
-        var old: String? = none
-        if !type.isTrivial {
-            let loaded = fresh()
-            old = loaded
-            line("\(loaded) = load \(LlvmEmitter.type(type)), ptr \(element)")
-        }
-
-        line("store \(LlvmEmitter.type(type)) \(value), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(type)))")
+        let old = type.isTrivial ? none : builder.load(LlvmEmitter.llvmType(type), element)
+        storeElement(type, value, element)
         if let destroyed = old {
             own(false, type, destroyed)
         }
@@ -211,155 +166,20 @@ extension FunctionEmitter {
 
     /// The array builtins on an inline array, or the inline array's own
     /// ('fixed_*'); false for any other builtin, or one on any other array.
-    fn fixedBuiltin(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+    fn fixedBuiltin(_ builtin: BuiltinInst) -> Bool {
         if let made = builtin.type as? FixedArrayType {
             match builtin.name {
-                // The elements stored in storage of its own; a bounded one's count, how many.
                 case "array_literal", "array_empty" => {
-                    // A constant global's value from the start, which is
-                    // its constant (StaticObjects.tables): nothing is built.
-                    if emitter.staticObjects.tables.contains(builtin) {
-                        names[builtin] = "poison"
-                        return true
-                    }
-
-                    let buffer = opaqueBufferText(made)
-                    names[builtin] = buffer
-                    if made.isBounded {
-                        line("store i64 \(operands.count), ptr \(buffer), align 8")
-                    }
-
-                    let elements = fixedElements(buffer, made)
-                    for i in 0..<operands.count {
-                        let at = fresh()
-                        line("\(at) = getelementptr inbounds \(LlvmEmitter.partType(made.element)), ptr \(elements), i64 \(i)")
-                        storeElement(made.element, operands[i], at)
-                    }
-
+                    fixedLiteral(builtin, made)
                     return true
                 }
 
-                // So many copies of one element: a loop, each copied as an assignment copies it.
                 case "fixed_repeating" => {
-                    let buffer = opaqueBufferText(made)
-                    names[builtin] = buffer
-                    let entry = currentLabel
-                    let loop = newLabel("repeat")
-                    let done = newLabel("repeated")
-                    line("br label %\(loop)")
-                    continueAt(loop)
-                    let index = fresh()
-                    let following = fresh()
-                    let more = fresh()
-                    line("\(index) = phi i64 [ 0, %\(entry) ], [ \(following), %\(loop) ]")
-                    let at = fresh()
-                    line("\(at) = getelementptr inbounds \(LlvmEmitter.partType(made.element)), ptr \(buffer), i64 \(index)")
-                    if LlvmEmitter.held(made.element) {
-                        opaqueWitness(made.element, LlvmEmitter.copyWitness, [at, operands[0]])
-                    } else if made.element != .unit {
-                        line("store \(LlvmEmitter.type(made.element)) \(operands[0]), ptr \(at)")
-                        own(true, made.element, operands[0])
-                    }
-
-                    // The copy may have tested its references in blocks of its own: the turn ends in the last.
-                    if currentLabel != loop {
-                        _ = output.replace("[ \(following), %\(loop) ]", with: "[ \(following), %\(currentLabel) ]")
-                    }
-
-                    line("\(following) = add nuw nsw i64 \(index), 1")
-                    line("\(more) = icmp slt i64 \(following), \(made.count)")
-                    line("br i1 \(more), label %\(loop), label %\(done)")
-                    continueAt(done)
+                    fixedRepeating(builtin, made)
                     return true
                 }
 
                 default => { }
-            }
-        }
-
-        if builtin.name == "fixed_lend_mut" || builtin.name == "fixed_lend_mut_copy" || builtin.name == "fixed_restore" {
-            if let lentAddress = builtin.operands[0].type as? AddressType, let lentPlace = lentAddress.pointee as? FixedArrayType {
-                var elements = fixedElements(operands[0], lentPlace)
-                var count = fixedCount(operands[0], lentPlace)
-                // Of a range, 'f(&xs[1..<3])': its elements alone, checked as a lend begins.
-                let ranged = builtin.name == "fixed_restore" ? builtin.operands.count == 4 : builtin.operands.count == 3
-                if ranged {
-                    if builtin.name != "fixed_restore" {
-                        rangeTraps(operands[1], operands[2], count)
-                    }
-
-                    let start = fresh()
-                    let length = fresh()
-                    line("\(start) = getelementptr inbounds \(LlvmEmitter.partType(lentPlace.element)), ptr \(elements), i64 \(operands[1])")
-                    line("\(length) = sub nsw i64 \(operands[2]), \(operands[1])")
-                    elements = start
-                    count = length
-                }
-
-                // @noncopy elements are never copied out: lent, whatever is
-                // known of the callee, and checked as they come back.
-                let moveOnly = SilGen.isMoveOnly(lentPlace.element)
-                match builtin.name {
-                    case "fixed_lend_mut_copy" where moveOnly => {
-                        names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(elements, count, change: true), "0", count)
-                        return true
-                    }
-
-                    case "fixed_lend_mut" => {
-                        names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(elements, count, change: true), "0", count)
-                        return true
-                    }
-
-                    case "fixed_lend_mut_copy" => {
-                        let copied = fresh()
-                        line("\(copied) = call ptr @sable_array_from_elements(ptr \(elements), i64 \(count), ptr \(elementsMetadata(lentPlace.element)))")
-                        names[builtin] = makeSlice(builtin.type as! SliceType, copied, "0", count)
-                        return true
-                    }
-
-                    // Nothing to do, inline, when what comes back is still the
-                    // view of the elements where they are; the runtime else.
-                    default => {
-                        let backAt = ranged ? 3 : 1
-                        let back = builtin.operands[backAt].type as! SliceType
-                        let buffer = slicePart(operands[backAt], back, 0)
-                        let start = slicePart(operands[backAt], back, 1)
-                        let backCount = slicePart(operands[backAt], back, 2)
-                        let isNull = fresh()
-                        let check = newLabel("lent")
-                        let store = newLabel("restore")
-                        let done = newLabel("restored")
-                        let asLent = moveOnly ? newLabel("given") : done
-                        line("\(isNull) = icmp eq ptr \(buffer), null")
-                        line("br i1 \(isNull), label %\(store), label %\(check)")
-                        continueAt(check)
-                        let elementsField = fresh()
-                        let firstElement = fresh()
-                        let at = fresh()
-                        let same = fresh()
-                        let sameCount = fresh()
-                        let both = fresh()
-                        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
-                        line("\(firstElement) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                        line("\(at) = getelementptr inbounds \(LlvmEmitter.partType(lentPlace.element)), ptr \(firstElement), i64 \(start)")
-                        line("\(same) = icmp eq ptr \(at), \(elements)")
-                        line("\(sameCount) = icmp eq i64 \(backCount), \(count)")
-                        line("\(both) = and i1 \(same), \(sameCount)")
-                        line("br i1 \(both), label %\(asLent), label %\(store), !prof !{!\"branch_weights\", i32 1000, i32 1}")
-                        if moveOnly {
-                            continueAt(asLent)
-                            trapIfKept(buffer, change: true)
-                            line("br label %\(done)")
-                        }
-
-                        continueAt(store)
-                        siteForRuntime()
-                        line("call void @sable_inline_restore(ptr \(elements), i64 \(count), ptr \(elementsMetadata(lentPlace.element)), ptr \(buffer), i64 \(start), i64 \(backCount))")
-                        line("br label %\(done)")
-                        continueAt(done)
-                        return true
-                    }
-                }
             }
         }
 
@@ -370,212 +190,299 @@ extension FunctionEmitter {
 
         // A view of @noncopy elements given back: its header as it was lent.
         if builtin.name == "fixed_lend_end" {
-            trapIfKept(slicePart(operands[0], builtin.operands[0].type as! SliceType, 0), change: false)
+            trapIfKept(builder.part(value(builtin.operands[0]), [0]), change: false)
             return true
         }
 
         let first = builtin.operands[0].type
-        var held = first
-        if let address = first as? AddressType, address.pointee is FixedArrayType {
-            held = address.pointee
+        if let type = ((first as? AddressType)?.pointee ?? first) as? FixedArrayType {
+            return fixedBuiltin(builtin, type, pointer(builtin.operands[0]))
         }
 
-        guard let type = held as? FixedArrayType else {
-            // An array literal and an empty array were made above; a
-            // mismatch or a share between an array and an inline one
-            // has the inline one second.
-            return false
+        // An array literal and an empty array were made above; a mismatch or
+        // a share between an array and an inline one has the inline one
+        // second.
+        return false
+    }
+
+    /// The elements stored in storage of its own; a bounded one's count, how many.
+    fn fixedLiteral(_ builtin: BuiltinInst, _ made: FixedArrayType) {
+        // A constant global's value from the start, which is its constant
+        // (StaticObjects.tables): nothing is built.
+        if emitter.staticObjects.tables.contains(builtin) {
+            define(builtin, builder.poison(.pointer))
+            return
         }
 
-        let array = operands[0]
+        let buffer = opaqueBuffer(made)
+        define(builtin, buffer)
+        if made.isBounded {
+            builder.store(builder.integer(.i64, builtin.operands.count), buffer, align: 8)
+        }
+
+        let elements = fixedElements(buffer, made)
+        let element = LlvmEmitter.llvmPartType(made.element)
+        for i in 0..<builtin.operands.count {
+            storeElement(made.element, value(builtin.operands[i]), builder.advance(elements, by: builder.integer(.i64, i), element))
+        }
+    }
+
+    /// So many copies of one element: a loop, each copied as an assignment copies it.
+    fn fixedRepeating(_ builtin: BuiltinInst, _ made: FixedArrayType) {
+        let builder = self.builder
+        let repeated = value(builtin.operands[0])
+        let buffer = opaqueBuffer(made)
+        define(builtin, buffer)
+        let entry = builder.here()
+        let loop = builder.block("repeat")
+        let done = builder.block("repeated")
+        builder.branch(loop)
+        builder.start(loop)
+        let index = builder.phi(.i64)
+        let followingName = builder.name()
+        let moreName = builder.name()
+        let at = builder.advance(buffer, by: index, LlvmEmitter.llvmPartType(made.element))
+        if LlvmEmitter.held(made.element) {
+            opaqueWitness(made.element, LlvmEmitter.copyWitness, [at, repeated])
+        } else if made.element != .unit {
+            builder.store(repeated, at)
+            own(true, made.element, repeated)
+        }
+
+        // The copy may have tested its references in blocks of its own: the turn ends in the last.
+        let following = builder.binary(.Add, index, builder.integer(.i64, 1), wraps: .Never, as: followingName)
+        builder.addIncoming(index, builder.integer(.i64, 0), from: entry)
+        builder.addIncoming(index, following, from: builder.here())
+        builder.branch(if: builder.compare(.SignedLess, following, builder.integer(.i64, made.count), as: moreName), loop, done)
+        builder.start(done)
+    }
+
+    /// The elements of an inline array lent to a call that may change them,
+    /// 'f(&xs)', or of a range of it, 'f(&xs[1..<3])': its elements alone.
+    fn lentRun(_ builtin: BuiltinInst, _ type: FixedArrayType, _ array: LlvmValue, ranged: Bool, check: Bool) -> (elements: LlvmValue, count: LlvmValue) {
+        let elements = fixedElements(array, type)
+        let count = fixedCount(array, type)
+        if !ranged {
+            return (elements: elements, count: count)
+        }
+
+        let from = value(builtin.operands[1])
+        let to = value(builtin.operands[2])
+        if check {
+            rangeTraps(from, to, count)
+        }
+
+        let start = builder.advance(elements, by: from, LlvmEmitter.llvmPartType(type.element))
+        return (elements: start, count: builder.binary(.Subtract, to, from, wraps: .NoSigned))
+    }
+
+    /// What was lent given back. Nothing to do, inline, when what comes back
+    /// is still the view of the elements where they are; the runtime else.
+    fn restoreLent(_ lent: (elements: LlvmValue, count: LlvmValue), _ element: SilType, _ back: LlvmValue) {
+        let builder = self.builder
+        let buffer = builder.part(back, [0])
+        let start = builder.part(back, [1])
+        let count = builder.part(back, [2])
+        let isNull = builder.compare(.Equal, buffer, builder.null())
+        let check = builder.block("lent")
+        let store = builder.block("restore")
+        let done = builder.block("restored")
+        let moveOnly = SilGen.isMoveOnly(element)
+        let asLent = moveOnly ? builder.block("given") : done
+        builder.branch(if: isNull, store, check)
+        builder.start(check)
+        let at = builder.advance(elements(buffer), by: start, LlvmEmitter.llvmPartType(element))
+        let same = builder.compare(.Equal, at, lent.elements)
+        let sameCount = builder.compare(.Equal, count, lent.count)
+        builder.branch(if: builder.binary(.And, same, sameCount), asLent, store, facts: [.Weights(1000, 1)])
+        if moveOnly {
+            builder.start(asLent)
+            trapIfKept(buffer, change: true)
+            builder.branch(done)
+        }
+
+        builder.start(store)
+        siteForRuntime()
+        builder.call("sable_inline_restore", .void, [lent.elements, lent.count, elementsMetadata(element), buffer, start, count])
+        builder.branch(done)
+        builder.start(done)
+    }
+
+    /// A range of the elements, checked: where it starts, and its count.
+    fn fixedRange(_ builtin: BuiltinInst, _ type: FixedArrayType, _ array: LlvmValue, _ name: LlvmName, _ countName: LlvmName) -> (elements: LlvmValue, count: LlvmValue) {
+        let from = value(builtin.operands[1])
+        let start = builder.advance(fixedElements(array, type), by: from, LlvmEmitter.llvmPartType(type.element), as: name)
+        return (elements: start, count: builder.binary(.Subtract, value(builtin.operands[2]), from, wraps: .NoSigned, as: countName))
+    }
+
+    /// Those of them that take the array, whose storage is at the address.
+    fn fixedBuiltin(_ builtin: BuiltinInst, _ type: FixedArrayType, _ array: LlvmValue) -> Bool {
+        let builder = self.builder
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
+        let zero = builder.integer(.i64, 0)
         let moveOnly = SilGen.isMoveOnly(type.element)
         match builtin.name {
-            case "array_count" => {
-                names[builtin] = fixedCount(array, type)
-                return true
+            // @noncopy elements are never copied out: lent, whatever is
+            // known of the callee, and checked as they come back.
+            case "fixed_lend_mut", "fixed_lend_mut_copy" where builtin.name == "fixed_lend_mut" || moveOnly => {
+                let lent = lentRun(builtin, type, array, ranged: builtin.operands.count == 3, check: true)
+                define(builtin, makeSlice(builtin.type as! SliceType, lendHeader(lent.elements, lent.count, change: true), zero, lent.count))
             }
 
-            case "array_capacity" => {
-                names[builtin] = "\(type.count)"
-                return true
+            case "fixed_lend_mut_copy" => {
+                let lent = lentRun(builtin, type, array, ranged: builtin.operands.count == 3, check: true)
+                define(builtin, copiedSlice(builtin.type as! SliceType, { lent.elements }, lent.count, type.element))
             }
+
+            case "fixed_restore" => {
+                let ranged = builtin.operands.count == 4
+                restoreLent(lentRun(builtin, type, array, ranged: ranged, check: false), type.element, given(ranged ? 3 : 1))
+            }
+
+            case "array_count"    => define(builtin, fixedCount(array, type))
+            case "array_capacity" => define(builtin, builder.integer(.i64, type.count))
 
             case "array_get", "array_get_borrowed" => {
-                readElement(builtin, fixedElement(array, type, operands[1], !builtin.inBounds), builtin.name == "array_get_borrowed", result)
-                return true
+                define(builtin, readElement(builtin.type, fixedElement(array, type, given(1), !builtin.inBounds), builtin.name == "array_get_borrowed"))
             }
 
-            case "array_set", "array_set_unique" => {
-                assignElement(type.element, fixedElement(array, type, operands[1], !builtin.inBounds), operands[2])
-                return true
-            }
+            case "array_set", "array_set_unique" => assignElement(type.element, fixedElement(array, type, given(1), !builtin.inBounds), given(2))
 
-            case "array_element_addr", "array_element_addr_unique", "array_element_ref" => {
-                names[builtin] = fixedElement(array, type, operands[1], !builtin.inBounds)
-                return true
-            }
+            case "array_element_addr", "array_element_addr_unique", "array_element_ref" => define(builtin, fixedElement(array, type, given(1), !builtin.inBounds))
 
             // In place already: nothing shares an inline array's elements.
-            case "array_make_unique" => return true
+            case "array_make_unique" => { }
 
             // Within its bound, and no further.
             case "array_append" => {
                 let count = fixedCount(array, type)
-                let full = fresh()
-                line("\(full) = icmp sge i64 \(count), \(type.count)")
-                trapIf(full, "inline array is full")
-                let at = fresh()
-                line("\(at) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(count)")
-                storeElement(type.element, operands[1], at)
-                let grown = fresh()
-                line("\(grown) = add nuw nsw i64 \(count), 1")
-                line("store i64 \(grown), ptr \(array), align 8")
-                return true
+                trapIf(builder.compare(.SignedGreaterOrEqual, count, builder.integer(.i64, type.count)), "inline array is full")
+                storeElement(type.element, given(1), fixedPlace(array, type, count))
+                builder.store(builder.binary(.Add, count, builder.integer(.i64, 1), wraps: .Never), array, align: 8)
             }
 
             // A slice's elements after the last, within the bound: those that
             // are only their bits in one memcpy, here; the rest copied, each
             // as an assignment copies it, by the runtime.
             case "array_append_all" => {
-                let source = builtin.operands[1].type as! SliceType
-                let (buffer, start, added) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
+                let source = given(1)
+                let buffer = builder.part(source, [0])
+                let start = builder.part(source, [1])
+                let added = builder.part(source, [2])
                 if !FunctionEmitter.fixedBits(type.element) {
                     siteForRuntime()
-                    line("call void @sable_inline_append_all(ptr \(fixedElements(array, type)), ptr \(array), i64 \(type.count), ptr \(elementsMetadata(type.element)), "
-                        + "ptr \(buffer), i64 \(start), i64 \(added))")
+                    builder.call("sable_inline_append_all", .void,
+                        [fixedElements(array, type), array, builder.integer(.i64, type.count), elementsMetadata(type.element), buffer, start, added])
                     return true
                 }
 
                 let count = fixedRoom(array, type, added)
-                let copy = newLabel("append")
-                let done = newLabel("appended")
-                let nonEmpty = fresh()
-                line("\(nonEmpty) = icmp ne i64 \(added), 0")
-                line("br i1 \(nonEmpty), label %\(copy), label %\(done)")
-                continueAt(copy)
-                let elementsField = fresh()
-                let elements = fresh()
-                let from = fresh()
-                let to = fresh()
-                let bytes = fresh()
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
-                line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(from) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(elements), i64 \(start)")
-                line("\(to) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(count)")
-                line("\(bytes) = mul nuw nsw i64 \(added), \(LlvmEmitter.sizeOf(LlvmEmitter.partType(type.element)))")
-                line("call void @llvm.memcpy.p0.p0.i64(ptr \(to), ptr \(from), i64 \(bytes), i1 false)")
-                line("br label %\(done)")
-                continueAt(done)
-                return true
+                let copy = builder.block("append")
+                let done = builder.block("appended")
+                let part = LlvmEmitter.llvmPartType(type.element)
+                builder.branch(if: builder.compare(.NotEqual, added, zero), copy, done)
+                builder.start(copy)
+                let from = builder.advance(elements(buffer), by: start, part)
+                let toName = builder.name()
+                let bytesName = builder.name()
+                let to = builder.advance(fixedElements(array, type), by: count, part, as: toName)
+                let bytes = builder.binary(.Multiply, added, builder.sizeOf(part), wraps: .Never, as: bytesName)
+                builder.call("llvm.memcpy.p0.p0.i64", .void, [to, from, bytes, builder.boolean(false)])
+                builder.branch(done)
+                builder.start(done)
             }
 
             // So many copies of the value after the last, within the bound:
             // a byte's one memset, here; any other's the runtime's.
             case "array_append_repeating" => {
-                if LlvmEmitter.held(type.element) || LlvmEmitter.type(type.element) != "i8" {
-                    var value = operands[1]
+                let many = given(2)
+                if LlvmEmitter.held(type.element) || LlvmEmitter.llvmType(type.element) != .i8 {
+                    var value = given(1)
                     if !LlvmEmitter.held(type.element) {
-                        value = fresh()
-                        entryAllocas.append("  \(value) = alloca \(LlvmEmitter.type(type.element)), align 16\n")
-                        line("store \(LlvmEmitter.type(type.element)) \(operands[1]), ptr \(value)")
+                        let slot = builder.slot(LlvmEmitter.llvmType(type.element), align: 16)
+                        builder.store(value, slot)
+                        value = slot
                     }
 
                     siteForRuntime()
-                    line("call void @sable_inline_append_repeating(ptr \(fixedElements(array, type)), ptr \(array), i64 \(type.count), ptr \(elementsMetadata(type.element)), "
-                        + "ptr \(value), i64 \(operands[2]))")
+                    builder.call("sable_inline_append_repeating", .void,
+                        [fixedElements(array, type), array, builder.integer(.i64, type.count), elementsMetadata(type.element), value, many])
                     return true
                 }
 
-                let negative = fresh()
-                line("\(negative) = icmp slt i64 \(operands[2]), 0")
-                trapIf(negative, "cannot append a negative number of elements")
-                let count = fixedRoom(array, type, operands[2])
-                let to = fresh()
-                line("\(to) = getelementptr inbounds i8, ptr \(fixedElements(array, type)), i64 \(count)")
-                line("call void @llvm.memset.p0.i64(ptr \(to), i8 \(operands[1]), i64 \(operands[2]), i1 false)")
-                return true
+                trapIf(builder.compare(.SignedLess, many, zero), "cannot append a negative number of elements")
+                let to = fixedPlace(array, type, fixedRoom(array, type, many))
+                builder.call("llvm.memset.p0.i64", .void, [to, given(1), many, builder.boolean(false)])
             }
 
             case "array_remove_last" => {
                 let count = fixedCount(array, type)
-                let empty = fresh()
-                line("\(empty) = icmp sle i64 \(count), 0")
-                trapIf(empty, "removeLast of an empty array")
-                let lowered = fresh()
-                line("\(lowered) = sub nsw i64 \(count), 1")
-                line("store i64 \(lowered), ptr \(array), align 8")
-                let at = fresh()
-                line("\(at) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(lowered)")
-                takeElement(builtin, at, result)
-                return true
+                trapIf(builder.compare(.SignedLessOrEqual, count, zero), "removeLast of an empty array")
+                let lowered = builder.binary(.Subtract, count, builder.integer(.i64, 1), wraps: .NoSigned)
+                builder.store(lowered, array, align: 8)
+                define(builtin, takeElement(builtin.type, fixedPlace(array, type, lowered)))
             }
 
             case "array_clear" => {
                 own(false, type, array)
-                line("store i64 0, ptr \(array), align 8")
-                return true
+                builder.store(zero, array, align: 8)
             }
 
             case "array_truncate" => {
                 siteForRuntime()
-                line("call void @sable_inline_truncate(ptr \(fixedElements(array, type)), ptr \(array), ptr \(elementsMetadata(type.element)), i64 \(operands[1]))")
-                return true
+                builder.call("sable_inline_truncate", .void, [fixedElements(array, type), array, elementsMetadata(type.element), given(1)])
             }
 
             case "array_store_slice" => {
-                let source = builtin.operands[3].type as! SliceType
                 siteForRuntime()
-                line("call void @sable_inline_store_slice(ptr \(fixedElements(array, type)), i64 \(fixedCount(array, type)), ptr \(elementsMetadata(type.element)), "
-                    + "i64 \(operands[1]), i64 \(operands[2]), ptr \(slicePart(operands[3], source, 0)), i64 \(slicePart(operands[3], source, 1)), i64 \(slicePart(operands[3], source, 2)))")
-                return true
+                let elements = fixedElements(array, type)
+                let count = fixedCount(array, type)
+                let metadata = elementsMetadata(type.element)
+                let source = given(3)
+                builder.call("sable_inline_store_slice", .void,
+                    [elements, count, metadata, given(1), given(2), builder.part(source, [0]), builder.part(source, [1]), builder.part(source, [2])])
             }
 
             // Its elements copied out, into a buffer the slice is the whole of.
             case "slice_of", "slice_of_borrowed" where !moveOnly => {
                 let count = fixedCount(array, type)
-                let copied = fresh()
-                line("\(copied) = call ptr @sable_array_from_elements(ptr \(fixedElements(array, type)), i64 \(count), ptr \(elementsMetadata(type.element)))")
-                names[builtin] = makeSlice(builtin.type as! SliceType, copied, "0", count)
-                return true
+                define(builtin, copiedSlice(builtin.type as! SliceType, { self.fixedElements(array, type) }, count, type.element))
             }
 
             case "array_of_slice" => {
-                line("\(result()) = call ptr @sable_array_from_elements(ptr \(fixedElements(array, type)), i64 \(fixedCount(array, type)), ptr \(elementsMetadata(type.element)))")
-                return true
+                let name = builder.name()
+                define(builtin, builder.call("sable_array_from_elements", .pointer, [fixedElements(array, type), fixedCount(array, type), elementsMetadata(type.element)], as: name))
             }
 
             // A range of its elements copied out.
             case "array_slice" where !moveOnly => {
-                rangeTraps(operands[1], operands[2], fixedCount(array, type))
-                let start = fresh()
-                let count = fresh()
-                let copied = fresh()
-                line("\(start) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(operands[1])")
-                line("\(count) = sub nsw i64 \(operands[2]), \(operands[1])")
-                line("\(copied) = call ptr @sable_array_from_elements(ptr \(start), i64 \(count), ptr \(elementsMetadata(type.element)))")
-                names[builtin] = makeSlice(builtin.type as! SliceType, copied, "0", count)
-                return true
+                rangeTraps(given(1), given(2), fixedCount(array, type))
+                let name = builder.name()
+                let countName = builder.name()
+                let copiedName = builder.name()
+                let run = fixedRange(builtin, type, array, name, countName)
+                let copied = builder.call("sable_array_from_elements", .pointer, [run.elements, run.count, elementsMetadata(type.element)], as: copiedName)
+                define(builtin, makeSlice(builtin.type as! SliceType, copied, zero, run.count))
             }
 
             // Lent: a view of the storage itself, for as long as nothing can change it.
             // So is one of @noncopy elements, which 'fixed_lend_end' gives back.
             case "fixed_lend", "slice_of", "slice_of_borrowed" => {
                 let count = fixedCount(array, type)
-                names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(fixedElements(array, type), count), "0", count)
-                return true
+                define(builtin, makeSlice(builtin.type as! SliceType, lendHeader(fixedElements(array, type), count), zero, count))
             }
 
             case "fixed_lend_slice", "array_slice" => {
-                rangeTraps(operands[1], operands[2], fixedCount(array, type))
-                let start = fresh()
-                let count = fresh()
-                line("\(start) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(operands[1])")
-                line("\(count) = sub nsw i64 \(operands[2]), \(operands[1])")
-                names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(start, count), "0", count)
-                return true
+                rangeTraps(given(1), given(2), fixedCount(array, type))
+                let name = builder.name()
+                let countName = builder.name()
+                let run = fixedRange(builtin, type, array, name, countName)
+                define(builtin, makeSlice(builtin.type as! SliceType, lendHeader(run.elements, run.count), zero, run.count))
             }
 
             default => return false
         }
+
+        return true
     }
 }

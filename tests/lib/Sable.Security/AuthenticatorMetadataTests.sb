@@ -184,11 +184,66 @@ fn aBlobIsBelievedOnlyIfSignedByACertificateOfTheRootUnrevoked() {
     assertEqual(check(blob(payload, signerKey, none), trusted, lists), "the BLOB's header has no x5c")
     assertEqual(check(blob(payload, signerKey, [text("AAAA")]), trusted, lists), "a certificate of the BLOB's x5c is not one")
     assertEqual(check(blob("{", signerKey, [x5c(signer)]), trusted, lists), "the BLOB's payload is not JSON")
-    assertEqual(check(blob("{}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no entries")
-    assertEqual(check(blob("{\"entries\":[{\"metadataStatement\":[]}]}", signerKey, [x5c(signer)]), trusted, lists), "the metadata statement is not an object")
+    let later = "\"no\":2,\"nextUpdate\":\"2026-12-20\""
+    assertEqual(check(blob("{\(later)}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no entries")
+    assertEqual(check(blob("{\"nextUpdate\":\"2026-12-20\",\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no serial number")
+    assertEqual(check(blob("{\"no\":\"2\",\"nextUpdate\":\"2026-12-20\",\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB has no serial number")
+    assertEqual(check(blob("{\"no\":2,\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB does not say when the next is due")
+    assertEqual(check(blob("{\"no\":2,\"nextUpdate\":\"soon\",\"entries\":[]}", signerKey, [x5c(signer)]), trusted, lists), "the BLOB does not say when the next is due")
+    assertEqual(check(blob("{\(later),\"entries\":[{\"metadataStatement\":[]}]}", signerKey, [x5c(signer)]), trusted, lists), "the metadata statement is not an object")
     assertEqual(check("a.b", trusted, lists), "the BLOB is not a JWS: a JWS in compact form has three parts, not 2")
-    // None of those added any.
-    assertEqual(metadata.statements.count, 1)
+    // None of those took the place of the first.
+    expect(metadata.statements.count == 1 && metadata.blob?.number == 1)
+}
+
+// A Metadata Service: its root, and what signs its BLOBs.
+struct MetadataService {
+    let root: Issuer = authority("MDS Root")
+    let key: EcdsaPrivateKey<P256> = .generate()
+
+    // The BLOB of the number, of one entry of the status, taken at the time.
+    fn add(_ number: Int, status: String = "FIDO_CERTIFIED", nextUpdate: String = "2026-12-20", to metadata: inout AuthenticatorMetadata, at time: UtcDateTime = start) throws(IdentityError) -> MetadataBlob {
+        let payload = "{\"no\":\(number),\"nextUpdate\":\"\(nextUpdate)\",\"entries\":[\(blobEntry.replacing("FIDO_CERTIFIED", with: status))]}"
+        let text = blob(payload, key, [x5c(issued("MDS Signer", key, by: root))])
+        return try metadata.add(blob: text, roots: TrustStore([root.certificate]), revocationLists: [revocationList(root)], at: time)
+    }
+}
+
+@test
+fn aBlobNoNewerThanTheOneHeldIsRefused() throws {
+    let service = MetadataService()
+    var metadata = AuthenticatorMetadata()
+    assertEqual(try service.add(7, to: &metadata).number, 7)
+    expect(metadata.statement(aaguid: metadataAaguid)!.isTrusted)
+    // A newer one takes its place: what is reported since is what is found.
+    _ = try service.add(9, status: "REVOKED", to: &metadata)
+    expect(metadata.statements.count == 1 && metadata.statement(aaguid: metadataAaguid)!.untrustedStatus == "REVOKED")
+    // The old one served again, or one between, does not bring it back.
+    for number in [7, 8, 9] {
+        expectThrows(IdentityError.MetadataNotNewer(number: number, held: 9)) { _ = try service.add(number, to: &metadata) }
+    }
+
+    expect(metadata.blob?.number == 9 && !metadata.statement(aaguid: metadataAaguid)!.isTrusted)
+    assertEqual(IdentityError.MetadataNotNewer(number: 7, held: 9).description(), "the BLOB of the serial number 7 is not newer than the one held, 9")
+    // A statement added by hand is found ahead of the BLOB's, whenever it was.
+    metadata.add(MetadataStatement(description: "By hand", aaguid: metadataAaguid, attestationTypes: [], attestationRoots: []))
+    assertEqual(metadata.statement(aaguid: metadataAaguid)?.description, "By hand")
+    _ = try service.add(10, to: &metadata)
+    assertEqual(metadata.statements.map { $0.description }, ["By hand", "Blob Key"])
+}
+
+@test
+fn aBlobPastItsNextUpdateIsSaidToBeStale() throws {
+    let service = MetadataService()
+    var metadata = AuthenticatorMetadata()
+    // `start` is of 11 December: that day is not over.
+    let today = try service.add(1, nextUpdate: "\(start.date)", to: &metadata)
+    expect(today == metadata.blob && today.nextUpdate == start.date && !today.isStale(at: start))
+    let tomorrow = UtcDateTime.fromUnix((start.date.daysSinceEpoch + 1) * 86_400)
+    expect(!today.isStale(at: tomorrow.adding(.seconds(-1))) && today.isStale(at: tomorrow))
+    // One stale when it comes is taken, and says so.
+    let old = try service.add(2, nextUpdate: "\(start.date.adding(days: -1))", to: &metadata)
+    expect(old.isStale(at: start) && metadata.blob!.isStale(at: start) && metadata.statement(aaguid: metadataAaguid) != none)
 }
 
 // ---- Attestations held to metadata -----------------------------------------------------

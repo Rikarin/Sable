@@ -156,12 +156,53 @@ public struct MetadataStatement: Sendable {
     }
 }
 
+/// A Metadata Service BLOB that was believed
+/// (`AuthenticatorMetadata.add(blob:roots:revocationLists:at:)`): its
+/// serial number, when the next is due, and its statements.
+///
+/// ```sable
+/// let blob = MetadataBlob(number: 7, nextUpdate: Date.of(year: 2026, month: 12, day: 20)!, statements: [])
+/// assert(!blob.isStale(at: UtcDateTime.of(year: 2026, month: 12, day: 20, hour: 23, minute: 59, second: 59)!))
+/// assert(blob.isStale(at: UtcDateTime.of(year: 2026, month: 12, day: 21, hour: 0, minute: 0, second: 0)!))
+/// ```
+@derive(Equatable, Debug)
+public struct MetadataBlob: Sendable {
+    /// Its serial number (`no`): a later one's is greater.
+    public let number: Int
+
+    /// The day the service publishes the next by, at the latest.
+    public let nextUpdate: Date
+
+    /// What it says of each model of authenticator.
+    public let statements: MetadataStatement[>..]
+
+    public init(number: Int, nextUpdate: Date, statements: MetadataStatement[>..]) {
+        self.number = number
+        self.nextUpdate = nextUpdate
+        self.statements = statements
+    }
+
+    /// Whether the next is out at the time, the day of `nextUpdate` being
+    /// over in UTC: this one may miss what was reported of an authenticator
+    /// since, and another is to be fetched. One that is stale though just
+    /// fetched is an old one, or served by someone who keeps the new ones
+    /// back.
+    public fn isStale(at time: UtcDateTime) -> Bool => time.date > nextUpdate
+}
+
 /// What a relying party knows of the models of authenticator, by their
 /// Metadata Statements: what `RelyingParty.metadata` holds an attestation
 /// to. Statements are added one at a time (as the FIDO conformance tool
 /// hands them out) or by a Metadata Service BLOB, which is believed only
 /// if it is signed by a certificate that chains to one of the roots given,
-/// none of whose certificates the revocation lists given revoke.
+/// none of whose certificates the revocation lists given revoke, and which
+/// is newer than the one held.
+///
+/// It is of one Metadata Service, whose BLOBs each stand for all it has to
+/// say: a newer one takes the older's place. The number of the last is held
+/// here alone: an application that starts again keeps the last BLOB it
+/// fetched, and adds that before any other, or an older one would be
+/// believed.
 ///
 /// ```sable
 /// let aaguid = U8[>..](repeating: 0x11, count: 16)
@@ -171,18 +212,34 @@ public struct MetadataStatement: Sendable {
 /// assert(metadata.statement(aaguid: U8[>..](repeating: 0, count: 16)) == none)
 /// ```
 public struct AuthenticatorMetadata: Sendable {
-    /// The statements, in the order they were added.
-    public var statements: MetadataStatement[>..]
+    // The statements added one at a time.
+    var added: MetadataStatement[>..]
+
+    /// The last Metadata Service BLOB added, if one was: whether it is
+    /// stale says whether to fetch another.
+    public private(set) var blob: MetadataBlob?
+
+    /// The statements: those added one at a time, in their order, and then
+    /// the BLOB's. An AAGUID or key identifier found in an earlier one is
+    /// found there first.
+    public var statements: MetadataStatement[>..] {
+        get {
+            var all = added
+            all.append(contentsOf: blob?.statements ?? [])
+            return all
+        }
+    }
 
     /// Metadata of the statements.
     public init(_ statements: MetadataStatement[>..] = []) {
-        self.statements = statements
+        added = statements
+        blob = none
     }
 
-    /// Adds the statement, after those there are: an AAGUID or key
-    /// identifier found in an earlier one is found there first.
+    /// Adds the statement, after those added before and ahead of the
+    /// BLOB's: what is said here of a model is said in the BLOB's stead.
     public mutating fn add(_ statement: MetadataStatement) {
-        statements.append(statement)
+        added.append(statement)
     }
 
     /// The statement of the AAGUID; none for the AAGUID of zeros, which
@@ -197,28 +254,19 @@ public struct AuthenticatorMetadata: Sendable {
             return none
         }
 
-        for statement in statements {
-            if let own = statement.aaguid {
-                if own == aaguid {
-                    return statement
-                }
-            }
-        }
-
-        return none
+        return first { $0.aaguid.map { $0 == aaguid } ?? false }
     }
 
     /// The statement of a U2F authenticator one of whose attestation
     /// certificates' keys has the identifier, in hexadecimal.
     public fn statement(keyIdentifier: String) -> MetadataStatement? {
         let wanted = keyIdentifier.asciiLowercased()
-        for statement in statements {
-            if statement.attestationCertificateKeyIdentifiers.contains(wanted) {
-                return statement
-            }
-        }
+        return first { $0.attestationCertificateKeyIdentifiers.contains(wanted) }
+    }
 
-        return none
+    // The first of the statements that is so.
+    fn first(where test: (MetadataStatement) -> Bool) -> MetadataStatement? {
+        return added.first(where: test) ?? blob?.statements.first(where: test)
     }
 
     /// A certificate's key identifier, as a statement lists them: the
@@ -243,12 +291,19 @@ public struct AuthenticatorMetadata: Sendable {
         }
     }
 
-    /// Adds the entries of a Metadata Service BLOB (MDS3 §3.1.7): a JWS in
-    /// compact form whose header's x5c is the certificate that signed it
-    /// and those up to one of the roots, none revoked by its issuer's list
-    /// of those given; each certificate of the path but the root must have
-    /// one. The number of entries added; throws `InvalidMetadata`, adding
-    /// none, if the BLOB is not to be believed.
+    /// Takes a Metadata Service BLOB (MDS3 §3.1.7) in place of the one
+    /// held, by the service's processing rules (§3.1.8): a JWS in compact
+    /// form whose header's x5c is the certificate that signed it and those
+    /// up to one of the roots, none revoked by its issuer's list of those
+    /// given; each certificate of the path but the root must have one.
+    /// Gives the BLOB. Throws `InvalidMetadata` if it is not to be
+    /// believed, and `MetadataNotNewer` for one whose serial number is not
+    /// greater than the held one's: that one again, or an older one; what
+    /// is held is then as it was.
+    ///
+    /// One past its `nextUpdate` is taken, as the last there is to be had,
+    /// and said to be stale (`MetadataBlob.isStale(at:)`): the caller
+    /// fetches a newer one, and may refuse attestations till then.
     ///
     /// ```sable
     /// var metadata = AuthenticatorMetadata()
@@ -259,7 +314,7 @@ public struct AuthenticatorMetadata: Sendable {
     /// }
     /// ```
     @discardable
-    public mutating fn add(blob: String, roots: TrustStore, revocationLists: CertificateRevocationList[>..], at time: UtcDateTime) throws(IdentityError) -> Int {
+    public mutating fn add(blob: String, roots: TrustStore, revocationLists: CertificateRevocationList[>..], at time: UtcDateTime) throws(IdentityError) -> MetadataBlob {
         var jws = JsonWebSignature(payload: [])
         do {
             jws = try .parse(compact: blob.trimmed().toString())
@@ -322,6 +377,23 @@ public struct AuthenticatorMetadata: Sendable {
             throw .InvalidMetadata(reason: "the BLOB's payload is not JSON")
         }
 
+        guard let number = field(payload, "no").flatMap({ asInteger($0, as: Int.self) }) else {
+            throw .InvalidMetadata(reason: "the BLOB has no serial number")
+        }
+
+        var nextUpdate = Date.unixEpoch
+        do {
+            nextUpdate = try .parse(field(payload, "nextUpdate").flatMap({ asText($0) }) ?? "")
+        } catch {
+            throw .InvalidMetadata(reason: "the BLOB does not say when the next is due")
+        }
+
+        if let held = self.blob?.number {
+            if number <= held {
+                throw .MetadataNotNewer(number: number, held: held)
+            }
+        }
+
         guard let entries = field(payload, "entries") else {
             throw .InvalidMetadata(reason: "the BLOB has no entries")
         }
@@ -331,8 +403,9 @@ public struct AuthenticatorMetadata: Sendable {
             read.append(try MetadataStatement.read(entry))
         }
 
-        statements.append(contentsOf: read)
-        return read.count
+        let taken = MetadataBlob(number: number, nextUpdate: nextUpdate, statements: read)
+        self.blob = taken
+        return taken
     }
 }
 

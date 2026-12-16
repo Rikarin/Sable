@@ -236,7 +236,7 @@ gives out an element the array keeps, or moves them about by copying (`first`,
 `filter`, `sorted`, `swapAt`, `toArray`, ...), is an error where it is used
 (S3058); `removeLast()` takes an element out.
 
-A slice of them, `files[0..<2]`, may be kept, read and copied: it
+A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
 shares the array's buffer, and the elements end once, with whichever of the two
 goes last. What would write them has no elements of its own to write, as
 copy on write would give it (§2.5). So a slice that is kept, in a variable or

@@ -1264,7 +1264,7 @@ extension SilGen {
     public static fn slotName(_ method: FunctionSymbol) -> String {
         var name = method.name
         for parameter in method.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name + SilGen.labelsKey(method)
@@ -1584,7 +1584,7 @@ extension SilGen {
 
         if let function = symbol as? FunctionSymbol, siblings.count > 1 {
             for parameter in function.parameters {
-                name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+                name += "$" + SilGen.signatureName(parameter.type)
             }
         }
 
@@ -1683,7 +1683,7 @@ extension SilGen {
         }
 
         for parameter in symbol.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name
@@ -1692,7 +1692,7 @@ extension SilGen {
     static fn subscriptName(_ indexer: FunctionSymbol) -> String {
         var name = "subscript"
         for parameter in indexer.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name
@@ -1718,9 +1718,16 @@ extension SilGen {
         return SilGen.slotName(callee)
     }
 
-    /// The text with every UTF-16 unit that is not a letter, a digit, '_' or
-    /// '.' made '$', as the C#'s chars: a scalar past U+FFFF is two units,
-    /// each a surrogate, and so two '$'.
+    /// The text of a type, or another, as a name can have it: every UTF-16
+    /// unit that is not a letter, a digit, '_' or '.' is '$' (a scalar past
+    /// U+FFFF is two units, each a surrogate, and so two '$').
+    ///
+    /// But a reference's mark is '_', and a slice's '.': '$' for them too
+    /// made one name of '[*[Int]]' and '[[*Int]]', or '[[Int]:]' and
+    /// '[[Int:]]', and the instance of 'print' for one was called for the
+    /// other (#1073). Each mark is its own whatever is next to it, as the
+    /// specialiser puts a type's name where another's has a type parameter
+    /// (replaceOpaqueInName).
     public static fn sanitise(_ text: String) -> String {
         let builder = TextBuilder()
         for c in text {
@@ -1729,11 +1736,39 @@ extension SilGen {
             } else if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' || c == '.' {
                 builder.append(c)
             } else {
-                builder.append('$')
+                builder.append(c == '*' || c == '&' ? '_' : c == ':' ? '.' : '$')
             }
         }
 
         return builder.build()
+    }
+
+    /// A type as source writes it, as a name can have it. There a mark's
+    /// place tells one type from another, 'Int?[]' from 'Int[]?' and
+    /// 'Box<Int>[]' from 'Box<Int[]>', so a mark next to another type's is
+    /// '.', not '$', and so is a parenthesis that opens a function's result.
+    static fn signatureName(_ type: TypeSymbol) -> String {
+        let text = type.toPlainString()
+        if !text.contains(where: { $0 == '?' || $0 == '[' || $0 == '(' }) {
+            return SilGen.sanitise(text)
+        }
+
+        let chars = text.toArray()
+        let marked = TextBuilder()
+        for (i, c) in chars.enumerated() {
+            let before = i > 0 ? chars[i - 1] : ' '
+            let after = i + 1 < chars.count ? chars[i + 1] : ' '
+            let apart = match c {
+                case '?' => "]>?&)".contains(before) || "[?>&".contains(after)
+                case '[' => before == '>' || before == ')'
+                case '(' => i > 1 && before == ' ' && chars[i - 2] == '>' && after != ')'
+                default  => false
+            }
+
+            marked.append(apart ? '.' : c)
+        }
+
+        return SilGen.sanitise(marked.build())
     }
 
     /// True for a method that takes 'self', as opposed to a static one or an

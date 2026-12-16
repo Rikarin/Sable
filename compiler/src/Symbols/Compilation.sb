@@ -85,6 +85,9 @@ public final class Compilation {
     /// (Compilation.Interface.cs's _interface).
     var interfaceLibrary: InterfaceLibrary? = none
 
+    /// The files with a 'public import', once asked for.
+    var handingFiles: SourceFile[>..]? = none
+
     /// The program extends a type of the library's: its symbols are then
     /// declared from source.
     var extendsInterface: Bool = false
@@ -335,8 +338,31 @@ public final class Compilation {
         sink(phase, Runtime.monotonicNanoseconds() - from.wall, Runtime.measurement(0) - from.processor)
     }
 
+    /// The modules a 'public import' of which hands a module on, directly or
+    /// through one that hands on another. Read off the files' headers, before
+    /// anything is declared.
+    fn givers(of name: String) -> Set<String> {
+        if handingFiles == none {
+            handingFiles = syntaxTrees.filter { !$0.header.handsOn.isEmpty }
+        }
+
+        var found = Set<String>()
+        var pending: String[>..] = handingFiles!.isEmpty ? [] : [name]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            for file in handingFiles! {
+                if file.header.handsOn.contains(next), let giver = file.moduleName, giver != name && found.insert(giver) {
+                    pending.append(giver)
+                }
+            }
+        }
+
+        return found
+    }
+
     fn addModule(_ added: ModuleSymbol) {
         moduleTable[added.name] = added
+        added.handedOnBy = givers(of: added.name)
         moduleOrder.append(added)
     }
 
@@ -693,6 +719,7 @@ public final class Compilation {
 
     fn resolveImports(_ unit: CompilationUnitSyntax, _ scope: FileScope, _ importer: String?) {
         let core = LibraryTiers.tierOf(importer) == .Core
+        var through: (giver: ModuleSymbol, wholly: Bool)[>..] = []
         for importing in unit.imports {
             let name = Compilation.nameOf(importing.name)
             guard let moduleSymbol = getModule(name) else {
@@ -701,6 +728,7 @@ public final class Compilation {
             }
 
             scope.importedModules.append(moduleSymbol)
+            through.append((giver: moduleSymbol, wholly: importing.items == none && importing.aliasName == none))
 
             // The standard library's tiers (lib/package.sb): a core module
             // is what a program has without the extensions, so it never
@@ -717,10 +745,11 @@ public final class Compilation {
                 for item in items.items {
                     if item.nameToken.kind == SableKind.StarToken.raw {
                         scope.imports.append(moduleSymbol)
+                        through[through.count - 1].wholly = true
                         continue
                     }
 
-                    let found = moduleSymbol.members(named: item.nameToken.text)
+                    let found = membersGiven(by: moduleSymbol, named: item.nameToken.text)
                     if found.isEmpty {
                         reportDeclaration(.ERR_NameNotFound, item.nameToken.span, "'\(moduleSymbol.name)' has no member named '\(item.nameToken.text)'")
                         continue
@@ -739,6 +768,95 @@ public final class Compilation {
                 scope.imports.append(moduleSymbol)
             }
         }
+
+        // After all the file says itself, which comes first.
+        var handed = Set<String>()
+        for (giver, wholly) in through {
+            handOn(giver, scope, wholly, &handed)
+        }
+    }
+
+    /// What a file that imports a module has from the module's 'public
+    /// import's: each as if it stood in the file itself (spec/SYNTAX.md §1),
+    /// and so the members of extensions. An import of names out of the
+    /// module, or under an alias, brings no other name into scope, and so
+    /// nor does what is handed on: not 'wholly'.
+    fn handOn(_ giver: ModuleSymbol, _ scope: FileScope, _ wholly: Bool, _ handed: inout Set<String>) {
+        if handed.contains(giver.name) || !wholly && handed.contains("(" + giver.name) {
+            return
+        }
+
+        handed.insert(wholly ? giver.name : "(" + giver.name)
+        for file in handingFiles ?? [] {
+            guard file.moduleName == giver.name, let unit = CompilationUnitSyntax.cast(file.root) else {
+                continue
+            }
+
+            for importing in unit.imports {
+                guard importing.publicKeyword != none, let given = getModule(Compilation.nameOf(importing.name)) else {
+                    continue
+                }
+
+                let isOwn = given === scope.moduleSymbol
+                if !isOwn && !scope.importedModules.contains(where: { $0 === given }) {
+                    scope.importedModules.append(given)
+                }
+
+                var whole = wholly && importing.items == none && importing.aliasName == none
+                if wholly, let items = importing.items {
+                    for item in items.items {
+                        if item.nameToken.kind == SableKind.StarToken.raw {
+                            whole = true
+                            continue
+                        }
+
+                        let written = item.aliasName?.text ?? item.nameToken.text
+                        if scope.importedNames[written] == none, let found = membersGiven(by: given, named: item.nameToken.text).first {
+                            scope.importedNames[written] = found
+                        }
+                    }
+                } else if wholly, let aliased = importing.aliasName, scope.importAliases[aliased.text] == none {
+                    scope.importAliases[aliased.text] = given
+                }
+
+                if whole && !isOwn && !scope.imports.contains(where: { $0 === given }) {
+                    scope.imports.append(given)
+                }
+
+                handOn(given, scope, whole, &handed)
+            }
+        }
+    }
+
+    /// What 'import A.{ X }' finds in A: its own, and otherwise what A hands
+    /// on to one that imports the whole of it.
+    fn membersGiven(by giver: ModuleSymbol, named name: String) -> Symbol[>..] {
+        let own = giver.members(named: name)
+        if !own.isEmpty || !(handingFiles ?? []).contains(where: { $0.moduleName == giver.name }) {
+            return own
+        }
+
+        let scope = scopeGiven(by: giver)
+        if let named = scope.importedNames[name] {
+            return [named]
+        }
+
+        for given in scope.imports {
+            let found = given.members(named: name).filter { $0.declaredAccessibility == .Public }
+            if !found.isEmpty {
+                return found
+            }
+        }
+
+        return []
+    }
+
+    /// What a file has from a module it imports, beyond the module itself.
+    fn scopeGiven(by giver: ModuleSymbol) -> FileScope {
+        let scope = FileScope(syntaxTrees[0], giver)
+        var handed = Set<String>()
+        handOn(giver, scope, true, &handed)
+        return scope
     }
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
@@ -2564,7 +2682,7 @@ public final class Compilation {
             return false
         }
 
-        return ext.isAtHome || before.file!.header.imports.contains(home.name)
+        return ext.isAtHome || home.isImported(by: before.file!)
     }
 
     /// A property of a protocol's extension with the name of one of the

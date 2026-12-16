@@ -59,15 +59,33 @@ dependencies within a module are fine.
 Re-export:
 
 ```sable
+module App.Geometry
+
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
+
+A file that imports App.Geometry sees what App.Geometry imports publicly as if
+that import stood in the file too, after its own: the declarations, and what the
+module's extensions give (§11). It carries on: what Sable.Math.Vectors imports
+publicly the file sees as well, and modules that hand each other on end. One
+`public import` in one file of the module is enough for everyone who imports the
+module, and gives the module's own other files nothing.
+
+It is handed on as it is written: `public import A.{ X }` hands on X, and
+`public import A as B` the alias. An import of the module under an alias, or of
+names out of it, is handed the members of extensions alone, as bringing no other
+name into scope is what it is for; `import App.Geometry.{ Vec3 }` finds what the
+module hands on, though, beside what it declares. The qualified name stays the
+declaring module's. Importing what is handed on already is no error, and a
+`public import` is never an unused one.
 
 What a module does not declare `public` (or `package`, within the workspace) has
 no name outside it. An import cannot name it (S3040), and as Sable.Core is
 imported by nobody, a name it keeps to itself is not there at all (S2002).
 
 What a file sees is what it imports itself: an import in another file of its
-module brings nothing to it, nor does one in a module it imports. That holds
+module brings nothing to it, nor does one in a module it imports, unless that is
+a `public import`. That holds
 for what a module's extensions give the types of others as well (§11).
 Sable.Core is in scope in every file without an import.
 
@@ -1037,7 +1055,7 @@ A member an extension gives a type is seen in a file where the extension is in
   that module**, by any form of `import`.
 
 An import in another file of the module does not count, nor one of a module
-that imports it in turn. An `internal` member is never seen outside its
+that imports it in turn, unless by a `public import` (§1). An `internal` member is never seen outside its
 module. This is Swift's `MemberImportVisibility` (SE-0444), and holds for
 methods, properties, subscripts, operators, initialisers, static members and
 nested types alike, and for the members a protocol gives a type that only an

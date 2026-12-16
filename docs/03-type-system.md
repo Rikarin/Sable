@@ -71,7 +71,8 @@ Nor does what a conformance *means* depend on the program it is compiled
 into. The members that meet its requirements, and the protocol's defaults where
 none does, are chosen once, from what the file that declares the conformance
 sees: the type's own members, its module's, and those of extensions whose
-module that file imports (spec/SYNTAX.md §11). With
+module that file imports, itself or through a `public import` (spec/SYNTAX.md
+§1, §11). With
 
 ```sable
 // module App.A

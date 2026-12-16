@@ -2224,7 +2224,8 @@ its own), and on what those depend on; the unit holding the entry point
 depends on every unit, since it sets up every global, and every unit on the
 standard library, which depends on none. A unit's key covers the interfaces
 of its dependencies, so a changed interface compiles again exactly the
-units that depend on it. What makes that sound is that a unit's lowering
+units that depend on it, and the `public import`s that reach its files, which
+change what they see and no interface. What makes that sound is that a unit's lowering
 reads no fact of the units that depend on it: separately compiled, an
 `open` class's methods are dispatched through its vtable whatever
 subclasses the unit sees (any module may add one), while a class that is

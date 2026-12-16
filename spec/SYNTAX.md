@@ -766,9 +766,11 @@ public open class Document: Serializable, Equatable {
   `super.init` has that `init()` called for it.
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
-- `override` is mandatory when overriding, and a call through a base class
-  runs the override. A class in another module overrides only what is `open`
-  or `abstract`. What cannot be dispatched is not overridden: a method with
+- `override` is mandatory when overriding, of a method, a property and a
+  subscript alike (S3042), and a call through a base class runs the override.
+  A class in another module overrides only what is `open` (S3044). A property
+  has the name of a base's that the class sees only to override it: one of the
+  two that is stored needs another name. What cannot be dispatched is not overridden: a method with
   type parameters of its own (S3043), a stored property, which overrides
   nothing either (S3116; a computed, observed or `lazy` one does both), and a
   member of an extension that has no part in the class's vtable (S3116, §11).
@@ -1066,10 +1068,10 @@ one of the class's by `self.init(…)` (S3141), is not inherited, and no other
 too (below). A protocol's may not: a static function does what one would.
 
 An extension of a class **in the class's own module, without a `where`
-clause**, is as the class's body: its methods, computed properties and
-subscripts may `override` a base class's, and may be overridden in a subclass,
-`open` ones and `abstract` ones in another module too. The class's vtable is
-made of its module, every file of it.
+clause** or type arguments (below), is as the class's body: its methods,
+computed properties and subscripts may `override` a base class's, and may be
+overridden in a subclass, `open` ones in another module too. The class's
+vtable is made of its module, every file of it.
 
 ```sable
 class Square: Shape { }
@@ -1079,7 +1081,7 @@ extension Square {
 }
 ```
 
-Any other extension of a class, in another module or with a `where` clause,
+Any other extension of a class, in another module or of some of its instances,
 has no part in the vtable, which is made without it, for every instance of the
 class. Its members are called directly, so they may not be marked `override`,
 `open` or `abstract`, and a subclass that sees one cannot replace it by a

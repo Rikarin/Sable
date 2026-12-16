@@ -483,8 +483,13 @@ public struct ConformanceChecker {
                 continue
             }
 
-            if let property = member as? FieldSymbol, property.isOverride {
-                ConformanceChecker.checkPropertyOverride(type, property, diagnostics)
+            if let property = member as? FieldSymbol {
+                if property.isOverride {
+                    ConformanceChecker.checkPropertyOverride(type, property, diagnostics)
+                } else {
+                    ConformanceChecker.checkPropertyReplaces(type, property, takesSlot, diagnostics)
+                }
+
                 continue
             }
 
@@ -607,12 +612,12 @@ public struct ConformanceChecker {
 
     /// Whether a base class's member is seen where one of this class of its
     /// name is written: one that is not takes no name there.
-    static fn sees(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ given: FunctionSymbol) -> Bool {
-        guard let home = Visibility.moduleOf(given), home !== Visibility.moduleOf(function) else {
+    static fn sees(_ type: NamedTypeSymbol, _ member: Symbol, _ given: Symbol) -> Bool {
+        guard let home = Visibility.moduleOf(given), home !== Visibility.moduleOf(member) else {
             return true
         }
 
-        let file = (function.containingSymbol as? ExtensionSymbol)?.file ?? type.file
+        let file = (member.containingSymbol as? ExtensionSymbol)?.file ?? type.file
         return Visibility.sees(file, given, given.declaredAccessibility, of: home)
     }
 
@@ -623,7 +628,11 @@ public struct ConformanceChecker {
         let base = ConformanceChecker.ownerName(given)
         let name = (member as? FunctionSymbol).map { ConformanceChecker.memberName($0) } ?? member.name
         let (extended, whose) = ConformanceChecker.mayTakeSlot(member) ? (given, base) : (member, type.name)
-        let placed = (extended.containingSymbol as? ExtensionSymbol)?.isAtHome == true ? "with a 'where' clause" : "in another module than the class"
+        var placed = "in another module than the class"
+        if let ext = extended.containingSymbol as? ExtensionSymbol, ext.isAtHome {
+            placed = ext.saysArguments ? "with type arguments" : "with a 'where' clause"
+        }
+
         ConformanceChecker.report(
             diagnostics,
             .ERR_NotDispatched,
@@ -755,6 +764,49 @@ public struct ConformanceChecker {
         }
     }
 
+    /// 'var p', not marked 'override', where a base class has a property 'p'
+    /// (#1065): it needs the mark, or, where one of the two is stored and so
+    /// takes part in no override, another name. A base's that this class does
+    /// not see takes no name here, unless both are computed, when they would
+    /// have one slot of the vtable, as two methods do.
+    static fn checkPropertyReplaces(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ takesSlot: Bool, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        // The storage of a property is the compiler's, named for it.
+        if property.backedProperty != none {
+            return
+        }
+
+        let seesIt = { (given: FieldSymbol) in
+            given.declaredAccessibility != .Private && ConformanceChecker.sees(type, property, given)
+        }
+
+        let slotted = ConformanceChecker.findOverriddenProperty(type, property.name)?.property
+        if takesSlot, let replaced = slotted, replaced.isStatic == property.isStatic {
+            let dispatched = replaced.isComputed && property.isComputed
+            if !seesIt(replaced) && (!dispatched || property.isStatic) {
+                return
+            }
+
+            let base = "\(ConformanceChecker.ownerName(replaced)).\(replaced.name)"
+            let message = dispatched || property.isStatic
+                ? "'\(type.name).\(property.name)' replaces a member of '\(ConformanceChecker.ownerName(replaced))', so it needs 'override'"
+                : "'\(type.name).\(property.name)' replaces '\(base)', but \(replaced.isComputed ? "it is stored itself" : "that one is stored"), "
+                + "and only a computed property overrides another; give it another name"
+            ConformanceChecker.report(diagnostics, .ERR_MissingOverride, property, message, replaced.declaredHere("the member it replaces"))
+            return
+        }
+
+        if property.isStatic {
+            return
+        }
+
+        // One of the two is an extension's that has no part in the vtable.
+        let given = takesSlot ? ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property : slotted
+            ?? ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property
+        if let hidden = given, !hidden.isStatic, seesIt(hidden) {
+            ConformanceChecker.reportUndispatched(type, property, hidden, diagnostics)
+        }
+    }
+
     /// 'override var p': there must be a base property 'p' to replace, of
     /// the same type, writable if the base's is, and not 'final'.
     static fn checkPropertyOverride(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
@@ -780,6 +832,16 @@ public struct ConformanceChecker {
                 .ERR_NotOpen,
                 property,
                 "'\(ConformanceChecker.ownerName(overridden)).\(overridden.name)' is 'final', so it cannot be overridden"
+            )
+            return
+        }
+
+        if !overridden.isOpen && overridden.containingModule !== type.containingModule {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotOpen,
+                property,
+                "'\(ConformanceChecker.ownerName(overridden)).\(overridden.name)' is not 'open', so it cannot be overridden outside the module that declares it"
             )
             return
         }

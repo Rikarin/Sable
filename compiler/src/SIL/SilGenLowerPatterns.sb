@@ -102,6 +102,23 @@ extension FunctionLowering {
         if let binding = predicate as? BoundConditionBinding, let bindingPattern = binding.pattern {
             if let value = expression(binding.source) {
                 let decision = decide(binding.syntax.span.start, "case", "matched", "not matched")
+                // What cannot be copied is the binding's itself, or what it
+                // holds is, as in a 'match' (#972).
+                if takesWhole(bindingPattern, value) {
+                    pattern(bindingPattern, value, land(whenTrue, decision, 0), land(whenFalse, decision, 1))
+                    return
+                }
+
+                if SilGen.isMoveOnly(value.type), let taken = takenPayload(bindingPattern, value) {
+                    takePayload(taken, value, land(whenTrue, decision, 0), destroying(value, land(whenFalse, decision, 1)))
+                    return
+                }
+
+                if takesInPieces(bindingPattern, value) {
+                    takeInPieces(bindingPattern, hold(value), land(whenTrue, decision, 0), destroying(value, land(whenFalse, decision, 1)))
+                    return
+                }
+
                 _ = hold(value)
                 pattern(bindingPattern, value, destroying(value, land(whenTrue, decision, 0)), destroying(value, land(whenFalse, decision, 1)))
                 _ = unhold(value)
@@ -129,6 +146,15 @@ extension FunctionLowering {
         }
 
         if let binding = node as? BoundBindingPattern {
+            if patternBinding != .Binds {
+                if patternBinding == .Lends {
+                    chainedLent[binding.local] = value
+                }
+
+                branch(matched)
+                return
+            }
+
             if slotFor(binding.local, binding.syntax) != none {
                 // A function a generic union keeps in its own convention, as the one it has here: an optional one too.
                 var functionLike = value.type is ThickFunctionType
@@ -165,7 +191,10 @@ extension FunctionLowering {
         // then compared with what the name names (#890).
         if let compared = node as? BoundExpressionPattern {
             let held = function.addBlock()
+            let outer = patternBinding
+            patternBinding = .Binds
             pattern(compared.subject, value, held, failed)
+            patternBinding = outer
             current = held
             condition(compared.test, matched, failed)
             return
@@ -321,6 +350,13 @@ extension FunctionLowering {
         }
 
         if let test = node as? BoundTypeTestPattern {
+            // 'let e as Base' on a union a case of which may hold one though
+            // it is another type's: each such case asked (#949, #968).
+            if let unionType = StructuralUnionTypeSymbol.of(sub(test.inputType)), generator.isUnion(value.type), asksCases(unionType, test.testedType) {
+                unionPattern(test, value, matched, failed)
+                return
+            }
+
             // 'let e as IoError' on a union: the case that carries it.
             if generator.isUnion(value.type), let tested = lowerType(test.testedType) {
                 let index = (value.type as! EnumType).cases.firstIndex(where: { c in
@@ -337,12 +373,31 @@ extension FunctionLowering {
                     jump(SwitchEnumInst(value, [(caseIndex: index, target: target)], failed))
                     current = target
                     if let local = test.local {
-                        bindLocal(local, payload, test.syntax)
+                        if patternBinding == .Binds {
+                            bindLocal(local, payload, test.syntax)
+                        } else if patternBinding == .Lends {
+                            chainedLent[local] = payload
+                        }
                     }
 
                     branch(matched)
                     return
                 }
+            }
+
+            // 'let i as Int' on a 'T' this instance makes a union that holds
+            // no Int: never.
+            if test.inputType is TypeParameterSymbol, let unionType = StructuralUnionTypeSymbol.of(sub(test.inputType)), generator.isUnion(value.type),
+                !unionHolds(unionType, test.testedType) {
+                branch(failed)
+                return
+            }
+
+            // A union asked of a value that is none: whether it is one of
+            // its types (#983).
+            if asksUnion(test.inputType, test.testedType) {
+                unionPattern(test, value, matched, failed)
+                return
             }
 
             // ... and one only its metadata knows: asked of the box, and copied out of it.
@@ -351,6 +406,7 @@ extension FunctionLowering {
                 let held = lowerType(test.testedType), let heldMetadata = metadataOf(sub(test.testedType)) {
                 let slot = newSlot(held)
                 var box = value
+                generator.castsOpaquely(value.type)
                 if !(value.type is ClassType) {
                     box = emit(StructExtractInst(value, 0))
                 }
@@ -377,24 +433,52 @@ extension FunctionLowering {
                 return
             }
 
-            // ... and on 'any Error': the object, if it boxes one.
-            if value.type == generator.anyErrorType(), let tested = lowerType(test.testedType) {
-                let box = generator.errorBox(tested)
-                let isA = emit(BuiltinInst("class_is:\(box.name)", .bool, [value]))
+            // 'let o as AnyObject' on an existential or 'any Error': what its
+            // box holds, if that is an object (#941).
+            if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) && (value.type == generator.anyErrorType() || generator.isExistentialLayout(value.type)) {
+                let box = boxHolding(value)
+                let metadata = emit(BuiltinInst("box_dynamic_type", .metadata, [box]))
                 let target = function.addBlock()
-                jump(CondBranchInst(isA, target, [], failed, []))
+                jump(CondBranchInst(isObjectType(metadata), target, [], failed, []))
                 current = target
                 if let local = test.local {
-                    let object = emit(UncheckedRefCastInst(value, box))
-                    bindLocal(local, emit(LoadInst(emit(RefElementAddrInst(object, 0)))), test.syntax)
+                    let held = emit(BuiltinInst("box_held", SilGen.heldValue, [box]))
+                    bindLocal(local, emit(BuiltinInst("opaque_copy_as", .object, [held])), test.syntax)
                 }
 
                 branch(matched)
                 return
             }
 
-            // ... and on an object: itself, if it is of the class or a subclass.
-            if let fromClass = value.type as? ClassType, let toClass = lowerType(test.testedType) as? ClassType, toClass.isSubclassOf(fromClass) {
+            // 'let e as any Error' on one, in an instance of generic code
+            // that makes a T an 'any Error': itself.
+            if value.type == generator.anyErrorType() && isAnyError(castTarget(test.testedType)) {
+                if let local = test.local {
+                    bindLocal(local, emit(CopyValueInst(value)), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on 'any Error': the object, if it boxes one; as an
+            // existential, below.
+            if value.type == generator.anyErrorType(), !isExistential(castTarget(test.testedType)), let tested = lowerType(test.testedType) {
+                let isA = errorIs(value, tested)
+                let target = function.addBlock()
+                jump(CondBranchInst(isA, target, [], failed, []))
+                current = target
+                if let local = test.local {
+                    bindLocal(local, generator.errorValue(target, value, tested), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on an object: itself, if it is of the class or a
+            // subclass — of any class, on an 'AnyObject' (#938).
+            if SilType.isObjectReference(value.type), !isAnyError(castTarget(test.testedType)), let toClass = lowerType(test.testedType) as? ClassType, value.type == .object || toClass.isSubclassOf(value.type as! ClassType) {
                 let target = function.addBlock()
                 jump(CondBranchInst(emit(BuiltinInst("class_is:\(toClass.name)", .bool, [value])), target, [], failed, []))
                 current = target
@@ -406,22 +490,47 @@ extension FunctionLowering {
                 return
             }
 
-            // ... and on 'any P': the value, if the existential's box holds one.
-            if generator.isExistentialLayout(value.type) {
-                let target = castTarget(test.testedType)
-                guard let found = generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
+            // ... a class it derives from: itself, always; and a class on
+            // another line: never (#949).
+            if let known = value.type as? ClassType, value.type != generator.anyErrorType(), let toClass = lowerType(test.testedType) as? ClassType, toClass != generator.anyErrorType() {
+                guard known.isSubclassOf(toClass) else {
+                    branch(failed)
+                    return
+                }
+
+                if let local = test.local {
+                    bindLocal(local, emit(CopyValueInst(emit(UpcastInst(value, toClass)))), test.syntax)
+                }
+
+                branch(matched)
+                return
+            }
+
+            // ... and on 'any P': the value, if the existential's box holds
+            // one, or the object of an 'any Error' does (#948); and 'let n as
+            // any Named' on an object, put in a box for it, unless its type
+            // says it conforms (#941).
+            let target = castTarget(test.testedType)
+            let input = sub(test.inputType)
+            let boxed = ClassBound.isClass(input) && !(input is TypeParameterSymbol) && SilType.isObjectReference(value.type) && (isExistential(target) || isAnyError(target))
+                && !isSettledHere(input, target)
+            let isError = value.type == generator.anyErrorType()
+            if boxed || isError || generator.isExistentialLayout(value.type) {
+                guard let found = isError ? generator.errorExistentialCast(target, test.syntax) : generator.existentialCast(target, test.syntax), let result = found.type.result as? EnumType else {
                     fail(node.syntax, "the pattern '\(FunctionLowering.describe(node.syntax))'")
                     return
                 }
 
-                let cast = emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [emit(StructExtractInst(value, 0))]))
+                let cast = boxed
+                    ? castObject(emit(CopyValueInst(value)), found, test.syntax)
+                    : emit(ApplyInst(emit(FunctionRefInst(found.name, found.type)), result, [boxAsked(value)]))
                 let someIndex = result.caseIndex("Some")
                 let bound = function.addBlock()
                 let payload = FunctionLowering.payload(bound, result.cases[someIndex].payload)
                 jump(SwitchEnumInst(cast, [(caseIndex: someIndex, target: bound)], destroying(cast, failed)))
                 current = bound
                 if let local = test.local {
-                    bindLocal(local, emit(CopyValueInst(payload)), test.syntax)
+                    bindLocal(local, owned(payload), test.syntax)
                 }
 
                 destroy(cast)
@@ -473,6 +582,24 @@ extension FunctionLowering {
                     return
                 }
 
+                // 'let o as AnyObject': an object is one, as itself; nothing
+                // else is (#938).
+                if ClassBound.isAnyObjectProtocol(castTarget(test.testedType)) && !isAnyError(test.inputType) {
+                    guard ClassBound.isClass(known), SilType.isObjectReference(value.type) else {
+                        branch(failed)
+                        return
+                    }
+
+                    if let local = test.local {
+                        generator.describableObject(value.type, test.syntax)
+                        let object = value.type == .object ? value : emit(UpcastInst(value, .object))
+                        bindLocal(local, emit(CopyValueInst(object)), test.syntax)
+                    }
+
+                    branch(matched)
+                    return
+                }
+
                 if isSettledHere(known, castTarget(test.testedType)) {
                     knownTypeTest(test, known, value, matched, failed)
                     return
@@ -500,6 +627,12 @@ extension FunctionLowering {
             return false
         }
 
+        // An object's 'any Error' is made for its own class, which may be
+        // one derived from this.
+        if existential.equals(core.anyError), known.typeKind == .Class, generator.isInherited(known.originalDefinition) {
+            return false
+        }
+
         return existential.metatypeOf == none && Conversions.satisfies(known, existential.constraint)
     }
 
@@ -516,6 +649,15 @@ extension FunctionLowering {
             }
 
             guard let local = test.local else {
+                branch(matched)
+                return
+            }
+
+            if isAnyError(asked) {
+                if let error = convert(value.type.isTrivial ? value : emit(CopyValueInst(value)), generator.anyErrorType(), test.syntax) {
+                    bindLocal(local, error, test.syntax)
+                }
+
                 branch(matched)
                 return
             }

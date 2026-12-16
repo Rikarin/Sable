@@ -62,6 +62,11 @@ Re-export:
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+What a file sees is what it imports itself: an import in another file of its
+module brings nothing to it, nor does one in a module it imports. That holds
+for what a module's extensions give the types of others as well (§11).
+Sable.Core is in scope in every file without an import.
+
 A program's entry file may hold statements at its top level, among its
 declarations: they are, in order, the program's `main`, and the file may
 leave out its module declaration, which is then `module Main` (docs/01 §1.7).
@@ -90,7 +95,7 @@ Inheritance/override control, Swift-style:
 
 ```sable
 public open class Widget { }        // may be subclassed outside the module
-public sealed class Button: Widget { }   // may not be subclassed further
+public final class Button: Widget { }    // may not be subclassed further
 public abstract class Shape { }     // cannot be instantiated
 ```
 
@@ -117,9 +122,9 @@ const Pi: F64 = 3.14159265358979  // compile-time constant, inlined
 ```
 
 A name a binding, a declaration, a parameter, a pattern or a label writes is
-an identifier or a soft keyword: `let open = 1`, `var get: Int`, `case let
+an identifier or a soft keyword: `let open = 1`, `var lazy: Int`, `case let
 any`. A soft keyword is a keyword only where it means something (`open class`,
-`any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
+`lazy var`, `any P`, `get { }`); the list and the rule are spec/lexical.md §5. A reserved
 keyword is not a name, except after `.` and as a function's name or a
 parameter's label.
 
@@ -313,7 +318,7 @@ resize(width: 800, height: 600)    // both legal
 ```sable
 fn connect(host: String, port: Int = 443, timeout: Duration = .seconds(30)) { }
 fn sum(of values: Int...) -> Int { }
-fn tryParse(_ s: String, out value: Int) -> Bool { }   // 'out' = must assign
+fn tryParse(_ s: String, value: out Int) -> Bool { }   // 'out' = must assign
 fn scale(v: inout Vec3, by f: F32) { v.x *= f; v.y *= f; v.z *= f }
 ```
 
@@ -326,13 +331,15 @@ memberwise initialiser.
 
 ### Ownership modifiers
 
-An ownership modifier may be written before the parameter name or after the
-colon. The second form is preferred once a parameter has an external label,
-because `fn read(into buf: inout U8[])` reads better than
-`fn read(inout into buf: U8[])`.
+An ownership modifier — `inout`, `out`, `consuming` or `in` — is written after
+the colon, before the type, and nowhere else: only a label and the name come
+before the colon, `fn read(into buf: inout U8[])`. A modifier before them,
+`fn read(inout into buf: U8[])`, is an error, with the fix that moves it
+(S1018). `in name:` is no modifier but the label `in`: `fn build(in r: Region)`
+is called `build(in: arena)`.
 
 ```sable
-fn store(consuming h: FileHandle)   // takes ownership
+fn store(h: consuming FileHandle)   // takes ownership
 fn edit(v: inout Vec3)              // exclusive mutable access
 fn area(_ r: Rect&) -> F64          // shared: the caller's Rect, read in place
 fn pick(_ a: Node&, _ b: Node&) -> Node&   // root inferred as {a, b}
@@ -513,7 +520,7 @@ fn outer() {
 ```
 
 A function or type declared in a body takes the modifiers that apply there,
-after its attributes: `final`, `abstract` and `sealed` on a class, `unsafe`,
+after its attributes: `final` and `abstract` on a class, `unsafe`,
 `const` and `async` on a function (`final class Node { ... }`). An access
 level, `static`, a member's modifier (`override`, `mutating`, ...) or a
 stored property's (`lazy`, `weak`, `unowned`) does not apply to a local
@@ -597,6 +604,13 @@ Two overloads that differ only in whether a closure they take is async are
 told apart by the closure: one that awaits or says `async` is passed to the
 async one, `await measure { await work() }`, and any other to the one that is
 not.
+
+The types a closure's header writes choose as an argument's type does: of
+`each(_ f: (Int) -> Int)` and `each(_ f: (String) -> Int)`,
+`each { (s: String) in s.utf8Count }` is the second, since the closure cannot
+be an `(Int) -> Int`, and one whose function type is the closure's exactly
+comes before one it converts to. With no types written, that call is
+ambiguous (S3008): a closure's body is not read to choose.
 
 ---
 
@@ -944,9 +958,25 @@ Outside `@flags` no two cases share a value (S3142).
   value from what interpolation writes of it, `"Read, Write"` or `"Read, 8"`
   (a piece may be a number), throwing `ParseError` for anything else.
 
+### Enum or union
+
 `enum` is a distinct declaration from `union` deliberately: an enum is a named
 integer, a union is a tagged sum. Conflating them (as Rust and Swift do) makes
-the C ABI story and the "just give me a bitfield" story both worse.
+the C ABI story and the "just give me a bitfield" story both worse. So:
+
+- **`enum`** where the cases are names and nothing more: a level, a mode, a
+  wire's code. Its cases have an order and integers, are listed and parsed
+  by name, may be a set (`@flags`), and have C's layout where the integer's
+  type is given. From another module a `match` on it needs no `default`.
+- **`union`** where a case carries values, if only one does, or where the
+  type is what an enum cannot be: generic, sized by its variant
+  (`union Node..`), `@noncopy` or `@inline_layout`.
+
+A union none of whose cases carries a value is reported by the lint
+`union_without_payload` (S3341). Changing one to an enum changes the text
+of a value by itself, `"\(direction)"`, from `Direction.East` to `East`; it
+drops `@frozen`, which an enum does not take; and a pattern or a case written
+with empty parentheses, `.East()`, is `.East`.
 
 ---
 
@@ -984,6 +1014,46 @@ does (S3028); a class's may add a `convenience init`, which hands the work to
 one of the class's by `self.init(…)` (S3141), is not inherited, and no other
 (S3030). An extension of every growable array of a kind may add initialisers
 too (below). A protocol's may not: a static function does what one would.
+
+### What a file sees of them
+
+A member an extension gives a type is seen in a file where the extension is in
+
+- the file's own module, whatever the member's access level;
+- the module of the type it extends (Sable.Core, for an array or an optional),
+  when the member is `public`: whoever has a value of a type has its members,
+  with or without an import of its module;
+- another module, when the member is `public` and **the file itself imports
+  that module**, by any form of `import`.
+
+An import in another file of the module does not count, nor one of a module
+that imports it in turn. An `internal` member is never seen outside its
+module. This is Swift's `MemberImportVisibility` (SE-0444), and holds for
+methods, properties, subscripts, operators, initialisers, static members and
+nested types alike, and for the members a protocol gives a type that only an
+extension conforms to it.
+
+```sable
+// in module App.Titles, which extends App.Shapes' Dot
+extension Dot { public fn title() -> String => "a dot" }
+
+// in a file of another module
+import App.Shapes
+import App.Titles          // without it: S3672, 'title' is given to 'Dot' by 'App.Titles'
+
+print(Dot().title())
+```
+
+A member that is not seen is as good as not declared: it hides no other of its
+name, and no overload is chosen with it. So two files may mean two members by
+one name, each the one it sees.
+
+A **conformance** is not hidden. A type conforms wherever the program says so
+once (§9), in every file, so a value may be passed as a `T: P` or an `any P`,
+and gone through by a `for`, with no import. What meets the conformance's
+requirements is what the file that *declares the conformance* sees, so it is
+the same in every program: a module that adds a member of a requirement's name
+neither meets the requirement nor replaces the protocol's default.
 
 ### Array extensions
 
@@ -1126,6 +1196,12 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   context already says what `T` is, none are written; the library names a
   type at a call by a metatype parameter (docs/06 §6.4, "Naming a type at a
   call").
+- An argument says what `T` is by its supertypes too, where its own type does
+  not: for `fn show<T>(_ box: Box<T>)` and `class Ints: Box<Int>`,
+  `show(Ints())` is of `Int`, and a type conforming to `Source<Int>` given for
+  an `any Source<T>` or a `some Source<T>` makes `T` an `Int`. Two
+  conformances that say two types say nothing, and an overload that fits
+  without this is chosen over one that needs it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 
@@ -1532,7 +1608,11 @@ match (a, b) {
 ### `switch` (fallthrough form)
 
 `switch` exists for C-shaped dispatch on integers and enums where explicit
-fallthrough is wanted. It does not bind patterns.
+fallthrough is wanted. It does not bind patterns, and takes only what it can
+compare whole, by the built-in `==`: a number, a `Bool`, a `Char`, a `String`, an
+enum, a union whose cases carry no values, or an optional of any of these.
+Anything else, a type parameter included, is an error (S6021): `match` takes
+those apart.
 
 ```sable
 switch code {
@@ -1547,6 +1627,18 @@ The values are compared with the subject in order, and `default`, wherever it
 is written, runs when none is equal. A case ends where the next begins:
 `fallthrough` goes on into the case written after it, `break` leaves the
 `switch` early, and `continue` goes on with the loop around it.
+
+On an optional, `none` is a value like the others, and a value of what it
+holds is equal to one that holds it:
+
+```sable
+switch exitCode {                  // an Int?
+    case none: waitMore()
+    case 0: fallthrough
+    case 1: finish()
+    default: fail()
+}
+```
 
 ---
 
@@ -1934,6 +2026,20 @@ optional: S2002 says to write `.Some` and `.None`.
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 
+Of a structural union they ask the same of the value it holds, whichever case
+that is: of an `Int | Dog | Cat`, `u as? Cat`, `u is Animal`, `u as? any Named`
+for the cases that conform, and `u as? (Dog | Int)` for a narrower union.
+A union put in an existential is the value it holds (docs/03 §3.1): of
+`let a: any Any = u`, `a as? Cat` is the same Cat, and `x as? (Dog | Int)` of
+any existential or `any Error` is the value it holds, where that is one of them.
+
+After `x is AnyObject` an `x` whose type is no class is an `AnyObject`, the object
+it holds; one whose type is a class keeps it.
+
+A cast, and a pattern's `let x as T`, gives a value of the type named, so a
+protocol is written as its existential there: `x as? any Drawable`, not `x as?
+Drawable` (S3066). `is Drawable` gives no value, and asks whether one conforms.
+
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.
 
@@ -2261,6 +2367,25 @@ fn caller() throws(AppError) {
     }
 }
 ```
+
+The clauses are tried in the order they are written, and the first that
+matches takes the error. `catch let e as Base`, and `catch is Base`, take an
+object of `Base` and of any class derived from it, the object itself, as
+`error as? Base` does: a clause for a subclass goes before its base's.
+
+```sable
+do {
+    try load()
+} catch let e as Timeout {         // a subclass of NetworkError
+    retry(after: e.delay)
+} catch let e as NetworkError {    // any other
+    report(e)
+}
+```
+
+An error thrown as an `any Error & P`, or an `any AppError` of a protocol
+that refines Error, is caught by its own type; and `error as? any P` gives
+an `any Error` as the existential where its type conforms to P.
 
 `try e catch { ... }` supplies an inline fallback: the braces hold a block
 whose value replaces the failed expression, or an expression after `catch`.
@@ -2895,7 +3020,9 @@ as tests. The info string after `sable` may say what an example needs, as a
 test's `@test` does: `os(macos, linux)` compiles it only for those systems and
 `!os(windows)` for every other, the test being skipped elsewhere; `skip(if:
 condition, "why")` (or `skip: "why"`) skips it where the condition holds when
-the tests are listed. `ignore` makes the block no example at all.
+the tests are listed. `ignore` makes the block no example at all. An example
+sees what its file imports; one that needs another module starts with the
+`import` itself.
 
 ```sable
 /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")

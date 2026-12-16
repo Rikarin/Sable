@@ -1,0 +1,148 @@
+module Main
+
+// What a process that compiles program after program — the language
+// server, 'sable test', the fuzz targets — keeps of each one's SIL types:
+// nothing (#940). Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.CodeGen
+import Compiler.SIL
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Syntax
+import Sable.Testing
+
+/// 'source', as module Twice, compiled with the library as a build does.
+fn compiledAlone(_ source: String) -> SilModule? {
+    let host = NativeTarget.host
+    let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
+    let (compiled, _, errors) = Pipeline.compileCollected([SourceFile("twice.sb", ParsedFile.parse("module Twice\n\(source)", options))])
+    if !errors.isEmpty {
+        fail(errors.joined(separator: "\n"))
+    }
+
+    return compiled
+}
+
+/// What the program prints in the interpreter, or its trap.
+fn printed(_ source: String) -> String {
+    guard let silModule = compiledAlone(source), let entry = silModule.entryPoint else {
+        return "not compiled"
+    }
+
+    let interpreter = SilInterpreter(silModule)
+    do {
+        _ = try interpreter.run(entry)
+    } catch {
+        return "trap: \(error.message)"
+    }
+
+    expect(interpreter.liveObjects == 0)
+    return interpreter.output.build()
+}
+
+/// A type's metadata record in the program's LLVM IR: its kind and how many
+/// fields it has first.
+fn record(_ source: String, _ type: String) -> String {
+    guard let silModule = compiledAlone(source) else {
+        return "not compiled"
+    }
+
+    for line in LlvmEmitter.emit(silModule).split("\n") where line.hasPrefix("@\"sable.type.\(type)\" = ") {
+        return line
+    }
+
+    return "no metadata"
+}
+
+let asksOfThing: String = """
+    @main
+    fn main() {
+        let asked: Type = Thing.self
+        var fields: String[>..] = []
+        for i in 0..<asked.fieldCount {
+            fields.append("\\(asked.fieldName(at: i)): \\(asked.fieldType(at: i).name) at \\(asked.fieldOffset(at: i))")
+        }
+
+        print("\\(asked.name) \\(asked.size) \\(asked.isTrivial) [\\(fields.joined(separator: ", "))]")
+    }
+    """
+
+/// Two programs one process compiles may each have a type of one name: what
+/// the second asks of its own is its own, not the first's.
+@test
+fn aTypeIsItsOwnProgramsWhateverCompiledBefore() {
+    let small = "struct Thing {\n    var x: Int = 1\n}\n\(asksOfThing)"
+    let large = "struct Thing {\n    var name: String = \"n\"\n    var on: Bool = true\n    var y: F64 = 2.0\n}\n\(asksOfThing)"
+    let object = "class Thing {\n    var name: String = \"n\"\n    var next: Thing? = none\n}\n\(asksOfThing)"
+    let first = printed(small)
+    let second = printed(large)
+    let third = printed(object)
+    expect(first == "Twice.Thing 8 true [x: Int at 0]\n", first)
+    expect(second == "Twice.Thing 24 false [name: String at 0, on: Bool at 8, y: F64 at 16]\n", second)
+    expect(third == "Twice.Thing 8 false [name: String at 16, next: Twice.Thing? at 24]\n", third)
+    expect(record(small, "Twice.Thing").contains("{ i64 2, i64 1,"), record(small, "Twice.Thing"))
+    expect(record(large, "Twice.Thing").contains("{ i64 2, i64 3,"), record(large, "Twice.Thing"))
+    expect(record(object, "Twice.Thing").contains("{ i64 1, i64 2,"), record(object, "Twice.Thing"))
+}
+
+let recursive: String = """
+    class Node {
+        var next: Node? = none
+        var children: (Int, Node)[>..] = []
+    }
+
+    union Tree {
+        Leaf(Int)
+        Branch(Tree[>..], name: String)
+        Pair(left: Tree, right: Tree)
+    }
+
+    fn sum(_ tree: Tree) -> Int {
+        match tree {
+            case .Leaf(let n)            => return n
+            case .Branch(let trees, _)   => return trees.map({ sum($0) }).reduce(0, { $0 + $1 })
+            case .Pair(let left, let right) => return sum(left) + sum(right)
+        }
+    }
+
+    @main
+    fn main() {
+        let node = Node()
+        node.next = Node()
+        node.children.append((1, Node()))
+        print("\\(node.children.count) \\(sum(.Branch([.Leaf(2), .Pair(left: .Leaf(3), right: .Leaf(4))], name: "t")))")
+        print("\\(Tree.self as Type) \\(Node.self as Type)")
+    }
+    """
+
+/// The types of a class that holds itself, and of an enum that does, lead
+/// back to themselves: they go with their program all the same, whatever
+/// asked for their layouts and metadata.
+@test
+fn recursiveTypesGoWithTheirProgram() {
+    // A compilation still here, whose constants are known: asking for them
+    // lets go of those of the compilations that have gone.
+    let host = NativeTarget.host
+    let other = Compilation([], ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"])))
+    _ = SilGen.evaluateConstants(other)
+
+    // On a thread of its own, which takes its thread-locals with it.
+    let twice = {
+        Thread.spawn {
+            for _ in 0..<2 {
+                expect(printed(recursive) == "1 9\nTwice.Tree Twice.Node\n")
+                expect(record(recursive, "Twice.Node").contains("{ i64 1, i64 2,"))
+            }
+        }.join()
+
+        _ = SilGen.evaluateConstants(other)
+    }
+
+    // Once first, for what the compiler keeps of the library.
+    twice()
+    expect(noLeaks: twice)
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Serialize's JSON Schema against the JSON Schema Test Suite, draft 2020-12.
+"""Sable.Serialize.Json's JSON Schema against the JSON Schema Test Suite, draft 2020-12.
 
     python3 -I tools/conformance/jsonschema/run.py <JSON-Schema-Test-Suite> [--optional]
 

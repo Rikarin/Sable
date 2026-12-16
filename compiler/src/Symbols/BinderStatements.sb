@@ -74,31 +74,31 @@ extension Binder {
     /// line is its value, and they all have one type — the one the context
     /// asks for, or else the first branch's.
     fn bindIfExpression(_ syntax: IfExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
-        var type = expectedType
-        let body = bindIfValue(syntax.statement, &type)
-        return BoundIfExpression(syntax.node, type ?? core.never, body)
+        var given = GivenValues(expectedType)
+        let body = bindIfValue(syntax.statement, &given)
+        return finishGiven(BoundIfExpression(syntax.node, given.type ?? core.never, body), given)
     }
 
     /// 'unsafe { … }' where a value is wanted: the block's last line is its
     /// value, of the type the context asks for or else its own, and what the
     /// block calls is vouched for as in the statement.
     fn bindUnsafeExpression(_ syntax: UnsafeExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
-        var type = expectedType
+        var given = GivenValues(expectedType)
         unsafeDepth += 1
-        let block = bindValueBlock(syntax.statement.body, &type, "an 'unsafe' block")
+        let block = bindValueBlock(syntax.statement.body, &given, "an 'unsafe' block")
         unsafeDepth -= 1
 
         let body = BoundScopedBlock(syntax.statement.node, .Unsafe, none, none, block)
         record(syntax.statement.node, body)
-        return BoundUnsafeExpression(syntax.node, type ?? core.never, body)
+        return BoundUnsafeExpression(syntax.node, given.type ?? core.never, body)
     }
 
-    fn bindIfValue(_ statement: IfStatementSyntax, _ type: inout TypeSymbol?) -> BoundIf {
+    fn bindIfValue(_ statement: IfStatementSyntax, _ given: inout GivenValues) -> BoundIf {
         pushScope()
         let condition = bindConditionList(statement.conditions, statement.node)
 
         pushNarrowing(Binder.narrowingsWhen(condition, true))
-        let consequence = bindValueBlock(statement.body, &type)
+        let consequence = bindValueBlock(statement.body, &given)
         popNarrowing()
 
         popScope()
@@ -107,9 +107,9 @@ extension Binder {
         pushNarrowing(Binder.narrowingsWhen(condition, false))
         let elseBody = statement.elseClause.map { $0.body.node }
         if let body = elseBody, let elseIf = IfStatementSyntax.cast(body) {
-            alternative = bindIfValue(elseIf, &type)
+            alternative = bindIfValue(elseIf, &given)
         } else if let body = elseBody, let block = BlockSyntax.cast(body) {
-            alternative = bindValueBlock(block, &type)
+            alternative = bindValueBlock(block, &given)
         } else {
             // Without an 'else' there is no value when the condition fails.
             error(.ERR_IfValueNeedsElse, statement.ifKeyword.span, "an 'if' that gives a value needs an 'else', for when its condition is false")
@@ -124,8 +124,9 @@ extension Binder {
 
     /// A branch of an 'if' that gives a value, or an 'unsafe' block that
     /// does ('what'): its statements, the last of which is the value,
-    /// converted to 'type' — or, if no type is known yet, setting it.
-    fn bindValueBlock(_ block: BlockSyntax, _ type: inout TypeSymbol?, _ what: String = "an 'if'") -> BoundBlock {
+    /// converted to the type of those 'given' — or, if no type is known
+    /// yet, setting it.
+    fn bindValueBlock(_ block: BlockSyntax, _ given: inout GivenValues, _ what: String = "an 'if'") -> BoundBlock {
         pushScope()
 
         var statements: BoundStatement[>..] = []
@@ -143,7 +144,7 @@ extension Binder {
             let line = last
 
             // A branch that never comes back, 'fatal("…")', gives no type.
-            var value = bindExpression(line.expression, expectedType: type)
+            var value = bindGivenValue(line.expression, &given)
             if value.type.equals(core.never) {
                 let dropped = BoundExpressionStatement(line.node, value)
                 record(line.node, dropped)
@@ -151,22 +152,22 @@ extension Binder {
                 continue
             }
 
-            if let known = type {
+            if let known = given.type {
                 if !value.type.equals(known) && !value.hasError && !known.isError {
                     if conversions.hasImplicitConversion(value.type, known, sourceIsLiteral: Binder.isLiteral(value)) {
                         value = convert(value, known, line.expression.node)
                     } else {
                         error(.ERR_BranchTypesDiffer, line.expression.node.span, "this branch gives '\(value.type.toDisplayString())' but the one before gave '\(known.toDisplayString())'")
-                        type = ErrorTypeSymbol.instance
+                        given.type = ErrorTypeSymbol.instance
                     }
                 }
             } else {
-                type = value.type
+                given.type = value.type
             }
 
-            let given = BoundExpressionStatement(line.node, value)
-            record(line.node, given)
-            statements.append(given)
+            let ending = BoundExpressionStatement(line.node, value)
+            record(line.node, ending)
+            statements.append(ending)
         }
 
         captureScopeInGap(block, gapStart, Binder.gapEnd(block))
@@ -292,7 +293,7 @@ extension Binder {
         }
 
         if let casePattern = CasePatternConditionSyntax.cast(node) {
-            let subject = bindExpression(casePattern.expression)
+            let subject = asAskedBy([casePattern.pattern], bindExpression(casePattern.expression))
             let saved = comparingNames
             comparingNames = true
             let pattern = bindPattern(casePattern.pattern, subject.type)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Serialize's TOML against toml-lang/toml-test.
+"""Sable.Serialize.Toml's TOML against toml-lang/toml-test.
 
     python3 -I tools/conformance/toml/run.py <toml-test> [--version 1.0.0]
 

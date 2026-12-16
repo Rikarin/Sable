@@ -374,6 +374,63 @@ fn knuthsRareCorrectionsAreRight() {
     assertEqual(c % d, big("1461501637160761734743215601021489204091762507777"))
 }
 
+// Burnikel-Ziegler's recursion met with a dividend whose top half is nothing
+// and whose low half is the divisor or more: a quotient of 1, not 0.
+@test(arguments: [240, 256, 300, 480, 1000])
+fn aDivisionWhoseStepHasAQuotientOfOneIsExact(_ limbs: Int) {
+    let divisor = (BigInt(1) << (limbs * 64)) - BigInt(1)
+    let shift = limbs * 64
+    let (quotient, remainder) = (divisor << shift).divRem(divisor)
+    expect(quotient == BigInt(1) << shift && remainder.isZero)
+    let half = BigInt(1) << (limbs * 64 - 1)
+    let (q, r) = ((divisor << shift) + BigInt(5)).divRem(half)
+    expect(q == (BigInt(2) << shift) - BigInt(2) && r == BigInt(5))
+}
+
+// The number of 13,195 limbs and a bit, in runs of zeros, of ones and of
+// random bytes, whose text in radix 3 came out a digit short and wrong when
+// such a step gave 0, and those to either side of it. Each text's FNV-1a hash
+// is that of the one Python's integers make.
+@test(arguments: [(-1, 8250264773770329256), (0, 10182035235775613341), (1, 10182034136263985130)] as (Int, U64)[])
+fn theTextAWrongDivisionCutShortIsExact(_ offset: Int, _ hash: U64) {
+    var generator = SeededRandomNumberGenerator(state: [7192546422065652725, 9589534616808557091, 4158971106447023147, 17404706654560190538])
+    var bytes: U8[>..] = []
+    var fill: U64 = 0
+    for i in 0..<13195 * 8 {
+        if i % 64 == 0 {
+            fill = generator.next() % 4
+        }
+
+        bytes.append(fill == 0 ? 0 : fill == 1 ? 255 : .truncating(generator.next()))
+    }
+
+    bytes.append(1)
+    let value = BigInt(bytes: bytes, signed: false) + BigInt(offset)
+    let text = value.toString(radix: 3)
+    var found: U64 = 14695981039346656037
+    for byte in text.utf8 {
+        found = (found ^ U64(byte)) &* 1099511628211
+    }
+
+    expect(text.count == 532809 && found == hash)
+    expect(try! BigInt.parse(text, radix: 3) == value)
+    let divisor = BigInt(3).pow(40 * 8192)
+    let (quotient, remainder) = value.divRem(divisor)
+    expect(quotient * divisor + remainder == value && remainder < divisor && remainder.sign >= 0)
+}
+
+@test
+fn longDivisionsGiveBackTheDividend() {
+    forAll { (seed: U64, size: U16, more: U16) in
+        var generator = SeededRandomNumberGenerator(seed: seed)
+        let divisor = (randomBig(240 + Int(size) % 800, &generator) - BigInt(1)) << (Int(more) % 64)
+        let dividend = randomBig(1100 + Int(more) % 900, &generator)
+        let (quotient, remainder) = dividend.divRem(divisor)
+        expect(quotient * divisor + remainder == dividend)
+        expect(remainder < divisor && remainder.sign >= 0)
+    }
+}
+
 @test(traps: "division by zero")
 fn dividingByZeroTraps() {
     _ = BigInt(2).pow(100) / BigInt(0)
@@ -407,6 +464,127 @@ fn longNumbersGoToTextAndBackInEveryRadix() {
     let decimal = randomBig(2000, &generator)
     assertEqual(big(decimal.toString()), decimal)
     assertEqual(big(decimal.toString()) * BigInt(10).pow(5000), big(decimal.toString() + "0".repeated(5000)))
+}
+
+/// The number the digits write in the radix, the most significant first, made
+/// by multiplying: without a conversion of BigInt's own.
+fn valueOf(_ digits: Int[:], _ radix: Int) -> BigInt {
+    var value = BigInt(0)
+    var i = 0
+    while i < digits.count {
+        // Ten digits a step, which an Int holds in any radix.
+        var part = 0
+        var scale = 1
+        let end = min(i + 10, digits.count)
+        while i < end {
+            part = part * radix + digits[i]
+            scale = scale * radix
+            i = i + 1
+        }
+
+        value = value * BigInt(scale) + BigInt(part)
+    }
+
+    return value
+}
+
+/// So many digits of the radix, the first not zero.
+fn randomDigits(_ count: Int, _ radix: Int, _ generator: inout SeededRandomNumberGenerator) -> Int[>..] {
+    var digits: Int[>..] = [1 + Int(generator.next() % U64(radix - 1))]
+    while digits.count < count {
+        digits.append(Int(generator.next() % U64(radix)))
+    }
+
+    return digits
+}
+
+/// The digits as text, with lowercase letters.
+fn textOf(_ digits: Int[:]) -> String {
+    let symbols = "0123456789abcdefghijklmnopqrstuvwxyz".toArray()
+    return digits.map({ String.fromChar(symbols[$0]) }).joined(separator: "")
+}
+
+/// The value's text, and its negation's, both ways.
+fn expectText(_ digits: Int[:], _ radix: Int) {
+    let value = valueOf(digits, radix)
+    let text = textOf(digits)
+    expect(value.toString(radix: radix) == text, "\(digits.count) digits in radix \(radix)")
+    expect((-value).toString(radix: radix, uppercase: true) == "-" + text.uppercased(), "\(digits.count) digits in radix \(radix), negative")
+    expect(try! BigInt.parse(text, radix: radix) == value, "\(digits.count) digits in radix \(radix), parsed")
+}
+
+// Writing works in chunks of as many digits as fit 64 bits: a chunk at a time
+// up to 20 limbs, then cut in halves of 16, 32, 64 ... chunks, by schoolbook
+// division up to 128 of them and Burnikel-Ziegler's from 256 on. Around each
+// of those sizes: digits at random, the greatest there are (one less than a
+// power), a power, and one whose chunks are nearly all zeros.
+@test(arguments: [1, 2, 3, 15, 16, 17, 19, 20, 21, 22, 31, 32, 33, 48, 63, 64, 65, 128, 129])
+fn textIsExactAroundEverySizeInEveryRadix(_ chunks: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 946)
+    for radix in 2...36 {
+        // As many digits as fit 64 bits.
+        var width = 1
+        var most = U64.max / U64(radix)
+        while most >= U64(radix) {
+            most = most / U64(radix)
+            width = width + 1
+        }
+
+        for count in [chunks * width - 1, chunks * width, chunks * width + 1] where count > 0 {
+            expectText(randomDigits(count, radix, &generator), radix)
+            expectText(Int[>..](repeating: radix - 1, count: count), radix)
+            var sparse = Int[>..](repeating: 0, count: count)
+            sparse[0] = 1
+            expectText(sparse, radix)
+            sparse[count - 1] = 1
+            expectText(sparse, radix)
+            sparse[count / 2] = radix - 1
+            expectText(sparse, radix)
+        }
+    }
+}
+
+@test(arguments: [(10, 256), (10, 257), (10, 512), (10, 513), (10, 700), (10, 1025), (7, 512), (24, 513), (31, 600), (36, 257)])
+fn textOfLongNumbersIsExact(_ radix: Int, _ chunks: Int) {
+    var generator = SeededRandomNumberGenerator(seed: 947)
+    let width = radix == 10 ? 19 : radix == 7 ? 22 : radix == 24 ? 13 : 12
+    for count in [chunks * width - 1, chunks * width, chunks * width + 1] {
+        expectText(randomDigits(count, radix, &generator), radix)
+        expectText(Int[>..](repeating: radix - 1, count: count), radix)
+        var sparse = Int[>..](repeating: 0, count: count)
+        sparse[0] = 1
+        expectText(sparse, radix)
+        sparse[count / 3] = 1
+        sparse[count - 1] = 1
+        expectText(sparse, radix)
+    }
+}
+
+@test
+fn textAroundAWordIsExact() {
+    expect(BigInt(0).toString() == "0")
+    expect((2...36).allSatisfy({ BigInt(0).toString(radix: $0) == "0" }))
+    expect(BigInt(I64.max).toString() == "9223372036854775807")
+    expect((BigInt(I64.max) + BigInt(1)).toString() == "9223372036854775808")
+    expect(BigInt(I64.min).toString() == "-9223372036854775808")
+    expect((BigInt(I64.min) - BigInt(1)).toString() == "-9223372036854775809")
+    expect(BigInt(I64.min).toString(radix: 16) == "-8000000000000000")
+    expect(BigInt(I64.min).toString(radix: 36) == "-1y2p0ij32e8e8")
+    expect(BigInt(U64.max).toString() == "18446744073709551615")
+    expect(BigInt(U128.max).toString() == "340282366920938463463374607431768211455")
+    // A chunk of zeros, and a digit to either side of one.
+    expect(BigInt(10).pow(19).toString() == "10000000000000000000")
+    expect((BigInt(10).pow(38) + BigInt(7)).toString() == "100000000000000000000000000000000000007")
+}
+
+@test
+fn textParsesBackToTheSameNumberInEveryRadix() {
+    forAll { (seed: U64, size: U8, radix: U8) in
+        var generator = SeededRandomNumberGenerator(seed: seed)
+        let base = 2 + Int(radix) % 35
+        let value = randomBig(Int(size), &generator) * BigInt(size % 2 == 0 ? 1 : -1)
+        expect(try! BigInt.parse(value.toString(radix: base), radix: base) == value)
+    }
 }
 
 @test

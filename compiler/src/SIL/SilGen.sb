@@ -159,6 +159,13 @@ public final class SilGen {
     /// there are workers.
     var jobs: Int = 1
 
+    /// The functions an earlier check lowered and had nothing to say of,
+    /// not lowered again; none for none.
+    var checkedBefore: CheckedFunctions? = none
+
+    /// What root inference found of the functions, once they are checked.
+    var summaries: RootSummaries? = none
+
     /// Each file's declarations, when none were gathered ('declarations'):
     /// shared with the generator that computes the constants.
     var walked = DeclarationWalks()
@@ -183,6 +190,11 @@ public final class SilGen {
 
     /// The functions of 'onDemand''s files not reached yet, by name.
     var deferred: Dictionary<String, (source: FunctionSource, type: FunctionType)> = [:]
+
+    /// How many of the module's functions have had what they reach lowered
+    /// ('lowerReached'): the first so many, a function being whole once it
+    /// is there and others coming after it.
+    var followed: Int = 0
 
     /// For compile-time evaluation's generator, the files the lowering that
     /// asked for it does not check ('bodyModel').
@@ -303,6 +315,11 @@ public final class SilGen {
     /// once.
     var endlessTypes: Set<NamedTypeSymbol> = Set()
 
+    /// What lowering had no code for, reported (S7000): once for each place
+    /// and message, however many instances of a generic function reach it
+    /// (#938).
+    var notLowered: Set<String> = Set()
+
     // ---- Errors (SilGen.cs:2920 on) ----------------------------------------
 
     var errorSlotsMade: (slot: String, member: Symbol, type: FunctionType)[>..]? = none
@@ -416,6 +433,24 @@ public final class SilGen {
     /// type that conforms has a table for each.
     var castTargets: NamedTypeSymbol[>..] = []
 
+    /// Whether a box has been cast to 'any Error' ('as? any Error', #945):
+    /// each error type of the program has its eraser.
+    var erasesHeldErrors: Bool = false
+
+    /// The error types with a box so far ('errorBox'), each once, in order:
+    /// once an 'any Error' is cast to an existential ('opensErrors', #948),
+    /// each is as a type put in one is.
+    var errorTypes: (type: NamedTypeSymbol, value: SilType)[>..] = []
+
+    /// The cast functions made so far ('existentialCast'), which look in an
+    /// 'any Error' an existential holds once one may (#948).
+    var boxCasts: (function: SilFunction, target: TypeSymbol, at: SyntaxNode)[>..] = []
+
+    /// Whether code compiled once casts an existential to a type only its
+    /// metadata tells, which may be one that then shares the object of the
+    /// 'any Error' it holds ('castsOpaquely', #948).
+    var castingOpaquely: Bool = false
+
     /// Every type boxed in an existential so far, each once, in order: once
     /// a value an existential holds is written out ('describesHeld'), each
     /// has its describers, found by the metadata the box holds (#824).
@@ -454,6 +489,30 @@ public final class SilGen {
     /// The types of the unit that ask for their members to be callable
     /// (docs/06 §6.3).
     var callables: Derivation[>..] = []
+
+    // ---- SilGenUnitAsks.sb ----
+
+    /// In a library's unit, the protocols whose conforming types its code
+    /// tries each in turn, by qualified name; and the classes a box of
+    /// which this unit writes out.
+    var triedEach: Set<String> = Set()
+    var describedBases: Set<NamedTypeSymbol> = Set()
+
+    // ---- SilGenMetadata.sb: what a program lowered whole describes once it boxes one ----
+
+    /// The classes a box of which this program writes out, each instance of
+    /// a generic one its own.
+    var describedClasses: NamedTypeSymbol[>..] = []
+
+    /// The classes whose objects go on as an 'AnyObject', and whether one
+    /// of those is boxed.
+    var objectsGiven: (type: TypeSymbol, value: SilType, at: SyntaxNode)[>..] = []
+    var boxesObjects: Bool = false
+
+    /// The types taken as a 'Type', and whether one is opened as any type
+    /// at all.
+    var typesTaken: (type: TypeSymbol, value: SilType, at: SyntaxNode)[>..] = []
+    var opensAnyType: Bool = false
 
     // ---- SilGen.Opening.cs ----
 
@@ -730,7 +789,7 @@ public final class SilGen {
     /// 'sil: moves'.
     fn checkMoves(_ function: SilFunction, _ source: SourceLines) {
         let started = compilation.phaseStart()
-        MoveChecker.check(function, source, diagnosticBag)
+        MoveChecker.check(function, source, diagnosticBag, { type in self.writtenName(type) })
         compilation.phaseEnd("sil: moves", started)
     }
 
@@ -800,9 +859,16 @@ public final class SilGen {
     /// 'jobs': the threads that check the lowered functions' roots, 1 this
     /// one alone, 0 as many as there are workers (RootChecker.check); what
     /// is said, and its order, is the same for any.
-    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, jobs: Int = 1) -> (diagnostic: SableDiagnostic, tree: SourceFile?)[>..] {
+    ///
+    /// 'before': what an earlier check of some of the program's files, whose
+    /// functions are the same here, lowered: none of it is lowered again.
+    /// With what is said comes what this check lowered, for a check of a
+    /// program with the same files and others; none when there is an error.
+    public static fn check(_ compilation: Compilation, onDemand: ((SourceFile) -> Bool)? = none, before: CheckedFunctions? = none, jobs: Int = 1)
+        -> (found: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..], functions: CheckedFunctions?) {
         let generator = SilGen(compilation)
         generator.onDemand = onDemand
+        generator.checkedBefore = before
         generator.checking = true
         generator.jobs = jobs
         generator.lowerAll()
@@ -813,7 +879,11 @@ public final class SilGen {
             }
         }
 
-        return kept
+        guard !kept.contains(where: { $0.diagnostic.severity == .Error }), let summaries = generator.summaries else {
+            return (found: kept, functions: none)
+        }
+
+        return (found: kept, functions: CheckedFunctions(generator.silModule, summaries, before))
     }
 
     /// Lowers every function, starting the program at the one given rather
@@ -921,13 +991,18 @@ public final class SilGen {
         _ compilation: Compilation,
         _ unit: SilUnit,
         program: SilProgram? = none,
-        denyReflection: Bool = false
+        denyReflection: Bool = false,
+        library: Bool = false,
+        patch: Bool = false
     ) -> (silModule: SilModule, diagnostics: (diagnostic: SableDiagnostic, tree: SourceFile?)[>..]) {
         let generator = SilGen(compilation)
         generator.unit = unit
         generator.program = program
         generator.denyReflection = denyReflection
+        generator.library = library
+        generator.patch = patch
         generator.silModule.unit = SilUnitInfo()
+        generator.silModule.isLibrary = library
         generator.silModule.denyReflection = denyReflection
         generator.lowerAll()
         return (silModule: generator.silModule, diagnostics: generator.placedDiagnostics)
@@ -997,18 +1072,22 @@ public final class SilGen {
         return model.getMemberModel(found)
     }
 
-    /// A method of a class or an actor, or of an extension of one: its
-    /// vtable is built from the methods lowered by then, so these are never
-    /// left for later.
-    static fn dispatchesFrom(_ function: FunctionSymbol) -> Bool {
+    /// A method of a class whose vtable has slots — one with a superclass,
+    /// or one something inherits from (isInherited) — or of an actor, or of
+    /// an extension of one: the vtable is built from the methods lowered by
+    /// then, so these are never left for later. A class with neither has
+    /// no slots (buildVTable): its methods are called directly, and are
+    /// lowered when something reaches them, as a struct's are (#934).
+    fn dispatchesFrom(_ function: FunctionSymbol) -> Bool {
         var at = function.containingSymbol
         while let symbol = at {
+            var type = symbol as? NamedTypeSymbol
             if let extended = symbol as? ExtensionSymbol {
-                return extended.extendedType.typeKind == .Class || extended.extendedType.typeKind == .Actor
+                type = extended.extendedType
             }
 
-            if let type = symbol as? NamedTypeSymbol {
-                return type.typeKind == .Class || type.typeKind == .Actor
+            if let found = type {
+                return found.typeKind == .Actor || found.typeKind == .Class && (SilGen.superclassOf(found) != none || isInherited(found))
             }
 
             at = symbol.containingSymbol
@@ -1021,17 +1100,44 @@ public final class SilGen {
     /// left for later ('onDemand') that what is lowered reaches — through a
     /// reference, or as the deinit of a type it uses — until nothing more
     /// is reached. What the code generator and the interpreter can reach
-    /// (SilPassManager.Reachable) is then all there.
+    /// (SilPassManager.Reachable) is then all there. Each function is gone
+    /// through once: what it reaches waits no more after that.
     fn lowerReached() {
         lowerCallables()
         lowerPendingInstances()
+        let half = SilGen.initializerName("")
         while !deferred.isEmpty {
             var reached: String[>..] = []
-            for function in silModule.functions {
+            while followed < silModule.functions.count {
+                let function = silModule.functions[followed]
+                followed += 1
                 for block in function.blocks {
                     for instruction in block.instructions {
-                        if let reference = instruction as? FunctionRefInst, deferred[reference.function] != none {
-                            reached.append(reference.function)
+                        // An object of a class whose methods wait to be
+                        // reached (dispatchesFrom) made: its deinit, which
+                        // names the type only once it is lowered.
+                        if let allocation = instruction as? AllocRefInst {
+                            if allocation.classType.deinitFunction == none, let symbol = classes[allocation.classType],
+                                let declared = SilGen.deinitOf(symbol.originalDefinition), let name = names[declared], deferred[name] != none {
+                                reached.append(name)
+                            }
+
+                            continue
+                        }
+
+                        guard let reference = instruction as? FunctionRefInst else {
+                            continue
+                        }
+
+                        // A class's initialiser's second half ('self.init',
+                        // 'super.init'): lowered with the initialiser.
+                        var name = reference.function
+                        if deferred[name] == none && name.hasSuffix(half) {
+                            name = name.slice(from: 0, to: name.count - half.count)
+                        }
+
+                        if deferred[name] != none {
+                            reached.append(name)
                         }
                     }
                 }
@@ -1217,7 +1323,9 @@ public final class SilGen {
             for found in table.diagnostics {
                 let code = found.diagnostic.code
                 if code == .ERR_ConstantEvaluationFailed || code == .ERR_ConstantOverflow || code == .ERR_CompileError, unit == none || unit!.owns(found.tree) {
+                    let before = diagnosticBag.items.count
                     report(found.diagnostic)
+                    place(before, found.tree)
                 }
             }
         }
@@ -1548,7 +1656,7 @@ public final class SilGen {
             // syntax is only where a failure of its signature, which a
             // library found to check has none of, would be reported).
             let isEntry = entry.map({ $0 === symbol }) ?? false
-            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !SilGen.dispatchesFrom(symbol)
+            let later = (onDemand.map({ $0(model.tree) }) ?? false) && !isEntry && symbol.exportName == none && !dispatchesFrom(symbol)
             let syntax = later ? source.syntaxOr(compilation.syntaxTrees[0].root) : source.syntax
 
             guard let type = signatureOf(symbol, syntax, .empty) else {
@@ -1602,15 +1710,27 @@ public final class SilGen {
         // What other units open or cast this unit's local types by (#914).
         exportLocalConformances()
 
+        // And what they ask of the types this unit answers for (#953).
+        answerUnits()
+
         // The tables an instance of a generic type made at run time has:
         // once the instances are all known.
         templateTables()
         lowerReached()
 
+        // What another unit writes this unit's classes out by (#928), and a
+        // program its instances of generic ones (#967).
+        while describeOwnClasses() {
+            lowerReached()
+            templateTables()
+            lowerReached()
+        }
+
         buildVTables()
         SharedStorage.insertChecks(silModule)
         var started = compilation.phaseStart()
-        let summaries = RootChecker.summarise(silModule)
+        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries)
+        self.summaries = summaries
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
         RootChecker.check(silModule, summaries, sources, diagnosticBag, { before, source in
@@ -1625,6 +1745,7 @@ public final class SilGen {
             recordGenerics(unitInfo)
             declareReferenced(unitInfo)
             recordAbi(unitInfo)
+            recordAsks(unitInfo)
         }
     }
 

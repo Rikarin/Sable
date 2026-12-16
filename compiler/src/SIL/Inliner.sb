@@ -87,13 +87,15 @@ public final class Inliner: SilPass {
 
     public fn runModule(_ silModule: SilModule) {
         let references = Inliner.references(silModule)
+        let known = KnownCallees()
         for function in Inliner.bottomUp(silModule) {
-            Inliner.runFunction(function, references)
+            Inliner.runFunction(function, references, known)
+            known.finished.insert(function)
         }
     }
 
     public fn run(_ function: SilFunction) {
-        Inliner.runFunction(function, none)
+        Inliner.runFunction(function, none, KnownCallees())
     }
 
     /// Inlines the function's callees, then makes its cold paths what its
@@ -102,13 +104,13 @@ public final class Inliner: SilPass {
     /// destroys it, and each path that costs more than a call is moved out
     /// of line (OutlineCold), so that what is left is the check, a branch
     /// and a call, and the callers share one copy of the path.
-    static fn runFunction(_ function: SilFunction, _ references: Dictionary<String, Int>?) {
-        Inliner.inlineCalls(function, references)
+    static fn runFunction(_ function: SilFunction, _ references: Dictionary<String, Int>?, _ known: KnownCallees) {
+        Inliner.inlineCalls(function, references, known)
         InlineClosures.runCold(function)
         _ = OutlineCold.run(function)
     }
 
-    static fn inlineCalls(_ function: SilFunction, _ references: Dictionary<String, Int>?) {
+    static fn inlineCalls(_ function: SilFunction, _ references: Dictionary<String, Int>?, _ known: KnownCallees) {
         guard let silModule = function.owningModule else {
             return
         }
@@ -122,10 +124,8 @@ public final class Inliner: SilPass {
         }
 
         // The calls the function makes now: what is copied in is not looked at again.
-        let calls = Inliner.calls(function, silModule, { _ in true }, references)
-        for (call, callee) in calls {
-            Inliner.inline(function, call, callee)
-        }
+        let calls = Inliner.calls(function, silModule, { _ in true }, references, known)
+        Inliner.inline(function, calls)
 
         // In an '@immortal' global's initialiser, a call a callee copied in
         // makes the global's value with is inlined in its turn, until the
@@ -137,9 +137,7 @@ public final class Inliner: SilPass {
                     break
                 }
 
-                for (call, callee) in made {
-                    Inliner.inline(function, call, callee)
-                }
+                Inliner.inline(function, made)
             }
         }
 
@@ -172,10 +170,8 @@ public final class Inliner: SilPass {
                 return
             }
 
-            let made = Inliner.calls(function, silModule, { reference in !before.contains(reference) }, none)
-            for (call, callee) in made {
-                Inliner.inline(function, call, callee)
-            }
+            let made = Inliner.calls(function, silModule, { reference in !before.contains(reference) }, none, known)
+            Inliner.inline(function, made)
 
             if made.isEmpty {
                 return
@@ -187,7 +183,7 @@ public final class Inliner: SilPass {
 
     /// The calls of the function to inline, of those whose callee's
     /// reference is one 'named' takes.
-    static fn calls(_ function: SilFunction, _ silModule: SilModule, _ named: (FunctionRefInst) -> Bool, _ references: Dictionary<String, Int>?) -> (call: SilInstruction, callee: SilFunction)[>..] {
+    static fn calls(_ function: SilFunction, _ silModule: SilModule, _ named: (FunctionRefInst) -> Bool, _ references: Dictionary<String, Int>?, _ known: KnownCallees) -> (call: SilInstruction, callee: SilFunction)[>..] {
         var found: (call: SilInstruction, callee: SilFunction)[>..] = []
         let immortal = Inliner.immortalValues(function)
         for block in function.blocks {
@@ -200,7 +196,7 @@ public final class Inliner: SilPass {
                     continue
                 }
 
-                if Inliner.inlinable(callee, function, call, references) || immortal.contains(call) && Inliner.inlinableOnce(callee, function) {
+                if Inliner.inlinable(callee, function, call, references, known) || immortal.contains(call) && Inliner.inlinableOnce(callee, function) {
                     found.append((call: call, callee: callee))
                 }
             }
@@ -213,7 +209,7 @@ public final class Inliner: SilPass {
     /// '@inline(always)' says whatever the callee's size or loops — but not
     /// when it calls itself, which no inliner can. Otherwise the callee's
     /// cost decides.
-    static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?) -> Bool {
+    static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?, _ known: KnownCallees) -> Bool {
         if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised && !Inliner.concreteWitness(callee) {
             return false
         }
@@ -222,19 +218,20 @@ public final class Inliner: SilPass {
             return true
         }
 
-        if !Inliner.instructionsAllow(callee, caller) {
+        let facts = known.of(callee)
+        if !Inliner.instructionsAllow(facts.families, caller) {
             return false
         }
 
         // A callee that calls itself saves one frame of many, inlined; and
         // what it borrows from its parameters, the copy in the caller copies.
-        if Inliner.callsItself(callee) {
+        if facts.callsItself {
             return false
         }
 
         // A callee that never comes back — one that only traps — is cold:
         // a call to it keeps its frame in the trap's backtrace.
-        if !callee.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }) {
+        if !facts.comesBack {
             return false
         }
 
@@ -242,7 +239,7 @@ public final class Inliner: SilPass {
         // stack, where it does not escape; inlined into a loop, it may be
         // made on the heap each time round, as an allocation in a loop is
         // promoted only when it is gone within its block.
-        if Inliner.allocatesForItself(callee) && Inliner.inLoop(call.block!) {
+        if facts.allocatesForItself && Inliner.inLoop(call.block!) {
             return false
         }
 
@@ -252,7 +249,7 @@ public final class Inliner: SilPass {
         }
 
         budget += Inliner.constantBonus * Inliner.decidingConstants(callee, call)
-        return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && (!Inliner.loops(callee) || Inliner.adaptor(callee))
+        return Inliner.hotCost(callee, budget, Inliner.calledOnlyCold(callee, call) != none) <= budget && facts.mayLoop
     }
 
     /// Whether to inline a call an '@immortal' global's initialiser makes for
@@ -555,8 +552,9 @@ public final class Inliner: SilPass {
 
     /// Whether a callee using the processor's instructions may be inlined
     /// into the caller, short of '@inline(always)' (instructionFamilies).
-    static fn instructionsAllow(_ callee: SilFunction, _ caller: SilFunction?) -> Bool {
-        let needed = Inliner.instructionFamilies(callee)
+    static fn instructionsAllow(_ callee: SilFunction, _ caller: SilFunction?) -> Bool => Inliner.instructionsAllow(Inliner.instructionFamilies(callee), caller)
+
+    static fn instructionsAllow(_ needed: Set<String>, _ caller: SilFunction?) -> Bool {
         if needed.isEmpty {
             return true
         }
@@ -926,7 +924,26 @@ public final class Inliner: SilPass {
         return found
     }
 
+    /// Inlines one call.
     static fn inline(_ caller: SilFunction, _ apply: SilInstruction, _ callee: SilFunction) {
+        Inliner.inline(caller, [(call: apply, callee: callee)])
+    }
+
+    /// Inlines the calls, in order, none of a function into itself. What
+    /// uses a call's result uses what takes its place: noted for each, and
+    /// put right in one walk once all are inlined, as a function made of
+    /// thousands of calls would otherwise be walked once for each (#924).
+    static fn inline(_ caller: SilFunction, _ calls: (call: SilInstruction, callee: SilFunction)[>..]) {
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        for (call, callee) in calls {
+            Inliner.copyIn(caller, call, callee, &replaced)
+        }
+
+        Simplify.replaceAll(caller, replaced)
+    }
+
+    /// Puts a copy of the callee's body where the call is, noting what the call's result has become.
+    static fn copyIn(_ caller: SilFunction, _ apply: SilInstruction, _ callee: SilFunction, _ replaced: inout Dictionary<SilValue, SilValue>) {
         let block = apply.block!
         let at = SilEdit.indexOf(block.instructions, apply)
         var rest: SilBlock
@@ -954,19 +971,19 @@ public final class Inliner: SilPass {
 
             if apply.hasResult {
                 let result = rest.addArgument(apply.type)
-                Uses.replace(caller, apply, result)
+                replaced[apply] = result
             } else if apply.type == .unit {
                 // A call that gives '()' may still be stored: the rest is given a '()' of its own.
                 let unit = SilEdit.placed(TupleInst(TupleType([]), []), rest, apply.location)
                 rest.instructions.insert(unit, at: 0)
-                Uses.replace(caller, apply, unit)
+                replaced[apply] = unit
             }
         }
 
         var arguments: SilValue[>..] = []
         var a = 1
         while a < apply.operands.count {
-            arguments.append(apply.operands[a])
+            arguments.append(Simplify.resolved(replaced, apply.operands[a]))
             a += 1
         }
 
@@ -1044,5 +1061,44 @@ public final class Inliner: SilPass {
         }
 
         _ = block.append(SilEdit.placed(BranchInst(blocks[callee.entry]!), block, apply.location))
+    }
+}
+
+/// What the inliner asks of a callee each time it is called, found once:
+/// kept only for a function that has had its own calls inlined, which
+/// changes no more while its callers have theirs.
+final class KnownCallees {
+    struct Facts {
+        let families: Set<String>
+        let callsItself: Bool
+        let comesBack: Bool
+        let allocatesForItself: Bool
+
+        /// Whether it has no loop, or is an adaptor, whose loop is its caller's.
+        let mayLoop: Bool
+    }
+
+    var finished: Set<SilFunction> = Set()
+    var facts: Dictionary<SilFunction, Facts> = [:]
+
+    init() { }
+
+    fn of(_ callee: SilFunction) -> Facts {
+        if let known = facts[callee] {
+            return known
+        }
+
+        let found = Facts(
+            families: Inliner.instructionFamilies(callee),
+            callsItself: Inliner.callsItself(callee),
+            comesBack: callee.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }),
+            allocatesForItself: Inliner.allocatesForItself(callee),
+            mayLoop: !Inliner.loops(callee) || Inliner.adaptor(callee),
+        )
+        if finished.contains(callee) {
+            facts[callee] = found
+        }
+
+        return found
     }
 }

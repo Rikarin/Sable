@@ -1,0 +1,133 @@
+module EveryFormatTests
+
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Serialize.Csv
+import Sable.Serialize.Json
+import Sable.Serialize.MessagePack
+import Sable.Serialize.Toml
+import Sable.Testing
+
+// What the formats' modules share, through each of them: one type written
+// and read by all, the paths and places of their errors, the numbers of the
+// text formats, and the binary formats' open arrays and maps.
+
+@derive(Serializable, Equatable, Debug)
+struct Reading {
+    var sensor: String
+    var value: F64
+    var counts: Int[>..]
+}
+
+let reading = Reading { sensor: "a", value: 0.25, counts: [1, 300, 70000, 5000000000] }
+
+@test
+fn oneTypeGoesThroughEveryFormat() throws {
+    assertEqual(try Json.decode(Reading.self, from: try Json.encode(reading)), reading)
+    assertEqual(try Toml.decode(Reading.self, from: try Toml.encode(reading)), reading)
+    assertEqual(try Cbor.decode(Reading.self, from: try Cbor.encode(reading)), reading)
+    assertEqual(try MessagePack.decode(Reading.self, from: try MessagePack.encode(reading)), reading)
+}
+
+@test
+fn anErrorsPathIsTheSameInEveryFormat() {
+    // Keys of a plain name and not, each a step of the path.
+    let nested = ["plain_1": ["it's": 1]]
+    let path = "$.plain_1['it\\'s']"
+    expectThrows(SerializeError.TypeMismatch(path: path, expected: "a string", found: "a number")) {
+        _ = try Json.decode([String: [String: String]].self, from: try Json.encode(nested))
+    }
+    expectThrows(SerializeError.TypeMismatch(path: path, expected: "a string", found: "an integer")) {
+        _ = try Toml.decode([String: [String: String]].self, from: try Toml.encode(nested))
+    }
+    expectThrows(SerializeError.TypeMismatch(path: path, expected: "a string", found: "an integer")) {
+        _ = try Cbor.decode([String: [String: String]].self, from: try Cbor.encode(nested))
+    }
+    expectThrows(SerializeError.TypeMismatch(path: path, expected: "a string", found: "an integer")) {
+        _ = try MessagePack.decode([String: [String: String]].self, from: try MessagePack.encode(nested))
+    }
+}
+
+@test
+fn aTextFormatsErrorSaysTheLineAndTheColumn() {
+    expect(describePosition(Position(offset: 7, line: 2, column: 3)) == "line 2, column 3")
+}
+
+// An array and a map begun without a count: the deterministic CBOR and
+// MessagePack put their header in once they end.
+@test
+fn aHeaderGoesInFrontOfWhatWasWritten() throws {
+    let cbor = CborEncoder(conformance: .Deterministic)
+    let messagePack = MessagePackEncoder()
+    try cbor.beginMap(count: none)
+    try cbor.encodeKey("k")
+    try cbor.beginSequence(count: none)
+    try cbor.encodeInt(1)
+    try cbor.encodeInt(2)
+    try cbor.endSequence()
+    try cbor.endMap()
+    try messagePack.beginMap(count: none)
+    try messagePack.encodeKey("k")
+    try messagePack.beginSequence(count: none)
+    try messagePack.encodeInt(1)
+    try messagePack.encodeInt(2)
+    try messagePack.endSequence()
+    try messagePack.endMap()
+    assertEqual(try cbor.bytes(), [0xA1, 0x61, 0x6B, 0x82, 1, 2])
+    assertEqual(try messagePack.bytes(), [0x81, 0xA1, 0x6B, 0x92, 1, 2])
+}
+
+// Which of the two lengths is wrong, and a map that ends at a key.
+@test
+fn anArrayOrAMapHoldsWhatItWasSaidTo() {
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "2 elements were declared and 1 written")) {
+        let encoder = CborEncoder()
+        try encoder.beginSequence(count: 2)
+        try encoder.encodeInt(1)
+        try encoder.endSequence()
+    }
+
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "1 entries were declared and 0 written")) {
+        let encoder = MessagePackEncoder()
+        try encoder.beginMap(count: 1)
+        try encoder.endMap()
+    }
+
+    expectThrows(SerializeError.InvalidValue(path: "$", reason: "a key was written without its value")) {
+        let encoder = MessagePackEncoder()
+        try encoder.beginMap(count: none)
+        try encoder.encodeKey("k")
+        try encoder.endMap()
+    }
+}
+
+@test(arguments: [
+    (0.0, "0"),
+    (-0.0, "-0"),
+    (3.0, "3"),
+    (-1.5, "-1.5"),
+    (1e21, "1e+21"),
+    (F64.nan, "null"),
+    (F64.infinity, "null"),
+    (-F64.infinity, "null"),
+])
+fn aNumberIsTheShortestTextOfIt(_ value: F64, _ text: String) {
+    expect(formatNumber(value) == text, formatNumber(value))
+}
+
+// Read where its digits are when it has fifteen or fewer, and rounded from
+// its text when it has more.
+@test(arguments: [
+    ("0", 0.0),
+    ("-12.5", -12.5),
+    ("123456789012345", 123456789012345.0),
+    ("0.1234567890123456789", 0.1234567890123456789),
+    ("9007199254740993", 9007199254740992.0),
+    ("1234567890123456", 1234567890123456.0),
+])
+fn aDecimalIsTheNearestF64(_ text: String, _ value: F64) throws {
+    var reader = CsvReader(text, dialect: CsvDialect(hasHeader: false))
+    expect(try reader.next())
+    assertEqual(try reader.float(0), value)
+    assertEqual(try Json.decode(F64.self, from: text), value)
+}

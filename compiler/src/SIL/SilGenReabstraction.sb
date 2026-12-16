@@ -412,6 +412,95 @@ extension SilGen {
         silModule.errorErasers[value.description] = (type: value, function: name)
     }
 
+    /// The eraser of an error whose type only the running program knows
+    /// ('Failed<T>' made in code compiled once and put in an existential),
+    /// which the runtime takes where no other is registered (#945): its
+    /// object is of an instance of a class generic over the error's type,
+    /// made at run time as a generic class's is, whose slots ask the
+    /// registry for the type's tables.
+    fn madeErrorEraser() {
+        let opaque = OpaqueType("E")
+        if silModule.errorErasers[opaque.description] != none {
+            return
+        }
+
+        let anyError = anyErrorType()
+        let declared = ClassType("any$Error$of$E")
+        declared.displayName = "any$Error$of<E>"
+        declared.superclass = anyError
+        declared.typeArguments = [opaque]
+        let box = silModule.addType(declared)
+        box.fields.append((name: "value", type: opaque))
+        box.vTable.append((method: SilGen.errorDescribeSlot, function: madeErrorDescriber(anyError)))
+        for slot in errorSlots(anyError) {
+            box.vTable.append((method: slot.slot, function: madeErrorSlot(anyError, slot) ?? errorSlotDefault(anyError, slot.slot, slot.type)))
+        }
+
+        // What gives an instance made at run time its superclass.
+        let above = SilFunction("$superclass$any$Error$of", FunctionType([.metadata], .metadata))
+        let aboveBlock = above.addBlock()
+        _ = aboveBlock.addArgument(.metadata)
+        _ = aboveBlock.append(ReturnInst(aboveBlock.append(MetadataInst(anyError))))
+        _ = silModule.add(above)
+        silModule.superclassAccessors["any$Error$of"] = above.name
+
+        let function = SilFunction("$erase$E", FunctionType([opaque, .metadata], anyError))
+        function.parameterNames.append(contentsOf: ["$error", "$metadata.E"])
+        let block = function.addBlock()
+        let given = block.addArgument(opaque)
+        _ = block.addArgument(.metadata)
+        let boxed = block.append(AllocRefInst(box))
+        _ = block.append(StoreInst(block.append(CopyValueInst(given)), block.append(RefElementAddrInst(boxed, 0)), .Init))
+        let own = block.append(CopyValueInst(block.append(UpcastInst(boxed, anyError))))
+        _ = block.append(DestroyValueInst(boxed))
+        _ = block.append(ReturnInst(own))
+        _ = silModule.add(function)
+        silModule.errorErasers[opaque.description] = (type: opaque, function: function.name)
+    }
+
+    /// The describe slot of such an error: written as '?' writes the value.
+    fn madeErrorDescriber(_ anyError: ClassType) -> String {
+        describesMadeTypes = true
+        let function = SilFunction("$error.describe$E", SilGen.errorDescriberType(anyError))
+        let block = function.addBlock()
+        let error = block.addArgument(anyError)
+        _ = block.addArgument(.int)
+        let metadata = block.append(BuiltinInst("box_metadata", .metadata, [error]))
+        let held = block.append(BuiltinInst("box_project", SilGen.heldValue, [error, metadata]))
+        _ = block.append(ReturnInst(block.append(BuiltinInst("generic_debug_describe", .string, [held, metadata]))))
+        _ = silModule.add(function)
+        return function.name
+    }
+
+    /// A slot of 'any Error' for such an error: the entry of the table the
+    /// registry has for its type. None where the entry is called otherwise.
+    fn madeErrorSlot(_ anyError: ClassType, _ slot: (slot: String, member: Symbol, type: FunctionType)) -> String? {
+        guard let protocolType = slot.member.containingSymbol as? NamedTypeSymbol,
+            let index = genericRequirements(protocolType).firstIndex(where: { $0.key == slot.slot }),
+            let entry = genericEntryType(protocolType, slot.member), entry.parameters.count == slot.type.parameters.count + 1,
+            entry.thrown == none, entry.result == slot.type.result else {
+            return none
+        }
+
+        let function = SilFunction("$error.\(slot.slot)$E", slot.type)
+        let block = function.addBlock()
+        let error = block.addArgument(anyError)
+        let metadata = block.append(BuiltinInst("box_metadata", .metadata, [error]))
+        var all: SilValue[>..] = [block.append(BuiltinInst("box_project", entry.parameters[0], [error, metadata]))]
+        var i = 1
+        while i < slot.type.parameters.count {
+            all.append(block.addArgument(slot.type.parameters[i]))
+            i += 1
+        }
+
+        all.append(metadata)
+        let table = block.append(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(protocolType))", .witnessTable, [metadata]))
+        let result = block.append(ApplyInst(block.append(BuiltinInst("witness_generic:\(index)", entry, [table])), entry.result, all))
+        _ = block.append(ReturnInst(slot.type.result == .unit ? none : result))
+        _ = silModule.add(function)
+        return function.name
+    }
+
     // -----------------------------------------------------------------------
     // Describers: what '"\(x)"' writes for a value of a type parameter's type
     // -----------------------------------------------------------------------

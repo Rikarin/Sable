@@ -2384,13 +2384,19 @@ public fn flourish() -> String {
 // a count of entries at every link. A unit changed links again with
 // ThinLTO's backend run for it and for the modules that import from it,
 // the rest's taken from the cache: fewer new entries than there were.
-// (Linux's clang may have no lld, and then links without ThinLTO.)
+// (Linux's clang may have no lld, and then links without ThinLTO.) The
+// program's own unit changed runs it for that one alone: no library imports
+// from the program, nor takes from it a constant both have (#927).
 sable -v build --release | grep -c lldltocache:\.\.[\\/]cache[\\/]thinlto.*lldltocachepolicy:prune_interval=0s:cache_size_files=256|cache_path_lto,\.\./cache/thinlto
 $ {python} -I -c "import glob; open('entries.txt', 'w').write(str(len(glob.glob('target/release/cache/thinlto/llvmcache-*'))))"
 copy edits/shapes-scale.sb shapes/src/lib.sb
 sable build --release | -
 $ {python} -I -c "import glob; b = int(open('entries.txt').read()); a = len(glob.glob('target/release/cache/thinlto/llvmcache-*')); print('kept' if 0 < b < a < 2 * b else 'entries: ' + str(b) + ' then ' + str(a))"
 $ target/release/app | grep circle
+$ {python} -I -c "import glob; open('entries.txt', 'w').write(str(len(glob.glob('target/release/cache/thinlto/llvmcache-*')))); s = open('src/main.sb', newline='').read(); open('src/main.sb', 'w', newline='').write(s.replace('zucchini', 'zebra'))"
+sable build --release | -
+$ {python} -I -c "import glob; b = int(open('entries.txt').read()); print(len(glob.glob('target/release/cache/thinlto/llvmcache-*')) - b, 'more')"
+$ target/release/app | grep zebra
 //=== units-a-program-cannot-be-compiled-in
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -3380,6 +3386,458 @@ public fn local() -> Type {
 
     return Inside.self
 }
+//=== a-boxed-value-is-written-out-in-another-package
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// (#928) A value boxed in one package and written out in another, plainly
+// and with '?', by its type's describer, which the boxing unit makes and the
+// build registers as a unit of the program writes values out by them.
+// However the box goes there:
+// returned, in a field, a collection, another box, a tuple or an optional,
+// given to a closure, thrown, as an 'AnyObject', as a class an object
+// derives from, by a cast the registry answers. Then the writing unit alone
+// changed and compiled, then the boxing one alone.
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+sable build --timings | grep Built app|whole
+$ target/dev/app
+copy edits/app.sb src/main.sb
+sable build --timings | grep Built app|whole|lowered:
+$ target/dev/app
+copy edits/plain.sb boxes/src/plain.sb
+sable build --timings | grep Built app|whole|lowered:
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kinds", "kinds"), .path("boxes", "boxes")],
+}
+//--- src/main.sb
+module App
+
+import Boxes
+import Kinds
+
+class Derived: Base {
+    var derived: Int = 9
+}
+
+/// A local class, boxed as the class it derives from.
+fn local() -> Base {
+    class Inside: Base {
+        var inside: Int = 4
+    }
+
+    return Inside()
+}
+
+fn show(_ label: String, _ value: any Any) {
+    print("\(label): \(value) | \(value:?)")
+}
+
+@main
+fn main() {
+    let top = plain()
+    print("\(top) | \(top:?)")
+    print(top)
+    show("struct", top)
+    show("enum", shade())
+    show("union", shape())
+    show("class", counter())
+    show("formatted", meters())
+    show("generic", pair())
+    show("generic function", erased(Shade.light))
+    show("array", array())
+    show("tuple", tuple())
+    show("optional", optional())
+    show("box in a box", boxed())
+    show("closure", closure()())
+    visit({ value in show("to a closure", value) })
+    show("field", Holder())
+    show("dictionary", Holder().all)
+    show("default", defaulted())
+    do {
+        try throwing()
+    } catch let e {
+        print("thrown: \(e) | \(e:?)")
+    }
+
+    show("error as any Any", failure())
+    show("subclass", middle())
+    show("subclass of this package", boxing(Derived()))
+    show("local subclass", boxing(local()))
+    show("generic subclass", boxing(Made(Seconds(6))))
+    show("object", object(Alone()))
+    show("optional object", object(maybe(Maybe()) ?? Alone()))
+    if let value = cast(Asked()) {
+        show("cast in its unit", value)
+    }
+
+    if let value = given() as? any Extra {
+        show("cast of an object", value)
+    }
+
+    if let value = boxed() as? any Named {
+        show("cast of a box", value)
+    }
+
+    print("grown: \(grow(Seven(), 2)) \(grow(Seven(), 0):?)")
+}
+//--- edits/app.sb
+module App
+
+import Boxes
+import Kinds
+
+@main
+fn main() {
+    let value = plain()
+    print("again: \(value) | \(value:?)")
+}
+//--- edits/plain.sb
+module Boxes
+
+import Kinds
+
+/// A value boxed, of another type than it was.
+public fn plain() -> any Named => Meters(1)
+//--- kinds/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kinds", version: "0.1.0" }
+//--- kinds/src/lib.sb
+module Kinds
+
+public protocol Named {
+    fn name() -> String
+}
+
+public protocol Extra {
+    fn extra() -> Int
+}
+
+public struct Top: Named {
+    public let n: Int
+    public init() { n = 3 }
+    public fn name() -> String => "top"
+}
+
+public enum Shade: Named {
+    light
+    dark
+    public fn name() -> String => "shade"
+}
+
+public union Shape: Named {
+    circle(Int)
+    square(side: Int)
+    public fn name() -> String => "shape"
+}
+
+public final class Counter: Named {
+    public var count: Int
+    public init() { count = 7 }
+    public fn name() -> String => "counter"
+}
+
+public struct Meters: Named, Formattable {
+    public let value: Int
+    public init(_ value: Int) { self.value = value }
+    public fn name() -> String => "meters"
+    public fn format(_ spec: FormatSpec) -> String => spec.padded("\(value) m")
+}
+
+public struct Seconds {
+    public let value: Int
+    public init(_ value: Int) { self.value = value }
+}
+
+public struct Seven: Named {
+    public let seven: Int
+    public init() { seven = 7 }
+    public fn name() -> String => "seven"
+}
+
+public struct Pair<T>: Named {
+    public let a: T
+    public init(_ a: T) { self.a = a }
+    public fn name() -> String => "pair"
+}
+
+public struct Failed: Error {
+    public let code: Int
+    public init(_ code: Int) { self.code = code }
+}
+
+public open class Base {
+    public var base: Int
+    public init() { base = 1 }
+}
+
+public class Middle: Base {
+    public var middle: Int = 2
+}
+
+public class Made<T>: Base {
+    public let made: T
+    public init(_ made: T) {
+        self.made = made
+        super.init()
+    }
+}
+
+public final class Alone {
+    public var alone: Int = 5
+    public init() { }
+}
+
+public final class Maybe {
+    public var maybe: Int = 6
+    public init() { }
+}
+
+public final class Given: Extra {
+    public var given: Int = 8
+    public init() { }
+    public fn extra() -> Int => 1
+}
+
+public open class Unsaid {
+    public init() { }
+}
+
+public class Asked: Unsaid, Extra {
+    public var asked: Int = 10
+    public fn extra() -> Int => 2
+}
+//--- boxes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "boxes", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- boxes/src/lib.sb
+module Boxes
+
+import Kinds
+
+public fn shade() -> any Named => Shade.dark
+public fn shape() -> any Named => Shape.square(side: 4)
+public fn counter() -> any Named => Counter()
+public fn meters() -> any Named => Meters(5)
+public fn pair() -> any Named => Pair(Meters(6))
+public fn erased<T: Named>(_ value: T) -> any Any => Pair(value)
+
+public fn array() -> any Any {
+    let first: any Named = Top()
+    return [first, Counter()] as (any Named)[]
+}
+
+public fn tuple() -> any Any => (1, Meters(2))
+
+public fn optional() -> any Any {
+    let value: Seconds? = Seconds(4)
+    return value
+}
+
+public fn boxed() -> any Any => plain()
+public fn closure() -> () -> any Named => { Meters(8) }
+public fn visit(_ body: (any Any) -> Void) { body(Seconds(1)) }
+public fn defaulted(_ value: any Any = Pair(Seconds(2))) -> any Any => value
+
+public struct Holder {
+    public let held: any Named
+    public var all: [String: any Any] = ["k": Pair(Shade.dark)]
+    public init() { held = Counter() }
+}
+
+public fn throwing() throws { throw Failed(9) }
+public fn failure() -> any Any => Failed(3)
+
+public fn middle() -> any Any {
+    let value: Base = Middle()
+    return value
+}
+
+public fn boxing(_ value: Base) -> any Any => value
+public fn object(_ value: AnyObject) -> any Any => value
+public fn maybe(_ value: Maybe?) -> AnyObject? => value
+public fn cast(_ value: Unsaid) -> (any Extra)? => value as? any Extra
+public fn given() -> AnyObject => Given()
+
+/// Code compiled once, which boxes a value of a type it made.
+public fn grow<T: Named>(_ value: T, _ n: Int) -> any Named => n == 0 ? value : grow(Pair(value), n - 1)
+//--- boxes/src/plain.sb
+module Boxes
+
+import Kinds
+
+/// A value boxed.
+public fn plain() -> any Named => Top()
+//=== a-type-another-package-opens-has-its-value-written-out
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#928) A value made and boxed by code that is given its type as a 'Type',
+// in a package that names no such type: the one that took the 'Type' — named,
+// asked of a value, an argument of one it named — has its describer.
+sable build --timings | grep Built app|whole
+$ target/dev/app
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kinds", "kinds"), .path("opener", "opener")],
+}
+//--- src/main.sb
+module App
+
+import Kinds
+import Opener
+
+struct Own: Made {
+    let n: Int = 1
+    init() { }
+}
+
+struct OwnBox<T>: Made {
+    var items: T[>..]
+    init() { items = [] }
+}
+
+fn through<T: Made>() -> any Made => made(T.self)
+fn nested<T>(_ type: T.Type) -> any Made => made(Box<T>.self)
+fn typeOf<T>(_ value: T) -> Type => type(of: value)
+
+@main
+fn main() {
+    print("\(made(Own.self)) \(made(Own.self):?)")
+    print("\(made(OwnBox<Int>.self)) \(made(OwnBox<Int>.self):?)")
+    print("\(made(Box<Int>.self)) \(made(Box<Int>.self):?)")
+    print("\(through<Box<String>>()) \(nested(Bool.self))")
+    print("\(made(typeOf(Box<Own>())))")
+    print("\(made(OwnBox.self.arguments(of: OwnBox<Box<Char>>.self)![0]))")
+    print("\(made(Box.self.instantiate([Own.self])!))")
+}
+//--- kinds/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kinds", version: "0.1.0" }
+//--- kinds/src/lib.sb
+module Kinds
+
+public protocol Made {
+    init()
+}
+
+public struct Box<T>: Made {
+    public var items: T[>..]
+    public init() { items = [] }
+}
+//--- opener/package.sb
+import Sable.Build
+
+let manifest = Package { name: "opener", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- opener/src/lib.sb
+module Opener
+
+import Kinds
+
+fn madeOf<T: Made>(_ type: T.Type) -> T => T()
+
+/// A value of the type, made.
+public fn made(_ type: Type) -> any Made {
+    guard type.isSubtype(of: (any Made).self) else {
+        fatalError("not made: \(type)")
+    }
+
+    return madeOf(type)
+}
+//=== a-boxed-value-is-written-out-in-another-cut-of-its-package
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// (#928) The same across the cuts of one package: the file that boxes and
+// the file that writes out, each padded past half of the most a unit holds,
+// are in two units of one module. The other cut's class derives from one
+// that is not open, and a local one does.
+$ {python} -I -c "pad = '// ' + 'x' * 96 + '\n'; [open(p, 'a', encoding='utf-8', newline='').write(pad * 13000) for p in ('big/src/a.sb', 'big/src/b.sb')]"
+sable build --timings | grep Built app|whole
+$ target/dev/app
+sable build --release --timings | grep Built app|whole
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("big", "big")],
+}
+//--- src/main.sb
+module App
+
+import Big
+
+@main
+fn main() {
+    showAll()
+}
+//--- big/package.sb
+import Sable.Build
+
+let manifest = Package { name: "big", version: "0.1.0" }
+//--- big/src/a.sb
+module Big
+
+class Kind {
+    var kind: Int = 1
+}
+
+struct Pair<T> {
+    let a: T
+    let b: T
+}
+
+struct Top {
+    let n: Int = 3
+}
+
+enum Shade {
+    light
+    dark
+}
+
+fn boxes() -> (any Any)[] => [Top(), Shade.dark, Kind(), Pair(a: Top(), b: Top())]
+
+fn boxing(_ kind: Kind) -> any Any => kind
+//--- big/src/b.sb
+module Big
+
+class Other: Kind {
+    var other: Int = 2
+}
+
+/// Writes out what the other file boxed.
+public fn showAll() {
+    class Local: Kind {
+        var local: Int = 5
+    }
+
+    for value in boxes() {
+        print("\(value) | \(value:?)")
+        print(value)
+    }
+
+    print(boxing(Other()))
+    print(boxing(Local()))
+}
 //=== a-line-moved-compiles-again-only-the-units-that-lower-what-moved
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -3699,3 +4157,252 @@ public fn fromB() -> String {
     return "b: \(lineOf(1)) made \(Made().line) \(twice("b"))"
 }
 
+//=== an-instance-opened-in-another-unit-is-in-the-box-a-cast-looks-for
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 1800
+// (#929) An instance of a generic type only the program's unit and the
+// looker's name, opened and boxed in the opener's: the opened call's result,
+// and a value put in an 'any Any' by code that knows only its metadata, of a
+// type no opened call boxes. Both are in the box 'is' and 'as?' look for, as
+// each unit that names the box's class makes its boxer.
+sable build --timings | grep Built app|whole
+$ target/dev/app
+sable build --release | -
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("kinds", "kinds"), .path("opener", "opener"), .path("looker", "looker")],
+}
+//--- src/main.sb
+module App
+
+import Kinds
+import Looker
+import Opener
+
+fn main() {
+    let box: Type = Box<Int>.self
+    let crate: Type = Crate<Int>.self
+    let value = made(box)
+    print(value.name())
+    print("\(value is Box<Int>) \(value is Box<String>) \(isBox(value))")
+    if let known = value as? Box<Int> {
+        print(known.items.count)
+    }
+
+    print(title(crate))
+    let held = heldAs(Crate<Int>())
+    print("\(held is Crate<Int>) \(held is Box<Int>) \(isCrate(held))")
+}
+//--- kinds/package.sb
+import Sable.Build
+
+let manifest = Package { name: "kinds", version: "0.1.0" }
+//--- kinds/src/lib.sb
+module Kinds
+
+/// A type that makes itself.
+public protocol Made {
+    init()
+    fn name() -> String
+}
+
+/// One that is only asked about.
+public protocol Asked {
+    fn name() -> String
+}
+
+/// One that is Made.
+public struct Box<T>: Made {
+    public var items: T[>..]
+    public init() { items = [] }
+    public fn name() -> String => "box"
+}
+
+/// One that is Asked.
+public struct Crate<T>: Asked {
+    public var items: T[>..] = []
+    public init() {}
+    public fn name() -> String => "crate"
+}
+//--- opener/package.sb
+import Sable.Build
+
+let manifest = Package { name: "opener", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- opener/src/lib.sb
+module Opener
+
+import Kinds
+
+fn madeOf<T: Made>(_ type: T.Type) -> T => T()
+fn titleOf<T: Asked>(_ type: T.Type) -> String => "\(type)"
+
+/// A value of the type, made.
+public fn made(_ type: Type) -> any Made {
+    guard type.isSubtype(of: (any Made).self) else {
+        fatalError("not made: \(type)")
+    }
+
+    return madeOf(type)
+}
+
+/// The type's title.
+public fn title(_ type: Type) -> String {
+    guard type.isSubtype(of: (any Asked).self) else {
+        fatalError("not asked: \(type)")
+    }
+
+    return titleOf(type)
+}
+
+fn again<T: Asked>(_ value: T) -> any Any => value
+
+/// The value, boxed by code that knows its type only by its metadata.
+public fn heldAs(_ value: any Asked) -> any Any => again(value)
+//--- looker/package.sb
+import Sable.Build
+
+let manifest = Package { name: "looker", version: "0.1.0", dependencies: [.path("kinds", "../kinds")] }
+//--- looker/src/lib.sb
+module Looker
+
+import Kinds
+
+/// Whether the value is a box of integers.
+public fn isBox(_ value: any Any) -> Bool => value is Box<Int>
+
+/// Whether the value is a crate of integers.
+public fn isCrate(_ value: any Any) -> Bool => value is Crate<Int>
+
+//=== an-error-is-cast-caught-and-described-in-another-unit
+//@ env: SABLE_CHECK_LEAKS=1
+// An 'any Error' in an 'any Any' made in one package is asked, cast and
+// written out in another, whichever of the two casts it (#948), and a class
+// derived in one is caught as its base in the other (#949).
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("base", "base")],
+}
+//--- src/main.sb
+module App
+
+import Base
+
+struct Own: Error, Named { let name: String }
+@immutable final class Worse: Fault { init() { super.init(8) }
+    override var name: String => "worse" }
+protocol Other { var other: String { get } }
+extension Missing: Other { var other: String => "other \(name)" }
+
+@main
+fn main() {
+    let m = made(1)
+    print("\(m is Missing) \(isMissing(m)) \(nameOf(m)) \((m as? any Named)?.name ?? "-") \(type(of: m))")
+    let h = made(2)
+    print("\(h is Missing) \(isMissing(h)) \(nameOf(h)) \((h as? any Named)?.name ?? "-") \(type(of: h)) \(h as? AnyObject == none)")
+    let own: any Error = Own(name: "own")
+    print("\(nameOf(own)) \(errorName(own)) \(type(of: own as any Any)) \(own as any Any)")
+    for i in 0..<2 {
+        do { try thrower(i) } catch { print("\((error as? any Named)?.name ?? "-") \(error is any Named) \((error as? any Other)?.other ?? "-") \(error)") }
+    }
+    print(catches({ throw Worse() }))
+    print(catches({ throw Fault(1) }))
+    print(catches({ throw Own(name: "x") }))
+    print("\(m)")
+    print("\(h)")
+}
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package { name: "base", version: "0.1.0" }
+//--- base/src/lib.sb
+module Base
+
+public protocol Named { var name: String { get } }
+public struct Point { public let x: Int
+    public init(x: Int) { self.x = x } }
+public struct Missing: Error, Named { public let name: String
+    public init(name: String) { self.name = name } }
+struct Hidden: Error, Named { let name: String }
+@immutable public open class Fault: Error, Named { public let code: Int
+    public init(_ code: Int) { self.code = code }
+    public open var name: String => "fault \(code)" }
+
+public fn made(_ i: Int) -> any Any {
+    if i == 0 { return Point(x: 3) }
+    let e: any Error = i == 1 ? Missing(name: "m") : Hidden(name: "h")
+    return e
+}
+public fn thrower(_ i: Int) throws {
+    if i == 0 { throw Missing(name: "t") }
+    throw Hidden(name: "h")
+}
+public fn isMissing(_ a: any Any) -> Bool => (a as? Missing) != none
+public fn nameOf(_ a: any Any) -> String => (a as? any Named)?.name ?? "none"
+public fn errorName(_ e: any Error) -> String => (e as? any Named)?.name ?? "none"
+public fn catches(_ f: () throws -> ()) -> String {
+    do { try f() }
+    catch let b as Fault { return "Fault \(b.code) \(b.name)" }
+    catch { return "other" }
+    return "nothing"
+}
+//=== a-conformance-under-a-condition-of-another-unit
+// A protocol's extension with a condition, and a generic class's, declared
+// in one unit and met, or not, by types of another (#977, #978): the casts
+// are in the first, which knows none of the types.
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("ranks", "ranks")],
+}
+//--- src/main.sb
+module App
+
+import Ranks
+
+struct With: Plain, Ranked { fn rank() -> Int => 7 }
+struct Without: Plain { }
+final class OfInt: Cell<Int> { init() { super.init(3) } }
+final class OfText: Cell<String> { init() { super.init("text") } }
+final class Derived<T>: Cell<T> { init(_ value: T) { super.init(value) } }
+
+fn main() {
+    print("\(use(With())) \(cast(With())) \(cast(Without())) \(castPlain(With())) \(castPlain(Without()))")
+    print("\(use(OfInt())) \(cast(OfInt())) \(cast(OfText()))")
+    print("\(use(Derived(4))) \(cast(Derived(4))) \(cast(Derived("text")))")
+}
+//--- ranks/package.sb
+import Sable.Build
+
+let manifest = Package { name: "ranks", version: "0.1.0" }
+//--- ranks/src/lib.sb
+module Ranks
+
+public protocol Ranked { fn rank() -> Int }
+extension Int: Ranked { public fn rank() -> Int => self }
+public protocol Shown { fn show() -> Int }
+public protocol Plain { }
+extension Plain: Shown where Self: Ranked { public fn show() -> Int => self.rank() * 10 }
+
+public open class Cell<T> {
+    public let value: T
+    public init(_ value: T) { self.value = value }
+}
+extension Cell: Shown where T: Ranked { public fn show() -> Int => self.value.rank() }
+
+public fn use(_ value: any Shown) -> Int => value.show()
+public fn cast(_ value: any Any) -> Int => (value as? any Shown)?.show() ?? -1
+public fn castPlain(_ value: any Plain) -> Int => (value as? any Shown)?.show() ?? -1

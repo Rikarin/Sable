@@ -28,7 +28,10 @@ public struct FrontEndCheck {
     /// pipeline it got ('stage:type-checked', 'stage:lowered',
     /// 'stage:verified', 'stage:round-tripped', 'stage:async-lowered',
     /// 'stage:optimised') — and the promise it broke, if one.
-    public static fn compile(_ source: String) -> (features: Set<String>, broken: String?) {
+    ///
+    /// 'verification': when the runs of the passes verify the module; none,
+    /// as this build of the compiler does (SilPassManager.verification).
+    public static fn compile(_ source: String, verification: SilVerification? = none) -> (features: Set<String>, broken: String?) {
         var features = Set<String>()
         let host = NativeTarget.host
         let options = ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))
@@ -45,9 +48,21 @@ public struct FrontEndCheck {
         // declarations and signatures. The library's bodies are most of the
         // program, and are checked only for a source with no error of its
         // own, which goes on.
+        //
+        // The library's declarations come from its symbols where a compile
+        // that checked it whole kept them, as a build's do (Pipeline,
+        // Library.keptSymbols): its files are then parsed and bound only
+        // where the program reaches them, rather than for every input
+        // (#934).
+        let library = Library.forProgram([tree], options)
         var files: SourceFile[>..] = [tree]
-        files.append(contentsOf: Library.forProgram([tree], options))
-        let compilation = Compilation(files, options)
+        files.append(contentsOf: library)
+        var kept: LibrarySymbols[>..] = []
+        if let symbols = Library.keptSymbols([tree], library, options) {
+            kept.append(symbols)
+        }
+
+        var compilation = Compilation.create(files, options, libraries: kept)
         let model = compilation.getSemanticModel(tree)
         var own = model.getDiagnostics()
         own.append(contentsOf: compilation.getDiagnostics())
@@ -70,7 +85,14 @@ public struct FrontEndCheck {
         // bodies too, until they are known to check cleanly with a program
         // that cannot change that (LibraryCheck), and what the source
         // declares can reach into them.
-        let check = LibraryCheck.checkFor(compilation, [tree])
+        var check = LibraryCheck.checkFor(compilation, [tree])
+        // Its bodies checked whole, or the program reaching into them: the
+        // library declared from its source, as a build declares it then.
+        if compilation.isAgainstInterface && check?.skipped == none {
+            compilation = Compilation(files, options)
+            check = LibraryCheck.checkFor(compilation, [tree])
+        }
+
         let standard = check?.skipped
         let checkedWhole = check != none && standard == none
         let all = standard.map({ skipped in
@@ -84,10 +106,6 @@ public struct FrontEndCheck {
 
         if failed {
             return (features: features, broken: none)
-        }
-
-        if checkedWhole {
-            check?.passed()
         }
 
         features.insert("stage:type-checked")
@@ -111,19 +129,26 @@ public struct FrontEndCheck {
             return (features: features, broken: problems)
         }
 
+        // Checked, lowered and verified whole with the program: the library
+        // checks cleanly, and its symbols are kept for the inputs after
+        // this one, as a build keeps them (Pipeline.beforeMakingAgain).
+        if checkedWhole, let whole = check {
+            whole.passed()
+            if !whole.always {
+                Library.keepSymbols([tree], whole.library, options, SilGen.constantValues(compilation))
+            }
+        }
+
         SilPassManager.removeUnreachable(silModule)
 
         // As lowered, for the optimising passes below: read back from its
         // text, a copy of the module the printer and the parser must agree on.
         let lowered = SilPrinter.print(silModule)
+        // The run verifies the module after its last pass, if not each.
         do {
-            try SilPassManager.run(silModule, SilPassManager.defaultPasses)
+            try SilPassManager.run(silModule, SilPassManager.defaultPasses, verification: verification)
         } catch {
             return (features: features, broken: "the passes failed: \(error.message)")
-        }
-
-        if let problems = FrontEndCheck.unverified(silModule, "the passes") {
-            return (features: features, broken: problems)
         }
 
         features.insert("stage:verified")
@@ -159,17 +184,28 @@ public struct FrontEndCheck {
         }
 
         do {
-            try SilPassManager.run(optimised, SilPassManager.optimisingPasses)
+            try SilPassManager.run(optimised, SilPassManager.optimisingPasses, verification: verification)
         } catch {
             return (features: features, broken: "the optimising passes failed: \(error.message)")
         }
 
-        if let problems = FrontEndCheck.unverified(optimised, "the optimising passes") {
-            return (features: features, broken: problems)
-        }
-
         features.insert("stage:optimised")
         return (features: features, broken: none)
+    }
+
+    /// What 'compile' finds broken, for a fuzzer, which runs very many
+    /// inputs: most verified only as lowered and after the last pass of
+    /// each run (FuzzVerification, #934).
+    public static fn brokenForFuzzing(_ source: String) -> String? {
+        if FuzzVerification.eachPass(source) {
+            return FrontEndCheck.compile(source).broken
+        }
+
+        guard let found = FrontEndCheck.compile(source, verification: .Ends).broken else {
+            return none
+        }
+
+        return FuzzVerification.report(found, FrontEndCheck.compile(source, verification: .EachPass).broken)
     }
 
     /// What the verifier says of the module after 'what', or none.

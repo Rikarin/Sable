@@ -80,7 +80,7 @@ WASI_MODULES = {"Sable.Core", "Sable.Text", "Sable.IO.Hashing", "Sable.Math", "S
 MOBILE_MODULES = {"Sable.Core", "Sable.Math.Geometry"}
 TSAN_MODULES = {"Sable.Collections", "Sable.Concurrency"}
 VECTOR_MODULES = {"Sable.Core", "Sable.Collections", "Sable.IO.Hashing", "Sable.Math", "Sable.Text",
-                  "Sable.Serialize"}
+                  "Sable.Serialize.Csv", "Sable.Serialize.Json"}
 CROSS_EXAMPLES = ("examples/01-hello.sb", "examples/02-shapes.sb")
 
 # What is built or behaves otherwise on each system (#773): a change to one

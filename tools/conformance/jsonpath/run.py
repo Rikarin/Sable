@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Serialize's JSONPath against the JSONPath Compliance Test Suite.
+"""Sable.Serialize.Json's JSONPath against the JSONPath Compliance Test Suite.
 
     python3 -I tools/conformance/jsonpath/run.py <jsonpath-compliance-test-suite>
 

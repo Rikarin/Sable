@@ -605,6 +605,9 @@ def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
     # Only stage 1's compiler may read the checkout's library: the later
     # ones embed it.
     environment.pop("SABLE_LIBRARY_SOURCE", None)
+    # compiler/ is the largest program there is to verify the SIL of, which a
+    # --release build does not do unless asked; the program is the same.
+    environment.setdefault("SABLE_VERIFY_PASSES", "once")
     kept = []
     for stage in range(1, count + 1):
         # Each stage from nothing: the target directory's build cache is

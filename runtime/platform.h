@@ -250,6 +250,25 @@ static void platform_at_thread_exit(void *value);
 static int processor_count(void);
 // Lets another thread run: a spin that has waited long enough.
 static void thread_yield(void);
+// Puts the calling thread to sleep while the word holds 'expected', until
+// word_wake is called for its address, or for so many nanoseconds at most
+// where they are not negative; returns at once where the word holds
+// something else. The system compares and puts to sleep as one step, against
+// word_wake's: a word changed before a wake is seen by the one or the other.
+// May return for no reason: the caller looks at the word again. Neither
+// allocates, nor changes errno. word_wake wakes one thread that sleeps on the
+// address, if one does, and does not read the word, which may be freed by then.
+// Not on Apple's systems, whose call for it is public only from macOS 14.4:
+// they have a lock of a word instead (os_unfair_lock), which threads.c takes.
+#if !defined(__APPLE__)
+static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds);
+static void word_wake(int32_t *word);
+// A full barrier on every processor that runs a thread of this process, as if
+// each had one between two of its instructions: what lets a thread that
+// seldom comes pay for the order of those that often do. False where the
+// system has none.
+static bool process_barrier(void);
+#endif
 
 // ---- Topology (topology.c) ---------------------------------------------------
 

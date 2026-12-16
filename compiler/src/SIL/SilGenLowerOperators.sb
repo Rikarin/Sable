@@ -609,11 +609,12 @@ extension FunctionLowering {
         return result
     }
 
-    /// What '===' compares: a class reference, or an optional one.
-    static fn isIdentityOperand(_ type: SilType) -> Bool => type is ClassType || FunctionLowering.optionalClass(type) != none
+    /// What '===' compares: a reference to an object, of a class or an
+    /// 'AnyObject', or an optional one.
+    static fn isIdentityOperand(_ type: SilType) -> Bool => SilType.isObjectReference(type) || FunctionLowering.optionalClass(type) != none
 
     static fn optionalClass(_ type: SilType) -> EnumType? {
-        guard let optional = FunctionLowering.optionalOf(type), optional.payload is ClassType else {
+        guard let optional = FunctionLowering.optionalOf(type), SilType.isObjectReference(optional.payload) else {
             return none
         }
 
@@ -630,7 +631,7 @@ extension FunctionLowering {
             optional = leftOptional
         } else {
             guard let other = FunctionLowering.optionalClass(right.type) else {
-                return identicalObjects(left.type as! ClassType, left, right.type as! ClassType, right)
+                return identicalObjects(left, right)
             }
 
             // An object is never none: only the other's object can be it.
@@ -671,11 +672,18 @@ extension FunctionLowering {
         return result
     }
 
-    /// Two objects seen as the same class, the subclass's side as its base.
-    /// Two classes neither derives from never share an object.
-    fn identicalObjects(_ leftClass: ClassType, _ left: SilValue, _ rightClass: ClassType, _ right: SilValue) -> SilValue {
-        if leftClass == rightClass {
+    /// Two objects seen as the same class, the subclass's side as its base,
+    /// or an object and an 'AnyObject' as two Objects. Two classes neither
+    /// derives from never share an object.
+    fn identicalObjects(_ left: SilValue, _ right: SilValue) -> SilValue {
+        if left.type == right.type {
             return emit(BuiltinInst("ref_identical", .bool, [left, right]))
+        }
+
+        guard let leftClass = left.type as? ClassType, let rightClass = right.type as? ClassType else {
+            let leftObject = left.type == .object ? left : emit(UpcastInst(left, .object))
+            let rightObject = right.type == .object ? right : emit(UpcastInst(right, .object))
+            return emit(BuiltinInst("ref_identical", .bool, [leftObject, rightObject]))
         }
 
         if rightClass.isSubclassOf(leftClass) {
@@ -694,13 +702,10 @@ extension FunctionLowering {
     ///
     /// Two values held compare by their built-in comparison or, where there
     /// is none, by the one the binder bound over stand-ins for them
-    /// ('byPayload'): a type's own '==', or a tuple's element by element.
+    /// ('byPayload'): a type's own '==', or a tuple's element by element. A
+    /// 'switch' has none bound, and compares as it does what is no optional.
     fn optionalEquals(_ optional: EnumType, _ payloadType: SilType, _ left: SilValue, _ right: SilValue, _ at: BoundNode, byPayload: StructuralComparison? = none) -> SilValue? {
         let compare = "cmp_eq_\(payloadType)"
-        if SilBuiltins.find(compare) == none && byPayload == none {
-            return missing(at, "comparing optionals of \(payloadType)")
-        }
-
         let someCase = optional.caseIndex("Some")
         let leftSome = function.addBlock()
         let leftValue = FunctionLowering.payload(leftSome, payloadType)
@@ -723,6 +728,12 @@ extension FunctionLowering {
             bindPayload(comparison.right, rightValue, at)
             guard let same = expression(comparison.equal) else {
                 return none
+            }
+
+            branch(after, [same])
+        } else {
+            guard let same = valuesEqual(leftValue, rightValue, at) else {
+                return missing(at, "comparing optionals of \(payloadType)")
             }
 
             branch(after, [same])
@@ -751,7 +762,7 @@ extension FunctionLowering {
     /// local, so a payload of references is held unretained, as a loop's
     /// element is (#660); anything else is the local's own copy.
     fn bindPayload(_ local: LocalSymbol, _ payload: SilValue, _ at: BoundNode) {
-        if payload.type.isTrivial || SilType.isIndirect(payload.type) || (payload.type as? NominalType)?.isNoncopyable == true || boxed.contains(local) {
+        if payload.type.isTrivial || SilType.isIndirect(payload.type) || SilGen.holdsMoveOnly(payload.type) || boxed.contains(local) {
             bindLocal(local, owned(payload), at.syntax, declaration: true)
             return
         }
@@ -790,7 +801,7 @@ extension FunctionLowering {
     /// The binder has checked it is exhaustive, so failing every arm cannot
     /// happen. The subject lives until an arm is chosen.
     fn matchValue(_ matched: BoundMatch) -> SilValue? {
-        guard let subject = expression(matched.subject) else {
+        guard var subject = expression(matched.subject) else {
             return none
         }
 
@@ -844,10 +855,23 @@ extension FunctionLowering {
             scopes.append([])
             _ = hold(subject)
             let taken = takenPayload(arm, matched.subject, subject)
+            let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
+            let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && takesInPieces(arm.patterns[0], subject)
+            // 'case let f where f.n > 1': the name has the subject while the
+            // 'where' is asked, and gives it back where it does not hold (#991).
+            let returned = pieces ? (arm.patterns[0] as? BoundBindingPattern)?.local : none
             if arm.isDefault {
                 branch(body)
+            } else if whole {
+                // The binding has the subject itself, which is held no more:
+                // it cannot be copied (#972).
+                pattern(arm.patterns[0], unhold(subject), body, nextArm)
             } else if let binding = taken {
                 takePayload(binding, subject, body, nextArm)
+            } else if returned != none {
+                pattern(arm.patterns[0], unhold(subject), body, nextArm)
+            } else if pieces {
+                takeInPieces(arm.patterns[0], subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
             } else {
                 for i in 0..<arm.patterns.count {
                     let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
@@ -857,14 +881,17 @@ extension FunctionLowering {
             }
 
             current = body
-            if let guardExpression = arm.guardExpression {
+            if let guardExpression = arm.guardExpression, !pieces || returned != none {
                 let guarded = mark(function.addBlock(), decision, index)
-                condition(guardExpression, guarded, nextArm)
+                if returned == none || !movesLent(guardExpression, { $0 === returned }) {
+                    condition(guardExpression, guarded, nextArm)
+                }
+
                 current = guarded
             }
 
             _ = unhold(subject)
-            if taken == none {
+            if taken == none && !whole && !pieces {
                 destroy(subject)
             }
 
@@ -899,6 +926,16 @@ extension FunctionLowering {
             // the next.
             let bound = scopes.removeLast()
             current = nextArm
+            if let local = returned, let guardExpression = arm.guardExpression {
+                locate(guardExpression.syntax)
+                var borrows: SilValue[>..] = []
+                if let at = localAddress(local, guardExpression.syntax, &borrows) {
+                    subject = emit(LoadInst(at, .Take))
+                }
+
+                endAll(borrows)
+            }
+
             if FunctionLowering.bindsBeforeFailing(arm) {
                 scopes.append(bound)
                 runDefers(scopes.count - 1)
@@ -1006,25 +1043,43 @@ extension FunctionLowering {
         return node.children.contains(where: { FunctionLowering.binds($0) })
     }
 
+    /// Whether a pattern is a binding of the whole subject, 'case let f',
+    /// and that a move-only value the pattern's statement owns: the binding
+    /// takes it, as it cannot have a copy (#972).
+    fn takesWhole(_ pattern: BoundPattern, _ subject: SilValue) -> Bool => pattern is BoundBindingPattern && isOwned(subject) && SilGen.isMoveOnly(subject.type)
+
     /// The binding an arm takes the payload of a moved subject into,
     /// rather than copy it out of the subject and destroy that ('match move
     /// value { case .Some(let v) => … }', #832): the arm's one pattern, with
     /// no guard, binds the whole payload of a case held by value. Another
     /// arm then has nothing to destroy. Not a temporary's: one copied out of
     /// what holds it, the passes borrow instead, and a take would keep the
-    /// copy.
+    /// copy; unless it is move-only, and cannot be copied (#972).
     fn takenPayload(_ arm: BoundMatchArm, _ written: BoundExpression, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
-        guard let moved = written as? BoundUnaryOperator, moved.operatorKind == .Move, !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none, isOwned(subject),
-            let enumType = subject.type as? EnumType else {
+        let moved = (written as? BoundUnaryOperator)?.operatorKind == .Move
+        guard moved || SilGen.isMoveOnly(subject.type), !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none else {
+            return none
+        }
+
+        return takenPayload(arm.patterns[0], subject)
+    }
+
+    /// The binding a pattern takes the whole payload of a case of an owned
+    /// subject into, if it is one that can.
+    fn takenPayload(_ pattern: BoundPattern, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
+        guard isOwned(subject), let enumType = subject.type as? EnumType else {
             return none
         }
 
         var found: (binding: BoundBindingPattern, caseIndex: Int)? = none
-        if let unionCase = arm.patterns[0] as? BoundUnionCasePattern, unionCase.payload.count == 1, unionCase.unionCase.payload.count == 1,
+        if let unionCase = pattern as? BoundUnionCasePattern, unionCase.payload.count == 1, unionCase.unionCase.payload.count == 1,
             let binding = unionCase.payload[0] as? BoundBindingPattern {
             found = (binding: binding, caseIndex: enumType.caseIndex(unionCase.unionCase.name))
-        } else if let somePattern = arm.patterns[0] as? BoundSomePattern, let binding = somePattern.payload as? BoundBindingPattern {
+        } else if let somePattern = pattern as? BoundSomePattern, let binding = somePattern.payload as? BoundBindingPattern {
             found = (binding: binding, caseIndex: enumType.caseIndex("Some"))
+        } else if let test = pattern as? BoundTypeTestPattern, let local = test.local, let tested = lowerType(test.testedType), SilGen.isMoveOnly(tested), generator.isUnion(enumType) {
+            // 'case let f as File' of a 'File | Int'.
+            found = (binding: BoundBindingPattern(test.syntax, test.testedType, local), caseIndex: enumType.cases.firstIndex(where: { $0.payload == tested }) ?? -1)
         }
 
         guard let taken = found, taken.caseIndex >= 0, let payloadType = enumType.cases[taken.caseIndex].payload, !payloadType.isTrivial,

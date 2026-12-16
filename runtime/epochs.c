@@ -75,7 +75,7 @@ static int64_t epoch_try_advance(void) {
 // Frees the retired blocks no pinned thread can reach, moving the epoch on
 // first if it can; nothing if another thread is at it already.
 static void epoch_collect(void) {
-    if (__atomic_exchange_n(&retired_lock.held, 1, __ATOMIC_ACQUIRE)) {
+    if (!spin_try_lock(&retired_lock)) {
         return;
     }
 

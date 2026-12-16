@@ -331,79 +331,174 @@ void sable_unowned_load(void *pointer) {
 // ---- Weak references -------------------------------------------------------
 
 // A weak reference points to its object's entry, not the object: the entry
-// outlives the object, and says it is gone. Entries are found by object in an
-// open-addressed table, which only objects with weak references are in.
+// outlives the object, and says it is gone. It is freed with the last weak
+// reference. Entries are found by object in an open-addressed table, which
+// only objects that are alive and have weak references are in.
+//
+// There are several such tables, each under a lock of its own and on cache
+// lines of its own, an object's entry in the one its address gives: threads
+// that read weak references to different objects (the compiler's passes, every
+// instruction of which refers to its block) would else all wait for one lock.
+// An entry keeps which table is its, as it outlives its object: whatever
+// is done to the two is done under that table's lock.
+//
+// A table's size follows how many are in it, not how many ever were (#957):
+//
+// - An entry taken out leaves a mark, SIDE_GONE, where a search for another
+//   may have to go past it, and none where the next place is free. Moving the
+//   entries after it back would leave none ever, but reads each of those
+//   entries for its object, which costs a last release more than the marks do.
+// - Half of the places at most are taken or marked. Where one more would pass
+//   that, the table is built again without the marks: twice as large where
+//   more than three eighths of its places have entries, else as large as it was.
+//   Where fewer than a sixteenth have, as one is taken out, it is built a
+//   quarter as large, its memory given back.
+// - Between two times it is built, at least an eighth of its places are taken or
+//   freed, so that a count that goes up and down around a limit does not have
+//   it built over and over.
+// - Building is the longest a lock is held, and longest where it is built
+//   twice as large, as it ever was: else it has fewer entries to place and
+//   fewer places to clear.
+// - The least is kept for good, 64 places a table: a program with few such
+//   objects, or with one at a time, asks for no table again.
+enum { SIDE_TABLES = 64, SIDE_LEAST = 64 };
+
 typedef struct SableWeakEntry {
     SableObject *object;
-    int64_t count;
+    uint32_t count;
+    uint32_t side; // in 'side_tables'; never changed, so read without the lock
 } SableWeakEntry;
 
-static SableWeakEntry **side_table;
-static int64_t side_capacity, side_count;
+typedef struct SideTable {
+    _Alignas(128) SpinLock lock;
+    SableWeakEntry **entries;
+    size_t capacity;    // how many places: a power of two, or none yet
+    size_t count, used; // those with an entry; those with an entry or a mark
+} SideTable;
 
-// The table and every entry's count, for every thread: weak references are
-// few, and each operation on one is short.
-static SpinLock side_lock;
+static SideTable side_tables[SIDE_TABLES];
 
-#define SIDE_TOMBSTONE ((SableWeakEntry *)1)
+#define SIDE_GONE ((SableWeakEntry *)1)
 
-static size_t side_slot(const SableObject *object) {
+static uint64_t side_hash(const SableObject *object) {
     uint64_t key = (uintptr_t)object;
     key ^= key >> 33;
     key *= 0xff51afd7ed558ccdULL;
     key ^= key >> 33;
-    return (size_t)(key & (uintptr_t)(side_capacity - 1));
+    return key;
 }
 
-static SableWeakEntry **side_find(const SableObject *object) {
-    for (size_t i = side_slot(object);; i = (i + 1) & (size_t)(side_capacity - 1)) {
-        SableWeakEntry *entry = side_table[i];
+static SideTable *side_of(const SableObject *object) {
+    return &side_tables[side_hash(object) >> 58];
+}
+
+// The object's entry's place, or NULL where it has none.
+static SableWeakEntry **side_find(const SideTable *side, const SableObject *object) {
+    for (size_t i = (size_t)side_hash(object);; i++) {
+        i &= side->capacity - 1;
+        SableWeakEntry *entry = side->entries[i];
         if (entry == NULL) {
             return NULL;
         }
 
-        if (entry != SIDE_TOMBSTONE && entry->object == object) {
-            return &side_table[i];
+        if (entry != SIDE_GONE && entry->object == object) {
+            return &side->entries[i];
         }
     }
 }
 
-static void side_insert(SableWeakEntry *entry);
+// An entry into the table, which has room for it and none of its object.
+static void side_place(SideTable *side, SableWeakEntry *entry) {
+    size_t i = (size_t)side_hash(entry->object) & (side->capacity - 1);
+    while (side->entries[i] != NULL && side->entries[i] != SIDE_GONE) {
+        i = (i + 1) & (side->capacity - 1);
+    }
 
-static void side_grow(void) {
-    SableWeakEntry **old = side_table;
-    int64_t old_capacity = side_capacity;
-    side_capacity = side_capacity == 0 ? 64 : side_capacity * 2;
-    side_table = calloc((size_t)side_capacity, sizeof *side_table);
-    side_count = 0;
-    for (int64_t i = 0; i < old_capacity; i++) {
-        if (old[i] != NULL && old[i] != SIDE_TOMBSTONE) {
-            side_insert(old[i]);
+    side->used += side->entries[i] == NULL;
+    side->count++;
+    side->entries[i] = entry;
+}
+
+// The table built again with so many places and no marks: false, and as it
+// was, where there is no memory for them.
+static bool side_build(SideTable *side, size_t capacity) {
+    SableWeakEntry **old = side->entries;
+    size_t old_capacity = side->capacity;
+    SableWeakEntry **entries = calloc(capacity, sizeof *entries);
+    if (entries == NULL) {
+        return false;
+    }
+
+    side->entries = entries;
+    side->capacity = capacity;
+    side->count = side->used = 0;
+    for (size_t i = 0; i < old_capacity; i++) {
+        if (old[i] != NULL && old[i] != SIDE_GONE) {
+            side_place(side, old[i]);
         }
     }
 
     free(old);
+    return true;
 }
 
-static void side_insert(SableWeakEntry *entry) {
-    if ((side_count + 1) * 2 > side_capacity) {
-        side_grow();
+// Room for one more: false where there is no memory for it.
+static inline bool side_make_room(SideTable *side) {
+    if ((side->used + 1) * 2 <= side->capacity) {
+        return true;
     }
 
-    size_t i = side_slot(entry->object);
-    while (side_table[i] != NULL && side_table[i] != SIDE_TOMBSTONE) {
-        i = (i + 1) & (size_t)(side_capacity - 1);
-    }
-
-    side_table[i] = entry;
-    side_count++;
+    size_t capacity = side->capacity == 0 ? SIDE_LEAST : side->capacity;
+    return side_build(side, side->count > capacity / 8 * 3 ? capacity * 2 : capacity);
 }
 
-static void side_remove(const SableObject *object) {
-    SableWeakEntry **slot = side_find(object);
-    if (slot != NULL) {
-        *slot = SIDE_TOMBSTONE;
+// The entry at the place taken out: its object is gone, or its last weak
+// reference.
+static void side_remove(SideTable *side, SableWeakEntry **slot) {
+    size_t mask = side->capacity - 1;
+    size_t i = (size_t)(slot - side->entries);
+    side->entries[i] = SIDE_GONE;
+    side->count--;
+    if (side->entries[(i + 1) & mask] == NULL) {
+        // No search goes past it, nor past the marks before it.
+        for (; side->entries[i] == SIDE_GONE; i = (i - 1) & mask) {
+            side->entries[i] = NULL;
+            side->used--;
+        }
     }
+
+    if (side->count < side->capacity / 16 && side->capacity > SIDE_LEAST) {
+        side_build(side, side->capacity / 4 > SIDE_LEAST ? side->capacity / 4 : SIDE_LEAST); // or it stays as large as it is
+    }
+}
+
+// For Sable.Concurrency's tests, which find it by its name: how many objects
+// are in the tables, and, in 'places', how many there is room for.
+int64_t sable_weak_tables(int64_t *places) {
+    int64_t count = 0;
+    *places = 0;
+    for (int i = 0; i < SIDE_TABLES; i++) {
+        spin_lock(&side_tables[i].lock);
+        count += (int64_t)side_tables[i].count;
+        *places += (int64_t)side_tables[i].capacity;
+        spin_unlock(&side_tables[i].lock);
+    }
+
+    return count;
+}
+
+// A trap may be caught (Task.catchingPanic), so the lock is let go of first.
+_Noreturn static void side_trap(SideTable *side, const char *message) {
+    spin_unlock(&side->lock);
+    sable_trap(message);
+}
+
+static void weak_count_up(SideTable *side, SableWeakEntry *entry) {
+    if (__builtin_expect(entry->count == UINT32_MAX, 0)) {
+        side_trap(side, "too many weak references to one object");
+    }
+
+    entry->count++;
 }
 
 // The entry for an object, retained: made, and the object marked, the first time.
@@ -424,33 +519,40 @@ void *sable_weak_entry(void *pointer) {
         sable_share(object);
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = side_of(object);
+    spin_lock(&side->lock);
     SableWeakEntry *entry;
     if (object_flags(object) & SABLE_HAS_SIDE) {
-        entry = *side_find(object);
+        entry = *side_find(side, object);
     } else {
+        if (!side_make_room(side)) {
+            side_trap(side, "out of memory");
+        }
+
         entry = malloc(sizeof *entry);
         if (entry == NULL) {
-            sable_trap("out of memory");
+            side_trap(side, "out of memory");
         }
 
         entry->object = object;
         entry->count = 0;
-        side_insert(entry);
+        entry->side = (uint32_t)(side - side_tables);
+        side_place(side, entry);
         flags_set(object, SABLE_HAS_SIDE);
     }
 
-    entry->count++;
-    spin_unlock(&side_lock);
+    weak_count_up(side, entry);
+    spin_unlock(&side->lock);
     return entry;
 }
 
 void sable_weak_retain(void *pointer) {
     SableWeakEntry *entry = pointer;
     if (entry != NULL) {
-        spin_lock(&side_lock);
-        entry->count++;
-        spin_unlock(&side_lock);
+        SideTable *side = &side_tables[entry->side];
+        spin_lock(&side->lock);
+        weak_count_up(side, entry);
+        spin_unlock(&side->lock);
     }
 }
 
@@ -460,18 +562,21 @@ void sable_weak_release(void *pointer) {
         return;
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = &side_tables[entry->side];
+    spin_lock(&side->lock);
     if (--entry->count > 0) {
-        spin_unlock(&side_lock);
+        spin_unlock(&side->lock);
         return;
     }
 
     if (entry->object != NULL) {
-        side_remove(entry->object);
-        flags_clear(entry->object, SABLE_HAS_SIDE);
+        side_remove(side, side_find(side, entry->object));
+        // The last this thread has to do with the object: another that lets go
+        // of it sees that it has none (release_freed's load), and frees it.
+        __atomic_fetch_and(&entry->object->flags, ~(uint32_t)SABLE_HAS_SIDE, __ATOMIC_RELEASE);
     }
 
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
     free(entry);
 }
 
@@ -485,7 +590,8 @@ void *sable_weak_load(void *pointer) {
         return NULL;
     }
 
-    spin_lock(&side_lock);
+    SideTable *side = &side_tables[entry->side];
+    spin_lock(&side->lock);
     SableObject *object = entry->object;
     if (object != NULL) {
         uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
@@ -497,7 +603,7 @@ void *sable_weak_load(void *pointer) {
         } while (!__atomic_compare_exchange_n(&object->strong, &strong, strong + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     }
 
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
     if (object != NULL) {
         count_retain();
     }
@@ -505,15 +611,18 @@ void *sable_weak_load(void *pointer) {
     return object;
 }
 
-// The object is dying: its weak references now read as none.
-static void sable_weak_object_died(SableObject *object) {
-    spin_lock(&side_lock);
-    SableWeakEntry **slot = side_find(object);
+// The object is dying: its weak references now read as none. The last of them
+// may have gone since the caller saw that it has any, and its entry with it.
+// Few objects have any, so it is kept out of the last release (memory.c).
+__attribute__((noinline)) static void sable_weak_object_died(SableObject *object) {
+    SideTable *side = side_of(object);
+    spin_lock(&side->lock);
+    SableWeakEntry **slot = side_find(side, object);
     if (slot != NULL) {
         (*slot)->object = NULL;
-        *slot = SIDE_TOMBSTONE;
+        side_remove(side, slot);
     }
 
     flags_clear(object, SABLE_HAS_SIDE);
-    spin_unlock(&side_lock);
+    spin_unlock(&side->lock);
 }

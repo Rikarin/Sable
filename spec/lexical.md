@@ -61,8 +61,10 @@ statement terminator when:
 newline — a value must be on the same line. This avoids JavaScript's ASI hazard.
 
 A soft keyword (§5) is a name wherever it is not in its keyword position, so
-it ends a statement at a newline as a name does: `open` alone on a line in a body is an expression, and a declaration on
-the next line is one of its own. Where only a declaration can follow (at the
+it ends a statement at a newline as a name does: `open` alone on a line in a
+body is an expression, and a declaration on the next line is one of its own.
+`final` and `abstract`, which a local class may have, still mark a class or a
+function on the next line. Where only a declaration can follow (at the
 top level, among members), the parser reads past the newline, so `open` then
 `class C` there is one declaration.
 
@@ -87,19 +89,16 @@ formatter removes redundant ones.
 ### Reserved
 
 ```
-abstract   actor      alias      as         async      await
-borrowing  break      case       catch      class      const
-consuming  continue   default    defer      deinit     do         else
-enum       extension  fallthrough false     final      fn         for
-guard      if         import     in         init       inout      internal
-is         lazy       let        match      module     move       mutating
-none       nonisolated nonmutating operator out        override
-package    postfix    prefix     private    protocol   public
-ref        region     repeat     required   rethrows   return     sealed
-self
-Self       some       static     struct     subscript  super      switch
-throw      throws     true       try        typealias  union      unowned
-unsafe     using      var        weak       where      while      yield
+actor      alias      as         async      await      borrowing  break
+case       catch      class      const      consuming  continue   default
+defer      deinit     do         else       enum       extension  fallthrough
+false      fn         for        guard      if         import     in
+init       inout      internal   is         let        match      module
+move       none       operator   out        private    protocol   public
+ref        region     repeat     rethrows   return     self       Self
+some       static     struct     subscript  super      switch     throw
+throws     true       try        typealias  union      unsafe     using
+var        where      while      yield
 ```
 
 `typealias` declares nothing: Sable spells it `alias`, which also gives a
@@ -113,8 +112,19 @@ told so, and pointed at `T&` (S1013).
 
 A reserved keyword is a name only in backticks (`` `class` ``, §3), after `.`
 (a member's), and as a function's own name or a parameter's external label.
-Written where another name is wanted it is refused with a message that says
-it is a keyword (S1017).
+Written where another name is wanted, or in an expression before what can only
+follow a name (`return class + 1`, `f(default)`, `"\(match)"`), it is refused
+with a message that says it is a keyword (S1017).
+
+Each is reserved because it begins a declaration, a statement, an expression
+or a type (`actor`, `alias`, `module`, `operator`, `region`, `repeat`,
+`using`, `async let`, `async () -> T`, `move x`), or marks a parameter
+(`inout`, `out`, `in`, `consuming`). `public`, `private`, `internal` and
+`static` are reserved as in Swift.
+
+`sealed` is no keyword: a class with no subclasses is `final`. Written before
+`class`, as C# and Kotlin have it, it is refused with a fix that writes
+`final` (S1019); everywhere else it is an ordinary identifier.
 
 ### Soft
 
@@ -122,25 +132,41 @@ A soft keyword is a keyword only in the position that gives it its meaning,
 and a name everywhere else, as Swift's contextual keywords are:
 
 ```
-get  set  willSet  didSet  open  any  convenience  associatedtype
-unchecked  comptime
+abstract   any        associatedtype  comptime     convenience  didSet
+final      get        lazy        mutating     nonisolated  nonmutating
+open       override   package     postfix      prefix       required
+set        unchecked  unowned     weak         willSet
 ```
 
 Its keyword positions:
 
 - `get`, `set`, `willSet`, `didSet` first in an accessor of a property's or a
   subscript's block, and `set` in `private(set)`;
-- `open` and `convenience` among a declaration's modifiers, before the
-  declaration (a line break after one in a body ends the statement, §4);
+- `open`, `package`, `final`, `abstract`, `override`, `required`,
+  `convenience`, `mutating`, `nonmutating`, `nonisolated`, `lazy`, `weak` and
+  `unowned` among a declaration's modifiers, before the declaration (a line
+  break after one in a body ends the statement, §4), and `mutating` and
+  `nonmutating` before an accessor;
+- `weak` and `unowned` before the name in an item of a capture list (`[weak
+  self]`; `[weak]`, `[weak, n]` and `[weak = x]` capture what is named
+  `weak`);
+- `prefix` and `postfix` before `operator`;
 - `any` before a type where a type is written (`let x: any P`, `as any P`,
   `Box<any P>`): there it is the existential;
 - `associatedtype` first in a member of a protocol, and `comptime` before a
-  block (`comptime { … }`); at the top level and among members, where a
-  declaration begins, a first `open`, `convenience`, `associatedtype` or
-  `comptime` is the keyword, except in an enum's or a union's body, where
-  one followed by what follows a case's name (`,`, `=`, `(`, `}`) or by the
-  end of its line names a case;
+  block (`comptime { … }`);
 - `unchecked` before `as` (`x unchecked as I32`).
+
+Where a declaration begins, at the top level and among members, a first soft
+keyword that may begin one is the keyword, except:
+
+- before a `:`, where it is a field's name (`lazy: Bool`);
+- at the top level of a file, before what follows a name in an expression
+  (`lazy = 3`, `final(1)`, `weak.count`), or at the end of its line where no
+  declaration is on the next;
+- in an enum's or a union's body, before what follows a case's name (`,`, `=`,
+  `(`, `}`) or at the end of its line, where it names a case. So a modifier
+  there is on the line of what it modifies.
 
 Everywhere else each one is a name, so it may be any of these: a `let` or
 `var`, local, global or a property's, and its uses (`self.open`, `x.any`);

@@ -277,7 +277,7 @@ public final class VersionLoops: SilFunctionPass {
     }
 
     static fn find(_ function: SilFunction, _ done: inout Set<SilBlock>, _ mayWrite: @escaping (Body) -> Bool, strict: Bool) -> Loop? {
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
         for block in function.blocks {
             predecessors[block] = []
@@ -297,7 +297,7 @@ public final class VersionLoops: SilFunctionPass {
         var loopOf: Dictionary<SilBlock, Int> = [:]
         for block in function.blocks {
             for header in block.successors {
-                guard let dominating = dominators[block], dominating.contains(header) else {
+                guard dominators.dominates(header, block) else {
                     continue
                 }
 
@@ -324,18 +324,16 @@ public final class VersionLoops: SilFunctionPass {
         }
 
         // By size, those of a size in the order found: the C#'s OrderBy, a stable sort.
-        var ordered: (header: SilBlock, body: Body)[>..] = []
-        for loop in loops {
-            var at = ordered.count
-            while at > 0 && ordered[at - 1].body.count > loop.body.count {
-                at -= 1
-            }
+        let ordered = (0..<loops.count).sorted(by: { a, b in
+            let first = loops[a].body.count
+            let second = loops[b].body.count
+            return first < second || first == second && a < b
+        })
 
-            ordered.insert(loop, at: at)
-        }
-
-        for loop in ordered {
-            if done.insert(loop.header), let counted = VersionLoops.counted(loop.header, loop.body, predecessors, dominators, mayWrite, strict) {
+        let uses = UsesOnce(function)
+        for at in ordered {
+            let loop = loops[at]
+            if done.insert(loop.header), let counted = VersionLoops.counted(loop.header, loop.body, predecessors, dominators, uses, mayWrite, strict) {
                 return counted
             }
         }
@@ -353,7 +351,8 @@ public final class VersionLoops: SilFunctionPass {
         _ header: SilBlock,
         _ body: Body,
         _ predecessors: Dictionary<SilBlock, SilBlock[>..]>,
-        _ dominators: Dictionary<SilBlock, Set<SilBlock>>,
+        _ dominators: DominatorTree,
+        _ uses: UsesOnce,
         _ mayWrite: @escaping (Body) -> Bool,
         _ strict: Bool
     ) -> Loop? {
@@ -395,7 +394,7 @@ public final class VersionLoops: SilFunctionPass {
         let enterArguments = descending ? test.falseArguments.count : test.trueArgumentCount
         if !body.contains(enter) || body.contains(leave) || enterArguments != 0
             || predecessors[enter]!.count != 1
-            || body.blocks.contains(where: { b in b !== header && !dominators[b]!.contains(enter) }) {
+            || body.blocks.contains(where: { b in b !== header && !dominators.dominates(enter, b) }) {
             return none
         }
 
@@ -416,23 +415,14 @@ public final class VersionLoops: SilFunctionPass {
         }
 
         if !exits.isEmpty {
-            var crossing = Set<SilValue>()
-            for b in header.function.blocks {
-                for u in b.instructions {
-                    for o in u.operands {
-                        if let operand = o as? SilInstruction, operand.block !== u.block {
-                            crossing.insert(operand)
-                        }
-                    }
-                }
-            }
-
             if exits.contains(where: { e in
                 e.arguments.contains(where: { !$0.type.isTrivial })
             })
                 || body.blocks.contains(where: { b in
                     b.arguments.contains(where: { !$0.type.isTrivial })
-                        || b.instructions.contains(where: { i in i.hasResult && !i.type.isTrivial && !(i.type is AddressType) && crossing.contains(i) })
+                        || b.instructions.contains(where: { i in
+                            i.hasResult && !i.type.isTrivial && !(i.type is AddressType) && uses.get().of(i).contains(where: { u in !SilEdit.same(u.block, b) })
+                        })
                 }) {
                 return none
             }
@@ -628,13 +618,6 @@ public final class VersionLoops: SilFunctionPass {
 
         // What the code after the loop uses of what the loop works out.
         var liveOut: SilValue[>..] = []
-        var after: SilInstruction[>..] = []
-        for b in header.function.blocks {
-            if !body.contains(b) {
-                after.append(contentsOf: b.instructions)
-            }
-        }
-
         for block in body.blocks {
             var values: SilValue[>..] = []
             for argument in block.arguments {
@@ -648,9 +631,7 @@ public final class VersionLoops: SilFunctionPass {
             }
 
             for value in values {
-                if after.contains(where: { user in
-                    user.operands.contains(where: { $0 === value })
-                }) {
+                if uses.get().of(value).contains(where: { user in !body.contains(user.block!) }) {
                     if !value.type.isTrivial {
                         return none
                     }
@@ -689,12 +670,12 @@ public final class VersionLoops: SilFunctionPass {
     /// 3.7 cycles each). Where the room is there for every turn left, its
     /// buffer the array's alone (array_append_room), the copy appends with
     /// no check and no call, and the count stays in a register.
-    static fn appendsOf(_ header: SilBlock, _ body: Body, _ dominators: Dictionary<SilBlock, Set<SilBlock>>) -> (appends: BuiltinInst[>..], appended: (slot: AllocStackInst, perTurn: Int)[>..]) {
+    static fn appendsOf(_ header: SilBlock, _ body: Body, _ dominators: DominatorTree) -> (appends: BuiltinInst[>..], appended: (slot: AllocStackInst, perTurn: Int)[>..]) {
         var appends: BuiltinInst[>..] = []
         var appended: (slot: AllocStackInst, perTurn: Int)[>..] = []
         for block in body.blocks {
             for successor in block.successors {
-                if successor !== header && body.contains(successor) && dominators[block]!.contains(successor) {
+                if successor !== header && body.contains(successor) && dominators.dominates(successor, block) {
                     return (appends: [], appended: [])
                 }
             }

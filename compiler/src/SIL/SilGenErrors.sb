@@ -98,7 +98,231 @@ extension SilGen {
             box.vTable.append((method: slots[j].slot, function: own ?? inherited[j].function))
         }
 
+        if let known = concrete, !known.originalDefinition.declarations.isEmpty {
+            errorTypes.append((type: known, value: error))
+            if silModule.opensErrors {
+                given(known, error, known.originalDefinition.declarations[0])
+            }
+        }
+
         return box
+    }
+
+    /// Whether the error an 'any Error' boxes is a 'wanted', asked in
+    /// 'block', which ends as the block the answer is in. Its box says which
+    /// type it was thrown as, one comparison; that is the answer, but for a
+    /// class that others derive from, whose value may be an object of any of
+    /// them, in that one's box, and for a class that derives from another, as
+    /// which it may have been thrown: the object is then asked for its own
+    /// class (#949).
+    fn errorIs(_ function: SilFunction, _ block: inout SilBlock, _ error: SilValue, _ wanted: SilType) -> SilValue {
+        let box = errorBox(wanted)
+        var open = false
+        if wanted is ClassType, let named = types.firstType(loweredTo: wanted) as? NamedTypeSymbol {
+            open = isInherited(named)
+        }
+
+        fn derives(_ into: SilBlock) -> SilValue {
+            let held = into.append(BuiltinInst("box_metadata", .metadata, [error]))
+            return into.append(BuiltinInst("metadata_is_subtype", .bool, [held, into.append(MetadataInst(wanted))]))
+        }
+
+        if open {
+            return derives(block)
+        }
+
+        let exactly = block.append(BuiltinInst("class_is:\(box.name)", .bool, [error]))
+        guard let wantedClass = wanted as? ClassType, wantedClass.superclass != none else {
+            return exactly
+        }
+
+        let other = function.addBlock()
+        let joined = function.addBlock()
+        let answer = joined.addArgument(.bool)
+        let one = function.addBlock()
+        _ = block.append(CondBranchInst(exactly, one, [], other, []))
+        _ = one.append(BranchInst(joined, [one.append(IntegerLiteralInst(.bool, 1))]))
+        let derived = derives(other)
+        _ = other.append(BranchInst(joined, [derived]))
+        block = joined
+        return answer
+    }
+
+    /// The error an 'any Error' boxes, copied, as the type 'errorIs' said it
+    /// is: every box has its value in the same place, and an object is the
+    /// same reference as any class it derives from.
+    fn errorValue(_ block: SilBlock, _ error: SilValue, _ wanted: SilType) -> SilValue {
+        return block.append(LoadInst(block.append(RefElementAddrInst(block.append(UncheckedRefCastInst(error, errorBox(wanted))), 0))))
+    }
+
+    /// An 'any Error''s object as the box it is laid out as.
+    fn errorAsBox(_ block: SilBlock, _ error: SilValue) -> SilValue =>
+        block.append(UncheckedRefCastInst(block.append(UpcastInst(error, .object)), existentialBoxRoot()))
+
+    /// Where a cast of errors no code wrote is said to be: the declaration
+    /// of Error.
+    var errorPlace: SyntaxNode {
+        get => core.error.originalDefinition.declarations[0]
+    }
+
+    /// An 'any Error' is cast to an existential (#948): from now on, each
+    /// type of error boxed has its tables of the protocols cast to, and its
+    /// describers, as a type put in an existential has.
+    fn opensErrors() {
+        if silModule.opensErrors {
+            return
+        }
+
+        silModule.opensErrors = true
+        // What these make is so from the start.
+        let types = errorTypes
+        let casts = boxCasts
+        for each in types {
+            given(each.type, each.value, each.type.originalDefinition.declarations[0])
+        }
+
+        for each in casts {
+            takesErrors(each.function, each.target)
+        }
+    }
+
+    /// Has a cast function to a type of error, 'named as? Missing', take an
+    /// error's own object too, which an existential an 'any Error' was cast
+    /// to holds in place of a box (#948).
+    fn takesErrors(_ cast: SilFunction, _ target: TypeSymbol) {
+        guard target is NamedTypeSymbol, let wanted = lower(target), let optional = cast.type.result as? EnumType, !SilType.mentionsOpaque(wanted), Conversions.satisfies(target, core.error) else {
+            return
+        }
+
+        let rest = restOf(cast)
+        let box = cast.blocks[0].arguments[0]
+        var block = cast.blocks[0]
+        let isOne = errorIs(cast, &block, box, wanted)
+        let yes = cast.addBlock()
+        let error = yes.append(UpcastInst(box, .object))
+        _ = block.append(CondBranchInst(isOne, yes, [], rest, []))
+        _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), errorValue(yes, error, wanted)))))
+    }
+
+    /// What a function does from its start, moved to a block of its own, its
+    /// entry left empty for what is to be asked before.
+    fn restOf(_ function: SilFunction) -> SilBlock {
+        let entry = function.blocks[0]
+        let rest = function.addBlock()
+        let before = entry.instructions
+        entry.instructions = []
+        for instruction in before {
+            instruction.block = rest
+            rest.instructions.append(instruction)
+        }
+
+        return rest
+    }
+
+    /// 'error as? any Named' on an 'any Error' (#948): the function to call
+    /// with the error's object, given as a box. It is one, laid out as an
+    /// existential's is, with the error's type as its class's argument, so it
+    /// is asked as one is ('existentialCast'), and the existential shares it.
+    /// What was thrown as an existential whose value need not be an Error
+    /// ('throw named') is in a box of its own, asked first.
+    public fn errorExistentialCast(_ target: TypeSymbol, _ at: SyntaxNode) -> (name: String, type: FunctionType)? {
+        guard let cast = existentialCast(target, at), let optional = cast.type.result as? EnumType, let existential = target as? ExistentialTypeSymbol else {
+            return none
+        }
+
+        opensErrors()
+        guard let layout = lower(target) as? StructType, !Conversions.satisfies(existential, core.error) else {
+            return cast
+        }
+
+        let name = "\(cast.name)$of$error"
+        if silModule.find(name) != none {
+            return (name: name, type: cast.type)
+        }
+
+        let function = SilFunction(name, cast.type)
+        _ = silModule.add(function)
+        let entry = function.addBlock()
+        let box = entry.addArgument(existentialBoxRoot())
+        let own = function.addBlock()
+        let other = function.addBlock()
+        _ = entry.append(CondBranchInst(entry.append(BuiltinInst("class_is:\(errorBox(layout).name)", .bool, [box])), own, [], other, []))
+        _ = own.append(ReturnInst(own.append(EnumInst(optional, optional.caseIndex("Some"), errorValue(own, own.append(UpcastInst(box, .object)), layout)))))
+        _ = other.append(ReturnInst(other.append(ApplyInst(other.append(FunctionRefInst(cast.name, cast.type)), optional, [box]))))
+        return (name: name, type: cast.type)
+    }
+
+    /// An existential may hold an 'any Error' from now on: every cast
+    /// function made, and each made later, looks in it.
+    fn errorsHeld() {
+        if silModule.holdsErrors {
+            return
+        }
+
+        silModule.holdsErrors = true
+        describable(core.anyError, anyErrorType(), errorPlace)
+        let casts = boxCasts
+        for each in casts {
+            looksInErrors(each.function, each.target, each.at)
+        }
+
+        if castingOpaquely {
+            opensErrors()
+        }
+    }
+
+    /// Has a cast function look in an 'any Error' first, where that is what
+    /// the box holds (#948): the error's object, a box itself, is what is
+    /// cast. The cast to 'any Error' shares it already, and one to an
+    /// optional asks the cast to what that holds.
+    fn looksInErrors(_ cast: SilFunction, _ target: TypeSymbol, _ at: SyntaxNode) {
+        guard let optional = cast.type.result as? EnumType, let value = lower(target), !target.equals(core.anyError), !(target is OptionalTypeSymbol),
+            !target.equals(core.never), !isUnion(value), value != .unit, !SilType.mentionsOpaque(value) else {
+            return
+        }
+
+        var through: (name: String, type: FunctionType)? = none
+        if target is ExistentialTypeSymbol {
+            // Every value is an 'any Any', but code compiled once is given
+            // the error's own object as one.
+            if let layout = value as? StructType, layoutProtocolsOf(layout).isEmpty {
+                opensErrors()
+                return
+            }
+
+            guard let opened = errorExistentialCast(target, at) else {
+                return
+            }
+
+            through = opened
+        }
+
+        // What the function did from its start, it does where the box holds
+        // anything else.
+        let entry = cast.blocks[0]
+        let rest = restOf(cast)
+        let box = entry.arguments[0]
+        let holder = existentialBox(anyErrorType())
+        let held = cast.addBlock()
+        _ = entry.append(CondBranchInst(entry.append(BuiltinInst("class_is:\(holder.name)", .bool, [box])), held, [], rest, []))
+        let error = held.append(LoadInst(held.append(RefElementAddrInst(held.append(UncheckedRefCastInst(box, holder)), 0))))
+        if let opened = through {
+            let given = errorAsBox(held, error)
+            let result = held.append(ApplyInst(held.append(FunctionRefInst(opened.name, opened.type)), optional, [given]))
+            _ = held.append(DestroyValueInst(error))
+            _ = held.append(ReturnInst(result))
+            return
+        }
+
+        let metadata = held.append(BuiltinInst("box_metadata", .metadata, [error]))
+        let yes = cast.addBlock()
+        let no = cast.addBlock()
+        _ = held.append(CondBranchInst(held.append(BuiltinInst("metadata_is_subtype", .bool, [metadata, held.append(MetadataInst(metadataType(target, value)))])), yes, [], no, []))
+        let copy = yes.append(BuiltinInst("opaque_copy_as", value, [yes.append(BuiltinInst("box_project", SilGen.heldValue, [error, metadata]))]))
+        _ = yes.append(DestroyValueInst(error))
+        _ = yes.append(ReturnInst(yes.append(EnumInst(optional, optional.caseIndex("Some"), copy))))
+        _ = no.append(DestroyValueInst(error))
+        _ = no.append(ReturnInst(no.append(EnumInst(optional, optional.caseIndex("None"), none))))
     }
 
     /// The requirements of Error, and of the protocols it refines, that 'any
@@ -424,6 +648,23 @@ extension SilGen {
             if index >= 0 {
                 return block.append(EnumInst(into, index, error))
             }
+
+            // An object as the nearest class it derives from.
+            var above = (from as? ClassType)?.superclass
+            while let base = above {
+                if into.cases.contains(where: { $0.payload == base as SilType }), let upward = convertError(function, &block, error, base) {
+                    return convertError(function, &block, upward, to)
+                }
+
+                above = base.superclass
+            }
+        }
+
+        // An object as a class it derives from: itself (#949).
+        if let object = from as? ClassType, let base = to as? ClassType, object.isSubclassOf(base) {
+            let upcast = block.append(CopyValueInst(block.append(UpcastInst(error, base))))
+            _ = block.append(DestroyValueInst(error))
+            return upcast
         }
 
         let anyError = anyErrorType()
@@ -436,13 +677,53 @@ extension SilGen {
             return block.append(BuiltinInst("opaque_erase_error", anyError, [error]))
         }
 
+        // An existential's value, 'throw named' of an 'any Error & Named', as
+        // its own type, as one put in an 'any Error' is (#948): the object
+        // the cast to one makes. A value that is no Error, of an existential
+        // that need not be one, is boxed as the existential.
+        if to == anyError && isExistentialLayout(from), let cast = existentialCast(core.anyError, errorPlace), let optional = cast.type.result as? EnumType {
+            let made = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), optional, [block.append(StructExtractInst(error, 0))]))
+            let joined = function.addBlock()
+            let result = joined.addArgument(to)
+            let present = function.addBlock()
+            let unlike = function.addBlock()
+            let payload = present.addArgument(anyError, guaranteed: true)
+            _ = block.append(SwitchEnumInst(made, [(caseIndex: optional.caseIndex("Some"), target: present)], unlike))
+            let own = present.append(CopyValueInst(payload))
+            _ = present.append(DestroyValueInst(made))
+            _ = present.append(DestroyValueInst(error))
+            _ = present.append(BranchInst(joined, [own]))
+            _ = unlike.append(DestroyValueInst(made))
+            if let thrown = types.firstType(loweredTo: from), Conversions.satisfies(thrown, core.error) {
+                _ = unlike.append(CondFailInst(unlike.append(IntegerLiteralInst(.bool, 1)), "an error that is no 'any Error'"))
+                _ = unlike.append(UnreachableInst())
+            } else {
+                _ = unlike.append(BranchInst(joined, [errorBoxed(unlike, error, anyError)]))
+            }
+
+            block = joined
+            return result
+        }
+
         if to == anyError {
-            let box = errorBox(from)
-            let boxed = block.append(AllocRefInst(box))
-            _ = block.append(StoreInst(error, block.append(RefElementAddrInst(boxed, 0)), .Init))
-            let upcast = block.append(CopyValueInst(block.append(UpcastInst(boxed, anyError))))
-            _ = block.append(DestroyValueInst(boxed))
-            return upcast
+            return errorBoxed(block, error, anyError)
+        }
+
+        // Out of 'any Error' as an existential: cast, as 'as?' casts it.
+        if from == anyError && isExistentialLayout(to), let target = types.firstType(loweredTo: to), let cast = errorExistentialCast(target, errorPlace),
+            let optional = cast.type.result as? EnumType {
+            let asked = block.append(ApplyInst(block.append(FunctionRefInst(cast.name, cast.type)), optional, [errorAsBox(block, error)]))
+            _ = block.append(DestroyValueInst(error))
+            let present = function.addBlock()
+            let unlike = function.addBlock()
+            let payload = present.addArgument(to, guaranteed: true)
+            _ = block.append(SwitchEnumInst(asked, [(caseIndex: optional.caseIndex("Some"), target: present)], unlike))
+            _ = unlike.append(CondFailInst(unlike.append(IntegerLiteralInst(.bool, 1)), "an error that is not \(to.description)"))
+            _ = unlike.append(UnreachableInst())
+            let own = present.append(CopyValueInst(payload))
+            _ = present.append(DestroyValueInst(asked))
+            block = present
+            return own
         }
 
         // Out of 'any Error': into a union, trying each case's box in turn;
@@ -450,8 +731,18 @@ extension SilGen {
         if from == anyError {
             var cases: SilType[>..] = []
             if isUnion(to) {
+                // A class before one it derives from, which its objects are too.
                 for each in (to as! EnumType).cases {
-                    cases.append(each.payload!)
+                    let payload = each.payload!
+                    let above = cases.firstIndex(where: { c in
+                        if let derived = payload as? ClassType, let base = c as? ClassType {
+                            return derived.isSubclassOf(base)
+                        }
+
+                        return false
+                    })
+
+                    cases.insert(payload, at: above ?? cases.count)
                 }
             } else {
                 cases.append(to)
@@ -460,13 +751,12 @@ extension SilGen {
             let joined = function.addBlock()
             let result = joined.addArgument(to)
             for wanted in cases {
-                let box = errorBox(wanted)
-                let isA = block.append(BuiltinInst("class_is:\(box.name)", .bool, [error]))
+                let isA = errorIs(function, &block, error, wanted)
                 let yes = function.addBlock()
                 let no = function.addBlock()
                 _ = block.append(CondBranchInst(isA, yes, [], no, []))
 
-                let unboxed = yes.append(LoadInst(yes.append(RefElementAddrInst(yes.append(UncheckedRefCastInst(error, box)), 0))))
+                let unboxed = errorValue(yes, error, wanted)
                 _ = yes.append(DestroyValueInst(error))
                 var current = yes
                 guard let converted = convertError(function, &current, unboxed, to) else {
@@ -484,6 +774,16 @@ extension SilGen {
         }
 
         return none
+    }
+
+    /// An owned error in the box of its type, as 'any Error'.
+    fn errorBoxed(_ block: SilBlock, _ error: SilValue, _ anyError: ClassType) -> SilValue {
+        let box = errorBox(error.type)
+        let boxed = block.append(AllocRefInst(box))
+        _ = block.append(StoreInst(error, block.append(RefElementAddrInst(boxed, 0)), .Init))
+        let upcast = block.append(CopyValueInst(block.append(UpcastInst(boxed, anyError))))
+        _ = block.append(DestroyValueInst(boxed))
+        return upcast
     }
 
     /// A function value as a function type that throws where it does not,

@@ -2993,3 +2993,188 @@ public fn fail() throws(Oops) {
 public fn failAny() throws {
     throw Oops.Worse(reason: "any")
 }
+//=== a-conditional-conformance-is-asked-however-deep-and-never-without-end
+//@ run: run
+//@ agree: interpret
+// Nested types have it as deep as they go; one whose arguments make it ask
+// about ever larger types ('Further') does not, where a generic function
+// casts it, and where a box is cast (#956).
+module Test
+protocol Shown { fn show() -> String }
+protocol Has { associatedtype Item }
+
+struct Box<T> { var value: T }
+extension Int: Shown { fn show() -> String => "\(self)" }
+extension Box: Shown where T: Shown { fn show() -> String => "[\(value.show())]" }
+
+struct Reads<T> { var value: T }
+extension Reads: Shown where T: Has, T.Item: Shown { fn show() -> String => "reads" }
+struct Ends: Has { alias Item = Box<Box<Int>> }
+struct Through: Has { alias Item = Reads<Reads<Ends>> }
+struct Further<T>: Has { alias Item = Reads<Further<T?>> }
+extension Reads: Has { alias Item = Int }
+
+fn cast<T>(_ value: T) -> String => (value as? any Shown)?.show() ?? "not shown"
+fn known<T: Shown>(_ value: T) -> String => value.show()
+
+@main
+fn main() {
+    print(known(Box(value: Box(value: Box(value: Box(value: 1))))))
+    print(cast(Box(value: Box(value: 2))))
+    print(cast(Box(value: Box(value: "text"))))
+    print(known(Reads(value: Ends())))
+    print(known(Reads(value: Through())))
+    print(cast(Reads(value: Ends())))
+    print(cast(Reads(value: Further<Int>())))
+    let boxes: (any Any)[>..] = [Box(value: 3), Box(value: "text"), Reads(value: Further<Int>())]
+    for box in boxes {
+        print((box as? any Shown)?.show() ?? "not shown")
+    }
+}
+//=== a-conformance-through-a-protocols-extension-holds-where-its-condition-is-met
+//@ run: run
+//@ agree: interpret
+// 'extension Plain: Shown where Self: Ranked' (#977): where the type is
+// known, where a generic function casts it, where a box is cast, through a
+// protocol that refines, through two extensions, and for a generic type
+// whose arguments say whether it is met.
+module Test
+protocol Ranked { fn rank() -> Int }
+protocol Shown { fn show() -> Int }
+protocol Printed { fn printed() -> Int }
+protocol Plain { }
+protocol Finer: Plain { }
+extension Plain: Shown where Self: Ranked { fn show() -> Int => self.rank() * 10 }
+extension Shown: Printed where Self: Ranked { fn printed() -> Int => self.show() + 1 }
+
+struct Without: Plain { }
+struct With: Plain, Ranked { fn rank() -> Int => 7 }
+struct Box<T>: Finer { let value: T }
+extension Box: Ranked where T: Ranked { fn rank() -> Int => value.rank() + 1 }
+open class Base: Plain { init() { } }
+final class Derived: Base, Ranked { fn rank() -> Int => 5 }
+
+fn use(_ value: any Shown) -> Int => value.show()
+fn known<T: Printed>(_ value: T) -> Int => value.printed()
+fn both<T: Plain & Ranked>(_ value: T) -> Int => known(value)
+fn bothHeld(_ value: any Plain & Ranked) -> Int => use(value)
+fn cast<T>(_ value: T) -> Int => (value as? any Printed)?.printed() ?? -1
+fn castBox(_ value: any Any) -> Int => (value as? any Shown)?.show() ?? -1
+fn castPlain(_ value: any Plain) -> Int => (value as? any Shown)?.show() ?? -1
+fn castBase(_ value: Base) -> Int => (value as? any Shown)?.show() ?? -1
+fn boxed<T>(_ value: T) -> Int => castBox(Box(value: value))
+
+@main
+fn main() {
+    print("\(use(With())) \(known(With())) \(both(With())) \(bothHeld(With()))")
+    print("\(use(Box(value: With()))) \(known(Box(value: Box(value: With()))))")
+    print("\(use(Derived())) \(known(Derived()))")
+    print("\(cast(With())) \(cast(Without())) \(castBox(With())) \(castBox(Without()))")
+    print("\(castPlain(With())) \(castPlain(Without())) \(castPlain(Box(value: With()))) \(castPlain(Box(value: 1)))")
+    print("\(castBase(Derived())) \(castBase(Base()))")
+    print("\(boxed(With())) \(boxed(Without())) \(boxed(Box(value: With()))) \(boxed(1))")
+    let any: (any Any)[>..] = [With(), Without(), Box(value: With()), Box(value: "text"), Derived(), Base(), 1]
+    for value in any {
+        print("\(value is any Shown) \(value is any Printed)")
+    }
+}
+//=== a-protocols-extension-may-ask-something-of-its-associated-type
+//@ run: run
+//@ agree: interpret
+// 'extension Source: Shown where Item: Ranked' (#977): the conforming type
+// says what Item is, an optional's extension for an optional.
+module Test
+protocol Ranked { fn rank() -> Int }
+protocol Shown { fn show() -> Int }
+protocol Source {
+    associatedtype Item
+    fn item() -> Item
+}
+extension Source: Shown where Item: Ranked { fn show() -> Int => item().rank() }
+struct Four: Ranked { fn rank() -> Int => 4 }
+struct OfFour: Source { fn item() -> Four => Four() }
+struct OfInt: Source { fn item() -> Int => 1 }
+extension Optional: Source where Wrapped: Ranked { fn item() -> Wrapped => self! }
+
+fn use(_ value: any Shown) -> Int => value.show()
+fn cast(_ value: any Any) -> Int => (value as? any Shown)?.show() ?? -1
+
+@main
+fn main() {
+    let four: Four? = Four()
+    print("\(use(OfFour())) \(use(four)) \(cast(OfFour())) \(cast(OfInt()))")
+}
+//=== a-subclass-conforms-by-its-base-class-where-the-condition-is-met
+//@ run: run
+//@ agree: interpret
+// 'extension Cell: Shown where T: Ranked' (#978): for the classes of a
+// Cell<X>, any number down, where X is Ranked, and for no others.
+module Test
+protocol Ranked { fn rank() -> Int }
+protocol Shown { fn show() -> Int }
+extension Int: Ranked { fn rank() -> Int => self }
+
+open class Cell<T> {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+extension Cell: Shown where T: Ranked { fn show() -> Int => self.value.rank() }
+struct Box<T> { let value: T }
+extension Box: Ranked where T: Ranked { fn rank() -> Int => value.rank() + 1 }
+
+open class OfInt: Cell<Int> { init() { super.init(3) } }
+final class Further: OfInt { }
+open class OfText: Cell<String> { init() { super.init("text") } }
+final class FurtherText: OfText { }
+open class Boxes<U>: Cell<Box<U>> { init(_ value: U) { super.init(Box(value: value)) } }
+final class IntBoxes: Boxes<Int> { init() { super.init(8) } }
+final class TextBoxes: Boxes<String> { init() { super.init("text") } }
+
+fn use(_ value: any Shown) -> Int => value.show()
+fn known<T: Shown>(_ value: T) -> Int => value.show()
+fn cast<T>(_ value: T) -> Int => (value as? any Shown)?.show() ?? -1
+fn castBox(_ value: any Any) -> Int => (value as? any Shown)?.show() ?? -1
+fn make<T>(_ value: T) -> Int => castBox(Boxes(value))
+
+@main
+fn main() {
+    print("\(use(OfInt())) \(use(Further())) \(known(Further())) \(Further().show())")
+    print("\(use(IntBoxes())) \(known(IntBoxes()))")
+    print("\(cast(OfInt())) \(cast(Further())) \(cast(OfText())) \(cast(FurtherText()))")
+    print("\(castBox(Further())) \(castBox(FurtherText())) \(castBox(IntBoxes())) \(castBox(TextBoxes()))")
+    print("\(make(4)) \(make("text"))")
+}
+//=== an-associated-types-requirement-is-checked-under-the-extensions-condition
+//@ run: run
+//@ agree: interpret
+// 'Box<T>' is Ranked where T is Held, which 'extension Box: Held where T:
+// Held' has as given (#979).
+module Test
+protocol Ranked { fn rank() -> Int }
+protocol Holder { associatedtype Item }
+protocol Held {
+    associatedtype Of: Holder where Of.Item: Ranked
+    fn item() -> Of.Item
+}
+struct One: Ranked { fn rank() -> Int => 1 }
+struct Other: Holder { alias Item = One }
+struct Plain: Held {
+    alias Of = Other
+    fn item() -> One => One()
+}
+struct Box<T> { let value: T }
+struct HolderOf<T>: Holder { alias Item = Box<T> }
+extension Box: Ranked where T: Held { fn rank() -> Int => value.item().rank() + 1 }
+extension Box: Held where T: Held {
+    alias Of = HolderOf<T>
+    fn item() -> Box<T> => self
+}
+
+fn known<T: Held>(_ value: T) -> Int => value.item().rank()
+
+@main
+fn main() {
+    print(known(Plain()))
+    print(known(Box(value: Plain())))
+    print(known(Box(value: Box(value: Plain()))))
+}

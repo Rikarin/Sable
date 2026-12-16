@@ -35,7 +35,9 @@ public final class SilBlock: Hashable {
 
     // Its instructions, whose branches hold their targets, this block and
     // others: a cycle S3460 reports, on purpose; SilFunction's deinit
-    // empties each block.
+    // empties each block, and whatever drops a block from its function
+    // empties it then (letGo), or a loop of dropped blocks outlives the
+    // function, and the process (#939).
     public var instructions: SilInstruction[>..] = []
 
     /// For branch coverage, the outcome of a decision that entering this
@@ -46,6 +48,14 @@ public final class SilBlock: Hashable {
     public init(_ function: SilFunction) {
         serial = SilBlock.made.add(1, ordering: .Relaxed) + 1
         self.function = function
+    }
+
+    /// Lets go of what the block holds, once it is no longer one of its
+    /// function's: its branches name other blocks, and a loop of blocks
+    /// dropped together keeps itself alive otherwise.
+    public fn letGo() {
+        instructions = []
+        arguments = []
     }
 
     public operator == (lhs: SilBlock, rhs: SilBlock) -> Bool {
@@ -201,6 +211,15 @@ public final class SilFunction: Hashable {
     /// its interface (docs/02 §2.4). Printed as 'roots(0, 1)'.
     public var resultRoots: Int[>..]? = none
 
+    /// For a check: whether an earlier check lowered the function and had
+    /// nothing to say of it, so that only what it found of it is asked, and
+    /// its body, left out here, is not (CheckedFunctions).
+    var checkedBefore: Bool = false
+
+    /// Whether what its body does is known: it has one, or was checked
+    /// before.
+    var isSeen: Bool => !blocks.isEmpty || checkedBefore
+
     /// The references lowering made into storage its root owns — an element
     /// of an array ('&xs[0]'), what a 'mutating' member gives — each of
     /// which holds an access to its root from where it is made to its last
@@ -272,8 +291,7 @@ public final class SilFunction: Hashable {
     // and lets go of what they hold as it goes.
     deinit {
         for block in blocks {
-            block.instructions = []
-            block.arguments = []
+            block.letGo()
         }
     }
 
@@ -320,6 +338,8 @@ public final class SilFunction: Hashable {
         for block in blocks {
             if seen.contains(block) {
                 kept.append(block)
+            } else {
+                block.letGo()
             }
         }
 
@@ -482,6 +502,16 @@ public final class SilModule {
     /// describers are.
     public var errorErasers: Dictionary<String, (type: SilType, function: String)> = [:]
 
+    /// Whether an 'any Error' is cast to an existential ('error as? any
+    /// Named', #948), which then holds the error's own object: what an error
+    /// is boxed as needs its type's tables, as a type in an existential's
+    /// box does.
+    public var opensErrors: Bool = false
+
+    /// Whether an existential may hold an 'any Error' (#948), as a value of
+    /// its own: a program where none does asks only for what its boxes hold.
+    public var holdsErrors: Bool = false
+
     /// For each type a call that opens a Type may erase a result of, by the
     /// type's name: the function that copies such a value into the box an
     /// existential keeps one of its type in, given where it is and its
@@ -543,6 +573,9 @@ public final class SilModule {
     let weakReferents: Mutex<ClassType[>..]?> = Mutex(none)
     var weakFound: ClassType[>..] = []
     let weakKnown: Atomic<Bool> = Atomic(false)
+
+    /// The types made for the module, those since removed too: gone with it.
+    public let ownedTypes: SilTypeOwner = SilTypeOwner()
 
     public init() { }
 
@@ -687,6 +720,7 @@ public final class SilModule {
     }
 
     public fn addType<T: NominalType>(_ type: T) -> T {
+        ownedTypes.own(type as NominalType)
         types.append(type as NominalType)
         typesByName[type.name] = type as NominalType
         return type
@@ -777,14 +811,15 @@ public final class SilModule {
             }
 
             var found: ClassType[>..] = []
+            var anyObject = false
             for t in types {
                 if let c = t as? ClassType {
                     for f in c.fields {
-                        SilModule.collectReferent(f.type, &found)
+                        SilModule.collectReferent(f.type, &found, &anyObject)
                     }
                 } else if let s = t as? StructType {
                     for f in s.fields {
-                        SilModule.collectReferent(f.type, &found)
+                        SilModule.collectReferent(f.type, &found, &anyObject)
                     }
                 }
             }
@@ -792,7 +827,17 @@ public final class SilModule {
             for function in functions {
                 for block in function.blocks {
                     for instruction in block.instructions {
-                        SilModule.collectReferent(instruction.type, &found)
+                        SilModule.collectReferent(instruction.type, &found, &anyObject)
+                    }
+                }
+            }
+
+            // A weak or unowned 'AnyObject' may refer to an object of any
+            // class: every class is under one without a superclass (#938).
+            if anyObject {
+                for t in types {
+                    if let c = t as? ClassType, c.superclass == none {
+                        found.append(c)
                     }
                 }
             }
@@ -805,17 +850,26 @@ public final class SilModule {
     }
 
     /// The class a weak or unowned reference of the type, or the address of
-    /// one, refers to, added to 'found'.
-    static fn collectReferent(_ type: SilType, _ found: inout ClassType[>..]) {
+    /// one, refers to, added to 'found'; one to an 'AnyObject' sets
+    /// 'anyObject'.
+    static fn collectReferent(_ type: SilType, _ found: inout ClassType[>..], _ anyObject: inout Bool) {
         var at = type
         if let pointer = at as? AddressType {
             at = pointer.pointee
         }
 
-        if let weakType = at as? WeakStorageType, let referent = weakType.optional.cases[0].payload as? ClassType {
-            found.append(referent)
+        if let weakType = at as? WeakStorageType {
+            if let referent = weakType.referent as? ClassType {
+                found.append(referent)
+            } else if weakType.referent == .object {
+                anyObject = true
+            }
         } else if let unownedType = at as? UnownedStorageType {
-            found.append(unownedType.referent)
+            if let referent = unownedType.referent as? ClassType {
+                found.append(referent)
+            } else if unownedType.referent == .object {
+                anyObject = true
+            }
         }
     }
 

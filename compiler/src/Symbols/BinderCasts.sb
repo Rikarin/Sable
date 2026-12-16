@@ -18,9 +18,11 @@ extension Binder {
 
     fn bindCast(_ syntax: CastExpressionSyntax) -> BoundExpression {
         let node = syntax.node
-        guard let target = bindCastTarget(syntax.type, syntax.expression) else {
+        guard let named = bindCastTarget(syntax.type, syntax.expression) else {
             return BoundError(node, [bindExpression(syntax.expression)])
         }
+
+        let target = valueType(named, syntax.type)
 
         // A plain 'as' says what type a value is to have, so the operand is
         // bound expecting it: 'none as Int?' is that type's none, and
@@ -424,7 +426,39 @@ extension Binder {
                 syntax.span,
                 "no '\(source.toDisplayString())' is ever a '\(target.toDisplayString())', so '\(written)' \(outcome)"
             ))
+        } else {
+            // A conformance it has under a condition alone, which it does
+            // not meet: what its declaration says it conforms to misleads.
+            let condition = unmetCondition(source, target)
+            if !condition.isEmpty {
+                let outcome = written == "is" ? "is false" : written == "as!" ? "traps" : "gives none"
+                diagnosticBag.add(.warning(
+                    .WRN_CastAlwaysFails,
+                    syntax.span,
+                    "'\(source.toDisplayString())' is not a '\(target.toDisplayString())', so '\(written)' \(outcome)\(condition)"
+                ))
+            }
         }
+    }
+
+    /// The condition that keeps every value of a type from being a protocol's
+    /// as 'Conversions.heldBack' says it; empty where there is none, or where
+    /// a value may be of another type, which meets it: a subclass's, or that
+    /// of a type argument not known here.
+    fn unmetCondition(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        if let optional = source as? OptionalTypeSymbol {
+            return unmetCondition(optional.underlyingType, target)
+        }
+
+        guard let named = source as? NamedTypeSymbol, !Binder.mentionsDynamicType(named), named.typeKind != .Class || named.isFinal else {
+            return ""
+        }
+
+        guard let existential = target as? ExistentialTypeSymbol, !Conversions.satisfies(named, existential.constraint, conversions.equivalence) else {
+            return ""
+        }
+
+        return Conversions.heldBack(named, existential.constraint, conversions.equivalence, of: named)
     }
 
     /// A conversion that keeps the value what it is, seen as another type:
@@ -523,6 +557,29 @@ extension Binder {
         }
 
         return sub(compilation.typeBinder.bindType(syntax, containingSymbol, scope))
+    }
+
+    /// The type of the value a cast or a pattern's 'let x as T' gives. A
+    /// protocol says what a value conforms to and is no value's type, so
+    /// 'Named' is S3066 and read as the 'any Named' meant (#984); 'is Named'
+    /// gives no value, and asks whether one conforms. 'AnyObject' is a type
+    /// as it is.
+    fn valueType(_ named: TypeSymbol, _ syntax: TypeSyntax) -> TypeSymbol {
+        let optional = named as? OptionalTypeSymbol
+        let constraint = optional?.underlyingType ?? named
+        guard constraint.typeKind == .Protocol, !ClassBound.isAnyObjectProtocol(constraint) else {
+            return named
+        }
+
+        let existential = ExistentialTypeSymbol(constraint)
+        let meant = optional == none ? existential as TypeSymbol : OptionalTypeSymbol(existential)
+        let refused = SableDiagnostic.error(
+            .ERR_InvalidCast,
+            syntax.node.span,
+            "'\(constraint.toDisplayString())' says what a value conforms to, and is not a type a value has: write '\(meant.toDisplayString())'"
+        )
+        diagnosticBag.add(optional == none ? QuickFixes.withFix(refused, "Add 'any'", [TextChange(TextSpan(start: syntax.node.span.start, length: 0), "any ")]) : refused)
+        return meant
     }
 
     // -----------------------------------------------------------------------

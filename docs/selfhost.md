@@ -741,7 +741,7 @@ and `Commands/BindgenCommand.cs` are ported in `compiler/src/Driver/Bindgen`,
 C and Objective-C (`--objc`, `--bind-from`, `--import`, `--dynamic`, `--internal`) and
 C++ (`--cpp`, `--shim`, `--bind`). As the C# does, clang reads the headers
 (`-ast-dump=json`, and a probe unit for what it works out of macros, static
-constants and records' layouts) and the dump is read with Sable.Serialize's
+constants and records' layouts) and the dump is read with Sable.Serialize.Json's
 `JsonValue` (`BindgenJson.sb`; a key written twice is the last's). The C#'s
 regexes of clang's spellings are matched by hand, each as it matches; the
 macro scan and Vulkan's handles use Sable.Text's `Regex`. What the C# keys
@@ -2020,7 +2020,7 @@ them (45%), emit 29 s and clang 139 s.
    a later build). Its input is 567 MB of IR, which each of the units
    inflates by specialising again the generics it uses that another unit
    has specialised too (about 14% more IR than one unit, #703's lead; the
-   units are cut at 2 MB of source, compiler/src/Driver/Build/PackageUnits.sb:38).
+   units were cut at 2 MB of source, and are at 1 MB since #927).
    *Idea:* emit each specialisation in one unit, `linkonce_odr`, and
    declare it in the others, so that neither clang nor the link compiles it
    twice; and check how many threads the backend takes (lld-link's
@@ -2360,6 +2360,50 @@ every function of the program in `lowerAll`, the globals' types).
 
 Not measured: Linux and macOS; a quiet machine.
 
+**One check of the library (15 Dec 2026).** Three more things a check did
+twice:
+
+- **The standard library was bound and lowered whole in each program**:
+  `extension GreenNode` and three others made `compiler/` a program that
+  "reaches into" it. A check now asks whether any of the library's bodies
+  can see what it is given (`Compilation.leavesAsTheyAre`,
+  `LibraryCheck.checkFor(closely:)`).
+- **The package's library was checked once for itself, once with the binary
+  and once with the tests.** The binary's check now gives the library's
+  answer (`Compilation.standAlone`), and the tests' goes by what it found
+  (`CheckedProgram`, `CheckedFunctions`); where that may not hold, a
+  program is checked whole as before (docs/05 §5.1).
+- **Lowering on demand went through every lowered function again for each
+  round of what they reach** (`lowerReached`); now through each once.
+
+Three interleaved pairs of warm checks (a copy of the repository at
+007541e73, `target/check` removed before each, Windows, `-j 2`, other
+agents' builds running; processor seconds but the process's wall):
+
+| Phase | before | after | after, `-j 1` | after, `-j 8` |
+|---|---:|---:|---:|---:|
+| bind: bodies | 41.7 / 38.7 / 35.2 | 7.5 / 7.6 / 6.4 | 6.8 | 6.6 |
+| sil: constants | 4.5 / 4.4 / 4.1 | 2.8 / 3.4 / 3.0 | 3.2 | 2.9 |
+| sil: roots | 24.9 / 25.5 / 21.7 | 7.0 / 7.5 / 6.1 | 6.3 | 8.1 |
+| sil checks | 69.9 / 71.1 / 61.8 | 29.4 / 32.3 / 27.3 | 26.8 | 27.7 |
+| library checked | 0.4 / 0.4 / 0.4 | 1.5 / 1.8 / 1.5 | 1.7 | 1.5 |
+| lints | 12.3 / 15.1 / 12.9 | 12.4 / 15.4 / 14.2 | 11.8 | 12.9 |
+| peak memory (MB) | 3359 / 3360 / 3359 | 3062 / 3061 / 3059 | 3062 | 3064 |
+| **the process** (wall) | 131 / 132 / 117 | 60 / 68 / 59 | 60 | 55 |
+
+The diagnostics (75 warnings) were the same bytes in every run. The C#'s
+56 s was measured when this compiler took 82 on the same machine, of a
+smaller `compiler/`; it cannot be run again.
+
+What is left, each on one thread: lowering (about 17 s of `sil checks`),
+the lints (12-15 s, of which `redundant_types` 4-6, `unused_internal` 2-3
+and `unused_import` 1.5-2) and binding (7 s). Binding and lowering in
+parallel need what is said above. A check whose library's answer was kept
+from before (`target/check`), with no binary to check again, checks the
+tests whole: what it found of the functions is not written down.
+
+Not measured: Linux and macOS; a quiet machine.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts
@@ -2375,13 +2419,13 @@ LLVM is used as text: IR is written and `clang`/`lld` run as processes.
 | `AssemblyInformationalVersion`, `ModuleVersionId` | 7 files: `CodeGen/BuildCache.cs`, `Driver/Toolchains.cs`, `Driver/Packages/*`, `SIL/LibraryInterface.cs` | the compiler's version and build identity, keying every cache | A hash of the version and the executable's bytes (`CompilerIdentity`), worked out once per executable and kept under `$SABLE_HOME/cache/compiler-identity/` by its path, size and time (was gap 2) |
 | `Assembly.GetTypes`, `Activator.CreateInstance` | `Driver/Commands/Command.cs` | finding the commands | Sable.Core `Type.callableSubtypes()` with `@reflectable(callable)`, or a list |
 | `GetProperty().GetValue`, `Enum.GetValues/Parse` | `Driver/Repl/ReplSession.cs`, `SIL/SilParser.cs`, `Syntax/SyntaxFacts.cs` | a node's identifier; an enum's cases by name | Sable.Core `Reflect`, `Mirror`; listing an enum's cases is a small gap (6) |
-| `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize `Json` with `@derive(Serializable)` |
+| `JsonSerializer` (reflection) | `Driver/Build/ResultCache.cs`, `Driver/Generators/GeneratorRuns.cs`, `LanguageServer/JsonRpc.cs` | cache entries, LSP responses | Sable.Serialize.Json `Json` with `@derive(Serializable)` |
 
 ### Text
 
 | .NET | Where | For | Sable |
 |---|---|---|---|
-| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder`; the port's bindgen reads clang's AST with `JsonValue` |
+| System.Text.Json (`JsonNode`, `JsonDocument`, `Utf8JsonWriter`) | 31 files: all of LanguageServer, Driver's bindgen, test events, registry | JSON-RPC, clang's JSON AST, tool output | Sable.Serialize.Json `JsonValue`, `JsonReader` (`maxDepth`), `JsonWriter`, `JsonEncoder`/`JsonDecoder`; the port's bindgen reads clang's AST with `JsonValue` |
 | Regex: 70 `[GeneratedRegex]`, ~18 run-time | 32 files: Driver 17, CodeGen 9 | scanning IR text, clang remarks, C macros in bindgen, TOML, globs | Sable.Text `Regex` (lookaround with `.Backtracking`); compiled at build time is a small gap (6) |
 | `XmlWriter`; `XDocument` (the syntax generator) | `Driver/TestReport.cs`, `Driver/CoberturaReport.cs`; `tools/Sable.Syntax.Generator` | JUnit and Cobertura reports; reading `Syntax.xml` | Sable.Serialize.Xml `XmlWriter`, `XmlDocument` |
 | `StringBuilder` | 74 files | IR, C, messages | Sable.Text `TextBuilder`; Sable.Core `StringWriter` |

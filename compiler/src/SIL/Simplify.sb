@@ -202,7 +202,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The witness table a value is, when the function knows which: one code that knows the type refers to, an existential's made here, or a base of one.
-    static fn knownTable(_ silModule: SilModule, _ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> Dictionary<SilBlock, Set<SilBlock>>, _ depth: Int) -> SilWitnessTable? {
+    static fn knownTable(_ silModule: SilModule, _ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilWitnessTable? {
         if depth > 8 {
             return none
         }
@@ -238,7 +238,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The type a metadata value describes, when it is a constant: directly, or as an existential's made here.
-    static fn knownType(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> Dictionary<SilBlock, Set<SilBlock>>, _ depth: Int) -> SilType? {
+    static fn knownType(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilType? {
         if depth > 8 {
             return none
         }
@@ -301,7 +301,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The closure with no context a value is, when the function made it: directly, as a field of a struct it made, or through a slot stored once before 'at'.
-    static fn contextFree(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> Dictionary<SilBlock, Set<SilBlock>>, _ depth: Int) -> PartialApplyInst? {
+    static fn contextFree(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> PartialApplyInst? {
         if depth > 8 {
             return none
         }
@@ -322,7 +322,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The instruction a value was made by, seen through a borrow or copy of a local slot stored once, before 'at', and otherwise only read.
-    static fn made(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> Dictionary<SilBlock, Set<SilBlock>>, _ depth: Int) -> SilValue {
+    static fn made(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilValue {
         if depth > 8 {
             return value
         }
@@ -359,10 +359,8 @@ public final class Simplify: SilFunctionPass {
         if SilEdit.same(store.block, at.block) {
             let instructions = at.block!.instructions
             stored = SilEdit.indexOf(instructions, store) < SilEdit.indexOf(instructions, at)
-        } else if let dominating = dominators()[at.block!] {
-            stored = dominating.contains(store.block!)
         } else {
-            stored = false
+            stored = dominators().dominates(store.block!, at.block!)
         }
 
         return stored ? Simplify.made(store.value, at, uses, dominators, depth + 1) : value
@@ -717,8 +715,23 @@ public final class Simplify: SilFunctionPass {
     /// what branches to it branches where it does. The values it passes are
     /// defined above it, so they are there in every predecessor too.
     static fn skipForwardingBlocks(_ function: SilFunction) -> Bool {
-        var changed = false
+        // What branches to each block of a terminator alone: one of a
+        // 'cond_br', whose ways are routed to one block, only branches on too.
         let blocks = function.blocks
+        var leading: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in blocks {
+            for successor in SilEdit.distinct(block.successors) {
+                if successor.arguments.isEmpty && successor.instructions.count == 1 {
+                    leading[successor, default: []].append(block)
+                }
+            }
+        }
+
+        if leading.isEmpty {
+            return false
+        }
+
+        var changed = false
         for block in blocks {
             guard block != function.entry, block.arguments.isEmpty, block.instructions.count == 1, let forward = block.instructions[0] as? BranchInst, forward.target != block else {
                 continue
@@ -726,9 +739,13 @@ public final class Simplify: SilFunctionPass {
 
             let target = forward.target
             let passed = forward.operands
-            for predecessor in function.blocks {
+            for predecessor in leading[block] ?? [] {
                 if predecessor == block || !predecessor.branchesTo(block) {
                     continue
+                }
+
+                if leading[target] != none {
+                    leading[target, default: []].append(predecessor)
                 }
 
                 var replacement: SilInstruction? = none
@@ -841,74 +858,105 @@ public final class Simplify: SilFunctionPass {
     /// value — or the argument itself, round a loop — is that value; one
     /// nothing uses is dropped. Only a block every predecessor reaches by
     /// 'br' or 'cond_br' is changed, as those can drop what they pass.
+    ///
+    /// Done until no block has such an argument: one gone may leave another
+    /// passed one value, or unused. What becomes of each is kept in a
+    /// table, how often each value is used in another, and the operands
+    /// are put right in one walk at the end: a function of thousands of
+    /// blocks has thousands of them to drop (#924).
     static fn simplifyArguments(_ function: SilFunction) -> Bool {
-        var edges: Dictionary<SilBlock, SilInstruction[>..]> = [:]
+        var taking = false
+        for block in function.blocks {
+            if !block.arguments.isEmpty && block != function.entry {
+                taking = true
+                break
+            }
+        }
+
+        if !taking {
+            return false
+        }
+
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        var used: Dictionary<SilValue, Int> = [:]
         for block in function.blocks {
             for successor in SilEdit.distinct(block.successors) {
-                edges[successor, default: []].append(block.terminator!)
+                if !successor.arguments.isEmpty {
+                    predecessors[successor, default: []].append(block)
+                }
             }
-        }
 
-        var used = Set<SilValue>()
-        for block in function.blocks {
             for instruction in block.instructions {
                 for operand in instruction.operands {
-                    used.insert(operand)
-                }
-            }
-        }
-
-        for block in function.blocks {
-            guard block != function.entry, !block.arguments.isEmpty, var incoming = edges[block],
-                !incoming.contains(where: { t in !(t is BranchInst || t is CondBranchInst) }) else {
-                continue
-            }
-
-            var changed = false
-            var i = block.arguments.count - 1
-            while i >= 0 {
-                let argument = block.arguments[i]
-                if !argument.type.isTrivial {
-                    i -= 1
-                    continue
-                }
-
-                var passed: SilValue[>..] = []
-                for terminator in incoming {
-                    for value in Simplify.passed(terminator, block, i) {
-                        if value !== argument && !SilEdit.holds(passed, value) {
-                            passed.append(value)
-                        }
+                    if operand is SilArgument {
+                        used[operand, default: 0] += 1
                     }
                 }
-
-                if used.contains(argument) && passed.count != 1 {
-                    i -= 1
-                    continue
-                }
-
-                if passed.count == 1 {
-                    Uses.replace(function, argument, passed[0])
-                    used.insert(passed[0])
-                }
-
-                block.arguments.remove(at: i)
-                for k in 0..<incoming.count {
-                    incoming[k] = Simplify.dropPassed(incoming[k], block, i)
-                }
-
-                changed = true
-                i -= 1
-            }
-
-            // A branch replaced here may also lead to another block, whose
-            // list of branches still holds the old one: start again.
-            if changed {
-                return true
             }
         }
 
-        return false
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        var dropped = false
+        var changed = true
+        while changed {
+            changed = false
+            for block in function.blocks {
+                guard block != function.entry, !block.arguments.isEmpty, let incoming = predecessors[block],
+                    !incoming.contains(where: { p in !(p.terminator is BranchInst || p.terminator is CondBranchInst) }) else {
+                    continue
+                }
+
+                var i = block.arguments.count - 1
+                while i >= 0 {
+                    let argument = block.arguments[i]
+                    if !argument.type.isTrivial {
+                        i -= 1
+                        continue
+                    }
+
+                    var passed: SilValue[>..] = []
+                    for predecessor in incoming {
+                        for value in Simplify.passed(predecessor.terminator!, block, i) {
+                            let given = Simplify.resolved(replaced, value)
+                            if given !== argument && !SilEdit.holds(passed, given) {
+                                passed.append(given)
+                            }
+                        }
+                    }
+
+                    if (used[argument] ?? 0) > 0 && passed.count != 1 {
+                        i -= 1
+                        continue
+                    }
+
+                    for predecessor in incoming {
+                        for value in Simplify.passed(predecessor.terminator!, block, i) {
+                            let given = Simplify.resolved(replaced, value)
+                            if given is SilArgument {
+                                used[given, default: 0] -= 1
+                            }
+                        }
+
+                        _ = Simplify.dropPassed(predecessor.terminator!, block, i)
+                    }
+
+                    if passed.count == 1 {
+                        replaced[argument] = passed[0]
+                        if passed[0] is SilArgument {
+                            used[passed[0], default: 0] += used[argument] ?? 0
+                        }
+                    }
+
+                    block.arguments.remove(at: i)
+                    changed = true
+                    dropped = true
+                    i -= 1
+                }
+            }
+        }
+
+        Simplify.replaceAll(function, replaced)
+        return dropped
     }
 
     /// What a branch passes a block's argument, on each of its edges to it.
@@ -1400,10 +1448,7 @@ public final class Simplify: SilFunctionPass {
         match name {
             case "add_F64", "sub_F64", "mul_F64", "div_F64", "rem_F64", "neg_F64", "abs_F64",
                 "add_F32", "sub_F32", "mul_F32", "div_F32", "rem_F32", "neg_F32", "abs_F32",
-                "string_count", "string_compare", "hash_seed", "string_contains", "string_index_of", "string_find",
-                "string_utf8_count", "utf8_validate",
-                "string_count_range", "string_compare_range", "string_utf8_find_range",
-                "string_utf8_find_any",
+                "string_count", "string_compare", "hash_seed", "string_utf8_count", "utf8_validate", "string_count_range",
                 "unlikely", "metadata_equal", "metadata_hash", "metadata_is_subtype", "no_context" => return true
             default => return false
         }
@@ -1442,18 +1487,18 @@ public final class Simplify: SilFunctionPass {
 /// A function's dominators, worked out when first asked for.
 final class DominatorsOnce {
     let function: SilFunction
-    var found: Dictionary<SilBlock, Set<SilBlock>>? = none
+    var found: DominatorTree? = none
 
     init(_ function: SilFunction) {
         self.function = function
     }
 
-    fn get() -> Dictionary<SilBlock, Set<SilBlock>> {
+    fn get() -> DominatorTree {
         if let known = found {
             return known
         }
 
-        let made = SilVerifier.dominators(function)
+        let made = DominatorTree(function)
         found = made
         return made
     }
@@ -1540,36 +1585,5 @@ struct ComputedKey: Hashable {
         for operand in operands {
             hasher.combine(operand)
         }
-    }
-}
-
-/// A function's dominator tree: whether one block dominates another, by
-/// walking up from the one dominated (SilVerifier.immediateDominators).
-final class DominatorTree {
-    var index: Dictionary<SilBlock, Int> = [:]
-    let immediate: Int[>..]
-
-    init(_ function: SilFunction) {
-        let (order, immediate) = SilVerifier.immediateDominators(function)
-        self.immediate = immediate
-        for i in 0..<order.count {
-            index[order[i]] = i
-        }
-    }
-
-    /// Whether the entry reaches the block.
-    fn reaches(_ block: SilBlock) -> Bool => index[block] != none
-
-    /// Whether every path from the entry to 'dominated' passes 'dominator' (a block dominates itself); false where the entry reaches either not.
-    fn dominates(_ dominator: SilBlock, _ dominated: SilBlock) -> Bool {
-        guard let above = index[dominator], var at = index[dominated] else {
-            return false
-        }
-
-        while at > above {
-            at = immediate[at]
-        }
-
-        return at == above
     }
 }

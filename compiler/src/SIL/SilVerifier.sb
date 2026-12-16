@@ -151,9 +151,9 @@ public struct SilVerifier {
         // A block nothing branches to escapes every check below, which follow
         // control from the entry; and nothing produces one on purpose — the
         // lowering and the passes drop the blocks they strand.
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         for block in function.blocks {
-            if dominators[block] == none {
+            if !dominators.reaches(block) {
                 error(block, "cannot be reached from the entry block")
             }
         }
@@ -163,30 +163,28 @@ public struct SilVerifier {
         }
 
         // ---- SSA: definitions dominate uses ---------------------------------
-        var definedBlock: Dictionary<SilValue, SilBlock> = [:]
-        var definedIndex: Dictionary<SilValue, Int> = [:]
-        for block in function.blocks {
+        // Each value's block, by its place among the function's, and its
+        // place in the block, an argument's before every instruction's.
+        var defined: Dictionary<SilValue, (block: Int, index: Int)> = [:]
+        for (b, block) in function.blocks.enumerated() {
             for argument in block.arguments {
-                definedBlock[argument] = block
-                definedIndex[argument] = -1
+                defined[argument] = (block: b, index: -1)
             }
 
-            for i in 0..<block.instructions.count {
-                definedBlock[block.instructions[i]] = block
-                definedIndex[block.instructions[i]] = i
+            for (i, instruction) in block.instructions.enumerated() {
+                defined[instruction] = (block: b, index: i)
             }
         }
 
-        for block in function.blocks {
-            for i in 0..<block.instructions.count {
-                let instruction = block.instructions[i]
+        for (b, block) in function.blocks.enumerated() {
+            for (i, instruction) in block.instructions.enumerated() {
                 for operand in instruction.operands {
-                    guard let definition = definedBlock[operand], let index = definedIndex[operand] else {
+                    guard let definition = defined[operand] else {
                         error(block, "'\(instruction.opcode)' uses a value defined outside the function")
                         continue
                     }
 
-                    let dominates = definition == block ? index < i : dominators[block]!.contains(definition)
+                    let dominates = definition.block == b ? definition.index < i : dominators.dominates(function.blocks[definition.block], block)
                     if !dominates {
                         error(block, "'\(instruction.opcode)' uses a value whose definition does not dominate it")
                     }
@@ -226,7 +224,7 @@ public struct SilVerifier {
         }
 
         // ---- Ownership -------------------------------------------------------
-        SilVerifier.verifyOwnership(function, error)
+        SilVerifier.verifyOwnership(function, dominators.order, error)
         if !errors.isEmpty {
             return errors
         }
@@ -286,8 +284,13 @@ public struct SilVerifier {
 
     /// Whether a class reference of one type inherits from the other, the class an upcast names.
     static fn inherits(_ from: SilType, _ to: SilType) -> Bool {
-        if let fromClass = from as? ClassType {
-            return fromClass.isSubclassOf(to as! ClassType)
+        // Every object is an Object (an 'AnyObject', #938).
+        if to == .object {
+            return SilType.isObjectReference(from)
+        }
+
+        if let fromClass = from as? ClassType, let toClass = to as? ClassType {
+            return fromClass.isSubclassOf(toClass)
         }
 
         return false
@@ -314,7 +317,7 @@ public struct SilVerifier {
             return false
         }
 
-        return someCase.name == "Some" && payload is ClassType && empty.name == "None" && empty.payload == none
+        return someCase.name == "Some" && SilType.isObjectReference(payload) && empty.name == "None" && empty.payload == none
     }
 
     static fn loadKindName(_ kind: LoadKind) -> String {
@@ -881,7 +884,8 @@ public struct SilVerifier {
         }
 
         if let slot = address as? AllocStackInst {
-            return !stack.contains(slot)
+            // From the end: what is used is mostly what was made last.
+            return stack.lastIndex(of: slot) == none
         }
 
         return false
@@ -933,7 +937,7 @@ public struct SilVerifier {
     /// The builtins whose result is borrowed from an operand.
     static fn givesBorrowed(_ name: String) -> Bool {
         match name {
-            case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice", "string_utf8_lend", "no_context", "closure_context_borrowed", "opaque_borrow_as", "box_project",
+            case "array_get_borrowed", "slice_of_borrowed", "array_slice_borrowed", "fixed_lend", "fixed_lend_slice", "string_utf8_lend", "no_context", "closure_context_borrowed", "opaque_borrow_as", "box_project", "box_held", "opaque_held",
                 "union_case_payload" => return true
             default => return false
         }
@@ -1025,15 +1029,21 @@ public struct SilVerifier {
     /// A forward walk carrying the owned values live at each point. Every
     /// path into a block must arrive with the same ones live: a value live
     /// on one path and not another was leaked on the first, or consumed
-    /// twice on the second.
-    static fn verifyOwnership(_ function: SilFunction, _ error: @escaping (SilBlock?, String) -> ()) {
-        let names = SilVerifier.valueNames(function)
+    /// twice on the second. 'order': the function's blocks in reverse
+    /// postorder.
+    static fn verifyOwnership(_ function: SilFunction, _ order: SilBlock[>..], _ error: @escaping (SilBlock?, String) -> ()) {
+        // Every value's name, made for the first message that needs one: a
+        // string for each value of a function nothing is wrong with was
+        // much of the walk (#934).
+        var names: Dictionary<SilValue, String>? = none
         fn describe(_ value: SilValue) -> String {
+            let named = names ?? SilVerifier.valueNames(function)
+            names = named
             if let instruction = value as? SilInstruction {
-                return "\(names[value]!) (\(instruction.opcode))"
+                return "\(named[value]!) (\(instruction.opcode))"
             }
 
-            return "\(names[value]!) (argument)"
+            return "\(named[value]!) (argument)"
         }
 
         // What each borrowed value, and each address into an object, borrows
@@ -1069,7 +1079,16 @@ public struct SilVerifier {
 
         fn tracked(_ value: SilValue) -> Bool => SilVerifier.ownershipOf(value) != .Trivial || hasRoot(value)
 
-        let order = SilVerifier.reversePostorder(function)
+        // The borrows of each slot, which nothing writes while one is live.
+        var borrowsOf: Dictionary<AllocStackInst, SilValue[>..]> = [:]
+        for block in order {
+            for instruction in block.instructions {
+                if let borrow = instruction as? LoadBorrowInst, let slot = SilVerifier.slotOf(borrow.address) {
+                    borrowsOf[slot, default: []].append(borrow)
+                }
+            }
+        }
+
         var liveIn: Dictionary<SilBlock, Set<SilValue>> = [:]
         liveIn[function.entry] = Set()
         var reported = false
@@ -1120,13 +1139,12 @@ public struct SilVerifier {
 
             for instruction in block.instructions {
                 // Every use needs what it uses alive.
+                var takesCounted = false
                 for operand in instruction.operands {
-                    if !tracked(operand) {
-                        continue
-                    }
-
-                    if let root = rootOf(operand), !live.contains(root) {
-                        if SilVerifier.ownershipOf(operand) == .Owned {
+                    let ownership = SilVerifier.ownershipOf(operand)
+                    takesCounted = takesCounted || ownership != .Trivial
+                    if let root = ownership == .Owned || operand is LoadBorrowInst ? operand : roots[operand], !live.contains(root) {
+                        if ownership == .Owned {
                             error(block, "'\(instruction.opcode)' uses \(describe(operand)), which is not live: it was consumed, or not on this path")
                         } else {
                             error(block, "'\(instruction.opcode)' uses \(describe(operand)), borrowed from \(describe(root)), which is no longer live")
@@ -1160,14 +1178,8 @@ public struct SilVerifier {
                 }
 
                 // Nothing writes storage while a borrow of it is live.
-                if let written = SilVerifier.writtenSlot(instruction) {
-                    var borrows: SilValue[>..] = []
-                    for value in live {
-                        if let borrow = value as? LoadBorrowInst, let slot = SilVerifier.slotOf(borrow.address), slot == written {
-                            borrows.append(borrow)
-                        }
-                    }
-
+                if !borrowsOf.isEmpty, let written = SilVerifier.writtenSlot(instruction), let known = borrowsOf[written] {
+                    let borrows = known.filter({ live.contains($0) })
                     if !borrows.isEmpty {
                         let borrowed = SilVerifier.inDefinitionOrder(function, Set(borrows))[0]
                         error(block, "'\(instruction.opcode)' writes storage that \(describe(borrowed)) borrows")
@@ -1180,13 +1192,9 @@ public struct SilVerifier {
                     continue
                 }
 
-                let consumed = SilVerifier.consumed(instruction)
-                var distinct = Set<Int>()
+                // Consuming a trivial value asks nothing of it.
+                let consumed = takesCounted ? SilVerifier.consumed(instruction) : []
                 for index in consumed {
-                    if !distinct.insert(index) {
-                        continue
-                    }
-
                     let operand = instruction.operands[index]
                     if operand.type.isTrivial {
                         continue
@@ -1200,7 +1208,7 @@ public struct SilVerifier {
                     live.remove(operand)
                 }
 
-                if let twice = SilVerifier.firstRepeatedOwned(instruction), consumed.count(where: { instruction.operands[$0] == twice }) > 1 {
+                if consumed.count > 1, let twice = SilVerifier.firstRepeatedOwned(instruction), consumed.count(where: { instruction.operands[$0] == twice }) > 1 {
                     error(block, "'\(instruction.opcode)' consumes \(describe(twice)) twice")
                     return
                 }
@@ -1438,35 +1446,16 @@ public struct SilVerifier {
         return postorder
     }
 
-    /// For each block reachable from the entry, the blocks that dominate
-    /// it, itself included.
-    ///
-    /// Each block's immediate dominator first, by Cooper, Harvey and
-    /// Kennedy's iteration over the blocks in reverse postorder ("A Simple,
-    /// Fast Dominance Algorithm"), which settles in a pass or two; then
-    /// each block's set, its immediate dominator's with itself added.
-    /// Iterating on the sets themselves, every one starting as every block,
-    /// is quadratic in the blocks on every pass, which a large function —
-    /// and the verifier runs after every pass, on every function — makes
-    /// slow.
-    public static fn dominators(_ function: SilFunction) -> Dictionary<SilBlock, Set<SilBlock>> {
-        let (order, immediate) = SilVerifier.immediateDominators(function)
-        var dominators: Dictionary<SilBlock, Set<SilBlock>> = [:]
-        var first = Set<SilBlock>()
-        first.insert(order[0])
-        dominators[order[0]] = first
-        for i in 1..<order.count {
-            var above = dominators[order[immediate[i]]]!
-            above.insert(order[i])
-            dominators[order[i]] = above
-        }
-
-        return dominators
-    }
-
     /// The blocks reachable from the entry in reverse postorder, and each
     /// one's immediate dominator by its position in that order (the entry's
-    /// is itself, 0).
+    /// is itself, 0): what a DominatorTree is made of.
+    ///
+    /// By Cooper, Harvey and Kennedy's iteration over the blocks in reverse
+    /// postorder ("A Simple, Fast Dominance Algorithm"), which settles in a
+    /// pass or two. Iterating on a set of each block's dominators, every one
+    /// starting as every block, is quadratic in the blocks on every pass,
+    /// which a large function — and the verifier runs after every pass, on
+    /// every function — makes slow.
     public static fn immediateDominators(_ function: SilFunction) -> (order: SilBlock[>..], immediate: Int[>..]) {
         let order = SilVerifier.reversePostorder(function)
         var index: Dictionary<SilBlock, Int> = [:]
@@ -1538,6 +1527,15 @@ public struct SilVerifier {
     /// nothing to end corrupts the runtime's record of what is open. A path
     /// that ends in 'unreachable' is stopping the program.
     static fn verifyAccesses(_ function: SilFunction, _ error: (SilBlock?, String) -> ()) {
+        // Most functions have none to follow.
+        let accesses = function.blocks.contains(where: { block in
+            block.instructions.contains(where: { ($0 as? BuiltinInst)?.name.hasPrefix("access_") == true })
+        })
+
+        if !accesses {
+            return
+        }
+
         var onEntry: Dictionary<SilBlock, SilValue[>..]> = [:]
         onEntry[function.entry] = []
         let pending = Queue<SilBlock>()
@@ -1771,6 +1769,21 @@ public struct SilVerifier {
             }
         }
 
+        // The instructions a step does something for: what makes the object,
+        // what uses it or a field of it, and the returns. A function makes
+        // many objects, each used by a few of its instructions (#934).
+        var steps: Dictionary<SilBlock, SilInstruction[>..]> = [:]
+        for block in order {
+            var uses: SilInstruction[>..] = []
+            for instruction in block.instructions {
+                if instruction == root || instruction is ReturnInst || instruction.operands.contains(where: { aliases.contains($0) || fieldOf[$0] != none }) {
+                    uses.append(instruction)
+                }
+            }
+
+            steps[block] = uses
+        }
+
         // Stored on every path in: everything, until the object is made.
         var storedOut: Dictionary<SilBlock, Set<Int>> = [:]
         var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
@@ -1901,7 +1914,7 @@ public struct SilVerifier {
             changed = false
             for block in order {
                 var stored = storedIn(block)
-                for instruction in block.instructions {
+                for instruction in steps[block]! {
                     step(instruction, &stored, false)
                 }
 
@@ -1914,7 +1927,7 @@ public struct SilVerifier {
 
         for block in order {
             var stored = storedIn(block)
-            for instruction in block.instructions {
+            for instruction in steps[block]! {
                 step(instruction, &stored, true)
             }
         }

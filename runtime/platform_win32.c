@@ -26,6 +26,7 @@
 #pragma comment(lib, "dbghelp")
 #pragma comment(lib, "iphlpapi")
 #pragma comment(lib, "shell32")
+#pragma comment(lib, "synchronization")
 #pragma comment(lib, "ws2_32")
 
 // Run as the program exits: given to atexit as the program starts. (A
@@ -523,9 +524,11 @@ static bool mutex_try_lock(PlatformMutex *mutex) {
     return TryAcquireSRWLockExclusive(mutex) != 0;
 }
 
+// The lowest bit of a slim lock's word says it is held. Windows documents no
+// such thing: were it to mean something else, a thread would only sleep
+// sooner, or try in vain, as it may where nothing is known.
 static bool mutex_looks_free(PlatformMutex *mutex) {
-    (void)mutex;
-    return true;
+    return ((uintptr_t)__atomic_load_n(&mutex->Ptr, __ATOMIC_RELAXED) & 1) == 0;
 }
 
 static void condition_init(PlatformCondition *condition) {
@@ -766,6 +769,19 @@ static int processor_count(void) {
 
 static void thread_yield(void) {
     SwitchToThread();
+}
+
+static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds) {
+    WaitOnAddress(word, &expected, sizeof expected, nanoseconds < 0 ? INFINITE : (DWORD)((nanoseconds + 999999) / 1000000));
+}
+
+static void word_wake(int32_t *word) {
+    WakeByAddressSingle(word);
+}
+
+static bool process_barrier(void) {
+    FlushProcessWriteBuffers();
+    return true;
 }
 
 // The calling thread's value, given to foreign_thread_end (foreign.c) as a

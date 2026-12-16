@@ -149,9 +149,6 @@ fn mulAddSmall(_ a: U64[:], _ factor: U64, _ addend: U64) -> U64[>..] {
     return product
 }
 
-/// Divides the limbs by one, in place, and gives the remainder.
-fn divideSmallInPlace(_ a: inout U64[>..], _ divisor: U64) -> U64 => divideSmallAt(&a, 0, a.count, divisor)
-
 /// work[x..<x + count] divided in place by a one-limb divisor: the remainder.
 fn divideSmallAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ divisor: U64) -> U64 {
     let d = U128(divisor)
@@ -166,6 +163,59 @@ fn divideSmallAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ divisor: U64)
     }
 
     return remainder unchecked as U64
+}
+
+/// The inverse of a divisor whose top bit is set, by which `divideWide`
+/// divides: ⌊(2¹²⁸ - 1) / divisor⌋ - 2⁶⁴.
+fn inverseLimb(_ divisor: U64) -> U64 {
+    return ((U128(~divisor) << 64 | U128(U64.max)) / U128(divisor)) unchecked as U64
+}
+
+/// high·2⁶⁴ + low by a divisor whose top bit is set and which is more than
+/// 'high': the quotient and the remainder, by its inverse, two products in
+/// place of a division of 128 bits (Möller and Granlund, "Improved Division
+/// by Invariant Integers", 2011, algorithm 4).
+@inline(always)
+fn divideWide(_ high: U64, _ low: U64, _ divisor: U64, _ inverse: U64) -> (U64, U64) {
+    let estimate = U128(inverse) &* U128(high) &+ (U128(high) << 64 | U128(low))
+    var quotient = ((estimate >> 64) unchecked as U64) &+ 1
+    var remainder = low &- quotient &* divisor
+    if remainder > (estimate unchecked as U64) {
+        quotient = quotient &- 1
+        remainder = remainder &+ divisor
+    }
+
+    if remainder >= divisor {
+        quotient = quotient &+ 1
+        remainder = remainder &- divisor
+    }
+
+    return (quotient, remainder)
+}
+
+/// divideSmallAt for a divisor many numbers are divided by: given as it is
+/// with its top bit moved up to the top, by 'up' bits, and that one's
+/// inverse.
+fn divideSmallAt(_ work: inout U64[>..], _ x: Int, _ count: Int, _ divisor: U64, up: Int, inverse: U64) -> U64 {
+    // The limbs are moved up alike on the way down, which leaves the
+    // quotient what it was.
+    let bits = U64(up)
+    let down = 63 - bits
+    var limb = work[x + count - 1]
+    var remainder = limb >> 1 >> down
+    var i = count - 2
+    while i >= 0 {
+        let below = work[x + i]
+        let (quotient, rest) = divideWide(remainder, limb << bits | below >> 1 >> down, divisor, inverse)
+        work[x + i + 1] = quotient
+        remainder = rest
+        limb = below
+        i = i - 1
+    }
+
+    let (quotient, rest) = divideWide(remainder, limb << bits, divisor, inverse)
+    work[x] = quotient
+    return rest >> bits
 }
 
 /// The limbs moved up by 'bits' (under 64) and by 'limbs' whole limbs, in
@@ -795,9 +845,15 @@ fn burnikelZiegler(_ a: U64[:], _ b: U64[:], _ work: inout U64[>..]) -> (quotien
 /// x · 2^shift appended to the work, in exactly 'count' limbs: zeros
 /// appended at once, then x's limbs written over them.
 fn appendShifted(_ work: inout U64[>..], _ x: U64[:], _ shift: Int, _ count: Int) {
-    let start = work.count + shift / 64
-    let bits = U64(shift % 64)
+    let start = work.count
     work.append(repeating: 0, count: count)
+    writeShifted(&work, start, x, shift)
+}
+
+/// x · 2^shift written over the work's zeros from r on, which it must fit.
+fn writeShifted(_ work: inout U64[>..], _ r: Int, _ x: U64[:], _ shift: Int) {
+    let start = r + shift / 64
+    let bits = U64(shift % 64)
     if bits == 0 {
         for i in 0..<x.count {
             work[start + i] = x[i]
@@ -814,6 +870,27 @@ fn appendShifted(_ work: inout U64[>..], _ x: U64[:], _ shift: Int, _ count: Int
 
     if carry != 0 {
         work[start + x.count] = carry
+    }
+}
+
+/// work[r..<r + count] = work[x..<x + count] · 2^shift, the two apart, and
+/// what goes out of the top, which must be zeros, dropped.
+fn shiftLeftAt(_ work: inout U64[>..], _ r: Int, _ x: Int, _ count: Int, _ shift: Int) {
+    let limbs = shift / 64
+    let bits = U64(shift % 64)
+    clearAt(&work, r, limbs)
+    if bits == 0 {
+        copyAt(&work, r + limbs, count - limbs, x, count - limbs)
+        return
+    }
+
+    var carry: U64 = 0
+    var i = 0
+    while i < count - limbs {
+        let limb = work[x + i]
+        work[r + limbs + i] = (limb << bits) | carry
+        carry = limb >> (64 - bits)
+        i = i + 1
     }
 }
 
@@ -838,13 +915,15 @@ fn divScratch(_ n: Int) -> Int {
 /// threshold; the scratch from s on is as long as divScratch says.
 fn divide2n1nAt(_ work: inout U64[>..], _ q: Int, _ a: Int, _ d: Int, _ n: Int, _ s: Int) {
     // Nothing in the top half (a short number in long blocks, as text's
-    // halves are): a quotient of 0, the remainder already in place.
+    // halves are) and the low one less than the divisor: a quotient of 0,
+    // the remainder already in place. A low half that is not is divided, as
+    // its quotient is 1.
     var top = a + 2 * n - 1
     while top >= a + n && work[top] == 0 {
         top = top - 1
     }
 
-    if top < a + n {
+    if top < a + n && lessAt(work, a, d, n) {
         clearAt(&work, q, n)
         return
     }

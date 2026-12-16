@@ -115,12 +115,6 @@ public final class LlvmEmitter {
 
     init() { }
 
-    /// The layouts of structs and tuples, and of objects, by their types'
-    /// serials (LlvmEmitterLayout.sb): any thread emitting asks (the C#'s
-    /// ConditionalWeakTables).
-    static let layouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
-    static let objectLayouts: Mutex<Dictionary<Int, AggregateLayout>> = Mutex([:])
-
     /// Whether this thread's module carries an F16 as its bits, an i16,
     /// converted to a float for each operation and back (#625): on wasm32,
     /// whose backend in LLVM 19 and 20 (wasi-sdk 25's) promotes a half to
@@ -169,9 +163,12 @@ extension LlvmEmitter {
     }
 
     /// What a 'linkonce_odr' definition of 'name' (as '@"..."') adds after
-    /// its value: its COMDAT, where the target needs one.
-    fn comdat(_ name: String, _ linkage: String) -> String {
-        if !windows || !linkage.hasPrefix("linkonce_odr") {
+    /// its value: its COMDAT, where the target needs one. So does a library's
+    /// generic code compiled once ('sharedGeneric'), which its unit owns and
+    /// a program's makes again for a type whose table it makes (#953): COFF
+    /// refuses a copy beside a definition in no COMDAT that says to pick any.
+    fn comdat(_ name: String, _ linkage: String, sharedGeneric: Bool = false) -> String {
+        if !windows || !linkage.hasPrefix("linkonce_odr") && !(sharedGeneric && linkage == LlvmEmitter.ownedLinkage) {
             return ""
         }
 
@@ -413,6 +410,12 @@ extension LlvmEmitter {
 
         if let describers = describerRegistration(silModule) {
             constructors.append(describers)
+        }
+
+        // A library C links starts with its own code: its units' describers first.
+        if silModule.isLibrary && silModule.unit != none && silModule.pluginUnit == none {
+            functions.append("declare hidden void \(LlvmEmitter.unitDescribers)()\n\n")
+            constructors.append(LlvmEmitter.unitDescribers)
         }
 
         if let erasers = errorEraserRegistration(silModule) {
@@ -950,7 +953,6 @@ extension LlvmEmitter {
         declare ptr @sable_string_concat_many(i64, ptr)
         declare i32 @sable_string_at(ptr, i64)
         declare ptr @sable_string_slice(ptr, i64, i64)
-        declare ptr @sable_string_trimmed(ptr)
         declare void @sable_io_write(ptr)
         declare void @sable_io_write_error(ptr)
         declare ptr @sable_io_read_line()
@@ -1066,8 +1068,6 @@ extension LlvmEmitter {
         @sable_processor_known = external global i32
         declare i64 @sable_utf8_to_utf16(ptr, i64, i64, ptr, i64)
         declare i64 @sable_utf16_to_utf8(ptr, i64, i64, ptr, i64)
-        declare ptr @sable_string_join(ptr, ptr)
-        declare i64 @sable_string_find(ptr, ptr, i64)
         declare ptr @sable_string_from_char(i32)
         declare ptr @sable_string_from_int(i64)
         declare ptr @sable_string_from_f64(double)
@@ -1410,26 +1410,16 @@ extension LlvmEmitter {
             // A cursor over those bytes: decode and step over a scalar, with
             // nothing checked that could trap, no processor feature looked
             // up, and a loop as long as the bytes at most.
-            text.append("declare i64 @sable_string_cursor_end(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
             text.append("declare i32 @sable_string_cursor_scalar(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
             text.append("declare i64 @sable_string_cursor_next(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare i64 @sable_string_cursor_previous(ptr nocapture readonly, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            // The same of a range of the bytes, whose offsets the library
-            // has checked: memcmp, find_bytes (sixteen bytes a load, none
-            // past the range), count_scalars, decode, and hashing.c's
-            // hash_bytes (loads and multiplies, the key passed in).
-            // sable_string_compare's last load may reach back into the
-            // count before the bytes, in the same object. Not
-            // sable_string_find, sable_string_at or sable_string_slice:
-            // offset_of keeps a cache of cursors under a lock, and the
-            // last two trap.
+            // Two strings' bytes compared, where the last load may reach
+            // back into the count before the bytes, in the same object;
+            // and count_scalars of a range of them, whose offsets the
+            // library has checked. Not sable_string_at or
+            // sable_string_slice: offset_of keeps a cache of cursors under
+            // a lock, and they trap.
             text.append("declare i64 @sable_string_compare(ptr nocapture readonly, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare i64 @sable_string_compare_range(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
             text.append("declare i64 @sable_string_count_range(ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare i64 @sable_string_utf8_find_range(ptr nocapture readonly, i64, i64, ptr nocapture readonly, i64, i64) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare i64 @sable_string_utf8_find_any(ptr nocapture readonly, i64, i64, ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare i64 @sable_string_index_of(ptr nocapture readonly, i32) nounwind willreturn nofree nosync memory(argmem: read)\n")
-            text.append("declare zeroext i1 @sable_string_contains(ptr nocapture readonly, i32) nounwind willreturn nofree nosync memory(argmem: read)\n")
             // arrays.c: an array's count and capacity, read from its header
             // (none of a null array, the empty one of the heap).
             text.append("declare i64 @sable_array_count(ptr nocapture readonly) nounwind willreturn nofree nosync memory(argmem: read)\n")

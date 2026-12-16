@@ -7,7 +7,12 @@ module Compiler.Symbols
 //
 // A member an extension declares belongs to the extended type, but its
 // module is the extension's: 'extension String { fn twice() }' in an app
-// gives String an internal member of the app, not of the core.
+// gives String an internal member of the app, not of the core. Nor is it seen
+// wherever the type is: only in files of its module and, where it is public,
+// in files that import that module themselves (spec/SYNTAX.md §11, #992).
+
+import Compiler.Syntax
+import Sable.Syntax
 
 struct Visibility {
     /// The module that decides who sees a symbol: its own, or its extension's.
@@ -61,12 +66,7 @@ struct Visibility {
                     return true
                 }
 
-                // The workspace a file belongs to is part of how it was
-                // parsed; the files of one workspace see each other's
-                // package members, and the standard library's modules each
-                // other's.
-                return declared.workspace == fileScope.tree.workspace
-                    || CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(declared)) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(fileScope.tree))
+                return Visibility.sharesPackage(declared, fileScope.tree)
             }
             case .Internal => {
                 guard let unit = Visibility.moduleOf(symbol) else {
@@ -93,6 +93,65 @@ struct Visibility {
 
     static fn isVisible(_ symbol: Symbol, _ scope: FileScope?, _ compilation: Compilation) -> Bool {
         return Visibility.isVisible(symbol, symbol.declaredAccessibility, scope, compilation)
+    }
+
+    /// Whether what an extension gives its type counts in a file. False is
+    /// as if it were not declared: it hides nothing there, and no overload is
+    /// chosen with it. 'ext' is seen at 'accessibility' in the files of its
+    /// own module, and where that is not internal to it, in the files that
+    /// import the module, or everywhere when it is the type's own.
+    static fn reaches(_ ext: ExtensionSymbol, _ accessibility: Accessibility, _ scope: FileScope) -> Bool {
+        guard let home = ext.declaringModule, home !== scope.moduleSymbol else {
+            return true
+        }
+
+        if accessibility == .Internal || accessibility == .Private || accessibility == .Package && !Visibility.sharesPackage(ext.file, scope.tree) {
+            return false
+        }
+
+        return ext.isAtHome || scope.importedModules.contains(where: { $0 === home })
+    }
+
+    /// 'reaches', of a member: true for one no extension declares.
+    static fn reaches(_ member: Symbol, _ scope: FileScope?) -> Bool {
+        guard let ext = member.containingSymbol as? ExtensionSymbol, let file = scope else {
+            return true
+        }
+
+        return Visibility.reaches(ext, member.declaredAccessibility, file)
+    }
+
+    /// Of the members a type has of a name, those that count in a file.
+    static fn reached(_ members: Symbol[>..], _ scope: FileScope?) -> Symbol[>..] {
+        for member in members {
+            if !Visibility.reaches(member, scope) {
+                return members.filter { Visibility.reaches($0, scope) }
+            }
+        }
+
+        return members
+    }
+
+    /// What is said of a member or a conformance an extension gives a type
+    /// that a file does not see, with the import that brings it, as a fix.
+    static fn notImported(_ name: String, _ type: TypeSymbol, _ home: ModuleSymbol, _ scope: FileScope?, _ span: TextSpan) -> SableDiagnostic {
+        let diagnostic = SableDiagnostic.error(.ERR_MemberNotImported, span, "'\(name)' is given to '\(type.toDisplayString())' by '\(home.name)', which this file doesn't import: add 'import \(home.name)'")
+        guard let file = scope else {
+            return diagnostic
+        }
+
+        return QuickFixes.missingImport(diagnostic, home.name, file.tree)
+    }
+
+    /// Whether two files see each other's package members: those of one
+    /// workspace, which is part of how a file was parsed, and the standard
+    /// library's.
+    static fn sharesPackage(_ declared: SourceFile?, _ file: SourceFile) -> Bool {
+        guard let tree = declared else {
+            return true
+        }
+
+        return tree.workspace == file.workspace || CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) && CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(file))
     }
 
     /// How an access level is named in a diagnostic.

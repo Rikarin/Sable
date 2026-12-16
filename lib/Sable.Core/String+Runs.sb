@@ -1,0 +1,539 @@
+module Sable.Core
+
+// A string's UTF-8 bytes searched, cut, joined and compared (#871): what
+// Runtime.findUtf8 and its kin, 'contains(character:)', 'split', 'joined' and
+// a Substring's '==' and '<' are. A part found byte for byte starts at a
+// scalar's first byte and matches scalar for scalar, as UTF-8 is
+// self-synchronising, so a byte search is a scalar search; and the bytes'
+// order is the scalars'.
+//
+// Each checks the ranges it is given once, where its caller has not, and then
+// reads by address (RawMemory.sliceAddress of 'utf8Slice()', a view of the
+// string's own bytes): a loop over the slice itself is read with no check
+// too, but not one inside another, as a search of candidates is. The words
+// loaded are taken as little-endian, as they are on every target.
+
+/// Where the byte first is in the text's range, its offset in the text, or
+/// -1: the first 64 bytes where they are, so that a short text, or a byte
+/// that is near, makes no call, and the rest by the C library's vectorised
+/// memchr.
+@inline(never)
+fn firstByte(_ text: String, _ from: Int, _ to: Int, _ byte: U8) -> Int {
+    let bytes = text.utf8Slice().slice(from: from, to: to)
+    if bytes.count <= 64 {
+        let at = firstEqualNarrow(bytes, byte)
+        return at < 0 ? -1 : at &+ from
+    }
+
+    let near = firstEqualNarrow(bytes.slice(from: 0, to: 64), byte)
+    if near >= 0 {
+        return near &+ from
+    }
+
+    let far = Runtime.findByte(bytes.slice(from: 64, to: bytes.count), byte)
+    return far < 0 ? -1 : far &+ 64 &+ from
+}
+
+/// Where the part's range of bytes first occurs inside the text's, its
+/// offset in the text, or -1. Not '@inline(always)': inlined before LLVM, in
+/// a loop, its views would be copies of the whole strings.
+fn firstRun(_ text: String, _ from: Int, _ to: Int, _ part: String, _ partFrom: Int, _ partTo: Int) -> Int {
+    let size = partTo &- partFrom
+    let count = to &- from &- size &+ 1
+    if size <= 0 || count <= 0 {
+        return size == 0 ? from : -1
+    }
+
+    if from < 0 || to > text.utf8Count || partFrom < 0 || partTo > part.utf8Count {
+        stringIndexOutOfRange()
+    }
+
+    unsafe {
+        let bytes = text.utf8Slice()
+        let needle = part.utf8Slice()
+        let base = RawMemory.sliceAddress(bytes)
+        let b = RawMemory.sliceAddress(needle) &+ partFrom
+        let at = count >= 16 ? findBytes(base, from, count, b, size) : findNear(base, from, count, b, size)
+        RawMemory.sliceEnd(needle)
+        RawMemory.sliceEnd(bytes)
+        return at
+    }
+}
+
+/// Where the 'size' bytes at 'part', two at least, first are from one of the
+/// 'count' starts, sixteen or more, from 'from' on past 'base'; or -1. Each
+/// step tests a vector of candidate starts at once on the part's first and
+/// last bytes, which rarely both match by chance; only a candidate that
+/// passes is compared whole (Muła's "generic SIMD" search, as
+/// firstOccurrence is of any array). The starts short of a whole step are
+/// tried with the last whole one over again.
+@inline(always)
+fn findBytes(_ base: Int, _ from: Int, _ count: Int, _ part: Int, _ size: Int) -> Int {
+    unsafe {
+        let head: U8 = RawMemory.load(part)
+        let tail: U8 = RawMemory.load(part &+ size &- 1)
+        let first = SIMD<U8, 16>(repeating: head)
+        let last = SIMD<U8, 16>(repeating: tail)
+        let whole = base &+ from &+ count &- 16
+        var at = base &+ from
+        while true {
+            while at <= whole {
+                var bits = candidates(at, size, first, last)
+                while bits != 0 {
+                    let start = at &+ bits.trailingZeroCount
+                    if size <= 8 ? sameMiddle(start, part, size) : sameInside(start, part, size) {
+                        return start &- base
+                    }
+
+                    bits = bits & (bits &- 1)
+                }
+
+                at &+= 16
+            }
+
+            if at &- 16 == whole {
+                return -1
+            }
+
+            // Once more, the sixteen that end where the starts do.
+            at = whole
+        }
+    }
+}
+
+/// The same from one of fewer than sixteen starts.
+@inline(never)
+fn findNear(_ base: Int, _ from: Int, _ count: Int, _ part: Int, _ size: Int) -> Int {
+    unsafe {
+        let text = base &+ from
+        let head: U8 = RawMemory.load(part)
+        let tail: U8 = RawMemory.load(part &+ size &- 1)
+        if count >= 8 {
+            let first = SIMD<U8, 8>(repeating: head)
+            let last = SIMD<U8, 8>(repeating: tail)
+            var bits = candidates(text, size, first, last) | candidates(text &+ count &- 8, size, first, last) << U64.truncating(count &- 8)
+            while bits != 0 {
+                let at = bits.trailingZeroCount
+                if sameMiddle(text &+ at, part, size) {
+                    return from &+ at
+                }
+
+                bits = bits & (bits &- 1)
+            }
+
+            return -1
+        }
+
+        var i = 0
+        while i < count {
+            let x: U8 = RawMemory.load(text &+ i)
+            let y: U8 = RawMemory.load(text &+ i &+ size &- 1)
+            if x == head && y == tail && sameMiddle(text &+ i, part, size) {
+                return from &+ i
+            }
+
+            i &+= 1
+        }
+
+        return -1
+    }
+}
+
+/// Which of the N starts from 'at' on have the first byte and, 'size' bytes
+/// from it, the last, a bit each.
+@inline(always)
+fn candidates<N: Int>(_ at: Int, _ size: Int, _ first: SIMD<U8, N>, _ last: SIMD<U8, N>) -> U64 {
+    unsafe {
+        let starts: SIMD<U8, N> = RawMemory.loadUnaligned(at)
+        let ends: SIMD<U8, N> = RawMemory.loadUnaligned(at &+ size &- 1)
+        return (starts.lanesEqual(first) & ends.lanesEqual(last)).bits
+    }
+}
+
+/// Whether the runs of 'size' bytes, two at least, whose first and last are
+/// known to be the same, are.
+@inline(always)
+fn sameMiddle(_ a: Int, _ b: Int, _ size: Int) -> Bool {
+    if size > 16 {
+        return firstDifference(a, b, size) == size
+    }
+
+    if size > 8 {
+        return sameEnds(a, b, size &- 8, U64.self)
+    }
+
+    if size > 3 {
+        return sameEnds(a, b, size &- 4, U32.self)
+    }
+
+    unsafe {
+        let x: U8 = RawMemory.load(a &+ 1)
+        let y: U8 = RawMemory.load(b &+ 1)
+        return x == y
+    }
+}
+
+/// The same, out of line: what a search's loop calls for a candidate of a
+/// longer part, so that the loop stays small enough for LLVM to inline where
+/// a text is searched for a literal, as 'text.split(", ")' does.
+@inline(never)
+fn sameInside(_ a: Int, _ b: Int, _ size: Int) -> Bool => sameMiddle(a, b, size)
+
+/// Where the character first is in the text from the offset on, its offset,
+/// or -1: its UTF-8 encoding searched for. Out of line, so that what searches
+/// for one stays small enough to inline itself: PathLike's 'given', whose
+/// String is then the caller's own, not retained.
+@inline(never)
+fn firstScalar(_ text: String, _ from: Int, _ character: Char) -> Int {
+    let code = character.codePoint
+    return code < 0x80 ? firstByte(text, from, text.utf8Count, .truncating(code)) : firstWide(text, from, code)
+}
+
+/// The same of a character of two to four bytes.
+@inline(never)
+fn firstWide(_ text: String, _ from: Int, _ code: Int) -> Int {
+    let size = code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+    let count = text.utf8Count &- from &- size &+ 1
+    if count <= 0 {
+        return -1
+    }
+
+    unsafe {
+        let bytes = text.utf8Slice()
+        let base = RawMemory.sliceAddress(bytes)
+        // The encoding, its first byte the lowest, as every target stores it.
+        var encoded = utf8Encoding(code)
+        let part = RawMemory.addressOf(&encoded)
+        let at = count >= 16 ? findBytes(base, from, count, part, size) : findNear(base, from, count, part, size)
+        RawMemory.addressEnd(&encoded)
+        RawMemory.sliceEnd(bytes)
+        return at
+    }
+}
+
+/// The two to four bytes of a code point of U+80 or more, the first the
+/// lowest.
+@inline(always)
+fn utf8Encoding(_ code: Int) -> U32 {
+    let last = 0x80 | (code & 0x3F)
+    if code < 0x800 {
+        return .truncating(0xC0 | (code >> 6) | (last << 8))
+    }
+
+    let third = 0x80 | (code >> 6 & 0x3F)
+    if code < 0x10000 {
+        return .truncating(0xE0 | (code >> 12) | (third << 8) | (last << 16))
+    }
+
+    return .truncating(0xF0 | (code >> 18) | ((0x80 | (code >> 12 & 0x3F)) << 8) | (third << 16) | (last << 24))
+}
+
+/// Where the first byte of the text's range is that is in one of the ranges
+/// of bytes, 'pairs' of them, each its least and its greatest; or -1. One to
+/// four are looked for sixteen bytes a step.
+@inline(never)
+fn firstInRanges(_ text: String, _ from: Int, _ to: Int, _ ranges: String) -> Int {
+    let pairs = ranges.utf8Count / 2
+    if pairs == 0 || from >= to {
+        return -1
+    }
+
+    if from < 0 || to > text.utf8Count {
+        stringIndexOutOfRange()
+    }
+
+    if pairs == 1 && ranges.utf8Byte(0) == ranges.utf8Byte(1) {
+        return firstByte(text, from, to, ranges.utf8Byte(0))
+    }
+
+    let bytes = text.utf8Slice()
+    let bounds = ranges.utf8Slice()
+    if pairs > 4 || to &- from < 16 {
+        for i in from..<to {
+            for k in 0..<pairs {
+                if bytes[i] &- bounds[2 &* k] <= bounds[2 &* k &+ 1] &- bounds[2 &* k] {
+                    return i
+                }
+            }
+        }
+
+        return -1
+    }
+
+    unsafe {
+        let base = RawMemory.sliceAddress(bytes)
+        let a = ByteRange(bounds, 0)
+        let b = ByteRange(bounds, 1 % pairs)
+        let at = pairs < 3 ? firstInRanges(base, from, to, a, b, a, a, two: true)
+            : firstInRanges(base, from, to, a, b, ByteRange(bounds, 2), ByteRange(bounds, pairs &- 1), two: false)
+        RawMemory.sliceEnd(bytes)
+        return at
+    }
+}
+
+/// The loop, for two ranges or four: a constant where it is called. The
+/// bytes short of a whole step are read with the last whole one over again.
+@inline(always)
+fn firstInRanges(_ base: Int, _ from: Int, _ to: Int, _ a: ByteRange, _ b: ByteRange, _ c: ByteRange, _ d: ByteRange, two: Bool) -> Int {
+    let whole = to &- 16
+    var at = from
+    while true {
+        while at <= whole {
+            unsafe {
+                let v: SIMD<U8, 16> = RawMemory.loadUnaligned(base &+ at)
+                var found = a.has(v) | b.has(v)
+                if !two {
+                    found = found | c.has(v) | d.has(v)
+                }
+
+                if found.anyTrue {
+                    return at &+ found.firstTrue
+                }
+            }
+
+            at &+= 16
+        }
+
+        if at &- 16 == whole {
+            return -1
+        }
+
+        at = whole
+    }
+}
+
+/// A range of bytes in every lane: a byte is in it when it is no further
+/// past the least than the greatest is.
+struct ByteRange {
+    let low: SIMD<U8, 16>
+    let span: SIMD<U8, 16>
+
+    /// The k-th of the pairs of bytes.
+    @inline(always)
+    init(_ bounds: U8[:], _ k: Int) {
+        self.low = SIMD(repeating: bounds[2 &* k])
+        self.span = SIMD(repeating: bounds[2 &* k &+ 1] &- bounds[2 &* k])
+    }
+
+    @inline(always)
+    fn has(_ v: SIMD<U8, 16>) -> SIMDMask<16> => (v &- low).lanesLessOrEqual(to: span)
+}
+
+/// The UTF-8 offset of the text's scalar of that number, from 0 to the
+/// count of them: the scalars before it, each a byte that continues none,
+/// counted sixteen bytes a step.
+fn offset(of number: Int, in text: String) -> Int {
+    if text.isAscii {
+        return number
+    }
+
+    let bytes = text.utf8Slice()
+    var left = number
+    var at = 0
+    while at + 16 <= bytes.count {
+        let passed = (SIMD<U8, 16>.load(from: bytes, at: at) & SIMD(repeating: 0xC0)).lanesNotEqual(SIMD(repeating: 0x80)).trueCount
+        if passed > left {
+            break
+        }
+
+        left &-= passed
+        at += 16
+    }
+
+    while at < bytes.count {
+        if (bytes[at] & 0xC0) != 0x80 {
+            if left == 0 {
+                break
+            }
+
+            left &-= 1
+        }
+
+        at += 1
+    }
+
+    return at
+}
+
+/// The runs of the text between each of a character that is not ASCII (an
+/// ASCII one's are String's splitAscii).
+fn pieces(_ text: String, between separator: Char) -> String[>..] {
+    var parts: String[>..] = []
+    var start = 0
+    while true {
+        let stop = firstWide(text, start, separator.codePoint)
+        if stop < 0 {
+            parts.append(text.utf8Slice(start, text.utf8Count))
+            return parts
+        }
+
+        parts.append(text.utf8Slice(start, stop))
+        start = stop &+ String.wideLength(text.utf8Byte(stop))
+    }
+}
+
+/// The parts with the separator between them, in one string made at its
+/// size: linear in the result, each part copied once.
+fn joined(_ parts: String[:], _ separator: String) -> String {
+    if parts.isEmpty {
+        return ""
+    }
+
+    var length = (parts.count - 1) * separator.utf8Count
+    var scalars = (parts.count - 1) * separator.count
+    for part in parts {
+        length += part.utf8Count
+        scalars &+= part.count
+    }
+
+    unsafe {
+        let made = StringBuffer.make(length)
+        var at = copied(parts[0], to: made)
+        for i in 1..<parts.count {
+            at = copied(separator, to: at)
+            at = copied(parts[i], to: at)
+        }
+
+        return StringBuffer.take(made, length, scalars)
+    }
+}
+
+/// The text's bytes copied to the address, where there is room for them, and
+/// the address after them.
+@inline(always)
+unsafe fn copied(_ text: String, to address: Int) -> Int => copied(text.utf8Slice(), to: address)
+
+// The bytes apart, a parameter rather than a binding: a binding of them in a
+// loop, as the callers' is once this is inlined, would be a copy of them
+// (LendInlineArrays: no slot may hold a lent slice from one turn to the next).
+@inline(always)
+unsafe fn copied(_ bytes: U8[:], to address: Int) -> Int {
+    let from = RawMemory.sliceAddress(bytes)
+    let length = bytes.count
+    if length > 16 {
+        moveBytes(address, from, length, 1)
+    } else if length >= 8 {
+        moveEnds(address, from, length &- 8, U64.self)
+    } else {
+        moveShort(address, from, length)
+    }
+
+    RawMemory.sliceEnd(bytes)
+    return address &+ length
+}
+
+/// Whether the 'count' bytes of the text from one offset are the other's
+/// from another: offsets inside the two, which is not checked here.
+fn sameRun(_ a: String, _ aFrom: Int, _ b: String, _ bFrom: Int, _ count: Int) -> Bool {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let same = sameBytes(RawMemory.sliceAddress(x) &+ aFrom, RawMemory.sliceAddress(y) &+ bFrom, count)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return same
+    }
+}
+
+/// Negative, zero or positive as the first text's range of bytes orders
+/// before, with or after the second's: ranges inside the two, which is not
+/// checked here.
+fn orderOfRuns(_ a: String, _ aFrom: Int, _ aTo: Int, _ b: String, _ bFrom: Int, _ bTo: Int) -> Int {
+    unsafe {
+        let x = a.utf8Slice()
+        let y = b.utf8Slice()
+        let found = order(RawMemory.sliceAddress(x) &+ aFrom, aTo &- aFrom, RawMemory.sliceAddress(y) &+ bFrom, bTo &- bFrom)
+        RawMemory.sliceEnd(y)
+        RawMemory.sliceEnd(x)
+        return found
+    }
+}
+
+/// Negative, zero or positive as the first run of bytes orders before, with
+/// or after the second: by the first byte that differs, a prefix first,
+/// which for UTF-8 is scalar by scalar. Eight bytes are compared at once, as
+/// the numbers whose order is theirs (a sort's keys are mostly short, and a
+/// byte loop's branches mispredict); the last eight end where the shorter
+/// run does, over bytes already found the same. Past the first 32, the
+/// first difference is looked for a block at a time.
+@inline(always)
+fn order(_ a: Int, _ aCount: Int, _ b: Int, _ bCount: Int) -> Int {
+    let shorter = aCount < bCount ? aCount : bCount
+    var x: U64 = 0
+    var y: U64 = 0
+    if shorter >= 8 {
+        let last = shorter &- 8
+        var i = 0
+        while true {
+            x = ordered(a &+ i)
+            y = ordered(b &+ i)
+            if x != y || i == last {
+                break
+            }
+
+            i &+= 8
+            if i == 32 {
+                return orderFar(a, aCount, b, bCount, shorter)
+            }
+
+            i = i < last ? i : last
+        }
+    } else {
+        x = orderedShort(a, shorter)
+        y = orderedShort(b, shorter)
+    }
+
+    if x != y {
+        return x < y ? -1 : 1
+    }
+
+    return aCount < bCount ? -1 : aCount > bCount ? 1 : 0
+}
+
+/// The same of runs whose first 32 bytes are the same: apart, so that a
+/// short one's order makes no call and keeps nothing for one.
+@inline(never)
+fn orderFar(_ a: Int, _ aCount: Int, _ b: Int, _ bCount: Int, _ shorter: Int) -> Int {
+    let at = 32 &+ firstDifference(a &+ 32, b &+ 32, shorter &- 32)
+    if at == shorter {
+        return aCount < bCount ? -1 : aCount > bCount ? 1 : 0
+    }
+
+    unsafe {
+        let x: U8 = RawMemory.load(a &+ at)
+        let y: U8 = RawMemory.load(b &+ at)
+        return x < y ? -1 : 1
+    }
+}
+
+/// The eight bytes at the address as a number, the first the greatest.
+@inline(always)
+fn ordered(_ at: Int) -> U64 {
+    unsafe {
+        let word: U64 = RawMemory.loadUnaligned(at)
+        return word.byteSwapped
+    }
+}
+
+/// The fewer than eight bytes at the address as a number that orders as they
+/// do beside another as many: their first and last four, or up to three, the
+/// middle one the first or the last where there are fewer.
+@inline(always)
+fn orderedShort(_ at: Int, _ count: Int) -> U64 {
+    unsafe {
+        if count >= 4 {
+            let head: U32 = RawMemory.loadUnaligned(at)
+            let tail: U32 = RawMemory.loadUnaligned(at &+ count &- 4)
+            return (U64(head) | U64(tail) << 32).byteSwapped
+        }
+
+        if count == 0 {
+            return 0
+        }
+
+        let first: U8 = RawMemory.load(at)
+        let middle: U8 = RawMemory.load(at &+ (count >> 1))
+        let last: U8 = RawMemory.load(at &+ count &- 1)
+        return U64(first) << 16 | U64(middle) << 8 | U64(last)
+    }
+}

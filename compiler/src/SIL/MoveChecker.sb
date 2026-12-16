@@ -55,7 +55,9 @@ enum MoveAccess {
 /// a borrowed parameter consumed, a part of a value moved out of something
 /// else.
 public struct MoveChecker {
-    public static fn check(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+    ///
+    /// 'written' names a type as the program writes it, for the errors.
+    public static fn check(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ written: (SilType) -> String) {
         if function.blocks.isEmpty {
             return
         }
@@ -118,7 +120,7 @@ public struct MoveChecker {
                 let name = MoveChecker.partName(variable, path)
                 var message = "'\(name)' is used after its value was moved out of it, at \(whereOf(found.moved))"
                 if MoveChecker.isMoveOnly(variable.elementType) {
-                    message += "; '\(variable.elementType)' is @noncopy, so using it moves it"
+                    message += "; '\(written(variable.elementType))' is @noncopy, so using it moves it"
                 }
 
                 var related: DiagnosticLocation? = none
@@ -150,8 +152,8 @@ public struct MoveChecker {
                     .ERR_CopyOfNoncopyable,
                     copy,
                     parameter
-                    ? "a parameter of @noncopy type '\(copy.type)' is borrowed, so it cannot be moved; take it as 'consuming'"
-                    : "a value of @noncopy type '\(copy.type)' cannot be copied, and it cannot be moved out of what holds it",
+                    ? "a parameter of @noncopy type '\(written(copy.type))' is borrowed, so it cannot be moved; take it as 'consuming'"
+                    : "a value of @noncopy type '\(written(copy.type))' cannot be copied, and it cannot be moved out of what holds it",
                     none
                 )
             } else if let load = instruction as? LoadInst, load.kind == .Copy, MoveChecker.isMoveOnly(load.type), let captured = MoveChecker.capturedName(load.address),
@@ -161,14 +163,20 @@ public struct MoveChecker {
                 report(
                     .ERR_CopyOfNoncopyable,
                     load,
-                    "'\(captured)' is captured by a closure, so its @noncopy value '\(load.type)' can be borrowed but not moved, in the closure or out of it",
+                    "'\(captured)' is captured by a closure, so its @noncopy value '\(written(load.type))' can be borrowed but not moved, in the closure or out of it",
                     none
                 )
             } else if let load = instruction as? LoadInst, load.kind == .Copy, MoveChecker.isMoveOnly(load.type), reported.insert(SilLocationKey(load.location)) {
+                // The address is the caller's where it is the function's own
+                // argument: an 'inout' parameter's, or a 'self' changed in place;
+                // or that of the box it is in while closures share it.
+                let lent = (load.address as? SilArgument)?.block === function.entry || MoveChecker.isSharedBox(load.address)
                 report(
                     .ERR_PartialMove,
                     load,
-                    "a value of @noncopy type '\(load.type)' cannot be moved out of a field or an element; move the whole value",
+                    lent
+                    ? "a value of @noncopy type '\(written(load.type))' is the caller's, lent for the call, so it cannot be moved out of it"
+                    : "a value of @noncopy type '\(written(load.type))' cannot be moved out of a field or an element; move the whole value",
                     none
                 )
             } else if let element = instruction as? BuiltinInst, element.name == "array_get", MoveChecker.isMoveOnly(element.type),
@@ -179,7 +187,7 @@ public struct MoveChecker {
                 report(
                     .ERR_PartialMove,
                     element,
-                    "a value of @noncopy type '\(element.type)' cannot be moved out of an array's element; borrow it where it is, or take it out of the array",
+                    "a value of @noncopy type '\(written(element.type))' cannot be moved out of an array's element; borrow it where it is, or take it out of the array",
                     none
                 )
             } else if let copied = instruction as? BuiltinInst,
@@ -190,17 +198,7 @@ public struct MoveChecker {
         }
     }
 
-    static fn isMoveOnly(_ type: SilType) -> Bool {
-        if let nominal = type as? NominalType {
-            return nominal.isNoncopyable
-        }
-
-        if let array = type as? ArrayType, let nominal = array.element as? NominalType {
-            return nominal.isNoncopyable
-        }
-
-        return false
-    }
+    static fn isMoveOnly(_ type: SilType) -> Bool => SilGen.isMoveOnly(type)
 
     /// The parts of the variable to follow: the whole of a move-only one,
     /// and each that an explicit 'move' takes out — a 'load [take]' of it,
@@ -222,11 +220,18 @@ public struct MoveChecker {
         return parts
     }
 
-    /// The variable's name, and the fields that lead to the part: 'p.a'.
+    /// The variable's name, and the fields and elements that lead to the
+    /// part: 'p.a', 't.0'.
     static fn partName(_ slot: AllocStackInst, _ path: Int[>..]) -> String {
         var name = slot.variableName ?? ""
         var type = slot.elementType
         for step in path {
+            if step % 3 == 1, let tuple = type as? TupleType, step / 3 < tuple.elements.count {
+                name += ".\(step / 3)"
+                type = tuple.elements[step / 3]
+                continue
+            }
+
             guard step % 3 == 0, let structType = type as? StructType, step / 3 < structType.fields.count else {
                 return slot.variableName ?? ""
             }
@@ -246,6 +251,16 @@ public struct MoveChecker {
         }
 
         return MoveChecker.isMoveOnly(operand.type) && !(operand.type is ArrayType) && !(operand.type is AddressType)
+    }
+
+    /// Whether an address is of the value in a box made here for an 'inout'
+    /// parameter, or a 'self', that closures share: no variable holds it.
+    static fn isSharedBox(_ address: SilValue) -> Bool {
+        guard let element = address as? RefElementAddrInst, let box = element.reference as? AllocRefInst, let boxType = box.type as? ClassType else {
+            return false
+        }
+
+        return boxType.boxed != none
     }
 
     /// The variable whose box an address is the value of — a local a

@@ -1,0 +1,219 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// Which of a function's blocks dominate which, as it was when asked: a
+/// block dominates another where every path from the entry to the other
+/// passes it, and dominates itself.
+///
+/// The blocks the entry reaches, each with its immediate dominator
+/// (SilVerifier.immediateDominators), numbered as a walk of that tree from
+/// the entry meets them: those a block dominates are numbered from its own
+/// number on, without a gap, so that each question is two comparisons, and
+/// the tree takes room for each block once. A set of each block's
+/// dominators is, for a function of thousands of blocks one after another,
+/// millions of entries (#924).
+public final class DominatorTree {
+    /// Each block's place among 'order'; none for one the entry does not reach.
+    var index: Dictionary<SilBlock, Int> = [:]
+
+    /// The blocks in reverse postorder, the entry first, and each one's
+    /// immediate dominator by its place there, the entry's the entry.
+    let order: SilBlock[>..]
+    let immediate: Int[>..]
+
+    /// Each block's number in the walk of the tree, and how many blocks it dominates.
+    var number: Int[>..]
+    var size: Int[>..]
+
+    public init(_ function: SilFunction) {
+        let (order, immediate) = SilVerifier.immediateDominators(function)
+        self.order = order
+        self.immediate = immediate
+        index.reserveCapacity(order.count)
+        for i in 0..<order.count {
+            index[order[i]] = i
+        }
+
+        // A block comes after its immediate dominator in 'order'.
+        size = Int[>..](repeating: 1, count: order.count)
+        var i = order.count - 1
+        while i > 0 {
+            size[immediate[i]] += size[i]
+            i -= 1
+        }
+
+        number = Int[>..](repeating: 0, count: order.count)
+        var free = Int[>..](repeating: 1, count: order.count)
+        for i in 1..<order.count {
+            let above = immediate[i]
+            number[i] = free[above]
+            free[above] += size[i]
+            free[i] = number[i] + 1
+        }
+    }
+
+    /// How many blocks the entry reaches.
+    public var count: Int => order.count
+
+    /// Whether the entry reaches the block.
+    public fn reaches(_ block: SilBlock) -> Bool => index[block] != none
+
+    /// Whether every path from the entry to 'dominated' passes 'dominator' (a block dominates itself); false where the entry reaches either not.
+    public fn dominates(_ dominator: SilBlock, _ dominated: SilBlock) -> Bool {
+        guard let above = index[dominator], let below = index[dominated] else {
+            return false
+        }
+
+        return number[above] <= number[below] && number[below] < number[above] + size[above]
+    }
+
+    /// The block's immediate dominator: the last block every path to it
+    /// passes before it; none for the entry, and for one the entry does not
+    /// reach.
+    public fn immediateDominator(_ block: SilBlock) -> SilBlock? {
+        guard let at = index[block], at > 0 else {
+            return none
+        }
+
+        return order[immediate[at]]
+    }
+
+    /// The blocks that dominate the block, from the entry down to itself;
+    /// none of them where the entry does not reach it.
+    public fn dominators(_ block: SilBlock) -> SilBlock[>..] {
+        var found: SilBlock[>..] = []
+        guard var at = index[block] else {
+            return found
+        }
+
+        while at > 0 {
+            found.append(order[at])
+            at = immediate[at]
+        }
+
+        found.append(order[0])
+        found.reverse()
+        return found
+    }
+}
+
+/// The one block that branches to each of a function's blocks, as it was
+/// when made: found for all of them in one walk, where looking for one
+/// block's walks the whole function.
+public final class OnlyPredecessors {
+    /// The first block that branches to each, and those more than one branches to.
+    var first: Dictionary<SilBlock, SilBlock> = [:]
+    var several: Set<SilBlock> = Set()
+
+    public init(_ function: SilFunction) {
+        first.reserveCapacity(function.blocks.count)
+        for block in function.blocks {
+            for target in block.successors {
+                guard let known = first[target] else {
+                    first[target] = block
+                    continue
+                }
+
+                if known !== block {
+                    several.insert(target)
+                }
+            }
+        }
+    }
+
+    /// The one block that branches to the block, or none: the entry, or a
+    /// block more than one leads to.
+    public fn only(_ block: SilBlock) -> SilBlock? => several.contains(block) ? none : first[block]
+}
+
+/// The blocks of a function that can be reached again from themselves,
+/// found for all of them when one is first asked after.
+public final class LoopBlocks {
+    let function: SilFunction
+    var found: Set<SilBlock>? = none
+
+    public init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    public fn contains(_ block: SilBlock) -> Bool {
+        if found == none {
+            found = LoopBlocks.looping(function)
+        }
+
+        return found!.contains(block)
+    }
+
+    /// The blocks of each strongly connected component of more than one,
+    /// or of one that leads to itself, by Kosaraju's two walks: the blocks
+    /// in postorder, then, from the last back, what leads to each.
+    static fn looping(_ function: SilFunction) -> Set<SilBlock> {
+        var successors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        var looping = Set<SilBlock>()
+        for block in function.blocks {
+            let next = block.successors
+            successors[block] = next
+            for successor in next {
+                predecessors[successor, default: []].append(block)
+                if successor === block {
+                    looping.insert(block)
+                }
+            }
+        }
+
+        var postorder: SilBlock[>..] = []
+        var visited = Set<SilBlock>()
+        for root in function.blocks {
+            if !visited.insert(root) {
+                continue
+            }
+
+            var walk: (block: SilBlock, next: Int)[>..] = [(block: root, next: 0)]
+            while !walk.isEmpty {
+                let top = walk.count - 1
+                let (block, next) = walk[top]
+                let targets = successors[block] ?? []
+                if next < targets.count {
+                    walk[top].next = next + 1
+                    if visited.insert(targets[next]) {
+                        walk.append((block: targets[next], next: 0))
+                    }
+
+                    continue
+                }
+
+                walk.removeLast()
+                postorder.append(block)
+            }
+        }
+
+        var placed = Set<SilBlock>()
+        for root in postorder.reversed() {
+            if !placed.insert(root) {
+                continue
+            }
+
+            var component: SilBlock[>..] = [root]
+            var n = 0
+            while n < component.count {
+                for predecessor in predecessors[component[n]] ?? [] {
+                    if placed.insert(predecessor) {
+                        component.append(predecessor)
+                    }
+                }
+
+                n += 1
+            }
+
+            if component.count > 1 {
+                for block in component {
+                    looping.insert(block)
+                }
+            }
+        }
+
+        return looping
+    }
+}

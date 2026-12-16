@@ -141,7 +141,7 @@ extension Binder {
         }
 
         if let test = BindingTypeTestPatternSyntax.cast(node) {
-            let tested = sub(compilation.typeBinder.bindType(test.type, containingSymbol, scope))
+            let tested = valueType(sub(compilation.typeBinder.bindType(test.type, containingSymbol, scope)), test.type)
             let local = LocalSymbol(test.identifier.text, containingSymbol, node, test.letOrVarKeyword.kind == SableKind.VarKeyword.raw)
             local.typeResolver = { tested }
             declare(local.name, local)
@@ -233,7 +233,7 @@ extension Binder {
             return none
         }
 
-        let members = named.members(named: pattern.identifier.text)
+        let members = reached(named.members(named: pattern.identifier.text))
         if members.isEmpty || !members.allSatisfy({ ($0 as? FieldSymbol)?.isStatic ?? false }) {
             return none
         }
@@ -254,12 +254,7 @@ extension Binder {
         // that is not optional it would match nothing, and where the type has
         // a case of that name ('`none`'), that case is '.none'.
         if kind == SableKind.NoneKeyword.raw && !(inputType is OptionalTypeSymbol) && !inputType.isError {
-            var hint = ""
-            if let named = inputType as? NamedTypeSymbol, named.members(named: "none").contains(where: { $0 is EnumCaseSymbol || $0 is UnionCaseSymbol }) {
-                hint = "; its case 'none' is '.none'"
-            }
-
-            error(.ERR_PatternTypeMismatch, pattern.node.span, "'\(inputType.toDisplayString())' is not optional, so 'none' cannot match it\(hint)")
+            noneCannotMatch(inputType, pattern.node.span)
             return BoundErrorPattern(pattern.node)
         }
 
@@ -458,7 +453,7 @@ extension Binder {
         for field in pattern.fields {
             let name = field.nameToken.text
             var member: FieldSymbol? = none
-            for candidate in named.members(named: name) {
+            for candidate in reached(named.members(named: name)) {
                 if let found = candidate as? FieldSymbol {
                     member = found
                     break
@@ -550,10 +545,15 @@ extension Binder {
     }
 
     fn bindMatch(_ syntax: MatchExpressionSyntax, _ expectedType: TypeSymbol?, dropsValue: Bool = false) -> BoundExpression {
-        let subject = bindExpression(syntax.expression)
+        var asked: PatternSyntax[>..] = []
+        for arm in syntax.arms {
+            asked.append(contentsOf: MatchArmSyntax.cast(arm)?.patterns.toArray() ?? MatchCaseBlockSyntax.cast(arm)?.patterns.toArray() ?? [])
+        }
+
+        let subject = asAskedBy(asked, bindExpression(syntax.expression))
         var arms: BoundMatchArm[>..] = []
 
-        var resultType = expectedType
+        var given = GivenValues(expectedType)
         var sawValue = false
 
         // What the arms so far have left of the subject: a bare binding binds
@@ -581,15 +581,15 @@ extension Binder {
                 } else if let expression = ExpressionSyntax.cast(arm.body), dropsValue {
                     body = dropped(expression, bindDropped(expression))
                 } else if let expression = ExpressionSyntax.cast(arm.body) {
-                    var value = bindExpression(expression, expectedType: resultType)
+                    var value = bindGivenValue(expression, &given)
 
                     // An arm that never comes back, 'throw e' or 'fatal("…")',
                     // gives no value, so it says nothing of the match's type.
                     if value.type.equals(core.never) {
                         body = value
                     } else {
-                        let wanted = resultType ?? value.type
-                        resultType = wanted
+                        let wanted = given.type ?? value.type
+                        given.type = wanted
                         sawValue = true
 
                         if !value.type.equals(wanted) {
@@ -599,7 +599,7 @@ extension Binder {
                                 value = convert(value, wanted, expression.node)
                             } else {
                                 error(.ERR_MatchArmTypesDiffer, expression.node.span, "this arm gives '\(value.type.toDisplayString())' but earlier arms gave '\(wanted.toDisplayString())'")
-                                resultType = ErrorTypeSymbol.instance
+                                given.type = ErrorTypeSymbol.instance
                             }
                         }
 
@@ -652,7 +652,7 @@ extension Binder {
 
         var type: TypeSymbol = core.void
         if sawValue {
-            type = resultType ?? core.void
+            type = given.type ?? core.void
         } else if leaves {
             type = core.never
         }
@@ -676,7 +676,7 @@ extension Binder {
         }
 
         checkExhaustive(bound)
-        return bound
+        return sawValue ? finishGiven(bound, given) : bound
     }
 
     /// One of an arm's patterns. A bare 'let v', after arms that took some
@@ -771,7 +771,7 @@ extension Binder {
             return
         }
 
-        let checker = Exhaustiveness(core)
+        let checker = Exhaustiveness(core, conversions.equivalence)
         checker.home = scope.moduleSymbol
         var rows: LoweredPattern[>..] = []
 

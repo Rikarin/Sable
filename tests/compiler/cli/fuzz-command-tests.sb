@@ -80,3 +80,157 @@ fn main() {
 @test
 fn passes() {
 }
+//=== slow-inputs-are-no-failures
+//@ steps
+//@ requires: os:linux|macos libfuzzer
+//@ stderr: none
+//@ env: SABLE_TEST_STABLE=1
+// libFuzzer writes 'slow-unit-*' for an input slower than its
+// -report_slow_units, and goes on: a report, not a failure (#933). The seed
+// sleeps two seconds, past a limit of one: the summary says there is a slow
+// input, and where, fails nothing and exits 0; '--replay' does not run it
+// as a failure, and 'sable test' makes no test of it (the seed is the
+// corpus's).
+write fuzz/Slow.sleeps/slow "SLOW"
+sable fuzz t.sb --runs 1 -- -report_slow_units=1
+files target/fuzz/Slow.sleeps/crashes
+file target/fuzz/Slow.sleeps/summary.txt
+sable fuzz t.sb --replay | grep -o \d+ fails?$
+sable test t.sb
+//--- t.sb
+module Slow
+
+import Sable.Concurrency
+import Sable.Time
+
+@fuzz
+fn sleeps(_ data: U8[:]) {
+    if data.count == 4 && data[0] == 83 && data[1] == 76 && data[2] == 79 && data[3] == 87 {
+        Thread.sleep(.seconds(2))
+    }
+}
+
+@main
+fn main() {
+}
+//=== a-timeout-fails-only-if-it-hangs-again-by-itself
+//@ steps
+//@ requires: os:linux|macos libfuzzer
+//@ stderr: none
+// A 'timeout-*' kept from a loaded run is replayed by itself, with the
+// run's limit for an input: one that hangs again fails, with how long it
+// was given; one that runs to its end there was slow only under load, and
+// fails nothing (#933). 'timeout-fast' stands for that: its input returns
+// at once, whatever libFuzzer said of it while fuzzing. How long it took is
+// cut from what is compared.
+write target/fuzz/Hang.spins/crashes/timeout-fast "fast"
+write target/fuzz/Hang.spins/crashes/timeout-hang "HANG"
+sable fuzz t.sb --runs 1 -- -timeout=3 | grep -o (?m)^.+?(?= in \d+ ms$|$)
+delete target/fuzz/Hang.spins/crashes/timeout-hang
+sable fuzz t.sb --runs 1 -- -timeout=3 | grep -o (?m)^.+?(?= in \d+ ms$|$)
+file target/fuzz/Hang.spins/summary.txt | grep -o (?m)^.+?(?= in \d+ ms$|$)
+//--- t.sb
+module Hang
+
+import Sable.Concurrency
+import Sable.Time
+
+@fuzz
+fn spins(_ data: U8[:]) {
+    if data.count == 4 && data[0] == 72 && data[1] == 65 && data[2] == 78 && data[3] == 71 {
+        while true {
+            Thread.sleep(.milliseconds(10))
+        }
+    }
+}
+
+@main
+fn main() {
+}
+//=== a-replay-starts-from-no-peak-of-sables
+//@ steps
+//@ requires: os:linux|macos libfuzzer
+//@ stderr: none
+// libFuzzer holds -rss_limit_mb to getrusage's peak, which on Linux a
+// program inherits from the process that started it: 'sable', which has
+// just compiled the harness. A replay, as fuzzing, is started by a shell
+// instead (#853). The target fails when getrusage's peak is far above its
+// own (on macOS they are the same), as each saved input did when 'sable'
+// started its replay: here 'crash-boom' fails with its own message, and
+// 'timeout-fast', replayed by itself, runs to its end. How long it took is
+// cut from what is compared.
+write target/fuzz/Peak.measures/crashes/crash-boom "BOOM"
+write target/fuzz/Peak.measures/crashes/crash-boom.min "BOOM"
+write target/fuzz/Peak.measures/crashes/timeout-fast "fast"
+sable fuzz t.sb --runs 1 | grep -o (?m)^.+?(?= in \d+ ms$|$)
+sable fuzz t.sb --replay
+//--- t.sb
+module Peak
+
+import Sable.Interop
+
+@extern("c", "getrusage")
+unsafe fn getrusage(_ who: CInt, _ usage: RawPtr<Int>) -> CInt
+
+// getrusage's peak, 'ru_maxrss', the word after its two times: what
+// libFuzzer's -rss_limit_mb is held to.
+fn systemPeak() -> Int {
+    var usage = Int[>..](repeating: 0, count: 32)
+    _ = usage.withMutablePointer { (into: RawPtr<Int>) -> CInt in
+        unsafe {
+            return getrusage(0, into)
+        }
+    }
+
+    #if os(macos)
+    return usage[4]
+    #else
+    return usage[4] * 1024
+    #endif
+}
+
+@fuzz
+fn measures(_ data: U8[:]) {
+    // The runtime's peak is the program's own: Linux's VmHWM.
+    if systemPeak() - MemoryStatistics.current().peakResidentBytes > 64 * 1024 * 1024 {
+        fatalError("started with a peak not its own")
+    }
+
+    if data.count == 4 && data[0] == 66 && data[1] == 79 && data[2] == 79 && data[3] == 77 {
+        fatalError("boom")
+    }
+}
+
+@main
+fn main() {
+}
+//=== the-options-after-the-dashes-reach-the-replays
+//@ steps
+//@ requires: os:linux|macos libfuzzer
+//@ stderr: none
+// What follows '--' and holds for running an input reaches each replay
+// too (#853): '-rss_limit_mb' here, which libFuzzer also holds a single
+// allocation to, at once. 'crash-big' allocates 256 MB: over a limit of
+// 128 MB it fails as out of memory, in the replay after fuzzing and
+// with '--replay'; with no limit given it passes.
+write target/fuzz/Big.allocates/crashes/crash-big "BIG!"
+write target/fuzz/Big.allocates/crashes/crash-big.min "BIG!"
+sable fuzz t.sb --runs 1 -- -rss_limit_mb=128
+sable fuzz t.sb --replay -- -rss_limit_mb=128
+sable fuzz t.sb --replay
+//--- t.sb
+module Big
+
+@fuzz
+fn allocates(_ data: U8[:]) {
+    if data.count == 4 && data[0] == 66 && data[1] == 73 && data[2] == 71 && data[3] == 33 {
+        let bytes = U8[>..](repeating: 1, count: 256 * 1024 * 1024)
+        if bytes[bytes.count - 1] != 1 {
+            fatalError("not what was written")
+        }
+    }
+}
+
+@main
+fn main() {
+}

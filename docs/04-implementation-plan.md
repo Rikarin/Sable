@@ -72,7 +72,7 @@ already thrown away.
 | 7 | Mandatory inlining (`@inline(always)`, `const fn`) | opt | 2 |
 | 8 | Closure specialisation | opt | 3 |
 | 9 | Generic specialisation (monomorphisation) | opt | 2 |
-| 10 | Devirtualisation (witness tables, `sealed`, `final`) | opt | 4 |
+| 10 | Devirtualisation (witness tables, `final`) | opt | 4 |
 | 11 | **ARC: local retain/release pairing** | opt | 3 |
 | 12 | **ARC: borrow-informed elimination** | opt | 3 |
 | 13 | **ARC: release hoisting / loop motion** | opt | 4 |
@@ -342,10 +342,12 @@ Key properties:
   once on every path. This single invariant catches most ARC codegen bugs
   before they reach LLVM.
 - **A SIL verifier runs after every pass in debug builds.** Non-negotiable.
-  A debug build of the compiler, and every test run whatever the compiler's
-  build (the suites set `SABLE_VERIFY_PASSES=1`); a release build of it
+  A debug build of the compiler, and the tests of the SIL whatever the
+  compiler's build (they set `SABLE_VERIFY_PASSES=1`); the compiler's fuzz
+  targets after every pass for one input in sixteen; a release build of it
   verifies once, after the passes, where verifying after each was two thirds
-  of an optimised standard library's pass time (docs/05 §5.4).
+  of an optimised standard library's pass time, and a plain optimised
+  program not at all (docs/05 §5.4, "When the SIL is verified").
 - **SIL is textually printable and parseable.** Tests are `.sil` files. This is
   the difference between a debuggable compiler and a mystery.
 
@@ -1526,8 +1528,8 @@ extension String {
     @builtin("string_count")
     public var count: Int { get }
 
-    @builtin("string_trimmed")
-    public fn trimmed() -> String
+    @builtin("string_concat")
+    public fn appending(other: String) -> String
 
     /// Sable over a raw builtin: -1 becomes none.
     public fn indexOf(character: Char) -> Int? { … }
@@ -2728,9 +2730,9 @@ module that imports, transitively, with Sable.Core; the options they are
 parsed with (target, `#if` symbols, features), which decide every `#if` and
 `os()` (the attributes the package's generators answer to are left out:
 they decide only whether an attribute may be written); and the files
-elsewhere that extend a type of those modules (a conformance or a member the
-code may meet: a public extension member is seen without an import). The
-first compilation keeps each
+elsewhere that extend a type of those modules (a conformance the code may
+meet is seen without an import; a member is not, spec/SYNTAX.md §11, but the
+files are taken whole). The first compilation keeps each
 value a literal can say under that closure — the files' paths, texts and
 options — and a later one whose closure for the constant's module is the
 same, file for file and byte for byte, takes it as a library's interface
@@ -2995,7 +2997,7 @@ In `src/Sable.Driver/Packages/`, with a command per file under `Commands/`.
 - **Manifest.** A TOML 1.0 reader (tables, arrays of tables, inline tables,
   dotted and quoted keys, every string and integer form, floats, booleans,
   arrays, comments; dates checked and kept as text) whose errors carry file,
-  line and column, held to the library's parser (Sable.Serialize's Toml) by
+  line and column, held to the library's parser (Sable.Serialize.Toml) by
   `TomlAgreementTests`: the driver reads its manifests before it can compile
   a library to read them with. What a `package.sb` evaluates to is read
   into a `Manifest` — `[package]`, `[lib]`,
@@ -3425,7 +3427,8 @@ loaded in any test.
   reports private properties, constants and variables never read, and
   `unused_internal` (S3315) declarations not public that no file of their
   module uses, and the cases of an enum or a union not public that nothing
-  makes. Deprecated use, unknown and misplaced
+  makes. `union_without_payload` (S3341, #954) reports a union none of whose
+  cases carries a value, which is an enum. Deprecated use, unknown and misplaced
   attributes are the compiler's (S3095, S3092, S3093), and a `catch` whose
   `do` throws nothing has its body reported unreachable (S6005). A lint's
   report can carry a fix (`Diagnostic.Fixes`, text edits): prefixing `_`,

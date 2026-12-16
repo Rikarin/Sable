@@ -54,7 +54,7 @@ public enum DerivedMember {
     /// 'static callMemberAsync(_:on:with:)', one that waits called: Callable.
     CallMemberAsync
 
-    /// 'pack(into:)', field by field to a BitWriter: Sable.Serialize's BitPackable.
+    /// 'pack(into:)', field by field to a BitWriter: Sable.Serialize.BitPacking's BitPackable.
     Pack
 
     /// 'static unpack(from:)', field by field from a BitReader: BitPackable.
@@ -176,12 +176,14 @@ extension Compilation {
     }
 
     /// A protocol '@derive' knows: Sable.Core's, Sable.Serialize's
-    /// Serializable and BitPackable, Sable.Testing's Arbitrary or
-    /// Sable.Validation's Validatable.
+    /// Serializable, Sable.Serialize.BitPacking's BitPackable,
+    /// Sable.Testing's Arbitrary or Sable.Validation's Validatable.
     fn derivableProtocol(_ name: String) -> NamedTypeSymbol? {
         var found: NamedTypeSymbol? = none
-        if name == "Serializable" || name == "BitPackable" {
+        if name == "Serializable" {
             found = serializeType(name)
+        } else if name == "BitPackable" {
+            found = bitPackingType(name)
         } else if name == "Arbitrary" {
             found = testingType(name)
         } else if name == "Validatable" {
@@ -205,6 +207,11 @@ extension Compilation {
     /// A type of Sable.Serialize's, which a derived Serializable conformance uses.
     fn serializeType(_ name: String) -> NamedTypeSymbol? {
         return getModule("Sable.Serialize")?.type(named: name)
+    }
+
+    /// A type of Sable.Serialize.BitPacking's, which a derived BitPackable conformance uses.
+    fn bitPackingType(_ name: String) -> NamedTypeSymbol? {
+        return getModule("Sable.Serialize.BitPacking")?.type(named: name)
     }
 
     /// A type of Sable.Validation's, which a derived Validatable conformance uses.
@@ -246,14 +253,14 @@ extension Compilation {
         }
 
         let binder = Binder(self, scope, derivation.function)
-        let body = binder.bindBitPacking(derivation, selfType, fields, serializeType("BitPackable")!)
+        let body = binder.bindBitPacking(derivation, selfType, fields, bitPackingType("BitPackable")!)
 
         // Each '@bits' is bound by four members; what is wrong with one is
         // said once.
         for diagnostic in binder.diagnostics {
             let key = "\(diagnostic.span.start):\(diagnostic.span.length):\(diagnostic.message)"
             if bitsReported.insert(key) {
-                declarationDiagnostics.append((diagnostic, none))
+                declarationDiagnostics.append((diagnostic, derivation.tree))
             }
         }
 
@@ -364,7 +371,7 @@ extension Compilation {
             let (type, attribute, scope) = derivations[derivationsDeclared]
             derivationsDeclared += 1
             if let fileScope = scope {
-                derive(type, attribute, fileScope.tree)
+                typeBinder.anchored(at: attribute.node) { self.derive(type, attribute, fileScope.tree) }
             }
         }
     }
@@ -383,7 +390,7 @@ extension Compilation {
         }
 
         // Copyability.IsNoncopyable.
-        if type.isNoncopyable || type.originalDefinition.isNoncopyable {
+        if type.isNoncopyable {
             reportDeclaration(
                 .ERR_NotReflectableKind,
                 attribute.node.span,
@@ -420,7 +427,7 @@ extension Compilation {
             addDerivation(Derivation(function, type, proto, kind, tree))
         }
 
-        typeBinder.defer({ Compilation.addBaseType(type, proto) })
+        typeBinder.defer(about: type, { Compilation.addBaseType(type, proto) })
     }
 
     /// Whether a '@reflectable' asks for its type's members to be callable.
@@ -545,8 +552,10 @@ extension Compilation {
                 }
 
                 var message = "'@derive(\(protocolName))' needs Sable.Core's '\(protocolName)', which is not here"
-                if protocolName == "Serializable" || protocolName == "BitPackable" {
-                    message = "'@derive(\(protocolName))' needs Sable.Serialize: 'import Sable.Serialize'"
+                if protocolName == "Serializable" {
+                    message = "'@derive(Serializable)' needs Sable.Serialize: 'import Sable.Serialize'"
+                } else if protocolName == "BitPackable" {
+                    message = "'@derive(BitPackable)' needs Sable.Serialize.BitPacking: 'import Sable.Serialize.BitPacking'"
                 } else if protocolName == "Arbitrary" {
                     message = "'@derive(Arbitrary)' needs Sable.Testing: 'import Sable.Testing'"
                 } else if protocolName == "Validatable" {
@@ -563,7 +572,7 @@ extension Compilation {
             }
 
             let packs = member == .Pack || member == .Unpack || member == .PackAgainst || member == .UnpackAgainst
-            if packs && (serializeType("BitWriter") == none || serializeType("BitReader") == none || serializeType("BitReadError") == none) {
+            if packs && (bitPackingType("BitWriter") == none || bitPackingType("BitReader") == none || bitPackingType("BitReadError") == none) {
                 continue
             }
 
@@ -638,25 +647,25 @@ extension Compilation {
             }
 
             // After the type's own base list is bound, which replaces the list.
-            typeBinder.defer({ Compilation.addBaseType(type, proto) })
+            typeBinder.defer(about: type, { Compilation.addBaseType(type, proto) })
 
             // A field's '@bits' is bound where it is written, as part of the body.
             if packs {
                 let packScope = getFileScope(tree)
-                typeBinder.deferLate([unowned self] { self.bindBitPacking(derivation, packScope) })
+                typeBinder.deferLate(about: function, [unowned self] { self.bindBitPacking(derivation, packScope) })
             }
 
             // Its fields conform to nothing; its attributes are its body.
             if member == .Rules {
                 let scope = getFileScope(tree)
-                typeBinder.deferLate([unowned self] { self.bindValidationRules(derivation, scope) })
+                typeBinder.deferLate(about: function, [unowned self] { self.bindValidationRules(derivation, scope) })
                 continue
             }
 
             // Implied, it is checked by what implied it: a field that is not
             // Hashable is reported once, as not Hashable.
             if isExplicit {
-                typeBinder.deferLate([unowned self] { self.checkDerivedFields(type, proto, at) })
+                typeBinder.deferLate(about: type, [unowned self] { self.checkDerivedFields(type, proto, at, tree) })
             }
         }
     }
@@ -730,7 +739,7 @@ extension Compilation {
         // 'against baseline: Self' after.
         if member == .Pack || member == .Unpack || member == .PackAgainst || member == .UnpackAgainst {
             let reads = member == .Unpack || member == .UnpackAgainst
-            let stream = serializeType(reads ? "BitReader" : "BitWriter")!
+            let stream = bitPackingType(reads ? "BitReader" : "BitWriter")!
             let first = ParameterSymbol(reads ? "reader" : "writer", reads ? "from" : "into", function, none, 0)
             first.typeResolver = { stream }
             first.modifier = .InOut
@@ -743,7 +752,7 @@ extension Compilation {
 
             function.parameters = parameters
             if reads {
-                let error = serializeType("BitReadError")!
+                let error = bitPackingType("BitReadError")!
                 function.thrownTypeResolver = { error }
                 function.returnTypeResolver = { selfType }
             } else {
@@ -882,7 +891,23 @@ extension Compilation {
 
     /// Every field's type has to conform for the derived member to be
     /// written: one that never can is an error, naming it.
-    fn checkDerivedFields(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ at: TextSpan) {
+    fn checkDerivedFields(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ at: TextSpan, _ tree: SourceFile) {
+        // Whether a generic type's holds, asked of its own parameters, each
+        // conforming: one that asks without end holds of no arguments.
+        if type.isGenericDefinition {
+            var given: ConformanceRequirement[>..] = []
+            for parameter in type.typeParameters {
+                given.append(ConformanceRequirement(parameter, proto))
+            }
+
+            if !DerivedConformance.holds(TypeBinder.ownConstruction(type), proto, .forRequirements([], given)),
+                let chain = ConformanceQuestions.current.endlessChain(of: type) {
+                let message = "'\(type.name)' cannot derive '\(proto.name)': \(ConformanceQuestions.describe(chain))"
+                reportDeclaration(.error(.ERR_EndlessConformance, at, message), tree)
+                return
+            }
+        }
+
         for (field, owner, fieldType) in DerivedConformance.fields(type) {
             // On a generic type, a field that mentions a parameter conforms
             // or not for each construction: the conformance is conditional.
@@ -895,44 +920,31 @@ extension Compilation {
             }
 
             let what = owner == none ? "its field '\(field)'" : "the payload '\(field)' of its case '\(owner!)'"
-            reportDeclaration(
-                .ERR_DerivedFieldDoesNotConform,
-                at,
-                "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type "
-                + "'\(fieldType.toDisplayString())', which is not '\(proto.name)'"
-            )
+            let message = "'\(type.name)' cannot derive '\(proto.name)': \(what) is of type '\(fieldType.toDisplayString())', which is not '\(proto.name)'"
+            reportDeclaration(.error(.ERR_DerivedFieldDoesNotConform, at, message), tree)
         }
     }
 }
 
-/// A construction and a protocol whose derived conformance is being
-/// decided.
-struct DerivedQuestion {
-    let type: TypeSymbol
-    let proto: NamedTypeSymbol
-}
-
 /// When a conformance '@derive' gave a generic type holds.
 struct DerivedConformance {
-    /// The pairs being decided, so that a recursive type (a tree of itself)
-    /// is assumed to conform while its own fields are asked about.
-    static let assumed: ThreadLocal<DerivedQuestion[>..]> = ThreadLocal { [] }
-
     /// True when every stored field of this construction, with its type
-    /// arguments substituted, conforms to the protocol.
+    /// arguments substituted, conforms to the protocol. A recursive type (a
+    /// tree of itself) is taken to conform while its own fields are asked
+    /// about; one that holds itself at ever larger arguments does not
+    /// (ConformanceQuestions.sb).
     static fn holds(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> Bool {
-        for question in DerivedConformance.assumed.value {
-            if question.type.equals(type) && question.proto.equals(proto) {
-                return true
-            }
-        }
-
-        DerivedConformance.assumed.value.append(DerivedQuestion(type: type, proto: proto))
-        defer {
-            DerivedConformance.forget(type, proto)
-        }
-
         let substitution = TypeSubstitution.forType(type)
+        let questions = ConformanceQuestions.current
+        let answer = questions.begin(type.originalDefinition, substitution, derived: proto)
+        if answer != .Ask {
+            return answer == .AsksItself
+        }
+
+        defer {
+            questions.finish()
+        }
+
         for (_, _, fieldType) in DerivedConformance.fields(type.originalDefinition) {
             if !DerivedConformance.fieldConforms(substitution.apply(fieldType), proto, context) {
                 return false
@@ -940,19 +952,6 @@ struct DerivedConformance {
         }
 
         return true
-    }
-
-    static fn forget(_ type: TypeSymbol, _ proto: NamedTypeSymbol) {
-        var i = DerivedConformance.assumed.value.count - 1
-        while i >= 0 {
-            let question = DerivedConformance.assumed.value[i]
-            if question.type.equals(type) && question.proto.equals(proto) {
-                DerivedConformance.assumed.value.remove(at: i)
-                return
-            }
-
-            i -= 1
-        }
     }
 
     /// True when a field of the type can be compared, hashed, ordered or

@@ -78,10 +78,28 @@ extension FunctionLowering {
             return reexistential(conversion, layout)
         }
 
+        // Of a union, the value it holds (#983).
+        if let unionType = StructuralUnionTypeSymbol.of(sub(conversion.operand.type)) {
+            return unionAsExistential(conversion, layout, unionType)
+        }
+
         // A value of any type goes into an existential with no
         // requirements; one with some needs a type with witness tables.
         // An optional's witnesses are met as code that knows it meets them: by its Optional extensions' members.
         let concrete = sub(conversion.operand.type)
+        if isMoveOnly(conversion.operand) {
+            // Its copies share the box, and a cast or a generic call copies
+            // what is in it, which would run its deinit for each (#989).
+            let existential = conversion.type.toDisplayString()
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                conversion.operand.syntax.span,
+                "a value of @noncopy type '\(concrete.toDisplayString())' cannot be '\(existential)': copies of one share what it holds, and a cast or a generic call copies it out; "
+                + "take it as '\(existential.replacing("any ", with: "some "))', or hold it in a class that conforms"
+            )
+            return none
+        }
+
         if !(concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol) && !generator.layoutProtocolsOf(layout).isEmpty {
             return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
         }
@@ -90,6 +108,12 @@ extension FunctionLowering {
             return none
         }
 
+        return boxedExistential(layout, concrete, value, conversion)
+    }
+
+    /// A value of a type that conforms, in a box of its own: taken where it
+    /// is owned, copied where it is not.
+    fn boxedExistential(_ layout: StructType, _ concrete: TypeSymbol, _ value: SilValue, _ conversion: BoundConversion) -> SilValue? {
         let box = generator.existentialBox(value.type)
         let boxedValue = emit(AllocRefInst(box))
         _ = emit(StoreInst(owned(value), emit(RefElementAddrInst(boxedValue, 0)), .Assign))
@@ -135,13 +159,23 @@ extension FunctionLowering {
             return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
         }
 
-        var paths: (part: Int, path: Int[>..])[>..] = []
+        var paths: ((part: Int, path: Int[>..])?, NamedTypeSymbol)[>..] = []
         for wanted in generator.layoutProtocolsOf(layout) {
-            guard let path = generator.tablePath(generator.layoutProtocolsOf(from), wanted) else {
+            let path = generator.tablePath(generator.layoutProtocolsOf(from), wanted)
+            if path != none {
+                paths.append((path, wanted))
+                continue
+            }
+
+            // By the condition of a protocol's extension ('extension P: Q
+            // where Self: R', of an 'any P & R'): no table has Q's, so the
+            // type's own is looked up, as a cast does.
+            guard Conversions.satisfies(sub(conversion.operand.type), wanted), generator.tabledProtocols(layout) != none else {
                 return missing(conversion, "the conversion from '\(conversion.operand.type.toDisplayString())' to '\(conversion.type.toDisplayString())'")
             }
 
-            paths.append(path)
+            generator.castTarget(wanted, conversion.syntax)
+            paths.append((none, wanted))
         }
 
         guard let sourceValue = expression(conversion.operand) else {
@@ -153,7 +187,13 @@ extension FunctionLowering {
             emit(CopyValueInst(emit(StructExtractInst(sourceValue, 0)))),
             emit(StructExtractInst(sourceValue, 1)),
         ]
-        for entry in paths {
+        for (path, wanted) in paths {
+            guard let entry = path else {
+                let metadata = emit(StructExtractInst(sourceValue, 1))
+                fields.append(emit(BuiltinInst("witness_table:\(SilGen.qualifiedName(wanted))", .witnessTable, [metadata])))
+                continue
+            }
+
             var table: SilValue = emit(StructExtractInst(sourceValue, SilGen.existentialTables + entry.part))
             for step in entry.path {
                 table = emit(BuiltinInst("witness_base:\(step)", .witnessTable, [table]))
@@ -343,8 +383,8 @@ extension FunctionLowering {
                 stored = generator.boxType(loweredField)
             } else if capture.kind == .Weak, let optional = loweredField as? EnumType {
                 stored = WeakStorageType(optional)
-            } else if capture.kind == .Unowned, let referent = loweredField as? ClassType {
-                stored = UnownedStorageType(referent)
+            } else if capture.kind == .Unowned && SilType.isObjectReference(loweredField) {
+                stored = UnownedStorageType(loweredField)
             }
 
             // What a context holds is set as the closure is made and
@@ -664,7 +704,7 @@ extension FunctionLowering {
         // Optional among them, #882) that has one of its own: that one, stored or computed, before any default
         // the requirement is written with ('var label: String { get => "" }').
         if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol,
-            let known = nominal(sub(receiver.type)), known.typeKind != .Protocol, let witnessField = SilGen.findField(known, access.field.name) {
+            let known = nominal(sub(receiver.type)), known.typeKind != .Protocol, let witnessField = SilGen.findField(known, meeting: access.field) {
             if witnessField.builtin != none {
                 return builtinProperty(access, witnessField)
             }
@@ -685,9 +725,10 @@ extension FunctionLowering {
         // A protocol's property, read where Self is known: the type's own field.
         if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let concrete = sub(receiver.type) as? NamedTypeSymbol {
             var walk: NamedTypeSymbol? = concrete.originalDefinition
+            var sight = ConformanceSight(concrete, protocolType)
             while let type = walk {
                 for member in type.members {
-                    guard let own = member as? FieldSymbol, own.name == access.field.name, !own.isStatic else {
+                    guard let own = member as? FieldSymbol, own.name == access.field.name, !own.isStatic, sight.counts(own) else {
                         continue
                     }
 
@@ -724,7 +765,7 @@ extension FunctionLowering {
         // A protocol's property, read where Self is an array: the one an
         // array extension declares, as 'count' is the slice's.
         if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let array = sub(receiver.type) as? ArrayTypeSymbol,
-            let arrayOwn = generator.arrayProperty(array, access.field.name) {
+            let arrayOwn = generator.arrayProperty(array, access.field) {
             return expression(BoundFieldAccess(access.syntax, receiver, arrayOwn, type: access.type))
         }
 

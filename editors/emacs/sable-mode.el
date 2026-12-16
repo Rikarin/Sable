@@ -53,7 +53,7 @@ Use `:json-false' for off."
     "region" "module" "import"
     ;; Modifiers.
     "public" "private" "internal" "package" "static" "mutating" "nonmutating"
-    "override" "open" "final" "sealed" "abstract" "required" "convenience" "lazy" "weak"
+    "override" "open" "final" "abstract" "required" "convenience" "lazy" "weak"
     "unowned" "async" "throws" "rethrows" "inout" "out" "consuming"
     "move" "unsafe" "unchecked" "comptime" "some" "any"
     "nonisolated" "prefix" "postfix" "using"

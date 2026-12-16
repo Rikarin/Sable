@@ -207,19 +207,40 @@ let owned = move buffer   // forces a move of a copyable type; 'buffer' is dead 
 Useful to suppress a retain when you know the source is dead, and to express
 transfer in APIs.
 
+Of an optional a test has narrowed (docs/03 §3.5), `move p` gives what it holds,
+and `p` is dead after it: the way to take a `@noncopy` value out of a local or
+a `consuming` parameter known to hold one. A parameter that is only lent, a
+field, and a variable a closure captures keep theirs, and say so.
+`(move p)!` and `(move p) ?? other` take it too, while `p!.n` and `p?.n` only
+borrow it. A union that may hold a `@noncopy` value is `@noncopy` itself;
+narrowed to several members, it is moved as the smaller union before it is
+lent as one.
+
+What else holds a `@noncopy` value is `@noncopy` with it, at any depth: a
+tuple, an optional, an array, a struct or union with such a field. A tuple is
+moved whole, or taken apart by a pattern — `let (f, n) = move t`,
+`case (let f, 1)`, `if let (f, n) = next()` — each name having its part and
+what none names ending there; `move t.0` takes one element, and the others
+stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
+of an array's elements. A class and a closure share theirs, so it is lent out
+of them and never taken. An `any P` may be copied, and what it holds with it,
+so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
+
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
 holds it: the field is dead until written again, and so is the whole local,
 while its other fields stay usable and go with it. A `match move e` whose arm
 binds a case's whole payload, with no guard, takes the payload: neither
-copies.
+copies. One that binds the whole of a `@noncopy` value, `case let f`, has the
+value itself. A `where` on an arm that takes one is asked while the value is
+only lent to its names: they have it once the `where` holds.
 
 ### `consuming`, `inout` and `T&` parameters
 
 ```sable
-fn consume(consuming h: FileHandle)   // callee takes ownership, caller's binding dies
+fn consume(h: consuming FileHandle)   // callee takes ownership, caller's binding dies
 fn peek(_ m: Matrix&)                 // the caller's storage, shared, for the call
-fn mutate(inout v: Vec3)              // exclusive mutable access for the call
+fn mutate(v: inout Vec3)              // exclusive mutable access for the call
 ```
 
 Sable has one reference type, `T&`, and a parameter that refers to its
@@ -235,10 +256,17 @@ for an `inout` or `out` argument, while `peek(m)` takes the plain argument.
 Anywhere else `&expr` makes a reference value, root-checked like any other:
 `let first = &bag.items[0]` is an `Item&`.
 
+A `@noncopy` value an `inout` parameter refers to may be read, called on and
+passed on to what borrows it, and replaced, but not moved out: the caller
+still has it. So may a closure that does not escape, or a local function, use
+it.
+
 ### Exclusivity
 
 Swift's law of exclusivity: while an `inout` access is in progress, no other
-read or write to the same storage may occur. Enforced statically where the
+read or write to the same storage may occur. It holds of every call alike, one
+through a closure, a stored function or an `any P` as one to a declared
+function: the type says which arguments are `inout`. Enforced statically where the
 accesses are to provably distinct storage, and with dynamic access markers
 (`beginAccess`/`endAccess`) where they are not. Dynamic checks are on in debug,
 off in release, and `--exclusivity=checked` keeps them on in release for

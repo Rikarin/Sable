@@ -1,0 +1,142 @@
+module Compiler.Symbols
+
+// A type whose base types lead back to it: 'class A: A', 'class A<T>:
+// A<T?>', or two classes or protocols each the other's. A type is its own
+// base when its definition is reached again, whatever it is constructed
+// with there: what a definition inherits from doesn't depend on its
+// arguments, so the way round would be gone for ever, each time with other
+// types ('A<Int>', 'A<Int?>', 'A<Int??>'...) and never one seen before.
+//
+// The declaration is an error (ConformanceChecker.checkInheritsItself,
+// S3026), and the base types that lead back are left out of 'baseTypes', so
+// what walks those — member lookup, conversions, conformances, layout, the
+// language server — comes to an end without counting or comparing types.
+
+import Sable.Collections
+
+extension NamedTypeSymbol {
+    /// The base types as they are written, one that leads back to the type
+    /// among them: what another is added to. Everything else reads
+    /// 'baseTypes'.
+    var writtenBaseTypes: TypeSymbol[>..] {
+        get {
+            if let original = definition {
+                return original.writtenBaseTypes
+            }
+
+            if let bind = pendingBaseTypes {
+                pendingBaseTypes = none
+                bindsBaseTypes = true
+                bind()
+                bindsBaseTypes = false
+                NamedTypeSymbol.declarationCount.add(1)
+            }
+
+            return ownBaseTypes
+        }
+        set {
+            ownBaseTypes = newValue
+            endingBaseTypes = none
+            NamedTypeSymbol.declarationCount.add(1)
+        }
+    }
+
+    /// Works out 'baseTypes': those written, with an error type for each
+    /// that leads back to this type. Kept until a base type is added here:
+    /// one added elsewhere that closes a way round is left out there.
+    fn settleBaseTypes() -> TypeSymbol[>..] {
+        let written = writtenBaseTypes
+        var known = true
+        if !leadsBack(written, &known) {
+            // A type on the way whose own are being bound now may yet lead
+            // back here: asked again the next time.
+            if known && !bindsBaseTypes {
+                endingBaseTypes = written
+            }
+
+            return written
+        }
+
+        var ending: TypeSymbol[>..] = []
+        for baseType in written {
+            ending.append(leadsBack([baseType], &known) ? ErrorTypeSymbol(baseType.toDisplayString()) : baseType)
+        }
+
+        if !bindsBaseTypes {
+            endingBaseTypes = ending
+        }
+
+        return ending
+    }
+
+    /// Whether following these base types, and theirs, comes to this type's
+    /// definition. 'known' is false where one met is being bound.
+    fn leadsBack(_ bases: TypeSymbol[>..], _ known: inout Bool) -> Bool {
+        var seen = Set<Symbol>()
+        var pending = bases
+        while !pending.isEmpty {
+            for part in CompositionTypeSymbol.partsOf(pending.removeLast()) {
+                guard let named = part as? NamedTypeSymbol else {
+                    continue
+                }
+
+                let next = named.originalDefinition
+                if next === self {
+                    return true
+                }
+
+                if !seen.insert(next) {
+                    continue
+                }
+
+                pending.append(contentsOf: next.writtenBaseTypes)
+                known = known && !next.bindsBaseTypes
+            }
+        }
+
+        return false
+    }
+
+    /// The shortest way from this type through base types back to it, each
+    /// with the arguments it is inherited with: 'A<T>', 'B<T?>', 'A<T??>';
+    /// none where there is none.
+    fn wayRoundBaseTypes() -> NamedTypeSymbol[>..]? {
+        var known = true
+        if !leadsBack(writtenBaseTypes, &known) {
+            return none
+        }
+
+        // Breadth first, each type with the index of the one it is a base of.
+        var met: (type: NamedTypeSymbol, from: Int)[>..] = [(type: TypeBinder.ownConstruction(self), from: -1)]
+        var seen = Set<Symbol>()
+        var at = 0
+        while at < met.count {
+            let arguments = TypeSubstitution.forType(met[at].type)
+            for written in met[at].type.originalDefinition.writtenBaseTypes {
+                for part in CompositionTypeSymbol.partsOf(written) {
+                    guard let next = arguments.apply(part) as? NamedTypeSymbol, seen.insert(next.originalDefinition) else {
+                        continue
+                    }
+
+                    met.append((type: next, from: at))
+                    if next.originalDefinition !== self {
+                        continue
+                    }
+
+                    var way: NamedTypeSymbol[>..] = []
+                    var step = met.count - 1
+                    while step >= 0 {
+                        way.insert(met[step].type, at: 0)
+                        step = met[step].from
+                    }
+
+                    return way
+                }
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+}

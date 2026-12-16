@@ -92,11 +92,25 @@ extension FunctionLowering {
         }
 
         if let declaration = statement as? BoundPatternDeclaration {
+            // 'for (f, n) in files': an element lent, and each part of it.
+            if let element = declaration.initializer as? BoundLocalAccess, let held = slots[element.local], held.unmanaged, SilGen.isMoveOnly(held.elementType), lendsParts(declaration.pattern, held.elementType) {
+                let lent = emit(LoadBorrowInst(held))
+                lendParts(declaration.pattern, lent)
+                _ = emit(EndBorrowInst(lent))
+                return
+            }
+
             guard let value = self.expression(declaration.initializer) else {
                 return
             }
 
             if takesApart(declaration.pattern, value) {
+                return
+            }
+
+            // One that cannot be copied is taken apart wherever it was (#989).
+            if takesInPieces(declaration.pattern, value) {
+                taking(declaration.pattern, value)
                 return
             }
 
@@ -789,16 +803,20 @@ extension FunctionLowering {
     fn forArray(_ loop: BoundForEach) {
         // An array of move-only values is walked where it is, each element lent (#345).
         if loop.element != none, let moveOnly = lowerType(loop.sequence.type) as? ArrayType, SilGen.isMoveOnly(moveOnly) {
-            if let place = moveOnlyPlace(loop.sequence) {
+            if let place = moveOnlyPlace(loop.sequence) as SilValue? ?? lentPlace(loop.sequence) {
                 forArrayInPlace(loop, place, moveOnly.element)
                 return
             }
 
-            // A borrowed parameter's: the value it is lent.
-            if loop.sequence is BoundParameterAccess, isBorrowable(loop.sequence), let lentArray = borrow(loop.sequence) {
+            // A borrowed parameter's, a field's, a call's result: the value lent.
+            if let lentArray = borrow(loop.sequence) {
                 forArrayInPlace(loop, lentArray, moveOnly.element)
-                return
+                if !isParameter(lentArray) {
+                    end(lentArray)
+                }
             }
+
+            return
         }
 
         guard let element = loop.element, let sequence = self.expression(loop.sequence), let elementType = ArrayType.elementOf(sequence.type), slotFor(element, loop.syntax) != none else {
@@ -830,7 +848,7 @@ extension FunctionLowering {
         // The loop walks a copy of the array that nothing else can change,
         // so each element stays alive and as it is while it is the loop's:
         // the variable holds it unretained, read in place.
-        if !elementType.isTrivial && !boxed.contains(element) && closure == none && generatorState == none && !FunctionLowering.moves(loop.body, element) && (elementType as? NominalType)?.isNoncopyable != true, let elementSlot = slotFor(element, loop.syntax) {
+        if !elementType.isTrivial && !boxed.contains(element) && closure == none && generatorState == none && !FunctionLowering.moves(loop.body, element) && !SilGen.holdsMoveOnly(elementType), let elementSlot = slotFor(element, loop.syntax) {
             elementSlot.unmanaged = true
             let lentArray = emit(LoadBorrowInst(array))
             let borrowed = emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, emit(LoadInst(counter))]))
@@ -874,9 +892,9 @@ extension FunctionLowering {
     /// lent to the loop's variable — held where the array holds it, read in
     /// place, moved by nothing.
     fn forArrayInPlace(_ loop: BoundForEach, _ place: SilValue, _ elementType: SilType) {
-        // The array: in a slot, borrowed for each look; or a value lent already.
+        // The array: at an address, borrowed for each look; or a value lent already.
         fn lend() -> SilValue {
-            if place is AllocStackInst {
+            if place.type is AddressType {
                 return emit(LoadBorrowInst(place))
             }
 
@@ -884,9 +902,13 @@ extension FunctionLowering {
         }
 
         fn endLend(_ lentArray: SilValue) {
-            if lentArray is LoadBorrowInst {
+            if place.type is AddressType {
                 _ = emit(EndBorrowInst(lentArray))
             }
+        }
+
+        if capturesElement(loop.element!, loop.syntax) {
+            return
         }
 
         guard let elementSlot = slotFor(loop.element!, loop.syntax) else {
@@ -934,13 +956,18 @@ extension FunctionLowering {
 
     /// True when the code moves the parameter's value out: 'move p'.
     static fn movesParameter(_ node: BoundNode, _ parameter: ParameterSymbol) -> Bool {
-        // 'move p', 'match move p', or 'move p.field' ('p.inner.field'),
+        // 'move p', 'match move p', or 'move p.field' ('p.inner.field', 'p.0'),
         // which takes the field out of the slot (#836).
         if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move {
             var root = unary.operand
-            while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
-                receiver.type.typeKind == .Struct {
-                root = receiver
+            while true {
+                if let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, receiver.type.typeKind == .Struct {
+                    root = receiver
+                } else if let element = root as? BoundTupleElementAccess {
+                    root = element.receiver
+                } else {
+                    break
+                }
             }
 
             if let moved = root as? BoundParameterAccess, moved.parameter === parameter {
@@ -1048,7 +1075,9 @@ extension FunctionLowering {
     /// 'fallthrough' goes on into the next or a 'break' leaves early. The
     /// subject lives until a case is chosen.
     fn `switch`(_ switchStatement: BoundSwitch) {
-        guard let subject = self.expression(switchStatement.subject) else {
+        // One that cannot be copied is compared where it is (#975).
+        let lends = isMoveOnly(switchStatement.subject)
+        guard let subject = lends ? borrow(switchStatement.subject) : self.expression(switchStatement.subject) else {
             return
         }
 
@@ -1092,7 +1121,10 @@ extension FunctionLowering {
             decision = decide(written.switchKeyword.span.start, "switch", outcomes)
         }
 
-        _ = hold(subject)
+        if !lends {
+            _ = hold(subject)
+        }
+
         for i in 0..<switchStatement.cases.count {
             let switchCase = switchStatement.cases[i]
             if switchCase.values.isEmpty {
@@ -1106,13 +1138,13 @@ extension FunctionLowering {
                 }
 
                 let next = function.addBlock()
-                jump(CondBranchInst(equal, destroying(subject, land(bodies[i], decision, i)), [], next, []))
+                let chosen = land(bodies[i], decision, i)
+                jump(CondBranchInst(equal, lends ? ending(subject, chosen) : destroying(subject, chosen), [], next, []))
                 current = next
             }
         }
 
-        _ = unhold(subject)
-        destroy(subject)
+        end(subject)
         if let chosen = defaultBody {
             branch(land(chosen, decision, defaultIndex))
         } else {
@@ -1146,24 +1178,45 @@ extension FunctionLowering {
         current = after
     }
 
-    /// Whether a switch's subject is one of its case's values: by case for
-    /// an enum, and by value for a number, character or string.
+    /// Whether a switch's subject is one of its case's values.
     fn caseEquals(_ subject: SilValue, _ value: BoundExpression) -> SilValue? {
-        guard let candidate = self.expression(value) else {
+        let lends = isMoveOnly(value)
+        guard let candidate = lends ? borrow(value) : self.expression(value) else {
             return none
         }
 
-        var equal: SilValue? = none
-        if FunctionLowering.isPayloadFree(subject.type) && candidate.type == subject.type {
-            equal = sameCase(subject, candidate, true)
-        } else if candidate.type == subject.type, SilBuiltins.find("cmp_eq_\(subject.type)") != none {
-            equal = emit(BuiltinInst("cmp_eq_\(subject.type)", .bool, [subject, candidate]))
-        } else {
-            equal = missing(value, "a switch on '\(value.type.toDisplayString())'")
+        let equal = valuesEqual(subject, candidate, value)
+        end(candidate)
+        return equal ?? missing(value, "a switch on '\(value.type.toDisplayString())'")
+    }
+
+    /// Whether two values 'switch' takes are equal (Binder.isSwitchable): by
+    /// case for an enum, by value for a number, character or string, and for
+    /// an optional by whether it holds one and then by that. None where
+    /// they are of no such type.
+    fn valuesEqual(_ left: SilValue, _ right: SilValue, _ at: BoundNode) -> SilValue? {
+        if left.type != right.type {
+            return none
         }
 
-        destroy(candidate)
-        return equal
+        if FunctionLowering.isPayloadFree(left.type) {
+            return sameCase(left, right, true)
+        }
+
+        if SilBuiltins.find("cmp_eq_\(left.type)") != none {
+            return emit(BuiltinInst("cmp_eq_\(left.type)", .bool, [left, right]))
+        }
+
+        // An enum with no cases has no values: this is never reached.
+        if let empty = left.type as? EnumType, empty.cases.isEmpty {
+            return emit(IntegerLiteralInst(.bool, 1))
+        }
+
+        guard let held = FunctionLowering.optionalOf(left.type) else {
+            return none
+        }
+
+        return optionalEquals(held.optional, held.payload, left, right, at)
     }
 
     fn `do`(_ doStatement: BoundDo) {

@@ -347,12 +347,30 @@ Ctrl-C, it keeps the inputs that reach new code in
 those that fail in `crashes/`. Then each failure is replayed, minimised
 (`.min`), its report kept (`.txt`), and the failures grouped by what they say —
 a trap's message and place, a sanitizer's summary, a hang — into
-`summary.txt`; the command exits 1 while a saved input still fails. Several
-targets are fuzzed one after another, each for the whole duration; `--runs n`
-tries so many inputs in one process that stops at the first failure.
+`summary.txt`; the command exits 1 while a saved input still fails. A
+`timeout-*` is replayed by itself, with the run's `-timeout`, and fails only
+if it hangs again there: in fork mode, on a loaded machine, an input times
+out without hanging. libFuzzer's `slow-unit-*` (an input slower than its
+`-report_slow_units`) is no failure: the summary says how many there are,
+and where, and neither `--replay` of the saved inputs nor `sable test`
+runs them. Several targets are fuzzed one after another, each for the
+whole duration; `--runs n` tries so many inputs in one process that stops at the first failure.
 `--replay [input...]` runs the saved inputs (or those given) once each, and
 `--minimise <input>` shrinks one; `--list` lists the targets; what follows
-`--` goes to libFuzzer. libFuzzer's runtime comes with LLVM's clang; Apple's
+`--` goes to libFuzzer, and what of it holds for running one input
+(`-rss_limit_mb`, `-malloc_limit_mb`, `-timeout`, `-max_len`, `-detect_leaks`,
+`-handle_*`) to each replay and minimising too. A shell starts the fuzzer each
+time, not `sable`: libFuzzer holds `-rss_limit_mb` to the peak `getrusage`
+gives, which on Linux a program inherits from the process that started it,
+here `sable` after compiling the harness (#853). Unless `ASAN_OPTIONS` is
+set, the target runs with `detect_leaks=0:quarantine_size_mb=64:malloc_context_size=8`:
+the runtime checks leaks itself, and ASan's own memory — the blocks it holds
+back after they are freed, and every distinct stack a block was made or freed
+from, which it never lets go of — otherwise grows with every input a process
+runs, to past libFuzzer's 2 GB within 60 of the compiler's (#939). What that
+gives up: a use after free is caught while the block is among the last 64 MB
+freed rather than 256, and a report shows 8 frames of where a block was made
+and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there.
@@ -557,6 +575,15 @@ Design rules:
   binaries, and the files under `tests/` and `benches/` as `sable test`
   builds them, with the dev-dependencies; a package whose tests do not
   compile is not clean.
+  The library, each binary and the tests are programs of their own with the
+  library's files in each, and those are checked once (#861): the first
+  binary's check gives the library's answer too where the library names
+  nothing of the binary's entry file, and the next programs go by what it
+  found of the library's functions where nothing their own files declare can
+  change how the library's bind (an overload in one of its modules, a member
+  given to one of its types, a class derived from one of its;
+  `Compilation.leavesAsTheyAre`). Otherwise the program is checked whole.
+  What is said, and its order, is the same either way.
 - **Every command works offline** once the lock file is satisfied by the cache.
 
 ---
@@ -652,7 +679,7 @@ let manifest = Package {
   manifests of a workspace's members never clash, and no package's code can
   see one.
 - The file declares exactly one top-level `let manifest: Package`
-  (`package` is a keyword: the workspace access level). Other
+  (a name that is not the workspace access level's word). Other
   top-level `let`s and functions are allowed and are the point: a list of
   backends mapped to features, a version shared between targets.
 - Everything comes from `Sable.Build`, a library module shipped with the
@@ -943,7 +970,7 @@ validates one, and nothing is migrated (#801).
 
 The driver reads it, and `sable.lock`, with a TOML reader of its own
 (`compiler/src/Driver/Packages/Toml.sb`) and not with the library's
-(Sable.Serialize's `Toml`). The plan to use the library's is dropped, for what
+(Sable.Serialize.Toml). The plan to use the library's is dropped, for what
 it was to bring has gone and what it would cost has not:
 
 - No manifest is edited as TOML. `sable add` and `remove` edit `package.sb`,
@@ -1002,7 +1029,7 @@ error.
 | `opt-level` | `0` / `3` | clang's `-O0`…`-O3`, `-Os`, `-Oz`, and the SIL passes below |
 | `debug` | `true` / `false` | DWARF (`-g`) at any level; optimised, the SIL passes still run |
 | `lto` | `"thin"` | `-flto=thin` or `-flto` in an optimised build: `"thin"` compiles each package apart, cached, and inlines across them as they link; `"fat"` compiles the program whole; the runtime compiled to bitcode with it so that its small functions inline; on Linux and Windows through lld, and without, where clang cannot link with lld (a warning when the profile wrote `lto`) |
-| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 2 MB of source, §5.4), so another count is warned about |
+| `codegen-units` | — | `1` compiles the program whole even in a dev build; the units are otherwise the packages (a workspace package's cut into units of about 1 MB of source, §5.4), so another count is warned about |
 | `incremental` | `true` | `false` compiles the program whole each time, keeping no unit's object; an unchanged build is still skipped |
 | `panic` | `"abort"` | a trap always aborts; `"unwind"` is warned about |
 | `strip` | `"none"` | `"debuginfo"` or `"symbols"`: the link's `--strip-debug`/`--strip-all` on Linux, `-S`/`-S -x` on macOS; `"local"`, the symbols nothing needs by name — every one of the program's own, which are hidden (§5.4, "Symbols") — and not the debug information, `--discard-all` (and `objcopy --discard-all` after it, as GNU ld keeps the symbols it made local itself) and `-x`, which a backtrace and the debugger name functions by; a warning on Windows |
@@ -1810,9 +1837,10 @@ therefore does not invalidate downstream modules.
 The first implementation (docs/04, "Incremental builds, as implemented")
 is a fingerprint-keyed cache rather than the query engine: the unit is the
 package's library (and a binary's entry file) — a workspace package's cut
-into runs of its files of about 2 MB of source each, as clang's memory and
+into runs of its files of about 1 MB of source each, as clang's memory and
 stack on a unit grow with it (the compiler in Sable's 9.6 MB as one unit
-was 450 MB of IR at `-O0 -g`, which took clang about 10 GB) — each compiled to an object
+was 450 MB of IR at `-O0 -g`, which took clang about 10 GB), and so does
+the time a change to it takes to compile and link again — each compiled to an object
 from a compilation of the whole program and cached in
 `target/<profile>/cache` under `(toolchain, profile, target, fingerprint)`,
 where the fingerprint is the unit's content and the interfaces of the units
@@ -1861,7 +1889,19 @@ boxer for the protocols another unit can name are made in the unit that
 declares it (#914), from its own files; the unit holding the entry point
 sets up every global, and depends on every unit. So the keys need not hold
 what other units ask of a unit: a new specialisation of A's generic asked
-for by B is B's change, made in B. Caching a unit's optimised SIL or IR
+for by B is B's change, made in B. A value one unit boxes may be written out
+by another, which finds its type's describer by the metadata the box holds
+(#928): the boxing unit has the describer of everything it boxes, of each
+type it takes as a `Type`, which another may open to make a value, and of
+each class of its own that derives from another module's, whose objects a
+unit that knows only the base may box. It registers them in a function
+nothing calls (`sable.describers.<hash>`, named in the unit's `.abi`); where
+the `.abi` of any unit of the program says its code may write a value out by
+a describer, the link takes a small object more that calls each unit's
+(`IncrementalBuild.describersObject`), and where none does the linker leaves
+all of them out. A program that loads plugins or is reloaded always has
+them. So neither the keys nor the objects depend on who writes what out.
+Caching a unit's optimised SIL or IR
 instead would save less (the object is what clang makes of them) and buy
 nothing in soundness.
 
@@ -2206,7 +2246,7 @@ module's caches it fills give the same answer whoever asks first, so the
 IR is the same, to the byte, for any `-j`
 (`tests/compiler/cli/parallel-passes-tests.sb`). The passes that look
 across functions — specialisation, devirtualisation, the inliner,
-`promote-to-stack`, which reads its callees' bodies, `borrow-lets` and
+`promote-to-stack`, which reads its callees' bodies, and
 `borrow-captures` — run between them, on one thread.
 An unoptimised debug build is compiled this way, and so is an optimised one
 whose profile has `lto = "thin"` — the default — or `"off"`: each unit's SIL
@@ -2215,13 +2255,27 @@ its object is LLVM bitcode, and the link optimises across units with
 ThinLTO, keeping ThinLTO's own cache beside the objects (`cache/thinlto`;
 lld prunes it to as many entries as the build keeps objects, Apple's
 linker by its own policy). A unit changed links again with ThinLTO's
-backend run for it and for the units that import from it. `lto = "fat"`, and
+backend run for it and for the units that import from it: those that call
+its small functions. The link takes the standard library's object first,
+each package's after those of what it depends on and the entry's last, so
+that no library imports from the program that uses it: ThinLTO takes a
+constant several units have a copy of, as a type's metadata, from the
+first (#927). `lto = "fat"`, and
 an optimised build with debug information, compile the program whole. A
 package's native library (`[lib] kind`) is built the same way, its own
 unit leading in place of an entry file (§5.2.2).
 The standard library's unit is compiled to an archive (`libsable_std.a`) and
 the runtime to another (`libsable_runtime.a`), each kept in the shared build
 cache below; a program's link takes its units' objects, then those archives.
+An archive holds nothing of the program it was first built for: what a
+library's code asks of every type that conforms to a protocol (a cast to
+`any Disposable`, a type opened as `Hashable`) it makes for the types it sees
+alone, and its entry's `.asks` says what it asked, which the program's units
+make for theirs (#953, docs/06 §6.2). A unit of the program's own keeps the
+same beside its object, and the unit the program starts in, compiled after
+the others, makes it for their types: it is compiled again when they ask for
+something else (`.asked`). A unit's key has its dependencies' entries, since
+what they ask is in their bodies.
 An unoptimised build of a single file (`sable build -O0`, `-g`, and `sable
 run` of either) is compiled the same way, the file its one unit, so that it
 compiles only itself against a warm cache; an optimised one is compiled
@@ -2272,8 +2326,8 @@ no metadata or witness table folds, as each names its type or points to its
 metadata), but not in a debug build, linked with `/OPT:NOICF` so that a
 debugger and a backtrace tell them apart (#762); wasm-ld leaves out what
 nothing reaches unasked.
-What the units' constructors register (witness tables, describers, error
-erasers) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
+What the units' constructors register (witness tables, error erasers; the
+describers where a unit may ask for one, #928) stays, as `.init_array` and `.CRT$XCU` are roots, and so does the
 debugger's table of types (`llvm.used`, `SHF_GNU_RETAIN`). Linux programs
 no longer link `-rdynamic`, whose exported symbols would all be roots; a
 trap's backtrace names their frames from `.symtab`. Reckoned from the
@@ -2380,7 +2434,9 @@ carries the dev and release entries prebuilt (`sable cache warm --into`),
 so a user's first build does not pay it — and every later build links the
 entry. To keep it down, a release build of the compiler verifies SIL once
 after the passes rather than after each (docs/04 §2.1): verifying after
-every pass was 2.4 s of the 3.6 s the standard library's passes took.
+every pass was 2.4 s of the 3.6 s the standard library's passes took. (An
+optimised program's is not verified at all since #923: "When the SIL is
+verified", below.)
 
 *Why a cold unspecialised `-O0` build was 1 s slower than specialised.*
 Not stage 6 (run-time class metadata): stage 7 (#297, a library's generic
@@ -2608,7 +2664,8 @@ kept in `$SABLE_HOME/cache/<key>/`
 lazily the first time a target and profile need it. `target/` keeps only the
 project's own units. An entry is a directory: the archive, the object it
 archives (a static library C links takes that whole), the library's `.abi`
-record of the types it laid out, the library's interface `<unit>.sbi`
+record of the types it laid out, its `.asks` of a program's types (above),
+the library's interface `<unit>.sbi`
 (its symbols and SIL, `LibraryInterface`), for the standard library the
 declarations a program takes from it, `std.symbols`, and `entry.txt`, the key it was
 made for and the profile of the build that made it.
@@ -2689,7 +2746,10 @@ library whole with nothing to say does (`LibraryCheck.Passed`). A fresh process 
 program that cannot change how it binds or lowers
 (`Compilation.ReachesIntoLibrary`): a build of one file and `sable check`
 bind only the program's bodies, and lower only the library functions it
-reaches. The build that checks the library whole, the first in a cache (or
+reaches. `sable check` looks further at a program that does extend the
+library's types: where no body of the library can see what it gives them,
+the library is left alone as well (`LibraryCheck.checkFor`, `closely`); a
+build, which makes code for those types, does not. The build that checks the library whole, the first in a cache (or
 each, with `SABLE_CHECK_LIBRARY` set), then compiles the program again
 that way before any pass, so that it builds the same program as every build
 after it (#750): lowered whole, the passes met the library's functions in
@@ -2977,6 +3037,54 @@ into their bodies; what it takes from the cache today is that the library
 checks cleanly (§5.4, "The build cache").
 
 ---
+
+### When the SIL is verified
+
+The SIL verifier (docs/04 §2.1) looks for the compiler's own mistakes, not
+the program's. Since #923 an optimised build does not run it unless asked:
+
+| What is built | Verified |
+|---|---|
+| an unoptimised build (`sable build`, `-O0`, `-g`, hot reload and its patches), and the units of the libraries it links, which are compiled optimised | as lowered and after the last pass |
+| an optimised one (`--release`, a file at `-O1` and above, which is its default, `sable bench`), its libraries' units included | not at all |
+| `sable test` and `sable fuzz`, at any level | as lowered and after the last pass |
+| SIL that is to be read (`--emit sil`, `sable dump sil`), at any level | as lowered and after the last pass |
+| what the compiler interprets itself: a manifest, a build script, source generators, the REPL | as lowered, whatever the build's profile; the REPL's after its passes too |
+| anything, by a debug build of the compiler | as lowered and after every pass |
+| what the compiler's own fuzz targets `Main.frontEnd` and `Main.differentialRun` compile, though a fuzzer is a debug build (#934) | as lowered and after the last pass; after every pass for one input in sixteen, chosen by its text, and again for one that fails, to name the pass |
+
+`SABLE_VERIFY_PASSES` asks for more, of any build: `once` verifies as
+lowered and after the last pass, `1` as lowered and after every pass, so
+that a failure names the pass. `sable build --timings` says what it took
+(`verify`, and `pass: verify`).
+
+**For a bug report.** A verifier's failure is an internal error that stops
+the build. An optimised build that skips the verifier goes on with the same
+bad SIL, and what would have been that message may be clang rejecting the
+IR, or a program that leaks, crashes or answers wrongly. So when an
+optimised program misbehaves and its dev build does not, or the compiler or
+clang fails on it, build it again with the variable set and report what it
+says:
+
+```bash
+SABLE_VERIFY_PASSES=1 sable build --release
+```
+
+Nothing has to be cleaned first. The verifier only reads the SIL, so the
+code is the same with it and without; but an object in a cache says nothing
+of how it was made, so an optimised build asked to verify has `verified` in
+the keys of its units, its libraries' and its executable, finds only what
+was verified, and compiles the rest again.
+
+CI asks for `once` where a plain optimised build would go unchecked:
+`tools/compiler-tests.py` sets it for every command of `tests/compiler`
+(unless the variable is set already; a case that wants a user's build
+writes `env: SABLE_VERIFY_PASSES=`, and those of `tests/compiler/sil` ask
+for every pass), as do the builds of the compiler itself
+(`.github/actions/build-port`, `bootstrap.py stages`). The library's tests
+are `sable test`'s, and the fuzz targets of the compiler are built
+unoptimised, as debug builds of it. What `sable cache warm` puts in a
+release's package is a user's: the release profile's units unverified.
 
 ## 5.5 The registry
 

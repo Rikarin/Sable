@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sable.Serialize's CSV against max-mapper/csv-spectrum.
+"""Sable.Serialize.Csv's CSV against max-mapper/csv-spectrum.
 
     python3 -I tools/conformance/csv/run.py <csv-spectrum>
 

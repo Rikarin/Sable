@@ -704,12 +704,12 @@ public struct SilBuiltins {
 
         // 'ObjectIdentity(object)': where the object is, as an Int (#578).
         if name == "object_address" {
-            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], .int) : none
+            return count == 1 && SilType.isObjectReference(operands[0]) ? Signature([operands[0]], .int) : none
         }
 
         // 'a === b': whether two references are to the one object.
         if name == "ref_identical" {
-            return count == 2 && operands[0] is ClassType && operands[1] is ClassType ? Signature([operands[0], operands[1]], .bool) : none
+            return count == 2 && SilType.isObjectReference(operands[0]) && SilType.isObjectReference(operands[1]) ? Signature([operands[0], operands[1]], .bool) : none
         }
 
         // 'x is Named', 'x is A & B': whether the object's class, or a
@@ -717,7 +717,7 @@ public struct SilBuiltins {
         // registry (docs/06 §6.2). 'x is Dog': whether the object is of the
         // class named, or a subclass of it.
         if name.hasPrefix("class_conforms:") || name.hasPrefix("class_is:") {
-            return count == 1 && operands[0] is ClassType ? Signature([operands[0]], .bool) : none
+            return count == 1 && SilType.isObjectReference(operands[0]) ? Signature([operands[0]], .bool) : none
         }
 
         // The dynamic exclusivity markers (docs/02 §2.3): an access to
@@ -1353,8 +1353,21 @@ public struct SilBuiltins {
                     return Signature([metadata, operands[1]], .unit, consumed: [1])
                 }
             }
-            case "box_metadata", "object_metadata" => {
+            // What an existential's box or an 'any Error' holds, looked for
+            // in an 'any Error' the box holds too (#948): its type, and
+            // where it is, borrowed.
+            case "box_dynamic_type" => {
                 if count == 1 && operands[0] is ClassType {
+                    return Signature([operands[0]], metadata)
+                }
+            }
+            case "box_held" => {
+                if count == 1 && operands[0] is ClassType, let held = result as? OpaqueType {
+                    return Signature([operands[0]], held)
+                }
+            }
+            case "box_metadata", "object_metadata" => {
+                if count == 1 && (operands[0] is ClassType || name == "object_metadata" && SilType.isObjectReference(operands[0])) {
                     return Signature([operands[0]], metadata)
                 }
             }
@@ -1420,9 +1433,17 @@ public struct SilBuiltins {
                     return Signature([metadata], metadata)
                 }
             }
-            case "opaque_type" => {
+            // A value's dynamic type; and that of what it holds, of a union too.
+            case "opaque_type", "opaque_held_type" => {
                 if count == 2 && operands[0] is OpaqueType && isMetadata(1) {
                     return Signature([operands[0], metadata], metadata)
+                }
+            }
+            // Where what 'opaque_held_type' gives the type of is, borrowed: the
+            // value, or what the existential, 'any Error' or union it is holds.
+            case "opaque_held" => {
+                if count == 2 && operands[0] is OpaqueType && isMetadata(1), let held = result as? OpaqueType {
+                    return Signature([operands[0], metadata], held)
                 }
             }
             case "generic_describe", "generic_debug_describe" => {
@@ -1434,6 +1455,13 @@ public struct SilBuiltins {
             case "opaque_erase_error" => {
                 if count == 1 && operands[0] is OpaqueType, let boxed = result as? ClassType {
                     return Signature([operands[0]], boxed, consumed: [0])
+                }
+            }
+            // What an existential's box holds as 'any Error', where its type
+            // conforms to Error (#945).
+            case "box_error" => {
+                if count == 1 && operands[0] is ClassType, let given = result, let optional = FunctionLowering.optionalOf(given), optional.payload is ClassType {
+                    return Signature([operands[0]], given)
                 }
             }
             // An error of a type only its metadata knows put in a union of
@@ -1732,15 +1760,11 @@ public struct SilBuiltins {
         add("string_count", int, [string])
         add("string_at", char, [string, int])
         add("string_slice", string, [string, int, int])
-        add("string_contains", bool, [string, char])
-        add("string_index_of", int, [string, char])
 
         // Walking a string's scalars from a cursor, a byte offset the
         // iterator keeps good, so these do not check it.
-        add("string_cursor_end", int, [string])
         add("string_cursor_scalar", char, [string, int])
         add("string_cursor_next", int, [string, int])
-        add("string_cursor_previous", int, [string, int])
 
         // A String.Index is a byte offset too, but one a program holds, so
         // these trap on one out of range or inside a scalar's bytes.
@@ -1756,13 +1780,10 @@ public struct SilBuiltins {
         add("string_utf8_bytes", bytes, [string])
         add("string_utf8_lend", bytes, [string])
 
-        // A Substring's reads: a string's bytes from one offset up to
-        // another, which the library has checked are scalar boundaries
-        // inside it, counted, compared, searched and hashed where they lie.
+        // How many scalars a string's bytes from one offset up to another
+        // are, which the library has checked are inside it: a Substring's
+        // count.
         add("string_count_range", int, [string, int, int])
-        add("string_compare_range", int, [string, int, int, string, int, int])
-        add("string_utf8_find_any", int, [string, int, int, string])
-        add("string_utf8_find_range", int, [string, int, int, string, int, int])
 
         // Bytes as text: where the first ill-formed UTF-8 starts (-1 for
         // none), and bytes known to be well-formed made a string.
@@ -1783,7 +1804,6 @@ public struct SilBuiltins {
         // The first 'n' bytes of five words, each little-endian, which are
         // ASCII and at most forty: short text made in registers.
         add("string_from_ascii_words", string, [.u64, .u64, .u64, .u64, .u64, int])
-        add("string_trimmed", string, [string])
         add("string_split", strings, [string, char])
         // A string's bytes hashed under a key (folded multiplies), and the
         // key every Hasher starts from: random per process unless fixed by
@@ -1831,11 +1851,7 @@ public struct SilBuiltins {
         // and in a '@vectorised' function's builds for AVX2 and AVX-512, 32
         // and 64 (LlvmEmitter.Vectorised.cs).
         add("vector_bytes", int, [])
-        add("string_join", string, [strings, string])
         add("string_compare", int, [string, string])
-        // Where a part next occurs in a text, at or after a scalar position:
-        // a scalar index, or -1.
-        add("string_find", int, [string, string, int])
         add("string_from_Char", string, [char])
         for number in SilType.numbers {
             add("string_from_\(number.description)", string, [number])

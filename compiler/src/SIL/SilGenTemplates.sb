@@ -156,6 +156,7 @@ extension SilGen {
             }
 
             changed = structuralTemplates() || changed
+            changed = instanceErasers() || changed
 
             // A box the program names the class of — 'as? Box<Meters>' asks
             // for it — is what a value made at run time is boxed in too. In a
@@ -268,15 +269,16 @@ extension SilGen {
                             _ = witnessTable(each.symbol, each.type, protocolType, place)
                         }
 
-                        if openedProtocols.contains(where: { $0.boxes }) {
-                            boxer(each.type)
-                        }
-
                         // A value an opened call boxes as the existential of
-                        // this protocol: written out by its describer (#918).
+                        // this protocol: by its boxer, and written out by its
+                        // describer (#918). One asked about only otherwise has
+                        // no boxer here (#929): a box the program names the
+                        // class of has its own, above, and any other's class
+                        // the runtime makes ('box_made').
                         let definition = protocolType.originalDefinition
                         if openedProtocols.contains(where: { o in o.boxes && o.protocolType === definition }) {
                             describesBoxedOpened(each.symbol, each.type, place)
+                            boxer(each.type)
                         }
                     }
                 }
@@ -710,8 +712,8 @@ extension SilGen {
 
     /// In a unit, the generic types of the program that conform to a
     /// protocol the registry is asked about here, each lowered as its
-    /// instance made at run time, which another unit may make. True when it
-    /// lowered one.
+    /// instance made at run time, which another unit may make: of those this
+    /// one sees. True when it lowered one.
     fn lowerProgramInstances() -> Bool {
         var asked = Set<String>()
         for protocolType in SilGen.protocolClosure(askedProtocols()) {
@@ -736,20 +738,8 @@ extension SilGen {
                     continue
                 }
 
-                // Optional's declaration carries members alone: 'T?' is laid
-                // out as no union of its is.
-                if type.extendedOptional == none && type.extendedArray == none && (type.typeKind == .Struct || type.typeKind == .Class || type.typeKind == .Union)
-                    && SilGen.isPlainGeneric(type) && !type.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable })
-                    && SilGen.declaredProtocols(type, conditional: true).contains(where: { asked.contains($0) }) && programInstances.insert(type) {
-                    noteOpening()
-                    let restore = enterOpaque(GenericShape(type.typeParameters, []))
-                    diagnosticBag.suppress()
-                    if lower(type.construct(SilGen.ownArguments(type))) != none {
-                        loweredAny = true
-                    }
-
-                    diagnosticBag.unsuppress()
-                    leaveOpaque(restore)
+                if hasInstancesFor(type, asked) && sees(type) && lowerProgramInstance(type) {
+                    loweredAny = true
                 }
             }
         }
@@ -759,6 +749,32 @@ extension SilGen {
         }
 
         return loweredAny
+    }
+
+    /// Whether a generic type conforms to one of the protocols named, with
+    /// an instance made at run time that can.
+    fn hasInstancesFor(_ type: NamedTypeSymbol, _ asked: Set<String>) -> Bool {
+        // Optional's declaration carries members alone: 'T?' is laid
+        // out as no union of its is.
+        return type.extendedOptional == none && type.extendedArray == none && (type.typeKind == .Struct || type.typeKind == .Class || type.typeKind == .Union)
+            && SilGen.isPlainGeneric(type) && !type.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable })
+            && SilGen.declaredProtocols(type, conditional: true).contains(where: { asked.contains($0) })
+    }
+
+    /// Lowers a generic type as its instance made at run time, once: true
+    /// the first time, when it could.
+    fn lowerProgramInstance(_ type: NamedTypeSymbol) -> Bool {
+        if !programInstances.insert(type) {
+            return false
+        }
+
+        noteOpening()
+        let restore = enterOpaque(GenericShape(type.typeParameters, []))
+        diagnosticBag.suppress()
+        let lowered = lower(type.construct(SilGen.ownArguments(type)))
+        diagnosticBag.unsuppress()
+        leaveOpaque(restore)
+        return lowered != none
     }
 
     /// The protocols a generic type's declaration and extensions name, what

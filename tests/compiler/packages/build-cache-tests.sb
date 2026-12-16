@@ -146,6 +146,301 @@ import Base
 fn main() {
     print("second: \(numbersValue() + baseValue())")
 }
+//=== a-value-a-kept-library-boxed-is-written-out
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#928) A registry dependency's archive, built for one project that writes
+// out nothing it boxes, is linked with another that does: it has the
+// describers of what it boxes, but of no class of a project, whose own unit
+// describes one that derives from the library's. What registers the
+// describers is linked ('.describers.o') only with the one that writes.
+cd published/boxes-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd quiet
+sable build --timings | grep Built|whole
+$ target/dev/quiet
+files target/dev/cache/objects *.describers.o | grep -c describers
+cd writes
+sable build --timings | grep Built|whole
+$ target/dev/writes
+files target/dev/cache/objects *.describers.o | grep -c describers
+//--- published/boxes-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "boxes", version: "1.0.0", dependencies: [] }
+//--- published/boxes-1.0.0/src/lib.sb
+module Boxes
+
+public struct Top {
+    public let n: Int = 3
+    public init() { }
+}
+
+public open class Base {
+    public var base: Int = 1
+    public init() { }
+}
+
+public fn top() -> any Any => Top()
+public fn boxing(_ value: Base) -> any Any => value
+//--- quiet/package.sb
+import Sable.Build
+
+let manifest = Package { name: "quiet", version: "0.1.0", dependencies: [.registry("boxes", "1")] }
+//--- quiet/src/main.sb
+module App
+
+import Boxes
+
+@main
+fn main() {
+    print(top() is Top)
+}
+//--- writes/package.sb
+import Sable.Build
+
+let manifest = Package { name: "writes", version: "0.1.0", dependencies: [.registry("boxes", "1")] }
+//--- writes/src/main.sb
+module App
+
+import Boxes
+
+class Derived: Base {
+    var derived: Int = 2
+}
+
+@main
+fn main() {
+    print(top())
+    print("\(top():?) \(boxing(Base())) \(boxing(Derived()))")
+}
+//=== a-kept-library-writes-out-the-objects-and-types-of-another-program
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#966, #967, #970) A registry dependency built for one program, kept and
+// linked with another whose types it knows nothing of: it boxes an object
+// given as an 'AnyObject' and one of a generic subclass given as its base,
+// and casts to a 'Type' it opens — an 'any Own' among them — and writes each
+// out.
+cd published/boxer-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd app
+sable build --timings | grep Built|whole
+$ target/dev/app
+sable build --release --timings | grep Built|whole
+$ target/release/app
+//--- published/boxer-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "boxer", version: "1.0.0", dependencies: [] }
+//--- published/boxer-1.0.0/src/lib.sb
+module Boxer
+
+public open class Plain {
+    public init() { }
+}
+
+public open class Made<T>: Plain {
+    let t: T
+    public init(_ t: T) {
+        self.t = t
+        super.init()
+    }
+}
+
+public protocol Named { }
+
+public fn boxObject(_ o: AnyObject) -> any Any => o
+public fn boxPlain(_ v: Plain) -> any Any => v
+
+public fn f<T>(_ t: T.Type, _ a: any Any) -> String {
+    if let v = a as? T { return "\(v) \(v:?)" }
+    return "no"
+}
+
+fn back<T>(_ t: T.Type, _ a: any Any) -> T? => a as? T
+
+public fn read(_ t: Type, _ a: any Any) -> String => f(t, a)
+public fn made(_ t: Type, _ a: any Any) -> (any Any)? => back(t, a)
+public fn write(_ a: any Any) -> String => "\(a) \(a:?)"
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [.registry("boxer", "1")] }
+//--- first/src/main.sb
+module App
+
+import Boxer
+
+@main
+fn main() {
+    print(boxObject(Plain()) is Plain)
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.registry("boxer", "1")] }
+//--- app/src/main.sb
+module App
+
+import Boxer
+
+final class Alone {
+    var z = 5
+}
+
+class Mine<T>: Plain {
+    let m: T
+    init(_ m: T) {
+        self.m = m
+        super.init()
+    }
+}
+
+struct M1: Named {
+    let n: Int
+}
+
+struct Pair<T>: Named {
+    let a: T
+}
+
+protocol Own { }
+
+struct M2: Own {
+    let o: Int
+}
+
+@main
+fn main() {
+    print(write(boxObject(Alone())))
+    print(write(boxObject(Made(1))))
+    print(write(boxPlain(Made("s"))))
+    print(write(boxPlain(Mine(true))))
+    let k: Type[] = [(any Named).self, Int[].self, M1.self]
+    for t in k { print(read(t, M1(n: 1))) }
+    for t in k { print(f(t, M1(n: 2))) }
+    print(read(Pair<Int>.self, Pair(a: 3)))
+    print(read((any Own).self, M2(o: 1)))
+    if let v = made((any Own).self, M2(o: 4)) { print(write(v)) }
+    if let v = made((any Named).self, Pair(a: 4)) { print("\(v) \(v:?)") }
+    if let v = made(Alone.self, Alone()) { print(write(v)) }
+}
+//=== a-union-a-kept-library-boxed-is-what-it-holds
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#983) A registry dependency built for one program, kept and linked with
+// another: the union either puts in an 'any Any' is, in the other, the value it
+// holds, of the other's types too, and what either boxes is cast to a union by
+// the other, in code compiled once for a 'T' as well.
+cd published/unions-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd app
+sable build --timings | grep Built|whole
+$ target/dev/app
+sable build --release --timings | grep Built|whole
+$ target/release/app
+//--- published/unions-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "unions", version: "1.0.0", dependencies: [] }
+//--- published/unions-1.0.0/src/lib.sb
+module Unions
+
+public struct Point {
+    public let x: Int
+    public init(x: Int) { self.x = x }
+}
+
+public open class Base {
+    public let id: Int
+    public init(_ id: Int) { self.id = id }
+}
+
+public struct Missing: Error {
+    public let path: String
+    public init(path: String) { self.path = path }
+}
+
+public struct Denied: Error {
+    public init() { }
+}
+
+public fn boxed(_ u: Int | Point | Base) -> any Any => u
+public fn boxing<T>(_ t: T) -> any Any => t
+public fn has<T>(_ a: any Any, _ t: T.Type) -> Bool => (a as? T) != none
+public fn opened(_ a: any Any, _ t: Type) -> Bool => has(a, t)
+public fn asked(_ a: any Any) -> String {
+    if let u = a as? (Int | Point | Base) { return "\(u is Int) \(u is Point) \(u is Base)" }
+    return "neither"
+}
+
+public fn fail(_ n: Int) throws {
+    if n == 1 { throw Missing(path: "a" + "b") }
+    throw Denied()
+}
+
+public fn caught(_ e: any Error) -> String {
+    if let u = e as? (Missing | Denied) { return "\(u)" }
+    return "another"
+}
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [.registry("unions", "1")] }
+//--- first/src/main.sb
+module App
+
+import Unions
+
+@main
+fn main() {
+    print(boxed(3) is Int)
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.registry("unions", "1")] }
+//--- app/src/main.sb
+module App
+
+import Unions
+
+class Derived: Base { }
+
+struct Own {
+    let n: Int
+}
+
+struct OwnError: Error { }
+
+alias Mine = Own | String
+
+@main
+fn main() {
+    let a = boxed(Point(x: 4))
+    print("\(a is Point) \((a as? Point)?.x ?? -1) \(a is Int) \(type(of: a)) \(a)")
+    print("\(boxed(Derived(1) as Base) is Derived) \((boxed(5) as? (Int | String)) != none)")
+    let m: Mine = Own(n: 2)
+    print("\(boxing(m) is Own) \(boxing(m)) \((boxing(m) as? Mine) != none) \(asked(m))")
+    print("\(asked(3)) \(asked(Derived(1)))")
+    let types: Type[] = [Mine.self, Own.self, Int.self, (Int | Point | Base).self]
+    for t in types { print("\(opened(m, t)) \(opened(a, t)) \(opened(Derived(1), t))") }
+    for n in 1...2 {
+        do { try fail(n) } catch let e as (Missing | OwnError) { print("\(e)") } catch { print(error is (Denied | OwnError)) }
+    }
+    print(caught(OwnError()))
+    print(caught(Missing(path: "c")))
+}
 //=== warming-the-cache-leaves-a-build-only-its-own-unit
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -751,6 +1046,83 @@ import Base
 fn main() {
     print("second: \(doubled) \(limit)")
 }
+//=== a-packages-global-read-twice-is-set-up-once-where-it-is-first-read
+//@ steps
+// A package's globals are set up on first use, so their initialisers say
+// when (#796): 'outer', whose own needs 'inner', as the program first reads
+// it and 'inner' inside it; the reads after it, in a row, in a loop and
+// after a suspension, none again; 'rare' only in the turn that takes its
+// branch, and 'never' not at all. Optimised, where the reads' tests of the
+// tokens are removed, as not.
+sable build | -
+$ target/dev/app
+sable build --release | -
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("base", "base")],
+}
+//--- src/main.sb
+module App
+
+import Base
+import Sable.Concurrency
+
+@inline(never)
+fn looped(_ n: Int) -> Int {
+    print("looped")
+    var total = outer + outer
+    for i in 0..<n {
+        if i == 2 {
+            print("branch")
+            total += rare
+        }
+
+        total += outer + inner
+    }
+
+    return total
+}
+
+@inline(never)
+async fn suspended(_ wanted: Bool) -> Int {
+    print("suspended")
+    var total = late
+    await yieldNow()
+    total += late
+    if wanted {
+        total += never
+    }
+
+    return total
+}
+
+@main
+async fn main() {
+    print(looped(4))
+    print(await suspended(false))
+}
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package { name: "base", version: "1.0.0", dependencies: [] }
+//--- base/src/lib.sb
+module Base
+
+fn told(_ name: String, _ value: Int) -> Int {
+    print("set up \(name)")
+    return value
+}
+
+public let inner: Int = told("inner", 1)
+public let outer: Int = told("outer", inner + 1)
+public let rare: Int = told("rare", 100)
+public let late: Int = told("late", 7)
+public let never: Int = told("never", 0)
 //=== a-single-files-warm-build-reads-only-what-it-lowers-of-the-standard-library
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -773,4 +1145,993 @@ module M
 
 fn main() {
     print([3, 1, 2].sorted().map { "\($0)" }.joined(separator: ","))
+}
+//=== the-standard-librarys-unit-holds-nothing-of-a-programs-types
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// The standard library's unit is kept for every program, and holds no table,
+// metadata or value witness of the one it was built for (#953): the units of
+// a program make what the library asks of their types, opening one as
+// 'Hashable' or casting to 'any Disposable'. With the cache kept, a type's
+// fields change (its stale table once read the value wrong, and crashed),
+// then its '==' and its hash, then it goes (the link once failed on what the
+// library's object named, and the program was compiled whole), and one that
+// was not there when the library was built is disposed (it once was not). A
+// second program has types of the same names as the first's.
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+copy first/edits/fields.sb first/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/first
+copy first/edits/equality.sb first/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/first
+copy first/edits/removed.sb first/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/first
+copy first/edits/added.sb first/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd second
+sable build --timings | grep Built|whole
+$ target/dev/second
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [] }
+//--- first/src/main.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+@derive(Equatable, Hashable)
+struct Slot {
+    let block: Int
+}
+
+struct Closing: Disposable {
+    let id: Int
+
+    fn dispose() { print("closed \(id)") }
+}
+
+@main
+fn main() {
+    var seen = Set<Slot>()
+    seen.insert(Slot(block: 1))
+    seen.insert(Slot(block: 1))
+    print("slots: \(seen.count)")
+    var made = Disposals()
+    made.note(Closing(id: 7))
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//--- first/edits/fields.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+@derive(Equatable, Hashable)
+struct Slot {
+    let name: String
+    let block: Int
+}
+
+struct Closing: Disposable {
+    let first: Int
+    let label: String
+    let id: Int
+
+    fn dispose() { print("closed \(label) \(id)") }
+}
+
+@main
+fn main() {
+    var seen = Set<Slot>()
+    seen.insert(Slot(name: "a", block: 1))
+    seen.insert(Slot(name: "b", block: 1))
+    print("slots: \(seen.count)")
+    var made = Disposals()
+    made.note(Closing(first: 1, label: "the second", id: 7))
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//--- first/edits/equality.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+struct Slot: Hashable {
+    let name: String
+    let block: Int
+
+    operator == (lhs: Slot, rhs: Slot) -> Bool {
+        return lhs.block == rhs.block
+    }
+
+    fn hash(into hasher: inout Hasher) {
+        hasher.combine(block)
+    }
+}
+
+struct Closing: Disposable {
+    let first: Int
+    let label: String
+    let id: Int
+
+    fn dispose() { print("closed \(label) \(id)") }
+}
+
+@main
+fn main() {
+    var seen = Set<Slot>()
+    seen.insert(Slot(name: "a", block: 1))
+    seen.insert(Slot(name: "b", block: 1))
+    print("slots: \(seen.count)")
+    var made = Disposals()
+    made.note(Closing(first: 1, label: "the second", id: 7))
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//--- first/edits/removed.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+@main
+fn main() {
+    var made = Disposals()
+    made.note("text")
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//--- first/edits/added.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+final class Late: Disposable {
+    fn dispose() { print("closed late") }
+}
+
+@derive(Equatable, Hashable)
+struct Slot<T: Hashable> {
+    let value: T
+}
+
+@main
+fn main() {
+    print("slots: \(Set([Slot(value: 1), Slot(value: 1)]).count)")
+    var made = Disposals()
+    made.note(Late())
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//--- second/package.sb
+import Sable.Build
+
+let manifest = Package { name: "second", version: "0.1.0", dependencies: [] }
+//--- second/src/main.sb
+module App
+
+import Sable.Caching
+import Sable.Collections
+import Sable.DependencyInjection
+
+@derive(Equatable, Hashable)
+struct Slot {
+    let name: String
+    let block: Int
+}
+
+struct Closing: Disposable {
+    let first: Int
+    let label: String
+    let id: Int
+
+    fn dispose() { print("closed \(label) \(id)") }
+}
+
+@main
+fn main() {
+    var seen = Set<Slot>()
+    seen.insert(Slot(name: "a", block: 1))
+    seen.insert(Slot(name: "b", block: 1))
+    print("slots: \(seen.count)")
+    var made = Disposals()
+    made.note(Closing(first: 1, label: "the second", id: 7))
+    print("kept none: \(made.isEmpty)")
+    made.disposeAll()
+}
+//=== a-kept-dependencys-unit-holds-nothing-of-a-programs-types
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// As the standard library's unit (#953), a registry dependency's holds no
+// table of a program's types for what it casts to: 'casts' is built for a
+// program with none, and casts the next one's, then its fields changed. Nor
+// does it know the types of a package it does not depend on: the program's
+// own unit makes the tables of 'pets', which does not know 'casts' either.
+cd published/base-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd published/casts-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd published/pets-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd second
+sable build --timings | grep Built|whole
+$ target/dev/second
+copy second/edits/fields.sb second/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/second
+copy second/edits/removed.sb second/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/second
+//--- published/base-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "base", version: "1.0.0", dependencies: [] }
+//--- published/base-1.0.0/src/lib.sb
+module Base
+
+public protocol Named {
+    fn name() -> String
+}
+//--- published/casts-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "casts", version: "1.0.0", dependencies: [.registry("base", "1")] }
+//--- published/casts-1.0.0/src/lib.sb
+module Casts
+
+import Base
+
+public fn naming(_ value: any Any) -> String {
+    if let named = value as? any Named {
+        return named.name()
+    }
+
+    return "nothing"
+}
+//--- published/pets-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "pets", version: "1.0.0", dependencies: [.registry("base", "1")] }
+//--- published/pets-1.0.0/src/lib.sb
+module Pets
+
+import Base
+
+public struct Dog: Named {
+    let age: Int
+
+    public init(_ age: Int) {
+        self.age = age
+    }
+
+    public fn name() -> String {
+        return "a dog of \(age)"
+    }
+}
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [.registry("base", "1"), .registry("casts", "1"), .registry("pets", "1")] }
+//--- first/src/main.sb
+module App
+
+import Casts
+import Pets
+
+@main
+fn main() {
+    print("\(naming(Dog(3))), \(naming(5))")
+}
+//--- second/package.sb
+import Sable.Build
+
+let manifest = Package { name: "second", version: "0.1.0", dependencies: [.registry("base", "1"), .registry("casts", "1"), .registry("pets", "1")] }
+//--- second/src/main.sb
+module App
+
+import Base
+import Casts
+import Pets
+
+struct Cat: Named {
+    let id: Int
+
+    fn name() -> String {
+        return "cat \(id)"
+    }
+}
+
+@main
+fn main() {
+    print("\(naming(Cat(id: 4))), \(naming(Dog(3))), \(naming(5))")
+}
+//--- second/edits/fields.sb
+module App
+
+import Base
+import Casts
+import Pets
+
+struct Cat: Named {
+    let title: String
+    let id: Int
+
+    fn name() -> String {
+        return "\(title) \(id)"
+    }
+}
+
+@main
+fn main() {
+    print("\(naming(Cat(title: "the cat", id: 4))), \(naming(Dog(3))), \(naming(5))")
+}
+//--- second/edits/removed.sb
+module App
+
+import Casts
+import Pets
+
+@main
+fn main() {
+    print("\(naming(Dog(3))), \(naming(5))")
+}
+//=== a-path-packages-unit-holds-nothing-of-another-units-types
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// Each unit of a program is keyed by what its code names, which a type it
+// casts an 'any Any' to a protocol of is not (#953): 'casts' is kept while
+// the program gets a type that conforms, another package's type changes its
+// fields, and the type goes, and finds each. The unit the program starts in
+// makes their tables, and is compiled again when the body of 'casts' casts
+// to another protocol, though it declares what it did.
+cd app
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/added.sb app/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/fields.sb app/src/main.sb
+copy app/edits/pets-fields.sb pets/src/lib.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/casts.sb casts/src/lib.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/removed.sb app/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package { name: "base", version: "1.0.0", dependencies: [] }
+//--- base/src/lib.sb
+module Base
+
+public protocol Named {
+    fn name() -> String
+}
+
+public protocol Aged {
+    var age: Int { get }
+}
+//--- casts/package.sb
+import Sable.Build
+
+let manifest = Package { name: "casts", version: "1.0.0", dependencies: [.path("base", "../base")] }
+//--- casts/src/lib.sb
+module Casts
+
+import Base
+
+public fn naming(_ value: any Any) -> String {
+    if let named = value as? any Named {
+        return named.name()
+    }
+
+    return "nothing"
+}
+//--- pets/package.sb
+import Sable.Build
+
+let manifest = Package { name: "pets", version: "1.0.0", dependencies: [.path("base", "../base")] }
+//--- pets/src/lib.sb
+module Pets
+
+import Base
+
+public struct Dog: Named, Aged {
+    public let age: Int
+
+    public init(_ age: Int) {
+        self.age = age
+    }
+
+    public fn name() -> String {
+        return "a dog of \(age)"
+    }
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("base", "../base"), .path("casts", "../casts"), .path("pets", "../pets")] }
+//--- app/src/main.sb
+module App
+
+import Casts
+import Pets
+
+@main
+fn main() {
+    print("\(naming(Dog(3))), \(naming(5))")
+}
+//--- app/edits/added.sb
+module App
+
+import Base
+import Casts
+import Pets
+
+struct Cat: Named {
+    let id: Int
+
+    fn name() -> String {
+        return "cat \(id)"
+    }
+}
+
+@main
+fn main() {
+    print("\(naming(Cat(id: 4))), \(naming(Dog(3))), \(naming(5))")
+}
+//--- app/edits/fields.sb
+module App
+
+import Base
+import Casts
+import Pets
+
+struct Cat: Named {
+    let title: String
+    let id: Int
+
+    fn name() -> String {
+        return "\(title) \(id)"
+    }
+}
+
+@main
+fn main() {
+    print("\(naming(Cat(title: "the cat", id: 4))), \(naming(Dog(3))), \(naming(5))")
+}
+//--- app/edits/pets-fields.sb
+module Pets
+
+import Base
+
+public struct Dog: Named, Aged {
+    public let breed: String
+    public let age: Int
+
+    public init(_ age: Int) {
+        breed = "pug"
+        self.age = age
+    }
+
+    public fn name() -> String {
+        return "a \(breed) of \(age)"
+    }
+}
+//--- app/edits/casts.sb
+module Casts
+
+import Base
+
+public fn naming(_ value: any Any) -> String {
+    if let aged = value as? any Aged {
+        return "one of \(aged.age)"
+    }
+
+    if let named = value as? any Named {
+        return named.name()
+    }
+
+    return "nothing"
+}
+//--- app/edits/removed.sb
+module App
+
+import Casts
+import Pets
+
+@main
+fn main() {
+    print("\(naming(Dog(3))), \(naming(5))")
+}
+//=== a-program-with-a-type-a-dependency-tries-in-turn-is-compiled-whole
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A cast to an instance of a generic protocol tries each type that conforms
+// in turn, rather than asking the registry, and a dependency's unit has only
+// those it sees (#953): it is kept for a program with no other, and one that
+// has a type of its own is compiled whole, and finds it.
+cd published/stores-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd second
+sable build --timings | grep Built|whole
+$ target/dev/second
+//--- published/stores-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "stores", version: "1.0.0", dependencies: [] }
+//--- published/stores-1.0.0/src/lib.sb
+module Stores
+
+public protocol Store<Item> {
+    fn load() -> Item
+}
+
+public fn loaded(_ value: any Any) -> Int {
+    if let store = value as? any Store<Int> {
+        return store.load()
+    }
+
+    return -1
+}
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [.registry("stores", "1")] }
+//--- first/src/main.sb
+module App
+
+import Stores
+
+@main
+fn main() {
+    print(loaded("text"))
+}
+//--- second/package.sb
+import Sable.Build
+
+let manifest = Package { name: "second", version: "0.1.0", dependencies: [.registry("stores", "1")] }
+//--- second/src/main.sb
+module App
+
+import Stores
+
+struct Shelf: Store<Int> {
+    let held: Int
+
+    fn load() -> Int {
+        return held
+    }
+}
+
+@main
+fn main() {
+    print(loaded(Shelf(held: 9)))
+}
+//=== a-unit-that-tries-types-in-turn-is-compiled-again-for-another-units
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A cast to an instance of a generic protocol tries each type that conforms
+// in turn, and a unit of the program has every unit's (#953): it is compiled
+// again when one gets a type that conforms, or one changes its fields, and
+// not when a body changes.
+cd app
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/added.sb app/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/fields.sb app/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+copy app/edits/body.sb app/src/main.sb
+sable build --timings | grep Built|whole
+$ target/dev/app
+//--- stores/package.sb
+import Sable.Build
+
+let manifest = Package { name: "stores", version: "1.0.0", dependencies: [] }
+//--- stores/src/lib.sb
+module Stores
+
+public protocol Store<Item> {
+    fn load() -> Item
+}
+
+public fn loaded(_ value: any Any) -> Int {
+    if let store = value as? any Store<Int> {
+        return store.load()
+    }
+
+    return -1
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.path("stores", "../stores")] }
+//--- app/src/main.sb
+module App
+
+import Stores
+
+@main
+fn main() {
+    print(loaded("text"))
+}
+//--- app/edits/added.sb
+module App
+
+import Stores
+
+struct Shelf: Store<Int> {
+    let held: Int
+
+    fn load() -> Int {
+        return held
+    }
+}
+
+@main
+fn main() {
+    print(loaded(Shelf(held: 9)))
+}
+//--- app/edits/fields.sb
+module App
+
+import Stores
+
+struct Shelf: Store<Int> {
+    let label: String
+    let held: Int
+
+    fn load() -> Int {
+        return held
+    }
+}
+
+@main
+fn main() {
+    print(loaded(Shelf(label: "a", held: 9)))
+}
+//--- app/edits/body.sb
+module App
+
+import Stores
+
+struct Shelf: Store<Int> {
+    let label: String
+    let held: Int
+
+    fn load() -> Int {
+        return held + 1
+    }
+}
+
+@main
+fn main() {
+    print(loaded(Shelf(label: "a", held: 9)))
+}
+//=== a-release-build-is-verified-only-when-asked
+//@ steps
+//@ env: SABLE_HOME={case}/home SABLE_VERIFY_PASSES=
+//@ timeout: 1200
+//@ stderr: grep -o (pass: )?verify|\d unit\(s\) compiled
+// A dev build's SIL is verified, its own units' and the standard library's;
+// a release build's is not, unless SABLE_VERIFY_PASSES asks (#923). One
+// asked takes nothing an unverified build left, whose objects nothing
+// checked: it compiles its unit and the library's again, and keeps them for
+// the next one asked. Its program is the same.
+sable build --timings
+sable build --release --timings
+$ target/release/app
+$ {python} -I keep.py
+env SABLE_VERIFY_PASSES=once
+sable build --release --timings
+$ {python} -I compare.py
+sable build --release --timings
+env SABLE_VERIFY_PASSES=
+write src/main.sb "module App\n\n@main\nfn main() {\n    print(\"edited\")\n}\n"
+sable build --release --timings
+$ target/release/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/main.sb
+module App
+
+@main
+fn main() {
+    print("app")
+}
+//--- keep.py
+import glob
+import shutil
+
+shutil.copy((glob.glob("target/release/app") + glob.glob("target/release/app.exe"))[0], "unverified")
+//--- compare.py
+import glob
+
+verified = (glob.glob("target/release/app") + glob.glob("target/release/app.exe"))[0]
+print("the same" if open(verified, "rb").read() == open("unverified", "rb").read() else "another program")
+//=== a-generic-class-of-a-published-package-is-inherited-from
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// (#981) The library is read from its interface: 'Box<Int>' is as open
+// there as 'Box', and the library's own code, built with no subclass in
+// sight, calls what the subclasses override.
+cd published/boxes-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd app
+sable build --timings | grep Built|whole
+$ target/dev/app
+sable build --release --timings | grep Built|whole
+$ target/release/app
+cd shut
+sable check
+//--- published/boxes-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "boxes", version: "1.0.0", dependencies: [] }
+//--- published/boxes-1.0.0/src/lib.sb
+module Boxes
+
+public open class Box<T> {
+    public let value: T
+
+    public init(_ value: T) {
+        self.value = value
+    }
+
+    public open fn describe() -> String => "box"
+
+    public open var size: Int => 1
+
+    public fn twice() -> String => "\(describe()) \(describe()) \(size)"
+
+    deinit {
+        print("box gone")
+    }
+}
+
+public open abstract class Shape<T> {
+    public init() { }
+
+    public open abstract fn area(_ by: T) -> Int
+}
+
+public fn made() -> Box<Int> => Box(1)
+
+public fn known(_ box: Box<Int>) -> String => box.describe()
+
+public fn area(of shape: Shape<Int>) -> Int => shape.area(3)
+
+public class Shut<T> {
+    public init() { }
+}
+
+public final class Sealed<T> {
+    public init() { }
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.registry("boxes", "1")] }
+//--- app/src/main.sb
+module App
+
+import Boxes
+
+class Ints: Box<Int> {
+    override fn describe() -> String => "ints \(value)"
+
+    override var size: Int => 2
+}
+
+class Mine<T>: Box<T> {
+    let more: T
+
+    init(_ value: T, _ more: T) {
+        self.more = more
+        super.init(value)
+    }
+
+    override fn describe() -> String => "mine over " + super.describe()
+}
+
+final class Last<T>: Mine<T> {
+    override fn describe() -> String => "last over " + super.describe()
+}
+
+class Square: Shape<Int> {
+    override fn area(_ by: Int) -> Int => by * by
+}
+
+class Wide<T>: Shape<T> {
+    override fn area(_ by: T) -> Int => 100
+}
+
+@main
+fn main() {
+    print(made().twice())
+    print(Ints(2).twice())
+    print(Mine("a", "b").twice())
+    print(Last(2.5, 3.5).twice())
+    print("\(known(made())), \(known(Ints(7))), \(known(Last(7, 8)))")
+    print("\(area(of: Square())) \(area(of: Wide<Int>()))")
+    let boxes: Box<Int>[..] = [made(), Ints(3), Mine(4, 5), Last(5, 6)]
+    for box in boxes {
+        print("\(box.describe()): \(box is Ints) \(box is Mine<Int>) \(box is Last<Int>)")
+    }
+}
+//--- shut/package.sb
+import Sable.Build
+
+let manifest = Package { name: "shut", version: "0.1.0", dependencies: [.registry("boxes", "1")] }
+//--- shut/src/main.sb
+module App
+
+import Boxes
+
+class A: Shut<Int> { }
+
+class B<T>: Sealed<T> { }
+
+@main
+fn main() {
+    print(Shape<Int>() is Shape<Int>)
+}
+//=== a-warm-build-sees-an-extensions-members-as-the-files-import-it
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #992: main.sb, then the file of a conformance, starts and stops importing
+// the extension's module, and the module gains the members between.
+sable -q run
+copy edits/b1.sb src/b.sb
+sable -q run
+copy edits/main-with.sb src/main.sb
+sable -q run
+copy edits/p-with.sb src/p.sb
+sable -q run
+copy edits/b2.sb src/b.sb
+sable -q run
+copy edits/p-without.sb src/p.sb
+sable -q run
+copy edits/main-without.sb src/main.sb
+sable -q run
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/a.sb
+module App.A
+
+public struct Dot {
+    public init() { }
+
+    public fn at(_ n: F64) -> String => "A's at"
+}
+//--- src/b.sb
+module App.B
+
+import App.A
+
+extension Dot {
+    public fn other() -> Int => 1
+}
+//--- src/p.sb
+module App.P
+
+import App.A
+
+public protocol Named { fn title() -> String }
+
+extension Named { public fn title() -> String => "the default" }
+
+extension Dot: Named { }
+
+public fn show<T: Named>(_ n: T) -> String => n.title()
+//--- src/main.sb
+module App
+
+import App.A
+import App.P
+
+fn main() {
+    print("\(Dot().at(1)), \(show(Dot()))")
+}
+//--- edits/b1.sb
+module App.B
+
+import App.A
+
+extension Dot {
+    public fn at(_ n: Int) -> String => "B's at"
+
+    public fn other() -> Int => 1
+}
+//--- edits/b2.sb
+module App.B
+
+import App.A
+
+extension Dot {
+    public fn at(_ n: Int) -> String => "B's at"
+
+    public fn title() -> String => "B's title"
+}
+//--- edits/p-with.sb
+module App.P
+
+import App.A
+import App.B
+
+public protocol Named { fn title() -> String }
+
+extension Named { public fn title() -> String => "the default" }
+
+extension Dot: Named { }
+
+public fn show<T: Named>(_ n: T) -> String => n.title()
+//--- edits/p-without.sb
+module App.P
+
+import App.A
+
+public protocol Named { fn title() -> String }
+
+extension Named { public fn title() -> String => "the default" }
+
+extension Dot: Named { }
+
+public fn show<T: Named>(_ n: T) -> String => n.title()
+//--- edits/main-with.sb
+module App
+
+import App.A
+import App.B
+import App.P
+
+fn main() {
+    print("\(Dot().at(1)), \(show(Dot()))")
+}
+//--- edits/main-without.sb
+module App
+
+import App.A
+import App.P
+
+fn main() {
+    print("\(Dot().at(1)), \(show(Dot()))")
 }

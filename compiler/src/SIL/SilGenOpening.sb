@@ -113,7 +113,9 @@ extension SilGen {
     /// with its generic entries, which the registry finds; its boxer, for a
     /// result erased to an existential, and its describer with it
     /// (describesBoxedOpened);
-    /// its describer, for a callee that writes a value out.
+    /// its describer, for a callee that writes a value out. In a unit, of
+    /// each type it sees: others do the same for the rest
+    /// (SilGenUnitAsks.sb).
     fn openedProtocol(_ given: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool, _ at: SyntaxNode) {
         let protocolType = given.originalDefinition
         if !openedProtocols.insert(OpenedProtocolKey(protocolType, boxes, describes)) {
@@ -121,20 +123,21 @@ extension SilGen {
         }
 
         for conformer in conformingTypes(protocolType) {
-            guard let value = lower(conformer), !SilType.mentionsOpaque(value) else {
-                continue
-            }
+            open(conformer, protocolType, boxes, describes, at)
+        }
+    }
 
-            if !genericTable(conformer, protocolType, at, describe: describes) {
-                continue
-            }
+    /// What 'openedProtocol' makes for one type that conforms.
+    fn open(_ conformer: NamedTypeSymbol, _ protocolType: NamedTypeSymbol, _ boxes: Bool, _ describes: Bool, _ at: SyntaxNode) {
+        guard let value = lower(conformer), !SilType.mentionsOpaque(value), genericTable(conformer, protocolType, at, describe: describes) else {
+            return
+        }
 
-            if boxes {
-                describesBoxedOpened(conformer, value, at)
-                boxer(metadataType(conformer, value))
-            } else if describes {
-                describer(conformer, metadataType(conformer, value), at)
-            }
+        if boxes {
+            describesBoxedOpened(conformer, value, at)
+            boxer(metadataType(conformer, value))
+        } else if describes {
+            describer(conformer, metadataType(conformer, value), at)
         }
     }
 
@@ -262,6 +265,17 @@ extension SilGen {
             return
         }
 
+        // No box holds a union, but what it holds (#983).
+        if TypeMetadata.isStructuralUnion(described), let enumType = described as? EnumType {
+            for each in enumType.cases {
+                if let payload = each.payload {
+                    boxer(payload)
+                }
+            }
+
+            return
+        }
+
         let value = FlagsType.stored(described)
         let root = existentialBoxRoot()
         let box = existentialBox(value)
@@ -358,8 +372,8 @@ extension SilGen {
     /// (existentialCast), and registered with the runtime as a describer
     /// is.
     fn caster(_ target: TypeSymbol, _ at: SyntaxNode) {
-        guard let existential = target as? ExistentialTypeSymbol, !existential.constraint.equals(core.error), let layout = lower(target) as? StructType,
-            !SilType.mentionsOpaque(layout), layoutProtocols[layout.name] != none, silModule.casters[layout.description] == none,
+        guard target is ExistentialTypeSymbol, let layout = lower(target), target.equals(core.anyError) || isExistentialLayout(layout),
+            !SilType.mentionsOpaque(layout), silModule.casters[layout.description] == none,
             let cast = existentialCast(target, at), let optional = cast.type.result as? EnumType else {
             return
         }
@@ -382,6 +396,17 @@ extension SilGen {
         _ = noneBlock.append(ReturnInst(noneBlock.append(IntegerLiteralInst(.bool, 0))))
         _ = silModule.add(function)
         silModule.casters[layout.description] = (type: layout, function: function.name)
+    }
+
+    /// Code compiled once casts an 'any Error' ('held'), or an existential
+    /// that may hold one, to a type only its metadata tells: where that is
+    /// an existential, it shares the error's object, as of a cast written
+    /// to it (#948).
+    fn castsOpaquely(_ held: SilType) {
+        castingOpaquely = true
+        if held is ClassType || silModule.holdsErrors {
+            opensErrors()
+        }
     }
 
     /// A value of a type known only at run time is boxed as an existential:
@@ -426,8 +451,10 @@ extension SilGen {
     /// values, to one of existentials (#297 stage 6): compiled once, given
     /// where the optional is (which it takes) or the array, the type's
     /// metadata and the existential's tables; each value is boxed by the
-    /// type's boxer.
-    fn manyEraser(_ erased: SilType, _ layout: StructType, _ tables: Int) -> (name: String, type: FunctionType) {
+    /// type's boxer. Where the type may be a union, each box is asked for
+    /// its metadata and, by the registry, the tables of the protocols
+    /// 'asked', as it holds what the union held (#983).
+    fn manyEraser(_ erased: SilType, _ layout: StructType, _ tables: Int, _ asked: NamedTypeSymbol[>..]?) -> (name: String, type: FunctionType) {
         let opaque = OpaqueType("E")
         let optional = erased as? EnumType
         var source: SilType = ArrayType(opaque)
@@ -437,7 +464,7 @@ extension SilGen {
             family = "optional"
         }
 
-        let name = "$erase$\(family)$\(SilGen.sanitise(layout.description))"
+        let name = "$erase$\(family)$\(SilGen.sanitise(layout.description))\(asked == none ? "" : "$held")"
         var parameterTypes: SilType[>..] = [source, .metadata]
         for _ in 0..<tables {
             parameterTypes.append(.witnessTable)
@@ -468,6 +495,13 @@ extension SilGen {
             let box = block.append(BuiltinInst("opaque_box", existentialBoxRoot(), [into, metadata]))
             var fields: SilValue[>..] = [box, metadata]
             fields.append(contentsOf: given)
+            if let protocols = asked {
+                fields = [box, block.append(BuiltinInst("box_metadata", .metadata, [box]))]
+                for protocolType in protocols {
+                    fields.append(block.append(BuiltinInst("witness_table_required:\(SilGen.qualifiedName(protocolType.originalDefinition))", .witnessTable, [fields[1]])))
+                }
+            }
+
             return block.append(StructInst(layout, fields))
         }
 
@@ -544,8 +578,10 @@ extension FunctionLowering {
             return missing(erasure, "'\(erasure.type.toDisplayString())' made from a type known only at run time")
         }
 
-        let tables = erasedTables(elementType, protocols, metadata)
-        let eraser = generator.manyEraser(erased, layout, tables.count)
+        let asked = mayBeUnion(elementType)
+        let tables = asked ? [] : erasedTables(elementType, protocols, metadata)
+        generator.erasingAny = generator.erasingAny || protocols.isEmpty
+        let eraser = generator.manyEraser(erased, layout, tables.count, asked ? protocols : none)
         var passed = value
         if value.type != eraser.type.parameters[0] {
             passed = emit(BuiltinInst(value.type is AddressType ? "opaque_cast" : "opaque_borrow_as", eraser.type.parameters[0], [value]))
@@ -786,6 +822,12 @@ extension FunctionLowering {
             tables.append(GenericTableKey(type, requirement.protocolType))
         }
 
+        for each in opened {
+            if !tables.contains(where: { $0.parameter === each.type }) {
+                generator.opensAny(describes: generator.describesValues(call.function))
+            }
+        }
+
         openingCall = call
         let result = self.call(call)
         openingCall = none
@@ -827,9 +869,8 @@ extension FunctionLowering {
         }
 
         let box = emit(BuiltinInst("opaque_box", generator.existentialBoxRoot(), [buffer, metadata]))
-        let tables = erasedTables(opened, protocols, metadata)
-        var fields: SilValue[>..] = [box, metadata]
-        fields.append(contentsOf: tables)
+        var fields: SilValue[>..] = [box]
+        fields.append(contentsOf: boxedAs(box, opened, metadata, protocols, { self.erasedTables(opened, protocols, metadata) }))
         return emit(StructInst(layout, fields))
     }
 
@@ -1520,7 +1561,8 @@ extension FunctionLowering {
         // half the program conforms to. Where none conforms, no value
         // reaches the call (a library's code the program does not use): the
         // trap alone.
-        let conformers = generator.conformingTypes(owner.originalDefinition)
+        generator.noteTriesEach(owner.originalDefinition)
+        let conformers = generator.conformingTypes(owner.originalDefinition, tryingEach: true)
         if conformers.count > FunctionLowering.dispatchedConformers {
             return (value: none, refused: "\(conformers.count) types conform to '\(owner.name)', more than the \(FunctionLowering.dispatchedConformers) a call is chosen among")
         }

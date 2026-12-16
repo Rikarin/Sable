@@ -194,10 +194,29 @@ extension FunctionLowering {
             return none
         }
 
+        if !chainedLent.isEmpty, let access = expression as? BoundLocalAccess, let lent = chainedLent[access.local] {
+            return lent
+        }
+
+        // What a narrowed one holds that is move-only, lent out of it (#962).
+        if let lent = narrowedLent(expression) {
+            return lent
+        }
+
         // A move-only variable is borrowed where it is: a copy, destroyed
         // after, would run its deinit.
         if let place = moveOnlyPlace(expression) {
             return hold(emit(LoadBorrowInst(place)))
+        }
+
+        // So is the caller's, lent to be changed: an 'inout' parameter (#971).
+        if let place = lentPlace(expression) {
+            return hold(emit(LoadBorrowInst(place)))
+        }
+
+        // And what 'x!' gives, which stays in 'x' (#972).
+        if let held = unwrappedLent(expression) {
+            return held
         }
 
         // So is an element of an array of them, 'handles[0].id' (#345):
@@ -205,7 +224,7 @@ extension FunctionLowering {
         if let index = expression as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, let elementType = lowerType(expression.type), SilGen.isMoveOnly(elementType), sub(index.receiver.type) is ArrayTypeSymbol, !isInlineArray(index.receiver) {
             let elements = index.receiver
             let elementIndex = index.indices[0]
-            if let arrayPlace = moveOnlyPlace(elements) {
+            if let arrayPlace = moveOnlyPlace(elements) as SilValue? ?? lentPlace(elements) {
                 if let at = self.expression(elementIndex) {
                     return hold(emit(LoadBorrowInst(emit(BuiltinInst("array_element_addr", .address(elementType), [arrayPlace, at])))))
                 }
@@ -213,13 +232,17 @@ extension FunctionLowering {
                 return none
             }
 
-            if elements is BoundParameterAccess, isBorrowable(elements), let lentArray = borrow(elements) {
-                if let at = self.expression(elementIndex) {
-                    return emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, at]))
-                }
-
+            // Or out of an array reached another way: a tuple's, a captured one (#989).
+            guard let lentArray = borrow(elements), let at = self.expression(elementIndex) else {
                 return none
             }
+
+            let element = emit(BuiltinInst("array_get_borrowed", elementType, [lentArray, at]))
+            if !isParameter(lentArray) {
+                lentFrom[element] = lentArray
+            }
+
+            return element
         }
 
         // So is a move-only field of something in memory: a method that
@@ -241,17 +264,50 @@ extension FunctionLowering {
             return hold(inObject)
         }
 
+        // So is an element of a tuple that holds a move-only one: where the
+        // tuple is in memory, or out of the tuple, lent (#989).
+        if let element = expression as? BoundTupleElementAccess, sub(element.receiver.type) is TupleTypeSymbol, isMoveOnly(expression) {
+            if let inPlace = place(expression) {
+                return hold(emit(LoadBorrowInst(inPlace)))
+            }
+
+            guard let holder = borrow(element.receiver), holder.type is TupleType else {
+                return none
+            }
+
+            let part = emit(TupleExtractInst(holder, element.index))
+            lentFrom[part] = holder
+            return part
+        }
+
         // So is one a closure captures, in its box. The box is held by the
         // variable's slot, or by the closure's context, for longer than this.
         if let captured = capturedMoveOnly(expression) {
             var boxes: SilValue[>..] = []
-            guard let boxedAddress = localAddress(captured.local, captured.syntax, &boxes) else {
+            guard let boxedAddress = address(captured, &boxes) else {
                 return none
             }
 
             let borrowedInBox = emit(LoadBorrowInst(boxedAddress))
             endAll(boxes)
             return hold(borrowedInBox)
+        }
+
+        // And one of a struct lent another way: what 'x!', a test or a '?.'
+        // finds in an optional, an array's element, a call's result, a
+        // captured variable (#972, #989).
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct, isMoveOnly(expression),
+            narrowedUnion(receiver) != none || !isBorrowable(receiver) {
+            guard let holder = borrow(receiver), let structType = holder.type as? StructType, structType.fieldIndex(access.field.name) >= 0 else {
+                return none
+            }
+
+            let field = emit(StructExtractInst(holder, structType.fieldIndex(access.field.name)))
+            if !isParameter(holder) {
+                lentFrom[field] = holder
+            }
+
+            return field
         }
 
         // A property of a type parameter of unspecialised code: its getter's result.
@@ -272,6 +328,18 @@ extension FunctionLowering {
         }
 
         if narrowed {
+            // One narrowed to several members is of another layout, so the
+            // binding has none to lend, and to make one would be to move it.
+            if let several = narrowedUnion(expression), several.cases.count > 1, isMoveOnly(expression) {
+                generator.report(
+                    .ERR_CopyOfNoncopyable,
+                    expression.syntax.span,
+                    "a '\(several.whole.type.toDisplayString())' narrowed to '\(expression.type.toDisplayString())' is @noncopy, so it cannot be lent as that; "
+                    + "move it into a variable of its own first: 'let narrowed = move \(textOf(expression.syntax))'"
+                )
+                return none
+            }
+
             if let payload = self.expression(expression) {
                 return hold(payload)
             }
@@ -465,6 +533,11 @@ extension FunctionLowering {
 
     /// The slot of a move-only local or parameter, or none.
     fn moveOnlyPlace(_ expression: BoundExpression) -> AllocStackInst? {
+        // A narrowed one's slot holds the declared type, not its own.
+        if narrowedUnion(expression) != none {
+            return none
+        }
+
         if let local = expression as? BoundLocalAccess {
             if let slot = slots[local.local], !boxed.contains(local.local), SilGen.isMoveOnly(slot.elementType) {
                 return slot
@@ -488,9 +561,38 @@ extension FunctionLowering {
         return none
     }
 
+    /// Where the caller keeps a move-only value the function is lent to
+    /// change: an 'inout' parameter's address, or 'self''s; or none.
+    fn lentPlace(_ expression: BoundExpression) -> SilValue? {
+        if let conversion = expression as? BoundConversion, conversion.conversionKind == .Identity {
+            return lentPlace(conversion.operand)
+        }
+
+        var place: SilValue? = none
+        if let access = expression as? BoundParameterAccess, !access.isNarrowed, FunctionLowering.isByAddress(access.parameter) {
+            place = parameters[access.parameter]
+        } else if expression is BoundSelfAccess {
+            place = selfAddress
+        }
+
+        guard let at = place, let address = at.type as? AddressType, SilGen.isMoveOnly(address.pointee) else {
+            return none
+        }
+
+        return at
+    }
+
     /// A move-only local kept in a box, because a closure captures it — here
-    /// or in the closure — or none.
-    fn capturedMoveOnly(_ expression: BoundExpression) -> BoundLocalAccess? {
+    /// or in the closure — or an 'inout' parameter, in the closure; or none.
+    fn capturedMoveOnly(_ expression: BoundExpression) -> BoundExpression? {
+        if let parameter = expression as? BoundParameterAccess {
+            if let closureInfo = closure, let capture = closureInfo.captures[.Of(parameter.parameter)], capture.boxed, isMoveOnly(parameter) {
+                return parameter
+            }
+
+            return none
+        }
+
         if let local = expression as? BoundLocalAccess {
             if let boxedType = lowerType(local.type), SilGen.isMoveOnly(boxedType) {
                 if boxed.contains(local.local) {
@@ -600,6 +702,22 @@ extension FunctionLowering {
         destroy(value)
         branch(target)
         current = saved
+        return block
+    }
+
+    /// A block that ends the borrow of a value and goes on to another, as
+    /// 'destroying' does one that is owned: elsewhere the borrow goes on.
+    fn ending(_ value: SilValue, _ target: SilBlock) -> SilBlock {
+        let saved = current
+        let held = temporaries
+        let lenders = lentFrom
+        let block = function.addBlock()
+        current = block
+        end(value)
+        branch(target)
+        current = saved
+        temporaries = held
+        lentFrom = lenders
         return block
     }
 
@@ -787,6 +905,18 @@ extension FunctionLowering {
     fn convert(_ error: SilValue, _ to: SilType, _ at: SyntaxNode) -> SilValue? {
         if error.type == to {
             return error
+        }
+
+        // 'any Error' may be copied as any existential may (makeExistential).
+        if to == generator.anyErrorType() && SilGen.isMoveOnly(error.type) {
+            let name = generator.types.firstType(loweredTo: error.type)?.toDisplayString() ?? error.type.description
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                at.span,
+                "a value of @noncopy type '\(name)' cannot be 'any Error': copies of one share what it holds, and a cast copies it out; "
+                + "make the error a copyable type, with what is @noncopy in a class it holds"
+            )
+            return none
         }
 
         if current == none {

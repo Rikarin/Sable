@@ -269,6 +269,7 @@ extension SilInterpreter {
         }
 
         let made = EnumType(name)
+        ownedTypes.own(made)
         made.isUnion = true
         made.displayName = displayNames.joined(separator: " | ")
         for c in cases {
@@ -351,6 +352,7 @@ extension SilInterpreter {
 
         if let structType = generic as? StructType {
             let made = StructType(name)
+            ownedTypes.own(made)
             made.displayName = display
             made.typeArguments = arguments
             concreteGenerics[name] = made
@@ -366,6 +368,7 @@ extension SilInterpreter {
 
         if let enumType = generic as? EnumType {
             let made = EnumType(name)
+            ownedTypes.own(made)
             made.displayName = display
             made.typeArguments = arguments
             made.isUnion = enumType.isUnion
@@ -392,6 +395,7 @@ extension SilInterpreter {
         // class's, and so is its deinit.
         if let classType = generic as? ClassType, classType.isGenericInstance {
             let made = ClassType(name)
+            ownedTypes.own(made)
             made.displayName = display
             made.typeArguments = arguments
             if let written = display {
@@ -430,6 +434,7 @@ extension SilInterpreter {
         }
 
         let made = EnumType(name)
+        ownedTypes.own(made)
         made.cases.append((name: "Some", payload: payload == .unit ? none : payload))
         made.cases.append((name: "None", payload: none))
         concreteOptionals[name] = made
@@ -809,6 +814,17 @@ extension SilInterpreter {
             return true
         }
 
+        // Every object is an 'AnyObject', whose values are Objects (#938).
+        if target.type == .object && type.type is ClassType {
+            return true
+        }
+
+        // An error's object is an 'any Error', as is a value of any type
+        // that conforms (#945).
+        if let errorClass = target.type as? ClassType, errorClass.name == "any$Error", conformsTo(type.type, "Sable.Core.Error") {
+            return true
+        }
+
         if target.described.kind == .Existential, let protocols = SilInterpreter.existentialProtocolNames(target.described.name) {
             for p in protocols {
                 if !conformsTo(type.type, p) {
@@ -817,6 +833,13 @@ extension SilInterpreter {
             }
 
             return true
+        }
+
+        // A value of one of a union's types is one of the union (#983).
+        if TypeMetadata.isStructuralUnion(target.type), let enumType = target.type as? EnumType {
+            return enumType.cases.contains(where: { c in
+                c.payload.map({ self.isSubtype(type, self.metadataOf($0)) }) ?? false
+            })
         }
 
         var at: ClassType? = none
@@ -834,6 +857,182 @@ extension SilInterpreter {
         }
 
         return false
+    }
+
+    /// 'any Error''s own class, or the one an error of a type is held in.
+    static fn isErrorObject(_ type: SilType) -> Bool {
+        var at = type as? ClassType
+        while let level = at {
+            if level.name == "any$Error" {
+                return true
+            }
+
+            at = level.superclass
+        }
+
+        return false
+    }
+
+    /// A value and its type, or of a union, at any depth, what it holds.
+    fn heldInUnion(_ value: AnyValue, _ type: MetadataModel) -> (value: AnyValue, type: MetadataModel) {
+        var given = value
+        var known = type
+        while TypeMetadata.isStructuralUnion(known.type), let held = given as? EnumValue {
+            known = metadataOf((known.type as! EnumType).cases[held.caseIndex].payload!)
+            given = held.payload
+        }
+
+        return (value: given, type: known)
+    }
+
+    /// A box's value as a type, copied to 'place', as the runtime's
+    /// 'sable_existential_cast' copies it, where it is one. A box that held
+    /// an 'any Error' is given as the error's object, a box itself (#948).
+    fn castOpened(_ box: HeapObject, _ to: MetadataModel, _ place: StorageReference, _ depth: Int) throws(SilTrap) -> Bool {
+        if let known = silModule.casters[to.type.description], let caster = silModule.find(known.function) {
+            let arguments: AnyValue[>..] = [box, place]
+            return (try call(caster, arguments, depth + 1)) as! Bool
+        }
+
+        // To 'any Error': the box itself, where it is one, or what it holds.
+        if let errorClass = to.type as? ClassType, errorClass.name == "any$Error" {
+            guard let error = try errorHeld(box, depth) else {
+                return false
+            }
+
+            try place.set(error)
+            return true
+        }
+
+        let held = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
+        let value = box.fields[0]
+        let dynamicType = try SilInterpreter.heldType(box)
+
+        // To a structural union: one of its cases' types, put in it,
+        // each asked for as a cast to it asks.
+        if TypeMetadata.isStructuralUnion(to.type) {
+            let unionType = to.type as! EnumType
+            for i in 0..<unionType.cases.count {
+                let member = Slot()
+                if try castOpened(box, metadataOf(unionType.cases[i].payload!), member, depth) {
+                    try place.set(EnumValue(i, try member.get()))
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        var result = false
+        if to.type is StructType && to.described.kind == .Existential {
+            var tables: AnyValue[>..] = []
+            var all = true
+            for protocolName in SilInterpreter.existentialProtocolNames(to.described.name) ?? ["?"] {
+                let table = try witnessTableOf(dynamicType, protocolName)
+                if table == none {
+                    all = false
+                }
+
+                tables.append(SilInterpreter.boxed(table))
+            }
+
+            if all {
+                try retain(box.type, box)
+                var parts: AnyValue[>..] = [box, metadataOf(dynamicType)]
+                for table in tables {
+                    parts.append(table)
+                }
+
+                try place.set(parts)
+                result = true
+            }
+        } else if isSubtype(metadataOf(dynamicType), to) {
+            try retain(held, value)
+            try place.set(value)
+            result = true
+        } else if to.described.kind == .Optional, let optional = to.type as? EnumType {
+            // To an optional, 'as! T' with T an Int?, of a box holding
+            // no Int? but an Int: that Int, as some (#509).
+            let someIndex = optional.caseIndex("Some")
+            let wrapped = Slot()
+            if someIndex >= 0, let payload = optional.cases[someIndex].payload, try castOpened(box, metadataOf(payload), wrapped, depth) {
+                try place.set(EnumValue(someIndex, try wrapped.get()))
+                result = true
+            }
+        }
+
+        return result
+    }
+
+    /// The object a value is as an 'any Error', or none where its type does
+    /// not conform to Error: what the runtime's 'error_made' makes (#945).
+    fn errorMade(_ value: AnyValue, _ held: SilType, _ depth: Int) throws(SilTrap) -> HeapObject? {
+        var type = held
+        if SilType.isObjectReference(held), let object = value as? HeapObject {
+            type = (try SilInterpreter.alive(object)).type
+        }
+
+        if SilInterpreter.isErrorObject(type), let error = value as? HeapObject {
+            try retain(type, error)
+            return error
+        }
+
+        if TypeMetadata.isStructuralUnion(type), let held = value as? EnumValue {
+            return try errorMade(held.payload, (type as! EnumType).cases[held.caseIndex].payload!, depth)
+        }
+
+        guard conformsTo(type, "Sable.Core.Error") else {
+            return none
+        }
+
+        var at: SilType? = type
+        while let level = at {
+            if let known = silModule.errorErasers[level.description], let erase = silModule.find(known.function) {
+                let arguments: AnyValue[>..] = [value, metadataOf(level)]
+                return (try call(erase, arguments, depth + 1)) as? HeapObject
+            }
+
+            at = (level as? ClassType)?.superclass
+        }
+
+        // One made at run time, which no eraser was made for.
+        if let known = silModule.errorErasers[OpaqueType("E").description], let erase = silModule.find(known.function) {
+            let arguments: AnyValue[>..] = [value, metadataOf(type)]
+            return (try call(erase, arguments, depth + 1)) as? HeapObject
+        }
+
+        throw SilTrap("an error of '\(type.description)' with no way to box it as 'any Error'")
+    }
+
+    /// A box, or the object of the 'any Error' it holds, which is one
+    /// itself (#948).
+    static fn boxOpened(_ box: HeapObject) throws(SilTrap) -> HeapObject {
+        if box.type.typeArguments.count == 1, SilInterpreter.isErrorObject(box.type.typeArguments[0]), let error = box.fields[0] as? HeapObject {
+            return try SilInterpreter.alive(error)
+        }
+
+        return box
+    }
+
+    /// The type of what a box holds: an object's own class.
+    static fn heldType(_ box: HeapObject) throws(SilTrap) -> SilType {
+        let held = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
+        if SilType.isObjectReference(held), let object = box.fields[0] as? HeapObject {
+            return (try SilInterpreter.alive(object)).type
+        }
+
+        return held
+    }
+
+    /// What a box holds as an 'any Error', or none: the box itself, where
+    /// it is an error's.
+    fn errorHeld(_ box: HeapObject, _ depth: Int) throws(SilTrap) -> HeapObject? {
+        if SilInterpreter.isErrorObject(box.type) {
+            try retain(box.type, box)
+            return box
+        }
+
+        return try errorMade(box.fields[0], box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type, depth)
     }
 
     fn conformsTo(_ type: SilType, _ protocolName: String) -> Bool {
@@ -899,6 +1098,8 @@ extension SilInterpreter {
     /// box: its type's boxer's, or one made here for an instance of a
     /// generic type made at run time; an existential's own box, as it is.
     fn boxedOpaque(_ value: AnyValue, _ type: MetadataModel, _ depth: Int) throws(SilTrap) -> AnyValue {
+        // Of a union, the value it holds (#983).
+        let (value, type) = heldInUnion(value, type)
         if type.described.kind == .Existential, let existential = value as? AnyValue[>..] {
             return existential[0]
         }
@@ -911,6 +1112,7 @@ extension SilInterpreter {
                 boxType = known
             } else {
                 boxType = ClassType("any$box$of$\(SilGen.sanitise(type.type.description))")
+                ownedTypes.own(boxType)
                 boxType.superclass = silModule.findType("any$box") as? ClassType
                 boxType.typeArguments = [type.type]
                 boxType.fields.append((name: "value", type: type.type))
@@ -1063,12 +1265,21 @@ extension SilInterpreter {
                     return Answer(metadataOf(box.type))
                 }
 
-                if heldType is ClassType, let inner = box.fields[0] as? HeapObject {
+                // An 'any Error' is held as one: its object is a box itself (#948).
+                if SilType.isObjectReference(heldType), !SilInterpreter.isErrorObject(heldType), let inner = box.fields[0] as? HeapObject {
                     return Answer(metadataOf((try SilInterpreter.alive(inner)).type))
                 }
 
                 return Answer(metadataOf(heldType))
             }
+
+            // Looked for in an 'any Error' the box holds too (#948).
+            case "box_dynamic_type" => {
+                let box = try SilInterpreter.boxOpened(try SilInterpreter.alive(operands[0]! as! HeapObject))
+                return Answer(metadataOf(try SilInterpreter.heldType(box)))
+            }
+
+            case "box_held" => return Answer((try SilInterpreter.boxOpened(try SilInterpreter.alive(operands[0]! as! HeapObject))).fields[0])
 
             case "witness_table_exists" => return Answer(operands[0] is SilWitnessTable)
 
@@ -1156,6 +1367,15 @@ extension SilInterpreter {
                 return Answer(result)
             }
 
+            case "box_error" => {
+                let optional = builtin.type as! EnumType
+                if let error = try errorHeld(try SilInterpreter.alive(operands[0]! as! HeapObject), depth) {
+                    return Answer(EnumValue(optional.caseIndex("Some"), error))
+                }
+
+                return Answer(EnumValue(optional.caseIndex("None"), none))
+            }
+
             // A call that opens a Type: a result's buffer, the result boxed
             // by its type's boxer (taken, the buffer let go), and the buffer
             // let go.
@@ -1199,99 +1419,39 @@ extension SilInterpreter {
             }
 
             case "existential_cast" => {
-                let box = try SilInterpreter.alive(operands[0]! as! HeapObject)
-                let to = operands[1]! as! MetadataModel
-                let place = operands[2]! as! StorageReference
-                if let known = silModule.casters[to.type.description], let caster = silModule.find(known.function) {
-                    let arguments: AnyValue[>..] = [box, place]
-                    return Answer(try call(caster, arguments, depth + 1))
-                }
-
-                // To 'any Error', which is the box itself.
-                if to.type is ClassType && isSubtype(metadataOf(box.type), to) {
-                    try retain(box.type, box)
-                    try place.set(box)
-                    return Answer(true)
-                }
-
-                let held = box.type.typeArguments.count == 1 ? box.type.typeArguments[0] : box.type.fields[0].type
-                let value = box.fields[0]
-                var dynamicType = held
-                if held is ClassType, let it = value as? HeapObject {
-                    dynamicType = (try SilInterpreter.alive(it)).type
-                }
-
-                // To a structural union: one of its cases' types, put in it.
-                if TypeMetadata.isStructuralUnion(to.type) {
-                    let unionType = to.type as! EnumType
-                    var index = -1
-                    for i in 0..<unionType.cases.count {
-                        if isSubtype(metadataOf(dynamicType), metadataOf(unionType.cases[i].payload!)) {
-                            index = i
-                            break
-                        }
-                    }
-
-                    if index >= 0 {
-                        try retain(held, value)
-                        try place.set(EnumValue(index, value))
-                    }
-
-                    return Answer(index >= 0)
-                }
-
-                var result = false
-                if to.type is StructType && to.described.kind == .Existential {
-                    var tables: AnyValue[>..] = []
-                    var all = true
-                    for protocolName in SilInterpreter.existentialProtocolNames(to.described.name) ?? ["?"] {
-                        let table = try witnessTableOf(dynamicType, protocolName)
-                        if table == none {
-                            all = false
-                        }
-
-                        tables.append(SilInterpreter.boxed(table))
-                    }
-
-                    if all {
-                        try retain(box.type, box)
-                        var parts: AnyValue[>..] = [box, metadataOf(dynamicType)]
-                        for table in tables {
-                            parts.append(table)
-                        }
-
-                        try place.set(parts)
-                        result = true
-                    }
-                } else if isSubtype(metadataOf(dynamicType), to) {
-                    try retain(held, value)
-                    try place.set(value)
-                    result = true
-                } else if to.described.kind == .Optional, let optional = to.type as? EnumType {
-                    // To an optional, 'as! T' with T an Int?, of a box holding
-                    // no Int? but an Int: that Int, as some (#509).
-                    let someIndex = optional.caseIndex("Some")
-                    if someIndex >= 0, let payload = optional.cases[someIndex].payload, isSubtype(metadataOf(dynamicType), metadataOf(payload)) {
-                        try retain(held, value)
-                        try place.set(EnumValue(someIndex, value))
-                        result = true
-                    }
-                }
-
-                return Answer(result)
+                let box = try SilInterpreter.boxOpened(try SilInterpreter.alive(operands[0]! as! HeapObject))
+                return Answer(try castOpened(box, operands[1]! as! MetadataModel, operands[2]! as! StorageReference, depth))
             }
 
             case "opaque_free" => return Answer(none)
 
-            case "opaque_type" => {
-                let type = operands[1]! as! MetadataModel
-                if type.type is ClassType, let held = operands[0] as? HeapObject {
-                    return Answer(metadataOf((try SilInterpreter.alive(held)).type))
+            case "opaque_held" => {
+                let (given, type) = heldInUnion(operands[0], operands[1]! as! MetadataModel)
+                if SilInterpreter.isErrorObject(type.type), let error = given as? HeapObject {
+                    return Answer((try SilInterpreter.alive(error)).fields[0])
                 }
 
-                if type.described.kind == .Existential, let existential = operands[0] as? AnyValue[>..], existential.count >= 2,
-                    let holds = existential[1] as? MetadataModel {
-                    return Answer(holds)
+                if type.described.kind == .Existential, let existential = given as? AnyValue[>..], existential.count >= 2, let box = existential[0] as? HeapObject {
+                    return Answer((try SilInterpreter.boxOpened(try SilInterpreter.alive(box))).fields[0])
+                }
+
+                return Answer(given)
+            }
+
+            case "opaque_type", "opaque_held_type" => {
+                var given = operands[0]
+                var type = operands[1]! as! MetadataModel
+                if name == "opaque_held_type" {
+                    (given, type) = heldInUnion(given, type)
+                }
+
+                if SilType.isObjectReference(type.type), let held = given as? HeapObject {
+                    let object = try SilInterpreter.alive(held)
+                    return Answer(metadataOf(SilInterpreter.isErrorObject(type.type) ? try SilInterpreter.heldType(object) : object.type))
+                }
+
+                if type.described.kind == .Existential, let existential = given as? AnyValue[>..], existential.count >= 2, let box = existential[0] as? HeapObject {
+                    return Answer(metadataOf(try SilInterpreter.heldType(try SilInterpreter.boxOpened(try SilInterpreter.alive(box)))))
                 }
 
                 return Answer(type)

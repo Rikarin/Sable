@@ -1,0 +1,391 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-union-is-cast-to-a-type-it-holds
+// 'as?', 'as!' and 'is' ask a union of the value it holds (#968), whatever
+// kind of type that is: a class, a subclass of it, a struct, an instance of a
+// generic type, an enum, an array, a dictionary or a tuple.
+module Test
+
+class Base {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+    var name: String => "base \(id)"
+    deinit { print("base \(id) goes") }
+}
+final class Derived: Base {
+    let tag: String = "tag" + "ged"
+    override var name: String => "derived \(id)"
+}
+struct Point { let x: Int
+    let label: String }
+struct Box<T> { let value: T }
+final class Cell<T> { let value: T
+    init(_ value: T) { self.value = value } }
+enum Level { Low, High }
+
+alias Any1 = Base | Point | Box<Int> | Box<String> | Cell<String>
+alias Any2 = Int | String | Level | F64[] | [String: Int] | (Int, String)
+
+fn of(_ u: Any1) -> String {
+    let base = (u as? Base)?.name ?? "-"
+    let derived = (u as? Derived)?.tag ?? "-"
+    let point = (u as? Point)?.label ?? "-"
+    let number = (u as? Box<Int>)?.value ?? -1
+    let text = (u as? Box<String>)?.value ?? "-"
+    let cell = (u as? Cell<String>)?.value ?? "-"
+    return "\(base) \(derived) \(point) \(number) \(text) \(cell) | \(u is Base) \(u is Derived) \(u is Point) \(u is Box<Int>) \(u is Box<String>) \(u is Cell<String>)"
+}
+
+fn of2(_ u: Any2) -> String {
+    let number = u as? Int ?? -1
+    let text = u as? String ?? "-"
+    let level = u as? Level
+    let array = (u as? F64[])?.count ?? -1
+    let table = (u as? [String: Int])?["a"] ?? -1
+    var pair = "-"
+    if let (n, s) = u as? (Int, String) { pair = "\(n)\(s)" }
+    return "\(number) \(text) \(level == .High) \(array) \(table) \(pair) | \(u is Int) \(u is String) \(u is Level) \(u is F64[]) \(u is [String: Int]) \(u is (Int, String))"
+}
+
+fn forced(_ u: Any1) -> String => u is Base ? (u as! Base).name : (u as! Point).label
+
+@main
+fn main() {
+    print(of(Base(1)))
+    print(of(Derived(2) as Base))
+    print(of(Point(x: 3, label: "p" + "3")))
+    print(of(Box<Int>(value: 4)))
+    print(of(Box<String>(value: "b" + "5")))
+    print(of(Cell<String>("c" + "6")))
+    print(of2(7))
+    print(of2("s" + "8"))
+    print(of2(Level.High))
+    print(of2([1.5, 2.5]))
+    print(of2(["a": 9]))
+    print(of2((10, "t" + "10")))
+    print(forced(Derived(11) as Base))
+    print(forced(Point(x: 12, label: "p" + "12")))
+}
+//=== a-union-is-cast-to-what-its-cases-conform-to
+// An existential, 'AnyObject' or an 'any Error' is had of each case that may
+// be one: 'u is Named' was false of a case that conforms, and 'as? AnyObject'
+// none of an object.
+module Test
+
+protocol Named { var name: String { get } }
+class Base: Named {
+    let id: Int
+    init(_ id: Int) { self.id = id }
+    var name: String => "base \(id)"
+}
+final class Loud: Base { override var name: String => "LOUD \(id)" }
+class Mute { let n = 1 }
+final class Speaking: Mute, Named { var name: String => "speaks" }
+struct Point: Named { let label: String
+    var name: String => "point \(label)" }
+struct Missing: Error, Named { let path: String
+    var name: String => "missing \(path)" }
+struct Plain { let n: Int }
+
+alias All = Base | Mute | Point | Missing | Plain | Int
+
+fn of(_ u: All) -> String {
+    let named = (u as? any Named)?.name ?? "-"
+    let object = (u as? AnyObject).map({ "\(type(of: $0))" }) ?? "-"
+    let path = (u as? any Error as? Missing)?.path ?? "-"
+    let anything = u as any Any
+    return "\(named) | \(object) | \(path) | \(u is Named) \(u is any Named) \(u is AnyObject) \(u is any Error) | \(anything is Plain)"
+}
+
+// A union may hold an 'AnyObject', which is asked what it is.
+fn ofObject(_ u: AnyObject | Int) -> String =>
+    "\((u as? Base)?.id ?? -1) \(u is Loud) \((u as? any Named)?.name ?? "-") \(u as? Int ?? -1) \(u is AnyObject)"
+
+// With 'any Error' it is any error at all.
+fn ofError(_ u: Missing | any Error) -> String {
+    let named = (u as? any Named)?.name ?? "-"
+    let path = (u as? Missing)?.path ?? "-"
+    if u is Missing { return "\(u.path) \(path) \(named)" }
+    return "another \(path) \(named) \(u is Error)"
+}
+
+struct Other: Error { }
+
+@main
+fn main() {
+    print(of(Base(1)))
+    print(of(Loud(2) as Base))
+    print(of(Mute()))
+    print(of(Speaking() as Mute))
+    print(of(Point(label: "p" + "q")))
+    print(of(Missing(path: "a" + "b")))
+    print(of(Plain(n: 3)))
+    print(of(4))
+    print(ofObject(Loud(5) as AnyObject))
+    print(ofObject(Mute() as AnyObject))
+    print(ofObject(6))
+    print(ofError(Missing(path: "c" + "d")))
+    print(ofError(Other() as any Error))
+}
+//=== a-union-is-cast-to-a-union-of-some-of-its-types
+// A union in a union is its types, so a narrower one is had where it has the
+// type the value is; a class in it takes what derives from it. 'as?' to an
+// optional gives some of what 'as?' to what it holds gives.
+module Test
+
+class Base { let id: Int
+    init(_ id: Int) { self.id = id } }
+final class Derived: Base { }
+alias Text = Char | String
+alias Wide = Text | Int | Base
+alias Json = Bool | F64 | String | Json[] | [String: Json]
+
+fn text(_ u: Wide) -> String {
+    guard let t = u as? Text else { return "no text" }
+    if t is String { return "string \(t)" }
+    return "char \(t)"
+}
+fn mixed(_ u: Wide) -> String {
+    guard let m = u as? (Derived | Int) else { return "neither" }
+    return (m as? Derived).map({ "derived \($0.id)" }) ?? "int \(m as! Int)"
+}
+fn held(_ u: Wide) -> String {
+    guard let found = u as? Int? else { return "no Int" }
+    return "some \(found ?? -1) \(u is (Int | String)) \((u as! Int?) == found)"
+}
+fn size(_ j: Json) -> Int {
+    if let items = j as? Json[] {
+        var n = 1
+        for item in items { n += size(item) }
+        return n
+    }
+    if let s = j as? String { return s.count }
+    return j is (F64 | Bool) ? 100 : 0
+}
+
+@main
+fn main() {
+    let values: Wide[] = ["a" + "b", 'c', 1, Base(2), Derived(3) as Base]
+    for value in values { print("\(text(value)), \(mixed(value)), \(held(value))") }
+    let inner: Json[] = [true, "x" + "y"]
+    let items: Json[] = ["abc", 1.5, inner]
+    print(size(items))
+}
+//=== a-union-is-cast-wherever-it-is
+// In a field, an element, a global, an optional and what a closure captures,
+// and as a type parameter's value, in code compiled once for every type too.
+module Test
+
+protocol Named { var name: String { get } }
+class Base: Named { let id: Int
+    init(_ id: Int) { self.id = id }
+    var name: String => "base \(id)" }
+final class Derived: Base { override var name: String => "derived \(id)" }
+struct Point: Named { let label: String
+    var name: String => "point \(label)" }
+alias Value = Base | Point | Int
+
+final class Holder { var value: Value
+    init(_ value: Value) { self.value = value } }
+struct Pair { var first: Value
+    var second: Value? }
+var global: Value = Point(label: "g" + "g")
+
+fn ask<T>(_ t: T) -> String => "\((t as? Derived)?.id ?? -1) \(t as? Int ?? -1) \(t is Point) \((t as? any Named)?.name ?? "-")"
+fn to<T, U>(_ t: T, _ type: U.Type) -> U? => t as? U
+fn either<T>(_ u: T | Int) -> T? => u as? T
+
+@main
+fn main() {
+    let holder = Holder(Base(1))
+    print((holder.value as? Base)?.name ?? "-")
+    holder.value = Point(label: "h" + "h")
+    print((holder.value as! Point).label)
+    print(holder.value is Base)
+    var pair = Pair(first: Derived(2) as Base, second: none)
+    print((pair.first as? Derived)?.name ?? "-")
+    print(pair.second as? Point == none)
+    pair.second = Point(label: "s" + "s")
+    print((pair.second as? any Named)?.name ?? "-")
+    print((pair.second as! Point).label)
+    print(pair.second is Int)
+    if let g = global as? Point { print(g.label) }
+    let values: Value[] = [Base(3), Derived(4) as Base, Point(label: "a" + "a"), 5]
+    for value in values {
+        print(ask(value))
+        print("\(to(value, Base.self)?.id ?? -1) \(to(value, (any Named).self)?.name ?? "-") \(to(value, Int.self) ?? -1)")
+    }
+    print(to(values[3], String.self) == none)
+    let captured = values[2]
+    let closure = { () -> String in (captured as? Point)?.label ?? "-" }
+    print(closure())
+    print(either<String>("e" + "e") ?? "-")
+    print(either<String>(1) ?? "-")
+    print(either<Base>(Base(6))?.name ?? "-")
+}
+//=== a-union-matched-and-narrowed-by-what-its-cases-may-be
+// 'case let n as any Named' and 'case is AnyObject' of a union were S7000 or
+// missed the objects, and a read of 'u' after 'u is Named', or after 'u is
+// Base' where a case is a class derived from Base, trapped.
+module Test
+
+protocol Named { var name: String { get } }
+class Base: Named { let id: Int
+    init(_ id: Int) { self.id = id }
+    var name: String => "base \(id)" }
+final class Derived: Base { let tag: String = "tag" + "ged"
+    override var name: String => "derived \(id)" }
+struct Point: Named { let label: String
+    var name: String => "point \(label)" }
+alias Value = Base | Derived | Point | String | Int
+
+fn matched(_ u: Value) -> String => match u {
+    case let d as Derived => d.tag
+    case let n as any Named => n.name
+    case let rest as (Int | String) => rest is Int ? "int \(rest as! Int)" : "string"
+}
+fn kinds(_ u: Value) -> String => match u {
+    case is AnyObject => "object"
+    case is Named => "named"
+    default => "plain"
+}
+fn narrowed(_ u: Value) -> String {
+    if u is Base { return "Base: \(u.name)" }
+    if u is Named { return "Named: \(u.name)" }
+    return "neither"
+}
+fn guarded(_ u: Value?) -> String {
+    guard u is Named else { return "not named" }
+    return u.name
+}
+
+@main
+fn main() {
+    let values: Value[] = [Base(1), Derived(2), Derived(3) as Base, Point(label: "p" + "q"), "s" + "t", 4]
+    for value in values { print("\(matched(value)), \(kinds(value)), \(narrowed(value)), \(guarded(value))") }
+    print(guarded(none))
+}
+//=== a-union-cast-to-what-it-never-holds
+//@ agree:
+// Warned of (S3241), and it is none, false, as the warning says: an integer
+// is not converted to the enum case it names, as 'n as? Level' converts it.
+module Test
+
+enum Level { Low = 0, High = 1 }
+class Base { }
+class Other { }
+
+fn none1(_ u: Base | Int) -> Bool => u as? String == none
+fn none2(_ u: Base | Int) -> Bool => (u as? Other) == none
+fn none3(_ u: Base | Int) -> Bool => u as? Level == none
+fn test(_ u: Base | Int) -> Bool => u is Other
+
+@main
+fn main() {
+    print("\(none1(1)) \(none2(Base())) \(none3(1)) \(test(Base()))")
+}
+//=== a-forced-cast-of-a-union-that-holds-another-type-traps
+//@ env: SABLE_CHECK_LEAKS=0
+module Test
+
+class Base { }
+final class Derived: Base { }
+
+fn forced(_ u: Base | Int) -> Derived => u as! Derived
+
+@main
+fn main() {
+    _ = forced(Derived() as Base)
+    print("one")
+    _ = forced(Base())
+}
+//=== a-union-cast-optimised
+//@ source: a-union-is-cast-to-a-type-it-holds
+//@ run: run -O2
+//=== a-union-cast-to-what-its-cases-conform-to-optimised
+//@ source: a-union-is-cast-to-what-its-cases-conform-to
+//@ run: run -O2
+//=== a-union-cast-to-a-union-optimised
+//@ source: a-union-is-cast-to-a-union-of-some-of-its-types
+//@ run: run -O2
+//=== a-union-cast-wherever-it-is-optimised
+//@ source: a-union-is-cast-wherever-it-is
+//@ run: run -O2
+//=== a-union-matched-and-narrowed-optimised
+//@ source: a-union-matched-and-narrowed-by-what-its-cases-may-be
+//@ run: run -O2
+//=== a-case-for-what-a-unions-types-always-are-covers-them
+// A match whose cases are a protocol, a base class, 'AnyObject', an optional
+// or a narrower union needs no default for the types that always are one
+// (#986), and the test each case makes holds of every value of those.
+module Test
+
+protocol Named { var name: String { get } }
+protocol Loud: Named { }
+class Base: Named { let id: Int
+    init(_ id: Int) { self.id = id }
+    var name: String => "base \(id)" }
+final class Derived: Base { override var name: String => "derived \(id)" }
+final class Crate<T> { let value: T
+    init(_ value: T) { self.value = value } }
+extension Crate: Named where T: Named { var name: String => "crate of " + value.name }
+struct Point: Loud { let label: String
+    var name: String => "point \(label)" }
+enum Level: Named { Low, High
+    var name: String => self == .Low ? "low" : "high" }
+@immutable class Failed: Error, Named { let why: String
+    init(_ why: String) { self.why = why }
+    var name: String => "failed \(why)" }
+@immutable final class FailedWorse: Failed { override var name: String => "failed worse \(why)" }
+struct Missing: Error { }
+
+alias Value = Base | Derived | Crate<Point> | Point | Level | Int | String
+fn named(_ u: Value) -> String => match u {
+    case let n as any Named => n.name
+    case let rest as (Int | String) => rest is Int ? "int" : "string"
+}
+fn kinds(_ u: Value) -> String => match u {
+    case is AnyObject => "object"
+    case is Loud => "loud"
+    case is Level | Int => "level or int"
+    case let s as String? => s ?? "none"
+}
+fn one(_ u: Derived) -> String => match u { case let n as any Named => n.name }
+fn optional(_ u: (Derived | Point)?) -> String => match u {
+    case none => "none"
+    case let n as any Named => n.name
+}
+fn error(_ u: Failed | Missing) -> String => match u {
+    case let n as any Named => n.name
+    case let e as any Error => "\(e is Missing)"
+}
+fn errors(_ u: Failed | Missing) -> Bool => match u { case is Error => true }
+fn unnamed(_ u: (Int, String) | Int[] | (() -> Int)) -> String => match u {
+    case let a as any Any => a is Int[] ? "array" : a is (Int, String) ? "tuple" : "closure"
+}
+fn anything(_ u: Value) -> Bool => match u { case let a as any Any => a is Base }
+fn sendable(_ u: Point | Int) -> Bool => match u { case is Sendable => true }
+fn generic<T: Base>(_ u: T | Int) -> String => match u {
+    case let b as Base => b.name
+    case let i as Int => "int \(i)"
+}
+fn boxed<T: Named>(_ u: Crate<T> | Int) -> String => match u {
+    case let n as any Named => n.name
+    case let i as Int => "int \(i)"
+}
+
+@main
+fn main() {
+    let values: Value[] = [Base(1), Derived(2), Derived(3) as Base, Crate(Point(label: "a" + "b")), Point(label: "p" + "q"), Level.High, 4, "s" + "t"]
+    for value in values { print("\(named(value)), \(kinds(value)), \(anything(value))") }
+    print("\(unnamed((1, "t" + "u"))) \(unnamed([2, 3])) \(unnamed({ 4 }))")
+    print(one(Derived(5)))
+    print("\(optional(Derived(6))) \(optional(Point(label: "r" + "s"))) \(optional(none))")
+    print("\(error(Failed("x" + "y"))) \(error(FailedWorse("z" + "w") as Failed)) \(error(Missing()))")
+    print("\(errors(Failed("v" + "u"))) \(errors(Missing())) \(sendable(Point(label: "t"))) \(sendable(7))")
+    print("\(generic<Derived>(Derived(8))) \(generic<Base>(9)) \(boxed<Point>(Crate(Point(label: "c" + "d")))) \(boxed<Base>(10))")
+}
+//=== a-case-for-what-a-unions-types-always-are-covers-them-optimised
+//@ source: a-case-for-what-a-unions-types-always-are-covers-them
+//@ run: run -O2

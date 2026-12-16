@@ -72,8 +72,9 @@ tools/stdlib-coverage.sh Sable.Core
   modules, doc examples and coverage a branch's change
   reaches, and `--run` runs them: start there rather than with a whole
   directory, and add what it cannot know (the old text's tests).
-- Before a pull request, lint `lib` and `compiler/src` for every target, not
-  only the host: code under `#if os(...)` or `#if arch(...)` is linted only
+- Before a batch's pull request (once, by whoever opens it, not for each
+  issue's commit), lint `lib` and `compiler/src` for every target, not only
+  the host: code under `#if os(...)` or `#if arch(...)` is linted only
   for a target it is compiled for, and `repository-lint-tests` runs on each
   CI platform. For each of `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `x86_64-apple-macos`, `aarch64-apple-macos`,

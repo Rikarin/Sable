@@ -25,6 +25,13 @@ public abstract class TypeSymbol: Symbol {
     /// True when this stands for a type that could not be resolved.
     public open var isError: Bool => false
 
+    /// The types this one is written with, in order: a construction's
+    /// arguments, an array's element, a union's cases, a function's
+    /// parameters, error and result. Empty for a type written as a name
+    /// alone. Abstract, so that a new kind of type says what it is made of
+    /// and no walk over types passes over it (#950).
+    public abstract var componentTypes: TypeSymbol[>..] { get }
+
     /// The type as it would be written in source, with its sugar: a
     /// dictionary as '[Key: Value]'. What every message names it by.
     public fn toDisplayString() -> String => spelled(false)
@@ -77,10 +84,13 @@ public abstract class TypeSymbol: Symbol {
 
 /// A type the source declared, or a built-in primitive.
 ///
-/// A construction, 'List<Int>', shares its definition's member list, reads
-/// its 'Self', associated types and base types through the definition, and
-/// has the definition's type parameters as they were when it was made; all
-/// else it has of its own, as the C#'s has.
+/// A construction, 'List<Int>', shares what its definition's declaration
+/// says (TypeDeclaration): the member list, the modifiers and the layout
+/// attributes. It reads its 'Self', associated types and base types through
+/// the definition, and has the definition's type parameters as they were
+/// when it was made. The rest, its extensions, 'where' requirements and what
+/// they extend, is the definition's alone, in the definition's parameters,
+/// and empty here: ask 'originalDefinition' for it.
 public final class NamedTypeSymbol: TypeSymbol {
     let typeName: String
     let kindOfType: TypeKind
@@ -91,8 +101,8 @@ public final class NamedTypeSymbol: TypeSymbol {
     let hasContainer: Bool
     let accessibility: Accessibility
 
-    /// The member list, shared with the constructions.
-    let memberStore: MemberStore
+    /// What the declaration says, shared with the constructions.
+    let declared: TypeDeclaration
 
     /// True for a 'union X..', whose values are each their own size.
     public let isVariableSize: Bool
@@ -107,7 +117,17 @@ public final class NamedTypeSymbol: TypeSymbol {
 
     var ownSelfTypeParameter: TypeParameterSymbol? = none
     var ownAssociatedTypes: TypeParameterSymbol[>..] = []
+
+    /// The base types as they are written, which may lead back to the type
+    /// (BaseTypes.sb): read through 'writtenBaseTypes' or 'baseTypes'.
     var ownBaseTypes: TypeSymbol[>..] = []
+
+    /// 'ownBaseTypes' without those that lead back to the type; none where
+    /// that is to be worked out, at first and once a base type is added.
+    var endingBaseTypes: TypeSymbol[>..]? = none
+
+    /// Whether the declaration's base types are being bound now.
+    var bindsBaseTypes: Bool = false
 
     /// Binds the declaration's base types, its constraints and its 'where'
     /// clause the first time the base types are asked for; none once it has.
@@ -158,34 +178,112 @@ public final class NamedTypeSymbol: TypeSymbol {
     /// The extensions that conform this type to a protocol.
     public var extensions: ExtensionSymbol[>..] = []
 
-    public var isOpen: Bool = false
+    /// The file it is declared in, an array extension's its own; one read
+    /// from a library's interface has it from its source.
+    var writtenIn: SourceFile? = none
+
+    var file: SourceFile? => originalDefinition.writtenIn ?? originalDefinition.source?.tree
+
+    /// Those of them written in another module than the type's, whose
+    /// conformances give it members only where the extension is seen.
+    var foreignExtensions: ExtensionSymbol[>..] = []
+
+    fn addConforming(_ ext: ExtensionSymbol) {
+        extensions.append(ext)
+        if !ext.isAtHome {
+            foreignExtensions.append(ext)
+        }
+    }
+
+    /// 'open class'.
+    public var isOpen: Bool {
+        get {
+            return declared.isOpen
+        }
+        set {
+            declared.isOpen = newValue
+        }
+    }
 
     /// '@noncopy'.
-    public var isNoncopyable: Bool = false
+    public var isNoncopyable: Bool {
+        get {
+            return declared.isNoncopyable
+        }
+        set {
+            declared.isNoncopyable = newValue
+        }
+    }
 
     /// '@inline_layout'.
-    public var isInlineLayout: Bool = false
+    public var isInlineLayout: Bool {
+        get {
+            return declared.isInlineLayout
+        }
+        set {
+            declared.isInlineLayout = newValue
+        }
+    }
 
     /// '@packed'.
-    public var isPacked: Bool = false
+    public var isPacked: Bool {
+        get {
+            return declared.isPacked
+        }
+        set {
+            declared.isPacked = newValue
+        }
+    }
 
     /// '@align(n)': 0 when none is written.
-    public var alignment: I32 = 0
+    public var alignment: I32 {
+        get {
+            return declared.alignment
+        }
+        set {
+            declared.alignment = newValue
+        }
+    }
 
     /// '@reflectable'.
-    public var isReflectable: Bool = false
+    public var isReflectable: Bool {
+        get {
+            return declared.isReflectable
+        }
+        set {
+            declared.isReflectable = newValue
+        }
+    }
 
     /// A '@flags' enum.
-    public var isFlags: Bool = false
-
-    /// 'sealed class'.
-    public var isSealed: Bool = false
+    public var isFlags: Bool {
+        get {
+            return declared.isFlags
+        }
+        set {
+            declared.isFlags = newValue
+        }
+    }
 
     /// 'final class'.
-    public var isFinal: Bool = false
+    public var isFinal: Bool {
+        get {
+            return declared.isFinal
+        }
+        set {
+            declared.isFinal = newValue
+        }
+    }
 
     /// 'abstract class'.
-    public var isAbstract: Bool = false
+    public var isAbstract: Bool {
+        get {
+            return declared.isAbstract
+        }
+        set {
+            declared.isAbstract = newValue
+        }
+    }
 
     public init(_ name: String, _ typeKind: TypeKind, _ container: Symbol?, _ declaration: SyntaxNode? = none, _ accessibility: Accessibility = .Internal, isVariableSize: Bool = false) {
         typeName = name
@@ -194,7 +292,7 @@ public final class NamedTypeSymbol: TypeSymbol {
         hasContainer = container != none
         self.accessibility = accessibility
         self.isVariableSize = isVariableSize
-        memberStore = MemberStore()
+        declared = TypeDeclaration()
         typeArguments = []
         super.init(declaration)
     }
@@ -206,11 +304,10 @@ public final class NamedTypeSymbol: TypeSymbol {
         hasContainer = original.hasContainer
         accessibility = original.accessibility
         isVariableSize = original.isVariableSize
-        memberStore = original.memberStore
+        declared = original.declared
         typeArguments = arguments
         super.init(none)
         definition = original
-        ownBaseTypes = original.ownBaseTypes
         typeParameters = original.typeParameters
     }
 
@@ -219,6 +316,8 @@ public final class NamedTypeSymbol: TypeSymbol {
     public override var name: String => typeName
 
     public override var typeKind: TypeKind => kindOfType
+
+    public override var componentTypes: TypeSymbol[>..] => typeArguments
 
     /// What it is declared in: none for a primitive.
     var container: Symbol? {
@@ -250,7 +349,7 @@ public final class NamedTypeSymbol: TypeSymbol {
 
     public var isConstructed: Bool => !typeArguments.isEmpty
 
-    public var members: Symbol[>..] => memberStore.members
+    public var members: Symbol[>..] => declared.members
 
     /// A protocol's implicit 'Self': the conforming type, as a parameter.
     /// Not in 'typeParameters': a protocol's arity is what the source says.
@@ -274,6 +373,10 @@ public final class NamedTypeSymbol: TypeSymbol {
         }
     }
 
+    /// What the type inherits from and conforms to: the declaration's base
+    /// types, then its extensions'. One that leads back to the type, which
+    /// is an error where it is declared (S3026), is an error type here, so
+    /// whatever walks base types ends (BaseTypes.sb).
     public var baseTypes: TypeSymbol[>..] {
         get {
             // A construction's are its definition's, whenever they were bound.
@@ -281,17 +384,10 @@ public final class NamedTypeSymbol: TypeSymbol {
                 return original.baseTypes
             }
 
-            if let bind = pendingBaseTypes {
-                pendingBaseTypes = none
-                bind()
-                NamedTypeSymbol.declarationCount.add(1)
-            }
-
-            return ownBaseTypes
+            return endingBaseTypes ?? settleBaseTypes()
         }
         set {
-            ownBaseTypes = newValue
-            NamedTypeSymbol.declarationCount.add(1)
+            writtenBaseTypes = newValue
         }
     }
 
@@ -330,20 +426,20 @@ public final class NamedTypeSymbol: TypeSymbol {
     }
 
     public fn addMember(_ member: Symbol) {
-        memberStore.members.append(member)
+        declared.members.append(member)
         NamedTypeSymbol.declarationCount.add(1)
-        if memberStore.byName != none {
-            memberStore.byName![member.name, default: []].append(member)
+        if declared.byName != none {
+            declared.byName![member.name, default: []].append(member)
         }
     }
 
     /// Members declared with a given name, in declaration order.
     public fn members(named name: String) -> Symbol[>..] {
-        if memberStore.byName == none {
-            memberStore.byName = ModuleSymbol.index(memberStore.members)
+        if declared.byName == none {
+            declared.byName = ModuleSymbol.index(declared.members)
         }
 
-        return memberStore.byName![name] ?? []
+        return declared.byName![name] ?? []
     }
 
     public fn construct(_ arguments: TypeSymbol[>..]) -> NamedTypeSymbol {
@@ -393,10 +489,20 @@ public final class NamedTypeSymbol: TypeSymbol {
     }
 }
 
-/// A named type's member list, which its constructions share.
-final class MemberStore {
+/// What a named type's declaration says of it and of every construction of
+/// it alike, held once for them all.
+final class TypeDeclaration {
     var members: Symbol[>..] = []
     var byName: Dictionary<String, Symbol[>..]>? = none
+    var isOpen: Bool = false
+    var isNoncopyable: Bool = false
+    var isInlineLayout: Bool = false
+    var isPacked: Bool = false
+    var alignment: I32 = 0
+    var isReflectable: Bool = false
+    var isFlags: Bool = false
+    var isFinal: Bool = false
+    var isAbstract: Bool = false
 }
 
 public enum VarianceKind: U8 {
@@ -469,6 +575,8 @@ public final class TypeParameterSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Struct
 
+    public override var componentTypes: TypeSymbol[>..] => []
+
     public override var containingSymbol: Symbol? => container
 
     /// The types this parameter must conform to or inherit from.
@@ -532,6 +640,8 @@ public final class DependentMemberTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Struct
 
+    public override var componentTypes: TypeSymbol[>..] => [baseType]
+
     public override var containingSymbol: Symbol? => associated.containingSymbol
 
     public override fn spelled(_ plain: Bool) -> String {
@@ -588,6 +698,9 @@ public final class ArrayTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    /// The element; a capacity is no type.
+    public override var componentTypes: TypeSymbol[>..] => [elementType]
 
     public override fn spelled(_ plain: Bool) -> String {
         let element = elementType.suffixed(plain)
@@ -663,6 +776,8 @@ public final class OptionalTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Union
 
+    public override var componentTypes: TypeSymbol[>..] => [underlyingType]
+
     public override fn spelled(_ plain: Bool) -> String {
         return underlyingType.suffixed(plain) + (isImplicitlyUnwrapped ? "!" : "?")
     }
@@ -697,6 +812,8 @@ public final class ReferenceTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    public override var componentTypes: TypeSymbol[>..] => [referencedType]
 
     public override fn spelled(_ plain: Bool) -> String {
         var suffix = ""
@@ -735,6 +852,8 @@ public final class TupleTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    public override var componentTypes: TypeSymbol[>..] => elementTypes
 
     public override fn spelled(_ plain: Bool) -> String {
         var text = "("
@@ -804,6 +923,19 @@ public final class FunctionTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    /// The parameters, what it throws, and the result.
+    public override var componentTypes: TypeSymbol[>..] {
+        get {
+            var types = parameterTypes
+            if let thrown = thrownType {
+                types.append(thrown)
+            }
+
+            types.append(returnType)
+            return types
+        }
+    }
 
     /// Whether parameter 'index' is 'inout'.
     public fn isInOut(_ index: Int) -> Bool {
@@ -980,6 +1112,8 @@ public final class StructuralUnionTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Union
 
+    public override var componentTypes: TypeSymbol[>..] => cases
+
     public override fn spelled(_ plain: Bool) -> String {
         return TypeSymbol.join(cases, " | ", plain)
     }
@@ -1014,6 +1148,9 @@ public final class RecursiveUnionTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Union
 
+    /// None: it is its alias's name, and its cases lead back to it.
+    public override var componentTypes: TypeSymbol[>..] => []
+
     public override fn spelled(_ plain: Bool) -> String {
         return aliasSymbol.name
     }
@@ -1033,6 +1170,8 @@ public final class ExistentialTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Struct
+
+    public override var componentTypes: TypeSymbol[>..] => [constraint]
 
     public override var isReferenceType: Bool => true
 
@@ -1142,6 +1281,21 @@ public final class OpaqueTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Struct
 
+    /// The protocol, what it says of its associated types, and what the
+    /// origin's type parameters stand for here, which is part of what the
+    /// type is ('equals') though not written.
+    public override var componentTypes: TypeSymbol[>..] {
+        get {
+            var types: TypeSymbol[>..] = [constraint]
+            types.append(contentsOf: arguments)
+            for (_, type) in context.map {
+                types.append(type)
+            }
+
+            return types
+        }
+    }
+
     /// The same opaque type, of another origin.
     public fn withOrigin(_ origin: Symbol?, context: TypeSubstitution? = none) -> OpaqueTypeSymbol {
         return OpaqueTypeSymbol(constraint, origin: origin, context: context, arguments: arguments)
@@ -1181,6 +1335,8 @@ public final class MetatypeTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Struct
 
+    public override var componentTypes: TypeSymbol[>..] => [instanceType]
+
     public override var isError: Bool => instanceType.isError
 
     public override fn spelled(_ plain: Bool) -> String {
@@ -1214,6 +1370,8 @@ public final class ErrorTypeSymbol: TypeSymbol {
 
     public override var typeKind: TypeKind => .Error
 
+    public override var componentTypes: TypeSymbol[>..] => []
+
     public override var isError: Bool => true
 
     public override fn spelled(_ plain: Bool) -> String {
@@ -1240,6 +1398,8 @@ public final class ValueTypeArgumentSymbol: TypeSymbol {
     public override var name: String => toDisplayString()
 
     public override var typeKind: TypeKind => .Builtin
+
+    public override var componentTypes: TypeSymbol[>..] => []
 
     public override fn spelled(_ plain: Bool) -> String {
         return "\(value)"
@@ -1295,6 +1455,8 @@ public final class CompositionTypeSymbol: TypeSymbol {
     public override var name: String => ""
 
     public override var typeKind: TypeKind => .Protocol
+
+    public override var componentTypes: TypeSymbol[>..] => parts
 
     /// The separate constraints a constraint stands for: 'T: P & Q' says
     /// what 'T: P, T: Q' says.
@@ -1357,7 +1519,7 @@ public struct Copyability {
     /// that allows one, or what holds either.
     public static fn isNoncopyable(_ type: TypeSymbol) -> Bool {
         if let named = type as? NamedTypeSymbol {
-            return named.isNoncopyable || named.originalDefinition.isNoncopyable
+            return named.isNoncopyable
         }
 
         if let parameter = type as? TypeParameterSymbol {

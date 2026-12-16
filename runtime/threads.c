@@ -113,34 +113,160 @@ static inline void spin_pause(void) {
 #endif
 }
 
-// A lock for a few instructions: taken by spinning, then by letting
-// another thread run, since its holder may have been preempted.
+// A lock for a few instructions: a word, all zero where it is free, so that
+// a static one needs no setting up, and one a thread may take before the
+// runtime has begun. A thread that finds it held spins for a moment, as its
+// holder is mostly done by then; a holder that is not has likely been
+// preempted, and is waited for asleep, so that where there are more threads
+// than cores those that wait leave the cores to those that work.
+//
+// The thread that takes it is the one that lets it go. Neither sleeping nor
+// waking allocates: the allocator's own locks are these.
+#if defined(__APPLE__)
+// The system's lock of a word. It knows its holder, and has it run at the
+// priority of the threads that wait for it: one of a low quality-of-service
+// class would else keep them waiting for as long as others are busy.
+#include <os/lock.h>
+
+typedef struct SpinLock {
+    os_unfair_lock system;
+} SpinLock;
+
+static inline bool spin_try_lock(SpinLock *lock) {
+    return os_unfair_lock_trylock(&lock->system);
+}
+
+static inline bool spin_looks_held(SpinLock *lock) {
+    (void)lock;
+    return false; // it does not say
+}
+
+static void spin_lock_wait(SpinLock *lock) {
+    os_unfair_lock_lock(&lock->system);
+}
+
+static inline void spin_unlock(SpinLock *lock) {
+    os_unfair_lock_unlock(&lock->system);
+}
+#else
+// 'held' says whether a thread has it, and no more: letting go is a plain
+// store, as a lock that only spins has, then a look at whether any thread
+// sleeps. An exchange that told of a sleeper in the same step would cost each
+// release a locked instruction, as much as taking the lock, and it is the
+// sleeper, who waits for microseconds anyway, that can pay.
+//
+// Those asleep, or about to be, count themselves outside the lock: it may be
+// gone as soon as it is free, with what it is part of, so a release reads
+// nothing of it after. They are counted in 'all', for every lock, which a
+// release looks at (one load from a line that is seldom written), and by the
+// lock's address, which it looks at only where that is not zero, so as not to
+// ask the system to wake a thread of another lock. Two locks may share that
+// one, which costs a wake of no one.
+//
+// - A release stores that the lock is free, then loads the counts; a sleeper
+//   counts itself, then compares the lock ('word_wait', which compares and
+//   sleeps as one step). A processor may do the release's load before others
+//   see its store, so between the sleeper's two is a barrier on every
+//   processor that runs this process (process_barrier). Where the barrier
+//   finds a release past a load, its store is seen by the sleeper after,
+//   who does not sleep; where it finds it before both loads, they come
+//   after the counts were added to, and the release wakes. So none sleeps
+//   through the release it waits for. It is enough once, before the first
+//   sleep: the sleeper stays counted until it has the lock.
+// - Waking one is enough, however many sleep. The one woken takes the lock, or
+//   finds it taken by another that came and sleeps again; whichever holds it
+//   sees, as it lets go, that some are counted, and wakes the next.
+// - A holder that is preempted, for however long, is slept for, and wakes one
+//   once it runs again. One preempted between its store and its wake
+//   holds up those asleep alone, and only if none else comes: the lock is free,
+//   and any that takes it wakes one as it lets go.
+// - What one holder wrote the next one reads: the exchange that takes the lock
+//   acquires what the store released. The sleep orders nothing.
+//
+// Where the system has no such barrier (an old Linux, a sandbox, WASI's
+// threads) a release may miss a sleeper, so it sleeps a millisecond at most
+// and looks again.
 typedef struct SpinLock {
     int32_t held;
 } SpinLock;
 
-__attribute__((noinline)) static void spin_lock_held(SpinLock *lock) {
-    int spins = 0;
-    do {
-        while (__atomic_load_n(&lock->held, __ATOMIC_RELAXED)) {
-            if (++spins > 64) {
-                thread_yield();
-                spins = 0;
-            } else {
-                spin_pause();
-            }
-        }
-    } while (__atomic_exchange_n(&lock->held, 1, __ATOMIC_ACQUIRE));
+static struct {
+    _Alignas(128) int32_t all;
+    int32_t by_lock[64];
+    _Alignas(128) char after[1];
+} spin_sleepers;
+
+static int32_t *spin_sleepers_of(const SpinLock *lock) {
+    return &spin_sleepers.by_lock[((uint32_t)((uintptr_t)lock >> 2) * 0x9E3779B1u) >> 26];
 }
 
-static inline void spin_lock(SpinLock *lock) {
-    if (__builtin_expect(__atomic_exchange_n(&lock->held, 1, __ATOMIC_ACQUIRE), 0)) {
-        spin_lock_held(lock);
+static inline bool spin_try_lock(SpinLock *lock) {
+    return __atomic_exchange_n(&lock->held, 1, __ATOMIC_ACQUIRE) == 0;
+}
+
+static inline bool spin_looks_held(SpinLock *lock) {
+    return __atomic_load_n(&lock->held, __ATOMIC_RELAXED) != 0;
+}
+
+static void spin_lock_wait(SpinLock *lock) {
+    int32_t *sleepers = spin_sleepers_of(lock);
+    __atomic_fetch_add(sleepers, 1, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&spin_sleepers.all, 1, __ATOMIC_SEQ_CST);
+    int64_t longest = process_barrier() ? -1 : 1000000;
+    while (spin_looks_held(lock) || !spin_try_lock(lock)) {
+        word_wait(&lock->held, 1, longest);
+    }
+
+    __atomic_fetch_sub(&spin_sleepers.all, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(sleepers, 1, __ATOMIC_RELAXED);
+}
+
+__attribute__((noinline)) static void spin_wake(SpinLock *lock) {
+    if (__atomic_load_n(spin_sleepers_of(lock), __ATOMIC_RELAXED) != 0) {
+        word_wake(&lock->held);
     }
 }
 
 static inline void spin_unlock(SpinLock *lock) {
     __atomic_store_n(&lock->held, 0, __ATOMIC_RELEASE);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&spin_sleepers.all, __ATOMIC_RELAXED) != 0, 0)) {
+        spin_wake(lock);
+    }
+}
+#endif
+
+// How often a thread looks again before it sleeps, the pauses between
+// doubling up to the most, and from there letting any other thread run that
+// waits for the processor: some tens of microseconds in all, about what a
+// sleep and its wake cost the two threads.
+enum { SPIN_LOCK_TURNS = 24, SPIN_LOCK_PAUSES = 32 };
+
+__attribute__((noinline)) static void spin_lock_held(SpinLock *lock) {
+    int pauses = 1;
+    for (int turn = 0; turn < SPIN_LOCK_TURNS; turn++) {
+        for (int pause = 0; pause < pauses; pause++) {
+            spin_pause();
+        }
+
+        if (pauses < SPIN_LOCK_PAUSES) {
+            pauses *= 2;
+        } else {
+            thread_yield();
+        }
+
+        if (!spin_looks_held(lock) && spin_try_lock(lock)) {
+            return;
+        }
+    }
+
+    spin_lock_wait(lock);
+}
+
+static inline void spin_lock(SpinLock *lock) {
+    if (__builtin_expect(!spin_try_lock(lock), 0)) {
+        spin_lock_held(lock);
+    }
 }
 
 static SpinLock threads_lock;

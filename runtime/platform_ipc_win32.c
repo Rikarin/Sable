@@ -472,11 +472,22 @@ static bool semaphore_remove(const char *name) {
 }
 
 // A file opened to be shared with no one: held until it is closed, or the
-// process ends.
+// process ends, and then gone. The one handle there can be is the last, so
+// the file is removed as it closes, and the next to lock makes it again; a
+// lock never leaves a file in the temporary directory (#935). One opened
+// while the last holder's closing removes it is denied for that moment: it
+// is tried again, once, after it.
 static PlatformHandle lock_try(const char *path) {
     wchar_t *wide = to_wide_path(path);
-    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE;
+    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
     DWORD code = GetLastError();
+    if (file == INVALID_HANDLE_VALUE && code == ERROR_ACCESS_DENIED) {
+        Sleep(1);
+        file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
+        code = GetLastError();
+    }
+
     free(wide);
     if (file == INVALID_HANDLE_VALUE) {
         return code == ERROR_SHARING_VIOLATION ? IO_WOULD_BLOCK : ipc_fail_with(code);

@@ -1,0 +1,152 @@
+module Compiler.Symbols
+
+// What an argument says of a type parameter by what its type derives from
+// or conforms to (#988): an 'Ints', a 'Box<Int>', given for a 'Box<T>' makes
+// T an Int, and a type that conforms to 'Source<Int>' given for an 'any
+// Source<T>' does. Asked where what the argument is itself has not said it.
+
+import Compiler.Syntax
+import Sable.Collections
+
+extension Binder {
+    /// Settles what 'argument' says by its supertypes of the parameters in
+    /// 'wanted' that nothing has settled: where the argument converts to
+    /// what is wanted, as a literal's parts and a function's result do too.
+    fn inferFromSupertypes(
+        _ wanted: TypeSymbol,
+        _ argument: BoundExpression,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        if !Binder.mentionsOpen(wanted, inferrable, map) {
+            return
+        }
+
+        if let array = argument as? BoundArray, let written = array.asWritten, let element = (Binder.unwrapped(wanted) as? ArrayTypeSymbol)?.elementType {
+            for each in written {
+                inferFromSupertypes(element, each, inferrable, &map)
+            }
+
+            return
+        }
+
+        if let tuple = argument as? BoundTuple, let parts = (Binder.unwrapped(wanted) as? TupleTypeSymbol)?.elementTypes, parts.count == tuple.elements.count {
+            for i in 0..<parts.count {
+                inferFromSupertypes(parts[i], tuple.elements[i], inferrable, &map)
+            }
+
+            return
+        }
+
+        inferFromSupertypes(wanted, of: said(Binder.adaptForInference(wanted, argument), inferrable), inferrable, &map)
+    }
+
+    fn inferFromSupertypes(
+        _ wanted: TypeSymbol,
+        of given: TypeSymbol,
+        _ inferrable: TypeParameterSymbol[>..],
+        _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
+    ) {
+        if let optional = wanted as? OptionalTypeSymbol {
+            inferFromSupertypes(optional.underlyingType, of: Binder.unwrapped(given), inferrable, &map)
+            return
+        }
+
+        // A function that gives an 'Ints' is one that gives a 'Box<Int>'.
+        if let function = wanted as? FunctionTypeSymbol {
+            if let givenFunction = given as? FunctionTypeSymbol {
+                inferFromSupertypes(function.returnType, of: givenFunction.returnType, inferrable, &map)
+            }
+
+            return
+        }
+
+        var asked: TypeSymbol[>..] = []
+        if let existential = wanted as? ExistentialTypeSymbol, existential.metatypeOf == none {
+            asked = CompositionTypeSymbol.partsOf(existential.constraint)
+        } else if let opaque = wanted as? OpaqueTypeSymbol, opaque.origin == none {
+            asked = CompositionTypeSymbol.partsOf(opaque.constraint)
+        } else if wanted is CompositionTypeSymbol {
+            asked = CompositionTypeSymbol.partsOf(wanted)
+        } else if let named = wanted as? NamedTypeSymbol, named.typeKind == .Class || named.typeKind == .Protocol {
+            asked = [named]
+        }
+
+        var supertypes: TypeSymbol[>..]? = none
+        for part in asked {
+            guard let constraint = part as? NamedTypeSymbol, constraint.isConstructed, Binder.mentionsOpen(constraint, inferrable, map) else {
+                continue
+            }
+
+            let known = supertypes ?? supertypesSaid(given)
+            supertypes = known
+
+            // Two that fit, as the 'Source<Int>' and the 'Source<String>' of
+            // a type that is both, say nothing.
+            var found: Dictionary<TypeParameterSymbol, TypeSymbol>? = none
+            var chosen: NamedTypeSymbol? = none
+            for supertype in known {
+                guard let named = supertype as? NamedTypeSymbol, named.originalDefinition === constraint.originalDefinition, !(chosen.map { $0.equals(named) } ?? false) else {
+                    continue
+                }
+
+                var trial = map
+                if !TypeSubstitution.unify(constraint, named, inferrable, &trial) {
+                    continue
+                }
+
+                if chosen != none {
+                    found = none
+                    break
+                }
+
+                chosen = named
+                found = trial
+            }
+
+            if let settled = found {
+                map = settled
+            }
+        }
+    }
+
+    /// A type and everything it derives from or conforms to, as what the
+    /// code around says of a type parameter, or an existential of what it
+    /// holds, has it.
+    fn supertypesSaid(_ given: TypeSymbol) -> TypeSymbol[>..] {
+        var pending: TypeSymbol[>..] = [given]
+        if let existential = given as? ExistentialTypeSymbol {
+            pending = existential.metatypeOf == none ? CompositionTypeSymbol.partsOf(existential.constraint) : []
+        } else if given is CompositionTypeSymbol {
+            pending = CompositionTypeSymbol.partsOf(given)
+        } else if let opaque = given as? OpaqueTypeSymbol {
+            pending = CompositionTypeSymbol.partsOf(opaque.constraint)
+        } else if given is TypeParameterSymbol || given is DependentMemberTypeSymbol {
+            pending = []
+            for constraint in AssociatedTypes.constraintsOf(given, conversions.equivalence) {
+                pending.append(contentsOf: CompositionTypeSymbol.partsOf(constraint))
+            }
+        }
+
+        var found: TypeSymbol[>..] = []
+        for type in pending {
+            found.append(type)
+            found.append(contentsOf: Conversions.supertypes(type))
+        }
+
+        return found
+    }
+
+    /// What an optional holds; any other type itself.
+    static fn unwrapped(_ type: TypeSymbol) -> TypeSymbol => (type as? OptionalTypeSymbol)?.underlyingType ?? type
+
+    /// Whether a type is, or is built from, a parameter nothing has settled,
+    /// at any depth and in any kind of type.
+    static fn mentionsOpen(_ type: TypeSymbol, _ inferrable: TypeParameterSymbol[>..], _ map: Dictionary<TypeParameterSymbol, TypeSymbol>) -> Bool {
+        if let parameter = type as? TypeParameterSymbol {
+            return map[parameter] == none && inferrable.contains(where: { $0 === parameter })
+        }
+
+        return type.componentTypes.contains(where: { Binder.mentionsOpen($0, inferrable, map) })
+    }
+}

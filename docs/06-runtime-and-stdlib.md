@@ -296,8 +296,9 @@ generic code is compiled for its types — and every `T.Type` lowers to the
 same pointer, so it converts to a `Type` as it is. `type(of: x)` reads a
 value's dynamic type: an object's own class from its header (its object
 metadata's `type`, the builtin `object_metadata`), what an existential's box
-holds (`sable_box_value_metadata`, which an `any Error`'s box answers too,
-its class having the error's type as its argument), and any other value's
+holds (`sable_box_dynamic_type`, which an `any Error`'s object answers too,
+its class having the error's type as its argument, and which looks in an
+`any Error` the box holds), and any other value's
 static type, a constant. A `Type` has its metadata's `kind`, `name`, `size`,
 `alignment`, `stride`, fields and type arguments, and its value witnesses
 applied to a value (`copy`, `move`, `assign`, `destroyCopy`), as code that
@@ -463,6 +464,37 @@ of a generic protocol, `any Producer<Animal>`, which a conformer to
 type of the program in turn, with its own table. `any Error` put in `any
 Debug` holds the tables of `any Error`'s own conformances, whose entries
 call the slots of the error object's vtable.
+
+An `any Error` is no box and tables but an object of a class made for the
+error's type, so `e as? any Error`, of what a box or an `AnyObject` holds,
+has the runtime make that object (`box_error`, `sable_box_error`): an error
+object already is shared as it is, a type that does not conform to Error
+gives none, and any other value goes to its type's eraser (below), an
+object's to its own class's or the nearest above's. Only a program with
+such a cast has an eraser for each of its error types; one it makes only as
+it runs, `Failed<T>` in code compiled once, goes to one eraser for them all,
+whose object's class is made at run time and asks the registry for the
+type's table of Error (#945). `throw e` of an `any Error & P` makes the
+object the same way, so the error is caught by its own type.
+
+The object is laid out as an existential's box is, with the error's type as
+its class's one argument, and is one where a box is asked (#948). `error as?
+any P` is the registry lookup above, on the object, and the existential
+shares it. An `any Error` in an existential, `let a: any Any = error`, is
+the object in a box of its own, and a cast of `a` asks the object: each cast
+function tests first for that box (SilGen.looksInErrors), in a program that
+puts an `any Error` in an existential anywhere, and in every unit of one
+built in units. `type(of: a)` and `a as? AnyObject` look in it in the
+runtime (`sable_box_dynamic_type`, `sable_box_held`), as
+`sable_existential_cast` does.
+
+`catch let e as T` and `error as? T` compare the object's class with that of
+T's errors, one comparison, where T is no class or is one that derives from
+no other and no other derives from. Where others derive from T, an object of
+any of them may be in the box made for its own class, so the object's class
+is asked for T (`metadata_is_subtype`, #949); and a T that derives from
+another may have been thrown as that one, so its object is asked where the
+comparison fails (SilGen.errorIs).
 
 **Generic code compiled once** (#297 stage 4). Every build specialises a
 generic function for each set of type arguments it is used with. Where a
@@ -868,13 +900,29 @@ its own the first time it is asked, with them asked and its bases the
 instance's; one bound to an array, an optional or a tuple of type parameters
 that must itself conform has no template. A value of such an instance is
 boxed in a class the runtime makes for it (`sable_opaque_box`). In a program
-built in units, one unit may make the instance and another open it: the unit
-that opens a type as a protocol, or casts to it, makes the templates of every
-generic type of the program that conforms. An entry for a requirement generic
+built in units, one unit may make the instance and another open it, or
+declare the type (below). An entry for a requirement generic
 over parameters of its own is compiled once for those too: their metadata and
 tables come among the type arguments'. A witness that asks for the conformance
 itself — a requirement left to the protocol's default, whose `Self` it is —
 takes it to have the template being made.
+
+**Opening and casting in a program built in units** (#953). A unit's object
+is linked again where its key is the same, and its key has the types its code
+names, not every one that conforms to a protocol it opens a type as or casts
+to; a library's is every program's. So a unit makes the tables, templates,
+boxers, describers and erasers of the types its key has alone — its own, and
+those of the libraries it is compiled against (`SilUnit.sees`) — and records
+what it asked about: the protocols opened and cast to, and the classes whose
+boxes it writes out (`SilUnitInfo.asks`, `SilGenUnitAsks.sb`). Others make
+the same for the rest (`SilUnit.asked`): each unit of the program for its own
+types, of what the libraries ask; and the unit the program starts in, which
+depends on every other's interface, of what the program's units ask of each
+other's types, and for a library's types that the library asking does not
+see. A cast to an instance of a generic protocol, below, has no registry to
+ask, and a library's has only the types its unit sees: a program with another
+is compiled whole. A unit of the program's own has every type there, and is
+compiled again when any unit declares something else.
 
 **Arrays, slices and optionals** conform by their extensions, where the type
 they are of does. Their metadata, made alike in every unit and as the program
@@ -929,8 +977,10 @@ arguments qualified), and `==` holds the two to be one type.
 A value of a type parameter's type becomes an existential — of the protocols
 it is known to conform to, or `any Any` — in a buffer of its own that its
 type's boxer boxes (`opaque_box`), or, of one that is an existential already,
-as the box it holds; `x as? any P`, `x as? Dog` and `x is P` ask the box or
-the value's dynamic type (`opaque_type`). A value of a struct, a union or a
+as the box it holds, and of one that is a structural union (`Int | String`),
+as the value it holds, its metadata and tables then asked of the box
+(docs/03 §3.1); `x as? any P`, `x as? Dog` and `x is P` ask the box or the
+dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a union or a
 tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
@@ -1119,7 +1169,15 @@ looked into. Its description is another matter: `print`, a hole, `?` and
 `Reflect.describe` of an existential, alone or a part of a value, write out
 what it holds whatever its type, by the describer of the type its box holds
 (`generic_describe`, as code compiled once writes a value), made for every
-type boxed once a program writes an existential out (#824). Describers
+type boxed once a program writes an existential out (#824). A box may be
+made where the type is not known: of an `AnyObject`, whose object may be of
+any class the program made one of (#966), of a base class, whose subclasses
+include the instances of generic ones the program names (#967), or by code
+that opens a `Type` as a `T` of no protocol, of any type taken as a `Type`
+(#970). In a program compiled in units no unit knows whether another does (#928): each has the
+describers of all it boxes, and a function that registers them, which the
+build calls only where one of the units may write a value out by its
+describer (docs/05 §5.4). Describers
 called inside one another stop at eight levels with `...`, as objects do, so
 that a cycle through existentials ends.
 
@@ -1572,13 +1630,18 @@ Sable.Net.Quic      QUIC (RFC 9000, 9001, 9002): QuicListener, and
 Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     the primitives, UUID, optionals, arrays, Set, String-keyed
                     dictionaries, Duration, UtcDateTime, Date, TimeOfDay,
-                    LocalDateTime, Decimal and JsonValue;
+                    LocalDateTime and Decimal;
                     @derive(Serializable) with @serialize (§6.5), written
                     against Encoder and Decoder, protocols on serde's data
                     model (null, Bool, integers, floats, strings, bytes,
                     sequences, maps, structs, union cases) that any format
-                    can conform to. JSON (RFC 8259; JSONTestSuite passes
-                    whole): JsonReader, a token at a time with no tree, over
+                    can conform to; Describer, NamingPolicy, SerializeError
+                    and the text formats' Position. Each format is a module
+                    of its own, below. A type asks
+                    `encoder as? CborEncoder` for what one format alone has.
+                    Not yet: the zero-copy @inline_layout path
+Sable.Serialize.Json JSON (RFC 8259; JSONTestSuite passes whole):
+                    JsonReader, a token at a time with no tree, over
                     text, bytes, a Reader, or an AsyncReader's bytes as they
                     come (JsonReader.streaming: it stops anywhere in a token
                     and goes on), comments, trailing commas, depth, a key
@@ -1586,13 +1649,15 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     strings and white space scanned 16 bytes a step; and
                     JsonWriter, compact or indented, flushed to a Writer, an
                     AsyncWriter or a ByteBuffer, its structure checked in a
-                    debug build. On them JsonValue's parser and printer,
-                    JsonEncoder, and JsonDecoder over a one-pass index of
+                    debug build. On them JsonValue (Serializable itself), its
+                    parser and printer, JsonEncoder, and JsonDecoder over a one-pass index of
                     the document, every error at its path ($.items[3].name);
-                    Json.encode/decode. TOML 1.0: Toml, TomlValue,
-                    TomlEncoder and TomlDecoder, and TomlDocument, which
-                    edits a text and keeps its comments and layout.
-                    CSV (RFC 4180, and CsvDialect's delimiter, quote,
+                    Json.encode/decode, JsonLines, JsonPath (RFC 9535),
+                    JsonSchema, JSON Pointer, merge patches, JsonLogFormatter
+Sable.Serialize.Toml TOML 1.0: Toml, TomlValue, TomlEncoder and
+                    TomlDecoder, and TomlDocument, which
+                    edits a text and keeps its comments and layout
+Sable.Serialize.Csv CSV (RFC 4180, and CsvDialect's delimiter, quote,
                     escape, header, trimming, comments, flexible records):
                     CsvReader a record at a time over text, bytes, or bytes
                     as they come (a Reader, an AsyncReader), its delimiters
@@ -1600,14 +1665,15 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     Strings only when asked; CsvWriter; CsvEncoder and
                     CsvDecoder for records of structs under a header, of
                     maps and of sequences; Csv.parse/write/encode/decode
-                    (csv-spectrum passes whole).
-                    MessagePack: extensions and timestamps. CBOR (RFC 8949):
-                    tags, indefinite lengths, CborConformance (strict, the
-                    deterministic encoding, length-first), and CborReader a
-                    token at a time. Each bounds depth and checks
-                    a declared length before making anything of it. A type
-                    asks `encoder as? CborEncoder` for what one format alone
-                    has. Bit streams, for a game's state: BitWriter and
+                    (csv-spectrum passes whole)
+Sable.Serialize.MessagePack MessagePack, with extensions and timestamps:
+                    depth bounded, and a declared length checked before
+                    anything is made of it
+Sable.Serialize.Cbor CBOR (RFC 8949): tags, indefinite lengths,
+                    CborConformance (strict, the deterministic encoding,
+                    length-first), and CborReader a token at a time; depth
+                    and lengths held as MessagePack's
+Sable.Serialize.BitPacking Bit streams, for a game's state: BitWriter and
                     BitReader (bits low first into bytes, the same on every
                     platform; LEB128 integers as ByteBuffer's; a length held
                     to a maximum and to what is left), and BitPackable, a
@@ -1617,8 +1683,7 @@ Sable.Serialize     Serializable (encode(to:), static decode(from:)) for
                     (Unit: the diamond, the octahedron, the smallest three)
                     and rotations' (SmallestThree), each also against a
                     baseline, a bit for what did not change; with
-                    @derive(BitPackable) and a field's @bits (§6.5).
-                    Not yet: the zero-copy @inline_layout path
+                    @derive(BitPackable) and a field's @bits (§6.5)
 Sable.Serialize.Yaml YAML 1.2: YamlParser (events, linear in the text,
                     errors by line and column) and YamlEmitter, YamlNode
                     (the core schema; aliases within an expansion budget;
@@ -1963,9 +2028,10 @@ Sable.Diagnostics   Logger (structured, with the current span's ids;
                     task-local; sensitive fields and a Redactor; a
                     LogSampler), LogSink (ConsoleSink with Simple- or
                     SystemdLogFormatter, InMemoryLogSink, BufferingSink;
-                    Sable.IO's FileLogSink, rolled by size; Sable.Serialize's
-                    JsonLogFormatter; Sable.Hosting's JournalLogSink, systemd's
-                    journal by its native protocol; OtlpExporter, below),
+                    Sable.IO's FileLogSink, rolled by size;
+                    Sable.Serialize.Json's JsonLogFormatter; Sable.Hosting's
+                    JournalLogSink, systemd's journal by its native
+                    protocol; OtlpExporter, below),
                     LoggerFactory and LogFilters (by
                     category; Sable.Configuration's from `Logging:LogLevel`),
                     LogMessage (a template read once, nothing made below
@@ -4276,9 +4342,11 @@ that commits across every resource enlisted in it, or across none.
 ### Data
 
 `Sable.Data` (#117) is the interface every database driver is written
-against, as `System.Data.Common` is .NET's and `database/sql` Go's; the
-drivers themselves (SQLite, PostgreSQL, MySQL, SQL Server: #610) and the
-query layer (#118) are `sable-db`'s, outside the standard library.
+against, as `System.Data.Common` is .NET's and `database/sql` Go's. The
+drivers themselves are outside the standard library, each a package of its
+own in [SableLang/Clients](https://github.com/SableLang/Clients):
+`sable-sqlite`, `sable-postgres`, `sable-mysql` and `sable-sqlserver`. So is
+the query layer, `sable-db`, which no driver is part of.
 
 - **Two sides, as Go splits them.** A driver implements four small
   protocols: `DataDriver` (opens connections from a `ConnectionString`),
@@ -4363,7 +4431,7 @@ query layer (#118) are `sable-db`'s, outside the standard library.
   and Sable.Transactions, all core.
 
 What a driver maps to each member, for the four .NET providers the
-clients repository's drivers follow:
+drivers of [SableLang/Clients](https://github.com/SableLang/Clients) follow:
 
 | Capability | Npgsql | Microsoft.Data.Sqlite | MySqlConnector | Microsoft.Data.SqlClient | `Sable.Data` |
 |---|---|---|---|---|---|
@@ -4387,10 +4455,12 @@ clients repository's drivers follow:
 | Pooling | its pool | its pool | its pool | its pool | `DataSource` (one for all) |
 | Errors | `PostgresException.SqlState` | `SqliteException.SqliteErrorCode` (mapped) | `MySqlException.SqlState` | `SqlException.Number` (mapped) | `DataError.sqlState`, `kind` |
 
-Not here, by design: a SQL dialect, a query builder or migrations (#118),
-schema metadata (`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's
-own API), notifications (`LISTEN`), and multiple result sets from one
-statement (a driver gives the first; batches are statements of their own).
+Not here, by design: a SQL dialect, a query builder or migrations (the
+query layer's, `sable-db` in
+[SableLang/Clients](https://github.com/SableLang/Clients)), schema metadata
+(`GetSchema`), bulk copy (`COPY`, `SqlBulkCopy`: a driver's own API),
+notifications (`LISTEN`), and multiple result sets from one statement (a
+driver gives the first; batches are statements of their own).
 
 ### Dependency injection
 
@@ -4634,7 +4704,7 @@ known only as `any Request`.
   its own.
 - **`HybridCache`** reads memory, then the distributed cache, then makes,
   once for all who ask; values are `Serializable` and go to the distributed
-  cache as CBOR (`Cbor`, Sable.Serialize), after their tags and the tags'
+  cache as CBOR (Sable.Serialize.Cbor), after their tags and the tags'
   generations. `removeByTag` makes a tag's entries gone at once in memory
   and for whoever reads the distributed cache next.
 - **`ServiceCollection`**: `addDistributedMemoryCache`, `addHybridCache`.
@@ -5741,6 +5811,7 @@ A binding, whole — `sable bindgen zlib.h` writes the declarations, and more:
 module Zlib
 
 import Sable.Interop
+import Sable.Text
 
 public union ZlibError: Error {
     Failed(code: Int)
@@ -6091,9 +6162,24 @@ Outside the standard set, in the registry but team-maintained:
 ```
 sable-ui            retained-mode UI, platform-native backends
 sable-graphics      a thin Vulkan/Metal/D3D12 abstraction
-sable-db            database drivers and a query builder
+sable-db            the query layer: a query builder and migrations
 sable-web           an HTTP server framework
 ```
+
+The clients are in [SableLang/Clients](https://github.com/SableLang/Clients),
+`sable-db` among them, one package for each, so that a program builds only
+those it uses (SableLang/Clients#2). Their modules have no `Sable.` prefix,
+which is the standard library's:
+
+```
+sable-postgres      PostgreSQL          sable-redis         Redis
+sable-sqlite        SQLite              sable-mqtt          MQTT
+sable-mysql         MySQL               sable-amqp          AMQP
+sable-sqlserver     SQL Server          sable-kafka         Kafka
+                                        sable-kubernetes    Kubernetes
+```
+
+The server and the client of its real-time hubs are packages there too.
 
 ### Naming conventions
 
@@ -6200,8 +6286,8 @@ reported there, and a program's own rule, an extension's method, is an
 attribute as the library's are. A name that is no rule of a field of that
 type is S3092.
 
-`BitPackable` (Sable.Serialize) is a struct's fields in the order declared,
-each as its type packs itself, or as its `@bits(…)` says: the arguments are
+`BitPackable` (Sable.Serialize.BitPacking) is a struct's fields in the order
+declared, each as its type packs itself, or as its `@bits(…)` says: the arguments are
 a precision of the field's type, bound where they are written, as the first
 of its own `pack` and `unpack`.
 

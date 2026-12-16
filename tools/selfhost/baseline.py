@@ -73,7 +73,7 @@ import sable_executable  # noqa: E402
 
 HISTORY = ROOT / "benchmarks" / "selfhost" / "history.tsv"
 HEADER = "date\tcommit\tcompiler\tplatform\tmeasure\tms\tpeak_mb\n"
-MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize", "Sable.Net.Http"]
+MODULES = ["Sable.Core", "Sable.Collections", "Sable.Text", "Sable.Serialize.Json", "Sable.Net.Http"]
 
 
 def commit(tree):

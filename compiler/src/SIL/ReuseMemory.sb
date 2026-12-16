@@ -50,6 +50,8 @@ public final class ReuseMemory: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        // Nothing here changes an edge.
+        let predecessors = OnlyPredecessors(function)
         for block in function.blocks {
             // Paired already (the pass runs again after later passes).
             if block.instructions.contains(where: { ReuseMemory.isPaired($0) }) {
@@ -68,19 +70,19 @@ public final class ReuseMemory: SilFunctionPass {
                         if let before = pending, before.sizeClass == wanted {
                             i += ReuseMemory.pair(before.release, alloc)
                             pending = none
-                        } else if let release = ReuseMemory.releaseAfter(block, i, wanted) {
+                        } else if let release = ReuseMemory.releaseAfter(block, i, wanted, predecessors) {
                             let hoisted = ReuseMemory.hoist(block, release, i)
                             i += hoisted.added
                             _ = ReuseMemory.pair(hoisted.release, alloc)
                             pending = none
                         }
                     }
-                } else if let sizeClass = ReuseMemory.releasedClass(instruction) {
+                } else if let sizeClass = ReuseMemory.releasedClass(instruction, predecessors) {
                     pending = (instruction, sizeClass)
                 } else if instruction is ApplyInst || instruction is PartialApplyInst {
                     // Not held across a call, which may recurse; but for
                     // a case's payload taken apart (Perceus's reuse token).
-                    if let before = pending, ReuseMemory.isTakenApart(before.release, block) {
+                    if let before = pending, ReuseMemory.isTakenApart(before.release, block, predecessors) {
                         i += 1
                         continue
                     }
@@ -94,7 +96,7 @@ public final class ReuseMemory: SilFunctionPass {
             let releases = block.instructions.filter({ $0 is DestroyValueInst || $0 is DestroyAddrInst }).filter({ ReuseMemory.isPaired($0) })
             for release in releases {
                 ReuseMemory.releaseEarly(function, block, release)
-                ReuseMemory.markTaken(block, release)
+                ReuseMemory.markTaken(block, release, predecessors)
             }
         }
     }
@@ -108,8 +110,8 @@ public final class ReuseMemory: SilFunctionPass {
     /// kept across the calls for the node made after them, as the frame
     /// held the enum over them before ('releaseEarly' does the same for a
     /// class's fields): no more than one object a frame.
-    public static fn isTakenApart(_ release: SilInstruction, _ block: SilBlock) -> Bool {
-        guard let destroy = release as? DestroyValueInst, destroy.value.type is EnumType, block.arguments.count == 1, let from = ReuseMemory.onlyPredecessor(block),
+    public static fn isTakenApart(_ release: SilInstruction, _ block: SilBlock, _ before: OnlyPredecessors) -> Bool {
+        guard let destroy = release as? DestroyValueInst, destroy.value.type is EnumType, block.arguments.count == 1, let from = before.only(block),
             let switchEnum = from.terminator as? SwitchEnumInst, switchEnum.value == destroy.value else {
             return false
         }
@@ -283,12 +285,12 @@ public final class ReuseMemory: SilFunctionPass {
     /// just before it — the run of reads that ends at it — that hold a
     /// class reference the object owns: where the object turns out unique,
     /// they are taken rather than copied and released ('taking').
-    static fn markTaken(_ block: SilBlock, _ release: SilInstruction) {
+    static fn markTaken(_ block: SilBlock, _ release: SilInstruction, _ before: OnlyPredecessors) {
         guard let (root, _) = ReuseMemory.released(release), let at = block.instructions.firstIndex(of: release) else {
             return
         }
 
-        if ReuseMemory.isTakenApart(release, block), let destroy = release as? DestroyValueInst {
+        if ReuseMemory.isTakenApart(release, block, before), let destroy = release as? DestroyValueInst {
             destroy.taking = ReuseMemory.copiedOut(block, at)
             return
         }
@@ -459,13 +461,13 @@ public final class ReuseMemory: SilFunctionPass {
     /// release that can be paired: a counted 'destroy_value' of a class
     /// reference, or a 'destroy_addr' of a slot holding one or a 'store
     /// [assign]' over it.
-    static fn releasedClass(_ instruction: SilInstruction) -> Int? {
+    static fn releasedClass(_ instruction: SilInstruction, _ before: OnlyPredecessors) -> Int? {
         var type: SilType? = none
         if let destroy = instruction as? DestroyValueInst, !destroy.uncounted {
             type = destroy.value.type
-        } else if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address), !ReuseMemory.isEmpty(slot, instruction) {
+        } else if let destroy = instruction as? DestroyAddrInst, !destroy.uncounted, let slot = ReuseMemory.ownedSlot(destroy.address), !ReuseMemory.isEmpty(slot, instruction, before) {
             type = slot.elementType
-        } else if let store = instruction as? StoreInst, store.kind == .Assign, let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, instruction) {
+        } else if let store = instruction as? StoreInst, store.kind == .Assign, let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, instruction, before) {
             type = slot.elementType
         }
 
@@ -493,7 +495,7 @@ public final class ReuseMemory: SilFunctionPass {
     /// made before the allocation, a 'destroy_addr' of a slot, or a
     /// 'store [assign]' over one that holds a value. Releases between of
     /// what runs no deinit (a string's) are passed over.
-    static fn releaseAfter(_ block: SilBlock, _ at: Int, _ wanted: Int) -> SilInstruction? {
+    static fn releaseAfter(_ block: SilBlock, _ at: Int, _ wanted: Int, _ before: OnlyPredecessors) -> SilInstruction? {
         let alloc = block.instructions[at]
         let silModule = block.function.owningModule
         var k = at + 1
@@ -514,7 +516,7 @@ public final class ReuseMemory: SilFunctionPass {
                 }
 
                 // Of a slot that holds nothing: no release at all.
-                if ReuseMemory.isEmpty(slot, destroy) {
+                if ReuseMemory.isEmpty(slot, destroy, before) {
                     k += 1
                     continue
                 }
@@ -522,7 +524,7 @@ public final class ReuseMemory: SilFunctionPass {
                 released = slot
                 type = slot.elementType
             } else if let store = instruction as? StoreInst, store.kind == .Assign {
-                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store) else {
+                guard let slot = ReuseMemory.ownedSlot(store.address), !ReuseMemory.isEmpty(slot, store, before) else {
                     return none
                 }
 
@@ -567,7 +569,7 @@ public final class ReuseMemory: SilFunctionPass {
     /// of none — in the block, or, from its start, in the block that alone
     /// leads to it, and so on a few blocks back ('held = none' before an
     /// 'if', the slot's end in each branch).
-    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction) -> Bool {
+    static fn isEmpty(_ slot: AllocStackInst, _ instruction: SilInstruction, _ predecessors: OnlyPredecessors) -> Bool {
         guard let first = instruction.block, let at = first.instructions.firstIndex(of: instruction) else {
             return false
         }
@@ -593,7 +595,7 @@ public final class ReuseMemory: SilFunctionPass {
                 j -= 1
             }
 
-            guard steps < 8, let only = ReuseMemory.onlyPredecessor(block) else {
+            guard steps < 8, let only = predecessors.only(block) else {
                 return false
             }
 
@@ -601,21 +603,6 @@ public final class ReuseMemory: SilFunctionPass {
             j = block.instructions.count - 1
             steps += 1
         }
-    }
-
-    /// The one block that branches to the block, or none: the entry, or a
-    /// block more than one leads to.
-    static fn onlyPredecessor(_ block: SilBlock) -> SilBlock? {
-        var found: SilBlock? = none
-        var count = 0
-        for each in block.function.blocks {
-            if each.branchesTo(block) {
-                found = each
-                count += 1
-            }
-        }
-
-        return count == 1 ? found : none
     }
 
     /// Whether the value is defined in the block at or after 'at'.

@@ -517,6 +517,15 @@ extension LlvmEmitter {
     /// A constructor that hands the runtime each describer the module made,
     /// with its type's metadata ('sable_register_describer'): what
     /// 'sable_opaque_describe' finds a value's in. None for none reached.
+    ///
+    /// A unit cannot know whether another writes out what it boxes (#928), so
+    /// it has the describers of all it boxes, and only a function that
+    /// registers them, which it names to the build (SilUnitInfo.describers)
+    /// and nothing calls: where a unit of the program may write a value out
+    /// by its describer, the build links what calls each unit's as the
+    /// program starts ('describersStart'); else the linker leaves them all
+    /// out. A plugin's are registered as it starts: the program may write
+    /// what it boxes.
     fn describerRegistration(_ silModule: SilModule) -> String? {
         var describers: (type: SilType, function: String)[>..] = []
         for (_, d) in silModule.describers {
@@ -536,7 +545,7 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.describers.register\"() {\nentry:\n")
+        let body = TextBuilder()
         for (type, function) in describers {
             body.append("  call void @sable_register_describer(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
         }
@@ -546,8 +555,46 @@ extension LlvmEmitter {
         }
 
         body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.describers.register\""
+        let registered = body.build()
+        guard let unit = silModule.unit, silModule.pluginUnit == none else {
+            helpers.append("define internal void @\"sable.describers.register\"() {\nentry:\n\(registered)")
+            return "@\"sable.describers.register\""
+        }
+
+        // Named by what it registers: two units' of the same are one.
+        let name = "@\"sable.describers.\(CacheKey.checksum(registered).slice(from: 0, to: 32))\""
+        helpers.append("define weak_odr hidden void \(name)()\(windows ? " comdat" : "") {\nentry:\n\(registered)")
+        if windows {
+            comdatNames.append(name)
+        }
+
+        unit.describers = name
+        return none
+    }
+
+    /// What registers every unit's describers, called as a library starts.
+    static var unitDescribers: String => "@\"sable.describers.units\""
+
+    /// The IR that calls each unit's registration of its describers, given
+    /// their names (SilUnitInfo.describers): a constructor, or, in a library
+    /// C links, what its start calls.
+    public static fn describersStart(_ units: String[>..], library: Bool) -> String {
+        let text = TextBuilder()
+        for unit in units {
+            text.append("declare hidden void \(unit)()\n")
+        }
+
+        text.append("\ndefine \(library ? "hidden" : "internal") void \(LlvmEmitter.unitDescribers)() {\nentry:\n")
+        for unit in units {
+            text.append("  call void \(unit)()\n")
+        }
+
+        text.append("  ret void\n}\n")
+        if !library {
+            text.append("\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr \(LlvmEmitter.unitDescribers), ptr null }]\n")
+        }
+
+        return text.build()
     }
 
     /// A constructor that hands the runtime each error eraser the module
@@ -568,7 +615,9 @@ extension LlvmEmitter {
 
         let body = TextBuilder("define internal void @\"sable.erasers.register\"() {\nentry:\n")
         for (type, function) in erasers {
-            body.append("  call void @sable_register_error_eraser(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
+            // The one of types no other is made for, with none (#945).
+            let described = type is OpaqueType ? "null" : typeMetadataGlobal(type)
+            body.append("  call void @sable_register_error_eraser(ptr \(described), ptr @\(LlvmEmitter.global(function)))\n")
         }
 
         body.append("  ret void\n}\n\n")
@@ -789,7 +838,7 @@ extension LlvmEmitter {
     /// A builtin that asks the conformance registry about a type known as the program runs.
     static fn asksRegistry(_ builtin: String) -> Bool =>
         builtin.hasPrefix("witness_table:") || builtin.hasPrefix("witness_table_required:")
-        || builtin.hasPrefix("metadata_is") || builtin == "existential_cast" || builtin.hasPrefix("class_conforms:")
+        || builtin.hasPrefix("metadata_is") || builtin == "existential_cast" || builtin == "box_error" || builtin.hasPrefix("class_conforms:")
 
     /// A constructor that hands the runtime each template table the module
     /// made (SilGen.Templates.cs), by its generic type's name, with the
@@ -1008,6 +1057,8 @@ extension LlvmEmitter {
         declare ptr @sable_metadata_field_type(ptr, i64)
         declare ptr @sable_metadata_argument(ptr, i64)
         declare ptr @sable_box_value_metadata(ptr)
+        declare ptr @sable_box_dynamic_type(ptr)
+        declare ptr @sable_box_held(ptr)
         declare i1 @sable_metadata_equal(ptr, ptr)
         declare i64 @sable_metadata_hash(ptr)
         declare i1 @sable_metadata_is_subtype(ptr, ptr)
@@ -1031,11 +1082,14 @@ extension LlvmEmitter {
         declare ptr @sable_enum_payload(ptr, ptr)
         declare ptr @sable_field_address(ptr, i64, ptr)
         declare ptr @sable_opaque_type(ptr, ptr)
+        declare ptr @sable_opaque_held_type(ptr, ptr)
+        declare ptr @sable_opaque_held(ptr, ptr)
         declare ptr @sable_opaque_describe(ptr, ptr)
         declare void @sable_register_describer(ptr, ptr)
         declare ptr @sable_opaque_debug_describe(ptr, ptr)
         declare void @sable_register_debug_describer(ptr, ptr)
         declare ptr @sable_opaque_erase_error(ptr, ptr)
+        declare ptr @sable_box_error(ptr)
         declare ptr @sable_object_ancestor(ptr, ptr)
         declare ptr @sable_structural_union_type(i64, ptr)
         declare void @sable_union_inject(ptr, ptr, ptr, ptr)
@@ -1276,6 +1330,19 @@ extension FunctionEmitter {
                 return true
             }
 
+            // Looked for in an 'any Error' the box holds too, where one may
+            // be in a box: in a unit, another may put one there.
+            case "box_dynamic_type" => {
+                let looks = function.owningModule.map({ $0.holdsErrors || $0.unit != none }) ?? true
+                line("\(result()) = call ptr @sable_\(looks ? "box_dynamic_type" : "box_value_metadata")(ptr \(operands[0]))")
+                return true
+            }
+
+            case "box_held" => {
+                line("\(result()) = call ptr @sable_box_held(ptr \(operands[0]))")
+                return true
+            }
+
             // An existential's value, where its box holds it (#299): past
             // the header, aligned as the value's type is.
             case "box_project" => {
@@ -1345,8 +1412,8 @@ extension FunctionEmitter {
                 return true
             }
 
-            case "opaque_type" => {
-                line("\(result()) = call ptr @sable_opaque_type(ptr \(operands[0]), ptr \(operands[1]))")
+            case "opaque_type", "opaque_held_type", "opaque_held" => {
+                line("\(result()) = call ptr @sable_\(builtin.name)(ptr \(operands[0]), ptr \(operands[1]))")
                 return true
             }
 
@@ -1366,6 +1433,13 @@ extension FunctionEmitter {
             case "opaque_erase_error" => {
                 let errorMetadata = opaqueMetadata(builtin.operands[0].type)
                 line("\(result()) = call ptr @sable_opaque_erase_error(ptr \(operands[0]), ptr \(errorMetadata))")
+                return true
+            }
+
+            // What a box holds as an 'any Error', by the same eraser; null for none.
+            case "box_error" => {
+                siteForRuntime()
+                line("\(result()) = call ptr @sable_box_error(ptr \(operands[0]))")
                 return true
             }
 

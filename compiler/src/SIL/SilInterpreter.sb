@@ -153,6 +153,10 @@ public final class SilInterpreter {
 
     var literals: Dictionary<StringLiteralInst, HeapString> = [:]
 
+    /// The types made as the program runs, of type arguments known only
+    /// then (SilInterpreterMetadata.sb): gone with the interpreter.
+    let ownedTypes: SilTypeOwner = SilTypeOwner()
+
     public init(_ silModule: SilModule, _ stepLimit: Int = 10_000_000, _ depthLimit: Int = 2_000) {
         self.silModule = silModule
         self.stepLimit = stepLimit
@@ -178,11 +182,19 @@ public final class SilInterpreter {
         /// they keep alive no leak.
         var immortal: (type: SilType, object: Counted)[>..] = []
 
+        /// The last address given to an object, 0 before the first
+        /// (SilInterpreterBytes.sb): an object keeps its own from one
+        /// program of a session to the next.
+        var lastIdentity: Int = 0
+
         /// The globals' storage, made as each is first reached.
         var globals: Dictionary<String, Slot> = [:]
 
         /// The globals given their initial value, and those being given it.
         var initialised: Set<String> = Set()
+
+        /// The types of the programs so far: its objects are of them.
+        let types: SilTypeOwner = SilTypeOwner()
 
         public init() { }
 
@@ -224,6 +236,11 @@ public final class SilInterpreter {
             }
 
             let made = carried ?? Session()
+            if carried != none {
+                made.types.keep(silModule.ownedTypes)
+                made.types.keep(ownedTypes)
+            }
+
             stateMade = made
             return made
         }
@@ -470,10 +487,6 @@ public final class SilInterpreter {
     /// leaked by design, and counted in 'liveObjects'.
     public var panicsCaught: Int = 0
 
-    /// The last object's 'object_address' (SilInterpreterRaw.sb): each is 16
-    /// past it, as allocations are aligned natively.
-    var nextIdentity: Int = 0x1000
-
     // SilInterpreterHeap.sb: the number each object made while a watch was
     // open was made with; the number of the last object made before each
     // open watch opened, innermost last; and how many have been made.
@@ -523,6 +536,12 @@ public final class SilInterpreter {
     var rawStarts: Int[>..] = []
     var rawNext: Int = 0x1_0000
     var loans: Loan[>..] = []
+
+    // SilInterpreterBytes.sb: what each address that a reference was
+    // written out as refers to; and the address given to each function,
+    // type's metadata and witness table, by name.
+    var addressed: Dictionary<Int, any Any> = [:]
+    var namedAddresses: Dictionary<String, Int> = [:]
 
     /// How deep the one thread is pinned (runtime/epochs.c); the raw blocks
     /// retired while it was pinned, to free as it unpins; the blocks
@@ -676,6 +695,10 @@ abstract class Counted: Hashable {
     var onStack: Bool = false
     var freed: Bool = false
 
+    /// Its address, given when first asked for (SilInterpreter.addressOf);
+    /// 0 until then.
+    var identity: Int = 0
+
     /// Its count reached zero past 'releaseNesting' nested releases: it
     /// waits to be destroyed.
     var deferred: Bool = false
@@ -754,9 +777,6 @@ final class HeapObject: Counted {
     /// The entry its weak references share, made when the first is.
     var side: WeakEntry? = none
 
-    /// Its 'object_address', given when first asked for; 0 until then.
-    var identity: Int = 0
-
     init(_ type: ClassType) {
         self.type = type
         fields = AnyValue[>..](repeating: none, count: type.fields.count)
@@ -770,6 +790,9 @@ final class HeapObject: Counted {
 final class WeakEntry {
     weak var target: HeapObject? = none
     var count: Int = 0
+
+    /// Its address, as an object's.
+    var identity: Int = 0
 
     init(_ target: HeapObject) {
         self.target = target
@@ -1243,7 +1266,11 @@ extension SilInterpreter {
         }
     }
 
+    /// The deinit, and the release of what it holds, which both see the
+    /// object alive; neither may keep it (runtime/memory.c's
+    /// release_destroyed).
     fn destroy(_ counted: Counted, _ depth: Int) throws(SilTrap) {
+        counted.strong = 1
         if let instance = counted as? HeapObject {
             // Weak references read as none from the last release on, as
             // natively (sable_weak_object_died): in its deinit, and in those
@@ -1253,8 +1280,7 @@ extension SilInterpreter {
                 instance.side = none
             }
 
-            // The deinits, the class's own and then its superclasses', see
-            // the object alive; they may not keep it.
+            // The deinits, the class's own and then its superclasses'.
             var level = instance.unmade ? none : instance.type
             while let type = level {
                 level = type.superclass
@@ -1269,15 +1295,11 @@ extension SilInterpreter {
                     continue
                 }
 
-                counted.strong = 1
                 guard let function = silModule.find(deinitName) else {
                     throw SilTrap("call to undefined @\(deinitName)")
                 }
 
                 _ = try call(function, [instance], depth + 1)
-                if counted.strong != 1 {
-                    throw SilTrap("an object outlived its deinit", located: false)
-                }
             }
 
             // A field held without being owned (BorrowCaptures) is not released.
@@ -1288,14 +1310,6 @@ extension SilInterpreter {
                 }
 
                 i -= 1
-            }
-
-            // Unowned references hold the memory, but not the object, until
-            // they go.
-            instance.deinited = true
-
-            if instance.unownedCount > 0 {
-                return
             }
         } else if let array = counted as? HeapArray {
             for element in array.elements {
@@ -1311,6 +1325,27 @@ extension SilInterpreter {
 
             // Its cells keep it, to say it is gone; it keeps them no longer.
             regionObject.cells = []
+        }
+
+        if counted.strong != 1 {
+            throw SilTrap("an object outlived its deinit", located: false)
+        }
+
+        counted.strong = 0
+        if let instance = counted as? HeapObject {
+            // One more weak reference may have been made of it meanwhile: it
+            // reads as none from here on, as those before do (release_rest).
+            if let side = instance.side {
+                side.target = none
+                instance.side = none
+            }
+
+            // Unowned references hold the memory, but not the object, until
+            // they go.
+            instance.deinited = true
+            if instance.unownedCount > 0 {
+                return
+            }
         }
 
         counted.freed = true
@@ -2650,15 +2685,7 @@ extension SilInterpreter {
 
             // A number for each object, given when first asked for, that no
             // other has: an address, natively (ObjectIdentity).
-            case "object_address" => {
-                let identified = try SilInterpreter.alive(operands[0]! as! HeapObject)
-                if identified.identity == 0 {
-                    nextIdentity += 16
-                    identified.identity = nextIdentity
-                }
-
-                return identified.identity
-            }
+            case "object_address" => return addressOf(try SilInterpreter.alive(operands[0]! as! HeapObject))
 
             case "ref_identical" => return (try SilInterpreter.alive(operands[0]! as! HeapObject)) === (try SilInterpreter.alive(operands[1]! as! HeapObject))
 
@@ -2743,24 +2770,6 @@ extension SilInterpreter {
 
             case "string_count" => return (try text(operands[0])).scalars.count
 
-            case "string_join" => {
-                let joined = TextBuilder()
-                let separator = (try text(operands[1])).value
-                if let given = operands[0] as? HeapArray {
-                    var first = true
-                    for part in (try SilInterpreter.alive(given)).elements {
-                        if !first {
-                            joined.append(separator)
-                        }
-
-                        first = false
-                        joined.append((try text(part)).value)
-                    }
-                }
-
-                return allocate(HeapString(joined.build()))
-            }
-
             case "string_count_range" => {
                 var count = 0
                 for b in try byteRange(operands, 0) {
@@ -2770,30 +2779,6 @@ extension SilInterpreter {
                 }
 
                 return count
-            }
-
-            case "string_compare_range" => return SilInterpreter.compareBytes(try byteRange(operands, 0), try byteRange(operands, 3))
-
-            case "string_utf8_find_range" => {
-                let found = SilInterpreter.indexOf(try byteRange(operands, 0), try byteRange(operands, 3))
-                return found < 0 ? -1 : SilInterpreter.integer(operands[1]) + found
-            }
-
-            case "string_utf8_find_any" => {
-                let text = try byteRange(operands, 0)
-                let ranges = (operands[3]! as! String).utf8Bytes()
-                for i in 0..<text.count {
-                    var k = 0
-                    while k + 1 < ranges.count {
-                        if text[i] >= ranges[k] && text[i] <= ranges[k + 1] {
-                            return SilInterpreter.integer(operands[1]) + i
-                        }
-
-                        k += 2
-                    }
-                }
-
-                return -1
             }
 
             case "hash_seed" => return SilInterpreter.hashSeed
@@ -2813,31 +2798,6 @@ extension SilInterpreter {
             case "sable_crypto_montgomery" => return false
 
             case "random_bits" => return Int.random(in: Int.min...Int.max)
-
-            // Scalar by scalar, as the runtime's byte search finds the same place.
-            case "string_find" => {
-                let text = (try self.text(operands[0])).scalars
-                let part = (try self.text(operands[1])).scalars
-                var i = SilInterpreter.integer(operands[2])
-                if i < 0 {
-                    i = 0
-                }
-
-                while i + part.count <= text.count {
-                    var k = 0
-                    while k < part.count && text[i + k] == part[k] {
-                        k += 1
-                    }
-
-                    if k == part.count {
-                        return i
-                    }
-
-                    i += 1
-                }
-
-                return -1
-            }
 
             // UTF-8's byte order is the scalars' order, as the runtime compares.
             case "string_compare" => return SilInterpreter.compareBytes((try text(operands[0])).utf8, (try text(operands[1])).utf8)
@@ -2863,28 +2823,14 @@ extension SilInterpreter {
                 return allocate(HeapString(SilInterpreter.join(scalars, from, to)))
             }
 
-            case "string_contains" => return (try text(operands[0])).scalars.contains(SilInterpreter.scalar(operands[1]))
-
-            case "string_index_of" => return (try text(operands[0])).scalars.firstIndex(of: SilInterpreter.scalar(operands[1])) ?? -1
-
             // A cursor, as natively, is a byte offset.
-            case "string_cursor_end", "string_utf8_count" => return (try text(operands[0])).utf8.count
+            case "string_utf8_count" => return (try text(operands[0])).utf8.count
 
             case "string_cursor_scalar" => return SilInterpreter.decodeUtf8((try text(operands[0])).utf8, SilInterpreter.integer(operands[1])).scalar
 
             case "string_cursor_next" => {
                 let at = SilInterpreter.integer(operands[1])
                 return at + SilInterpreter.decodeUtf8((try text(operands[0])).utf8, at).width
-            }
-
-            case "string_cursor_previous" => {
-                let bytes = (try text(operands[0])).utf8
-                var at = SilInterpreter.integer(operands[1]) - 1
-                while at > 0 && SilInterpreter.isContinuation(bytes[at]) {
-                    at -= 1
-                }
-
-                return at
             }
 
             case "string_utf8_at" => {
@@ -3011,21 +2957,6 @@ extension SilInterpreter {
                 }
 
                 return allocate(HeapString(.fromUtf8Lossy(SilInterpreter.bytesIn(bytes, 0, SilInterpreter.integer(operands[5])))))
-            }
-
-            case "string_trimmed" => {
-                let scalars = (try text(operands[0])).scalars
-                var start = 0
-                var end = scalars.count
-                while start < end && SilInterpreter.isWhitespace(scalars[start]) {
-                    start += 1
-                }
-
-                while end > start && SilInterpreter.isWhitespace(scalars[end - 1]) {
-                    end -= 1
-                }
-
-                return allocate(HeapString(SilInterpreter.join(scalars, start, end)))
             }
 
             case "string_split" => {
@@ -5044,14 +4975,6 @@ extension SilInterpreter {
 // ===========================================================================
 
 extension SilInterpreter {
-    /// Unicode's White_Space (PropList.txt, 16.0), as the runtime's trimming
-    /// has it.
-    static fn isWhitespace(_ c: Char) -> Bool {
-        let v = c.codePoint
-        return (v >= 0x09 && v <= 0x0D) || v == 0x20 || v == 0x85 || v == 0xA0 || v == 0x1680 || (v >= 0x2000 && v <= 0x200A) || v == 0x2028
-            || v == 0x2029 || v == 0x202F || v == 0x205F || v == 0x3000
-    }
-
     static fn isContinuation(_ b: U8) -> Bool => (b & 0xC0) == 0x80
 
     /// Whether the byte offset is where a scalar starts, or the end.
@@ -5085,29 +5008,6 @@ extension SilInterpreter {
         }
 
         return made.build()
-    }
-
-    /// Where part first is in bytes, or -1: the C#'s span IndexOf.
-    static fn indexOf(_ bytes: U8[>..], _ part: U8[>..]) -> Int {
-        if part.isEmpty {
-            return 0
-        }
-
-        var i = 0
-        while i + part.count <= bytes.count {
-            var k = 0
-            while k < part.count && bytes[i + k] == part[k] {
-                k += 1
-            }
-
-            if k == part.count {
-                return i
-            }
-
-            i += 1
-        }
-
-        return -1
     }
 
     /// The sign of the byte-wise comparison of two runs: the C#'s

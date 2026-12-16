@@ -32,6 +32,9 @@ public final class ReuseAcrossBranches: SilFunctionPass {
     }
 
     public fn run(_ function: SilFunction) {
+        // Nothing here changes an edge.
+        let predecessors = OnlyPredecessors(function)
+
         // A release moved may be moved again, from a branch that allocates
         // nothing before branching again.
         var rounds = 0
@@ -39,7 +42,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
         while moved && rounds < ReuseAcrossBranches.depth {
             moved = false
             for block in function.blocks {
-                if ReuseAcrossBranches.sink(function, block) {
+                if ReuseAcrossBranches.sink(function, block, predecessors) {
                     moved = true
                 }
             }
@@ -53,7 +56,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
 
     /// Moves the release that ends the block into the blocks it branches
     /// to, where that lets one of them reuse its memory.
-    static fn sink(_ function: SilFunction, _ block: SilBlock) -> Bool {
+    static fn sink(_ function: SilFunction, _ block: SilBlock, _ predecessors: OnlyPredecessors) -> Bool {
         guard let terminator = block.terminator, terminator is BranchInst || terminator is CondBranchInst || terminator is SwitchEnumInst else {
             return false
         }
@@ -64,7 +67,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
         }
 
         for i in 0..<targets.count {
-            if ReuseMemory.onlyPredecessor(targets[i]) !== block {
+            if predecessors.only(targets[i]) !== block {
                 return false
             }
 
@@ -88,7 +91,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
         }
 
         let release = block.instructions[at]
-        guard !ReuseMemory.isPaired(release), let sizeClass = ReuseMemory.releasedClass(release), let (root, type) = ReuseAcrossBranches.released(release),
+        guard !ReuseMemory.isPaired(release), let sizeClass = ReuseMemory.releasedClass(release, predecessors), let (root, type) = ReuseAcrossBranches.released(release),
             ForwardCopies.movesUnseen(function, type) else {
             return false
         }
@@ -100,7 +103,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
             }
         }
 
-        if !targets.contains(where: { ReuseAcrossBranches.allocates($0, sizeClass, ReuseAcrossBranches.depth) }) {
+        if !targets.contains(where: { ReuseAcrossBranches.allocates($0, sizeClass, ReuseAcrossBranches.depth, predecessors) }) {
             return false
         }
 
@@ -128,14 +131,14 @@ public final class ReuseAcrossBranches: SilFunctionPass {
     /// calls or releases another of the class, as ReuseMemory pairs them; or
     /// makes values alone and branches on to blocks that do, each reached
     /// from it alone, through no more than 'depth' branches.
-    static fn allocates(_ block: SilBlock, _ sizeClass: Int, _ depth: Int) -> Bool {
+    static fn allocates(_ block: SilBlock, _ sizeClass: Int, _ depth: Int, _ predecessors: OnlyPredecessors) -> Bool {
         var inert = true
         for instruction in block.instructions {
             if let alloc = instruction as? AllocRefInst, ReuseMemory.isMadeOnTheHeap(alloc), ReuseMemory.sizeClass(alloc.classType) == sizeClass {
                 return true
             }
 
-            if instruction is ApplyInst || instruction is PartialApplyInst || ReuseMemory.releasedClass(instruction) != none {
+            if instruction is ApplyInst || instruction is PartialApplyInst || ReuseMemory.releasedClass(instruction, predecessors) != none {
                 return false
             }
 
@@ -148,7 +151,7 @@ public final class ReuseAcrossBranches: SilFunctionPass {
             return false
         }
 
-        return block.successors.contains(where: { $0 !== block && ReuseMemory.onlyPredecessor($0) === block && ReuseAcrossBranches.allocates($0, sizeClass, depth - 1) })
+        return block.successors.contains(where: { $0 !== block && predecessors.only($0) === block && ReuseAcrossBranches.allocates($0, sizeClass, depth - 1, predecessors) })
     }
 
     /// Whether the instruction only makes a value, of what it is given: a

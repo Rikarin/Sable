@@ -85,18 +85,6 @@ public final class CanonicalLoops: SilFunctionPass {
         return predecessors
     }
 
-    /// Whether the block 'of' is dominated by 'by': the C#'s 'dominators[of].Contains(by)'.
-    static fn dominated(_ dominators: Dictionary<SilBlock, Set<SilBlock>>, _ of: SilBlock, _ by: SilBlock) -> Bool => dominators[of]!.contains(by)
-
-    /// The C#'s 'dominators.TryGetValue(of, out var d) && d.Contains(by)'.
-    static fn knownDominated(_ dominators: Dictionary<SilBlock, Set<SilBlock>>, _ of: SilBlock, _ by: SilBlock) -> Bool {
-        if let d = dominators[of] {
-            return d.contains(by)
-        }
-
-        return false
-    }
-
     /// Where the value is among the arguments, by identity; -1 when it is not.
     static fn argumentIndex(_ arguments: SilArgument[>..], _ value: SilValue) -> Int => arguments.firstIndex(where: { $0 === value }) ?? -1
 
@@ -106,7 +94,8 @@ public final class CanonicalLoops: SilFunctionPass {
     /// which each case block now takes.
     static fn threadSwitches(_ function: SilFunction) -> Bool {
         let predecessors = CanonicalLoops.predecessors(function)
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
+        let known = UsesOnce(function)
         for block in function.blocks {
             if block === function.entry || block.instructions.count != 1 {
                 continue
@@ -166,7 +155,7 @@ public final class CanonicalLoops: SilFunctionPass {
             }
 
             // Where each branch goes: the payload passed on as the case's block takes it.
-            let uses = Uses(function)
+            let uses = known.get()
             var routes: (branch: BranchInst, made: EnumInst, target: SilBlock, payload: Bool)[>..] = []
             for predecessor in incoming {
                 let branch = predecessor.terminator as! BranchInst
@@ -221,7 +210,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             if others.contains(where: { o in
                 uses.of(o).contains(where: { u in
-                    !targets.contains(where: { t in CanonicalLoops.knownDominated(dominators, u.block!, t) })
+                    !targets.contains(where: { t in dominators.dominates(t, u.block!) })
                 })
             }) {
                 continue
@@ -232,7 +221,7 @@ public final class CanonicalLoops: SilFunctionPass {
                 for other in others {
                     let taken = target.addArgument(other.type, guaranteed: other.isGuaranteed)
                     for user in uses.of(other) {
-                        if CanonicalLoops.dominated(dominators, user.block!, target) {
+                        if dominators.dominates(target, user.block!) {
                             for i in 0..<user.operands.count {
                                 if user.operands[i] === other {
                                     user.setOperand(i, taken)
@@ -272,6 +261,7 @@ public final class CanonicalLoops: SilFunctionPass {
     static fn removeBlock(_ function: SilFunction, _ block: SilBlock) {
         if let at = function.blocks.firstIndex(where: { $0 === block }) {
             function.blocks.remove(at: at)
+            block.letGo()
         }
     }
 
@@ -292,7 +282,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// unchanged, and the block goes.
     static fn oneHeader(_ function: SilFunction) -> Bool {
         let predecessors = CanonicalLoops.predecessors(function)
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         for block in function.blocks {
             if block === function.entry || block.instructions.count != 1 {
                 continue
@@ -319,7 +309,7 @@ public final class CanonicalLoops: SilFunctionPass {
             // it let in too.
             var turns: SilBlock[>..] = []
             for p in predecessors[block]! {
-                if CanonicalLoops.dominated(dominators, p, block) {
+                if dominators.dominates(block, p) {
                     turns.append(p)
                 }
             }
@@ -337,7 +327,7 @@ public final class CanonicalLoops: SilFunctionPass {
             var all = turns
             all.append(contentsOf: others)
             if turns.isEmpty || others.isEmpty || fromBlock != 1 || predecessors[test.whenTrue]!.count != 1
-                || all.contains(where: { p in !CanonicalLoops.dominated(dominators, p, test.whenTrue) })
+                || all.contains(where: { p in !dominators.dominates(test.whenTrue, p) })
                 || others.contains(where: { p in
                     if p.terminator is BranchInst {
                         return false
@@ -424,7 +414,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// block that goes round of a loop whose body is a choice (VersionLoops).
     static fn oneLatch(_ function: SilFunction) {
         let predecessors = CanonicalLoops.predecessors(function)
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         let headers = function.blocks
         for header in headers {
             guard let test = CanonicalLoops.test(header), let condition = test.condition as? BuiltinInst, condition.operands.count == 2,
@@ -438,14 +428,14 @@ public final class CanonicalLoops: SilFunctionPass {
 
             var turns: SilBlock[>..] = []
             for p in predecessors[header]! {
-                if CanonicalLoops.dominated(dominators, p, header) {
+                if dominators.dominates(header, p) {
                     turns.append(p)
                 }
             }
 
             if turns.count < 2 || SilEdit.distinct(turns).count != turns.count || predecessors[header]!.count - turns.count != 1
                 || turns.contains(where: { p in
-                    if !CanonicalLoops.dominated(dominators, p, test.whenTrue) {
+                    if !dominators.dominates(test.whenTrue, p) {
                         return true
                     }
 
@@ -557,7 +547,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
     /// A loop header's 'i >= n' that leaves when true, as 'i < n' that stays.
     static fn testBelow(_ function: SilFunction) {
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         let uses = Uses(function)
         for header in function.blocks {
             guard let test = header.terminator as? CondBranchInst, let atLeast = test.condition as? BuiltinInst, atLeast.name == "cmp_ge_Int" else {
@@ -566,7 +556,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
             if atLeast.block !== header || uses.of(atLeast).count != 1
                 || !function.blocks.contains(where: { b in
-                    b.branchesTo(header) && CanonicalLoops.knownDominated(dominators, b, header)
+                    b.branchesTo(header) && dominators.dominates(header, b)
                 }) {
                 continue
             }
@@ -584,7 +574,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// An array a counted loop appends to every turn, given its count first and written by index.
     static fn countAppends(_ function: SilFunction) {
         let predecessors = CanonicalLoops.predecessors(function)
-        let dominators = SilVerifier.dominators(function)
+        let dominators = DominatorTree(function)
         let uses = Uses(function)
         var scopes = 0
         for block in function.blocks {
@@ -731,7 +721,7 @@ public final class CanonicalLoops: SilFunctionPass {
                 continue
             }
 
-            if made.address !== slot || !CanonicalLoops.dominated(dominators, preheader, made.block!)
+            if made.address !== slot || !dominators.dominates(made.block!, preheader)
                 || uses.of(slot).contains(where: { u in u !== made && u !== append && reaching.contains(u.block!) }) {
                 continue
             }
@@ -783,7 +773,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// The array a slot holds as the loop starts, when one store on the way
     /// to it puts it there, and no other store can come before the loop: the
     /// array, a copy of it or a slice of all of it. Else the slot.
-    static fn stored(_ slot: SilValue, _ preheader: SilBlock, _ reaching: Set<SilBlock>, _ dominators: Dictionary<SilBlock, Set<SilBlock>>, _ uses: Uses) -> SilValue {
+    static fn stored(_ slot: SilValue, _ preheader: SilBlock, _ reaching: Set<SilBlock>, _ dominators: DominatorTree, _ uses: Uses) -> SilValue {
         var stores: StoreInst[>..] = []
         for u in uses.of(slot) {
             if let s = u as? StoreInst, s.address === slot, reaching.contains(s.block!) {
@@ -791,7 +781,7 @@ public final class CanonicalLoops: SilFunctionPass {
             }
         }
 
-        if stores.count != 1 || !CanonicalLoops.dominated(dominators, preheader, stores[0].block!) {
+        if stores.count != 1 || !dominators.dominates(stores[0].block!, preheader) {
             return slot
         }
 
@@ -810,7 +800,7 @@ public final class CanonicalLoops: SilFunctionPass {
     /// Whether the array's count is known to be below 'shortLoop' where the
     /// loop starts: a branch on its count against a literal
     /// ('items.count <= 1') that the loop is reached from only one way of.
-    static fn knownShort(_ array: SilValue, _ preheader: SilBlock, _ dominators: Dictionary<SilBlock, Set<SilBlock>>, _ uses: Uses) -> Bool {
+    static fn knownShort(_ array: SilValue, _ preheader: SilBlock, _ dominators: DominatorTree, _ uses: Uses) -> Bool {
         for use in uses.of(array) {
             guard let counted = use as? BuiltinInst, counted.name == "array_count" else {
                 continue
@@ -856,7 +846,7 @@ public final class CanonicalLoops: SilFunctionPass {
 
                 let taken = whenTrue ? branch.whenTrue : branch.whenFalse
                 let other = whenTrue ? branch.whenFalse : branch.whenTrue
-                if taken !== other && CanonicalLoops.knownDominated(dominators, preheader, taken) {
+                if taken !== other && dominators.dominates(taken, preheader) {
                     var into = 0
                     for b in taken.function.blocks {
                         if b.branchesTo(taken) {

@@ -23,7 +23,35 @@ per normalised set.
 
 **Bounded, not open.** A structural union may not contain `any P` for a
 protocol with open conformance, because the case set would not be closed. This
-is the restriction that makes exhaustiveness checking decidable.
+is the restriction that makes exhaustiveness checking decidable. `any Error` is
+the exception, as what a throw of several error types widens to: a union with it
+is any error at all, so its other members are Errors too, and `Int | any Error`
+is refused (S3150).
+
+**An existential holds what the union holds.** A union put in an existential
+— an `any Any`, or in code generic over what it catches an `any Debug` or an
+`any Error` of a union of errors — is the value it holds, as the type that
+value has: no existential holds a union. Of
+
+```sable
+let u: Int | String = 3
+let a: any Any = u
+```
+
+`a` is the `any Any` that `3` is: `a is Int`, `a as? Int` is 3, `type(of: a)`
+is `Int`, its witnesses are Int's, and nothing tells it was ever a union's.
+That is so wherever the box is made: in generic code with `T` the union, in
+code compiled once for every type (docs/06 §6.2), and in another unit or
+package, as the code that asks the box cannot know which type was written
+where it was made. Only the value itself is so: an array, a tuple or an
+optional of unions is boxed as the type it is (a boxed `(Int | String)?` is
+no `Int`, as a boxed `Int?` is none).
+
+The other way, a value is one of a union where it is one of the union's
+types: `x is (Int | String)`, `x as? (Int | String)` and the patterns ask an
+existential for each of them in turn, and so get back a union that was put in,
+or any value that could have been. A `Type` agrees: `Int.self` is a subtype of
+`(Int | String).self`. `type(of: u)` of the union itself stays its static type.
 
 ---
 
@@ -36,6 +64,29 @@ A conformance exists only if declared, in the type's declaration or an
 declared only in the module that defines `T` or the module that defines `P`.
 This guarantees at most one conformance per pair, globally, which is what makes
 `any P` sound and makes conformance lookup a static map rather than a search.
+
+Nor does what a conformance *means* depend on the program it is compiled
+into. The members that meet its requirements, and the protocol's defaults where
+none does, are chosen once, from what the file that declares the conformance
+sees: the type's own members, its module's, and those of extensions whose
+module that file imports (spec/SYNTAX.md §11). With
+
+```sable
+// module App.A
+public protocol Named { fn title() -> String }
+extension Named { public fn title() -> String => "A's default" }
+public struct Dot: Named { }
+
+// module App.B
+import App.A
+extension Dot { public fn title() -> String => "B's" }
+```
+
+`Dot`'s `title` as a `Named` is the default everywhere, in App.B too, and
+`dot.title()` is App.B's in the files that see it. The checker and the code
+generator ask one rule (`ConformanceSight.sb`). The conformance itself is seen
+everywhere, whatever a file imports: a generic given the type by a module that
+knows of the conformance works in a library that does not.
 
 The escape hatch for the third-party case is a wrapper struct:
 
@@ -123,6 +174,58 @@ a demand-driven graph with cycle detection; a genuinely circular requirement
 (`where Self.Slice == Self.Slice.Slice` with no base case) is reported as an
 error rather than hanging.
 
+### Conditional conformance
+
+```sable
+extension Box: Drawable where T: Drawable { … }
+```
+
+The condition goes with the conformance, however a type comes by it. A
+protocol's extension may have one, and a type that conforms to the protocol
+has the other conformance where it meets the condition itself:
+
+```sable
+extension Shape: Drawable where Self: Named { … }
+```
+
+Of the types that conform to `Shape` those that are `Named` are `Drawable`,
+and no others. A subclass of a `Box<Int>` is `Drawable` where a `Box<Int>` is.
+Where the condition isn't met there is no conformance: not to `any Drawable`,
+to a constraint, nor for `as?` and `is`, and the members the extension gives
+are not there. The message says which condition it was (`'Shape' conforms to
+'Drawable' only where 'Self: Named'`). Inside an extension its own condition
+is given, for the requirements of the conformance it declares too.
+
+A `Box<T>` is `Drawable` where its `T` is: whether a `Box<Box<Int>>` conforms
+asks whether a `Box<Int>` does, which asks whether an `Int` does. `@derive` on
+a generic type gives such a conformance too, which asks about the type's
+fields. An extension may require anything, of any type, so the asking could go
+on for ever (`where Box<Box<T>>: Drawable`). Two rules end it:
+
+- **A conformance does not hold because of itself.** `where Box<T>: Drawable`
+  asks the question it is there to answer, so no `Box` conforms by it. The
+  exception is a derived one: a tree whose fields are trees of the same type
+  is `Equatable` where the rest of it is.
+- **The types asked about have to get smaller.** A type's size is the number of
+  types it is written with. Within one question an extension may be asked
+  again about a smaller type as often as it takes, so no nesting is too deep,
+  but about one that is no smaller than an earlier one only a hundred times,
+  and not about one of ten thousand types or more. After that it does not hold.
+
+An extension, or a `@derive`, that breaks either rule for its own parameters
+is an error where it is declared, used or not (S3671), and the message writes
+out what asked what. A chain that only certain arguments make, through an
+associated type larger than the type it is read from, is found where it is
+asked: the conformance does not hold there, `as? any Drawable` gives `none`,
+and an error that says a type does not conform writes out the chain.
+
+Haskell wants every condition to be about a smaller type than the conformance
+(the Paterson conditions), which refuses conditions that do end; Rust counts
+depth alone (`recursion_limit`), which refuses a type nested deeper than that.
+Counting only the steps that get no smaller does neither: every endless chain
+asks some one extension without end, and has to take such steps, as a size
+cannot shrink for ever.
+
 ### Default implementations and dispatch
 
 A protocol extension member that is **not** a protocol requirement is
@@ -185,6 +288,11 @@ error[S6003]: match is not exhaustive
 note: '.Poly' was added to 'union Shape' in module Geometry
 help: add a case, or 'default => ...'
 ```
+
+A case for a type covers each member of a structural union that always is one:
+the type itself, a class derived from it, a type that conforms to the protocol
+(`case let n as any Named`), and, for a narrower union, its own members. One that
+only some values of a member match, as a subclass, covers nothing.
 
 `@frozen` unions promise never to gain a case, so downstream modules may match
 them exhaustively without `default`. Non-`@frozen` public unions require a
@@ -327,6 +435,13 @@ subtyping family but deliberately more limited to keep it fast and predictable.
 | Literal types from context | Public API signatures |
 | Union case from leading-dot syntax | |
 
+An argument says what a type parameter is by its own type, and, where that
+does not, by the types it derives from or conforms to: with
+`class Ints: Box<Int>`, `show(Ints())` for `fn show<T>(_ box: Box<T>)` makes
+`T` an `Int`, and so does a type conforming to `Source<Int>` given for an
+`any Source<T>`. Two conformances that would give different types say
+nothing. An overload that fits without this is chosen over one that needs it.
+
 Inference goes both ways. A generic call, initialiser or static member
 whose type parameters its arguments do not settle takes them from the type
 the context asks for: `let v: SIMD<F32, 4> = SIMD(repeating: 1)`,
@@ -382,6 +497,17 @@ inside `if c != none` (or after `guard c != none`, or in the body of
 `while c != none`), `c` is still the optional it is declared wherever an
 optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`
 and the optional's own members (`c.map { … }`) all work as they do outside.
+So do `c === none`, a `match` or `if case` with a pattern of an
+optional's (`none`, `let v?`, `.Some(let v)`), a `switch` with `none` or another
+optional in a case, and an expression that gives one
+of several values where `c` is one of them: `if let o = b ? c : d`, nested or
+parenthesised, a `match`, `if` or `unsafe` block as a value, a `try`,
+`await` or `move` of one. A `match` or `if` giving `c` first and `none`, or another
+optional, after it gives an optional, as it does outside.
+
+Nothing else reads `c` as the optional: `let q = c` and `let q = b ? c : c` give
+`q` the narrowed type, as a closure's result has it, and a call chooses its
+overload by it.
 
 ---
 
@@ -434,9 +560,10 @@ The subtyping relation is deliberately small:
   T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
-  T            <: any P        when T: P  (existential erasure, boxes)
+  T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
+  A | B        <: any Any                 (what the union holds, boxed: §3.1)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)
@@ -543,10 +670,11 @@ as and hashes as the String of its scalars, of whatever string, so:
   where it lies — an integer, or a float's digits, cut from a line parse
   with no allocation.
 
-The runtime reads a piece through forms of its string calls over a range of
-bytes: counted (`string_count_range`), compared (`string_compare_range`),
-searched (`string_utf8_find_range`; from the end, in Sable) and parsed
-as a float (`string_to_F64`, `string_to_F32`). A
+A piece is read through forms of a string's calls over a range of its
+bytes: compared and searched, from either end, in Sable (`Runtime`'s
+`compareStrings`, `findUtf8` and `findLastUtf8`), and in the runtime counted
+(`string_count_range`) and parsed as a float (`string_to_F64`,
+`string_to_F32`). A
 Substring's iterator is String's, walking its string's bytes up to the
 piece's end. A piece hashes as a string of its bytes (Sable.Core's
 `String.hash(utf8From:to:key:)`), so a piece and its String hash alike.

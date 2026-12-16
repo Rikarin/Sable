@@ -21,12 +21,14 @@
 // a cycle is written from the object made first, and the reference back to
 // that object is the one suggested to be weak.
 
-// Open addressing, by address; a removed object leaves a tombstone. Every
-// thread makes and frees objects, so the sets are taken under a lock.
+// Open addressing, by address; a removed object leaves a tombstone, and the
+// set is built again as large as those in it ask for, as the weak references'
+// tables are (references.c). Every thread makes and frees objects, so the sets
+// are taken under a lock.
 typedef struct ObjectSet {
     SableObject **slots;
     uint64_t *serials; // the number each was made with; in birth_set, the address of its frames
-    size_t capacity, used;
+    size_t capacity, count, used; // 'used' counts the tombstones too
 } ObjectSet;
 
 static SpinLock tracked_lock;
@@ -57,46 +59,52 @@ static size_t set_slot(const ObjectSet *set, const SableObject *object) {
     return (size_t)h & (set->capacity - 1);
 }
 
-static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial);
+enum { SET_LEAST = 1024 };
 
-static void set_grow(ObjectSet *set) {
-    SableObject **old = set->slots;
-    uint64_t *old_serials = set->serials;
-    size_t old_capacity = set->capacity;
-    set->capacity = old_capacity < 1024 ? 1024 : old_capacity * 2;
-    set->slots = calloc(set->capacity, sizeof(SableObject *));
-    set->serials = calloc(set->capacity, sizeof(uint64_t));
-    if (set->slots == NULL || set->serials == NULL) {
-        sable_trap("out of memory");
-    }
-
-    set->used = 0;
-    for (size_t i = 0; i < old_capacity; i++) {
-        if (old[i] != NULL && old[i] != TRACKED_GONE) {
-            set_insert(set, old[i], old_serials[i]);
-        }
-    }
-
-    free(old);
-    free(old_serials);
-}
-
-static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial) {
-    if ((set->used + 1) * 2 > set->capacity) {
-        set_grow(set);
-    }
-
+// An object into the set, which has room for it.
+static void set_place(ObjectSet *set, SableObject *object, uint64_t serial) {
     size_t i = set_slot(set, object);
     while (set->slots[i] != NULL && set->slots[i] != TRACKED_GONE) {
         i = (i + 1) & (set->capacity - 1);
     }
 
-    if (set->slots[i] == NULL) {
-        set->used++;
-    }
-
+    set->used += set->slots[i] == NULL;
+    set->count++;
     set->slots[i] = object;
     set->serials[i] = serial;
+}
+
+// The set built again with so many places and no tombstones: false, and as it
+// was, where there is no memory for them.
+static bool set_build(ObjectSet *set, size_t capacity) {
+    ObjectSet built = { .slots = calloc(capacity, sizeof(SableObject *)), .serials = calloc(capacity, sizeof(uint64_t)), .capacity = capacity };
+    if (built.slots == NULL || built.serials == NULL) {
+        free(built.slots);
+        free(built.serials);
+        return false;
+    }
+
+    for (size_t i = 0; i < set->capacity; i++) {
+        if (set->slots[i] != NULL && set->slots[i] != TRACKED_GONE) {
+            set_place(&built, set->slots[i], set->serials[i]);
+        }
+    }
+
+    free(set->slots);
+    free(set->serials);
+    *set = built;
+    return true;
+}
+
+static void set_insert(ObjectSet *set, SableObject *object, uint64_t serial) {
+    if ((set->used + 1) * 2 > set->capacity) {
+        size_t capacity = set->capacity == 0 ? SET_LEAST : set->capacity;
+        if (!set_build(set, set->count > capacity / 8 * 3 ? capacity * 2 : capacity)) {
+            sable_trap("out of memory");
+        }
+    }
+
+    set_place(set, object, serial);
 }
 
 // Out of the set: what was kept with it, or 0 when it was not there.
@@ -107,8 +115,14 @@ static uint64_t set_remove(ObjectSet *set, const SableObject *object) {
 
     for (size_t i = set_slot(set, object); set->slots[i] != NULL; i = (i + 1) & (set->capacity - 1)) {
         if (set->slots[i] == object) {
+            uint64_t serial = set->serials[i];
             set->slots[i] = TRACKED_GONE;
-            return set->serials[i];
+            set->count--;
+            if (set->count < set->capacity / 16 && set->capacity > SET_LEAST) {
+                set_build(set, set->capacity / 4 > SET_LEAST ? set->capacity / 4 : SET_LEAST); // or it stays as large as it is
+            }
+
+            return serial;
         }
     }
 
@@ -928,7 +942,7 @@ static void heap_types(Buffer *out) {
     }
 
     spin_lock(&tracked_lock);
-    LeakedType *types = calloc(leak_set.used + 1, sizeof(LeakedType));
+    LeakedType *types = calloc(leak_set.count + 1, sizeof(LeakedType));
     int64_t type_count = 0;
     for (size_t i = 0; i < leak_set.capacity && types != NULL; i++) {
         SableObject *object = leak_set.slots[i];

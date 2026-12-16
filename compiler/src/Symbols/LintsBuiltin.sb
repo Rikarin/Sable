@@ -550,7 +550,7 @@ final class UnusedImportLint: Lint {
                 }
             }
 
-            if used {
+            if used || UnusedImportLint.givesWitness(context.compilation, unit.members, imported) {
                 continue
             }
 
@@ -570,8 +570,106 @@ final class UnusedImportLint: Lint {
         }
     }
 
+    /// Whether a conformance the file declares may be met by what the
+    /// module's extensions give the type or the protocols: the file that
+    /// declares it has to see the module for that, and names nothing.
+    static fn givesWitness(_ compilation: Compilation, _ declarations: SyntaxList<SyntaxNode>, _ imported: ModuleSymbol) -> Bool {
+        for declaration in declarations {
+            guard let declared = compilation.getDeclaredSymbol(declaration) else {
+                continue
+            }
+
+            var pending: TypeSymbol[>..] = []
+            if let ext = declared as? ExtensionSymbol, !ext.conformances.isEmpty {
+                pending = ext.conformances
+                pending.append(ext.extendedType)
+            } else if let type = declared as? NamedTypeSymbol, !type.baseTypes.isEmpty {
+                pending = [type]
+            }
+
+            var visited = Set<Symbol>()
+            while !pending.isEmpty {
+                let next = pending.removeLast()
+                for part in CompositionTypeSymbol.partsOf(next) {
+                    guard let type = (part as? NamedTypeSymbol)?.originalDefinition, visited.insert(type) else {
+                        continue
+                    }
+
+                    if type.members.contains(where: { UnusedImportLint.isGiven($0, imported) }) {
+                        return true
+                    }
+
+                    pending.append(contentsOf: type.baseTypes)
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Whether a member is one the module's extension gives a type of
+    /// another module, which files see by importing it.
+    static fn isGiven(_ member: Symbol, _ imported: ModuleSymbol) -> Bool {
+        guard let ext = member.containingSymbol as? ExtensionSymbol, let home = ext.declaringModule, home === imported else {
+            return false
+        }
+
+        return !ext.isAtHome && (member.declaredAccessibility == .Public || member.declaredAccessibility == .Package)
+    }
+
+    /// The names by which a file uses what a module gives a type of
+    /// another: the members' own; for an initialiser, which is called by the
+    /// type's, that; and for a subscript the bracket that calls it.
+    static fn addGiven(_ type: NamedTypeSymbol, _ imported: ModuleSymbol, _ names: inout Set<String>) {
+        for member in type.members {
+            if let nested = member as? NamedTypeSymbol {
+                addGiven(nested, imported, &names)
+            }
+
+            guard UnusedImportLint.isGiven(member, imported) else {
+                continue
+            }
+
+            names.insert(member.name)
+            if let function = member as? FunctionSymbol {
+                if function.functionKind == .Initializer {
+                    names.insert(type.name)
+                } else if function.functionKind == .Subscript || function.name == "[]" {
+                    names.insert("[")
+                } else if function.name == "()" {
+                    names.insert("(")
+                }
+            }
+        }
+
+        // And what the protocols it conforms the type to give it.
+        for ext in type.foreignExtensions {
+            guard let home = ext.declaringModule, home === imported else {
+                continue
+            }
+
+            var pending = ext.conformances
+            var visited = Set<Symbol>()
+            while !pending.isEmpty {
+                let next = pending.removeLast()
+                for part in CompositionTypeSymbol.partsOf(next) {
+                    guard let proto = (part as? NamedTypeSymbol)?.originalDefinition, visited.insert(proto) else {
+                        continue
+                    }
+
+                    for member in proto.members {
+                        names.insert(member.name)
+                    }
+
+                    pending.append(contentsOf: proto.baseTypes)
+                }
+            }
+        }
+    }
+
     /// What a file could name from a module: its declarations, the members
-    /// its extensions add to other modules' types, and its operators.
+    /// its extensions add to other modules' types and to arrays, and its
+    /// operators.
     static fn namesFrom(_ compilation: Compilation, _ imported: ModuleSymbol) -> Set<String> {
         var names = Set<String>()
         for member in imported.members {
@@ -588,9 +686,15 @@ final class UnusedImportLint: Lint {
                     continue
                 }
 
-                for member in type.members {
-                    let declarations = member.declarations
-                    if !declarations.isEmpty, let scope = compilation.fileScopeOf(declarations[0]), scope.moduleSymbol === imported {
+                addGiven(type, imported, &names)
+            }
+        }
+
+        for carrier in compilation.arrayExtensions {
+            addGiven(carrier, imported, &names)
+            if let home = carrier.containingSymbol as? ModuleSymbol, home === imported {
+                for base in carrier.baseTypes {
+                    for member in (base as? NamedTypeSymbol)?.originalDefinition.members ?? [] {
                         names.insert(member.name)
                     }
                 }

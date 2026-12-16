@@ -1,0 +1,325 @@
+module Compiler.SIL
+
+// A pattern that takes a @noncopy value apart: 'let (f, n) = move t',
+// 'match move t { case (let f, let n) => … }', 'if let (f, n) = next()'
+// (#989). SilGenLowerPatterns.sb binds copies of what it finds, as the value
+// stays its holder's; one that cannot be copied is taken to pieces instead,
+// each binding having its own and the rest destroyed.
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a pattern does with a name it binds.
+enum PatternBinding {
+    /// Gives it the value: a copy of one held elsewhere.
+    Binds
+
+    /// Nothing: the value is only tested, and taken apart after.
+    Tests
+
+    /// Lends it the value while a 'where' is asked.
+    Lends
+}
+
+extension FunctionLowering {
+    /// Whether a statement that owns 'subject' takes it apart by 'pattern':
+    /// it cannot be copied, nor can something a name in the pattern binds.
+    fn takesInPieces(_ pattern: BoundPattern, _ subject: SilValue) -> Bool {
+        return isOwned(subject) && SilGen.isMoveOnly(subject.type) && !SilType.mentionsOpaque(subject.type) && !SilType.isIndirect(subject.type)
+            && bindsMoveOnly(pattern) && canTake(pattern, subject.type)
+    }
+
+    /// Whether a name the pattern binds has a value that cannot be copied.
+    fn bindsMoveOnly(_ pattern: BoundPattern) -> Bool {
+        if let binding = pattern as? BoundBindingPattern {
+            return lowerType(binding.local.type).map({ SilGen.isMoveOnly($0) }) ?? false
+        }
+
+        if let test = pattern as? BoundTypeTestPattern {
+            return test.local != none && (lowerType(test.testedType).map({ SilGen.isMoveOnly($0) }) ?? false)
+        }
+
+        return pattern.children.contains(where: { child in
+            if let inner = child as? BoundPattern {
+                return bindsMoveOnly(inner)
+            }
+
+            return false
+        })
+    }
+
+    /// Whether 'taking' can take a value of 'type' apart by the pattern:
+    /// through tuples, optionals and the cases of unions. A struct is whole
+    /// as long as it lives, and an array's elements stay in it.
+    fn canTake(_ pattern: BoundPattern, _ type: SilType) -> Bool {
+        if pattern is BoundBindingPattern || pattern is BoundExpressionPattern || !FunctionLowering.binds(pattern) {
+            return true
+        }
+
+        if let tuple = pattern as? BoundTuplePattern, let tupleType = type as? TupleType, tuple.elements.count == tupleType.elements.count {
+            return canTakeAll(tuple.elements, tupleType)
+        }
+
+        guard let enumType = type as? EnumType, let held = caseOf(pattern, enumType), !generator.isIndirect(enumType, held.index) else {
+            return false
+        }
+
+        guard let payloadType = enumType.cases[held.index].payload else {
+            return false
+        }
+
+        if pattern is BoundTypeTestPattern {
+            return true
+        }
+
+        if held.payload.count == 1 && held.isWhole {
+            return canTake(held.payload[0], payloadType)
+        }
+
+        if let parts = payloadType as? TupleType, parts.elements.count == held.payload.count {
+            return canTakeAll(held.payload, parts)
+        }
+
+        return false
+    }
+
+    fn canTakeAll(_ patterns: BoundPattern[>..], _ type: TupleType) -> Bool {
+        for (i, pattern) in patterns.enumerated() {
+            if !canTake(pattern, type.elements[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The case of an enum a pattern finds, and the patterns of its payload:
+    /// 'isWhole' where the one there is has all of it.
+    fn caseOf(_ pattern: BoundPattern, _ type: EnumType) -> (index: Int, payload: BoundPattern[>..], isWhole: Bool)? {
+        var index = -1
+        var payload: BoundPattern[>..] = []
+        var isWhole = true
+        if let unionCase = pattern as? BoundUnionCasePattern {
+            index = type.caseIndex(unionCase.unionCase.name)
+            payload = unionCase.payload
+            isWhole = unionCase.unionCase.payload.count == 1
+        } else if let somePattern = pattern as? BoundSomePattern {
+            index = type.caseIndex("Some")
+            payload = [somePattern.payload]
+        } else if let test = pattern as? BoundTypeTestPattern, generator.isUnion(type), let tested = lowerType(test.testedType) {
+            if let unionType = StructuralUnionTypeSymbol.of(sub(test.inputType)), asksCases(unionType, test.testedType) {
+                return none
+            }
+
+            index = type.cases.firstIndex(where: { $0.payload == tested }) ?? -1
+        }
+
+        return index < 0 ? none : (index: index, payload: payload, isWhole: isWhole)
+    }
+
+    /// Tests the subject against the pattern, and then the 'where' there may
+    /// be, to which the names are lent, and takes it apart where both hold;
+    /// elsewhere it is whole, and still its holder's.
+    fn takeInPieces(_ pattern: BoundPattern, _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock, guardedBy condition: BoundExpression? = none) {
+        if !pattern.isIrrefutable || condition != none {
+            let tested = function.addBlock()
+            let outer = patternBinding
+            let lent = chainedLent
+            patternBinding = condition == none ? .Tests : .Lends
+            self.pattern(pattern, subject, tested, failed)
+            patternBinding = outer
+            current = tested
+            if let asked = condition {
+                let holds = function.addBlock()
+                if !capturesLent(asked, lent) {
+                    self.condition(asked, holds, failed)
+                }
+
+                current = holds
+            }
+
+            chainedLent = lent
+        }
+
+        _ = unhold(subject)
+        taking(pattern, subject)
+        if current != none {
+            branch(matched)
+        }
+    }
+
+    /// Reports a 'where' that moves a name it is only lent.
+    fn movesLent(_ condition: BoundExpression, _ isLent: (LocalSymbol) -> Bool) -> Bool {
+        for node in SilGen.descendants(condition) {
+            if let unary = node as? BoundUnaryOperator, unary.operatorKind == .Move, let moved = unary.operand as? BoundLocalAccess, isLent(moved.local) {
+                generator.report(
+                    .ERR_CopyOfNoncopyable,
+                    unary.syntax.span,
+                    "'\(moved.local.name)' is @noncopy and only lent to this 'where', so it cannot be moved in it; move it in the arm's body instead"
+                )
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Reports a 'where' that moves a name lent to it, or a closure in one
+    /// that captures it in its box: the name has the value only once that is
+    /// taken apart.
+    fn capturesLent(_ condition: BoundExpression, _ before: Dictionary<LocalSymbol, SilValue>) -> Bool {
+        if movesLent(condition, { self.chainedLent[$0] != none && before[$0] == none }) {
+            return true
+        }
+
+        for node in SilGen.descendants(condition) {
+            guard let closure = node as? BoundClosure else {
+                continue
+            }
+
+            for capture in generator.capturesOf(closure) {
+                if capture.boxed, case .Of(let key) = capture.key, let local = key as? LocalSymbol, chainedLent[local] != none, before[local] == none {
+                    generator.report(
+                        .ERR_CopyOfNoncopyable,
+                        closure.syntax.span,
+                        "'\(local.name)' is @noncopy and only lent to this 'where', so a closure in it cannot capture it; ask it in the arm's body instead"
+                    )
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Takes apart an owned value the pattern is known to match: each name
+    /// has what it binds, and what none binds is destroyed.
+    fn taking(_ pattern: BoundPattern, _ value: SilValue) {
+        if let binding = pattern as? BoundBindingPattern {
+            if value.type is ThickFunctionType, let here = lowerType(binding.local.type), here != value.type {
+                bindLocal(binding.local, asFunction(value, here), binding.syntax)
+                return
+            }
+
+            bindLocal(binding.local, value, binding.syntax)
+            return
+        }
+
+        if pattern is BoundExpressionPattern || !FunctionLowering.binds(pattern) {
+            destroy(value)
+            return
+        }
+
+        if let tuple = pattern as? BoundTuplePattern {
+            takingElements(tuple.elements, value)
+            return
+        }
+
+        guard let enumType = value.type as? EnumType, let held = caseOf(pattern, enumType), let payloadType = enumType.cases[held.index].payload else {
+            fail(pattern.syntax, "the pattern '\(FunctionLowering.describe(pattern.syntax))'")
+            return
+        }
+
+        let present = function.addBlock()
+        let payload = FunctionLowering.payload(present, payloadType)
+        let absent = function.addBlock()
+        jump(SwitchEnumInst(value, [(caseIndex: held.index, target: present)], absent))
+        current = absent
+        jump(UnreachableInst())
+        current = present
+        var taken = payload
+        if payloadType.isTrivial {
+            destroy(value)
+        } else {
+            taken = emit(BuiltinInst("enum_take_payload", payloadType, [payload, value]))
+        }
+
+        if let test = pattern as? BoundTypeTestPattern {
+            bindLocal(test.local!, taken, test.syntax)
+        } else if held.isWhole {
+            taking(held.payload[0], taken)
+        } else {
+            takingElements(held.payload, taken)
+        }
+    }
+
+    /// Each element of a tuple to its pattern, out of a slot of its own,
+    /// where nothing is left for the function's end to destroy.
+    fn takingElements(_ patterns: BoundPattern[>..], _ tuple: SilValue) {
+        guard let tupleType = tuple.type as? TupleType else {
+            return
+        }
+
+        let spilled = newSlot(tupleType)
+        scoped.insert(spilled)
+        _ = emit(StoreInst(tuple, spilled, .Assign))
+        var parts: SilValue[>..] = []
+        for i in 0..<patterns.count {
+            parts.append(emit(LoadInst(emit(TupleElementAddrInst(spilled, i)), tupleType.elements[i].isTrivial ? .Trivial : .Take)))
+        }
+
+        for (i, pattern) in patterns.enumerated() {
+            taking(pattern, parts[i])
+        }
+    }
+
+    /// Whether an element an array lends a 'for' is lent to the pattern's
+    /// names in parts: through tuples alone, which are irrefutable.
+    fn lendsParts(_ pattern: BoundPattern, _ type: SilType) -> Bool {
+        if pattern is BoundBindingPattern {
+            return true
+        }
+
+        guard let tuple = pattern as? BoundTuplePattern, let tupleType = type as? TupleType, tuple.elements.count == tupleType.elements.count else {
+            return !FunctionLowering.binds(pattern)
+        }
+
+        for (i, inner) in tuple.elements.enumerated() {
+            if !lendsParts(inner, tupleType.elements[i]) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Reports a closure that captures what an array lends a 'for', which
+    /// the closure's box would have to own.
+    fn capturesElement(_ local: LocalSymbol, _ at: SyntaxNode) -> Bool {
+        guard boxed.contains(local) else {
+            return false
+        }
+
+        let name = local.name.hasPrefix("$") ? "the element" : "'\(local.name)'"
+        generator.report(
+            .ERR_CopyOfNoncopyable,
+            at.span,
+            "\(name) is @noncopy and only lent to this 'for' by the array, so a closure cannot capture it; read what the closure needs of it into a local first"
+        )
+        return true
+    }
+
+    /// Gives each name of the pattern its part of a lent value: what cannot
+    /// be copied read where it is, as the loop's own variable is, and a copy
+    /// of anything else.
+    fn lendParts(_ pattern: BoundPattern, _ value: SilValue) {
+        if let binding = pattern as? BoundBindingPattern {
+            if !SilGen.isMoveOnly(value.type) {
+                bindLocal(binding.local, value.type.isTrivial ? value : emit(CopyValueInst(value)), binding.syntax)
+            } else if !capturesElement(binding.local, binding.syntax), let slot = slotFor(binding.local, binding.syntax) {
+                slot.unmanaged = true
+                _ = emit(StoreInst(value, slot, .Assign))
+            }
+
+            return
+        }
+
+        if let tuple = pattern as? BoundTuplePattern {
+            for (i, inner) in tuple.elements.enumerated() where FunctionLowering.binds(inner) {
+                lendParts(inner, emit(TupleExtractInst(value, i)))
+            }
+        }
+    }
+}

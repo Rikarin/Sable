@@ -10,6 +10,7 @@ module Compiler.SIL
 // are NetHashSets, which enumerate as .NET's do; the rest are Sets.
 
 import Sable.Collections
+import Sable.Text
 
 /// Async functions as state machines (#276): the coroutine split, made once
 /// every pass has run, so that the passes see an async function and its
@@ -1336,6 +1337,18 @@ final class AsyncLowerer {
     /// frame: stored as it is made, and read back where it is used. A
     /// constant is made again where it is used instead, and so is a '()',
     /// which holds nothing to keep (#673).
+    ///
+    /// A global's address made again tests no token ('[ready]', #796): the
+    /// 'global_addr' it is a copy of ran in this call, before the copy can,
+    /// and a global once set up stays so. The state it runs in may be
+    /// another thread's, which has not looked at the token. But the first
+    /// thread's acquire of it is sequenced before the frame is handed on,
+    /// and whatever hands a frame to another thread releases it to that
+    /// thread's acquire, or the frame itself could not be read there: the
+    /// initialiser's writes happen before the copy's reads, on arm64 as on
+    /// x64. Not so in a program built for hot reload, whose frame may
+    /// resume in a body patched in since it suspended, in which a read
+    /// before the suspension is one that never ran.
     static fn spill(_ function: SilFunction, _ entry: SilBlock, _ resumes: SilBlock[>..], _ makeField: (String, SilType) -> SilInstruction, _ makeTail: (String, SilType) -> SilInstruction) -> Dictionary<SilValue, Int> {
         var kept: Dictionary<SilValue, Int> = [:]
         let live = CoroutineSplit.liveInOrdered(function)
@@ -1390,8 +1403,13 @@ final class AsyncLowerer {
 
             if value is IntegerLiteralInst || value is FloatLiteralInst || value is StringLiteralInst || value is FunctionRefInst || value is GlobalAddrInst || value is MetadataInst {
                 let made = value as! SilInstruction
+                let ready = function.owningModule.map({ $0.hotManifest == none && !$0.hotPatch }) ?? false
                 for user in uses {
                     let copy = made.clone({ $0 }, { $0 })
+                    if let global = copy as? GlobalAddrInst {
+                        global.isReady = ready
+                    }
+
                     AsyncLowerer.insert(user.block!, user.block!.instructions.firstIndex(where: { $0 === user })!, copy)
                     AsyncLowerer.substitute(user, value, copy)
                 }

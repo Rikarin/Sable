@@ -2938,3 +2938,200 @@ fn main() {
 
     print("\(Counter()) \(Shade()) \(Shade():?) \(Box<Int>()) \(Meters())")
 }
+//=== an-instance-has-a-boxer-only-for-a-protocol-an-opened-call-boxes-as
+//@ run: dump sil -O0
+//@ view: grep ^sil_(boxer|describer)
+// (#929) Box<Int> conforms to the protocol 'madeOf' is opened as, whose
+// result is boxed: it has a boxer and a describer. Crate<Int> conforms only
+// to one a call opens a type as and gives nothing back of: it has neither,
+// though the program boxes another type's values.
+module Test
+
+protocol Made {
+    init()
+    fn name() -> String
+}
+
+protocol Asked {
+    fn title() -> String
+}
+
+struct Box<T>: Made {
+    var items: T[>..]
+    init() { items = [] }
+    fn name() -> String => "box"
+}
+
+struct Crate<T>: Asked {
+    var items: T[>..] = []
+    fn title() -> String => "crate"
+}
+
+fn madeOf<T: Made>(_ type: T.Type) -> T => T()
+fn titled<T: Asked>(_ type: T.Type) -> String => "\(type)"
+
+@main
+fn main() {
+    let box: Type = Box<Int>.self
+    let crate: Type = Crate<Int>.self
+    print(madeOf(box).name())
+    print(titled(crate))
+}
+//=== an-instance-is-boxed-by-an-opened-call-and-by-code-that-knows-only-its-metadata
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#929) A value of Box<Int> or of the class Shelf<String> an opened call
+// gives back is in the box a cast to the type looks for, whether the cast is
+// written out or goes through the registry. So is one of Crate<Int>, which
+// conforms to no protocol an opened call boxes as, put in an 'any Any' by
+// code compiled once; and Pallet<Int>, whose box nothing in the program
+// names, is boxed all the same, and cast to a protocol.
+module Test
+
+protocol Made {
+    init()
+    fn name() -> String
+}
+
+protocol Asked {
+    fn title() -> String
+}
+
+struct Box<T>: Made {
+    var items: T[>..]
+    init() { items = [] }
+    fn name() -> String => "box"
+}
+
+final class Shelf<T>: Made {
+    var items: T[>..]
+    init() { items = [] }
+    fn name() -> String => "shelf"
+}
+
+struct Crate<T>: Asked {
+    var items: T[>..]
+    fn title() -> String => "crate of \(items.count)"
+}
+
+struct Pallet<T>: Asked {
+    var items: T[>..]
+    fn title() -> String => "pallet of \(items.count)"
+}
+
+protocol Giving {
+    static fn given() -> Self
+}
+
+extension Pallet: Giving {
+    static fn given() -> Pallet<T> => Pallet<T> { items: [] }
+}
+
+fn madeOf<T: Made>(_ type: T.Type) -> T => T()
+fn erased<T: Giving>(_ type: T.Type) -> any Any => T.given()
+fn kept<T: Asked>(_ value: T) -> any Any => value
+
+fn made(_ type: Type) -> any Made {
+    guard type.isSubtype(of: (any Made).self) else {
+        fatalError("not made")
+    }
+
+    return madeOf(type)
+}
+
+fn looked(_ value: any Any) {
+    if let box = value as? Box<Int> {
+        print("a box of \(box.items.count)")
+    } else if let shelf = value as? Shelf<String> {
+        print("a shelf of \(shelf.items.count)")
+    } else if let crate = value as? Crate<Int> {
+        print("a crate of \(crate.items.count)")
+    } else if let asked = value as? any Asked {
+        print("asked: \(asked.title())")
+    } else {
+        print("something else")
+    }
+
+    print("\(value is any Made) \(value is any Asked) \(type(of: value))")
+}
+
+@main
+fn main() {
+    let types: Type[>..] = [Box<Int>.self, Shelf<String>.self, Box<String>.self]
+    for type in types {
+        let value = made(type)
+        print(value.name())
+        looked(value)
+    }
+
+    let asked: any Asked = Crate<Int> { items: [1, 2] }
+    looked(kept(asked))
+    let pallet: Type = Pallet<Int>.self
+    looked(erased(pallet))
+}
+//=== a-value-cast-to-an-opened-type-is-written-out
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#970) Code that opens a 'Type' as a 'T' of no protocol writes out what it
+// casts to it, plainly and with '?', there or where it is boxed: a 'T' that
+// is an existential, an instance, an array, a class.
+module M
+
+protocol Named { }
+
+struct M1: Named {
+    let n: Int
+}
+
+struct Pair<T>: Named {
+    let a: T
+}
+
+class Kind {
+    var k = 1
+}
+
+class Under: Kind {
+    var u = 2
+}
+
+enum Shade {
+    light
+    dark
+}
+
+fn f<T>(_ t: T.Type, _ a: any Any) -> String {
+    if let v = a as? T { return "\(v)" }
+    return "no"
+}
+
+fn g<T>(_ t: T.Type, _ a: any Any) -> String => inner(t, a)
+
+fn inner<T>(_ t: T.Type, _ a: any Any) -> String {
+    guard let v = a as? T else { return "no" }
+    return "\(v:?)"
+}
+
+fn back<T>(_ t: T.Type, _ a: any Any) -> T? => a as? T
+
+fn made(_ t: Type, _ a: any Any) -> (any Any)? => back(t, a)
+
+fn two(_ a: String, _ b: String) {
+    print("\(a) | \(b)")
+}
+
+fn main() {
+    let k: Type[] = [(any Named).self, Int[].self, M1.self]
+    for t in k { print(f(t, M1(n: 1))) }
+    for t in k { print(g(t, M1(n: 2))) }
+    two(f(Pair<Int>.self, Pair(a: 3)), g(Pair<Int>.self, Pair(a: 3)))
+    two(f(Kind.self, Under()), f(Under.self, Under()))
+    two(f(Int[].self, [1, 2]), g(Int[].self, [1, 2]))
+    two(f(Shade.self, Shade.dark), g(Shade.self, Shade.dark))
+    two(f((any Any).self, M1(n: 4)), f((any Error).self, M1(n: 4)))
+    if let v = made(M1.self, M1(n: 5)) { print("\(v) \(v:?)") }
+    if let v = made((any Named).self, M1(n: 6)) { print("\(v) \(v:?)") }
+    if let v = made(Kind.self, Under()) { print("\(v) \(v:?)") }
+}

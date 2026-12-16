@@ -22,9 +22,9 @@ fn sil(_ text: String) -> SilModule {
 }
 
 /// The passes run over the module, which must stay valid SIL.
-fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..]) {
+fn run(_ silModule: SilModule, _ passes: (any SilPass)[>..], verification: SilVerification? = none) {
     do {
-        try SilPassManager.run(silModule, passes)
+        try SilPassManager.run(silModule, passes, verification: verification)
     } catch {
         fail(error.message)
     }
@@ -115,6 +115,29 @@ fn aPassThatBreaksSilIsCaughtAndNamed() {
         expect(error.message.contains("'vandal'"), error.message)
         expect(error.message.contains("does not end in a terminator"), error.message)
     }
+}
+
+/// Verified only at the ends, the failure names no pass but says how to
+/// have it named; where the module is not verified, nothing is said of it.
+@test
+fn aPassThatBreaksSilIsCaughtOnlyWhereTheModuleIsVerified() {
+    let text = """
+        sil @M.one : $() -> Int {
+        bb0:
+          %0 = integer_literal $Int, 1
+          return %0
+        }
+        """
+    do {
+        try SilPassManager.run(sil(text), [Vandal()], verification: .Ends)
+        fail("the broken SIL was not caught")
+    } catch {
+        expect(error.message.contains("after the passes (SABLE_VERIFY_PASSES=1 names the one)"), error.message)
+    }
+
+    let unverified = sil(text)
+    run(unverified, [Vandal()], verification: .Never)
+    expect(!SilVerifier.verify(unverified).isEmpty)
 }
 
 /// A temporary's slot of a struct reached a field at a time is a slot a
@@ -525,4 +548,34 @@ fn aProfileIsReadFromItsText() {
     let (broken, whereNot) = ProfileData.parse("sable-profile 1\ntarget\t1\tM.g\n")
     expect(broken == none)
     expect((whereNot ?? "").contains("line 2"), whereNot ?? "")
+}
+
+/// A loop no path reaches, dropped from its function, goes with it: its
+/// blocks branch to one another, and held on to that, outlived the module,
+/// so a process compiling program after program grew by each (#939).
+@test
+fn aLoopDroppedAsUnreachableIsFreed() {
+    let drop = {
+        let silModule = sil("""
+            sil @f : $(Bool) -> Int {
+            bb0(%0 : $Bool):
+              %1 = integer_literal $Int, 1
+              return %1
+            bb1:
+              cond_br %0, bb2, bb3
+            bb2:
+              br bb1
+            bb3:
+              %2 = integer_literal $Int, 2
+              return %2
+            }
+            """)
+        let function = require(silModule.find("f"))
+        function.removeUnreachableBlocks()
+        expect(function.blocks.count == 1)
+    }
+
+    // Once first, for what the parser keeps of every module it reads.
+    drop()
+    expect(noLeaks: drop)
 }

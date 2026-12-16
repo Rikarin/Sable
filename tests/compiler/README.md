@@ -143,12 +143,16 @@ matches, with its file: `tests/compiler/syntax/expressions.sb::precedence`.
 | `//@ no-final-newline` | the case's main file without its last newline |
 | `//@ timeout: <seconds>` | default 300 |
 | `//@ source: <case>` | the case runs on that earlier case's files, its own text being empty but for comments: a second command on one program (`dump sil` and `interpret`); the main file is still `<name>.sb` |
-| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `clang:<major>/<apple major>` (the C compiler, `CC` or `clang`, of that version or later, LLVM's or Apple's), or `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
+| `//@ requires: <need>...` | skipped, with the need named, on a machine that lacks one: a program on `PATH` (`gdb`, `wasmtime`), `os:linux\|macos\|windows`, `arch:x64\|arm64`, `env:NAME` (a variable set), `clang:<major>/<apple major>` (the C compiler, `CC` or `clang`, of that version or later, LLVM's or Apple's), `target:<triple>` (that compiler writes objects for the triple: Apple's has no WebAssembly), or `libfuzzer` (that compiler links `-fsanitize=fuzzer`, as `sable fuzz` needs: Apple's cannot). `lldb` must start, and `lldb:python` run Python too (the plugin's); `clang++` (`CXX` or `clang++`) must read the C++ library's `<string>` |
 | `//@ skip: <reason>` | not run, and counted as skipped with the reason. What a runner may lack is a skip that says so, not a silent pass. |
 | `//@ nightly: <reason>` | too long for every push: left out with `--nightly skip` (CI's shards), run alone with `--nightly only` (the nightly workflow); run like any other case by default (below) |
 
 The command runs with `NO_COLOR=1` and the environment the runner was
-given (`sable run` and `build` find clang on `PATH`, as they do for a user).
+given (`sable run` and `build` find clang on `PATH`, as they do for a user),
+and `SABLE_VERIFY_PASSES=once` unless that sets it: the SIL of what a case
+builds is verified at every level, where a user's optimised build is not
+(docs/05 §5.4, "When the SIL is verified"). `env: SABLE_VERIFY_PASSES=` takes
+it away, and `=1` verifies after every pass.
 
 `sable test` runs tests at once and says each as it ends, so a case whose
 output keeps more than one `test ... ok` line sets `env: SABLE_TEST_STABLE=1`

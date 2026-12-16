@@ -142,6 +142,46 @@ final class Uses {
         }
     }
 
+    /// Every operand that is 'from' becomes 'to', as 'replace' makes it, in
+    /// the instructions known to use 'from' alone: for a value nothing has
+    /// come to use since the uses were found. What is known of either value
+    /// stays as it was.
+    fn redirect(_ from: SilValue, _ to: SilValue) {
+        for user in of(from) {
+            for i in 0..<user.operandList.count {
+                if user.operandList[i] === from {
+                    user.setOperand(i, to)
+                }
+            }
+        }
+    }
+
+    /// Redirects what uses 'from' to 'to', and knows it to use 'to' from
+    /// now on, after what did — but for those 'gone', which are in the
+    /// function no more.
+    fn move(_ from: SilValue, _ to: SilValue, without gone: Set<SilInstruction> = Set()) {
+        redirect(from, to)
+        var moved = of(to)
+        for user in of(from) {
+            if !gone.contains(user) && !moved.contains(where: { $0 === user }) {
+                moved.append(user)
+            }
+        }
+
+        uses[to] = moved
+        uses[from] = none
+    }
+
+    /// The instruction, after every other that does, uses the value.
+    fn add(_ user: SilInstruction, _ value: SilValue) {
+        uses[value, default: []].append(user)
+    }
+
+    /// The instruction uses the value no more.
+    fn forget(_ user: SilInstruction, _ value: SilValue) {
+        uses[value] = of(value).filter({ $0 !== user })
+    }
+
     /// True when the user consumes the value at one of its operand positions.
     static fn consumes(_ user: SilInstruction, _ value: SilValue) -> Bool {
         if let conditional = user as? CondBranchInst {
@@ -167,6 +207,158 @@ final class Uses {
         }
 
         return SilVerifier.consumed(user).contains(where: { i in user.operands[i] === value })
+    }
+}
+
+/// A function's uses, found when first asked for.
+final class UsesOnce {
+    let function: SilFunction
+    var found: Uses? = none
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    fn get() -> Uses {
+        if let known = found {
+            return known
+        }
+
+        let made = Uses(function)
+        found = made
+        return made
+    }
+
+    /// The function was changed: its uses are found again when next asked for.
+    fn forget() {
+        found = none
+    }
+}
+
+/// A function's uses, kept as they are while a pass changes its
+/// instructions, but neither its blocks nor their order: after each change
+/// 'refresh' finds the blocks it touched, and counts again what those alone
+/// use. A function of thousands of blocks with thousands of changes to make
+/// would otherwise have all its uses found again for each (#924).
+final class KeptUses {
+    let function: SilFunction
+    let uses: Uses
+
+    /// Each block's place, and its instructions with what each used, as 'uses' has them.
+    var position: Dictionary<SilBlock, Int> = [:]
+    var known: (instruction: SilInstruction, operands: SilValue[>..])[>..][>..] = []
+
+    init(_ function: SilFunction) {
+        self.function = function
+        uses = Uses(function)
+        position.reserveCapacity(function.blocks.count)
+        known.reserveCapacity(function.blocks.count)
+        for b in 0..<function.blocks.count {
+            position[function.blocks[b]] = b
+            known.append(KeptUses.listed(function.blocks[b]))
+        }
+    }
+
+    static fn listed(_ block: SilBlock) -> (instruction: SilInstruction, operands: SilValue[>..])[>..] {
+        var listed: (instruction: SilInstruction, operands: SilValue[>..])[>..] = []
+        listed.reserveCapacity(block.instructions.count)
+        for instruction in block.instructions {
+            listed.append((instruction: instruction, operands: instruction.operandList))
+        }
+
+        return listed
+    }
+
+    /// Whether the block's instructions, and what each uses, are those known.
+    fn unchanged(_ b: Int, _ block: SilBlock) -> Bool {
+        let count = block.instructions.count
+        if known[b].count != count {
+            return false
+        }
+
+        for i in 0..<count {
+            let instruction = block.instructions[i]
+            if known[b][i].instruction !== instruction || known[b][i].operands.count != instruction.operandList.count {
+                return false
+            }
+
+            for k in 0..<instruction.operandList.count {
+                if known[b][i].operands[k] !== instruction.operandList[k] {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// Finds the uses of the blocks changed since they were last known
+    /// again; the place of the first of those blocks, or how many blocks
+    /// there are where none has.
+    fn refresh() -> Int {
+        var touched: Int[>..] = []
+        for b in 0..<function.blocks.count {
+            if !unchanged(b, function.blocks[b]) {
+                touched.append(b)
+            }
+        }
+
+        if touched.isEmpty {
+            return function.blocks.count
+        }
+
+        // What those blocks used, and what they use now, in order.
+        var gone = Set<SilInstruction>()
+        var found: Dictionary<SilValue, SilInstruction[>..]> = [:]
+        for b in touched {
+            for (instruction, operands) in known[b] {
+                gone.insert(instruction)
+                for operand in operands {
+                    if found[operand] == none {
+                        found[operand] = []
+                    }
+                }
+            }
+        }
+
+        for b in touched {
+            known[b] = KeptUses.listed(function.blocks[b])
+            for (instruction, operands) in known[b] {
+                for operand in operands {
+                    if found[operand]?.last !== instruction {
+                        found[operand, default: []].append(instruction)
+                    }
+                }
+            }
+        }
+
+        // Each such value's uses elsewhere stay, all in the order of the blocks.
+        for (value, users) in found {
+            var merged: SilInstruction[>..] = []
+            var next = 0
+            for user in uses.of(value) {
+                if gone.contains(user) {
+                    continue
+                }
+
+                let at = position[user.block!]!
+                while next < users.count && position[users[next].block!]! < at {
+                    merged.append(users[next])
+                    next += 1
+                }
+
+                merged.append(user)
+            }
+
+            while next < users.count {
+                merged.append(users[next])
+                next += 1
+            }
+
+            uses.uses[value] = merged.isEmpty ? none : merged
+        }
+
+        return touched[0]
     }
 }
 
@@ -234,7 +426,7 @@ public final class BorrowLoads: SilFunctionPass {
 
                 let borrow = SilEdit.placed(LoadBorrowInst(load.address), block, load.location)
                 block.instructions[i] = borrow
-                Uses.replace(function, load, borrow)
+                uses.redirect(load, borrow)
                 for destroy in found {
                     let destroyBlock = destroy.block!
                     let at = SilEdit.indexOf(destroyBlock.instructions, destroy)
@@ -1066,67 +1258,93 @@ public final class ForwardCopies: SilFunctionPass {
         _ = silModule.findWeakReferents()
     }
 
+    /// Each rewrite is made as soon as it is found, and may let another be
+    /// made in an earlier block: the blocks are gone over again from the
+    /// first it changed, and then from the function's first, until none is
+    /// found. Nothing here adds a block or changes an edge.
     public fn run(_ function: SilFunction) {
-        var changed = true
-        while changed {
-            changed = false
-            let uses = Uses(function)
-            for block in function.blocks {
-                var i = 0
-                while i < block.instructions.count {
-                    let instruction = block.instructions[i]
-                    if let load = instruction as? LoadInst, load.kind == .Copy, load.address is AllocStackInst,
-                        ForwardCopies.tryTake(function, block, i, load, uses) || ForwardCopies.tryMoveToConsumer(function, block, i, load, uses) {
-                        changed = true
-                        break
-                    }
-
-                    if let load = instruction as? LoadInst, load.kind == .Take, load.address is AllocStackInst, ForwardCopies.tryStoredThenTaken(block, i, load, uses) {
-                        changed = true
-                        break
-                    }
-
-                    if let read = instruction as? BuiltinInst, read.name == "array_get", !read.type.isTrivial {
-                        if ForwardCopies.tryBorrowedElement(block, i, read, uses) || ForwardCopies.tryBorrowedElementAcrossSwitch(function, block, i, read, uses)
-                            || ForwardCopies.tryElementOfHeldArray(function, block, i, read, uses) {
-                            changed = true
-                            break
-                        }
-
-                        i += 1
-                        continue
-                    }
-
-                    if let made = instruction as? StructInst, ForwardCopies.tryTakeApart(function, block, made, uses) || ForwardCopies.tryLendStruct(function, block, made, uses) {
-                        changed = true
-                        break
-                    }
-
-                    if let unsafeRead = instruction as? StrongCopyUnownedValueInst, !unsafeRead.borrowed, let storage = unsafeRead.value.type as? UnownedStorageType, storage.isUnsafe,
-                        ForwardCopies.tryBorrowedUnsafeRead(block, i, unsafeRead, uses) {
-                        changed = true
-                        break
-                    }
-
-                    guard let copy = instruction as? CopyValueInst else {
-                        i += 1
-                        continue
-                    }
-
-                    if ForwardCopies.tryBorrowedCopy(function, block, i, copy, uses) || ForwardCopies.tryOutlivingCopy(function, block, i, copy, uses)
-                        || ForwardCopies.tryOutlivingProjection(function, block, i, copy, uses) || ForwardCopies.tryHandOver(function, copy, uses) {
-                        changed = true
-                        break
-                    }
-
-                    i += 1
+        let uses = KeptUses(function)
+        let flow = Flow(function)
+        var b = 0
+        var changed = false
+        while true {
+            if b == function.blocks.count {
+                if !changed {
+                    return
                 }
 
-                if changed {
-                    break
-                }
+                changed = false
+                b = 0
+                continue
+            }
+
+            if ForwardCopies.rewrite(function, function.blocks[b], uses.uses, flow) {
+                changed = true
+                b = b.min(other: uses.refresh())
+            } else {
+                b += 1
             }
         }
+    }
+
+    /// What a function's edges say, which no rewrite changes, found when first asked for.
+    final class Flow {
+        let dominators: DominatorsOnce
+        let loops: LoopBlocks
+
+        init(_ function: SilFunction) {
+            dominators = DominatorsOnce(function)
+            loops = LoopBlocks(function)
+        }
+    }
+
+    /// Makes the first rewrite found in the block; whether there was one.
+    static fn rewrite(_ function: SilFunction, _ block: SilBlock, _ uses: Uses, _ flow: Flow) -> Bool {
+        var i = 0
+        while i < block.instructions.count {
+            let instruction = block.instructions[i]
+            if let load = instruction as? LoadInst, load.kind == .Copy, load.address is AllocStackInst,
+                ForwardCopies.tryTake(function, block, i, load, uses) || ForwardCopies.tryMoveToConsumer(function, block, i, load, uses) {
+                return true
+            }
+
+            if let load = instruction as? LoadInst, load.kind == .Take, load.address is AllocStackInst, ForwardCopies.tryStoredThenTaken(block, i, load, uses) {
+                return true
+            }
+
+            if let read = instruction as? BuiltinInst, read.name == "array_get", !read.type.isTrivial {
+                if ForwardCopies.tryBorrowedElement(block, i, read, uses) || ForwardCopies.tryBorrowedElementAcrossSwitch(function, block, i, read, uses)
+                    || ForwardCopies.tryElementOfHeldArray(function, block, i, read, uses) {
+                    return true
+                }
+
+                i += 1
+                continue
+            }
+
+            if let made = instruction as? StructInst, ForwardCopies.tryTakeApart(function, block, made, uses) || ForwardCopies.tryLendStruct(function, block, made, uses) {
+                return true
+            }
+
+            if let unsafeRead = instruction as? StrongCopyUnownedValueInst, !unsafeRead.borrowed, let storage = unsafeRead.value.type as? UnownedStorageType, storage.isUnsafe,
+                ForwardCopies.tryBorrowedUnsafeRead(block, i, unsafeRead, uses) {
+                return true
+            }
+
+            guard let copy = instruction as? CopyValueInst else {
+                i += 1
+                continue
+            }
+
+            if ForwardCopies.tryBorrowedCopy(function, block, i, copy, uses) || ForwardCopies.tryOutlivingCopy(function, block, i, copy, uses)
+                || ForwardCopies.tryOutlivingProjection(function, block, i, copy, uses) || ForwardCopies.tryHandOver(function, copy, uses, flow) {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
     }
 
     /// An object read out of an 'unowned(unsafe)' reference only to be
@@ -2445,7 +2663,7 @@ public final class ForwardCopies: SilFunctionPass {
     /// over: the copy becomes the value, and the destroys go. The copy must
     /// run on every path to the destroys, and once: its block dominates
     /// theirs and is in no loop.
-    static fn tryHandOver(_ function: SilFunction, _ copy: CopyValueInst, _ uses: Uses) -> Bool {
+    static fn tryHandOver(_ function: SilFunction, _ copy: CopyValueInst, _ uses: Uses, _ flow: Flow) -> Bool {
         let source = copy.value
         if SilVerifier.ownershipOf(source) != .Owned {
             return false
@@ -2463,18 +2681,14 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         let copyBlock = copy.block!
-        if destroys.isEmpty || ForwardCopies.inLoop(copyBlock) {
+        if destroys.isEmpty || flow.loops.contains(copyBlock) {
             return false
         }
 
-        let dominators = SilVerifier.dominators(function)
+        let dominators = flow.dominators.get()
         if destroys.contains(where: { d in
             let destroyBlock = d.block!
-            guard let dominating = dominators[destroyBlock] else {
-                return true
-            }
-
-            if !dominating.contains(copyBlock) {
+            if !dominators.dominates(copyBlock, destroyBlock) {
                 return true
             }
 
@@ -2512,26 +2726,6 @@ public final class ForwardCopies: SilFunctionPass {
         }
 
         return true
-    }
-
-    /// True when a block can be reached again from itself.
-    static fn inLoop(_ block: SilBlock) -> Bool {
-        var seen = Set<SilBlock>()
-        var pending = block.successors
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            if next === block {
-                return true
-            }
-
-            if seen.insert(next) {
-                for successor in next.successors {
-                    pending.append(successor)
-                }
-            }
-        }
-
-        return false
     }
 
     /// What keeps a value alive: an owned value itself, the load_borrow a

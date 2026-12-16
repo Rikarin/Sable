@@ -2294,7 +2294,8 @@ final class SpecialisedCopy {
         }
 
         if let upcast = instruction as? UpcastInst {
-            map(instruction, try emit(UpcastInst(try value(upcast.value), try SpecialisedCopy.asClass(try substitute(upcast.type))), instruction))
+            let to = try substitute(upcast.type)
+            map(instruction, try emit(UpcastInst(try value(upcast.value), to == .object ? to : try SpecialisedCopy.asClass(to)), instruction))
             return
         }
 
@@ -2631,12 +2632,17 @@ final class SpecialisedCopy {
             }
 
             return
-        } else if name == "opaque_type" {
+        } else if name == "opaque_type" || name == "opaque_held_type" {
             // Its dynamic type: what the metadata says, but for an object, whose class may be a subclass.
             // And for an existential, what its box holds.
             if let known = specialiser.knownMetadata(operands[1]) {
+                if name == "opaque_held_type" && TypeMetadata.isStructuralUnion(known) {
+                    throw SpecialiseRefused("\(name) of a union")
+                }
+
                 if known is ClassType && (try value(builtin.operands[0])).type == known {
-                    map(builtin, try emit(BuiltinInst("object_metadata", .metadata, [try value(builtin.operands[0])]), builtin))
+                    let isError = known.name == "any$Error"
+                    map(builtin, try emit(BuiltinInst(isError ? "box_metadata" : "object_metadata", .metadata, [try value(builtin.operands[0])]), builtin))
                     return
                 }
 
@@ -2646,7 +2652,7 @@ final class SpecialisedCopy {
                     }
 
                     let box = try emit(StructExtractInst(try value(builtin.operands[0]), 0), builtin)
-                    map(builtin, try emit(BuiltinInst("box_metadata", .metadata, [box]), builtin))
+                    map(builtin, try emit(BuiltinInst("box_dynamic_type", .metadata, [box]), builtin))
                     return
                 }
 
@@ -2657,6 +2663,13 @@ final class SpecialisedCopy {
             }
 
             throw SpecialiseRefused("\(name), which needs the value boxed")
+        } else if name == "opaque_held" {
+            guard let known = specialiser.knownMetadata(operands[1]), !TypeMetadata.isExistential(known), !TypeMetadata.isStructuralUnion(known), (known as? ClassType)?.name != "any$Error" else {
+                throw SpecialiseRefused("\(name) of an existential or a union")
+            }
+
+            map(builtin, try value(builtin.operands[0]))
+            return
         } else if name == "generic_describe" {
             try boxing(builtin, silModule.describers, takes: false)
             return
@@ -3052,6 +3065,7 @@ final class SpecialisedCopy {
 
         if let enumType = nominal as? EnumType {
             let copy = EnumType(name)
+            silModule.ownedTypes.own(copy)
             copy.displayName = enumType.displayName
             copy.isNoncopyable = enumType.isNoncopyable
             copy.isUnion = enumType.isUnion
@@ -3088,6 +3102,7 @@ final class SpecialisedCopy {
 
         if let structType = nominal as? StructType, structType.deinitFunction == none, !structType.isInline {
             let copy = StructType(name)
+            silModule.ownedTypes.own(copy)
             copy.displayName = structType.displayName
             copy.isNoncopyable = structType.isNoncopyable
             copy.isPacked = structType.isPacked
@@ -3141,6 +3156,7 @@ final class SpecialisedCopy {
             }
 
             let copy = ClassType(name)
+            silModule.ownedTypes.own(copy)
             copy.displayName = display
             copy.deinitFunction = deinitFunction
             substituted[name] = copy

@@ -11,7 +11,7 @@ import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
-import Sable.Serialize
+import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
 
@@ -91,10 +91,12 @@ extension LanguageServer {
 
     /// The declaration in an older tree that a member of a newer one is an
     /// edit of: the one at the same place among the same declarations, of
-    /// the same kind and name. Places are counted as the C# counts its
+    /// the same kind and name. An overload added before another takes its
+    /// place, so where the name is declared more than once there, they have
+    /// the same parameters too. Places are counted as the C# counts its
     /// child nodes, a list's items as its parent's.
     static fn mapMember(_ olderRoot: SyntaxNode, _ member: SyntaxNode) -> SyntaxNode? {
-        var path: (index: Int, kind: U16, name: String)[>..] = []
+        var path: (index: Int, node: SyntaxNode)[>..] = []
         var node = member
         while let parent = LanguageServer.syntaxParent(node) {
             var index = 0
@@ -106,7 +108,7 @@ extension LanguageServer {
                 index += 1
             }
 
-            path.append((index: index, kind: node.kind, name: LanguageServer.nameOf(node)))
+            path.append((index: index, node: node))
             node = parent
         }
 
@@ -120,7 +122,11 @@ extension LanguageServer {
             }
 
             let child = children[step.index]
-            if child.kind != step.kind || LanguageServer.nameOf(child) != step.name {
+            if child.kind != step.node.kind || LanguageServer.nameOf(child) != LanguageServer.nameOf(step.node) {
+                return none
+            }
+
+            if LanguageServer.parametersOf(child) != LanguageServer.parametersOf(step.node) && (LanguageServer.isOverloaded(child) || LanguageServer.isOverloaded(step.node)) {
                 return none
             }
 
@@ -129,6 +135,37 @@ extension LanguageServer {
         }
 
         return current
+    }
+
+    /// Whether another declaration of the same kind and name is beside one.
+    static fn isOverloaded(_ node: SyntaxNode) -> Bool {
+        guard let parent = LanguageServer.syntaxParent(node) else {
+            return false
+        }
+
+        let name = LanguageServer.nameOf(node)
+        return LanguageServer.childNodes(parent).contains(where: { $0 != node && $0.kind == node.kind && LanguageServer.nameOf($0) == name })
+    }
+
+    /// What a declaration's parameters are written as, if it has any.
+    static fn parametersOf(_ node: SyntaxNode) -> String? {
+        if let function = FunctionDeclarationSyntax.cast(node) {
+            return LanguageServer.written(function.parameters.node)
+        }
+
+        if let initializer = InitDeclarationSyntax.cast(node) {
+            return LanguageServer.written(initializer.parameters.node)
+        }
+
+        if let op = OperatorDeclarationSyntax.cast(node) {
+            return LanguageServer.written(op.parameters.node)
+        }
+
+        if let indexed = SubscriptDeclarationSyntax.cast(node) {
+            return LanguageServer.written(indexed.parameters.node)
+        }
+
+        return none
     }
 
     /// The node a node is in, a list skipped: where the C#'s Parent is.
@@ -165,18 +202,19 @@ extension LanguageServer {
         return all
     }
 
+    /// What tells a declaration from another of its kind at its place: its
+    /// own name, whatever modifiers are before it, or what is written in
+    /// place of one: a property's pattern, what an extension extends.
     static fn nameOf(_ node: SyntaxNode) -> String {
-        for token in node.descendantTokens() {
-            if SyntaxFacts.canName(token.kind as SableKind) {
-                return token.text
-            }
-
-            if token.kind == SableKind.OpenBraceToken.raw || token.kind == SableKind.OpenParenToken.raw || token.kind == SableKind.EqualsToken.raw {
-                break
-            }
+        if let extended = ExtensionDeclarationSyntax.cast(node) {
+            return LanguageServer.written(extended.type.node)
         }
 
-        return ""
+        if let field = FieldDeclarationSyntax.cast(node) {
+            return LanguageServer.written(field.declarator.pattern.node)
+        }
+
+        return LanguageServer.nameTokenOf(node)?.text ?? ""
     }
 
     // -----------------------------------------------------------------------

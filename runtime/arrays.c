@@ -1069,66 +1069,6 @@ void sable_array_append_repeating(SableArray **slot, const SableMetadata *type, 
     array->count += count;
 }
 
-// The 'length' elements at 'base' rotated left by 'by' (0 < by < length):
-// the shorter side kept aside, the longer moved over in one go, and the
-// shorter put back after it. A permutation of the bytes, so no element is
-// retained or released.
-//
-// Only for the release that builds compiler/ (tools/bootstrap/release.txt),
-// whose own code calls sable_array_rotate, sable_slice_rotate and
-// sable_inline_rotate: the compiler now lowers 'rotate(from:to:left:)' to
-// Sable.Core's Sable (RawMemory+Runs.sb's rotateBytes, #919). These are
-// deleted once a release that does is pinned.
-static void rotate_elements(char *base, int64_t length, int64_t by, int64_t size) {
-    int64_t left = by * size, right = (length - by) * size;
-    int64_t aside = left < right ? left : right;
-    // One element moved, as an insertion moves it, is set aside on the stack.
-    _Alignas(16) char small[64];
-    char *scratch = aside <= (int64_t)sizeof small ? small : buffer_alloc(aside);
-    if (left <= right) {
-        memcpy(scratch, base, (size_t)left);
-        memmove(base, base + left, (size_t)right);
-        memcpy(base + right, scratch, (size_t)left);
-    } else {
-        memcpy(scratch, base + left, (size_t)right);
-        memmove(base + right, base, (size_t)left);
-        memcpy(base, scratch, (size_t)right);
-    }
-
-    if (scratch != small) {
-        buffer_free(scratch, aside);
-    }
-}
-
-// How far left a rotation of 'length' elements by 'by' moves them, 'by'
-// taken round the length (a negative one rotates right); the range checked
-// against 'count' first.
-static int64_t rotation(int64_t from, int64_t to, int64_t by, int64_t count) {
-    if (from < 0 || to > count || from > to) {
-        trap_here("array slice out of range");
-    }
-
-    int64_t length = to - from;
-    if (by >= -length && by <= length) {
-        return by < 0 ? by + length : by == length ? 0 : by;
-    }
-
-    return length == 0 ? 0 : ((by % length) + length) % length;
-}
-
-// Elements [from, to) of the array at '*slot' rotated left by 'by', in place,
-// the array made the only reference to its buffer first: 'insert(at:)' and
-// 'remove(at:)' move the elements after the place with one memmove.
-void sable_array_rotate(SableArray **slot, const SableMetadata *type, int64_t from, int64_t to, int64_t by) {
-    int64_t shift = rotation(from, to, by, sable_array_count(*slot));
-    if (shift == 0) {
-        return;
-    }
-
-    SableArray *array = unique(slot, type, 0);
-    rotate_elements(array->elements + from * type->element_size, to - from, shift, type->element_size);
-}
-
 // The last element, moved out: the caller loads it, and owns it.
 SABLE_SLOW void *sable_array_remove_last(SableArray **slot, const SableMetadata *type) {
     if (*slot == NULL || (*slot)->count == 0) {
@@ -1251,19 +1191,6 @@ void *sable_slice_mutable_element(SableSlice *slice, const SableMetadata *type, 
 
     sable_slice_make_unique(slice, type);
     return slice->buffer->elements + (slice->start + index) * type->element_size;
-}
-
-// Elements [from, to) of the slice at '*slice' rotated left by 'by', in place,
-// the slice made the only reference to its run first.
-void sable_slice_rotate(SableSlice *slice, const SableMetadata *type, int64_t from, int64_t to, int64_t by) {
-    int64_t shift = rotation(from, to, by, slice->count);
-    if (shift == 0) {
-        return;
-    }
-
-    sable_slice_make_unique(slice, type);
-    char *base = slice->buffer->elements + (slice->start + from) * type->element_size;
-    rotate_elements(base, to - from, shift, type->element_size);
 }
 
 // The 'count' elements of the run at 'buffer', from 'start', stored over
@@ -1489,14 +1416,6 @@ SableArray *sable_array_from_elements(const char *elements, int64_t count, const
     return copy;
 }
 
-// Elements [from, to) of an inline array's 'count' rotated left by 'by', in place.
-void sable_inline_rotate(char *elements, int64_t count, const SableMetadata *type, int64_t from, int64_t to, int64_t by) {
-    int64_t shift = rotation(from, to, by, count);
-    if (shift != 0) {
-        rotate_elements(elements + from * type->element_size, to - from, shift, type->element_size);
-    }
-}
-
 // The elements of a bounded inline array past the first 'keep' destroyed,
 // and its count, at '*count', made 'keep': more than it has traps.
 void sable_inline_truncate(char *elements, int64_t *count, const SableMetadata *type, int64_t keep) {
@@ -1595,125 +1514,6 @@ static const uint8_t *slice_bytes(const SableArray *buffer, int64_t start) {
 
 int64_t sable_utf8_validate(const SableArray *buffer, int64_t start, int64_t count) {
     return count == 0 ? -1 : first_invalid_utf8(slice_bytes(buffer, start), count);
-}
-
-// ---- Comparing elements by their bits
-
-#if defined(SABLE_X64)
-SABLE_TARGET_AVX2 static inline __m256i differing_avx2(const uint8_t *a, const uint8_t *b) {
-    return _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)a), _mm256_loadu_si256((const __m256i *)b));
-}
-
-// How many of the bytes, a multiple of 128, are in blocks equal in both.
-SABLE_TARGET_AVX2 static int64_t equal_blocks_avx2(const uint8_t *a, const uint8_t *b, int64_t length) {
-    int64_t i = 0;
-    for (; i + 128 <= length; i += 128) {
-        __m256i low = _mm256_or_si256(differing_avx2(a + i, b + i), differing_avx2(a + i + 32, b + i + 32));
-        __m256i high = _mm256_or_si256(differing_avx2(a + i + 64, b + i + 64), differing_avx2(a + i + 96, b + i + 96));
-        __m256i differs = _mm256_or_si256(low, high);
-        if (!_mm256_testz_si256(differs, differs)) {
-            break;
-        }
-    }
-
-    return i;
-}
-#endif
-
-// Where the two runs of bytes first differ, or their length: sixty-four and
-// then sixteen at a time, the last sixteen over again in place of a scalar
-// tail, so that only a run of fewer is walked by eight and by one.
-//
-// Only for the release that builds compiler/ (tools/bootstrap/release.txt),
-// whose own code calls sable_array_mismatch and sable_opaque_mismatch for
-// an array's '==' and 'mismatch': the compiler now lowers them to
-// Sable.Core's Sable (RawMemory+Runs.sb's firstDifference, #919). These are
-// deleted once a release that does is pinned.
-static int64_t first_difference(const uint8_t *a, const uint8_t *b, int64_t length) {
-    int64_t i = 0;
-#if defined(SABLE_X64)
-    if (length >= 256 && processor_has_avx2()) {
-        i = equal_blocks_avx2(a, b, length);
-    }
-#endif
-
-    while (i + 64 <= length) {
-        const char *x = (const char *)a + i, *y = (const char *)b + i;
-        if (any16((sable_mask16)((load16(x) ^ load16(y)) | (load16(x + 16) ^ load16(y + 16)) | (load16(x + 32) ^ load16(y + 32)) | (load16(x + 48) ^ load16(y + 48))))) {
-            break;
-        }
-
-        i += 64;
-    }
-
-    // What is left of an array of 64 bytes or more past its whole blocks,
-    // as its last 64: where they are equal, as they are for '==' most
-    // often, that is the end.
-    if (i < length && i + 64 > length && length >= 64) {
-        const char *x = (const char *)a + length - 64, *y = (const char *)b + length - 64;
-        if (!any16((sable_mask16)((load16(x) ^ load16(y)) | (load16(x + 16) ^ load16(y + 16)) | (load16(x + 32) ^ load16(y + 32)) | (load16(x + 48) ^ load16(y + 48))))) {
-            return length;
-        }
-    }
-
-    while (i + 16 <= length) {
-        sable_mask16 differs = (sable_mask16)(load16((const char *)a + i) != load16((const char *)b + i));
-        if (any16(differs)) {
-            return i + (int64_t)(__builtin_ctzll(mask16_bits(differs)) / MASK16_LANE_BITS);
-        }
-
-        i += 16;
-    }
-
-    if (i < length && length >= 16) {
-        i = length - 16;
-        sable_mask16 differs = (sable_mask16)(load16((const char *)a + i) != load16((const char *)b + i));
-        return any16(differs) ? i + (int64_t)(__builtin_ctzll(mask16_bits(differs)) / MASK16_LANE_BITS) : length;
-    }
-
-    while (i + 8 <= length) {
-        uint64_t x, y;
-        memcpy(&x, a + i, 8);
-        memcpy(&y, b + i, 8);
-        if (x != y) {
-            return i + __builtin_ctzll(x ^ y) / 8;
-        }
-
-        i += 8;
-    }
-
-    while (i < length && a[i] == b[i]) {
-        i++;
-    }
-
-    return i;
-}
-
-// Where two slices of elements of 'size' bytes, compared as bytes, first
-// differ, or the shorter's count.
-int64_t sable_array_mismatch(const SableArray *a, int64_t aStart, int64_t aCount, const SableArray *b, int64_t bStart, int64_t bCount, int64_t size) {
-    int64_t shorter = aCount < bCount ? aCount : bCount;
-    if (shorter == 0) {
-        return 0;
-    }
-
-    int64_t length = shorter * size;
-    int64_t at = first_difference((const uint8_t *)a->elements + aStart * size, (const uint8_t *)b->elements + bStart * size, length);
-    // No division where they are equal, nor where an element's size is a
-    // power of two, as a scalar's is: a division is most of a short one.
-    return at == length ? shorter : (size & (size - 1)) == 0 ? at >> __builtin_ctzll((uint64_t)size) : at / size;
-}
-
-// The same of a type known only by its metadata: -1 unless it is one whose
-// '==' compares its bits, which of the scalars all but the floats ('F16' …
-// 'F64', 'BF16') are.
-int64_t sable_opaque_mismatch(const SableArray *a, int64_t aStart, int64_t aCount, const SableArray *b, int64_t bStart, int64_t bCount, const SableTypeMetadata *type) {
-    const char *name = type_name_of(type);
-    if (type->kind != SABLE_KIND_SCALAR || name == NULL || name[0] == 'F' || (name[0] == 'B' && name[1] == 'F')) {
-        return -1;
-    }
-
-    return sable_array_mismatch(a, aStart, aCount, b, bStart, bCount, type->size);
 }
 
 // ---- Searching bytes (U8[:]'s own contains, firstIndex and count)
@@ -1819,11 +1619,17 @@ int64_t sable_bytes_count(const SableArray *buffer, int64_t start, int64_t count
 
 // Bytes already known to be well-formed UTF-8, as a string: what
 // String.fromUtf8 makes once it has validated them.
+//
+// Kept in C (#871): making a string is the runtime's (make_string), and the
+// scalars it counts for the header are counted there.
 SableString *sable_string_from_utf8_unchecked(const SableArray *buffer, int64_t start, int64_t count) {
     return count == 0 ? make_counted("", 0, 0) : make_string((const char *)slice_bytes(buffer, start), count);
 }
 
 // The first 'count' bytes of the words, ASCII and at most forty, as a string.
+//
+// Kept in C (#871): making a string is the runtime's; the words come in
+// registers, so a number's digits are written to no buffer first.
 SableString *sable_string_from_ascii_words(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, int64_t count) {
     uint64_t words[5] = { a, b, c, d, e };
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -1865,80 +1671,35 @@ static inline const char *next_byte(const char *at, const char *end, char byte) 
     return NULL;
 }
 
+// The runs of the text between each of an ASCII separator, a byte that never
+// occurs inside another scalar's encoding: the parts are found with memchr,
+// counted first so that the array is made once at its size, and an ASCII
+// string's parts need no scalars counted. Another separator is searched for
+// in Sable (String+Runs.sb's pieces).
+//
+// Kept in C (#871): in Sable the same two passes took a tenth more
+// instructions on a line of four fields and seven in a hundred more on a long
+// text, as each part is stored with the array asked whether it is shared and
+// has room, and is made by a call that this has inlined.
 SableArray *sable_string_split(const SableString *s, int32_t separator) {
-    // An ASCII separator is a byte that never occurs inside another scalar's
-    // encoding: the parts are found with memchr, counted first so that the
-    // array is made once at its size, and an ASCII string's parts need no
-    // scalars counted.
-    if (separator < 0x80) {
-        int64_t n = 1;
-        for (const char *at = s->bytes, *end = s->bytes + s->length;
-             (at = next_byte(at, end, (char)separator)) != NULL; at++) {
-            n++;
-        }
-
-        SableArray *parts = sable_alloc(&string_array_metadata, (int64_t)sizeof(SableArray));
-        parts->elements = buffer_alloc(n * (int64_t)sizeof(SableString *));
-        parts->capacity = n;
-        bool ascii = s->count == s->length;
-        const char *start = s->bytes, *end = s->bytes + s->length;
-        for (int64_t i = 0; i < n; i++) {
-            const char *stop = i + 1 < n ? next_byte(start, end, (char)separator) : end;
-            int64_t length = stop - start;
-            ((SableString **)parts->elements)[i] = ascii ? make_counted(start, length, length) : make_string(start, length);
-            parts->count = i + 1;
-            start = stop + 1;
-        }
-
-        return parts;
+    int64_t n = 1;
+    for (const char *at = s->bytes, *end = s->bytes + s->length;
+         (at = next_byte(at, end, (char)separator)) != NULL; at++) {
+        n++;
     }
 
-    // Another is its encoding, found byte for byte as a whole scalar only.
-    char needle[4];
-    int size = separator <= 0x10FFFF ? encode(separator, needle) : 0;
-    SableArray *parts = NULL;
+    SableArray *parts = sable_alloc(&string_array_metadata, (int64_t)sizeof(SableArray));
+    parts->elements = buffer_alloc(n * (int64_t)sizeof(SableString *));
+    parts->capacity = n;
+    bool ascii = s->count == s->length;
     const char *start = s->bytes, *end = s->bytes + s->length;
-    for (;;) {
-        const char *stop = size == 0 ? NULL : find_bytes(start, end - start, needle, size);
-        SableString *part = make_string(start, (stop == NULL ? end : stop) - start);
-        *(SableString **)sable_array_append_slot(&parts, &string_array_metadata) = part;
-        if (stop == NULL) {
-            return parts;
-        }
-
-        start = stop + size;
-    }
-}
-
-// ---- Joining (Sable.Text's floor) ------------------------------------
-
-// The parts with the separator between them, in one string made at its size:
-// what Sable.Text's joined and TextBuilder build on, linear in the result.
-SableString *sable_string_join(const SableArray *parts, const SableString *separator) {
-    int64_t n = parts == NULL ? 0 : parts->count;
-    SableString *const *pieces = n == 0 ? NULL : (SableString *const *)parts->elements;
-    int64_t length = 0, count = 0;
     for (int64_t i = 0; i < n; i++) {
-        length += pieces[i]->length;
-        count += pieces[i]->count;
+        const char *stop = i + 1 < n ? next_byte(start, end, (char)separator) : end;
+        int64_t length = stop - start;
+        ((SableString **)parts->elements)[i] = ascii ? make_counted(start, length, length) : make_string(start, length);
+        parts->count = i + 1;
+        start = stop + 1;
     }
 
-    if (n > 1) {
-        length += (n - 1) * separator->length;
-        count += (n - 1) * separator->count;
-    }
-
-    SableString *s = new_string(length, count);
-    char *end = s->bytes;
-    for (int64_t i = 0; i < n; i++) {
-        if (i > 0) {
-            memcpy(end, separator->bytes, (size_t)separator->length);
-            end += separator->length;
-        }
-
-        memcpy(end, pieces[i]->bytes, (size_t)pieces[i]->length);
-        end += pieces[i]->length;
-    }
-
-    return s;
+    return parts;
 }

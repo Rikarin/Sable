@@ -41,6 +41,25 @@ final class BoundPayloadPlace: BoundExpression {
     public override var children: BoundNode[>..] => []
 }
 
+/// The rest of a '?.' chain, 'chained', from an optional the first part of
+/// it reached: 'through' of what 'receiver' holds (#991).
+final class BoundChainRest: BoundExpression {
+    let chained: BoundExpression
+    let receiver: BoundExpression
+    let through: (BoundExpression) -> BoundExpression
+    let flatten: Bool
+
+    init(_ chained: BoundExpression, _ receiver: BoundExpression, _ through: @escaping (BoundExpression) -> BoundExpression, _ flatten: Bool) {
+        self.chained = chained
+        self.receiver = receiver
+        self.through = through
+        self.flatten = flatten
+        super.init(chained.syntax, chained.type)
+    }
+
+    public override var children: BoundNode[>..] => [receiver]
+}
+
 /// What one of the C#'s switch cases lowered an expression to: its
 /// value, none when it could not be lowered.
 struct ExpressionCase {
@@ -199,6 +218,10 @@ extension FunctionLowering {
                 { through in BoundFieldAccess(access.syntax, through, access.field, type: flatten ? reached : reached.underlyingType) },
                 flatten: flatten
             )
+        }
+
+        if let rest = bound as? BoundChainRest {
+            return optionalChain(rest.chained, rest.receiver, rest.through, flatten: rest.flatten)
         }
 
         // 'pair?.0': the element, reached through the optional.
@@ -706,8 +729,13 @@ extension FunctionLowering {
         }
 
         if kind == .Upcast {
-            guard let target = lowerType(conversion.type) as? ClassType, let value = expression(conversion.operand), value.type is ClassType else {
+            // An object as an 'AnyObject' too: an Object (#938).
+            guard let target = lowerType(conversion.type), SilType.isObjectReference(target), let value = expression(conversion.operand), value.type is ClassType else {
                 return ExpressionCase(missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'"))
+            }
+
+            if target == .object {
+                generator.describableObject(value.type, conversion.syntax)
             }
 
             let upcast = emit(CopyValueInst(emit(UpcastInst(value, target))))
@@ -741,14 +769,45 @@ extension FunctionLowering {
             return ExpressionCase(unwrap(conversion))
         }
 
-        // 'error as? IoError', of any error: the one it boxes.
-        if marked && isAnyError(conversion.operand.type) && !(castTarget(SilGen.asked(conversion, conversion.type)) is ExistentialTypeSymbol) {
+        // 'v as? String' of an 'Int | String': what it holds, asked (#968).
+        if marked && !isOpaqueHere(conversion.operand.type) && StructuralUnionTypeSymbol.of(sub(conversion.operand.type)) != none {
+            if let error = unionError(conversion.operand) {
+                return conversionValue(BoundConversion(conversion.syntax, conversion.type, error, .Explicit))
+            }
+
+            return ExpressionCase(unionCast(conversion))
+        }
+
+        // 'error as? (NotFound | Denied)': of a value of another type, in the
+        // union where it is one of its types (#983).
+        if marked && asksUnion(conversion.operand.type, castTo(conversion)) {
+            return ExpressionCase(unionCast(conversion))
+        }
+
+        // 'error as? any Error' in an instance of generic code that makes a
+        // T an 'any Error': itself.
+        if marked && isAnyError(conversion.operand.type) && isAnyError(castTo(conversion)) {
+            guard let error = expression(conversion.operand) else {
+                return ExpressionCase(none)
+            }
+
+            return ExpressionCase(settledCast(conversion, owned(error), error.type, castTo(conversion)))
+        }
+
+        // 'error as? IoError', of any error: the one it boxes; to 'AnyObject',
+        // whatever object it boxes, below.
+        if marked && isAnyError(conversion.operand.type) && !(castTo(conversion) is ExistentialTypeSymbol) && !ClassBound.isAnyObjectProtocol(castTo(conversion)) {
             return ExpressionCase(errorCast(conversion))
         }
 
         // 'n as? Status': the case an integer is, or none.
         if marked, let to = castTo(conversion) as? NamedTypeSymbol, to.typeKind == .Enum, core.isInteger(sub(conversion.operand.type)) {
             return ExpressionCase(caseOfInteger(conversion, to))
+        }
+
+        // 'x as? AnyObject': the object, if it is one (#938).
+        if marked && isObjectCast(conversion) {
+            return ExpressionCase(objectCast(conversion))
         }
 
         // 'x as? Dog' and 'x as! Dog': a downcast, checked as the program runs.
@@ -804,7 +863,8 @@ extension FunctionLowering {
 
         // 'shape as? Square', 'shape as? any Named': asked of the existential's box;
         // 'animal as? any Named', of a box made for the object.
-        if isExistential(conversion.operand.type) || isObjectToProtocol(conversion) {
+        // 'error as? any Named', of the error's object, which is one (#948).
+        if isExistential(conversion.operand.type) || isObjectToProtocol(conversion) || marked && isAnyError(conversion.operand.type) && isExistential(castTo(conversion)) {
             return ExpressionCase(existentialDowncast(conversion))
         }
 
@@ -1739,10 +1799,11 @@ extension FunctionLowering {
     }
 
     /// The slot 'move' takes a local's, or a spilled parameter's, value out
-    /// of: none for one a closure shares, in a box.
+    /// of: none for one a closure shares, in a box, and for what an array
+    /// lends a 'for', which is the array's.
     fn movedSlot(_ operand: BoundExpression) -> AllocStackInst? {
         if let local = operand as? BoundLocalAccess, let found = slots[local.local], !boxed.contains(local.local), !(closure?.captures.contains(.Of(local.local)) ?? false) {
-            return found
+            return found.unmanaged && SilGen.isMoveOnly(found.elementType) ? none : found
         }
 
         if let parameter = operand as? BoundParameterAccess, let spilledSlot = spilled[parameter.parameter] {
@@ -1752,17 +1813,25 @@ extension FunctionLowering {
         return none
     }
 
-    /// The address of a stored field 'move' takes out of a local struct
-    /// ('move s.field', 'move s.inner.field'): every struct on the way held
-    /// in the slot by value, copyable and with no deinit, which would need
-    /// the field; none for anything else, which 'move' copies.
+    /// The address of a stored field 'move' takes out of a local struct, or
+    /// of an element out of a tuple ('move s.field', 'move s.inner.field',
+    /// 'move t.0'): every struct on the way held in the slot by value,
+    /// copyable and with no deinit, which would need the field; none for
+    /// anything else, which 'move' copies.
     fn movedField(_ operand: BoundExpression) -> SilValue? {
-        var accesses: BoundFieldAccess[>..] = []
+        var accesses: BoundExpression[>..] = []
         var root = operand
-        while let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
-            sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
-            accesses.insert(access, at: 0)
-            root = receiver
+        while true {
+            if let access = root as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
+                sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
+                accesses.insert(access, at: 0)
+                root = receiver
+            } else if let element = root as? BoundTupleElementAccess, let tuple = lowerType(element.receiver.type), SilGen.isMoveOnly(tuple) {
+                accesses.insert(element, at: 0)
+                root = element.receiver
+            } else {
+                break
+            }
         }
 
         guard !accesses.isEmpty, let slot = movedSlot(root) else {
@@ -1772,12 +1841,22 @@ extension FunctionLowering {
         var indices: Int[>..] = []
         var type = slot.elementType
         for access in accesses {
+            if let element = access as? BoundTupleElementAccess {
+                guard let tuple = type as? TupleType, element.index < tuple.elements.count, !SilType.isIndirect(tuple) else {
+                    return none
+                }
+
+                indices.append(element.index)
+                type = tuple.elements[element.index]
+                continue
+            }
+
             guard let structType = type as? StructType, structType.deinitFunction == none, !structType.isNoncopyable, !structType.isInline,
                 !SilType.isIndirect(structType), !SilType.isInMemory(structType) else {
                 return none
             }
 
-            let index = structType.fieldIndex(access.field.name)
+            let index = structType.fieldIndex((access as! BoundFieldAccess).field.name)
             if index < 0 {
                 return none
             }
@@ -1786,13 +1865,13 @@ extension FunctionLowering {
             type = structType.fields[index].type
         }
 
-        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType || MoveChecker.isMoveOnly(type) || SilType.mentionsOpaque(type) {
+        if type.isTrivial || type is WeakStorageType || type is UnownedStorageType || SilType.mentionsOpaque(type) {
             return none
         }
 
         var address: SilValue = slot
-        for index in indices {
-            address = emit(StructElementAddrInst(address, index))
+        for (i, index) in indices.enumerated() {
+            address = accesses[i] is BoundTupleElementAccess ? emit(TupleElementAddrInst(address, index)) : emit(StructElementAddrInst(address, index))
         }
 
         return address
@@ -1993,7 +2072,7 @@ extension FunctionLowering {
             return missing(forced, "storing through '\(FunctionLowering.describe(forced.syntax))'")
         }
 
-        let value = emit(LoadInst(optionalAddress))
+        let value = looked(optionalAddress)
         let present = function.addBlock()
         _ = FunctionLowering.payload(present, payloadType)
         let absent = function.addBlock()
@@ -2004,8 +2083,19 @@ extension FunctionLowering {
         jump(UnreachableInst())
 
         current = present
-        destroy(value)
+        end(value)
         return emit(EnumPayloadAddrInst(optionalAddress, someIndex))
+    }
+
+    /// The optional at an address, to see whether it holds a value before
+    /// that is changed where it is: borrowed, when it cannot be copied. To
+    /// be 'end'ed.
+    fn looked(_ optional: SilValue) -> SilValue {
+        if let place = optional.type as? AddressType, SilGen.isMoveOnly(place.pointee) {
+            return emit(LoadBorrowInst(optional))
+        }
+
+        return emit(LoadInst(optional))
     }
 
     /// A property with accessors has no address to change part of it at.

@@ -116,7 +116,7 @@ module.exports = grammar({
     modifier: (_) =>
       choice(
         "public", "private", "internal", "package", "static", "mutating", "nonmutating", "override", "open", "final",
-        "sealed", "abstract", "required", "convenience", "lazy", "weak", "unowned", "nonisolated", "prefix", "postfix",
+        "abstract", "required", "convenience", "lazy", "weak", "unowned", "nonisolated", "prefix", "postfix",
         "unsafe", "unchecked", "comptime", "async",
       ),
 
@@ -148,7 +148,6 @@ module.exports = grammar({
     parameter: ($) =>
       seq(
         repeat($.attribute),
-        optional($.parameter_modifier),
         optional(field("label", choice($.identifier, "_", $._keyword_label))),
         field("name", $.identifier),
         ":",

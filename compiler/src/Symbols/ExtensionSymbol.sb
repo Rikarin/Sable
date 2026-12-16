@@ -17,6 +17,37 @@ public final class ExtensionSymbol: Symbol {
     /// extended type's.
     public let declaringModule: ModuleSymbol?
 
+    /// The file it is written in; one read from a library's interface has
+    /// it from its source.
+    let writtenIn: SourceFile?
+
+    var file: SourceFile? => writtenIn ?? source?.tree
+
+    /// Whether it is written in the module of the type it extends, whose
+    /// members every file that has a value of the type sees, imported or
+    /// not. The arrays and optionals are Sable.Core's.
+    var isAtHome: Bool {
+        get {
+            if let known = isAtHomeKnown {
+                return known
+            }
+
+            var answer = true
+            if let home = declaringModule {
+                if extendedType.extendedArray != none || extendedType.extendedOptional != none {
+                    answer = home.name == CoreLibrary.moduleName
+                } else if let owner = Visibility.moduleOf(extendedType.originalDefinition) {
+                    answer = owner === home
+                }
+            }
+
+            isAtHomeKnown = answer
+            return answer
+        }
+    }
+
+    var isAtHomeKnown: Bool? = none
+
     /// The extended type's parameters under the names this extension wrote.
     public var typeParameterAliases: AliasSymbol[>..] = []
 
@@ -29,9 +60,10 @@ public final class ExtensionSymbol: Symbol {
     /// The protocols this extension conforms the type to, if any.
     public var conformances: TypeSymbol[>..] = []
 
-    public init(_ extendedType: NamedTypeSymbol, _ declaration: SyntaxNode?, declaringModule: ModuleSymbol? = none) {
+    public init(_ extendedType: NamedTypeSymbol, _ declaration: SyntaxNode?, declaringModule: ModuleSymbol? = none, file: SourceFile? = none) {
         self.extendedType = extendedType
         self.declaringModule = declaringModule
+        writtenIn = file
         super.init(declaration)
     }
 
@@ -49,13 +81,33 @@ public final class ExtensionSymbol: Symbol {
 
     /// The first requirement the extended type, read through 'substitution',
     /// does not meet, said as the extension says it; none when it meets
-    /// them all.
+    /// them all. One that asks this again, or asks without end, is not met
+    /// (ConformanceQuestions.sb).
     fn unmet(_ substitution: TypeSubstitution, _ context: TypeEquivalence?) -> String? {
         let equivalence = context ?? TypeEquivalence.empty
 
         for requirement in sameTypeRequirements {
             if !equivalence.areSame(substitution.apply(requirement.left), substitution.apply(requirement.right)) {
                 return "'\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())'"
+            }
+        }
+
+        // A protocol's extension conforms nothing by its requirements: they
+        // say where its members are.
+        if conformanceRequirements.isEmpty {
+            return none
+        }
+
+        let questions = ConformanceQuestions.current
+        let asks = extendedType.typeKind != .Protocol
+        if asks && questions.begin(self, substitution) != .Ask {
+            let first = conformanceRequirements[0]
+            return "'\(first.subject.toDisplayString()): \(first.constraint.toDisplayString())'"
+        }
+
+        defer {
+            if asks {
+                questions.finish()
             }
         }
 
@@ -68,7 +120,92 @@ public final class ExtensionSymbol: Symbol {
         return none
     }
 
+    /// The first requirement of a protocol's extension that the type
+    /// conforming to the protocol does not meet; none when it meets them
+    /// all. 'extension P: Q where Self: R' makes a P a Q where it is an R:
+    /// what Self is, and its associated types, the conforming type says, and
+    /// the protocol's own parameters the conformance, a 'P<Int>'.
+    fn unmet(by conformer: TypeSymbol, through proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> String? {
+        let equivalence = context ?? TypeEquivalence.empty
+        let arguments = TypeSubstitution.forType(proto)
+        let definition = proto.originalDefinition
+        let read = { (written: TypeSymbol) in
+            AssociatedTypes.throughBase(definition, conformer, written).apply(arguments.apply(written))
+        }
+
+        for requirement in sameTypeRequirements {
+            if !equivalence.areSame(read(requirement.left), read(requirement.right)) {
+                return "'\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())'"
+            }
+        }
+
+        if conformanceRequirements.isEmpty {
+            return none
+        }
+
+        let questions = ConformanceQuestions.current
+        if questions.begin(self, arguments, of: conformer) != .Ask {
+            let first = conformanceRequirements[0]
+            return "'\(first.subject.toDisplayString()): \(first.constraint.toDisplayString())'"
+        }
+
+        defer {
+            questions.finish()
+        }
+
+        for requirement in conformanceRequirements {
+            if !Conversions.satisfies(read(requirement.subject), read(requirement.constraint), equivalence) {
+                return "'\(requirement.subject.toDisplayString()): \(requirement.constraint.toDisplayString())'"
+            }
+        }
+
+        return none
+    }
+
     public override var qualifiedName: String => extendedType.qualifiedName
+}
+
+extension NamedTypeSymbol {
+    /// The constrained extension of this definition that gives it one of its
+    /// base types, which it has only where the extension's requirements are
+    /// met; none for one it always has. The first, where several do.
+    public fn conditionOf(_ baseType: TypeSymbol) -> ExtensionSymbol? => conditionsOf(baseType).first
+
+    /// Each of them: the type has the base type where one's are met. None
+    /// where its declaration, or an extension with no condition, gives it
+    /// too.
+    public fn conditionsOf(_ baseType: TypeSymbol) -> ExtensionSymbol[>..] {
+        var found: ExtensionSymbol[>..] = []
+        var given = 0
+        for ext in originalDefinition.extensions where ext.isConstrained && !ext.conformances.isEmpty {
+            let count = ext.conformances.count(where: { $0 === baseType || $0.equals(baseType) })
+            if count > 0 {
+                found.append(ext)
+                given += count
+            }
+        }
+
+        if !found.isEmpty && originalDefinition.baseTypes.count(where: { $0 === baseType || $0.equals(baseType) }) > given {
+            return []
+        }
+
+        return found
+    }
+
+    /// What this type, met as a supertype of 'conformer', does not meet of
+    /// what gives it one of its definition's base types; none when it has it.
+    public fn unmetFor(_ baseType: TypeSymbol, of conformer: TypeSymbol, _ context: TypeEquivalence?) -> String? {
+        var first: String? = none
+        for ext in conditionsOf(baseType) {
+            guard let missing = typeKind == .Protocol ? ext.unmet(by: conformer, through: self, context) : ext.unmet(.forType(self), context) else {
+                return none
+            }
+
+            first = first ?? missing
+        }
+
+        return first
+    }
 }
 
 /// A const-generic predicate as a type holds it, the 'N > 0' of

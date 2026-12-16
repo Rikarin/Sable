@@ -29,8 +29,8 @@ public abstract class SilType: Hashable, Formattable {
     /// How many have been made: any thread may make one.
     static let made: Atomic<Int> = Atomic(0)
 
-    /// The order it was made in: what a cache that the C# keys by the
-    /// object (a ConditionalWeakTable) keys it by here (TypeLayout).
+    /// The order it was made in: what a table that goes by the object
+    /// itself, not by its text, keys it by.
     public let serial: Int
 
     init() {
@@ -138,6 +138,11 @@ public abstract class SilType: Hashable, Formattable {
     /// closure's context, as the closure's implementation receives it. It
     /// may be null, for a closure that captured nothing.
     public static let object: SilType = ScalarType("Object", trivial: false)
+
+    /// A reference to an object: of a class known here, or of one known only
+    /// at run time ('Object', what an 'AnyObject' is, #938) — what '===',
+    /// 'class_is' and an upcast take.
+    public static fn isObjectReference(_ type: SilType) -> Bool => type is ClassType || type == .object
 
     /// A region (docs/02 §2.1): a counted arena that values are
     /// bump-allocated into and released with all at once, when its last
@@ -894,7 +899,8 @@ public final class WeakStorageType: SilType {
         super.init()
     }
 
-    public var referent: ClassType => optional.cases[optional.caseIndex("Some")].payload! as! ClassType
+    /// A class, or 'Object' (an 'AnyObject''s, #938).
+    public var referent: SilType => optional.cases[optional.caseIndex("Some")].payload!
 
     public override var isTrivial: Bool => false
 
@@ -907,7 +913,8 @@ public final class WeakStorageType: SilType {
 /// an 'unowned(unsafe)' field holds — the object's address alone, never
 /// counted or checked, so trivial; read, the object is retained.
 public final class UnownedStorageType: SilType {
-    public let referent: ClassType
+    /// A class, or 'Object' (an 'AnyObject''s, #938).
+    public let referent: SilType
 
     /// Whether it is 'unowned(unsafe)': an address, counted by nothing.
     public let isUnsafe: Bool
@@ -915,7 +922,7 @@ public final class UnownedStorageType: SilType {
     /// For an unsafe one, the optional it reads as, or none for the class.
     public let optional: EnumType?
 
-    public init(_ referent: ClassType, isUnsafe: Bool = false, optional: EnumType? = none) {
+    public init(_ referent: SilType, isUnsafe: Bool = false, optional: EnumType? = none) {
         self.referent = referent
         self.isUnsafe = isUnsafe
         self.optional = optional
@@ -941,6 +948,10 @@ public final class UnownedStorageType: SilType {
 /// '(Int, Bool)': a tuple, laid out inline. The empty tuple is SilType.unit.
 public final class TupleType: SilType {
     public let elements: SilType[>..]
+
+    /// Its layout, as a struct's is kept (StructType.layoutKept).
+    var layoutKept: TypeLayout.Aggregate? = none
+    public var writtenKept: AggregateLayout? = none
 
     public init(_ elements: SilType[>..]) {
         self.elements = elements
@@ -998,6 +1009,47 @@ public abstract class NominalType: SilType {
     }
 
     public override var description: String => name
+
+    /// Lets go of the types of its members, as what made it goes
+    /// (SilTypeOwner): a class whose field is an optional of it, an enum
+    /// with a case that holds an array of it, is reached from itself.
+    open fn letGo() {
+        typeArguments = []
+    }
+}
+
+/// The structs, enums and classes a module, or an interpreter, made. Only
+/// they can lead back to themselves — every other type is made whole, of
+/// types that were there before it — so what lets go of their members as it
+/// goes frees every type of the module (#940).
+///
+/// A type is read only while its owner lives: what keeps a type longer than
+/// the module it is from keeps the module, or its owner ('keep').
+public final class SilTypeOwner {
+    var made: NominalType[>..] = []
+
+    /// Owners whose types this one's are of: never one that keeps it.
+    @sideways
+    var kept: SilTypeOwner[>..] = []
+
+    public init() { }
+
+    /// The type goes with this owner. Said as it is made, before its
+    /// members are: making one may fail with it already among them.
+    public fn own(_ type: NominalType) {
+        made.append(type)
+    }
+
+    /// Another owner's types last as long as this one's.
+    public fn keep(_ other: SilTypeOwner) {
+        kept.append(other)
+    }
+
+    deinit {
+        for type in made {
+            type.letGo()
+        }
+    }
 }
 
 /// A struct: named fields laid out inline, in order. Declared in SIL text
@@ -1028,8 +1080,20 @@ public final class StructType: NominalType {
     /// kept on its key (docs/selfhost.md, gap 4).
     var inlineLayoutCache: InlineLayout? = none
 
+    /// Its layout (TypeLayout.of) and how LLVM writes it
+    /// (LlvmEmitter.layoutOf), once asked for: read and set under
+    /// TypeLayout.keeping, and gone with the type.
+    var layoutKept: TypeLayout.Aggregate? = none
+    public var writtenKept: AggregateLayout? = none
+
     public override init(_ name: String) {
         super.init(name)
+    }
+
+    override fn letGo() {
+        super.letGo()
+        inlineLayoutCache = none
+        fields = []
     }
 
     public fn fieldIndex(_ field: String) -> Int => fields.firstIndex(where: { $0.name == field }) ?? -1
@@ -1115,6 +1179,11 @@ public final class EnumType: NominalType {
         super.init(name)
     }
 
+    override fn letGo() {
+        super.letGo()
+        cases = []
+    }
+
     public fn caseIndex(_ name: String) -> Int => cases.firstIndex(where: { $0.name == name }) ?? -1
 
     public override var isTrivial: Bool {
@@ -1198,8 +1267,18 @@ public final class ClassType: NominalType {
     /// the class's name (SilModule.genericDeinits).
     public var hasGenericDeinit: Bool = false
 
+    /// Its object's layout, as a struct's is kept (StructType.layoutKept).
+    var layoutKept: TypeLayout.Aggregate? = none
+    public var writtenKept: AggregateLayout? = none
+
     public override init(_ name: String) {
         super.init(name)
+    }
+
+    override fn letGo() {
+        super.letGo()
+        superclass = none
+        fields = []
     }
 
     /// What a box holds — the one-field class a local captured by reference

@@ -49,9 +49,18 @@ public struct DifferentialCheck {
     /// what is wrong when it does not compile, which every generated
     /// program should, or leaks.
     public static fn interpreted(_ source: String, _ optLevel: String, _ how: String) -> (outcome: DifferentialOutcome?, problem: String?) {
-        let (compiled, _, errors) = Pipeline.compileCollected([DifferentialCheck.parsed(source, optLevel)], optLevel: optLevel)
-        guard let silModule = compiled, let entry = silModule.entryPoint else {
+        let (compiled, _, errors) = Pipeline.compileCollected([DifferentialCheck.parsed(source, optLevel)], optLevel: optLevel, verifying: true)
+        guard let silModule = compiled else {
             return (outcome: none, problem: "a generated program does not compile \(how):\n\(errors.joined(separator: "\n"))")
+        }
+
+        return DifferentialCheck.interpreted(silModule, how)
+    }
+
+    /// The compiled program interpreted: its outcome, or that it leaked.
+    static fn interpreted(_ silModule: SilModule, _ how: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        guard let entry = silModule.entryPoint else {
+            return (outcome: none, problem: "a generated program has no entry point \(how)")
         }
 
         let interpreter = SilInterpreter(silModule, DifferentialCheck.stepLimit)
@@ -88,16 +97,113 @@ public struct DifferentialCheck {
             return (outcome: none, problem: none)
         }
 
-        let (other, broken) = DifferentialCheck.interpreted(source, "2", "through the optimising passes")
-        if let problem = broken {
+        return DifferentialCheck.compared(first, DifferentialCheck.interpreted(source, "2", "through the optimising passes"), source)
+    }
+
+    /// What is wrong if the optimised program did not run as the reference.
+    static fn compared(_ first: DifferentialOutcome, _ other: (outcome: DifferentialOutcome?, problem: String?), _ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        if let problem = other.problem {
             return (outcome: none, problem: problem)
         }
 
-        if let optimised = other, !optimised.tooLong, optimised != first {
+        if let optimised = other.outcome, !optimised.tooLong, optimised != first {
             return (outcome: none, problem: "the optimising passes disagree: the reference \(first.description)\nthe optimising passes \(optimised.description)\nthe program:\n\(source)")
         }
 
         return (outcome: first, problem: none)
+    }
+
+    /// 'check' for a fuzzer, which runs very many programs: most of them by
+    /// 'checkQuickly', whose findings 'check' is asked about, so that one is
+    /// reported as it names it, and the rest by 'check' itself
+    /// (FuzzVerification, #934).
+    public static fn checkForFuzzing(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        if FuzzVerification.eachPass(source) {
+            return DifferentialCheck.check(source)
+        }
+
+        let quick = DifferentialCheck.checkQuickly(source)
+        guard let found = quick.problem else {
+            return quick
+        }
+
+        return (outcome: none, problem: FuzzVerification.report(found, DifferentialCheck.check(source).problem))
+    }
+
+    /// 'check' with what it repeats done once: the program is parsed and
+    /// type-checked once, with 'DEBUG', and lowered from that for each way;
+    /// its SIL is verified as lowered, and after the last pass of each way.
+    ///
+    /// What 'check' catches and this does not: SIL a pass breaks and a later
+    /// one of the same run mends or drops, where the program still runs the
+    /// same; and what '#if' makes of the program or the library in a release
+    /// build, which is 'assert' and the check of a dropped Continuation,
+    /// neither of which a generated program reaches. A program that does not
+    /// compile here is 'check''s to report, as is the first, with which the
+    /// library is checked.
+    static fn checkQuickly(_ source: String) -> (outcome: DifferentialOutcome?, problem: String?) {
+        let tree = DifferentialCheck.parsed(source, "0")
+        let options = tree.options
+        let (program, reported, _) = LibraryGenerators.expand([tree])
+        if !reported.isEmpty {
+            return DifferentialCheck.check(source)
+        }
+
+        let library = Library.forProgram(program, options)
+        guard let symbols = Library.keptSymbols(program, library, options) else {
+            return DifferentialCheck.check(source)
+        }
+
+        var files = program
+        files.append(contentsOf: library)
+        let compilation = Compilation.create(files, options, libraries: [symbols])
+        guard let standard = LibraryCheck.checkFor(compilation, program)?.skipped else {
+            return DifferentialCheck.check(source)
+        }
+
+        for (diagnostic, _) in compilation.getAllDiagnosticsByFile(bodiesOf: { !standard($0) }) {
+            if diagnostic.severity == .Error {
+                return DifferentialCheck.check(source)
+            }
+        }
+
+        // Lowering one compilation twice gives the same SIL, so the second
+        // is not verified as lowered.
+        let reference = DifferentialCheck.lowered(compilation, standard, "0", "as it is lowered", verified: false)
+        guard let first = reference.outcome else {
+            return reference
+        }
+
+        if first.tooLong {
+            return (outcome: none, problem: none)
+        }
+
+        return DifferentialCheck.compared(first, DifferentialCheck.lowered(compilation, standard, "2", "through the optimising passes", verified: true), source)
+    }
+
+    /// The checked program lowered, through the passes of the level and
+    /// interpreted. 'verified': its SIL as lowered is known to be sound.
+    static fn lowered(_ compilation: Compilation, _ standard: @escaping (SourceFile) -> Bool, _ optLevel: String, _ how: String, verified: Bool) -> (outcome: DifferentialOutcome?, problem: String?) {
+        let (silModule, diagnostics) = SilGen.lowerByFile(compilation, onDemand: standard)
+        if !diagnostics.isEmpty {
+            return (outcome: none, problem: "a generated program does not lower \(how):\n\(diagnostics.map({ $0.diagnostic.message }).joined(separator: "\n"))")
+        }
+
+        if !verified {
+            let problems = SilVerifier.verify(silModule)
+            if !problems.isEmpty {
+                return (outcome: none, problem: "a generated program lowers to SIL the verifier rejects:\n\(problems.joined(separator: "\n"))")
+            }
+        }
+
+        SilPassManager.removeUnreachable(silModule)
+        do {
+            try SilPassManager.run(silModule, SilPassManager.forLevel(optLevel), verification: .Ends)
+        } catch {
+            return (outcome: none, problem: "a generated program does not compile \(how): \(error.message)")
+        }
+
+        return DifferentialCheck.interpreted(silModule, how)
     }
 
     /// The program built natively and run at -O0 and at -O3, against the

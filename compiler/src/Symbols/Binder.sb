@@ -83,6 +83,13 @@ public final class Binder {
     /// requirement is.
     var unmetRequirement: String? = none
 
+    /// Set while what a lookup left out is looked for, to say why it was
+    /// not found ('reportUnseen'): the members extensions not seen here give
+    /// count too, and 'unseenThrough' is the extension that conforms a type
+    /// to a protocol here unseen, when one was met.
+    var seesAll: Bool = false
+    var unseenThrough: ExtensionSymbol? = none
+
     /// The type a static member is being looked up through by name.
     var namedType: TypeSymbol? = none
 
@@ -101,6 +108,23 @@ public final class Binder {
     /// Whether a call names a generic type bare, 'Empty()', by the call's
     /// node: found once, by binding its callee as a question.
     var bareGenericCalls: Dictionary<SyntaxNode, Bool> = [:]
+
+    /// The types closures' headers write, by their syntax, bound to choose
+    /// an overload and not yet taken by the closure they are of ('headerType').
+    var headerTypes: Dictionary<SyntaxNode, TypeSymbol> = [:]
+
+    /// Whether the last overload 'resolveOverload' gave was one of several
+    /// that fit alike, which it reported: what goes wrong with the call from
+    /// there is of a guess, and not said. And whether they give different
+    /// types, so that what the call gives is a guess too.
+    var isGuess: Bool = false
+    var isResultGuess: Bool = false
+
+    /// Why the headers of the closures passed rule out the last candidate
+    /// 'score' looked at, if they do, and how many of them are converted for
+    /// it if they do not ('headerMisfit').
+    var misfit: String? = none
+    var headerConversions: Int = 0
 
     /// How many arguments the last candidate 'score' looked at takes as a
     /// view of the array they are, its whole cost if it has no other.
@@ -747,7 +771,7 @@ public final class Binder {
 
         var initializers: FunctionSymbol[>..] = []
         for member in type.members(named: "init") {
-            if let initializer = member as? FunctionSymbol, initializer.isSynthesized || isAccessible(initializer) {
+            if let initializer = member as? FunctionSymbol, initializer.isSynthesized || reaches(initializer) && isAccessible(initializer) {
                 initializers.append(initializer)
             }
         }
@@ -1898,6 +1922,13 @@ public final class Binder {
             return convert(Binder.implicitlyUnwrapped(expression), target, syntax)
         }
 
+        // A narrowed 'p' that cannot be copied, where the optional it is
+        // declared is wanted: 'p' itself, as what it holds cannot be taken
+        // out to be wrapped again (#952).
+        if kind == .OptionalWrap && Copyability.isNoncopyable(expression.type) && Binder.givesNarrowedOptional(expression) && declaredType(expression).equals(target) {
+            return asDeclaredOptional(expression)
+        }
+
         // A promotion that needs a step first — an array literal taking a
         // kind, a value joining a union — takes that step, then wraps.
         if kind == .OptionalWrap, let promoted = target as? OptionalTypeSymbol {
@@ -1975,11 +2006,25 @@ public final class Binder {
         return (range.lower == none || range.lower! is BoundLiteral) && (range.upper == none || range.upper! is BoundLiteral)
     }
 
+    /// For a message that a value is no 'any P', or 'some P': the chain where
+    /// asking whether its type is a P never ends, or nothing.
+    static fn whyNotBoxed(_ source: TypeSymbol, _ target: TypeSymbol) -> String {
+        if let optional = target as? OptionalTypeSymbol {
+            return Binder.whyNotBoxed(source, optional.underlyingType)
+        }
+
+        guard let constraint = (target as? ExistentialTypeSymbol)?.constraint ?? (target as? OpaqueTypeSymbol)?.constraint else {
+            return ""
+        }
+
+        return Conversions.because(source, constraint)
+    }
+
     static fn describeMismatch(_ target: TypeSymbol, _ found: TypeSymbol) -> String {
         let wanted = target.toDisplayString()
         let actual = found.toDisplayString()
         if wanted != actual {
-            return "expected '\(wanted)' but found '\(actual)'"
+            return "expected '\(wanted)' but found '\(actual)'\(Binder.whyNotBoxed(found, target))"
         }
 
         // Two functions' 'some Shape' results are two types that print

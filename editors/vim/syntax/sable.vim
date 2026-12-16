@@ -22,7 +22,7 @@ syn keyword sableFlow        return throw yield try catch await defer do where
 syn keyword sableStorage     fn let var const struct class actor union enum protocol extension alias associatedtype
 syn keyword sableStorage     init deinit subscript operator region
 syn keyword sableInclude     module import
-syn keyword sableModifier    public private internal package static mutating nonmutating override open final sealed abstract
+syn keyword sableModifier    public private internal package static mutating nonmutating override open final abstract
 syn keyword sableModifier    required convenience lazy weak unowned async throws rethrows inout out consuming
 syn keyword sableModifier    move unsafe unchecked comptime some any nonisolated prefix postfix using
 syn keyword sableBoolean     true false

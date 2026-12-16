@@ -15,8 +15,8 @@ enum MemberContext {
     Enum
 }
 
-/// 'ref' or 'borrowing' skipped before a parameter or a type, and where it
-/// was with the whitespace after it.
+/// 'ref' or 'borrowing' skipped before a parameter or a type, or a modifier
+/// before a parameter's name, and where it was with the whitespace after it.
 struct RemovedWord {
     let kind: SableKind
     let span: TextSpan
@@ -112,6 +112,12 @@ extension Parser {
     }
 
     fn parseStatementCore() -> GreenNode {
+        // 'module.name', 'default = 3': a reserved keyword written as a name.
+        if atKeywordBeginningValue() {
+            let expression = parseExpression()
+            return ExpressionStatementSyntax.make(expression: expression, semicolonToken: tryEatToken(.SemicolonToken))
+        }
+
         let kind = currentKind
         match kind {
             // A block on its own is a statement, wherever it starts.
@@ -152,7 +158,7 @@ extension Parser {
             case .ReturnKeyword => {
                 let returnKeyword = eatToken()
                 // 'return ..<n' returns a range open at the start.
-                let value = !returnKeyword.terminatesStatement && (Parser.canStartExpression(currentKind) || Parser.isRangeOperator(currentKind)) ? parseExpression() : none
+                let value = !returnKeyword.terminatesStatement && (Parser.canStartExpression(currentKind) || Parser.isRangeOperator(currentKind) || atKeywordMeantAsValue()) ? parseExpression() : none
                 return ReturnStatementSyntax.make(returnKeyword: returnKeyword, expression: value, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .ThrowKeyword => {
@@ -167,12 +173,12 @@ extension Parser {
             }
             case .BreakKeyword => {
                 let breakKeyword = eatToken()
-                let label = !breakKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                let label = !breakKeyword.terminatesStatement && SyntaxFacts.canName(currentKind) ? eatToken() : none
                 return BreakStatementSyntax.make(breakKeyword: breakKeyword, label: label, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .ContinueKeyword => {
                 let continueKeyword = eatToken()
-                let label = !continueKeyword.terminatesStatement && at(.IdentifierToken) ? eatToken() : none
+                let label = !continueKeyword.terminatesStatement && SyntaxFacts.canName(currentKind) ? eatToken() : none
                 return ContinueStatementSyntax.make(continueKeyword: continueKeyword, label: label, semicolonToken: tryEatToken(.SemicolonToken))
             }
             case .FallthroughKeyword => {
@@ -237,7 +243,7 @@ extension Parser {
             return ComptimeStatementSyntax.make(comptimeKeyword: comptimeKeyword, body: parseBlock())
         }
 
-        if kind == .IdentifierToken && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
+        if SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken && Parser.isLabelTarget(peekKind(2)) {
             let label = eatToken()
             let colon = eatToken(.ColonToken)
             return LabeledStatementSyntax.make(label: label, colonToken: colon, statement: parseStatement())
@@ -247,7 +253,7 @@ extension Parser {
         // this consumes nothing, and the statement list skips the line.
         if !canStartExpressionStatement() {
             if reportedAt != index {
-                reportUnexpected(.ERR_ExpectedExpression, "expected an expression but found '\(describeCurrent())'")
+                reportMissing(.ERR_ExpectedExpression, "expected an expression but found '\(describeCurrent())'")
             }
 
             return ExpressionStatementSyntax.make(expression: Parser.missingExpression(), semicolonToken: none)
@@ -259,31 +265,38 @@ extension Parser {
 
     /// The keyword of the declaration a run of modifiers in a body leads to
     /// ('final class', 'unsafe fn', 'public struct', 'weak var'), or none
-    /// where it leads to none. 'open' and 'convenience' are names too, and
-    /// end a statement at a line break as a name does: a run with one that
-    /// ends its line is an expression ('open(path)' above 'class C').
+    /// where it leads to none. A soft modifier is a name too, and ends a
+    /// statement at a line break as a name does: a run with one that ends its
+    /// line is an expression ('open(path)' above 'class C'). But 'final' and
+    /// 'abstract', which a local class may have, lead to one on the next line.
     fn localDeclarationAfterModifiers() -> SableKind? {
         var offset = 0
         var soft = false
+        var broken = false
         while true {
             let kind = peekKind(offset)
-            if !Parser.isModifier(kind) && kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
-                break
+            var length = modifierLength(offset)
+            if length == 0 {
+                if kind != .UnsafeKeyword && !(kind == .ConstKeyword && peekKind(offset + 1) == .FnKeyword) {
+                    break
+                }
+
+                length = 1
             }
 
-            soft = soft || SyntaxFacts.isSoftKeyword(kind)
-            // 'private(set)', as parseModifiers reads it.
-            if peekKind(offset + 1) == .OpenParenToken && peekKind(offset + 3) == .CloseParenToken {
-                offset += 3
-            }
-
+            let applies = kind == .FinalKeyword || kind == .AbstractKeyword
+            soft = soft || (SyntaxFacts.isSoftKeyword(kind) && !applies)
             // A soft keyword's line break ends the statement (the lexer's
             // mark); once one is in the run, so does any later in it.
-            if soft && peek(offset).terminatesStatement {
-                return none
+            if peek(offset + length - 1).terminatesStatement {
+                if soft {
+                    return none
+                }
+
+                broken = broken || applies
             }
 
-            offset += 1
+            offset += length
         }
 
         if offset == 0 {
@@ -291,6 +304,10 @@ extension Parser {
         }
 
         let declared = peekKind(offset)
+        if broken && (declared == .LetKeyword || declared == .VarKeyword) {
+            return none
+        }
+
         return match declared {
             case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => declared
             case .AliasKeyword, .TypealiasKeyword, .ConstKeyword, .LetKeyword, .VarKeyword                                                  => declared
@@ -308,6 +325,11 @@ extension Parser {
         var modifiers: GreenNode[>..] = []
         var asyncKeyword: GreenNode? = none
         while !at(declared) && !at(.EndOfFile) {
+            if isSealedClass(0) {
+                modifiers.append(eatSealed())
+                continue
+            }
+
             let kind = currentKind
             if variable && kind == .AsyncKeyword && peekKind(1) == declared {
                 asyncKeyword = eatToken()
@@ -355,6 +377,11 @@ extension Parser {
     /// Whether an expression statement can begin here.
     fn canStartExpressionStatement() -> Bool {
         let kind = currentKind
+        // 'prefix operator -' declares an operator, which no body does.
+        if (kind == .PrefixKeyword || kind == .PostfixKeyword) && peekKind(1) == .OperatorKeyword {
+            return false
+        }
+
         return Parser.canStartExpression(kind) || (at(.UnderscoreToken) && peekKind(1) == .EqualsToken) || Parser.isPrefixOperator(kind) || Parser.isRangeOperator(kind) || atCompoundTypeExpression()
     }
 
@@ -544,7 +571,7 @@ extension Parser {
 
     fn parseRegionStatement() -> GreenNode {
         let regionKeyword = eatToken(.RegionKeyword)
-        let identifier = at(.IdentifierToken) ? eatToken() : none
+        let identifier = SyntaxFacts.canName(currentKind) ? eatToken() : none
         var equals: GreenNode? = none
         var source: GreenNode? = none
         if at(.EqualsToken) {
@@ -610,6 +637,10 @@ extension Parser {
     /// declaration here, and made a statement once the file is known to
     /// hold statements (topLevelBindings).
     fn atTopLevelStatement() -> Bool {
+        if atSoftKeywordAsValue() {
+            return true
+        }
+
         if atModifier() {
             return false
         }
@@ -620,15 +651,72 @@ extension Parser {
             case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword, .PrefixKeyword, .PostfixKeyword                         => return false
             case .ImportKeyword, .ModuleKeyword, .AtToken, .CaseKeyword, .DefaultKeyword, .ElseKeyword, .CatchKeyword, .WhereKeyword        => return false
             case .CloseBraceToken, .CloseParenToken, .CloseBracketToken, .SemicolonToken, .BadToken, .EndOfFile                             => return false
-            case .IdentifierToken => {
-                if peekKind(1) == .ColonToken {
-                    let labelled = peekKind(2)
-                    return labelled == .ForKeyword || labelled == .WhileKeyword || labelled == .RepeatKeyword || labelled == .DoKeyword
-                }
+            case let kind where SyntaxFacts.canName(kind) && peekKind(1) == .ColonToken                                                     => return atTopLevelLabel()
+            default                                                                                                                         => return true
+        }
+    }
 
-                return true
+    /// Whether the name here and the ':' after it label a loop or a 'do'.
+    fn atTopLevelLabel() -> Bool {
+        let labelled = peekKind(2)
+        return labelled == .ForKeyword || labelled == .WhileKeyword || labelled == .RepeatKeyword || labelled == .DoKeyword
+    }
+
+    /// Whether a soft keyword that may begin a declaration begins a statement
+    /// at the top level of a file, as a name: what follows a name in an
+    /// expression follows it ('lazy = 3', 'final(1)'), or its line ends and
+    /// what is on the next is not what it would lead to.
+    fn atSoftKeywordAsValue() -> Bool {
+        let kind = currentKind
+        if !SyntaxFacts.isSoftKeyword(kind) {
+            return false
+        }
+
+        let next = peekKind(1)
+        let isModifier = Parser.isModifier(kind)
+        if next == .ColonToken {
+            return atTopLevelLabel()
+        }
+
+        if !isModifier && kind != .PrefixKeyword && kind != .PostfixKeyword && kind != .ComptimeKeyword && kind != .AssociatedtypeKeyword {
+            return true
+        }
+
+        if current.terminatesStatement {
+            return match kind {
+                case .PrefixKeyword, .PostfixKeyword => next != .OperatorKeyword
+                case .ComptimeKeyword                => next != .OpenBraceToken
+                case .AssociatedtypeKeyword          => !SyntaxFacts.canName(next)
+                default                              => !modifiersLeadToDeclaration()
             }
-            default => return true
+        }
+
+        return match next {
+            case .OpenParenToken                                                             => !isModifier || modifierLength(0) == 1
+            case .DotToken, .QuestionDotToken, .OpenBracketToken, .QuestionToken, .BangToken => true
+            case .SemicolonToken, .UncheckedKeyword                                          => true
+            default                                                                          => SyntaxFacts.isBinaryOperator(next)
+        }
+    }
+
+    /// Whether a declaration comes after the modifiers here.
+    fn modifiersLeadToDeclaration() -> Bool {
+        var offset = 0
+        while true {
+            let length = modifierLength(offset)
+            if length == 0 {
+                break
+            }
+
+            offset += length
+        }
+
+        return match peekKind(offset) {
+            case .FnKeyword, .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword, .UnionKeyword, .EnumKeyword, .ExtensionKeyword => true
+            case .AliasKeyword, .TypealiasKeyword, .AssociatedtypeKeyword, .ConstKeyword, .LetKeyword, .VarKeyword, .UnsafeKeyword          => true
+            case .InitKeyword, .DeinitKeyword, .SubscriptKeyword, .OperatorKeyword                                                          => true
+            case .PrefixKeyword, .PostfixKeyword                                                                                            => peekKind(offset + 1) == .OperatorKeyword
+            default                                                                                                                         => false
         }
     }
 
@@ -761,7 +849,57 @@ extension Parser {
     }
 
     fn atModifier() -> Bool {
-        return Parser.isModifier(currentKind) || isConstFunctionModifier() || isUnsafeFunctionModifier()
+        return modifierLength(0) > 0 || isConstFunctionModifier() || isUnsafeFunctionModifier()
+    }
+
+    /// How many tokens a modifier at an offset is: four with its argument,
+    /// 'private(set)' or 'unowned(safe)', and none where the word is a field's
+    /// name ('lazy: Bool').
+    fn modifierLength(_ offset: Int) -> Int {
+        let kind = peekKind(offset)
+        if !Parser.isModifier(kind) {
+            return isSealedClass(offset) ? 1 : 0
+        }
+
+        let soft = SyntaxFacts.isSoftKeyword(kind)
+        let next = peekKind(offset + 1)
+        if next == .OpenParenToken && peekKind(offset + 3) == .CloseParenToken && (!soft || isModifierArgument(offset + 2)) {
+            return 4
+        }
+
+        return next == .ColonToken && soft ? 0 : 1
+    }
+
+    /// What a modifier takes in parentheses: 'set', 'safe' or 'unsafe'.
+    fn isModifierArgument(_ offset: Int) -> Bool {
+        let token = peek(offset)
+        return token.isKind(.SetKeyword) || token.isKind(.UnsafeKeyword) || (token.isKind(.IdentifierToken) && token.text == "safe")
+    }
+
+    /// Whether a name at an offset is the 'sealed' C# and Kotlin write before
+    /// 'class', on its line with any other modifiers: Sable's word is 'final'.
+    fn isSealedClass(_ offset: Int) -> Bool {
+        let token = peek(offset)
+        if !token.isKind(.IdentifierToken) || token.terminatesStatement || token.text != "sealed" {
+            return false
+        }
+
+        var next = offset + 1
+        while Parser.isModifier(peekKind(next)) && !peek(next).terminatesStatement {
+            next += 1
+        }
+
+        return peekKind(next) == .ClassKeyword
+    }
+
+    /// 'sealed' before a class, reported with the fix that writes 'final',
+    /// and kept among the modifiers as written.
+    fn eatSealed() -> GreenNode {
+        let span = currentSpan
+        var diagnostic = SableDiagnostic.error(.ERR_SealedIsFinal, span, "Sable writes 'sealed' as 'final': a 'final class' has no subclasses")
+        diagnostic.fixes = [DiagnosticFix("Write 'final'", [TextChange(span, "final")])]
+        diagnostics.add(diagnostic)
+        return eatToken()
     }
 
     fn parseModifiers() -> GreenNode {
@@ -771,7 +909,7 @@ extension Parser {
 
         var items: GreenNode[>..] = []
         while atModifier() {
-            items.append(eatToken())
+            items.append(isSealedClass(0) ? eatSealed() : eatToken())
             // 'private(set)' and 'unowned(safe)' carry a parenthesised argument.
             if at(.OpenParenToken) && peekKind(2) == .CloseParenToken {
                 items.append(eatToken())
@@ -801,12 +939,12 @@ extension Parser {
 
     static fn isModifier(_ kind: SableKind) -> Bool {
         return match kind {
-            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                                     => true
-            case .StaticKeyword, .OpenKeyword, .SealedKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
-            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                                               => true
-            case .WeakKeyword, .UnownedKeyword                                                                                                          => true
-            case .AsyncKeyword                                                                                                                          => true
-            default                                                                                                                                     => false
+            case .PublicKeyword, .PackageKeyword, .InternalKeyword, .PrivateKeyword                                                     => true
+            case .StaticKeyword, .OpenKeyword, .AbstractKeyword, .FinalKeyword, .OverrideKeyword, .RequiredKeyword, .ConvenienceKeyword => true
+            case .MutatingKeyword, .NonmutatingKeyword, .LazyKeyword, .NonisolatedKeyword                                               => true
+            case .WeakKeyword, .UnownedKeyword                                                                                          => true
+            case .AsyncKeyword                                                                                                          => true
+            default                                                                                                                     => false
         }
     }
 
@@ -893,6 +1031,11 @@ extension Parser {
 
     /// A declaration whose attributes and modifiers are read.
     fn parseDeclaration(_ attributes: GreenNode, _ modifiers: GreenNode) -> GreenNode {
+        // The terse field form inside a type body: 'x: F32', 'lazy: Bool'.
+        if SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken {
+            return parseFieldDeclaration(attributes, modifiers, none)
+        }
+
         match currentKind {
             case .FnKeyword                                                     => return parseFunctionDeclaration(attributes, modifiers)
             case .StructKeyword, .ClassKeyword, .ActorKeyword, .ProtocolKeyword => return parseTypeDeclaration(attributes, modifiers)
@@ -964,17 +1107,12 @@ extension Parser {
             default                                                => { }
         }
 
-        // The terse field form inside a type body: 'x: F32'.
-        if at(.IdentifierToken) && peekKind(1) == .ColonToken {
-            return parseFieldDeclaration(attributes, modifiers, none)
-        }
-
         if attributes.slotCount > 0 || modifiers.slotCount > 0 {
             return IncompleteDeclarationSyntax.make(attributes: attributes, modifiers: modifiers)
         }
 
         if reportedAt != index {
-            diagnostics.error(.ERR_ExpectedDeclaration, currentSpan, "expected a declaration but found '\(describeCurrent())'")
+            reportMissing(.ERR_ExpectedDeclaration, "expected a declaration but found '\(describeCurrent())'")
         }
 
         return IncompleteDeclarationSyntax.make(attributes: .list([]), modifiers: .list([]))
@@ -1006,7 +1144,7 @@ extension Parser {
         let identifier = eatMemberName()
         let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
         let parameters = parseParameterList()
-        let asyncKeyword = tryEatToken(.AsyncKeyword)
+        let asyncKeyword = atNextsAsync() ? none : tryEatToken(.AsyncKeyword)
         let throwsSpec = parseThrowsSpecOrNone()
 
         // 'throws async': the late 'async' is kept as skipped text.
@@ -1030,6 +1168,14 @@ extension Parser {
         return FunctionDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, fnKeyword: fnKeyword, explicitProtocol: explicitProtocol, dotToken: dot, identifier: identifier, typeParameters: typeParameters, parameters: parameters, asyncKeyword: asyncKeyword, throwsSpec: throwsSpec, returnClause: returnClause, whereClause: whereClause, body: body, arrowToken: arrow, expressionBody: expressionBody)
     }
 
+    /// Whether the 'async' here starts the declaration after a function that
+    /// has no body, a protocol's requirement: it is on a line of its own with
+    /// a declaration behind it ('async fn second()'), where one of the
+    /// function before has 'throws', '->' or nothing.
+    fn atNextsAsync() -> Bool {
+        return at(.AsyncKeyword) && hasNewLineBeforeCurrent && (peekKind(1) == .FnKeyword || Parser.isModifier(peekKind(1)))
+    }
+
     fn parseReturnClause() -> GreenNode {
         let arrow = eatToken(.ArrowToken)
         return ReturnClauseSyntax.make(arrowToken: arrow, type: parseType())
@@ -1038,6 +1184,16 @@ extension Parser {
     fn parseParameterList(_ openKind: SableKind = .OpenParenToken, _ closeKind: SableKind = .CloseParenToken) -> GreenNode {
         return withBracesAllowed({
             let openToken = self.eatToken(openKind)
+
+            // 'fn f throws {': the parentheses are left out, and what is
+            // after the name is no parameter. In 'fn f x: Int)' and 'fn f
+            // inout x: Int)' it is one.
+            let named = SyntaxFacts.canName(self.currentKind) && self.peekKind(1) == .ColonToken
+            let modified = Parser.isParameterModifier(self.currentKind) || Parser.isRemovedParameterModifier(self.currentKind)
+            if openToken.isMissing && !self.at(closeKind) && !named && !modified {
+                return ParameterListSyntax.make(openToken: openToken, parameters: .list([]), closeToken: Tokens.missing(closeKind))
+            }
+
             let parameters = self.parseSeparatedList(closeKind, { self.parseParameter() })
             let close = self.eatToken(closeKind)
             return ParameterListSyntax.make(openToken: openToken, parameters: parameters, closeToken: close)
@@ -1062,19 +1218,19 @@ extension Parser {
 
         // 'ref a: Node' and 'borrowing h: FileHandle' are not Sable: the words
         // are skipped, the first named by the error, all deleted by its fix.
-        var modifierItems: GreenNode[>..] = []
+        // Nor is 'inout v: Vec3': a modifier goes after the colon, where its
+        // fix moves it.
+        var early: RemovedWord[>..] = []
         var removed: RemovedWord[>..] = []
         while true {
             if Parser.isRemovedParameterModifier(currentKind) {
                 removed.append(removedKeyword())
             } else if Parser.isParameterModifier(currentKind) && !isInLabel() {
-                modifierItems.append(eatToken())
+                early.append(removedKeyword())
             } else {
                 break
             }
         }
-
-        let modifiers = GreenNode.list(modifierItems)
 
         // 'from source: T' has an external label; it may be a keyword.
         var label: GreenNode? = none
@@ -1090,7 +1246,7 @@ extension Parser {
             removed.append(removedKeyword())
         }
 
-        let typeModifier = Parser.isParameterModifier(currentKind) ? eatToken() : none
+        let writtenModifier = Parser.isParameterModifier(currentKind) ? eatToken() : none
         let typeStart = currentSpan.start
         var type: GreenNode
         if at(.AtToken) {
@@ -1098,6 +1254,12 @@ extension Parser {
             type = AttributedTypeSyntax.make(attributes: typeAttributes, type: parseType())
         } else {
             type = parseType()
+        }
+
+        var typeModifier = writtenModifier
+        if !early.isEmpty {
+            let name = label == none ? identifier.text : "\(label!.text) \(identifier.text)"
+            typeModifier = moveModifierToType(early, writtenModifier, name, colon.isMissing ? none : type, typeStart)
         }
 
         if !misplaced.isEmpty {
@@ -1137,7 +1299,7 @@ extension Parser {
             defaultValue = EqualsValueClauseSyntax.make(equalsToken: equals, value: parseExpression())
         }
 
-        return ParameterSyntax.make(attributes: attributes, modifiers: modifiers, label: label, identifier: identifier, colonToken: colon, typeModifierToken: typeModifier, type: type, ellipsisToken: ellipsis, defaultValue: defaultValue)
+        return ParameterSyntax.make(attributes: attributes, label: label, identifier: identifier, colonToken: colon, modifierToken: typeModifier, type: type, ellipsisToken: ellipsis, defaultValue: defaultValue)
     }
 
     /// A node's text without its outer trivia.
@@ -1146,11 +1308,67 @@ extension Parser {
         return Lexer.slice(full, node.leadingWidth, full.utf8Count - node.trailingWidth)
     }
 
-    /// Whether a parameter starts 'in name:', where 'in' is the label.
-    fn isInLabel() -> Bool {
-        return at(.InKeyword) && peekKind(1) == .IdentifierToken && peekKind(2) == .ColonToken
+    /// Reports the modifiers skipped before a parameter's name, 'inout v:
+    /// Vec3', with the fix that writes the one meant after the colon, and
+    /// gives the modifier the parameter is read with: the one written after
+    /// the colon if there is one, else the first before the name, missing.
+    /// 'name' is the parameter's label and name; 'type' none where there is
+    /// no colon to move the word after. Two that differ have no fix, as
+    /// which was meant is not known.
+    fn moveModifierToType(_ early: RemovedWord[>..], _ written: GreenNode?, _ name: String, _ type: GreenNode?, _ typeStart: Int) -> GreenNode {
+        let first = Parser.modifierText(early[0].kind)
+        var other: String? = none
+        var changes: TextChange[>..] = []
+        for word in early {
+            changes.append(TextChange(word.span, ""))
+            let text = Parser.modifierText(word.kind)
+            if text != first && other == none {
+                other = text
+            }
+        }
+
+        if let after = written, after.text != first && other == none {
+            other = after.text
+        }
+
+        var message = "'\(first)' is written after a parameter's colon, before its type"
+        var title: String? = none
+        if let another = other {
+            message += ", and a parameter takes one modifier: '\(first)' or '\(another)'"
+        } else if let meant = type {
+            let moved = "\(name): \(first) \(Parser.textOf(meant))"
+            message += ": '\(moved)'"
+            title = "Write '\(moved)'"
+        }
+
+        var diagnostic = SableDiagnostic.error(.ERR_ModifierBeforeParameterName, TextSpan(start: early[0].span.start, length: first.utf8Count), message)
+        if let fix = title {
+            if written == none {
+                changes.append(TextChange(TextSpan(start: typeStart, length: 0), "\(first) "))
+            }
+
+            diagnostic.fixes = [DiagnosticFix(fix, changes)]
+        }
+
+        diagnostics.add(diagnostic)
+        return written ?? Tokens.missing(early[0].kind)
     }
 
+    static fn modifierText(_ kind: SableKind) -> String {
+        return match kind {
+            case .InoutKeyword     => "inout"
+            case .OutKeyword       => "out"
+            case .ConsumingKeyword => "consuming"
+            default                => "in"
+        }
+    }
+
+    /// Whether a parameter starts 'in name:', where 'in' is the label.
+    fn isInLabel() -> Bool {
+        return at(.InKeyword) && (peekKind(1) == .IdentifierToken || SyntaxFacts.isSoftKeyword(peekKind(1))) && peekKind(2) == .ColonToken
+    }
+
+    /// What a parameter's type may have before it, 'v: inout Vec3'.
     static fn isParameterModifier(_ kind: SableKind) -> Bool {
         return kind == .InoutKeyword || kind == .OutKeyword || kind == .ConsumingKeyword || kind == .InKeyword
     }
@@ -1161,7 +1379,7 @@ extension Parser {
         return kind == .RefKeyword || kind == .BorrowingKeyword
     }
 
-    /// Skips 'ref' or 'borrowing', and says where it was with the whitespace
+    /// Skips 'ref', 'borrowing' or a misplaced modifier, and says where it was with the whitespace
     /// after it, which the fix deletes with it.
     fn removedKeyword() -> RemovedWord {
         let kind = currentKind
@@ -1319,7 +1537,7 @@ extension Parser {
     /// A union body holds cases first, then ordinary members.
     fn parseUnionMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if at(.IdentifierToken) || atSoftKeywordCase() || atKeywordCase() {
+        if (at(.IdentifierToken) && !isSealedClass(0)) || atSoftKeywordCase() || atKeywordCase() {
             let identifier = atKeywordCase() ? eatKeywordAsName() : eatToken()
             var payload: GreenNode? = none
             if at(.OpenParenToken) {
@@ -1347,7 +1565,7 @@ extension Parser {
         return match peekKind(1) {
             case .CommaToken, .EqualsToken, .CloseBraceToken, .SemicolonToken => true
             // 'open(set) var' is a modifier with its argument.
-            case .OpenParenToken => !(peekKind(2) == .SetKeyword && peekKind(3) == .CloseParenToken)
+            case .OpenParenToken => !(isModifierArgument(2) && peekKind(3) == .CloseParenToken)
             default              => peek(0).terminatesStatement
         }
     }
@@ -1395,7 +1613,7 @@ extension Parser {
 
     fn parseEnumMember(_ leadingAttributes: GreenNode) -> GreenNode {
         let attributes = leadingAttributes.slotCount > 0 ? leadingAttributes : parseAttributes()
-        if !at(.IdentifierToken) && !atSoftKeywordCase() && !atKeywordCase() {
+        if (!at(.IdentifierToken) || isSealedClass(0)) && !atSoftKeywordCase() && !atKeywordCase() {
             return parseMemberDeclaration(attributes)
         }
 
@@ -1446,7 +1664,7 @@ extension Parser {
         var operatorToken: GreenNode
         let kind = currentKind
         if kind == .EndOfFile || kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .SemicolonToken {
-            diagnostics.error(.ERR_ExpectedToken, currentSpan, "expected the operator being declared but found '\(describeCurrent())'")
+            reportMissing(.ERR_ExpectedToken, "expected the operator being declared but found '\(describeCurrent())'")
             operatorToken = Tokens.missing(.PlusToken)
         } else {
             operatorToken = eatToken()
@@ -1569,6 +1787,7 @@ extension Parser {
         let holeStart = tokenTextStart + part.span.start + openCount
 
         let innerParser = Parser.over(inner, options)
+        innerParser.inHole = true
         let expression = innerParser.parseExpression()
 
         // A colon after the expression starts its format spec, '\(x:08x)',
@@ -1583,7 +1802,7 @@ extension Parser {
 
         // Anything else after the expression, '\(a b)', is an error.
         if covered < innerCount && !innerParser.at(.EndOfFile) {
-            innerParser.reportUnexpected(.ERR_UnexpectedTrailingTokens, "unexpected '\(innerParser.describeCurrent())' after the end of the interpolated expression")
+            innerParser.reportMissing(.ERR_UnexpectedTrailingTokens, "unexpected '\(innerParser.describeCurrent())' after the end of the interpolated expression")
         }
 
         // An unterminated hole is already reported; nor is the lexer's opinion
@@ -1596,6 +1815,11 @@ extension Parser {
 
                 var shifted = diagnostic
                 shifted.span = TextSpan(start: diagnostic.span.start + holeStart, length: diagnostic.span.length)
+                shifted.fixes = diagnostic.fixes.map({ fix in
+                    let changes = fix.changes.map({ change in TextChange(TextSpan(start: change.span.start + holeStart, length: change.span.length), change.newText) })
+                    return DiagnosticFix(fix.title, changes)
+                })
+
                 diagnostics.add(shifted)
             }
         }

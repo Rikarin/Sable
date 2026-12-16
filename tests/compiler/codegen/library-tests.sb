@@ -228,7 +228,7 @@ fn main() async {
 //=== text-building-agrees-both-ways-and-5-more
 module Test
 import Sable.Text
-import Sable.Serialize
+import Sable.Serialize.Json
 import Sable.Collections
 
 // text-building-agrees-both-ways
@@ -623,7 +623,7 @@ fn main() {
 //=== mapped-files-and-pipes-agree-both-ways
 module P
 import Sable.IO
-import Sable.Serialize
+import Sable.Serialize.Json
 
 @main
 fn main() async {
@@ -775,7 +775,7 @@ fn main() {
     log.error("")
     print(log.lines().count)
     print(request.lines()[0])
-    print(parseLevel("warn") != none)
+    print((try? Level.parse("warn")) == .Warning)
     print(log.isEnabled(Level.Trace))
 }
 //=== concurrency-is-written-in-sable
@@ -1072,3 +1072,86 @@ fn main() {
 //=== a-library-global-read-again-tests-no-token-interpreted-optimised
 //@ source: a-library-global-read-again-tests-no-token
 //@ run: interpret -O2
+//=== a-library-global-read-before-and-after-a-suspension-tests-no-token-again
+// An async function that suspends between two reads of a global set up on
+// first use goes on in another state, perhaps on another thread: the first
+// read set the global up in this call, so the address made again after the
+// suspension tests nothing (#796). One read only after a suspension, or
+// in a branch before it, tests as it is reached.
+module Test
+import Sable.Globalization
+import Sable.Concurrency
+
+@inline(never)
+async fn step() -> Int {
+    await yieldNow()
+    return 1
+}
+
+@inline(never)
+async fn across(_ n: Int) -> Int {
+    var total = Locale.invariant.tag.count
+    for _ in 0..<n {
+        total += await step()
+        total += Locale.invariant.language.count
+    }
+
+    return total
+}
+
+@inline(never)
+async fn perhaps(_ wanted: Bool) -> Int {
+    var total = 0
+    if wanted {
+        total += Locale.invariant.tag.count
+    }
+
+    total += await step()
+    return total + Locale.invariant.language.count
+}
+
+@main
+async fn main() {
+    print(await perhaps(false))
+    print(await perhaps(true))
+    print(await across(3))
+    async let a = across(1)
+    async let b = across(2)
+    async let c = perhaps(true)
+    print(await a + await b + await c)
+}
+//=== a-library-global-read-before-and-after-a-suspension-tests-its-token-once-in-ir
+//@ source: a-library-global-read-before-and-after-a-suspension-tests-no-token-again
+//@ run: dump ir -O --function sable.Test.across$resume
+//@ view: grep -c load atomic i64, ptr @"sable\.global\.[^"]*invariantLocale\$once" acquire
+//=== a-library-global-read-in-a-branch-before-a-suspension-keeps-the-test-after-it-in-ir
+//@ source: a-library-global-read-before-and-after-a-suspension-tests-no-token-again
+//@ run: dump ir -O --function sable.Test.perhaps$resume
+//@ view: grep -c load atomic i64, ptr @"sable\.global\.[^"]*invariantLocale\$once" acquire
+//=== a-hot-programs-global-read-after-a-suspension-tests-its-token-in-ir
+//@ nightly: a hot build compiles all of the modules it imports, minutes of it
+//@ timeout: 1200
+//@ run: build {file} --hot -O2 --emit llvm-ir
+//@ view: grep -c load atomic i64, ptr @"sable\.global\.[^"]*subject\$once" acquire
+// A program built for hot reload tests it in each state: a frame suspended
+// in one body goes on in the body patched in, where the read before the
+// suspension may be a new one, which that frame never ran (#796).
+module Test
+import Sable.Concurrency
+import Sable.Security
+
+@inline(never)
+async fn across() -> Bool {
+    let before = ClaimType.subject
+    await yieldNow()
+    return ClaimType.subject == before
+}
+
+@main
+async fn main() {
+    print(await across())
+}
+//=== a-global-read-after-a-suspension-tests-no-token-where-nothing-is-patched-in-ir
+//@ source: a-hot-programs-global-read-after-a-suspension-tests-its-token-in-ir
+//@ run: build {file} -O2 --emit llvm-ir
+//@ view: grep -c load atomic i64, ptr @"sable\.global\.[^"]*subject\$once" acquire

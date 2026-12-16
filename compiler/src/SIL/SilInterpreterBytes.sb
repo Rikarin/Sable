@@ -1,0 +1,513 @@
+module Compiler.SIL
+
+// Values in raw memory seen as their bytes (#932). A block (RawBlock,
+// SilInterpreterRaw.sb) keeps a value that is no scalar whole, at its offset:
+// that is all most programs need, and the fastest. One that moves part of
+// a value, or reads the bytes as another type, has the value written out
+// first, each part where native code has it (TypeLayout), and from then on
+// the block holds its bytes; a value read where there are only bytes is
+// made of them again.
+//
+// A reference's bytes are an address given to what it refers to ('wordOf'),
+// and 'addressed' is the way back: it comes back as the same reference
+// however its bits were moved, and moving them changes no count. Nothing is
+// at that address: an object's own memory has no bytes here, and a program
+// that reads there is refused.
+//
+// Bytes no part has, the padding and the room of an enum's other cases, are
+// zero: natively they are whatever was there, but they are there to copy. A
+// part that is missing, moved out of its aggregate, is left unwritten.
+
+import Sable.Collections
+
+extension RawBlock {
+    /// The values a run of bytes overlaps, by offset.
+    fn overlapped(_ at: Int, _ count: Int) -> Int[>..] {
+        var found: Int[>..] = []
+        for (offset, held) in values {
+            if offset < at + count && offset + TypeLayout.size(held.type) > at {
+                found.append(offset)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a run holds nothing at all: no byte written, and no value.
+    fn isUntouched(_ at: Int, _ count: Int) -> Bool {
+        for i in at..<at + count {
+            if written[i] {
+                return false
+            }
+        }
+
+        return values.isEmpty || overlapped(at, count).isEmpty
+    }
+
+    /// Bytes written from 'at' on.
+    fn put(_ given: U8[>..], _ at: Int) {
+        copyIn(given, at)
+        fillWritten(at, given.count, true)
+    }
+}
+
+extension SilInterpreter {
+    /// Where an object is, natively: a number no other has, given when first
+    /// asked for and far from any block of raw memory.
+    fn addressOf(_ object: Counted) -> Int {
+        if object.identity == 0 {
+            object.identity = nextAddress()
+        }
+
+        return object.identity
+    }
+
+    /// Each is 16 past the last, as allocations are aligned natively.
+    fn nextAddress() -> Int {
+        if state.lastIdentity == 0 {
+            state.lastIdentity = TypeLayout.pointerBytes == 4 ? 0x8000_0000 : 0x1000_0000_0000
+        }
+
+        state.lastIdentity += 16
+        return state.lastIdentity
+    }
+
+    /// Whether a missing value of the type is its null reference, rather
+    /// than nothing: an empty array, a weak reference to nothing, the
+    /// context of a closure that captured nothing, the table of a
+    /// conformance that is not.
+    static fn isNullWhenMissing(_ type: SilType) -> Bool =>
+        type is ArrayType || type is WeakStorageType || type == .object || type == .witnessTable
+
+    static var noBytes: String => "which the interpreter has no bytes for; build the program to run it"
+
+    /// The values a run of bytes holds whole, by offset: one that crosses
+    /// either end of it is written out as its bytes first.
+    fn wholeWithin(_ block: RawBlock, _ at: Int, _ count: Int) throws(SilTrap) -> Int[>..] {
+        if block.values.isEmpty || count == 0 {
+            return []
+        }
+
+        var whole: Int[>..] = []
+        for offset in block.overlapped(at, count) {
+            if offset >= at && offset + TypeLayout.size(block.values[offset]!.type) <= at + count {
+                whole.append(offset)
+            } else {
+                try writeOut(block, offset)
+            }
+        }
+
+        return whole
+    }
+
+    /// The values a run of bytes overlaps, written out as their bytes.
+    fn writeOutWithin(_ block: RawBlock, _ at: Int, _ count: Int) throws(SilTrap) {
+        if !block.values.isEmpty {
+            for offset in block.overlapped(at, count) {
+                try writeOut(block, offset)
+            }
+        }
+    }
+
+    /// A run of bytes not all written yet, to be read as bytes: the values
+    /// in it are written out. Traps, with the message, where that leaves
+    /// some that no one wrote.
+    fn bare(_ block: RawBlock, _ at: Int, _ count: Int, _ message: String) throws(SilTrap) {
+        try writeOutWithin(block, at, count)
+        if !block.allWritten(at, count) {
+            throw SilTrap(message)
+        }
+    }
+
+    /// The value kept whole at an offset, written out as its bytes: beside
+    /// the block first, so that a trap leaves the block as it was.
+    fn writeOut(_ block: RawBlock, _ offset: Int) throws(SilTrap) {
+        let held = block.values[offset]!
+        let size = TypeLayout.size(held.type)
+        let bare = RawBlock(0, size)
+        bare.fillWritten(0, size, true)
+        try write(held.type, held.value, bare, 0)
+        block.values.remove(offset)
+        for i in 0..<size {
+            block.bytes[offset + i] = bare.bytes[i]
+            block.written[offset + i] = bare.written[i]
+        }
+    }
+
+    /// A value's bytes written where each is natively, into bytes that are
+    /// zero and written already.
+    fn write(_ type: SilType, _ value: AnyValue, _ block: RawBlock, _ at: Int) throws(SilTrap) {
+        guard let given = value else {
+            if !SilInterpreter.isNullWhenMissing(type) {
+                block.fillWritten(at, TypeLayout.size(type), false)
+            }
+
+            return
+        }
+
+        if let bytes = try SilInterpreter.encode(type, given) {
+            block.put(bytes, at)
+            return
+        }
+
+        if let word = wordOf(given) {
+            block.put(SilInterpreter.littleEndian(.truncating(word), TypeLayout.pointerBytes), at)
+            return
+        }
+
+        if let storage = type as? UnownedStorageType, let optional = storage.optional {
+            try write(optional, given, block, at)
+            return
+        }
+
+        if let structType = type as? StructType, let fields = given as? AnyValue[>..] {
+            // Live, where it has a deinit (TypeLayout.structParts).
+            if structType.deinitFunction != none {
+                block.put([1], at)
+            }
+
+            for i in 0..<structType.fields.count {
+                try write(structType.fields[i].type, fields[i], block, at + TypeLayout.fieldOffset(structType, i))
+            }
+
+            return
+        }
+
+        if let tuple = type as? TupleType, let elements = given as? AnyValue[>..] {
+            let offsets = TypeLayout.of(tuple).offsets
+            for i in 0..<tuple.elements.count {
+                try write(tuple.elements[i], elements[i], block, at + offsets[i])
+            }
+
+            return
+        }
+
+        if let inline = type as? FixedArrayType, let elements = given as? AnyValue[>..] {
+            let first = at + TypeLayout.elementsOffset(inline)
+            let stride = TypeLayout.stride(inline.element)
+            let count = SilInterpreter.inlineCount(inline, elements)
+            if inline.isBounded {
+                block.put(SilInterpreter.littleEndian(.truncating(count), 8), at)
+            }
+
+            for i in 0..<count {
+                try write(inline.element, elements[i], block, first + i * stride)
+            }
+
+            return
+        }
+
+        if let slice = type as? SliceType, let view = given as? SliceValue {
+            let parts: AnyValue[>..] = [SilInterpreter.boxed(view.buffer), view.start, view.count]
+            try write(slice.parts, parts, block, at)
+            return
+        }
+
+        if type is ThickFunctionType, let closure = given as? ClosureValue {
+            try write(.function([], .unit), closure.function, block, at)
+            try write(.object, closure.context, block, at + TypeLayout.pointerBytes)
+            return
+        }
+
+        if let enumType = type as? EnumType, let enumValue = given as? EnumValue {
+            let payload = enumType.cases[enumValue.caseIndex].payload
+            if let niche = TypeLayout.niche(enumType) ?? TypeLayout.tagNiche(enumType) {
+                if payload == none {
+                    block.put(SilInterpreter.littleEndian(.truncating(niche.valueOf(enumType, enumValue.caseIndex)), niche.bytes), at)
+                }
+            } else if TypeLayout.isTagged(enumType) {
+                block.put(SilInterpreter.littleEndian(.truncating(enumValue.caseIndex), TypeLayout.tagBytes(enumType)), at)
+            }
+
+            if let held = payload {
+                try write(held, enumValue.payload, block, at + TypeLayout.payloadOffset(enumType))
+            }
+
+            return
+        }
+
+        // Lanes with room after them, or a bit each.
+        if let vector = type as? VectorType, let simd = given as? SimdValue {
+            for i in 0..<vector.count {
+                if vector.element != .bool {
+                    try write(vector.element, simd.lanes[i], block, at + i * TypeLayout.size(vector.element))
+                } else if SilInterpreter.flag(simd.lanes[i]) {
+                    block.bytes[at + i / 8] |= U8.truncating(1 << (i % 8))
+                }
+            }
+
+            return
+        }
+
+        throw SilTrap("the bytes of a \(type.description) are read, moved or written over, \(SilInterpreter.noBytes)")
+    }
+
+    /// The address that a reference's bytes are, known from now on as what
+    /// it refers to; none for a value that is no reference.
+    fn wordOf(_ value: any Any) -> Int? {
+        if let object = value as? Counted {
+            let word = addressOf(object)
+            addressed[word] = object
+            return word
+        }
+
+        if let entry = value as? WeakEntry {
+            if entry.identity == 0 {
+                entry.identity = nextAddress()
+            }
+
+            addressed[entry.identity] = entry
+            return entry.identity
+        }
+
+        if let function = value as? String {
+            return wordOf(function, named: "@\(function)")
+        }
+
+        if let metadata = value as? MetadataModel {
+            return wordOf(metadata, named: metadata.described.type.description)
+        }
+
+        if let table = value as? SilWitnessTable {
+            return wordOf(table, named: "\(table.conformer.description): \(table.protocolName)")
+        }
+
+        return none
+    }
+
+    /// The address of what there is one of natively, by its name.
+    fn wordOf(_ value: any Any, named name: String) -> Int {
+        if let known = namedAddresses[name] {
+            return known
+        }
+
+        let word = nextAddress()
+        namedAddresses[name] = word
+        addressed[word] = value
+        return word
+    }
+
+    /// The value at an offset, whatever the bytes were put there as; traps
+    /// where they are none of the type's. With 'holes', a part that nothing
+    /// was written to is missing from the value, as it is from one that was
+    /// moved out of.
+    fn valueAt(_ type: SilType, _ block: RawBlock, _ at: Int, holes: Bool) throws(SilTrap) -> AnyValue {
+        try writeOutWithin(block, at, TypeLayout.size(type))
+        return try read(type, block, at, holes)
+    }
+
+    fn read(_ type: SilType, _ block: RawBlock, _ at: Int, _ holes: Bool) throws(SilTrap) -> AnyValue {
+        if type == .unit {
+            return none
+        }
+
+        let size = TypeLayout.size(type)
+        if holes && size > 0 && !type.isTrivial && block.isUntouched(at, size) {
+            return none
+        }
+
+        if SilInterpreter.isRawScalar(type) {
+            try needWritten(type, block, at, size)
+            return try SilInterpreter.decode(type, block.bytes, at)
+        }
+
+        if let storage = type as? UnownedStorageType, let optional = storage.optional {
+            return try read(optional, block, at, holes)
+        }
+
+        if let structType = type as? StructType, !structType.isInline {
+            if structType.deinitFunction != none {
+                try needWritten(type, block, at, 1)
+                if block.bytes[at] != 1 {
+                    throw SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(block.start + at)), which was moved out")
+                }
+            }
+
+            var fields: AnyValue[>..] = []
+            for i in 0..<structType.fields.count {
+                fields.append(try read(structType.fields[i].type, block, at + TypeLayout.fieldOffset(structType, i), holes))
+            }
+
+            return fields
+        }
+
+        if let tuple = type as? TupleType {
+            let offsets = TypeLayout.of(tuple).offsets
+            var elements: AnyValue[>..] = []
+            for i in 0..<tuple.elements.count {
+                elements.append(try read(tuple.elements[i], block, at + offsets[i], holes))
+            }
+
+            return elements
+        }
+
+        if let inline = type as? FixedArrayType {
+            var count = inline.count
+            if inline.isBounded {
+                count = SilInterpreter.integer(try read(.int, block, at, holes))
+                if count < 0 || count > inline.count {
+                    throw notOf(type, block, at)
+                }
+            }
+
+            let first = at + TypeLayout.elementsOffset(inline)
+            let stride = TypeLayout.stride(inline.element)
+            var elements = SilInterpreter.newInline(inline, count)
+            for i in 0..<count {
+                elements[i] = try read(inline.element, block, first + i * stride, holes)
+            }
+
+            return elements
+        }
+
+        if let slice = type as? SliceType {
+            let parts = try read(slice.parts, block, at, false)! as! AnyValue[>..]
+            let buffer = parts[0] as? HeapArray
+            let start = SilInterpreter.integer(parts[1])
+            let count = SilInterpreter.integer(parts[2])
+            let room = buffer?.elements.count ?? 0
+            if start < 0 || count < 0 || start > room || count > room - start {
+                throw notOf(type, block, at)
+            }
+
+            return SliceValue(buffer, start, count)
+        }
+
+        if type is ThickFunctionType {
+            let function = try read(.function([], .unit), block, at, false)! as! String
+            return ClosureValue(function, try read(.object, block, at + TypeLayout.pointerBytes, false))
+        }
+
+        if let enumType = type as? EnumType {
+            return try readEnum(enumType, block, at, holes)
+        }
+
+        if let vector = type as? VectorType {
+            var lanes: AnyValue[>..] = []
+            for i in 0..<vector.count {
+                if vector.element == .bool {
+                    try needWritten(type, block, at + i / 8, 1)
+                    let bit = (Int.truncating(block.bytes[at + i / 8]) >> (i % 8)) & 1
+                    lanes.append(bit != 0)
+                } else {
+                    lanes.append(try read(vector.element, block, at + i * TypeLayout.size(vector.element), holes))
+                }
+            }
+
+            return SimdValue(lanes)
+        }
+
+        try needWritten(type, block, at, size)
+        let word = Int.truncating(SilInterpreter.bitsAt(block.bytes, at, size))
+        if word == 0 && SilInterpreter.isNullWhenMissing(type) {
+            return none
+        }
+
+        guard let referred = addressed[word], SilInterpreter.refers(type, to: referred) else {
+            throw notOf(type, block, at)
+        }
+
+        return referred
+    }
+
+    fn readEnum(_ type: EnumType, _ block: RawBlock, _ at: Int, _ holes: Bool) throws(SilTrap) -> AnyValue {
+        let isNullable = TypeLayout.isNullable(type)
+        let niche = TypeLayout.niche(type) ?? TypeLayout.tagNiche(type)
+        let bytes = isNullable ? TypeLayout.pointerBytes : niche?.bytes ?? TypeLayout.tagBytes(type)
+        try needWritten(type, block, at, bytes)
+        let bits = Int.truncating(SilInterpreter.bitsAt(block.bytes, at, bytes))
+        var caseIndex = bits
+        if isNullable {
+            let filled = TypeLayout.someCase(type)
+            caseIndex = bits == 0 ? 1 - filled : filled
+        } else if let spare = niche {
+            caseIndex = spare.someIndex
+            if bits >= spare.spare {
+                caseIndex = type.cases.count
+                for i in 0..<type.cases.count {
+                    if i != spare.someIndex && spare.valueOf(type, i) == bits {
+                        caseIndex = i
+                    }
+                }
+            }
+        }
+
+        if caseIndex >= type.cases.count {
+            throw notOf(type, block, at)
+        }
+
+        var payload: AnyValue = none
+        if let held = type.cases[caseIndex].payload {
+            payload = try read(held, block, at + TypeLayout.payloadOffset(type), holes)
+        }
+
+        return EnumValue(caseIndex, payload)
+    }
+
+    /// Traps unless every byte of a run is written.
+    fn needWritten(_ type: SilType, _ block: RawBlock, _ at: Int, _ count: Int) throws(SilTrap) {
+        if !block.allWritten(at, count) {
+            try bare(block, at, count, "reading a \(type.description) at 0x\(SilInterpreter.hex(block.start + at)), where nothing was written")
+        }
+    }
+
+    fn notOf(_ type: SilType, _ block: RawBlock, _ at: Int) -> SilTrap =>
+        SilTrap("reading a \(type.description) at 0x\(SilInterpreter.hex(block.start + at)), whose bytes are no such value")
+
+    /// Whether what an address was given to is what a reference of the type
+    /// refers to: for a class, an object of it or of a subclass.
+    static fn refers(_ type: SilType, to referred: any Any) -> Bool {
+        if type == .string {
+            return referred is HeapString
+        }
+
+        if type == .object {
+            return referred is Counted
+        }
+
+        if type == .regionType {
+            return referred is RegionObject
+        }
+
+        if type is WeakStorageType {
+            return referred is WeakEntry
+        }
+
+        if type is FunctionType {
+            return referred is String
+        }
+
+        if type == .metadata {
+            return referred is MetadataModel
+        }
+
+        if type == .witnessTable {
+            return referred is SilWitnessTable
+        }
+
+        if type is StructType {
+            return referred is InlineBlock
+        }
+
+        if let storage = type as? UnownedStorageType {
+            return SilInterpreter.refers(storage.referent, to: referred)
+        }
+
+        if let array = type as? ArrayType, let buffer = referred as? HeapArray {
+            return buffer.type.element == array.element
+        }
+
+        if let classType = type as? ClassType, let instance = referred as? HeapObject {
+            var level: ClassType? = instance.type
+            while let at = level {
+                if at == classType {
+                    return true
+                }
+
+                level = at.superclass
+            }
+        }
+
+        return false
+    }
+}

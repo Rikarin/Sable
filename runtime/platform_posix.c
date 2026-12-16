@@ -37,6 +37,8 @@
 #if defined(__linux__)
 #include <sys/sendfile.h>
 #include <link.h>
+#include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <linux/perf_event.h>
 #include <netpacket/packet.h>
 #include <sys/epoll.h>
@@ -1730,6 +1732,35 @@ static int processor_count(void) {
 static void thread_yield(void) {
     sched_yield();
 }
+
+#if defined(__linux__)
+// The futexes of this process alone (PRIVATE), which the kernel finds by
+// address. The wait fails where the word has changed (EAGAIN) or a signal
+// came (EINTR): either way the caller looks again.
+static void word_wait(int32_t *word, int32_t expected, int64_t nanoseconds) {
+    int saved = errno;
+    struct timespec most = { (time_t)(nanoseconds / 1000000000), (long)(nanoseconds % 1000000000) };
+    syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nanoseconds < 0 ? NULL : &most, NULL, 0);
+    errno = saved;
+}
+
+static void word_wake(int32_t *word) {
+    int saved = errno;
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    errno = saved;
+}
+
+// Linux 4.14's, for a process that has said it will use it: said the first
+// time it is refused.
+static bool process_barrier(void) {
+    int saved = errno;
+    bool done = syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0
+        || (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0
+            && syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
+    errno = saved;
+    return done;
+}
+#endif
 
 static void foreign_thread_end(void *pointer); // foreign.c
 

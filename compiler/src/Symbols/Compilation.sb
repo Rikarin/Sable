@@ -124,6 +124,12 @@ public final class Compilation {
     /// that opens a Type, a cast) finds them here (#906).
     public internal(set) var localTypes: Symbol[>..] = []
 
+    /// The functions and closures around each type and function declared in
+    /// a body, by its declaration. The compilation keeps what is declared
+    /// (symbolsBySyntax) and asks what it is declared in, which nothing else
+    /// may hold: a closure goes with the tree it was bound in (#951).
+    var functionsAround: Dictionary<SyntaxNode, FunctionSymbol[>..]> = [:]
+
     /// Where the checks that run on each bound body ('bind: flow' and the
     /// rest) say how long they took, in wall and processor nanoseconds:
     /// 'sable check --timings' (BuildTimings.add). None, and nothing timed,
@@ -550,6 +556,17 @@ public final class Compilation {
         return treesByRoot[root]
     }
 
+    /// The file that declares a symbol, if one of this compilation's does:
+    /// the first, for one declared in several. No file is parsed to tell.
+    public fn fileOf(_ symbol: Symbol) -> SourceFile? {
+        if let at = symbol.source {
+            return at.tree
+        }
+
+        let declared = symbol.declarations
+        return declared.isEmpty ? none : treeOf(declared[0])
+    }
+
     // -----------------------------------------------------------------------
     // Declaration gathering
     // -----------------------------------------------------------------------
@@ -682,6 +699,8 @@ public final class Compilation {
                 reportDeclaration(.ERR_ModuleNotFound, importing.name.node.span, "no module named '\(name)' in this compilation")
                 continue
             }
+
+            scope.importedModules.append(moduleSymbol)
 
             // The standard library's tiers (lib/package.sb): a core module
             // is what a program has without the extensions, so it never
@@ -936,8 +955,8 @@ public final class Compilation {
         }
 
         let type = NamedTypeSymbol(name, typeKind, container, declaration, Compilation.accessibilityOf(modifiers, container), isVariableSize: isVariableSize)
+        type.writtenIn = currentScope?.tree
         type.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
-        type.isSealed = Symbol.hasModifier(modifiers, .SealedKeyword)
         type.isFinal = Symbol.hasModifier(modifiers, .FinalKeyword)
         type.isAbstract = Symbol.hasModifier(modifiers, .AbstractKeyword)
         type.isNoncopyable = (typeKind == .Struct || typeKind == .Union) && Compilation.attributeNamed(attributes, "noncopy") != none
@@ -1141,7 +1160,7 @@ public final class Compilation {
         // Whether it repeats an earlier overload is known once every
         // parameter type is: after all the signatures are bound.
         let tree = currentScope?.tree
-        typeBinder.deferLate([unowned self] { self.checkRedeclaration(function, declaration, container, tree) })
+        typeBinder.deferLate(about: function, [unowned self] { self.checkRedeclaration(function, declaration, container, tree) })
     }
 
     /// The type parameters a generic parameter list declares for a symbol.
@@ -1338,6 +1357,10 @@ public final class Compilation {
             localTypes.append(type)
         }
 
+        if let local = declared {
+            functionsAround[declaration] = local.enclosingFunctions
+        }
+
         return declared
     }
 
@@ -1385,6 +1408,7 @@ public final class Compilation {
         typeBinder.bindWhereClause(declaration.whereClause, function, scope)
 
         recordDeclaration(declaration.node, function)
+        functionsAround[declaration.node] = function.enclosingFunctions
         return function
     }
 
@@ -1414,14 +1438,7 @@ public final class Compilation {
     }
 
     static fn modifierOf(_ syntax: ParameterSyntax) -> ParameterModifier {
-        for modifier in syntax.modifiers {
-            let kind = Compilation.translate(modifier.kind)
-            if kind != .None {
-                return kind
-            }
-        }
-
-        guard let token = syntax.typeModifierToken else {
+        guard let token = syntax.modifierToken else {
             return .None
         }
 
@@ -2221,7 +2238,7 @@ public final class Compilation {
             parameter.defaultTypeResolver = [unowned self] { self.typeBinder.bindType(fallback, proto, scope) }
         }
 
-        typeBinder.defer({
+        typeBinder.defer(about: parameter, {
             _ = parameter.constraints
             _ = parameter.defaultType
         })
@@ -2286,7 +2303,7 @@ public final class Compilation {
                 extendsInterface = true
             }
 
-            let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol)
+            let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol, file: scope?.tree)
             ext.typeParameterAliases = Compilation.aliasTypeParameters(declaration, ext, extended)
             recordDeclaration(declaration.node, ext)
             typeBinder.bindExtensionWhereClause(ext, declaration, scope)
@@ -2297,13 +2314,18 @@ public final class Compilation {
             // remembers.
             if let baseTypes = declaration.baseTypes {
                 let written = scope
-                typeBinder.defer([unowned self] {
+                typeBinder.defer(about: ext, [unowned self] {
                     for baseType in baseTypes.types {
                         let bound = self.typeBinder.bindType(baseType, ext, written)
                         self.checkCoherence(extended, bound, written, baseType.node.span)
-                        var bases = extended.baseTypes
-                        bases.append(bound)
-                        extended.baseTypes = bases
+                        // Another extension's, whatever the conditions: a type
+                        // that meets both would have two. (A named type's is
+                        // found where its conformances are checked.)
+                        if extended.typeKind == .Protocol && extended.extensions.contains(where: { $0 !== ext && $0.conformances.contains(where: { $0.equals(bound) }) }) {
+                            self.reportDeclaration(.error(.ERR_DuplicateConformance, baseType.node.span, "'\(extended.name)' already conforms to '\(bound.toDisplayString())'"), self.treeOf(declaration.node))
+                        }
+
+                        extended.writtenBaseTypes.append(bound)
                         ext.conformances.append(bound)
                         if extended.extendedOptional != none {
                             Compilation.registerOptionalConformance(ext, bound)
@@ -2311,7 +2333,7 @@ public final class Compilation {
                     }
                 })
 
-                extended.extensions.append(ext)
+                extended.addConforming(ext)
 
                 // Once, however many extensions conform it.
                 if extended.extendedOptional != none && !checksOptional {

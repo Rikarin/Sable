@@ -308,6 +308,22 @@ def units(cases):
     return found
 
 
+def writable(function, name, _):
+    """rmtree's onerror: a repository's objects are read-only on Windows,
+    and removed once they are made writable."""
+    os.chmod(name, 0o700)
+    function(name)
+
+
+def remove_tree(directory):
+    """A case's directory removed whole, its repositories' read-only objects
+    too (#935): what cannot be removed even so is left."""
+    try:
+        shutil.rmtree(directory, onerror=writable)
+    except OSError:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def run_unit(unit, sable, keep):
     first = unit[0]
     d = first.directives
@@ -467,7 +483,7 @@ def run_unit(unit, sable, keep):
         if keep:
             print(f"kept {first.id}: {directory}", file=sys.stderr)
         else:
-            shutil.rmtree(directory, ignore_errors=True)
+            remove_tree(directory)
 
 
 def cleaned(data, directory):
@@ -645,9 +661,6 @@ def run_steps(case, sable, directory):
                 target = path(rest)
                 if os.path.isdir(target):
                     # A repository's objects are read-only on Windows.
-                    def writable(function, name, _):
-                        os.chmod(name, 0o700)
-                        function(name)
                     shutil.rmtree(target, onerror=writable)
                 else:
                     os.remove(target)
@@ -1069,7 +1082,9 @@ def missing(requirements):
     `clang:<major>/<apple major>` (the C compiler the programs are built
     with, CC or clang, of that version or later: LLVM's or Apple's), or
     `target:<triple>` (that compiler writes objects for the triple: Apple's
-    has no WebAssembly, LLVM's own has every target). Two
+    has no WebAssembly, LLVM's own has every target), or `libfuzzer` (that
+    compiler links `-fsanitize=fuzzer`, as `sable fuzz` asks: Apple's has no
+    libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1099,6 +1114,11 @@ def missing(requirements):
             continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
+            if problem:
+                return f"{need} ({problem})"
+            continue
+        elif need == "libfuzzer":
+            problem = libfuzzer_problem()
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1150,6 +1170,25 @@ def cxx_problem():
         return None
     error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
     return f"'{compiler}' cannot read the C++ library: {error}"
+
+
+@functools.cache
+def libfuzzer_problem():
+    """Why the C compiler (CC or clang) cannot link a libFuzzer target here,
+    or None: its first error."""
+    compiler = os.environ.get("CC") or "clang"
+    with tempfile.TemporaryDirectory(prefix="sable-libfuzzer-probe-") as directory:
+        source = os.path.join(directory, "probe.c")
+        with open(source, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n")
+        try:
+            done = subprocess.run([compiler, "-fsanitize=fuzzer", source, "-o", os.path.join(directory, "probe")], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"'{compiler}' does not run: {e}"
+    if done.returncode == 0:
+        return None
+    error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), "it fails")
+    return f"'{compiler}' cannot link libFuzzer: {error}"
 
 
 @functools.cache
@@ -1983,7 +2022,7 @@ def check_same_tree(out, err, status, source, c):
             dumps.append(again(c.sable, ["dump", "tree", name], directory, c.env, None))
         return same_tree(*dumps)
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        remove_tree(directory)
 
 
 def same_tree(before, after):
@@ -2210,6 +2249,11 @@ def same_temporary_directory():
 def main(argv):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     same_temporary_directory()
+    # The SIL of everything the cases build is verified, at every level: an
+    # optimised build's is not unless asked for (docs/05 §5.4, "When the SIL
+    # is verified"). A case of a build as a user's is writes
+    # 'env: SABLE_VERIFY_PASSES='.
+    os.environ.setdefault("SABLE_VERIFY_PASSES", "once")
     sable, jobs, filters, bless, keep, verbose, paths = default_sable(), os.cpu_count() or 4, [], False, False, False, []
     times, record, shard, nightly, listing, weighing = False, None, None, None, False, None
     i = 0

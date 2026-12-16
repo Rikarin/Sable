@@ -72,10 +72,9 @@ function logged() {
 
 /**
  * The sable binary: the `sable.path` setting, with `${workspaceFolder}` and
- * `~` expanded. Left at its default, `sable` on the PATH — or, when there is
- * none and the workspace is the compiler's own repository, the compiler
- * built there (compiler/target/release, else dev), so that the compiler's
- * developers need not install it.
+ * `~` expanded. Left at its default, the installed toolchain (installed()),
+ * or, when there is none, `sable` on the PATH. A compiler built in the
+ * workspace is never used unless the setting names it.
  *
  * In a workspace of several folders, the setting and `${workspaceFolder}`
  * are those of the folder the work is in: `resource`'s.
@@ -98,21 +97,30 @@ function binary(resource) {
 
   expanded = expanded.split(variable).join(folder?.uri.fsPath ?? "");
 
-  if (expanded !== "sable" || onPath("sable")) {
-    return expanded;
+  return expanded === "sable" ? (installed() ?? expanded) : expanded;
+}
+
+/**
+ * The installed toolchain's sable: what `$SABLE_HOME/bin/sable` runs
+ * (docs/05 §5.1). On Windows that is a script, which cannot be spawned
+ * without a shell, so it is the executable of the toolchain that
+ * `default-toolchain` names.
+ * @returns {string | undefined}
+ */
+function installed() {
+  const home = process.env.SABLE_HOME || path.join(require("os").homedir(), ".sable");
+  if (process.platform !== "win32") {
+    const link = path.join(home, "bin", "sable");
+    return fs.existsSync(link) ? link : undefined;
   }
 
-  // The folder's own build first, then any other folder's.
-  for (const workspace of [...(folder ? [folder] : []), ...(vscode.workspace.workspaceFolders ?? [])]) {
-    for (const profile of ["release", "dev"]) {
-      const built = path.join(workspace.uri.fsPath, "compiler", "target", profile, process.platform === "win32" ? "sable.exe" : "sable");
-      if (fs.existsSync(built)) {
-        return built;
-      }
-    }
+  try {
+    const version = fs.readFileSync(path.join(home, "default-toolchain"), "utf8").trim();
+    const executable = path.join(home, "toolchains", version, "sable.exe");
+    return version && fs.existsSync(executable) ? executable : undefined;
+  } catch {
+    return undefined;
   }
-
-  return expanded;
 }
 
 /**
@@ -132,20 +140,6 @@ function folderOf(resource) {
 
   const uri = resource instanceof vscode.Uri ? resource : vscode.window.activeTextEditor?.document.uri;
   return (uri && vscode.workspace.getWorkspaceFolder(uri)) || vscode.workspace.workspaceFolders?.[0];
-}
-
-/** @param {string} name */
-function onPath(name) {
-  const extensions = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE").split(";") : [""];
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-    for (const extension of extensions) {
-      if (directory && fs.existsSync(path.join(directory, name + extension))) {
-        return true;
-      }
-    }
-  }
-
-  return false;
 }
 
 /**

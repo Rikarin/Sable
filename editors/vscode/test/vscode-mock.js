@@ -605,7 +605,7 @@ function load(world) {
   };
 
   const modules = {};
-  for (const name of ["sable", "freshness", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "packages", "extension"]) {
+  for (const name of ["sable", "targets", "client", "commands", "tasks", "coverage", "testing", "debug", "autoInsert", "build", "status", "logs", "packages", "extension"]) {
     modules[name] = require(path.join(source, name));
   }
 

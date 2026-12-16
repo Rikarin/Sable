@@ -1148,110 +1148,37 @@ test("every snippet and grammar the manifest names exists", () => {
   }
 });
 
-/**
- * The compiler's repository, with a release build of the compiler built at
- * `built` and its sources last changed at `changed` (seconds since the
- * epoch). A file under target/, a build's own, is newer than both.
- */
-function repository(built, changed) {
-  const sources = ["compiler/package.sb", "compiler/src/main.sb", "lib/Sable.Core/Int.sb"];
-  const root = tree({
-    [sources[0]]: "package {}\n",
-    [sources[1]]: "// the driver\n",
-    [sources[2]]: "module Sable.Core\n",
-    "compiler/target/dev/Generated.sb": "// a build's output\n",
-  });
-  const binary = path.join(root, "compiler", "target", "release", "sable");
-  fs.mkdirSync(path.dirname(binary), { recursive: true });
-  fs.writeFileSync(binary, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sable 0.5.0 (e3f0703fee57)"; fi\n');
-  fs.chmodSync(binary, 0o755);
-  for (const file of sources) {
-    fs.utimesSync(path.join(root, file), changed, changed);
+/** Runs with SABLE_HOME as given. */
+function withHome(home, body) {
+  const before = process.env.SABLE_HOME;
+  process.env.SABLE_HOME = home;
+  try {
+    body();
+  } finally {
+    if (before === undefined) {
+      delete process.env.SABLE_HOME;
+    } else {
+      process.env.SABLE_HOME = before;
+    }
   }
-
-  fs.utimesSync(path.join(root, "compiler/target/dev/Generated.sb"), changed + 1000, changed + 1000);
-  fs.utimesSync(binary, built, built);
-  return { root, binary };
 }
 
-test("a sable built before the repository's sources changed is warned of, with a rebuild offered", { skip: !posix && "needs a shell script for sable" }, async () => {
-  const { root, binary } = repository(1_600_000_000, 1_700_000_000);
-  fs.utimesSync(path.join(root, "lib/Sable.Core/Int.sb"), 1_700_000_100, 1_700_000_100);
-  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": binary } });
-  await modules.extension.activate(context(root));
-  await modules.client.whenChecked();
+test("the sable is the installed toolchain's, never a build of the workspace's", () => {
+  const name = posix ? "sable" : "sable.exe";
+  const workspace = tree({ [`compiler/target/release/${name}`]: "", [`compiler/target/dev/${name}`]: "" });
+  const { modules } = load({ folders: [workspace] });
 
-  const warning = recorded.messages.find((m) => m.level === "warning");
-  assert.ok(warning, "a warning");
-  assert.match(warning.text, /sable 0\.5\.0 \(e3f0703fee57\)/);
-  assert.ok(warning.text.includes(`before ${path.join("lib", "Sable.Core", "Int.sb")} changed`), warning.text);
-  assert.deepEqual(warning.choices, ["Rebuild", "Not Now"]);
-});
+  const home = tree(posix ? { "bin/sable": "" } : { "default-toolchain": "0.9.0\r\n", "bin/sable.cmd": "", "toolchains/0.8.0/sable.exe": "", "toolchains/0.9.0/sable.exe": "" });
+  withHome(home, () => {
+    assert.equal(modules.sable.binary(), posix ? path.join(home, "bin", "sable") : path.join(home, "toolchains", "0.9.0", "sable.exe"));
+  });
 
-test("a sable built after the sources changed, or outside the repository, is not warned of", { skip: !posix && "needs a shell script for sable" }, async () => {
-  const fresh = repository(1_700_000_000, 1_600_000_000);
-  const first = load({ folders: [fresh.root], settings: { "sable.path": fresh.binary } });
-  await first.modules.extension.activate(context(fresh.root));
-  await first.modules.client.whenChecked();
-  assert.equal(first.recorded.messages.length, 0);
+  // None installed there: the one on the PATH.
+  withHome(tree({}), () => assert.equal(modules.sable.binary(), "sable"));
 
-  // An old sable, in a workspace that is not the compiler's.
-  const stale = repository(1_600_000_000, 1_700_000_000);
-  const other = tree({ "package.sb": PACKAGE, "src/main.sb": MAIN });
-  const second = load({ folders: [other], settings: { "sable.path": stale.binary } });
-  await second.modules.extension.activate(context(other));
-  await second.modules.client.whenChecked();
-  assert.equal(second.recorded.messages.length, 0);
-});
-
-test("a stale sable from elsewhere is not offered a rebuild of the repository's", { skip: !posix && "needs a shell script for sable" }, async () => {
-  const { root } = repository(1_700_000_000, 1_700_000_000);
-  const elsewhere = repository(1_600_000_000, 1_600_000_000).binary;
-  const { modules, recorded } = load({ folders: [root], settings: { "sable.path": elsewhere } });
-  await modules.extension.activate(context(root));
-  await modules.client.whenChecked();
-  assert.deepEqual(recorded.messages.find((m) => m.level === "warning")?.choices, ["Open Settings", "Not Now"]);
-});
-
-test("rebuilding the server builds the compiler in the repository with its own build, then starts the server again", { skip: !posix && "needs shell scripts" }, async () => {
-  const { root, binary } = repository(1_600_000_000, 1_700_000_000);
-
-  // A stand-in sable that says its version, and records what else it was
-  // asked and builds by touching the output; it is run from a copy, as the
-  // build replaces it.
-  const tools = fs.mkdtempSync(path.join(os.tmpdir(), "sable-build-"));
-  const log = path.join(tools, "args");
-  fs.writeFileSync(
-    binary,
-    `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sable 0.5.0 (e3f0703fee57)"; exit 0; fi\necho "$PWD $*" > "${log}"\ntouch "${binary}"\necho "Finished."\n`,
-  );
-  fs.utimesSync(binary, 1_600_000_000, 1_600_000_000);
-  try {
-    const { modules, recorded } = load({
-      folders: [root],
-      settings: { "sable.path": binary },
-      answer: (_text, choices) => (choices.includes("Rebuild") ? "Rebuild" : undefined),
-    });
-    await modules.extension.activate(context(root));
-    await modules.client.whenChecked();
-    assert.ok(recorded.executed.some((e) => e.id === "sable.rebuildServer"), "the warning's Rebuild runs the command");
-
-    assert.equal(await recorded.commands.get("sable.rebuildServer")(), true);
-    assert.equal(fs.readFileSync(log, "utf8").trim(), `${path.join(root, "compiler")} build --release`);
-    assert.equal(recorded.clients.length, 2, "a new server");
-    assert.ok(!recorded.clients[0].isRunning() && recorded.clients[1].isRunning());
-
-    // Built now: the new server's check says nothing.
-    await modules.client.whenChecked();
-    assert.equal(recorded.messages.filter((m) => m.level === "warning").length, 1);
-  } finally {
-    fs.rmSync(tools, { recursive: true, force: true });
-  }
-});
-
-test("rebuilding the server outside the repository says it cannot", async () => {
-  const { modules, recorded } = load({ folders: [tree({})] });
-  await modules.extension.activate(context(os.tmpdir()));
-  assert.equal(await recorded.commands.get("sable.rebuildServer")(), false);
-  assert.match(recorded.messages[0].text, /needs the Sable repository/);
+  // 'sable.path' still chooses another.
+  const chosen = load({ folders: [workspace], settings: { "sable.path": "${workspaceFolder}/compiler/target/release/sable" } });
+  withHome(home, () => {
+    assert.equal(chosen.modules.sable.binary(), path.join(workspace, "compiler", "target", "release", "sable"));
+  });
 });

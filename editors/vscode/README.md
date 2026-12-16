@@ -75,13 +75,9 @@ through `sable` too.
 
 ## Requirements
 
-- `sable` on the `PATH`, or the `sable.path` setting pointing at it. In the compiler's own
-  repository the extension uses the compiler built under `compiler/target/release/` (or
-  `compiler/target/dev/`) when there is no `sable` on the `PATH`. There, the server compiles the
-  standard library from the workspace's `lib/`, so the extension warns when the `sable` it
-  starts was built before `lib/`, `runtime/` or `compiler/` last changed, and **Sable: Rebuild
-  the Language Server** runs `sable build --release` in `compiler/` with that build (or with
-  `sable` on the `PATH` when there is none yet) and restarts the server on the new build.
+- An installed `sable`: the extension runs the default toolchain of `~/.sable` (or `$SABLE_HOME`),
+  else the `sable` on the `PATH`. The `sable.path` setting names another one, such as a compiler
+  built in its own repository, which is not used by itself.
 - `clang`, which `sable` builds with.
 - For debugging, an lldb debug adapter: LLVM's
   [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap)

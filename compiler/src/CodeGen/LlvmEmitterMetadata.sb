@@ -1,13 +1,11 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/LlvmEmitter.Metadata.cs: type metadata, value-witness
-// tables, witness tables and protocol descriptors as constants, and the
-// builtins that read them.
+// Type metadata, value-witness tables, witness tables and protocol
+// descriptors as constants, and the builtins that read them.
 //
-// Port decisions: the C#'s 'Ref' is 'refOf' ('ref' is a keyword). The
-// C#'s local functions of MetadataBuiltin (Field, Witness, Slot) are the
-// methods 'metadataField', 'metadataWitness' and 'metadataSlot'. Consts
-// are computed statics (an extension holds no stored ones).
+// A function that makes a variable or a function gives its name, as C has
+// it. What a variable refers to is made before it is begun, in the order
+// written here: the order is the module's.
 
 import Compiler.SIL
 import Sable.Collections
@@ -17,7 +15,7 @@ import Sable.Text
 /// descriptors (docs/06 §6.2) as constants: what TypeMetadata describes,
 /// written the first time something refers to it.
 ///
-/// Each is linked as 'sharedLinkage' says: one unit of a program compiled
+/// Each is linked as 'metadataLinkage' says: one unit of a program compiled
 /// in several writes its own copy of what it uses, 'linkonce_odr' (in a
 /// COMDAT on Windows), and the linker keeps one, so that a type's metadata
 /// has one address in the program.
@@ -28,9 +26,6 @@ import Sable.Text
 /// those reach: field types when the module carries field descriptors'
 /// types, type arguments, and witness tables.
 extension LlvmEmitter {
-    /// The runtime's 'SableTypeMetadata': its pointers to data 'refOf's.
-    var typeMetadataRecord: String => "{ i64, i64, \(refType), i64, \(refType), \(refType), i64, i64, i64, i64, ptr, i64, \(refType), \(refType) }"
-
     /// Where each field of 'SableTypeMetadata' is.
     static var metadataKindField: Int => 0
     static var metadataFieldCountField: Int => 1
@@ -41,9 +36,7 @@ extension LlvmEmitter {
     static var metadataWitnessesField: Int => 10
     static var metadataArgumentCountField: Int => 11
 
-    /// The runtime's 'SableMetadata' up to its vtable, and where its type's metadata is in it.
-    static var objectMetadataHead: String => "{ ptr, ptr, i64, ptr, ptr, i64, i64, ptr, ptr }"
-
+    /// Where an object's metadata has its type's (RuntimeRecord.objectMetadata).
     static var objectMetadataTypeField: Int => 8
 
     /// Where each witness is in a value-witness table, 'SableValueWitnesses'.
@@ -52,13 +45,6 @@ extension LlvmEmitter {
     static var assignWitness: Int => 2
     static var assignWithTakeWitness: Int => 3
     static var destroyWitness: Int => 4
-
-    /// The runtime's 'SableField': name, type name, offset, kind, type.
-    var fieldDescriptorType: String => "{ \(refType), \(refType), i64, i64, \(refType) }"
-
-    /// The runtime's 'SableWitnessTable', but for its requirements, which
-    /// follow inline ('witnessTableEntries' bytes on).
-    var witnessTableRecord: LlvmType => .structure([llvmRefType, .i64, llvmRefType, .i64, llvmRefType, .i64, llvmRefType, .i64])
 
     // 'relative' (declared with the class): whether the records' pointers
     // to data are relative (#300, 'SableRef' in runtime/objects.c): the
@@ -70,50 +56,44 @@ extension LlvmEmitter {
     // them. Pointers to code — witnesses, vtables, value witnesses — stay
     // absolute everywhere: a call through one is as quick as before.
 
-    /// The LLVM type of a record's pointer to data.
-    var llvmRefType: LlvmType => relative ? .i64 : .pointer
+    /// The records' types on the target.
+    var records: MetadataRecords => relative ? .relative : .addressed
 
-    var refType: String => llvmRefType.spelling
+    /// Begins a constant that other units may have the like of.
+    fn sharedConstant(_ name: String, _ type: LlvmType) -> LlvmInitializer => llvm.constant(name, type, linkage: metadataLinkage, inComdat: inComdat(name, metadataLinkage))
 
-    /// A null 'SableRef', typed.
-    var nullRef: String => relative ? "i64 0" : "ptr null"
-
-    /// A record's pointer to 'target' (or to nothing, for 'null'), typed,
-    /// as the field at 'field' — a constant 'getelementptr' into the record
-    /// being written — holds it.
-    fn refOf(_ target: String, _ field: String) -> String {
-        if target == "null" {
-            return nullRef
+    /// A part that is a record's pointer to data, to nothing for none.
+    fn refer(_ record: LlvmInitializer, _ target: String?) {
+        guard let name = target else {
+            record.zero()
+            return
         }
 
-        if !relative {
-            return "ptr \(target)"
+        if relative {
+            record.distance(to: name)
+        } else {
+            record.address(name)
         }
-
-        return "i64 sub (i64 ptrtoint (ptr \(target) to i64), i64 ptrtoint (ptr \(field) to i64))"
     }
 
-    /// The address of field 'index' of the record 'global' of type 'type', as a constant.
-    static fn fieldOf(_ type: String, _ global: String, _ index: Int) -> String => "getelementptr inbounds (\(type), ptr \(global), i32 0, i32 \(index))"
-
-    /// The address of element 'index' of the array 'global' of 'count' of 'element', and of its field 'field' when given.
-    static fn elementOf(_ element: String, _ count: Int, _ global: String, _ index: Int, field: Int? = none) -> String {
-        var inner = ""
-        if let f = field {
-            inner = ", i32 \(f)"
+    /// A part that is nothing but such pointers.
+    fn referToEach(_ record: LlvmInitializer, _ targets: String?[>..]) {
+        record.open()
+        for target in targets {
+            refer(record, target)
         }
 
-        return "getelementptr inbounds ([\(count) x \(element)], ptr \(global), i64 0, i64 \(index)\(inner))"
+        record.close()
     }
 
-    /// An array of 'SableRef's to 'targets', as the constant global 'global', whose type is given back with it.
-    fn refArray(_ global: String, _ targets: String[>..]) -> (type: String, value: String) {
-        var refs: String[>..] = []
-        for (i, t) in targets.enumerated() {
-            refs.append(refOf(t, LlvmEmitter.elementOf(refType, targets.count, global, i)))
+    /// A part that is a function's address, or null where no reachable code
+    /// calls it: it was not built.
+    fn reachedFunction(_ record: LlvmInitializer, _ function: String) {
+        if reachable?.contains(function) ?? true {
+            record.function(function)
+        } else {
+            record.zero()
         }
-
-        return (type: "[\(targets.count) x \(refType)]", value: "[\(refs.joined(separator: ", "))]")
     }
 
     /// Where a witness table's requirements start, in bytes.
@@ -139,87 +119,107 @@ extension LlvmEmitter {
         }
     }
 
-    /// A type's metadata, '@"sable.type.T"': its kind, its fields, its
+    /// A type's metadata, 'sable.type.T': its kind, its fields, its
     /// conformance records, its name, its layout, its flags, its value
     /// witnesses, its type arguments and, for a class, its object metadata.
-    fn typeMetadataGlobal(_ type: SilType) -> String {
+    fn typeMetadataName(_ type: SilType) -> String {
         let mangled = LlvmEmitter.mangled(type)
-        let name = "@\"sable.type.\(mangled)\""
-        if emitted.contains(name) {
+        let name = "\"sable.type.\(mangled)\""
+        if !emitted.insert(name) {
             return name
         }
 
-        emitted.insert(name)
-
-        // Everything it refers to is written first, so that no other global lands inside this one.
         let metadata = TypeMetadata.of(type)
         debug?.keep(FlagsType.stored(type), metadata.name)
         let fieldTypes = silModule?.fieldDescriptors ?? false
         let denied = silModule?.denyReflection ?? false
         let fields = metadata.fieldsIn(silModule)
-        var fieldArray = "null"
+        var fieldArray: String? = none
         if !fields.isEmpty {
-            fieldArray = "@\"sable.fields.\(mangled)\""
-            let descriptorType = fieldDescriptorType
-            var descriptors: String[>..] = []
-            for (i, f) in fields.enumerated() {
-                let fieldName = refOf(denied ? "null" : trapMessage(f.name), LlvmEmitter.elementOf(descriptorType, fields.count, fieldArray, i, field: 0))
-                let typeName = refOf(denied ? "null" : trapMessage(f.typeName), LlvmEmitter.elementOf(descriptorType, fields.count, fieldArray, i, field: 1))
-                let offset = LlvmEmitter.llvmOffset(type, i, f)
-                var described = "null"
+            var described: (name: String?, typeName: String?, type: String?)[>..] = []
+            for f in fields {
+                let fieldName = denied ? none : trapMessageName(f.name)
+                let typeName = denied ? none : trapMessageName(f.typeName)
+                var metadataName: String? = none
                 if fieldTypes, let fieldType = f.type, !SilType.mentionsOpaque(fieldType) {
-                    described = typeMetadataGlobal(fieldType)
+                    metadataName = typeMetadataName(fieldType)
                 }
 
-                let fieldTypeRef = refOf(described, LlvmEmitter.elementOf(descriptorType, fields.count, fieldArray, i, field: 4))
-                descriptors.append("\(descriptorType) { \(fieldName), \(typeName), i64 \(offset), i64 \(f.kind), \(fieldTypeRef) }")
+                described.append((name: fieldName, typeName: typeName, type: metadataName))
             }
 
-            globals.append("\(fieldArray) = \(sharedLinkage) constant [\(fields.count) x \(descriptorType)] [\(descriptors.joined(separator: ", "))]\(comdat(fieldArray, sharedLinkage))\n")
+            let arrayName = "\"sable.fields.\(mangled)\""
+            let array = sharedConstant(arrayName, .array(fields.count, records.field))
+            array.open()
+            for (i, f) in fields.enumerated() {
+                array.open()
+                refer(array, described[i].name)
+                refer(array, described[i].typeName)
+                LlvmEmitter.offset(array, type, i, f)
+                array.integer(f.kind)
+                refer(array, described[i].type)
+                array.close()
+            }
+
+            array.close()
+            fieldArray = arrayName
         }
 
-        var conforming: (protocolName: String, witnesses: SilWitnessTable?)[>..] = []
+        var conforming: (protocolName: String, witnesses: String?)[>..] = []
         if let m = silModule {
-            conforming = m.conformancesOf(type)
+            for r in m.conformancesOf(type) {
+                let protocolName = protocolDescriptorName(r.protocolName)
+                conforming.append((protocolName: protocolName, witnesses: witnessesOf(r.witnesses)))
+            }
         }
 
-        let conformances = !conforming.isEmpty ? "@\"sable.conformances.\(mangled)\"" : "null"
-        let record = "{ \(refType), \(refType) }"
-        var records: String[>..] = []
-        for (i, r) in conforming.enumerated() {
-            let protocolRef = refOf(protocolDescriptor(r.protocolName), LlvmEmitter.elementOf(record, conforming.count, conformances, i, field: 0))
-            let witnessesRef = refOf(witnessesOf(r.witnesses), LlvmEmitter.elementOf(record, conforming.count, conformances, i, field: 1))
-            records.append("\(record) { \(protocolRef), \(witnessesRef) }")
+        var conformances: String? = none
+        if !conforming.isEmpty {
+            let arrayName = "\"sable.conformances.\(mangled)\""
+            let array = sharedConstant(arrayName, .array(conforming.count, records.conformance))
+            array.open()
+            for (protocolName, witnesses) in conforming {
+                array.open()
+                refer(array, protocolName)
+                refer(array, witnesses)
+                array.close()
+            }
+
+            array.close()
+            conformances = arrayName
         }
 
-        if !records.isEmpty {
-            globals.append("\(conformances) = \(sharedLinkage) constant [\(records.count) x \(record)] [\(records.joined(separator: ", "))]\(comdat(conformances, sharedLinkage))\n")
-        }
-
-        var argumentList: String[>..] = []
-        for argument in metadata.arguments {
-            argumentList.append(typeMetadataGlobal(argument))
-        }
-
-        var arguments = "null"
+        let argumentList = metadata.arguments.map { self.typeMetadataName($0) as String? }
+        var arguments: String? = none
         if !argumentList.isEmpty {
-            arguments = "@\"sable.arguments.\(mangled)\""
-            let (arrayType, array) = refArray(arguments, argumentList)
-            globals.append("\(arguments) = \(sharedLinkage) constant \(arrayType) \(array)\(comdat(arguments, sharedLinkage))\n")
+            let arrayName = "\"sable.arguments.\(mangled)\""
+            referToEach(sharedConstant(arrayName, .array(argumentList.count, records.data)), argumentList)
+            arguments = arrayName
         }
 
-        let witnesses = valueWitnessTable(type, metadata)
-        let typeName = trapMessage(metadata.name)
-        var objectMetadata = "null"
+        let witnesses = valueWitnessTableName(type, metadata)
+        let typeName = trapMessageName(metadata.name)
+        var objectMetadata: String? = none
         if let classType = type as? ClassType {
-            objectMetadata = classMetadata(classType)
+            objectMetadata = classMetadataName(classType)
         }
 
         let flags = metadata.flagsIn(silModule)
-        let at = { (index: Int) in LlvmEmitter.fieldOf("%SableTypeMetadata", name, index) }
-        globals.append("\(name) = \(sharedLinkage) constant %SableTypeMetadata { i64 \(metadata.kind.value), i64 \(fields.count), \(refOf(fieldArray, at(2))), ")
-        globals.append("i64 \(records.count), \(refOf(conformances, at(4))), \(refOf(typeName, at(5))), i64 \(LlvmEmitter.llvmSize(type, metadata)), i64 \(LlvmEmitter.llvmAlignment(type, metadata)), i64 \(LlvmEmitter.llvmStride(type, metadata)), ")
-        globals.append("i64 \(flags), ptr \(witnesses), i64 \(argumentList.count), \(refOf(arguments, at(12))), \(refOf(objectMetadata, at(13))) }\(comdat(name, sharedLinkage))\n")
+        let record = sharedConstant(name, records.type)
+        record.open()
+        record.integer(metadata.kind.value)
+        record.integer(fields.count)
+        refer(record, fieldArray)
+        record.integer(conforming.count)
+        refer(record, conformances)
+        refer(record, typeName)
+        LlvmEmitter.layout(record, type, metadata)
+        record.integer(flags)
+        record.address(witnesses)
+        record.integer(argumentList.count)
+        refer(record, arguments)
+        refer(record, objectMetadata)
+        record.close()
         return name
     }
 
@@ -238,36 +238,44 @@ extension LlvmEmitter {
             || type is EnumType || type is VectorType || type is FixedArrayType
     }
 
-    static fn llvmSize(_ type: SilType, _ metadata: TypeMetadata) -> String => LlvmEmitter.measurable(type) ? LlvmEmitter.sizeOf(LlvmEmitter.type(type)) : "\(metadata.size)"
+    /// A type's size, alignment and stride, a part of the record each. The
+    /// stride is what an array of two of them puts between them, as LLVM
+    /// lays it out; the alignment LLVM's, unless the aggregate is written
+    /// packed, padding and all, when only the layout knows it.
+    static fn layout(_ record: LlvmInitializer, _ type: SilType, _ metadata: TypeMetadata) {
+        if !LlvmEmitter.measurable(type) {
+            record.integer(metadata.size)
+            record.integer(metadata.alignment)
+            record.integer(metadata.stride)
+            return
+        }
 
-    /// The stride: what an array of two of them puts between them, as LLVM lays it out.
-    static fn llvmStride(_ type: SilType, _ metadata: TypeMetadata) -> String =>
-        LlvmEmitter.measurable(type) ? "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(type)), ptr null, i32 1) to i64)" : "\(metadata.stride)"
+        let measured = LlvmEmitter.llvmType(type)
+        record.sizeOf(measured)
+        if LlvmEmitter.llvmAlign(type) == LlvmEmitter.align(type) {
+            record.alignOf(measured)
+        } else {
+            record.integer(metadata.alignment)
+        }
 
-    /// The alignment: LLVM's, unless the aggregate is written packed, padding and all, when only the layout knows it.
-    static fn llvmAlignment(_ type: SilType, _ metadata: TypeMetadata) -> String =>
-        LlvmEmitter.measurable(type) && LlvmEmitter.llvmAlign(type) == LlvmEmitter.align(type) ? LlvmEmitter.alignmentOf(LlvmEmitter.type(type)) : "\(metadata.alignment)"
+        record.sizeOf(measured)
+    }
 
-    /// Where a field is, as LLVM lays out the type: its part's element in the LLVM type.
-    static fn llvmOffset(_ type: SilType, _ field: Int, _ descriptor: MetadataField) -> String {
+    /// Where a field is, as LLVM lays out the type, a part of the record:
+    /// its part's element in the LLVM type.
+    static fn offset(_ record: LlvmInitializer, _ type: SilType, _ field: Int, _ descriptor: MetadataField) {
         if let structType = type as? StructType, !structType.isInline {
-            return "ptrtoint (ptr getelementptr (\(LlvmEmitter.layoutOf(structType).llvm.spelling), ptr null, i32 0, i32 \(LlvmEmitter.fieldSlot(structType, field))) to i64)"
-        }
-
-        if let tuple = type as? TupleType {
+            record.offsetOf(LlvmEmitter.layoutOf(structType).llvm, [LlvmEmitter.fieldSlot(structType, field)])
+        } else if let tuple = type as? TupleType {
             let layout = LlvmEmitter.layoutOf(tuple)
-            return "ptrtoint (ptr getelementptr (\(layout.llvm.spelling), ptr null, i32 0, i32 \(layout.slots[field])) to i64)"
+            record.offsetOf(layout.llvm, [layout.slots[field]])
+        } else if let classType = type as? ClassType {
+            record.offsetOf(LlvmEmitter.llvmObjectType(classType), [LlvmEmitter.objectSlot(classType, field)])
+        } else if let enumType = type as? EnumType, descriptor.type != none, LlvmEmitter.isTagged(enumType), LlvmEmitter.area(enumType).count > 0 {
+            record.offsetOf(LlvmEmitter.llvmType(enumType), [1])
+        } else {
+            record.integer(descriptor.offset)
         }
-
-        if let classType = type as? ClassType {
-            return "ptrtoint (ptr getelementptr (\(LlvmEmitter.objectType(classType)), ptr null, i32 0, i32 \(LlvmEmitter.objectSlot(classType, field))) to i64)"
-        }
-
-        if let enumType = type as? EnumType, descriptor.type != none, LlvmEmitter.isTagged(enumType), LlvmEmitter.area(enumType).count > 0 {
-            return "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(enumType)), ptr null, i32 0, i32 1) to i64)"
-        }
-
-        return "\(descriptor.offset)"
     }
 
     /// A type's value witnesses: the runtime's for a trivial value and for
@@ -275,63 +283,74 @@ extension LlvmEmitter {
     /// its copy, destroy and visit over memory, around the value witness
     /// functions 'witness' writes, and the runtime's take and assignments,
     /// which work from those through the metadata.
-    fn valueWitnessTable(_ type: SilType, _ metadata: TypeMetadata) -> String {
+    fn valueWitnessTableName(_ type: SilType, _ metadata: TypeMetadata) -> String {
         if metadata.witnesses == .Bits {
-            return "@sable_bits_witnesses"
+            return "sable_bits_witnesses"
         }
 
         if metadata.witnesses == .Reference {
-            return "@sable_reference_witnesses"
+            return "sable_reference_witnesses"
         }
 
         let mangled = LlvmEmitter.mangled(type)
-        let name = "@\"sable.vwt.\(mangled)\""
-        if emitted.contains(name) {
+        let name = "\"sable.vwt.\(mangled)\""
+        if !emitted.insert(name) {
             return name
         }
 
-        emitted.insert(name)
-        let llvmType = LlvmEmitter.type(type)
-        let noncopyable = (metadata.flags & MetadataFlags.noncopyable) != 0
-        let copy = "@\"sable.vw.copy.\(mangled)\""
-        let destroy = "@\"sable.vw.destroy.\(mangled)\""
-        let visit = "@\"sable.vw.visit.\(mangled)\""
-        let body = TextBuilder()
-        let storageAlign = LlvmEmitter.storageAlignText(type)
-        if SilType.isInMemory(type) {
-            // Held in memory: its bits copied, then what they refer to, where they are.
-            if !noncopyable {
-                body.append("define internal void \(copy)(ptr %d, ptr %s, ptr %t) {\nentry:\n")
-                body.append("  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 \(LlvmEmitter.sizeOf(llvmType)), i1 false)\n")
-                ownership(body, "  ", true, type, "%d")
-                body.append("  ret void\n}\n\n")
+        let copies = (metadata.flags & MetadataFlags.noncopyable) == 0
+        let copy = "\"sable.vw.copy.\(mangled)\""
+        let destroy = "\"sable.vw.destroy.\(mangled)\""
+        let visit = "\"sable.vw.visit.\(mangled)\""
+        var bodies: LlvmBuilder[>..] = []
+        if copies {
+            let llvmType = LlvmEmitter.llvmType(type)
+            let (body, given, _) = helper(copy, .void, [(type: .pointer, name: "d"), (type: .pointer, name: "s"), (type: .pointer, name: "t")])
+            if SilType.isInMemory(type) {
+                // Its bits copied, then what they refer to, where they are.
+                body.call("llvm.memcpy.p0.p0.i64", .void, [given[0], given[1], body.sizeOf(llvmType), body.boolean(false)])
+                ownership(body, .Copy, type, given[0])
+            } else {
+                let align = LlvmEmitter.storageAlign(type)
+                let value = body.load(llvmType, given[1], align: align, as: .Given("v"))
+                ownership(body, .Copy, type, value)
+                body.store(value, given[0], align: align)
             }
 
-            body.append("define internal void \(destroy)(ptr %e, ptr %t) {\nentry:\n")
-            ownership(body, "  ", false, type, "%e")
-            body.append("  ret void\n}\n\n")
-            body.append("define internal void \(visit)(ptr %e, ptr %t) {\nentry:\n")
-            ownership(body, "  ", .Visit, type, "%e")
-            body.append("  ret void\n}\n\n")
-        } else if !noncopyable {
-            body.append("define internal void \(copy)(ptr %d, ptr %s, ptr %t) {\nentry:\n  %v = load \(llvmType), ptr %s\(storageAlign)\n")
-            ownership(body, "  ", true, type, "%v")
-            body.append("  store \(llvmType) %v, ptr %d\(storageAlign)\n  ret void\n}\n\n")
+            body.returns()
+            bodies.append(body)
         }
 
-        if !SilType.isInMemory(type) {
-            body.append("define internal void \(destroy)(ptr %e, ptr %t) {\nentry:\n  %v = load \(llvmType), ptr %e\(storageAlign)\n")
-            ownership(body, "  ", false, type, "%v")
-            body.append("  ret void\n}\n\n")
-            body.append("define internal void \(visit)(ptr %e, ptr %t) {\nentry:\n  %v = load \(llvmType), ptr %e\(storageAlign)\n")
-            ownership(body, "  ", .Visit, type, "%v")
-            body.append("  ret void\n}\n\n")
+        for (function, what) in [(destroy, Witnessing.Destroy), (visit, Witnessing.Visit)] {
+            let (body, given, _) = helper(function, .void, [(type: .pointer, name: "e"), (type: .pointer, name: "t")])
+            ownershipAt(body, what, type, given[0], .Given("v"))
+            body.returns()
+            bodies.append(body)
         }
 
-        helpers.append(body.build())
+        for body in bodies {
+            keep(body)
+        }
 
-        let copies = noncopyable ? "ptr null, ptr @sable_vw_take, ptr null" : "ptr \(copy), ptr @sable_vw_take, ptr @sable_vw_assign_with_copy"
-        globals.append("\(name) = \(sharedLinkage) constant { ptr, ptr, ptr, ptr, ptr, ptr } { \(copies), ptr @sable_vw_assign_with_take, ptr \(destroy), ptr \(visit) }\(comdat(name, sharedLinkage))\n")
+        let table = sharedConstant(name, RuntimeRecord.witnessFunctions)
+        table.open()
+        if copies {
+            table.address(copy)
+        } else {
+            table.zero()
+        }
+
+        table.address("sable_vw_take")
+        if copies {
+            table.address("sable_vw_assign_with_copy")
+        } else {
+            table.zero()
+        }
+
+        table.address("sable_vw_assign_with_take")
+        table.address(destroy)
+        table.address(visit)
+        table.close()
         return name
     }
 
@@ -342,14 +361,13 @@ extension LlvmEmitter {
     /// those there are; and the conformances its declaration has, each with
     /// what its arguments must conform to for it to hold (none for one that
     /// always does): an instance made at run time's records.
-    fn aggregateShape(_ type: NominalType) -> String {
+    fn aggregateShapeName(_ type: NominalType) -> String {
         let mangled = LlvmEmitter.mangled(type)
-        let name = "@\"sable.shape.\(mangled)\""
-        if emitted.contains(name) {
+        let name = "\"sable.shape.\(mangled)\""
+        if !emitted.insert(name) {
             return name
         }
 
-        emitted.insert(name)
         var parts: String[>..] = []
         if let enumType = type as? EnumType {
             for c in enumType.cases {
@@ -367,31 +385,21 @@ extension LlvmEmitter {
             fatalError("no shape for \(type.description)")
         }
 
-        let names = "@\"sable.shape.parts.\(mangled)\""
-        let written = trapMessage(LlvmEmitter.declaredName(type))
-        var partNames: String[>..] = []
-        for part in parts {
-            partNames.append(trapMessage(part))
-        }
-
-        let (namesType, listed) = refArray(names, partNames)
-        globals.append("\(names) = \(sharedLinkage) constant \(namesType) \(listed)\(comdat(names, sharedLinkage))\n")
+        let names = "\"sable.shape.parts.\(mangled)\""
+        let written = trapMessageName(LlvmEmitter.declaredName(type))
+        let partNames = parts.map { self.trapMessageName($0) as String? }
+        referToEach(sharedConstant(names, .array(partNames.count, records.data)), partNames)
 
         // The labels of a union's cases' payloads, for a debugger to show.
-        var labels = "null"
+        var labels: String? = none
         if let labelled = type as? EnumType, !labelled.payloadLabels.isEmpty {
-            labels = "@\"sable.shape.labels.\(mangled)\""
-            var caseLabels: String[>..] = []
-            for c in labelled.cases {
-                if let of = labelled.payloadLabels[c.name] {
-                    caseLabels.append(trapMessage(of.joined(separator: ", ")))
-                } else {
-                    caseLabels.append("null")
-                }
+            let caseLabels = labelled.cases.map { c in
+                labelled.payloadLabels[c.name].map { self.trapMessageName($0.joined(separator: ", ")) }
             }
 
-            let (labelsType, each) = refArray(labels, caseLabels)
-            globals.append("\(labels) = \(sharedLinkage) constant \(labelsType) \(each)\(comdat(labels, sharedLinkage))\n")
+            let arrayName = "\"sable.shape.labels.\(mangled)\""
+            referToEach(sharedConstant(arrayName, .array(caseLabels.count, records.data)), caseLabels)
+            labels = arrayName
         }
 
         // Those that always hold, then the conditional ones.
@@ -405,77 +413,96 @@ extension LlvmEmitter {
         }
 
         held.append(contentsOf: conditional)
-        let conformances = held.isEmpty ? "null" : "@\"sable.shape.conformances.\(mangled)\""
-        let conformanceType = "{ \(refType), i64, \(refType) }"
-        let requirementType = "{ i32, i32, \(refType) }"
-        var records: String[>..] = []
+        var conforming: (protocolName: String, count: Int, requirements: String?)[>..] = []
         for (protocolName, requirements) in held {
-            var requiredList = "null"
+            var requiredList: String? = none
             if !requirements.isEmpty {
-                requiredList = "@\"sable.shape.requires.\(mangled).\(records.count)\""
-                var each: String[>..] = []
-                for (i, r) in requirements.enumerated() {
-                    // What it must be (SableShapeRequirement): what
-                    // conforms to a protocol, a type, or another argument.
-                    var argument = 0
-                    var same = -1
-                    var wanted = "null"
+                // What each must be (SableShapeRequirement): what conforms
+                // to a protocol, a type, or another argument.
+                var required: (argument: Int, same: Int, wanted: String?)[>..] = []
+                for r in requirements {
                     match r {
-                        case .Conforms(let index, let protocolName) => {
-                            argument = index
-                            wanted = protocolDescriptor(protocolName)
-                        }
-                        case .Is(let index, let type) => {
-                            argument = index
-                            same = -2
-                            wanted = typeMetadataGlobal(type)
-                        }
-                        case .Same(let index, let other) => {
-                            argument = index
-                            same = other
-                        }
+                        case .Conforms(let index, let protocolName) => required.append((argument: index, same: -1, wanted: protocolDescriptorName(protocolName)))
+                        case .Is(let index, let type)               => required.append((argument: index, same: -2, wanted: typeMetadataName(type)))
+                        case .Same(let index, let other)            => required.append((argument: index, same: other, wanted: none))
                     }
-
-                    each.append("\(requirementType) { i32 \(argument), i32 \(same), \(refOf(wanted, LlvmEmitter.elementOf(requirementType, requirements.count, requiredList, i, field: 2))) }")
                 }
 
-                globals.append("\(requiredList) = \(sharedLinkage) constant [\(requirements.count) x \(requirementType)] [\(each.joined(separator: ", "))]\(comdat(requiredList, sharedLinkage))\n")
+                let arrayName = "\"sable.shape.requires.\(mangled).\(conforming.count)\""
+                let array = sharedConstant(arrayName, .array(required.count, records.shapeRequirement))
+                array.open()
+                for (argument, same, wanted) in required {
+                    array.open()
+                    array.integer(argument)
+                    array.integer(same)
+                    refer(array, wanted)
+                    array.close()
+                }
+
+                array.close()
+                requiredList = arrayName
             }
 
-            let at = records.count
-            let protocolRef = refOf(protocolDescriptor(protocolName), LlvmEmitter.elementOf(conformanceType, held.count, conformances, at, field: 0))
-            records.append("\(conformanceType) { \(protocolRef), i64 \(requirements.count), \(refOf(requiredList, LlvmEmitter.elementOf(conformanceType, held.count, conformances, at, field: 2))) }")
+            conforming.append((protocolName: protocolDescriptorName(protocolName), count: requirements.count, requirements: requiredList))
         }
 
-        if !records.isEmpty {
-            globals.append("\(conformances) = \(sharedLinkage) constant [\(records.count) x \(conformanceType)] [\(records.joined(separator: ", "))]\(comdat(conformances, sharedLinkage))\n")
+        var conformances: String? = none
+        if !conforming.isEmpty {
+            let arrayName = "\"sable.shape.conformances.\(mangled)\""
+            let array = sharedConstant(arrayName, .array(conforming.count, records.shapeConformance))
+            array.open()
+            for (protocolName, count, requirements) in conforming {
+                array.open()
+                refer(array, protocolName)
+                array.integer(count)
+                refer(array, requirements)
+                array.close()
+            }
+
+            array.close()
+            conformances = arrayName
         }
 
         // A class's, in a hierarchy: its vtable, and what gives its superclass's metadata from its own.
-        var vtable = "null"
+        var vtable: String? = none
         var slots = 0
-        var superclass = "null"
+        var superclass: String? = none
         if let inherited = type as? ClassType, SilType.mentionsOpaque(inherited) {
             slots = inherited.vTable.count
             if slots > 0 {
-                vtable = "@\"sable.shape.vtable.\(mangled)\""
-                var entries: String[>..] = []
+                let arrayName = "\"sable.shape.vtable.\(mangled)\""
+                let array = sharedConstant(arrayName, .array(slots, .pointer))
+                array.open()
                 for m in inherited.vTable {
-                    entries.append(!(reachable?.contains(m.function) ?? true) ? "ptr null" : "ptr @\(LlvmEmitter.global(m.function))")
+                    reachedFunction(array, m.function)
                 }
 
-                globals.append("\(vtable) = \(sharedLinkage) constant [\(slots) x ptr] [\(entries.joined(separator: ", "))]\(comdat(vtable, sharedLinkage))\n")
+                array.close()
+                vtable = arrayName
             }
 
-            if let m = silModule, let accessor = m.superclassAccessors[LlvmEmitter.declaredName(type)] {
-                superclass = "@\(LlvmEmitter.global(accessor))"
-            }
+            superclass = silModule?.superclassAccessors[LlvmEmitter.declaredName(type)]
         }
 
-        let shapeType = "{ i64, i64, \(refType), \(refType), i64, i64, \(refType), \(refType), i64, \(refType), ptr }"
-        globals.append("\(name) = \(sharedLinkage) constant \(shapeType) { i64 \(TypeMetadata.kindOf(type).value), i64 \(parts.count), \(refOf(names, LlvmEmitter.fieldOf(shapeType, name, 2))), ")
-        globals.append("\(refOf(written, LlvmEmitter.fieldOf(shapeType, name, 3))), i64 \(type.typeArguments.count), i64 \(records.count), \(refOf(conformances, LlvmEmitter.fieldOf(shapeType, name, 6))), \(refOf(labels, LlvmEmitter.fieldOf(shapeType, name, 7))), ")
-        globals.append("i64 \(slots), \(refOf(vtable, LlvmEmitter.fieldOf(shapeType, name, 9))), ptr \(superclass) }\(comdat(name, sharedLinkage))\n")
+        let shape = sharedConstant(name, records.shape)
+        shape.open()
+        shape.integer(TypeMetadata.kindOf(type).value)
+        shape.integer(parts.count)
+        refer(shape, names)
+        refer(shape, written)
+        shape.integer(type.typeArguments.count)
+        shape.integer(conforming.count)
+        refer(shape, conformances)
+        refer(shape, labels)
+        shape.integer(slots)
+        refer(shape, vtable)
+        if let accessor = superclass {
+            shape.function(accessor)
+        } else {
+            shape.zero()
+        }
+
+        shape.close()
         return name
     }
 
@@ -493,20 +520,14 @@ extension LlvmEmitter {
         return display.slice(from: 0, to: opening)
     }
 
-    /// A new call's cache of the registry's answer ('sable_witness_table_cached'): one word, empty at first.
-    fn witnessCache() -> String => runtimeCache()
-
-    /// A word a call keeps what the runtime made or found the first time in: empty at first.
-    fn runtimeCache() -> String {
-        let name = "@\"sable.cache.\(witnessCaches)\""
+    /// A word a call keeps what the runtime made or found the first time
+    /// in: empty at first.
+    fn runtimeCacheName() -> String {
+        let name = "\"sable.cache.\(witnessCaches)\""
         witnessCaches += 1
-        globals.append("\(name) = internal global ptr null\n")
+        llvm.variable(name, .pointer, linkage: .Internal).zero()
         return name
     }
-
-    /// The name of a conformance's witness table.
-    static fn witnessTableName(_ conformer: SilType, _ protocolName: String) -> String =>
-        "@\"sable.witnesses.\(LlvmEmitter.mangled(conformer)).\(protocolName.replacing("\"", with: ""))\""
 
     /// What a conformance record's witnesses are: the table, where this
     /// module made one. A unit of several leaves it null whether it made
@@ -514,12 +535,50 @@ extension LlvmEmitter {
     /// starts ('witnessRegistration'): which tables a unit makes depends on
     /// what its own code boxes and casts, and every unit's copy of a type's
     /// records must be the same, as 'linkonce_odr' requires.
-    fn witnessesOf(_ table: SilWitnessTable?) -> String {
+    fn witnessesOf(_ table: SilWitnessTable?) -> String? {
         if let found = table, !metadataInUnit {
-            return witnessTableGlobal(found)
+            return witnessTableName(found)
         }
 
-        return "null"
+        return none
+    }
+
+    // ---- What runs as the image is loaded -------------------------------
+
+    /// Those of the functions made for types that the module has.
+    fn reached(_ functions: Dictionary<String, (type: SilType, function: String)>) -> (type: SilType, function: String)[>..] {
+        var found: (type: SilType, function: String)[>..] = []
+        for (_, d) in functions {
+            if (reachable?.contains(d.function) ?? true) && silModule?.find(d.function) != none {
+                found.append(d)
+            }
+        }
+
+        return found
+    }
+
+    /// A constructor, 'sable.WHAT.register', of these calls.
+    fn constructor(_ what: String, _ calls: (LlvmBuilder) -> ()) -> String {
+        let name = "\"sable.\(what).register\""
+        let (body, _, _) = helper(name, .void, [])
+        calls(body)
+        body.returns()
+        keep(body)
+        return name
+    }
+
+    /// Hands the runtime's function each type's metadata, and what was made
+    /// for the type.
+    fn register(_ body: LlvmBuilder, _ function: String, _ made: (type: SilType, function: String)[>..]) {
+        for (type, each) in made {
+            body.call(function, .void, [body.named(typeMetadataName(type)), body.named(LlvmEmitter.global(each))])
+        }
+    }
+
+    /// A constructor that does so; none where nothing reached was made.
+    fn registration(_ what: String, _ function: String, _ functions: Dictionary<String, (type: SilType, function: String)>) -> String? {
+        let made = reached(functions)
+        return made.isEmpty ? none : constructor(what) { body in self.register(body, function, made) }
     }
 
     /// A constructor that hands the runtime each describer the module made,
@@ -535,74 +594,74 @@ extension LlvmEmitter {
     /// out. A plugin's are registered as it starts: the program may write
     /// what it boxes.
     fn describerRegistration(_ silModule: SilModule) -> String? {
-        var describers: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.describers {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                describers.append(d)
-            }
-        }
-
-        var debugDescribers: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.debugDescribers {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                debugDescribers.append(d)
-            }
-        }
-
+        let describers = reached(silModule.describers)
+        let debugDescribers = reached(silModule.debugDescribers)
         if describers.isEmpty && debugDescribers.isEmpty {
             return none
         }
 
-        let body = TextBuilder()
-        for (type, function) in describers {
-            body.append("  call void @sable_register_describer(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
+        let calls = { (body: LlvmBuilder) in
+            self.register(body, "sable_register_describer", describers)
+            self.register(body, "sable_register_debug_describer", debugDescribers)
         }
 
-        for (type, function) in debugDescribers {
-            body.append("  call void @sable_register_debug_describer(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
-        }
-
-        body.append("  ret void\n}\n\n")
-        let registered = body.build()
         guard let unit = silModule.unit, silModule.pluginUnit == none else {
-            helpers.append("define internal void @\"sable.describers.register\"() {\nentry:\n\(registered)")
-            return "@\"sable.describers.register\""
+            return constructor("describers", calls)
         }
 
         // Named by what it registers: two units' of the same are one.
-        let name = "@\"sable.describers.\(CacheKey.checksum(registered).slice(from: 0, to: 32))\""
-        helpers.append("define weak_odr hidden void \(name)()\(windows ? " comdat" : "") {\nentry:\n\(registered)")
-        if windows {
-            comdatNames.append(name)
-        }
-
+        let name = "\"sable.describers.\(checksum(of: calls).slice(from: 0, to: 32))\""
+        let (body, _, _) = helper(name, .void, [], linkage: .HiddenKept)
+        calls(body)
+        body.returns()
+        keep(body, inComdat: inComdat(name, .HiddenKept))
         unit.describers = name
         return none
     }
 
     /// What registers every unit's describers, called as a library starts.
-    static var unitDescribers: String => "@\"sable.describers.units\""
+    static var unitDescribers: String => "\"sable.describers.units\""
 
-    /// The IR that calls each unit's registration of its describers, given
+    /// A module that calls each unit's registration of its describers, given
     /// their names (SilUnitInfo.describers): a constructor, or, in a library
     /// C links, what its start calls.
     public static fn describersStart(_ units: String[>..], library: Bool) -> String {
-        let text = TextBuilder()
+        let llvm = LlvmModule()
         for unit in units {
-            text.append("declare hidden void \(unit)()\n")
+            llvm.declare(unit, .void, [], linkage: .Hidden)
         }
 
-        text.append("\ndefine \(library ? "hidden" : "internal") void \(LlvmEmitter.unitDescribers)() {\nentry:\n")
+        let body = LlvmBuilder(llvm)
+        _ = body.define(LlvmEmitter.unitDescribers, .void, [], linkage: library ? .Hidden : .Internal)
+        let entry = body.block(named: "entry")
+        body.place(entry)
+        body.open(entry)
         for unit in units {
-            text.append("  call void \(unit)()\n")
+            body.call(unit, .void, [])
         }
 
-        text.append("  ret void\n}\n")
+        body.returns()
+        body.complete()
         if !library {
-            text.append("\n@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr \(LlvmEmitter.unitDescribers), ptr null }]\n")
+            LlvmEmitter.constructors(llvm, [LlvmEmitter.unitDescribers])
         }
 
-        return text.build()
+        return llvm.text([body])
+    }
+
+    /// Has the functions called as the image is loaded, in their order.
+    static fn constructors(_ llvm: LlvmModule, _ functions: String[>..]) {
+        let list = llvm.variable("llvm.global_ctors", .array(functions.count, .structure([.i32, .pointer, .pointer])), linkage: .Appending)
+        list.open()
+        for function in functions {
+            list.open()
+            list.integer(65535)
+            list.address(function)
+            list.zero()
+            list.close()
+        }
+
+        list.close()
     }
 
     /// A constructor that hands the runtime each error eraser the module
@@ -610,27 +669,18 @@ extension LlvmEmitter {
     /// 'sable_opaque_erase_error' boxes an error of a type unspecialised
     /// code knows only by its metadata with. None for none reached.
     fn errorEraserRegistration(_ silModule: SilModule) -> String? {
-        var erasers: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.errorErasers {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                erasers.append(d)
-            }
-        }
-
+        let erasers = reached(silModule.errorErasers)
         if erasers.isEmpty {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.erasers.register\"() {\nentry:\n")
-        for (type, function) in erasers {
-            // The one of types no other is made for, with none (#945).
-            let described = type is OpaqueType ? "null" : typeMetadataGlobal(type)
-            body.append("  call void @sable_register_error_eraser(ptr \(described), ptr @\(LlvmEmitter.global(function)))\n")
+        return constructor("erasers") { body in
+            for (type, function) in erasers {
+                // The one of types no other is made for, with none (#945).
+                let described = type is OpaqueType ? body.null() : body.named(self.typeMetadataName(type))
+                body.call("sable_register_error_eraser", .void, [described, body.named(LlvmEmitter.global(function))])
+            }
         }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.erasers.register\""
     }
 
     // 'genericClasses' (declared with the class): the generic classes whose
@@ -647,120 +697,37 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.classes.register\"() {\nentry:\n")
         let classes = genericClasses
-        for type in classes {
-            let shape = aggregateShape(type)
-            body.append("  call void @sable_register_generic_class(ptr \(shape), ptr \(typeMetadataGlobal(type)))\n")
+        return constructor("classes") { body in
+            for type in classes {
+                let shape = body.named(self.aggregateShapeName(type))
+                body.call("sable_register_generic_class", .void, [shape, body.named(self.typeMetadataName(type))])
+            }
         }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.classes.register\""
     }
 
     /// A constructor that hands the runtime each boxer the module made,
     /// with its type's metadata ('sable_register_boxer'): what
     /// 'sable_opaque_box' boxes a result of a type a call opened a Type as
     /// with (#297 stage 6). None for none reached.
-    fn boxerRegistration(_ silModule: SilModule) -> String? {
-        var boxers: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.boxers {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                boxers.append(d)
-            }
-        }
-
-        if boxers.isEmpty {
-            return none
-        }
-
-        let body = TextBuilder("define internal void @\"sable.boxers.register\"() {\nentry:\n")
-        for (type, function) in boxers {
-            body.append("  call void @sable_register_boxer(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
-        }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.boxers.register\""
-    }
+    fn boxerRegistration(_ silModule: SilModule) -> String? => registration("boxers", "sable_register_boxer", silModule.boxers)
 
     /// A constructor that hands the runtime each reconvener the module
     /// made, with its type's metadata ('sable_register_reconvener'): what
     /// 'sable_reconvene' converts a generic struct's closures with where
     /// code compiled once gives one away or takes one (#883). None for none
     /// reached.
-    fn reconvenerRegistration(_ silModule: SilModule) -> String? {
-        var reconveners: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.reconveners {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                reconveners.append(d)
-            }
-        }
-
-        if reconveners.isEmpty {
-            return none
-        }
-
-        let body = TextBuilder("define internal void @\"sable.reconveners.register\"() {\nentry:\n")
-        for (type, function) in reconveners {
-            body.append("  call void @sable_register_reconvener(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
-        }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.reconveners.register\""
-    }
+    fn reconvenerRegistration(_ silModule: SilModule) -> String? => registration("reconveners", "sable_register_reconvener", silModule.reconveners)
 
     /// A constructor that hands the runtime each type that asked for its
     /// members to be callable, with the function that describes them
     /// ('sable_register_callable'). None for none reached.
-    fn callableRegistration(_ silModule: SilModule) -> String? {
-        var callables: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.callables {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                callables.append(d)
-            }
-        }
-
-        if callables.isEmpty {
-            return none
-        }
-
-        let body = TextBuilder("define internal void @\"sable.callables.register\"() {\nentry:\n")
-        for (type, function) in callables {
-            body.append("  call void @sable_register_callable(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
-        }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.callables.register\""
-    }
+    fn callableRegistration(_ silModule: SilModule) -> String? => registration("callables", "sable_register_callable", silModule.callables)
 
     /// A constructor that hands the runtime each caster the module made,
     /// with its existential's metadata ('sable_register_caster'): what
     /// 'sable_existential_cast' asks of a box. None for none reached.
-    fn casterRegistration(_ silModule: SilModule) -> String? {
-        var casters: (type: SilType, function: String)[>..] = []
-        for (_, d) in silModule.casters {
-            if (reachable?.contains(d.function) ?? true) && silModule.find(d.function) != none {
-                casters.append(d)
-            }
-        }
-
-        if casters.isEmpty {
-            return none
-        }
-
-        let body = TextBuilder("define internal void @\"sable.casters.register\"() {\nentry:\n")
-        for (type, function) in casters {
-            body.append("  call void @sable_register_caster(ptr \(typeMetadataGlobal(type)), ptr @\(LlvmEmitter.global(function)))\n")
-        }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.casters.register\""
-    }
+    fn casterRegistration(_ silModule: SilModule) -> String? => registration("casters", "sable_register_caster", silModule.casters)
 
     /// What the registry knows a template's instances by: a generic type's
     /// name, or an array's, a slice's, an optional's or a structural union's
@@ -816,31 +783,37 @@ extension LlvmEmitter {
             return none
         }
 
-        let list = "@\"sable.structural\""
-        let recordType = "{ \(refType), \(refType), i64, i64, \(refType) }"
-        let count = silModule.structuralConformances.count
-        var records: String[>..] = []
-        for (kind, protocolName, requirements) in silModule.structuralConformances {
-            var requiredList = "null"
+        let structural = silModule.structuralConformances
+        var conforming: (protocolName: String, requirements: String?)[>..] = []
+        for (_, protocolName, requirements) in structural {
+            var requiredList: String? = none
             if !requirements.isEmpty {
-                requiredList = "@\"sable.structural.\(records.count)\""
-                var descriptors: String[>..] = []
-                for requirement in requirements {
-                    descriptors.append(protocolDescriptor(requirement))
-                }
-
-                let (requiredType, each) = refArray(requiredList, descriptors)
-                globals.append("\(requiredList) = internal constant \(requiredType) \(each)\n")
+                let required = requirements.map { self.protocolDescriptorName($0) as String? }
+                let arrayName = "\"sable.structural.\(conforming.count)\""
+                referToEach(llvm.constant(arrayName, .array(required.count, records.data), linkage: .Internal), required)
+                requiredList = arrayName
             }
 
-            let at = records.count
-            let protocolRef = refOf(protocolDescriptor(protocolName), LlvmEmitter.elementOf(recordType, count, list, at, field: 0))
-            records.append("\(recordType) { \(protocolRef), \(nullRef), i64 \(kind.value), i64 \(requirements.count), \(refOf(requiredList, LlvmEmitter.elementOf(recordType, count, list, at, field: 4))) }")
+            conforming.append((protocolName: protocolDescriptorName(protocolName), requirements: requiredList))
         }
 
-        globals.append("\(list) = internal constant [\(records.count) x \(recordType)] [\(records.joined(separator: ", "))]\n")
-        helpers.append("define internal void @\"sable.structural.register\"() {\nentry:\n  call void @sable_register_structural(ptr @\"sable.structural\", i64 \(records.count))\n  ret void\n}\n\n")
-        return "@\"sable.structural.register\""
+        let name = "\"sable.structural\""
+        let list = llvm.constant(name, .array(structural.count, records.structural), linkage: .Internal)
+        list.open()
+        for i in 0..<structural.count {
+            list.open()
+            refer(list, conforming[i].protocolName)
+            list.zero()
+            list.integer(structural[i].kind.value)
+            list.integer(structural[i].requirements.count)
+            refer(list, conforming[i].requirements)
+            list.close()
+        }
+
+        list.close()
+        return constructor("structural") { body in
+            body.call("sable_register_structural", .void, [body.named(name), body.integer(.i64, structural.count)])
+        }
     }
 
     /// A builtin that asks the conformance registry about a type known as the program runs.
@@ -857,31 +830,29 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.templates.register\"() {\nentry:\n")
-        for table in silModule.witnessTables {
-            if !table.isTemplate {
-                continue
-            }
-
-            var associated = "null"
-            if hasAssociated(table) {
-                let tableName = LlvmEmitter.witnessTableName(table.conformer, table.protocolName)
-                associated = tableName.slice(from: 0, to: tableName.count - 1) + ".accessors\""
-                var accessors: String[>..] = []
-                for a in table.accessors {
-                    accessors.append("ptr @\(LlvmEmitter.global(a))")
+        return constructor("templates") { body in
+            for table in silModule.witnessTables {
+                if !table.isTemplate {
+                    continue
                 }
 
-                globals.append("\(associated) = \(sharedLinkage) constant [\(table.accessors.count) x ptr] [\(accessors.joined(separator: ", "))]\(comdat(associated, sharedLinkage))\n")
+                var associated = body.null()
+                if self.hasAssociated(table) {
+                    let arrayName = LlvmEmitter.witnessTableSymbol(table, ".accessors")
+                    let array = self.sharedConstant(arrayName, .array(table.accessors.count, .pointer))
+                    array.open()
+                    for accessor in table.accessors {
+                        array.function(accessor)
+                    }
+
+                    array.close()
+                    associated = body.named(arrayName)
+                }
+
+                let templateName = body.named(self.trapMessageName(LlvmEmitter.templateName(table.conformer)))
+                body.call("sable_register_template", .void, [templateName, body.named(self.witnessTableName(table)), associated])
             }
-
-            let templateName = trapMessage(LlvmEmitter.templateName(table.conformer))
-            body.append("  call void @sable_register_template(ptr \(templateName), ptr \(witnessTableGlobal(table)), ptr \(associated))\n")
         }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.templates.register\""
     }
 
     /// A constructor that hands the runtime what runs the deinit of each
@@ -899,14 +870,11 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.deinits.register\"() {\nentry:\n")
-        for (type, function) in deinits {
-            body.append("  call void @sable_register_generic_deinit(ptr \(trapMessage(type)), ptr @\(LlvmEmitter.global(function)))\n")
+        return constructor("deinits") { body in
+            for (type, function) in deinits {
+                body.call("sable_register_generic_deinit", .void, [body.named(self.trapMessageName(type)), body.named(LlvmEmitter.global(function))])
+            }
         }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.deinits.register\""
     }
 
     /// Whether a template's protocol, or one it refines, has associated types: an instance then has a table of its own.
@@ -937,7 +905,7 @@ extension LlvmEmitter {
 
         var registered: SilWitnessTable[>..] = []
         for t in silModule.witnessTables {
-            if !t.isTemplate && (inUnit || SilModule.structuralElement(t.conformer) != none && emitted.contains("@\"sable.type.\(LlvmEmitter.mangled(t.conformer))\"")) {
+            if !t.isTemplate && (inUnit || SilModule.structuralElement(t.conformer) != none && emitted.contains("\"sable.type.\(LlvmEmitter.mangled(t.conformer))\"")) {
                 registered.append(t)
             }
         }
@@ -946,94 +914,93 @@ extension LlvmEmitter {
             return none
         }
 
-        let body = TextBuilder("define internal void @\"sable.witnesses.register\"() {\nentry:\n")
-        for table in registered {
-            let conformer = typeMetadataGlobal(table.conformer)
-            body.append("  call void @sable_register_witness_table(ptr \(conformer), ptr \(witnessTableGlobal(table)))\n")
+        return constructor("witnesses") { body in
+            for table in registered {
+                let conformer = body.named(self.typeMetadataName(table.conformer))
+                body.call("sable_register_witness_table", .void, [conformer, body.named(self.witnessTableName(table))])
+            }
         }
-
-        body.append("  ret void\n}\n\n")
-        helpers.append(body.build())
-        return "@\"sable.witnesses.register\""
     }
 
-    /// A conformance's witness table, '@"sable.witnesses.T.P"': the
-    /// protocol, its requirements' witnesses in order, its associated types'
-    /// metadata and what each must conform to. A witness no reachable code
-    /// can need was not built: its slot is empty.
-    fn witnessTableGlobal(_ table: SilWitnessTable) -> String {
-        let name = LlvmEmitter.witnessTableName(table.conformer, table.protocolName)
-        if emitted.contains(name) {
+    // ---- Witness tables -------------------------------------------------
+
+    /// The symbol of a conformance's witness table, or, with a suffix, of
+    /// what goes with it.
+    static fn witnessTableSymbol(_ table: SilWitnessTable, _ suffix: String = "") -> String =>
+        "\"sable.witnesses.\(LlvmEmitter.mangled(table.conformer)).\(table.protocolName.replacing("\"", with: ""))\(suffix)\""
+
+    /// A conformance's witness table, 'sable.witnesses.T.P': the protocol,
+    /// its requirements' witnesses in order, its associated types' metadata
+    /// and what each must conform to. A witness no reachable code can need
+    /// was not built: its slot is empty.
+    fn witnessTableName(_ table: SilWitnessTable) -> String {
+        let name = LlvmEmitter.witnessTableSymbol(table)
+        if !emitted.insert(name) {
             return name
         }
 
-        emitted.insert(name)
-        let stem = name.slice(from: 0, to: name.count - 1)
-        let protocolName = protocolDescriptor(table.protocolName)
-        var associatedTypes = "null"
+        let protocolName = protocolDescriptorName(table.protocolName)
+        var associatedTypes: String? = none
         if !table.isTemplate && !table.associatedTypes.isEmpty {
-            associatedTypes = stem + ".associated\""
-            var types: String[>..] = []
-            for a in table.associatedTypes {
-                types.append(typeMetadataGlobal(a.type))
-            }
-
-            let (typesType, typesArray) = refArray(associatedTypes, types)
-            globals.append("\(associatedTypes) = \(sharedLinkage) constant \(typesType) \(typesArray)\(comdat(associatedTypes, sharedLinkage))\n")
+            let types = table.associatedTypes.map { self.typeMetadataName($0.type) as String? }
+            let arrayName = LlvmEmitter.witnessTableSymbol(table, ".associated")
+            referToEach(sharedConstant(arrayName, .array(types.count, records.data)), types)
+            associatedTypes = arrayName
         }
 
-        var associatedConformances = "null"
+        var associatedConformances: String? = none
         if !table.associatedConformances.isEmpty {
-            associatedConformances = stem + ".associated_conformances\""
-            let record = "{ i64, \(refType) }"
-            var records: String[>..] = []
+            let required = table.associatedConformances.map { self.protocolDescriptorName($0.protocolName) }
+            let arrayName = LlvmEmitter.witnessTableSymbol(table, ".associated_conformances")
+            let array = sharedConstant(arrayName, .array(required.count, records.requirement))
+            array.open()
             for (i, c) in table.associatedConformances.enumerated() {
-                records.append("\(record) { i64 \(c.associatedType), \(refOf(protocolDescriptor(c.protocolName), LlvmEmitter.elementOf(record, table.associatedConformances.count, associatedConformances, i, field: 1))) }")
+                array.open()
+                array.integer(c.associatedType)
+                refer(array, required[i])
+                array.close()
             }
 
-            globals.append("\(associatedConformances) = \(sharedLinkage) constant [\(records.count) x \(record)] [\(records.joined(separator: ", "))]\(comdat(associatedConformances, sharedLinkage))\n")
+            array.close()
+            associatedConformances = arrayName
         }
 
         // The conformer's tables of the protocols this one refines, for unspecialised code to reach them by.
-        var bases = "null"
+        var bases: String? = none
         if !table.bases.isEmpty {
-            var refined: String[>..] = []
-            for b in table.bases {
-                if let m = silModule, let baseTable = m.findWitnessTable(table.conformer, b) {
-                    refined.append(witnessTableGlobal(baseTable))
-                } else {
-                    refined.append("null")
-                }
+            let refined = table.bases.map { b in
+                self.silModule?.findWitnessTable(table.conformer, b).map { self.witnessTableName($0) }
             }
 
-            bases = stem + ".bases\""
-            let (basesType, baseArray) = refArray(bases, refined)
-            globals.append("\(bases) = \(sharedLinkage) constant \(basesType) \(baseArray)\(comdat(bases, sharedLinkage))\n")
+            let arrayName = LlvmEmitter.witnessTableSymbol(table, ".bases")
+            referToEach(sharedConstant(arrayName, .array(refined.count, records.data)), refined)
+            bases = arrayName
         }
+
+        let record = sharedConstant(name, records.witnessTable(requirements: table.entries.count))
+        record.open()
+        refer(record, protocolName)
+        record.integer(table.associatedTypes.count)
+        refer(record, associatedTypes)
+        record.integer(table.associatedConformances.count)
+        refer(record, associatedConformances)
+        record.integer(table.bases.count)
+        refer(record, bases)
+        record.integer(table.entries.count)
 
         // Its requirements, inline: each the witness in the one calling
         // convention, or null where none is made or none can be reached.
-        var entries: String[>..] = []
+        record.open()
         for e in table.entries {
-            guard let witness = e.function else {
-                entries.append("ptr null")
-                continue
+            if let witness = e.function, metadataInUnit || silModule?.find(witness) != none {
+                reachedFunction(record, witness)
+            } else {
+                record.zero()
             }
-
-            let unreached = !(reachable?.contains(witness) ?? true)
-            var absent = !metadataInUnit
-            if let m = silModule, m.find(witness) != none {
-                absent = false
-            }
-
-            entries.append(unreached || absent ? "ptr null" : "ptr @\(LlvmEmitter.global(witness))")
         }
 
-        let tableRecord = "{ \(refType), i64, \(refType), i64, \(refType), i64, \(refType), i64, [\(entries.count) x ptr] }"
-        let at = { (index: Int) in LlvmEmitter.fieldOf(tableRecord, name, index) }
-        globals.append("\(name) = \(sharedLinkage) constant \(tableRecord) { \(refOf(protocolName, at(0))), ")
-        globals.append("i64 \(table.associatedTypes.count), \(refOf(associatedTypes, at(2))), i64 \(table.associatedConformances.count), \(refOf(associatedConformances, at(4))), ")
-        globals.append("i64 \(table.bases.count), \(refOf(bases, at(6))), i64 \(entries.count), [\(entries.count) x ptr] [\(entries.joined(separator: ", "))] }\(comdat(name, sharedLinkage))\n")
+        record.close()
+        record.close()
         return name
     }
 
@@ -1041,90 +1008,90 @@ extension LlvmEmitter {
     /// needs one makes it, and the linker keeps one, so it is the protocol's
     /// identity to 'sable_conformance'; across images, which each have their
     /// own, the name is.
-    fn protocolDescriptor(_ protocolName: String) -> String {
-        let name = "@\"sable.protocol.\(protocolName.replacing("\"", with: ""))\""
-        if !emitted.contains(name) {
-            emitted.insert(name)
-            let text = trapMessage(protocolName)
-            globals.append("\(name) = \(sharedLinkage) constant { \(refType) } { \(refOf(text, LlvmEmitter.fieldOf("{ \(refType) }", name, 0))) }\(comdat(name, sharedLinkage))\n")
+    fn protocolDescriptorName(_ protocolName: String) -> String {
+        let name = "\"sable.protocol.\(protocolName.replacing("\"", with: ""))\""
+        if emitted.insert(name) {
+            let text = trapMessageName(protocolName)
+            referToEach(sharedConstant(name, records.protocolDescriptor), [text])
         }
 
         return name
     }
 
-    static var metadataDeclarations: String => """
-        %SableValueWitnesses = type { ptr, ptr, ptr, ptr, ptr, ptr }
-        @sable_bits_witnesses = external constant %SableValueWitnesses
-        @sable_reference_witnesses = external constant %SableValueWitnesses
-        declare void @sable_vw_take(ptr, ptr, ptr)
-        declare void @sable_vw_assign_with_copy(ptr, ptr, ptr)
-        declare void @sable_vw_assign_with_take(ptr, ptr, ptr)
-        declare ptr @sable_metadata_name(ptr)
-        declare ptr @sable_metadata_field_name(ptr, i64)
-        declare i64 @sable_metadata_field_offset(ptr, i64)
-        declare ptr @sable_metadata_field_type(ptr, i64)
-        declare ptr @sable_metadata_argument(ptr, i64)
-        declare ptr @sable_box_value_metadata(ptr)
-        declare ptr @sable_box_dynamic_type(ptr)
-        declare ptr @sable_box_held(ptr)
-        declare i1 @sable_metadata_equal(ptr, ptr)
-        declare i64 @sable_metadata_hash(ptr)
-        declare i1 @sable_metadata_is_subtype(ptr, ptr)
-        declare ptr @sable_witness_table(ptr, ptr)
-        declare void @sable_register_witness_table(ptr, ptr)
-        declare void @sable_register_template(ptr, ptr, ptr)
-        declare void @sable_register_structural(ptr, i64)
-        declare void @sable_register_generic_deinit(ptr, ptr)
-        declare ptr @sable_witness_table_cached(ptr, ptr, ptr)
-        declare ptr @sable_array_metadata(ptr, ptr)
-        declare ptr @sable_array_type(ptr, ptr)
-        declare ptr @sable_slice_type(ptr, ptr)
-        declare ptr @sable_aggregate_type(ptr, ptr, ptr)
-        declare ptr @sable_tuple_type(ptr, i64, ptr)
-        declare ptr @sable_function_type(ptr, ptr, i64, ptr, i64, i64)
-        declare ptr @sable_class_type(ptr, ptr, ptr)
-        declare void @sable_register_generic_class(ptr, ptr)
-        declare void @sable_opaque_share(ptr, ptr)
-        declare i64 @sable_enum_tag(ptr, ptr)
-        declare void @sable_enum_inject(ptr, i64, ptr)
-        declare ptr @sable_enum_payload(ptr, ptr)
-        declare ptr @sable_field_address(ptr, i64, ptr)
-        declare ptr @sable_opaque_type(ptr, ptr)
-        declare ptr @sable_opaque_held_type(ptr, ptr)
-        declare ptr @sable_opaque_held(ptr, ptr)
-        declare ptr @sable_opaque_describe(ptr, ptr)
-        declare void @sable_register_describer(ptr, ptr)
-        declare ptr @sable_opaque_debug_describe(ptr, ptr)
-        declare void @sable_register_debug_describer(ptr, ptr)
-        declare ptr @sable_opaque_erase_error(ptr, ptr)
-        declare ptr @sable_box_error(ptr)
-        declare ptr @sable_object_ancestor(ptr, ptr)
-        declare ptr @sable_structural_union_type(i64, ptr)
-        declare void @sable_union_inject(ptr, ptr, ptr, ptr)
-        declare ptr @sable_union_case_metadata(ptr, ptr)
-        declare ptr @sable_union_case_payload(ptr, ptr)
-        declare void @sable_register_error_eraser(ptr, ptr)
-        declare ptr @sable_opaque_alloc(ptr)
-        declare ptr @sable_opaque_box(ptr, ptr)
-        declare ptr @sable_opaque_box_unwrapped(ptr, ptr)
-        declare zeroext i1 @sable_existential_cast(ptr, ptr, ptr)
-        declare void @sable_register_caster(ptr, ptr)
-        declare ptr @sable_box_unique(ptr, ptr)
-        declare void @sable_opaque_free(ptr)
-        declare void @sable_register_boxer(ptr, ptr)
-        declare void @sable_register_reconvener(ptr, ptr)
-        declare void @sable_reconvene(ptr, ptr, i64)
-        declare void @sable_register_callable(ptr, ptr)
-        declare i64 @sable_callable_type_count()
-        declare ptr @sable_callable_type(i64)
-        declare ptr @sable_callable_members(i64)
-        declare ptr @sable_witness_table_required(ptr, ptr)
-        declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
-        declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
-        declare ptr @sable_raw_alloc(i64, i64)
-        declare void @sable_raw_free(ptr)
-
-        """
+    /// Declares the runtime's functions and tables that metadata refers to,
+    /// and those that what reads it calls.
+    static fn declareMetadata(_ llvm: LlvmModule) {
+        llvm.define(RuntimeRecord.valueWitnesses)
+        llvm.declareConstant("sable_bits_witnesses", RuntimeRecord.valueWitnesses)
+        llvm.declareConstant("sable_reference_witnesses", RuntimeRecord.valueWitnesses)
+        llvm.declare("sable_vw_take", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_vw_assign_with_copy", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_vw_assign_with_take", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_metadata_name", .pointer, [.pointer])
+        llvm.declare("sable_metadata_field_name", .pointer, [.pointer, .i64])
+        llvm.declare("sable_metadata_field_offset", .i64, [.pointer, .i64])
+        llvm.declare("sable_metadata_field_type", .pointer, [.pointer, .i64])
+        llvm.declare("sable_metadata_argument", .pointer, [.pointer, .i64])
+        llvm.declare("sable_box_value_metadata", .pointer, [.pointer])
+        llvm.declare("sable_box_dynamic_type", .pointer, [.pointer])
+        llvm.declare("sable_box_held", .pointer, [.pointer])
+        llvm.declare("sable_metadata_equal", .i1, [.pointer, .pointer])
+        llvm.declare("sable_metadata_hash", .i64, [.pointer])
+        llvm.declare("sable_metadata_is_subtype", .i1, [.pointer, .pointer])
+        llvm.declare("sable_witness_table", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_register_witness_table", .void, [.pointer, .pointer])
+        llvm.declare("sable_register_template", .void, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_register_structural", .void, [.pointer, .i64])
+        llvm.declare("sable_register_generic_deinit", .void, [.pointer, .pointer])
+        llvm.declare("sable_witness_table_cached", .pointer, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_array_metadata", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_array_type", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_slice_type", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_aggregate_type", .pointer, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_tuple_type", .pointer, [.pointer, .i64, .pointer])
+        llvm.declare("sable_function_type", .pointer, [.pointer, .pointer, .i64, .pointer, .i64, .i64])
+        llvm.declare("sable_class_type", .pointer, [.pointer, .pointer, .pointer])
+        llvm.declare("sable_register_generic_class", .void, [.pointer, .pointer])
+        llvm.declare("sable_opaque_share", .void, [.pointer, .pointer])
+        llvm.declare("sable_enum_tag", .i64, [.pointer, .pointer])
+        llvm.declare("sable_enum_inject", .void, [.pointer, .i64, .pointer])
+        llvm.declare("sable_enum_payload", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_field_address", .pointer, [.pointer, .i64, .pointer])
+        llvm.declare("sable_opaque_type", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_opaque_held_type", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_opaque_held", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_opaque_describe", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_register_describer", .void, [.pointer, .pointer])
+        llvm.declare("sable_opaque_debug_describe", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_register_debug_describer", .void, [.pointer, .pointer])
+        llvm.declare("sable_opaque_erase_error", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_box_error", .pointer, [.pointer])
+        llvm.declare("sable_object_ancestor", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_structural_union_type", .pointer, [.i64, .pointer])
+        llvm.declare("sable_union_inject", .void, [.pointer, .pointer, .pointer, .pointer])
+        llvm.declare("sable_union_case_metadata", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_union_case_payload", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_register_error_eraser", .void, [.pointer, .pointer])
+        llvm.declare("sable_opaque_alloc", .pointer, [.pointer])
+        llvm.declare("sable_opaque_box", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_opaque_box_unwrapped", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_existential_cast", .i1, [.pointer, .pointer, .pointer], attributes: ValueAttributes.boolean)
+        llvm.declare("sable_register_caster", .void, [.pointer, .pointer])
+        llvm.declare("sable_box_unique", .pointer, [.pointer, .pointer])
+        llvm.declare("sable_opaque_free", .void, [.pointer])
+        llvm.declare("sable_register_boxer", .void, [.pointer, .pointer])
+        llvm.declare("sable_register_reconvener", .void, [.pointer, .pointer])
+        llvm.declare("sable_reconvene", .void, [.pointer, .pointer, .i64])
+        llvm.declare("sable_register_callable", .void, [.pointer, .pointer])
+        llvm.declare("sable_callable_type_count", .i64, [])
+        llvm.declare("sable_callable_type", .pointer, [.i64])
+        llvm.declare("sable_callable_members", .pointer, [.i64])
+        llvm.declare("sable_witness_table_required", .pointer, [.pointer, .pointer])
+        llvm.declare("llvm.memmove.p0.p0.i64", .void, [.pointer, .pointer, .i64, .i1])
+        llvm.declare("llvm.memset.p0.i64", .void, [.pointer, .i8, .i64, .i1])
+        llvm.declare("sable_raw_alloc", .pointer, [.i64, .i64])
+        llvm.declare("sable_raw_free", .void, [.pointer])
+    }
 }
 
 extension FunctionEmitter {
@@ -1171,429 +1138,289 @@ extension FunctionEmitter {
         return builder.select(absent, builder.null(), at, as: name)
     }
 
-    /// A load of the pointer at an index of one of a witness table's arrays, its field 'field'.
-    fn tableEntry(_ table: String, _ field: Int, _ index: Int) -> String {
-        let at = fresh()
-        line("\(at) = getelementptr inbounds \(emitter.witnessTableRecord.spelling), ptr \(table), i32 0, i32 \(field)")
-        let array = loadRef(at)
-        let slot = fresh()
-        line("\(slot) = getelementptr inbounds \(emitter.refType), ptr \(array), i64 \(index)")
+    /// What a pointer of one of a witness table's arrays, its field 'field',
+    /// points at. The two loads are at no place in the source.
+    fn tableEntry(_ table: LlvmValue, _ field: Int, _ index: Int) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        let place = builder.place
+        let arrayField = builder.partAddress(table, emitter.records.witnessTable, [field])
+        builder.place = none
+        let array = loadRef(arrayField)
+        builder.place = place
+        let slot = builder.advance(array, by: builder.integer(.i64, index), emitter.records.data)
+        builder.place = none
         let entry = loadRef(slot)
-        return "getelementptr i8, ptr \(entry), i64 0"
+        builder.place = place
+        return builder.advance(entry, by: builder.integer(.i64, 0), .i8, inBounds: false, as: name)
     }
 
-    /// The address of a field of a type's metadata (MetadataBuiltin's 'Field').
-    fn metadataField(_ metadata: String, _ index: Int) -> String {
-        let at = fresh()
-        line("\(at) = getelementptr inbounds %SableTypeMetadata, ptr \(metadata), i32 0, i32 \(index)")
-        return at
+    /// A field of a type's metadata that is a number.
+    fn metadataField(_ metadata: LlvmValue, _ index: Int) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        return builder.load(.i64, builder.partAddress(metadata, emitter.records.type, [index]), facts: LoadFacts.metadataField, as: name)
     }
 
-    /// A witness of the metadata's value-witness table (MetadataBuiltin's 'Witness').
-    fn metadataWitness(_ metadata: String, _ witness: Int) -> String {
-        let table = fresh()
-        line("\(table) = load ptr, ptr \(metadataField(metadata, LlvmEmitter.metadataWitnessesField))\(LlvmText.facts(LoadFacts.unchanging))")
-        let at = fresh()
-        line("\(at) = getelementptr inbounds %SableValueWitnesses, ptr \(table), i32 0, i32 \(witness)")
-        let witnessFunction = fresh()
-        line("\(witnessFunction) = load ptr, ptr \(at)\(LlvmText.facts(LoadFacts.unchanging))")
-        return witnessFunction
+    /// A witness of the metadata's value-witness table.
+    fn metadataWitness(_ metadata: LlvmValue, _ witness: Int) -> LlvmValue {
+        let builder = self.builder
+        let name = builder.name()
+        let field = builder.partAddress(metadata, emitter.records.type, [LlvmEmitter.metadataWitnessesField])
+        let table = builder.load(.pointer, field, facts: LoadFacts.unchanging, as: name)
+        return builder.load(.pointer, builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness]), facts: LoadFacts.unchanging)
     }
 
-    /// A value in memory of its own, for a witness to work on (MetadataBuiltin's 'Slot').
-    fn metadataSlot(_ type: SilType, _ value: String?) -> String {
-        let slot = fresh()
-        line("\(slot) = alloca \(LlvmEmitter.type(type))\(LlvmEmitter.storageAlignText(type))")
+    /// Memory of a value's own, for a witness to work on, made anew each
+    /// time it is reached, and the value in it where one is given.
+    fn metadataSlot(_ type: SilType, _ value: LlvmValue? = none) -> LlvmValue {
+        let align = LlvmEmitter.storageAlign(type)
+        let slot = builder.slotHere(LlvmEmitter.llvmType(type), align: align)
         if let stored = value {
-            line("store \(LlvmEmitter.type(type)) \(stored), ptr \(slot)\(LlvmEmitter.storageAlignText(type))")
+            builder.store(stored, slot, align: align)
         }
 
         return slot
     }
 
-    /// The builtins that read a type's metadata, call its value witnesses,
-    /// and look a conformance up in the registry; false for any other.
-    fn metadataBuiltin(_ builtin: BuiltinInst, _ operands: String[>..]) -> Bool {
-        let result = {
-            let resultName = self.fresh()
-            self.names[builtin] = resultName
-            return resultName
-        }
+    /// Which field of a type's metadata a builtin that reads a number there
+    /// reads.
+    static fn metadataNumberField(_ builtin: String) -> Int => match builtin {
+        case "metadata_kind"        => LlvmEmitter.metadataKindField
+        case "metadata_size"        => LlvmEmitter.metadataSizeField
+        case "metadata_alignment"   => LlvmEmitter.metadataAlignmentField
+        case "metadata_stride"      => LlvmEmitter.metadataStrideField
+        case "metadata_flags"       => LlvmEmitter.metadataFlagsField
+        case "metadata_field_count" => LlvmEmitter.metadataFieldCountField
+        default                     => LlvmEmitter.metadataArgumentCountField
+    }
 
-        // An object's class, or the one it inherits from of a generic class's name.
-        if builtin.name.hasPrefix("object_metadata_as:") {
-            let ancestor = builtin.name.slice(from: "object_metadata_as:".count, to: builtin.name.count)
-            line("\(result()) = call ptr @sable_object_ancestor(ptr \(operands[0]), ptr \(emitter.trapMessage(ancestor)))")
-            return true
+    /// The builtins that read a type's metadata, call its value witnesses,
+    /// and look a conformance up in the registry: built, and what each gives
+    /// defined. False for any other, of which nothing is built.
+    fn metadataBuiltin(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
+        let given = { (i: Int) in self.value(builtin.operands[i]) }
+        let call = { (function: String) in
+            self.callRuntime(builtin, function, builtin.operands.map { self.value($0) })
         }
 
         match builtin.name {
-            case "metadata_kind", "metadata_size", "metadata_alignment", "metadata_stride", "metadata_flags", "metadata_field_count", "metadata_argument_count" => {
-                var index = LlvmEmitter.metadataArgumentCountField
-                if builtin.name == "metadata_kind" {
-                    index = LlvmEmitter.metadataKindField
-                } else if builtin.name == "metadata_size" {
-                    index = LlvmEmitter.metadataSizeField
-                } else if builtin.name == "metadata_alignment" {
-                    index = LlvmEmitter.metadataAlignmentField
-                } else if builtin.name == "metadata_stride" {
-                    index = LlvmEmitter.metadataStrideField
-                } else if builtin.name == "metadata_flags" {
-                    index = LlvmEmitter.metadataFlagsField
-                } else if builtin.name == "metadata_field_count" {
-                    index = LlvmEmitter.metadataFieldCountField
-                }
+            case "metadata_kind", "metadata_size", "metadata_alignment", "metadata_stride", "metadata_flags", "metadata_field_count", "metadata_argument_count" =>
+                define(builtin, metadataField(given(0), FunctionEmitter.metadataNumberField(builtin.name)))
 
-                line("\(result()) = load i64, ptr \(metadataField(operands[0], index))\(LlvmText.facts(LoadFacts.metadataField))")
-                return true
-            }
-
-            case "metadata_name" => {
-                line("\(result()) = call ptr @sable_metadata_name(ptr \(operands[0]))")
-                return true
-            }
-
-            case "metadata_field_name" => {
-                line("\(result()) = call ptr @sable_metadata_field_name(ptr \(operands[0]), i64 \(operands[1]))")
-                return true
-            }
-
-            case "metadata_field_offset" => {
-                line("\(result()) = call i64 @sable_metadata_field_offset(ptr \(operands[0]), i64 \(operands[1]))")
-                return true
-            }
-
-            case "metadata_field_type" => {
-                line("\(result()) = call ptr @sable_metadata_field_type(ptr \(operands[0]), i64 \(operands[1]))")
-                return true
-            }
-
-            case "metadata_argument" => {
-                line("\(result()) = call ptr @sable_metadata_argument(ptr \(operands[0]), i64 \(operands[1]))")
-                return true
-            }
+            case "metadata_name", "metadata_field_name", "metadata_field_offset", "metadata_field_type", "metadata_argument", "metadata_hash",
+                "callable_type_count", "callable_type", "box_held", "opaque_type", "opaque_held_type", "opaque_held", "union_case_metadata", "union_case_payload",
+                "opaque_alloc", "opaque_free", "existential_cast" => call("sable_" + builtin.name)
 
             // One record per type in an image, so equal addresses are one type; across
             // images (a Sable shared library and the program) the runtime compares names.
-            case "metadata_equal" => {
-                line("\(result()) = call i1 @sable_metadata_equal(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
-            }
-
-            case "callable_type_count" => {
-                line("\(result()) = call i64 @sable_callable_type_count()")
-                return true
-            }
-
-            case "callable_type" => {
-                line("\(result()) = call ptr @sable_callable_type(i64 \(operands[0]))")
-                return true
-            }
+            case "metadata_equal", "metadata_is_subtype" => define(builtin, builder.call("sable_" + builtin.name, .i1, [given(0), given(1)]))
 
             case "callable_members" => {
-                let accessor = fresh()
-                line("\(accessor) = call ptr @sable_callable_members(i64 \(operands[0]))")
-                line("\(result()) = call \(LlvmEmitter.type(builtin.type)) \(accessor)()")
-                return true
-            }
-
-            case "metadata_hash" => {
-                line("\(result()) = call i64 @sable_metadata_hash(ptr \(operands[0]))")
-                return true
-            }
-
-            case "metadata_is_subtype" => {
-                line("\(result()) = call i1 @sable_metadata_is_subtype(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
+                let accessor = builder.call("sable_callable_members", .pointer, [given(0)])
+                define(builtin, builder.call(accessor, LlvmEmitter.llvmType(builtin.type), []))
             }
 
             // An object's own class: its header's object metadata's type metadata.
             case "object_metadata" => {
-                let header = fresh()
-                line("\(header) = load ptr, ptr \(operands[0])")
-                let at = fresh()
-                line("\(at) = getelementptr inbounds \(LlvmEmitter.objectMetadataHead), ptr \(header), i32 0, i32 \(LlvmEmitter.objectMetadataTypeField)")
-                line("\(result()) = load ptr, ptr \(at)\(LlvmText.facts(LoadFacts.unchanging))")
-                return true
+                let header = builder.load(.pointer, given(0))
+                let field = builder.partAddress(header, RuntimeRecord.objectMetadataHead, [LlvmEmitter.objectMetadataTypeField])
+                define(builtin, builder.load(.pointer, field, facts: LoadFacts.unchanging))
             }
 
             // A copy of the value, made by the metadata's initializeWithCopy (or moved by its initializeWithTake).
             case "value_witness_copy", "value_witness_take" => {
                 let type = builtin.operands[1].type
-                let source = metadataSlot(type, operands[1])
-                let destination = metadataSlot(type, none)
-                let witness = metadataWitness(operands[0], builtin.name == "value_witness_copy" ? LlvmEmitter.copyWitness : LlvmEmitter.takeWitness)
-                line("call void \(witness)(ptr \(destination), ptr \(source), ptr \(operands[0]))")
-                line("\(result()) = load \(LlvmEmitter.type(type)), ptr \(destination)\(LlvmEmitter.storageAlignText(type))")
-                return true
+                let source = metadataSlot(type, given(1))
+                let destination = metadataSlot(type)
+                let witness = metadataWitness(given(0), builtin.name == "value_witness_copy" ? LlvmEmitter.copyWitness : LlvmEmitter.takeWitness)
+                builder.call(witness, .void, [destination, source, given(0)])
+                define(builtin, builder.load(LlvmEmitter.llvmType(type), destination, align: LlvmEmitter.storageAlign(type)))
             }
 
             // The value copied over what the storage holds, by the metadata's assignWithCopy.
             case "value_witness_assign" => {
-                let type = builtin.operands[2].type
-                let source = metadataSlot(type, operands[2])
-                let witness = metadataWitness(operands[0], LlvmEmitter.assignWitness)
-                line("call void \(witness)(ptr \(operands[1]), ptr \(source), ptr \(operands[0]))")
-                return true
+                let source = metadataSlot(builtin.operands[2].type, given(2))
+                let witness = metadataWitness(given(0), LlvmEmitter.assignWitness)
+                builder.call(witness, .void, [given(1), source, given(0)])
             }
 
             // The value destroyed, by the metadata's destroy.
             case "value_witness_destroy" => {
-                let source = metadataSlot(builtin.operands[1].type, operands[1])
-                let witness = metadataWitness(operands[0], LlvmEmitter.destroyWitness)
-                line("call void \(witness)(ptr \(source), ptr \(operands[0]))")
-                return true
+                let source = metadataSlot(builtin.operands[1].type, given(1))
+                let witness = metadataWitness(given(0), LlvmEmitter.destroyWitness)
+                builder.call(witness, .void, [source, given(0)])
             }
 
             // What an existential's box holds: its dynamic type's metadata.
-            case "box_metadata" => {
-                line("\(result()) = call ptr @sable_box_value_metadata(ptr \(operands[0]))")
-                return true
-            }
+            case "box_metadata" => call("sable_box_value_metadata")
 
             // Looked for in an 'any Error' the box holds too, where one may
             // be in a box: in a unit, another may put one there.
             case "box_dynamic_type" => {
                 let looks = function.owningModule.map({ $0.holdsErrors || $0.unit != none }) ?? true
-                line("\(result()) = call ptr @sable_\(looks ? "box_dynamic_type" : "box_value_metadata")(ptr \(operands[0]))")
-                return true
-            }
-
-            case "box_held" => {
-                line("\(result()) = call ptr @sable_box_held(ptr \(operands[0]))")
-                return true
+                call(looks ? "sable_box_dynamic_type" : "sable_box_value_metadata")
             }
 
             // An existential's value, where its box holds it (#299): past
             // the header, aligned as the value's type is.
             case "box_project" => {
-                let alignment = fresh()
-                let offset = fresh()
-                line("\(alignment) = load i64, ptr \(metadataField(operands[1], LlvmEmitter.metadataAlignmentField))\(LlvmText.facts(LoadFacts.metadataField))")
-                let wider = fresh()
-                line("\(wider) = icmp ugt i64 \(alignment), \(LlvmEmitter.objectHeaderSize)")
-                line("\(offset) = select i1 \(wider), i64 \(alignment), i64 \(LlvmEmitter.objectHeaderSize)")
-                line("\(result()) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(offset)")
-                return true
+                let header = builder.integer(.i64, LlvmEmitter.objectHeaderSize)
+                let alignmentName = builder.name()
+                let offsetName = builder.name()
+                let field = builder.partAddress(given(1), emitter.records.type, [LlvmEmitter.metadataAlignmentField])
+                let alignment = builder.load(.i64, field, facts: LoadFacts.metadataField, as: alignmentName)
+                let wider = builder.compare(.UnsignedGreater, alignment, header)
+                let offset = builder.select(wider, alignment, header, as: offsetName)
+                define(builtin, builder.advance(given(0), by: offset, .i8))
             }
 
             // Its address, the box first made the existential's own.
             case "box_project_unique" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_box_unique(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
+                call("sable_box_unique")
             }
 
-            case "witness_table_exists" => {
-                line("\(result()) = icmp ne ptr \(operands[0]), null")
-                return true
-            }
+            case "witness_table_exists" => define(builtin, builder.compare(.NotEqual, given(0), builder.null()))
 
             // Unspecialised code's values (#297): an address seen as another
             // type is the same address, and a value is the address of its buffer.
-            case "opaque_cast", "opaque_address" => {
-                names[builtin] = operands[0]
-                return true
-            }
+            case "opaque_cast", "opaque_address", "opaque_borrow_as", "opaque_take_as" => define(builtin, given(0))
 
             // The metadata of an array of the type, made at run time.
             // Of an element's known where the function starts, made there,
             // once, whichever calls want it.
             case "metadata_array", "metadata_slice" => {
-                let made = "call ptr @sable_\(builtin.name.slice(from: "metadata_".count, to: builtin.name.count))_type(ptr \(emitter.runtimeCache()), ptr \(operands[0]))"
-                if !knownAtEntry(builtin.operands[0]) {
-                    line("\(result()) = \(made)")
-                    return true
-                }
-
-                let key = "\(builtin.name):\(operands[0])"
-                var found = ""
-                if let known = knownTables[key] {
-                    found = known
-                } else {
-                    found = fresh()
-                    entryAllocas.append("  \(found) = \(made)\n")
-                    knownTables[key] = found
-                }
-
-                names[builtin] = found
-                return true
-            }
-
-            case "opaque_borrow_as", "opaque_take_as" => {
-                names[builtin] = operands[0]
-                return true
+                let cache = builder.named(emitter.runtimeCacheName())
+                let element = given(0)
+                let make = { builder.call(builtin.name == "metadata_array" ? "sable_array_type" : "sable_slice_type", .pointer, [cache, element]) }
+                define(builtin, knownAtEntry(builtin.operands[0]) ? knownTable("\(builtin.name):\(builder.identity(element))", make) : make())
             }
 
             case "opaque_copy_as" => {
-                let known = result()
-                let align = TypeLayout.align(builtin.type)
-                line("\(known) = load \(LlvmEmitter.type(builtin.type)), ptr \(operands[0]), align \(align > 1 ? align : 1)")
-                own(true, builtin.type, known)
-                return true
-            }
-
-            case "opaque_type", "opaque_held_type", "opaque_held" => {
-                line("\(result()) = call ptr @sable_\(builtin.name)(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
+                let copied = builder.load(LlvmEmitter.llvmType(builtin.type), given(0), align: TypeLayout.align(builtin.type).max(other: 1))
+                define(builtin, copied)
+                own(true, builtin.type, copied)
             }
 
             // An error of one, boxed as 'any Error' by its type's eraser, which the runtime finds.
-            case "union_inject" => {
-                let unionMetadata = opaqueMetadataText(builtin.operands[0].type)
-                let payloadMetadata = opaqueMetadataText((builtin.operands[1].type as! AddressType).pointee)
-                line("call void @sable_union_inject(ptr \(operands[0]), ptr \(unionMetadata), ptr \(operands[1]), ptr \(payloadMetadata))")
-                return true
-            }
-
-            case "union_case_metadata", "union_case_payload" => {
-                line("\(result()) = call ptr @sable_\(builtin.name)(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
-            }
-
             case "opaque_erase_error" => {
-                let errorMetadata = opaqueMetadataText(builtin.operands[0].type)
-                line("\(result()) = call ptr @sable_opaque_erase_error(ptr \(operands[0]), ptr \(errorMetadata))")
-                return true
+                let metadata = opaqueMetadata(builtin.operands[0].type)
+                define(builtin, builder.call("sable_opaque_erase_error", .pointer, [given(0), metadata]))
             }
 
-            // What a box holds as an 'any Error', by the same eraser; null for none.
-            case "box_error" => {
+            case "union_inject" => {
+                let unionMetadata = opaqueMetadata(builtin.operands[0].type)
+                let payloadMetadata = opaqueMetadata((builtin.operands[1].type as! AddressType).pointee)
+                builder.call("sable_union_inject", .void, [given(0), unionMetadata, given(1), payloadMetadata])
+            }
+
+            // What a box holds as an 'any Error', by the same eraser, null
+            // for none; and the box of a result's buffer, for a call that
+            // opens a Type.
+            case "box_error", "opaque_box", "opaque_box_unwrapped" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_box_error(ptr \(operands[0]))")
-                return true
-            }
-
-            // A call that opens a Type: a result's buffer, its box, and the buffer let go.
-            case "opaque_alloc" => {
-                line("\(result()) = call ptr @sable_opaque_alloc(ptr \(operands[0]))")
-                return true
-            }
-
-            case "opaque_box" => {
-                siteForRuntime()
-                line("\(result()) = call ptr @sable_opaque_box(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
-            }
-
-            case "opaque_box_unwrapped" => {
-                siteForRuntime()
-                line("\(result()) = call ptr @sable_opaque_box_unwrapped(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
-            }
-
-            case "existential_cast" => {
-                line("\(result()) = call zeroext i1 @sable_existential_cast(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]))")
-                return true
+                call("sable_" + builtin.name)
             }
 
             // A generic struct's closures converted where it is (#883).
-            case "reconvene_known", "reconvene_generic" => {
-                line("call void @sable_reconvene(ptr \(operands[0]), ptr \(operands[1]), i64 \(builtin.name == "reconvene_known" ? 1 : 0))")
-                return true
-            }
-
-            case "opaque_free" => {
-                line("call void @sable_opaque_free(ptr \(operands[0]))")
-                return true
-            }
+            case "reconvene_known", "reconvene_generic" =>
+                builder.call("sable_reconvene", .void, [given(0), given(1), builder.integer(.i64, builtin.name == "reconvene_known" ? 1 : 0)])
 
             case "generic_describe" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_opaque_describe(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
+                call("sable_opaque_describe")
             }
 
             case "generic_debug_describe" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_opaque_debug_describe(ptr \(operands[0]), ptr \(operands[1]))")
-                return true
+                call("sable_opaque_debug_describe")
             }
 
-            default => { }
+            default => return namedMetadataBuiltin(builtin)
         }
 
-        // The table of a protocol the table's protocol refines.
-        if builtin.name.hasPrefix("witness_base:") {
-            let index = builtin.name.slice(from: "witness_base:".count, to: builtin.name.count).toInt()!
-            line("\(result()) = \(tableEntry(operands[0], LlvmEmitter.witnessTableBases, index))")
-            return true
+        return true
+    }
+
+    /// Those of them whose names end in what is asked for: a protocol's, a
+    /// class's or a type parameter's name, or an index.
+    fn namedMetadataBuiltin(_ builtin: BuiltinInst) -> Bool {
+        guard let colon = builtin.name.indexOf(character: ':') else {
+            return false
         }
 
-        // A table code that knows the type refers to: the constant this
-        // module — or this unit, whose copy is the one the linker keeps of
-        // every unit's, as the registry's is — made for it. Else the
-        // registry's answer, kept the first time it is found: for a type
-        // known here, found once where the function starts, whichever calls
-        // want it.
-        if builtin.name.hasPrefix("witness_table_known:") {
-            let protocolName = builtin.name.slice(from: "witness_table_known:".count, to: builtin.name.count)
-            if let metadata = builtin.operands[0] as? MetadataInst, !SilType.mentionsOpaque(metadata.described) {
-                let described = metadata.described
-                if let m = emitter.silModule, let known = m.findWitnessTable(described, protocolName) {
-                    names[builtin] = emitter.witnessTableGlobal(known)
-                    return true
-                }
+        let builder = self.builder
+        let given = { self.value(builtin.operands[0]) }
+        let asked = builtin.name.slice(from: colon + 1, to: builtin.name.count)
+        match builtin.name.slice(from: 0, to: colon) {
+            // An object's class, or the one it inherits from of a generic class's name.
+            case "object_metadata_as" => define(builtin, builder.call("sable_object_ancestor", .pointer, [given(), builder.named(emitter.trapMessageName(asked))]))
 
-                let key = "\(described.description):\(protocolName)"
-                var found = ""
-                if let cached = knownTables[key] {
-                    found = cached
-                } else {
-                    found = fresh()
-                    let cache = emitter.witnessCache()
-                    let typeMetadata = emitter.typeMetadataGlobal(described)
-                    entryAllocas.append("  \(found) = call ptr @sable_witness_table_cached(ptr \(cache), ptr \(typeMetadata), ptr \(emitter.protocolDescriptor(protocolName)))\n")
-                    knownTables[key] = found
-                }
+            // The table of a protocol the table's protocol refines.
+            case "witness_base" => define(builtin, tableEntry(given(), LlvmEmitter.witnessTableBases, asked.toInt()!))
 
-                names[builtin] = found
-                return true
+            case "witness_table_known" => define(builtin, knownWitnessTable(builtin.operands[0], asked))
+
+            // A requirement's witness in the generic calling convention.
+            case "witness_generic" => {
+                // The requirements are pointers: 4 bytes each on wasm32 (#483).
+                let offset = builder.integer(.i64, LlvmEmitter.witnessTableEntries + LlvmEmitter.pointerBytes * asked.toInt()!)
+                define(builtin, builder.load(.pointer, builder.advance(given(), by: offset, .i8), facts: LoadFacts.unchanging))
             }
 
-            let cache = emitter.witnessCache()
-            line("\(result()) = call ptr @sable_witness_table_cached(ptr \(cache), ptr \(operands[0]), ptr \(emitter.protocolDescriptor(protocolName)))")
-            return true
+            // An opaque type's metadata, found where the function starts.
+            case "opaque_metadata" => define(builtin, opaqueMetadata(OpaqueType(asked)))
+
+            // An associated type's metadata, as the conformance binds it.
+            case "witness_associated" => define(builtin, tableEntry(given(), LlvmEmitter.witnessTableAssociated, asked.toInt()!))
+
+            // The registry's table of a type a call opened a Type as: a trap when it does not conform.
+            case "witness_table_required" => {
+                siteForRuntime()
+                define(builtin, builder.call("sable_witness_table_required", .pointer, [given(), builder.named(emitter.protocolDescriptorName(asked))]))
+            }
+
+            // The registry: the witness table of the type's conformance to the protocol, or none.
+            case "witness_table" => define(builtin, builder.call("sable_witness_table", .pointer, [given(), builder.named(emitter.protocolDescriptorName(asked))]))
+            default              => return false
         }
 
-        // A requirement's witness in the generic calling convention.
-        if builtin.name.hasPrefix("witness_generic:") {
-            let index = builtin.name.slice(from: "witness_generic:".count, to: builtin.name.count).toInt()!
-            let slot = fresh()
-            // The requirements are pointers: 4 bytes each on wasm32 (#483).
-            line("\(slot) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(LlvmEmitter.witnessTableEntries + LlvmEmitter.pointerBytes * index)")
-            line("\(result()) = load ptr, ptr \(slot)\(LlvmText.facts(LoadFacts.unchanging))")
-            return true
+        return true
+    }
+
+    /// A table code that knows the type refers to: the constant this module
+    /// — or this unit, whose copy is the one the linker keeps of every
+    /// unit's, as the registry's is — made for it. Else the registry's
+    /// answer, kept the first time it is found: for a type known here, found
+    /// once where the function starts, whichever calls want it.
+    fn knownWitnessTable(_ metadata: SilValue, _ protocolName: String) -> LlvmValue {
+        let builder = self.builder
+        guard let described = (metadata as? MetadataInst)?.described, !SilType.mentionsOpaque(described) else {
+            let cache = builder.named(emitter.runtimeCacheName())
+            return builder.call("sable_witness_table_cached", .pointer, [cache, value(metadata), builder.named(emitter.protocolDescriptorName(protocolName))])
         }
 
-        // An opaque type's metadata, found where the function starts.
-        if builtin.name.hasPrefix("opaque_metadata:") {
-            names[builtin] = opaqueMetadataText(OpaqueType(builtin.name.slice(from: "opaque_metadata:".count, to: builtin.name.count)))
-            return true
+        if let known = emitter.silModule?.findWitnessTable(described, protocolName) {
+            return builder.named(emitter.witnessTableName(known))
         }
 
-        // An associated type's metadata, as the conformance binds it.
-        if builtin.name.hasPrefix("witness_associated:") {
-            let index = builtin.name.slice(from: "witness_associated:".count, to: builtin.name.count).toInt()!
-            line("\(result()) = \(tableEntry(operands[0], LlvmEmitter.witnessTableAssociated, index))")
-            return true
+        return knownTable("\(described.description):\(protocolName)") {
+            let cache = builder.named(self.emitter.runtimeCacheName())
+            let type = builder.named(self.emitter.typeMetadataName(described))
+            return builder.call("sable_witness_table_cached", .pointer, [cache, type, builder.named(self.emitter.protocolDescriptorName(protocolName))])
+        }
+    }
+
+    /// What the function finds once, where it starts, by what it is.
+    fn knownTable(_ key: String, _ find: () -> LlvmValue) -> LlvmValue {
+        if let known = knownTables[key] {
+            return known
         }
 
-        // The registry's table of a type a call opened a Type as: a trap when it does not conform.
-        if builtin.name.hasPrefix("witness_table_required:") {
-            siteForRuntime()
-            let descriptor = emitter.protocolDescriptor(builtin.name.slice(from: "witness_table_required:".count, to: builtin.name.count))
-            line("\(result()) = call ptr @sable_witness_table_required(ptr \(operands[0]), ptr \(descriptor))")
-            return true
-        }
-
-        // The registry: the witness table of the type's conformance to the protocol, or none.
-        if builtin.name.hasPrefix("witness_table:") {
-            let descriptor = emitter.protocolDescriptor(builtin.name.slice(from: "witness_table:".count, to: builtin.name.count))
-            line("\(result()) = call ptr @sable_witness_table(ptr \(operands[0]), ptr \(descriptor))")
-            return true
-        }
-
-        return false
+        let found = builder.atEntry(find)
+        knownTables[key] = found
+        return found
     }
 }

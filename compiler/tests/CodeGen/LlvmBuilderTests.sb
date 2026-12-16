@@ -81,7 +81,8 @@ fn vectorsAndAggregates() {
     expect(text == "  %t0 = extractelement <4 x i32> %p0, i64 1\n  %t1 = insertelement <4 x i32> %p0, i32 %t0, i64 2\n  %t2 = shufflevector <4 x i32> %p0, <4 x i32> poison, <2 x i32> <i32 3, i32 2>\n  %t3 = insertelement <4 x i32> poison, i32 %t0, i64 0\n  %t4 = shufflevector <4 x i32> %t3, <4 x i32> poison, <4 x i32> zeroinitializer\n  %t5 = extractvalue { i64, { ptr, i1 } } %p1, 1, 1\n  %t6 = insertvalue { i64, { ptr, i1 } } undef, i1 %t5, 1, 1\n  %t7 = icmp eq <4 x i32> %p0, zeroinitializer\n")
 }
 
-/// A slot is made where the function starts, wherever it is asked for.
+/// A slot is made where the function starts, wherever it is asked for, but
+/// for one asked for here.
 @test
 fn memory() {
     let pair = LlvmType.structure([.i64, .pointer])
@@ -95,9 +96,10 @@ fn memory() {
         b.change(p[0], .Add, p[1], .Monotonic, align: 8)
         _ = b.part(b.compareExchange(p[0], p[1], b.integer(.i64, 0), .AcquireRelease, .Acquire, align: 8, mayFail: true), [1])
         b.fence(.SequentiallyConsistent)
+        b.store(p[1], b.slotHere(.i64, align: 8))
     }
 
-    expect(text == "  %t1 = alloca { i64, ptr }, align 16\n  %t0 = load ptr, ptr %p0, align 1, !nonnull !{}, !tbaa !9000010\n  %t2 = getelementptr inbounds { i64, ptr }, ptr %t1, i32 0, i32 1\n  store ptr %t0, ptr %t2\n  %t3 = getelementptr inbounds i8, ptr %p0, i64 %p1\n  %t4 = load i8, ptr %t3\n  %t5 = load atomic i64, ptr %p0 acquire, align 8\n  store atomic i64 %p1, ptr %p0 release, align 8\n  %t6 = atomicrmw add ptr %p0, i64 %p1 monotonic, align 8\n  %t7 = cmpxchg weak ptr %p0, i64 %p1, i64 0 acq_rel acquire, align 8\n  %t8 = extractvalue { i64, i1 } %t7, 1\n  fence seq_cst\n")
+    expect(text == "  %t1 = alloca { i64, ptr }, align 16\n  %t0 = load ptr, ptr %p0, align 1, !nonnull !{}, !tbaa !9000010\n  %t2 = getelementptr inbounds { i64, ptr }, ptr %t1, i32 0, i32 1\n  store ptr %t0, ptr %t2\n  %t3 = getelementptr inbounds i8, ptr %p0, i64 %p1\n  %t4 = load i8, ptr %t3\n  %t5 = load atomic i64, ptr %p0 acquire, align 8\n  store atomic i64 %p1, ptr %p0 release, align 8\n  %t6 = atomicrmw add ptr %p0, i64 %p1 monotonic, align 8\n  %t7 = cmpxchg weak ptr %p0, i64 %p1, i64 0 acq_rel acquire, align 8\n  %t8 = extractvalue { i64, i1 } %t7, 1\n  fence seq_cst\n  %t9 = alloca i64, align 8\n  store i64 %p1, ptr %t9\n")
 }
 
 @test
@@ -378,6 +380,63 @@ fn variables() {
     sizes.close()
     module_.variable("count", .i64, linkage: .External).zero()
     expect(module_.variables.build() == "@\"a.table\" = linkonce_odr hidden constant { i64, %Pair, [3 x ptr], [0 x i8] } { i64 -1, %Pair { ptr @first, i32 0 }, [3 x ptr] [ptr null, ptr @puts, ptr @\"sable.Main.run\"], [0 x i8] zeroinitializer }, comdat\n@sizes = internal constant <{ i64, i64 }> <{ i64 ptrtoint (ptr getelementptr (%Pair, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, %Pair }, ptr null, i32 0, i32 1) to i64) }>\n@count = global i64 0\n")
+}
+
+/// A part may say how far something is from itself, wherever in the variable
+/// it is, and where a part of a type is.
+@test
+fn variablesThatSayDistances() {
+    let module_ = LlvmModule()
+    let each = LlvmType.structure([.i64, .i64])
+    let list = module_.constant("list", .array(2, each), linkage: .Internal)
+    list.open()
+    for at in ["first", "second"] {
+        list.open()
+        list.offsetOf(each, [1])
+        list.distance(to: at)
+        list.close()
+    }
+
+    list.close()
+    let record = module_.constant("record", .structure([.i64, .array(1, .i64)]), linkage: .HiddenKept)
+    record.open()
+    record.distance(to: "list")
+    record.open()
+    record.distance(to: "list")
+    record.close()
+    record.close()
+    let offset = "i64 ptrtoint (ptr getelementptr ({ i64, i64 }, ptr null, i32 0, i32 1) to i64)"
+    let from = { (name: String, place: String) in
+        "i64 sub (i64 ptrtoint (ptr @\(name) to i64), i64 ptrtoint (ptr getelementptr inbounds (\(place)) to i64))"
+    }
+
+    let first = "{ i64, i64 } { \(offset), \(from("first", "[2 x { i64, i64 }], ptr @list, i64 0, i64 0, i32 1")) }"
+    let second = "{ i64, i64 } { \(offset), \(from("second", "[2 x { i64, i64 }], ptr @list, i64 0, i64 1, i32 1")) }"
+    let alone = from("list", "{ i64, [1 x i64] }, ptr @record, i32 0, i32 0")
+    let within = from("list", "{ i64, [1 x i64] }, ptr @record, i32 0, i32 1, i64 0")
+    expect(module_.variables.build() == "@list = internal constant [2 x { i64, i64 }] [\(first), \(second)]\n@record = weak_odr hidden constant { i64, [1 x i64] } { \(alone), [1 x i64] [\(within)] }\n")
+}
+
+/// A module as text: what it declares, its functions, then its variables.
+@test
+fn modulesAsText() {
+    let module_ = LlvmModule()
+    module_.declare("f", .void, [], linkage: .Hidden)
+    let body = LlvmBuilder(module_)
+    _ = body.define("g", .void, [])
+    let entry = body.block(named: "entry")
+    body.place(entry)
+    body.open(entry)
+    body.call("f", .void, [])
+    body.returns()
+    body.complete()
+    let text = "declare hidden void @f()\n\ndefine internal void @g() {\nentry:\n  call void @f()\n  ret void\n}\n"
+    expect(module_.text([body]) == text)
+    let pair = LlvmType.named("Pair", [.pointer, .i32])
+    module_.define(pair)
+    module_.declareConstant("given", pair)
+    module_.variable("list", .array(1, .i32), linkage: .Appending).zero()
+    expect(module_.text([body]) == text + "\n%Pair = type { ptr, i32 }\n@given = external constant %Pair\n@list = appending global [1 x i32] zeroinitializer\n")
 }
 
 /// A text is its bytes, those a quoted one cannot have as their digits.

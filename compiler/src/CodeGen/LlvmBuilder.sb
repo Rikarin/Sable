@@ -259,9 +259,16 @@ public enum LlvmLinkage {
     HiddenOnce
     Internal
 
+    /// The same of one that the units may leave unused, and is kept.
+    HiddenKept
+
     /// The module's alone, with no symbol even in its object file: a
     /// constant's.
     Private
+
+    /// An array the linker puts after the other modules' of its name: of
+    /// LLVM's own, as 'llvm.global_ctors', and no other.
+    Appending
 }
 
 /// A step a debugger takes from what a variable's slot holds to the
@@ -345,6 +352,43 @@ public final class LlvmModule {
         declarations.append("], section \"llvm.metadata\"\n\n")
     }
 
+    /// Defines a struct of the module by its name, which is what the runtime
+    /// calls it (LLVMStructCreateNamed, LLVMStructSetBody).
+    public fn define(_ type: LlvmType) {
+        initializer.output.append(type.spelling)
+        initializer.output.append(" = type ")
+        initializer.output.append(LlvmType.structure(type.parts).spelling)
+        initializer.output.append("\n")
+    }
+
+    /// Declares a variable that is defined elsewhere and never changes
+    /// (LLVMAddGlobal, LLVMSetGlobalConstant).
+    public fn declareConstant(_ name: String, _ type: LlvmType) {
+        initializer.output.append("@")
+        initializer.output.append(name)
+        initializer.output.append(" = external constant ")
+        initializer.output.append(type.spelling)
+        initializer.output.append("\n")
+    }
+
+    /// The module as text: what it declares, the functions given, which are
+    /// complete, and its variables (LLVMPrintModuleToString).
+    public fn text(_ functions: LlvmBuilder[>..]) -> String {
+        let output = TextBuilder()
+        output.append(declarations.build())
+        for function in functions {
+            output.append("\n")
+            output.append(function.written)
+        }
+
+        if !initializer.output.isEmpty {
+            output.append("\n")
+            output.append(initializer.output.build())
+        }
+
+        return output.build()
+    }
+
     /// Defines a variable that never changes: its name, as C has it, and its
     /// type, its value to be said to what this gives (LLVMAddGlobal,
     /// LLVMSetGlobalConstant, LLVMSetLinkage, LLVMSetVisibility). All that
@@ -378,6 +422,7 @@ public final class LlvmInitializer {
     var output: TextBuilder = TextBuilder()
 
     /// The variable being defined, and what is said of it after its value.
+    var name: String = ""
     var type: LlvmType? = none
     var align: Int = 0
     var inComdat: Bool = false
@@ -447,6 +492,27 @@ public final class LlvmInitializer {
         finish()
     }
 
+    /// How far from this part a function or a variable of the module is, an
+    /// 'i64' the linker settles: nothing is left for the loader to do
+    /// (LLVMConstSub, LLVMConstPtrToInt, LLVMConstInBoundsGEP2).
+    public fn distance(to name: String) {
+        _ = next()
+        output.append("sub (i64 ptrtoint (ptr @")
+        output.append(name)
+        output.append(" to i64), i64 ptrtoint (ptr getelementptr inbounds (")
+        output.append(type!.spelling)
+        output.append(", ptr @")
+        output.append(self.name)
+        output.append(types.first?.kind == .Array ? ", i64 0" : ", i32 0")
+        for i in 0..<types.count {
+            output.append(types[i].kind == .Array ? ", i64 " : ", i32 ")
+            output.append(counts[i] - 1)
+        }
+
+        output.append(") to i64))")
+        finish()
+    }
+
     /// The address of a Sable function, by its SIL name
     /// (LLVMGetNamedFunction): 'address' of LlvmEmitter.global's, with no
     /// string made of it.
@@ -478,6 +544,14 @@ public final class LlvmInitializer {
         finish()
     }
 
+    /// Where a part of the type is, or a part of that: the path's, in bytes,
+    /// an 'i64' (LlvmBuilder.offsetOf).
+    public fn offsetOf(_ type: LlvmType, _ path: Int[>..]) {
+        _ = next()
+        LlvmText.offsetOf(output, type, path)
+        finish()
+    }
+
     /// The text's bytes in UTF-8, the part an array of them, and a NUL after
     /// them where it is 'terminated' (LLVMConstStringInContext2).
     public fn string(_ text: String, terminated: Bool = false) {
@@ -501,6 +575,7 @@ public final class LlvmInitializer {
             fatalError("the variable \(name) is begun within another")
         }
 
+        self.name = name
         self.type = type
         self.align = align
         self.inComdat = inComdat
@@ -754,15 +829,7 @@ public final class LlvmBuilder {
     /// LLVMConstPtrToInt).
     public fn offsetOf(_ type: LlvmType, _ path: Int[>..]) -> LlvmValue {
         let output = TextBuilder()
-        output.append("ptrtoint (ptr getelementptr (")
-        output.append(type.spelling)
-        output.append(", ptr null, i32 0")
-        for index in path {
-            output.append(", i32 ")
-            output.append(index)
-        }
-
-        output.append(") to i64)")
+        LlvmText.offsetOf(output, type, path)
         return add(LlvmText(.i64, .Written, text: output.build()))
     }
 
@@ -823,7 +890,8 @@ public final class LlvmBuilder {
 
     /// The number that constants of one type and one value have in common,
     /// in whichever functions of the module they were made: LLVM has one of
-    /// each (LLVMValueRef itself).
+    /// each (LLVMValueRef itself). A value that is no constant has a number
+    /// too, its function's alone.
     public fn identity(_ constant: LlvmValue) -> Int {
         let known = TextBuilder()
         writeTyped(known, constant)
@@ -1063,6 +1131,17 @@ public final class LlvmBuilder {
             lifetimes.append(text(of: made))
         }
 
+        return made
+    }
+
+    /// Storage for a value of the type made where this is built, anew each
+    /// time it is reached (LLVMBuildAlloca).
+    public fn slotHere(_ type: LlvmType, align: Int = 0) -> LlvmValue {
+        let output = self.output
+        let made = begin(output, .pointer, " = alloca ", .Next)
+        output.append(type.spelling)
+        writeAlign(output, align)
+        finish(output)
         return made
     }
 
@@ -1719,6 +1798,8 @@ struct LlvmText {
         case .Exported   => "dllexport "
         case .Hidden     => "hidden "
         case .HiddenOnce => "linkonce_odr hidden "
+        case .HiddenKept => "weak_odr hidden "
+        case .Appending  => "appending "
         case .Internal   => "internal "
         case .Private    => "private "
     }
@@ -1742,6 +1823,19 @@ struct LlvmText {
         case .ResultPlace(let type)      => "sret(\(type.spelling))"
         case .ByValue(let type)          => "byval(\(type.spelling))"
         case .Named(let name, let value) => "\"\(name)\"=\"\(value)\""
+    }
+
+    /// Where a part of a type is (LlvmBuilder.offsetOf).
+    static fn offsetOf(_ output: TextBuilder, _ type: LlvmType, _ path: Int[>..]) {
+        output.append("ptrtoint (ptr getelementptr (")
+        output.append(type.spelling)
+        output.append(", ptr null, i32 0")
+        for index in path {
+            output.append(", i32 ")
+            output.append(index)
+        }
+
+        output.append(") to i64)")
     }
 
     /// Text in quotes, as the IR writes it.

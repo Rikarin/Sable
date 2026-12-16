@@ -37,6 +37,14 @@ extension LlvmModule {
     /// The variables' text, for the files that add to it.
     var variables: TextBuilder => initializer.output
 
+    /// What 'body' declares, as text of its own: only where the text has it
+    /// differs.
+    static fn text(of body: (LlvmModule) -> ()) -> String {
+        let llvm = LlvmModule()
+        body(llvm)
+        return llvm.variables.build() + llvm.declarations.build()
+    }
+
     /// What 'body' defines, printed there and not among the variables: only
     /// where the text has it differs.
     fn printing(into text: TextBuilder, _ body: () -> ()) {
@@ -157,15 +165,6 @@ extension FunctionEmitter {
 
     fn rawAddress(_ address: String) -> String => text(rawAddress(index(address)))
 
-    /// At no place in the source, where the typed one is at the builder's.
-    fn loadRef(_ address: String) -> String {
-        let place = builder.place
-        builder.place = none
-        let made = text(loadRef(pointer(address)))
-        builder.place = place
-        return made
-    }
-
     // ---- The frame's ----------------------------------------------------
 
     fn scratch(_ type: String, align: Int = 0) -> String => text(scratch(.written(type), align: align))
@@ -195,8 +194,6 @@ extension FunctionEmitter {
     fn frameSlotElement(_ literal: BuiltinInst, _ slot: String, _ index: String, _ check: Bool) -> String => text(frameSlotElement(literal, pointer(slot), self.index(index), check))
 
     // ---- Types known only at run time -----------------------------------
-
-    fn opaqueMetadataText(_ type: SilType) -> String => text(opaqueMetadata(type))
 
     fn arrayMetadataText(_ type: ArrayType) -> String => text(arrayMetadataOf(type))
 
@@ -342,6 +339,9 @@ extension FunctionEmitter {
         return isFixed && fixedBuiltin(builtin, operandTexts(builtin), resultText(builtin))
     }
 
+    /// What a builtin gives is defined, so its operands' text is not read.
+    fn metadataBuiltin(_ builtin: BuiltinInst, _ _operands: String[>..]) -> Bool => metadataBuiltin(builtin)
+
     fn simd(_ builtin: BuiltinInst) {
         simd(builtin, operandTexts(builtin), resultText(builtin))
     }
@@ -366,20 +366,6 @@ extension LlvmText {
         LlvmText.facts(output, facts)
         return output.build()
     }
-
-    static fn before(_ attributes: LlvmAttribute[>..]) -> String {
-        if attributes.isEmpty {
-            return ""
-        }
-
-        if attributes.count == 1 {
-            return LlvmText.of(attributes[0]) + " "
-        }
-
-        let output = TextBuilder()
-        LlvmText.before(output, attributes)
-        return output.build()
-    }
 }
 
 extension LlvmMetadata {
@@ -393,14 +379,22 @@ extension LlvmEmitter {
     var globals: TextBuilder => llvm.variables
 
     /// Ends a function made for others to call, and prints it among those.
-    fn keep(_ body: LlvmBuilder) {
-        body.complete()
+    fn keep(_ body: LlvmBuilder, inComdat: Bool = false) {
+        body.complete(inComdat: inComdat)
         helpers.append(body.written)
         helpers.append("\n")
     }
 
-    /// The name that a file that writes text gives with its sign.
-    static fn named(_ text: String) -> String => String(text.dropFirst(1))
+    /// The checksum of a function of these calls, as its text is: what a
+    /// name is made of, which is to stay as it was.
+    fn checksum(of calls: (LlvmBuilder) -> ()) -> String {
+        let text = TextBuilder()
+        let body = building(text)
+        calls(body)
+        body.returns()
+        text.append("}\n\n")
+        return CacheKey.checksum(text.build())
+    }
 
     /// What a value of the type is, for a reference without asking all that
     /// llvmValueType does.
@@ -412,10 +406,6 @@ extension LlvmEmitter {
         builder.output = output
         builder.placeText = dbg
         return builder
-    }
-
-    fn ownership(_ output: TextBuilder, _ indent: String, _ copy: Bool, _ type: SilType, _ value: String, dbg: String = "") {
-        ownership(output, indent, copy ? .Copy : .Destroy, type, value, dbg: dbg)
     }
 
     fn ownership(_ output: TextBuilder, _ _indent: String, _ what: Witnessing, _ type: SilType, _ value: String, dbg: String = "") {
@@ -438,8 +428,6 @@ extension LlvmEmitter {
         return "@" + arrayConstantName(type, elements.map { builder.value(element, $0) }, of: builder)
     }
 
-    fn trapMessage(_ message: String) -> String => "@" + trapMessageName(message)
-
     fn classMetadata(_ type: ClassType) -> String => "@" + classMetadataName(type)
 
     fn arrayMetadata(_ type: ArrayType) -> String => "@" + arrayMetadataName(type)
@@ -458,24 +446,10 @@ extension LlvmEmitter {
 
     fn fieldFunction(_ type: StructType, _ slot: Int) -> String => "@" + fieldFunctionName(type, slot)
 
-    var sharedLinkage: String => metadataLinkage == .Internal ? "internal" : "linkonce_odr hidden"
-
     static fn objectType(_ type: ClassType) -> String => LlvmEmitter.llvmObjectType(type).spelling
-
-    static fn fieldsType(_ type: ClassType) -> String => LlvmEmitter.llvmFieldsType(type).spelling
-
-    static fn metadataType(_ type: ClassType) -> String => LlvmEmitter.llvmMetadataType(type).spelling
-
-    static fn nicheType(_ niche: TypeLayout.NicheLayout) -> String => LlvmEmitter.llvmNicheType(niche).spelling
-
-    static fn tagType(_ type: EnumType) -> String => LlvmEmitter.llvmTagType(type).spelling
 
     /// The bytes a value of the LLVM type takes, as a constant.
     static fn sizeOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr (\(llvmType), ptr null, i32 1) to i64)"
-
-    /// The alignment of the LLVM type, as a constant: where it lands after a
-    /// byte.
-    static fn alignmentOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr ({ i8, \(llvmType) }, ptr null, i32 0, i32 1) to i64)"
 
     static fn escape(_ bytes: U8[>..]) -> String {
         let output = TextBuilder()

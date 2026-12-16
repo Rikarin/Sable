@@ -55,7 +55,7 @@ extension LlvmEmitter {
         "internal", "hidden", "private", "dso_local", "linkonce_odr", "linkonce", "weak_odr", "weak", "protected", "default", "unnamed_addr", "local_unnamed_addr", "dllexport",
     ])
 
-    static fn hotSlot(_ name: String) -> String => "@\"sablehot.slot.\(SymbolNames.mangle(name))\""
+    static fn hotSlot(_ name: String) -> String => "\"sablehot.slot.\(SymbolNames.mangle(name))\""
 
     /// The scalars of a text.
     static fn scalarsOf(_ text: String) -> Char[>..] {
@@ -111,7 +111,7 @@ extension LlvmEmitter {
             }
 
             if depth == 0 {
-                return (before: line.slice(from: 0, to: at), name: line.slice(from: at + start.count, to: close), parameters: line.slice(from: openAt + 1, to: i))
+                return (before: line.slice(from: "define ".count, to: at), name: line.slice(from: at + start.count, to: close), parameters: line.slice(from: openAt + 1, to: i))
             }
         }
 
@@ -125,6 +125,7 @@ extension LlvmEmitter {
         let declared = silModule.unit?.declared ?? Set()
         let output = TextBuilder()
         let stubs = TextBuilder()
+        let llvm = LlvmModule.printing(at: stubs)
         var slots: String[>..] = []
         for line in ir.split(separator: '\n') {
             guard let found = LlvmEmitter.definition(line), declared.contains(found.name) else {
@@ -133,35 +134,18 @@ extension LlvmEmitter {
                 continue
             }
 
-            let before = found.before
             let name = found.name
-            let parameters = found.parameters
-            output.append(line.replacing("@\"sable.\(name)\"(", with: "@\"sable.\(name)$hot\"("))
+            let signature = LlvmSignature(found.before, found.parameters)
+            let body = "\(LlvmEmitter.symbolPrefix)\(name)$hot"
+            output.append(line.replacing("@\"sable.\(name)\"(", with: "@\"\(body)\"("))
             output.append('\n')
-            let words = before.slice(from: "define ".count, to: before.count).split(separator: ' ')
-            var resultWords: String[>..] = []
-            var skipping = true
-            for word in words {
-                if word.isEmpty {
-                    continue
-                }
-
-                if skipping && LlvmEmitter.linkageWords.contains(word) {
-                    continue
-                }
-
-                skipping = false
-                resultWords.append(word)
-            }
-
-            let result = resultWords.joined(separator: " ")
-            let type = LlvmEmitter.returnedType(resultWords)
-            let arguments = LlvmEmitter.splitParameters(parameters).joined(separator: ", ")
             slots.append(name)
-            stubs.append("\(LlvmEmitter.hotSlot(name)) = hidden global ptr @\"sable.\(name)$hot\", align 8\n")
-            stubs.append("define hidden \(result) @\"sable.\(name)\"(\(parameters)) {\nentry:\n  %body = load ptr, ptr \(LlvmEmitter.hotSlot(name)), align 8\n")
-            let call = "tail call \(result) %body(\(arguments))"
-            stubs.append(type == "void" ? "  \(call)\n  ret void\n}\n" : "  %r = \(call)\n  ret \(type) %r\n}\n")
+            llvm.variable(LlvmEmitter.hotSlot(name), .pointer, linkage: .Hidden, align: 8).address("\"\(body)\"")
+            let (stub, given, _) = LlvmEmitter.begin(llvm, LlvmEmitter.global(name), signature.result, signature.parameters, attributes: signature.attributes, linkage: .Hidden)
+            let target = stub.load(.pointer, stub.named(LlvmEmitter.hotSlot(name)), align: 8, as: .Given("body"))
+            LlvmEmitter.handOn(stub, target, signature, given)
+            stub.complete()
+            stubs.append(stub.written)
         }
 
         // The table: its slots, with what their callers were checked to bear of
@@ -172,67 +156,81 @@ extension LlvmEmitter {
         }
 
         for g in silModule.globals {
-            entries.append((name: "sable.global.\(g.name)", address: globalStorage(g.name), slot: false))
+            entries.append((name: "sable.global.\(g.name)", address: globalStorageName(g.name), slot: false))
             if silModule.lazyGlobals.contains(g.name) {
-                entries.append((name: "sable.global.\(g.name)$once", address: globalToken(g.name), slot: false))
+                entries.append((name: "sable.global.\(g.name)$once", address: globalTokenName(g.name), slot: false))
             }
         }
 
         if let unit = silModule.unit {
             for (name, _) in unit.external {
                 if ir.contains("@\"sable.\(name)\"") {
-                    entries.append((name: "sable.\(name)", address: "@\"sable.\(name)\"", slot: false))
+                    entries.append((name: "sable.\(name)", address: LlvmEmitter.global(name), slot: false))
                 }
             }
         }
 
-        let table = TextBuilder()
-        var index = 0
-        for entry in entries {
-            table.append("@\"sablehot.name.\(index)\" = private unnamed_addr constant [\(entry.name.utf8Count + 1) x i8] c\"\(entry.name)\\00\"\n")
-            if index < slots.count {
-                table.append(promises(slots[index], index, silModule))
+        for (i, entry) in entries.enumerated() {
+            LlvmEmitter.hotText(llvm, "\"sablehot.name.\(i)\"", entry.name)
+            if i < slots.count {
+                promises(llvm, slots[i], i, silModule)
+            }
+        }
+
+        let row = LlvmType.structure([.pointer, .pointer, .i64, .pointer])
+        let table = llvm.constant(LlvmEmitter.hotTable, .array(entries.count, row), linkage: .Private)
+        table.open()
+        for (i, entry) in entries.enumerated() {
+            table.open()
+            table.address("\"sablehot.name.\(i)\"")
+            table.address(entry.address)
+            table.integer(entry.slot ? 1 : 0)
+            if entry.slot {
+                table.address("\"sable.hot.promises.\(i)\"")
+            } else {
+                table.zero()
             }
 
-            index += 1
+            table.close()
         }
 
-        var rows: String[>..] = []
-        for i in 0..<entries.count {
-            rows.append("{ ptr, ptr, i64, ptr } { ptr @\"sablehot.name.\(i)\", ptr \(entries[i].address), i64 \(entries[i].slot ? 1 : 0), ptr \(entries[i].slot ? "@\"sable.hot.promises.\(i)\"" : "null") }")
-        }
-
-        table.append("@\"sablehot.table\" = private constant [\(entries.count) x { ptr, ptr, i64, ptr }] [")
-        table.append(rows.joined(separator: ", "))
-        table.append("]\n")
-        let manifest = (silModule.hotManifest ?? "").utf8Bytes()
-        table.append("@\"sablehot.manifest\" = private unnamed_addr constant [\(manifest.count + 1) x i8] c\"\(LlvmEmitter.escape(manifest))\\00\"\n")
-        table.append("@\"sablehot.count\" = private constant i64 \(entries.count)\n")
+        table.close()
+        LlvmEmitter.hotText(llvm, LlvmEmitter.hotManifestName, silModule.hotManifest ?? "")
+        llvm.constant(LlvmEmitter.hotCount, .i64, linkage: .Private).integer(entries.count)
         output.append(stubs.build())
-        output.append(table.build())
         return output.build()
+    }
+
+    static var hotTable: String => "\"sablehot.table\""
+
+    static var hotCount: String => "\"sablehot.count\""
+
+    static var hotManifestName: String => "\"sablehot.manifest\""
+
+    /// A text the runtime is given the address of, with a NUL after it.
+    static fn hotText(_ llvm: LlvmModule, _ name: String, _ text: String) {
+        llvm.constant(name, .array(text.utf8Count + 1, .i8), linkage: .Private, unnamed: true).string(text, terminated: true)
     }
 
     /// The constructor that gives the runtime the table, written before the
     /// constructors' list names it; the table itself is written last
     /// (hotStubs).
-    static var hotRegistration: String =>
-        "declare void @sable_hot_register(ptr, i64, ptr)\n"
-        + "\n"
-        + "define internal void @\"sable.hot.register\"() {\n"
-        + "entry:\n"
-        + "  %count = load i64, ptr @\"sablehot.count\", align 8\n"
-        + "  call void @sable_hot_register(ptr @\"sablehot.table\", i64 %count, ptr @\"sablehot.manifest\")\n"
-        + "  ret void\n"
-        + "}\n"
-        + "\n"
+    static fn hotRegistration() -> String {
+        let llvm = LlvmModule()
+        llvm.declare("sable_hot_register", .void, [.pointer, .i64, .pointer])
+        let (body, _, _) = LlvmEmitter.begin(llvm, "\"sable.hot.register\"", .void, [])
+        let count = body.load(.i64, body.named(LlvmEmitter.hotCount), align: 8, as: .Given("count"))
+        body.call("sable_hot_register", .void, [body.named(LlvmEmitter.hotTable), count, body.named(LlvmEmitter.hotManifestName)])
+        body.returns()
+        body.complete()
+        return llvm.text([body]) + "\n"
+    }
 
     /// What the callers of a function were checked to bear of its body, as a
     /// constant the table of slots, or a patch's of functions, points to: the
     /// program refuses a patch that says more of one (#1070).
-    fn promises(_ name: String, _ index: Int, _ silModule: SilModule) -> String {
-        let text = silModule.unit?.promises[name] ?? ""
-        return "@\"sable.hot.promises.\(index)\" = private unnamed_addr constant [\(text.utf8Count + 1) x i8] c\"\(text)\\00\"\n"
+    fn promises(_ llvm: LlvmModule, _ name: String, _ index: Int, _ silModule: SilModule) {
+        LlvmEmitter.hotText(llvm, "\"sable.hot.promises.\(index)\"", silModule.unit?.promises[name] ?? "")
     }
 
     /// A patch's own functions, by name, exported for the program to put in
@@ -246,22 +244,25 @@ extension LlvmEmitter {
         }
 
         declared.sort()
-        let export = windows ? "dllexport " : ""
-        let text = TextBuilder()
-        for i in 0..<declared.count {
-            text.append("@\"sable.hot.export.\(i)\" = private unnamed_addr constant [\(declared[i].utf8Count + "sable.".count + 1) x i8] c\"sable.\(declared[i])\\00\"\n")
-            text.append(promises(declared[i], i, silModule))
+        let linkage = windows ? LlvmLinkage.Exported : .External
+        let llvm = LlvmModule()
+        for (i, name) in declared.enumerated() {
+            LlvmEmitter.hotText(llvm, "\"sable.hot.export.\(i)\"", LlvmEmitter.symbolPrefix + name)
+            promises(llvm, name, i, silModule)
         }
 
-        var rows: String[>..] = []
-        for i in 0..<declared.count {
-            rows.append("{ ptr, ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(declared[i])), ptr @\"sable.hot.promises.\(i)\" }")
+        let functions = llvm.constant("sable_hot_functions", .array(declared.count, .structure([.pointer, .pointer, .pointer])), linkage: linkage)
+        functions.open()
+        for (i, name) in declared.enumerated() {
+            functions.open()
+            functions.address("\"sable.hot.export.\(i)\"")
+            functions.function(name)
+            functions.address("\"sable.hot.promises.\(i)\"")
+            functions.close()
         }
 
-        text.append("@sable_hot_functions = \(export)constant [\(declared.count) x { ptr, ptr, ptr }] [")
-        text.append(rows.joined(separator: ", "))
-        text.append("]\n")
-        text.append("@sable_hot_function_count = \(export)constant i64 \(declared.count)\n")
-        return text.build()
+        functions.close()
+        llvm.constant("sable_hot_function_count", .i64, linkage: linkage).integer(declared.count)
+        return llvm.variables.build()
     }
 }

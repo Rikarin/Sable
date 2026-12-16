@@ -55,6 +55,151 @@ extension LlvmModule {
     }
 }
 
+// What hot reload and plugins, which go over a unit's text once it is
+// written, add to it (LlvmEmitterHot.sb, LlvmEmitterPlugins.sb).
+extension LlvmModule {
+    /// A module whose variables are printed at the end of the text, each as
+    /// it is made.
+    static fn printing(at text: TextBuilder) -> LlvmModule {
+        let llvm = LlvmModule()
+        llvm.initializer.output = text
+        return llvm
+    }
+
+    /// Prints that the linker keeps one of those of the name, which LLVM
+    /// knows of what is 'inComdat'.
+    fn printComdat(_ name: String) {
+        initializer.output.append("$")
+        initializer.output.append(name)
+        initializer.output.append(" = comdat any\n")
+    }
+}
+
+/// What a function takes and gives, read from the text of its declaration
+/// or its definition: what the builder was told, once it is asked instead.
+struct LlvmSignature {
+    let result: LlvmType
+
+    /// Each with its name, where the text gives none 'a' and its number.
+    let parameters: (type: LlvmType, name: String)[>..]
+    let attributes: LlvmAttributes
+
+    /// 'result': what comes before the function's name, after 'declare' or
+    /// 'define': how it is linked is not read.
+    init(_ result: String, _ parameters: String) {
+        let words = LlvmSignature.pieces(result, at: ' ')
+        var at = 0
+        while at < words.count && LlvmEmitter.linkageWords.contains(words[at]) {
+            at += 1
+        }
+
+        let promised = LlvmSignature.attributes(words, &at)
+        if at != words.count - 1 {
+            fatalError("a function's result is not read: \(result)")
+        }
+
+        // The text has one space between two words of it: a struct of nothing
+        // is '{ }'.
+        self.result = LlvmSignature.type(words[at].split(separator: ' ').filter { !$0.isEmpty }.joined(separator: " "))
+        var types: (type: LlvmType, name: String)[>..] = []
+        var attributes: LlvmAttribute[>..][>..] = []
+        for (i, parameter) in LlvmSignature.pieces(parameters, at: ',').enumerated() {
+            let said = LlvmSignature.pieces(parameter, at: ' ')
+            var next = 1
+            attributes.append(LlvmSignature.attributes(said, &next))
+            let named = next == said.count - 1 && said[next].hasPrefix("%")
+            if !named && next != said.count {
+                fatalError("a function's parameter is not read: \(parameter)")
+            }
+
+            types.append((type: LlvmSignature.type(said[0]), name: named ? String(said[next].dropFirst(1)) : "a\(i)"))
+        }
+
+        self.parameters = types
+        self.attributes = LlvmAttributes(result: promised, parameters: attributes)
+    }
+
+    static fn type(_ text: String) -> LlvmType => match text {
+        case "void" => .void
+        case "ptr"  => .pointer
+        default     => .written(text)
+    }
+
+    /// The attributes from a word on, up to what is none.
+    static fn attributes(_ words: String[>..], _ at: inout Int) -> LlvmAttribute[>..] {
+        var found: LlvmAttribute[>..] = []
+        while at < words.count {
+            let word = words[at]
+            if word == "align" {
+                found.append(.Aligned(try! Int.parse(words[at + 1])))
+                at += 2
+                continue
+            }
+
+            guard let attribute = LlvmSignature.attribute(word) else {
+                break
+            }
+
+            found.append(attribute)
+            at += 1
+        }
+
+        return found
+    }
+
+    static fn attribute(_ word: String) -> LlvmAttribute? {
+        for known in [LlvmAttribute.ZeroExtended, .SignExtended, .NoAlias, .NonNull, .NoUndefined, .ReadOnly, .NoCapture, .Returned] {
+            if word == LlvmText.of(known) {
+                return known
+            }
+        }
+
+        if word.hasPrefix("sret(") {
+            return .ResultPlace(.written(word.slice(from: "sret(".count, to: word.count - 1)))
+        }
+
+        if word.hasPrefix("byval(") {
+            return .ByValue(.written(word.slice(from: "byval(".count, to: word.count - 1)))
+        }
+
+        if word.hasPrefix("dereferenceable(") {
+            return .Dereferenceable(try! Int.parse(word.slice(from: "dereferenceable(".count, to: word.count - 1)))
+        }
+
+        return none
+    }
+
+    /// The text split at a scalar that is in no brackets and no quotes, with
+    /// no spaces around a piece and none of nothing.
+    static fn pieces(_ text: String, at separator: Char) -> String[>..] {
+        var pieces: String[>..] = []
+        let piece = TextBuilder()
+        var depth = 0
+        var quoted = false
+        for c in text {
+            if c == '"' {
+                quoted = !quoted
+            } else if !quoted {
+                if c == '{' || c == '[' || c == '(' || c == '<' {
+                    depth += 1
+                } else if c == '}' || c == ']' || c == ')' || c == '>' {
+                    depth -= 1
+                }
+            }
+
+            if c == separator && depth == 0 && !quoted {
+                pieces.append(piece.build().trimmed())
+                piece.clear()
+            } else {
+                piece.append(c)
+            }
+        }
+
+        pieces.append(piece.build().trimmed())
+        return pieces.filter { !$0.isEmpty }
+    }
+}
+
 extension LlvmModule {
     /// Prints a complete function after what is printed of the module already
     /// (LlvmEmitterCAbi.sb's, each after its C function's declaration): in
@@ -362,8 +507,6 @@ extension LlvmEmitter {
     static fn type(_ type: SilType) -> String => LlvmEmitter.llvmType(type).spelling
 
     static fn partType(_ type: SilType) -> String => LlvmEmitter.llvmPartType(type).spelling
-
-    static fn parameterType(_ type: SilType) -> String => LlvmEmitter.llvmParameterType(type).spelling
 
     static fn returnType(_ type: FunctionType) -> String => LlvmEmitter.llvmReturnType(type).spelling
 

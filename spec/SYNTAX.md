@@ -2034,6 +2034,10 @@ optional is wanted without `.Some`. (Swift, whose cases are lowercase, picks
 Optional's `.none` there and warns.) `.some` and `.none` are no members of an
 optional: S2002 says to write `.Some` and `.None`.
 
+What is tested or cast is evaluated once, also where its type alone says what
+the answer is: `f() is Int` of an `f` that gives an `Int` calls it, and is
+true (S3240 warns).
+
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 

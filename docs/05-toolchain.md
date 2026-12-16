@@ -3623,6 +3623,8 @@ of the file's own work, emitted in a second and some twenty times by each
 compiler in turn, says more: 1,500 functions of arrays, slices and numbers
 took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before (medians of 22;
 the best of each, 1.17 s and 1.14 s), and 26.4 million objects against 28.3.
+`LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
+of a program of C functions, whose emitting took as long.
 
 Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
 kept already, and asking for one makes no text. Of the objects left, 55% are
@@ -3645,6 +3647,8 @@ bridge lean: the move first came out slower than stage 2, by
 - a name that the bridge puts the `@` before, at each instruction that can trap
   (`trapMessage`, 5 million strings): what is asked so often calls the typed
   helper in the file that is not moved yet, too.
+- a builder for each of many small functions: one builds them one after
+  another (`define` after `complete`), as `LlvmEmitter.cFunctions` does.
 
 There is one class and no protocol: stage 6 has two implementations to look
 at and can choose; now a protocol would be a call through a table, for one.
@@ -3668,7 +3672,12 @@ at and can choose; now a protocol would be a call through a table, for one.
    ```
 
    `--only targets --wide Sable.Crypto` and the like is enough while working;
-   before committing, all of it. It names the first line that differs.
+   before committing, all of it. It names the first line that differs. Its
+   part `c` (four minutes) is for C's conventions, where a mistake on a target
+   not at hand stays hidden: a program it makes, of some sixty structs and the
+   scalars, each alone, after others, past the registers, before `...` and as
+   the result, of functions called by name and by address, exported and given
+   to C, as a program and, but on WebAssembly, as a library, for twelve targets.
 4. Drop from the bridge what has no caller left, the text forms of helpers
    first: calling one from a moved file is the sign that it was missed.
 
@@ -3693,6 +3702,8 @@ variable or a function gives its **name**, without the `@`, and is called
 on text stay as they are. A moved file writes
 `builder.named(emitter.trapMessageName(message))`, not
 `pointer(emitter.trapMessage(message))`, which compiles too.
+`LlvmModule.print` puts `LlvmEmitterCAbi.sb`'s functions among the
+declarations, where the text has always had them.
 Besides it `LlvmEmitter` still writes `LlvmModule`'s lists into the module
 and `FunctionEmitter.intrinsic` adds to one. **Stage 5
 removes it**, and the compiler then says of each use that it is gone.
@@ -3741,6 +3752,10 @@ What surprised:
   both kept.
 - **Where a variable is printed.** A profile's tables stood among the
   functions: `LlvmModule.printing(into:)`, the bridge's, puts them there.
+- **A function of one block whose slots are among its code** (a C function's
+  thunk): `slot` goes where the function starts, before all the rest, so the
+  whole of it is built in `atEntry`, where a slot comes in its turn
+  (`LlvmEmitter.inEntry`). Its values have names, all `.Given`.
 - **Spellings LLVM treats alike** but the text does not: a zero is `0`,
   `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
   `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
@@ -3758,8 +3773,7 @@ text there has to be called through `text(_:)` until that file has moved too):
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
 | `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
 | `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
-| `LlvmEmitterCAbi` | 840 | none but names | `byval`, `dllexport`; an export's name on wasm is `.Named` |
-| `LlvmEmitterPlugins`, `Hot` | 990 | each other | `tail` calls, `dllexport` |
+| `LlvmEmitterPlugins`, `Hot` | 990 | each other | `tail` calls |
 
 `FunctionEmitterNumeric` has moved (#1028), and what it is called for is
 typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
@@ -3778,6 +3792,14 @@ It hands `BuiltinsMore`, `Metadata`, `Simd` and `InlineArrays` their builtins
 through the bridge (`builtinMore(_:)`, `simd(_:)`, `fixedBuiltin(_:)`): each
 of those goes as its file takes the builtin alone.
 
+`LlvmEmitterCAbi` has moved (#1036). `byval` is the attribute `.ByValue(type)`
+and `dllexport` the linkage `.Exported`, for `Plugins` and `Hot` too, whose
+functions a Windows DLL exports; `declare(variadic:)` and `callVariadic` are
+C's `...`, and `keep` is `llvm.compiler.used`. What it says of a C function is
+one value, `CFunctionType`, of which its declaration, its calls and its
+definition are made. `cEntry` gives a name as it did. `runtimeType` is
+`runtimeCallType` typed; only `Builtins` and `LlvmEmitter` ask for the text.
+
 `ownership` is the one helper nearly all share, and is moved: `ownership(builder,
 what, type, value)`. The bridge has it over text, with a builder made for each
 call, for `Metadata` (6); `FunctionEmitter.own` over
@@ -3792,7 +3814,7 @@ when that gives a name, the call loses it.
    converted twice if `Numeric` came after it.
 2. After `Numeric` and `Instructions`: `BuiltinsMore`, and `Simd`
    with `InlineArrays`. After `Witnesses`: `Metadata`, and `Vectorised` with
-   `Plugins` and `Hot`. `CAbi` goes with any of them. Six at most.
+   `Plugins` and `Hot`. Five at most.
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
 Two would add the same methods in these places, so each has an owner, and the
@@ -3802,7 +3824,6 @@ other waits for it or takes it from the owner's branch:
 |---|---|---|
 | a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | there: `offsetOf`, `difference` | `Metadata`, as parts of a variable (`LlvmInitializer`) |
 | variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` (done) | `Metadata`, `Plugins`, `Hot`, `Debug` |
-| `dllexport` (`LLVMSetDLLStorageClass`) | `CAbi` | `Plugins`, `Hot` |
 
 Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and `tail` calls
 (`LLVMSetTailCall`) `Vectorised`'s, `Plugins`' and `Hot`'s, which go together.
@@ -3890,7 +3911,7 @@ today.
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (`FunctionEmitter`, `Numeric`, `Instructions`, `Builtins` done) | `BuiltinsMore` (1,640 lines left), an issue a file | size | none | as 2 |
-| 4 (`LlvmEmitterWitnesses` done) | `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Hot`, `Plugins` (5,700 left), three issues | C's calling conventions on targets not at hand | none | as 2 |
+| 4 (`LlvmEmitterWitnesses`, `CAbi` done) | `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `Hot`, `Plugins` (4,830 left), three issues | size | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |

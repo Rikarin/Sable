@@ -229,6 +229,13 @@ A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
 conforms, and `f` keeps its type where they hold, as there is no `any P` for it
 to be read as; an optional is then what it holds, and a union stays the union.
 
+An array's members that only look at its elements (`map`, `reduce`, `forEach`,
+`contains(where:)`, `count(where:)`, `firstIndex(where:)`, ...) and a `for` over
+it lend each where it is, so an array of `@noncopy` values has them. One that
+gives out an element the array keeps, or moves them about by copying (`first`,
+`filter`, `sorted`, `swapAt`, `toArray`, ...), is an error where it is used
+(S3058); `removeLast()` takes an element out.
+
 An error may be `@noncopy` where a function says which it throws, `throws(E)`:
 a `catch` that names it has the error itself, which ends with the catch or is
 thrown on, and one whose `where` does not hold gives it back for the next.

@@ -57,16 +57,10 @@ extension SilGen {
         message += ", in '\(SilGen.enclosingFunction(at))' of the standard library (\(tree.path):\(position.line):\(position.column))"
         var span = at.span
         var anchor = at
-        var instance = loweringInstance
-        while let asking = instance, let request = requests[asking] {
-            if let requested = compilation.treeOf(request), !SilGen.isStandardLibrary(requested) {
-                span = request.span
-                anchor = request
-                tree = requested
-                break
-            }
-
-            instance = instanceOrigins[asking]!.requester
+        if let used = usedByProgram() {
+            span = used.at.span
+            anchor = used.at
+            tree = used.tree
         }
 
         // What is only tried, a witness compiled once for one, reports
@@ -80,6 +74,47 @@ extension SilGen {
         if diagnosticBag.items.count > before && files[before] == none {
             files[before] = tree
         }
+    }
+
+    /// Where the program asks for the instance being lowered, of a generic
+    /// function of the standard library, through others of the library's or
+    /// itself, and the function it asks for there: what the library holds
+    /// is not the program's to change. None where no program does.
+    fn usedByProgram() -> (at: SyntaxNode, tree: SourceFile, function: FunctionSymbol)? {
+        var instance = loweringInstance
+        while let asking = instance, let request = requests[asking], let origin = instanceOrigins[asking] {
+            if let requested = compilation.treeOf(request), !SilGen.isStandardLibrary(requested) {
+                return (at: request, tree: requested, function: origin.symbol)
+            }
+
+            instance = origin.requester
+        }
+
+        return none
+    }
+
+    /// Reports, where the program uses it, a function of the standard
+    /// library that copies a value of a type that cannot be copied (#1034),
+    /// once for each use: what it only borrows it takes of any type. False
+    /// where no program's use asked for it.
+    fn refusedByLibrary(_ type: SilType) -> Bool {
+        guard let used = usedByProgram() else {
+            return false
+        }
+
+        let name = SilGen.nameOf(used.function.containingSymbol as? FieldSymbol as Symbol? ?? used.function)
+        let message = "'\(name)' copies a value of type '\(writtenName(MoveChecker.part(type)))', which is @noncopy and cannot be copied"
+        if reportedBefore("\(used.tree.path):\(used.at.span.start):\(used.at.span.length):copied") {
+            return true
+        }
+
+        let before = diagnosticBag.items.count
+        addAnchored(.error(.ERR_CopyOfNoncopyable, used.at.span, message), used.at)
+        if diagnosticBag.items.count > before && files[before] == none {
+            files[before] = used.tree
+        }
+
+        return true
     }
 
     /// Whether the same S7000 was reported at the same place already, by
@@ -106,13 +141,15 @@ extension SilGen {
 
     /// A file of the standard library: the one the compiler carries, or
     /// the program's own standing in for it.
-    static fn isStandardLibrary(_ tree: SourceFile) -> Bool {
-        let path = tree.path.replacing("\\", with: "/")
+    static fn isStandardLibrary(_ tree: SourceFile) -> Bool => SilGen.isStandardLibrary(tree.path)
+
+    static fn isStandardLibrary(_ written: String) -> Bool {
+        let path = written.replacing("\\", with: "/")
         return path.hasPrefix("lib/Sable.") || path.contains("/lib/Sable.")
     }
 
     /// A function's name, or of one with none, a closure, where it is.
-    static fn nameOf(_ function: FunctionSymbol) -> String {
+    static fn nameOf(_ function: Symbol) -> String {
         var at: Symbol? = function
         while let symbol = at {
             if !symbol.name.isEmpty {

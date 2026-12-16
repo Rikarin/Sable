@@ -922,7 +922,9 @@ made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
 conforms is one. What a record cannot ask — something of an associated type
 (`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
 a generic protocol, a class — an instance made at run time does not conform
-by; one whose type arguments are known as it is compiled does. So it is for
+by; one whose type arguments are known as it is compiled does, a `Box<any
+R>` among them, which meets `where T: R` as an `any R` is taken for an `R`.
+So it is for
 what a generic protocol's extension gives (`extension P: Q where T: R`, of a
 `struct G<X>: P<X>`): its members are copied for each type, so it has no
 template.
@@ -1012,7 +1014,7 @@ type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds, and of one that is a structural union (`Int | String`),
 as the value it holds, its metadata and tables then asked of the box
 (docs/03 §3.1); `x as? any P`, `x as? Dog` and `x is P` ask the box or the
-dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a union or a
+dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a class, a union or a
 tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`

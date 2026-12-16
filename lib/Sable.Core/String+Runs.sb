@@ -179,23 +179,27 @@ fn sameMiddle(_ a: Int, _ b: Int, _ size: Int) -> Bool {
 @inline(never)
 fn sameInside(_ a: Int, _ b: Int, _ size: Int) -> Bool => sameMiddle(a, b, size)
 
-/// Where the character first is in the text from the offset on, its offset,
+/// Where the character first is in the text's range, its offset in the text,
 /// or -1: its UTF-8 encoding searched for. Out of line, so that what searches
 /// for one stays small enough to inline itself: PathLike's 'given', whose
 /// String is then the caller's own, not retained.
 @inline(never)
-fn firstScalar(_ text: String, _ from: Int, _ character: Char) -> Int {
+fn firstScalar(_ text: String, _ from: Int, _ to: Int, _ character: Char) -> Int {
     let code = character.codePoint
-    return code < 0x80 ? firstByte(text, from, text.utf8Count, .truncating(code)) : firstWide(text, from, code)
+    return code < 0x80 ? firstByte(text, from, to, .truncating(code)) : firstWide(text, from, to, code)
 }
 
 /// The same of a character of two to four bytes.
 @inline(never)
-fn firstWide(_ text: String, _ from: Int, _ code: Int) -> Int {
+fn firstWide(_ text: String, _ from: Int, _ to: Int, _ code: Int) -> Int {
     let size = code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
-    let count = text.utf8Count &- from &- size &+ 1
+    let count = to &- from &- size &+ 1
     if count <= 0 {
         return -1
+    }
+
+    if from < 0 || to > text.utf8Count {
+        stringIndexOutOfRange()
     }
 
     unsafe {
@@ -209,6 +213,62 @@ fn firstWide(_ text: String, _ from: Int, _ code: Int) -> Int {
         RawMemory.sliceEnd(bytes)
         return at
     }
+}
+
+/// Where the character last is in the text's range, its offset in the text,
+/// or -1: eight candidate starts a step from the end, as Runtime.findLastUtf8
+/// tries a part's, with no part made of the character.
+@inline(never)
+fn lastScalar(_ text: String, _ from: Int, _ to: Int, _ character: Char) -> Int {
+    if from < 0 || to > text.utf8Count {
+        stringIndexOutOfRange()
+    }
+
+    let code = character.codePoint
+    let size = character.utf8Length
+    let encoded = size == 1 ? .truncating(code) : utf8Encoding(code)
+    let ones: U64 = 0x0101_0101_0101_0101
+    let wanted = U64(encoded & 0xFF) &* ones
+    var at = to &- size
+    while at &- 7 >= from {
+        // A lane marked is the character's first byte, or stands above one
+        // that is (the borrow).
+        let word = text.utf8Word(at &- 7) ^ wanted
+        var marked = (word &- ones) & ~word & (ones << 7)
+        while marked != 0 {
+            let lane = 63 &- marked.leadingZeroCount
+            let start = at &- 7 &+ (lane >> 3)
+            if hasScalar(text, start, encoded, size) {
+                return start
+            }
+
+            marked = marked ^ (U64(1) << U64(lane))
+        }
+
+        at &-= 8
+    }
+
+    while at >= from {
+        if hasScalar(text, at, encoded, size) {
+            return at
+        }
+
+        at &-= 1
+    }
+
+    return -1
+}
+
+/// Whether the 'size' bytes at the offset are those of the encoding.
+@inline(always)
+fn hasScalar(_ text: String, _ at: Int, _ encoded: U32, _ size: Int) -> Bool {
+    for i in 0..<size {
+        if text.utf8Byte(at &+ i) != .truncating(encoded >> U32(8 &* i)) {
+            return false
+        }
+    }
+
+    return true
 }
 
 /// The two to four bytes of a code point of U+80 or more, the first the
@@ -361,7 +421,7 @@ fn pieces(_ text: String, between separator: Char) -> String[>..] {
     var parts: String[>..] = []
     var start = 0
     while true {
-        let stop = firstWide(text, start, separator.codePoint)
+        let stop = firstWide(text, start, text.utf8Count, separator.codePoint)
         if stop < 0 {
             parts.append(text.utf8Slice(start, text.utf8Count))
             return parts

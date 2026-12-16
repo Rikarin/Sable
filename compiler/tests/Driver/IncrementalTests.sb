@@ -282,6 +282,57 @@ fn aLineMovesThePlacesOfWhatFollowsNotTheShape() {
     expect(InterfaceFingerprint.of(renamed, InterfaceFingerprint.concreteTypeNames([renamed])).shape != face.shape)
 }
 
+/// The names of the extensions of a source that reach a unit which depends on
+/// none of them (#995).
+fn reaching(_ source: String) -> String[>..] {
+    let tree = parsedFile("f.sb", source)
+    let types = InterfaceFingerprint.typeNames([tree])
+    let face = InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteOf(types))
+    return ConformingExtensions.shapes(face.extending, types).map({ $0.split("=")[0] })
+}
+
+let extendable = "protocol P { }\nalias A = S\nstruct S { }\nstruct G<T> { }\nclass C { }\nclass D: C { }\nenum E { case a }\n"
+let members = "extension S { fn s() { } }\nextension G { fn g() { } }\nextension C { fn c() { } }\nextension E { fn e() { } }\n"
+
+@test(arguments: [
+    // Members alone: none, whatever they extend.
+    (members + "extension P { fn p() { } }\nextension A { fn a() { } }\nextension<T> T[] { fn x() { } }\n", ""),
+    // A conformance, and what may declare what meets it.
+    (members + "extension E: P { }\n", "E E"),
+    (members + "extension G: P { }\n", "G G"),
+    (members + "extension E: P { }\nextension P { fn p() { } }\n", "E E P"),
+    // A class may inherit it from any other.
+    (members + "extension D: P { }\n", "C D"),
+    // An attribute may conform it, and a type nested in an extension.
+    (members + "@derive(Equatable)\nextension E { }\n", "E E"),
+    // One that may be any type's: every extension.
+    (members + "extension A: P { }\n", "S G C E A"),
+    (members + "extension<T> T[]: P { }\n", "S G C E "),
+])
+fn aConformanceReachesEveryUnitAMemberDoesNot(_ source: String, _ names: String) {
+    expect(reaching(extendable + source).joined(separator: " ") == names)
+}
+
+/// What an extension's member mentions is found by its name, though it has no
+/// code another unit lowers; and its interface's file has both lists.
+@test
+fn aMemberOfAnExtensionMentionsItsTypes() throws {
+    let tree = parsedFile("f.sb", "struct Hidden { }\nstruct Dot { }\nextension Dot {\n    fn hid() -> Hidden {\n        return Hidden()\n    }\n}\n")
+    let face = InterfaceFingerprint.of(tree, InterfaceFingerprint.concreteTypeNames([tree]))
+    expect(face.placedExtensions.isEmpty)
+    let hid = require(face.unplacedExtensions.first(where: { $0.name == "hid" }))
+    expect(hid.mentions.contains("Hidden"))
+    expect(face.extending.count == 1 && face.extending[0].name == "Dot" && !face.extending[0].conforms)
+    let bytes = InterfaceFile("lib ext-0.1.0", [], [(file: "f.sb", face: face)]).write()
+    try withTemporaryDirectory({ root in
+        let path = Path.join(root, "ext.sbi")
+        try File.writeBytes(path, bytes)
+        let read = require(InterfaceFile.read(path, "lib ext-0.1.0", ["f.sb"])).files[0].face
+        expect(read.extending.count == 1 && read.extending[0].name == "Dot" && read.extending[0].shape == face.extending[0].shape)
+        expect(read.unplacedExtensions.count == 1 && read.unplacedExtensions[0].mentions == hid.mentions)
+    })
+}
+
 // ---- Compile and link flags --------------------------------------------------
 
 /// A separate build's link takes what the whole program's build does on

@@ -731,7 +731,8 @@ copy edits/shapes-corners-largest-kind.sb shapes/src/lib.sb
 sable build --timings | grep Built app|whole
 $ target/dev/app
 copy edits/shapes.sb shapes/src/lib.sb
-// An extension reaches every unit; its body is its own unit's.
+// An extension reaches the units that depend on its own; its body is its own
+// unit's.
 copy edits/geometry-extension.sb geometry/src/lib.sb
 copy edits/main-extension.sb src/main.sb
 sable build --timings | grep Built app|whole
@@ -4885,6 +4886,304 @@ public fn given() -> Int => 3
 module C
 extension Int { public fn tag() -> Int => 3 }
 public fn given() -> String => "three"
+//=== a-change-to-an-extension-compiles-the-units-that-see-it
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1800
+// #995. 'ext' extends 'Int' and 'base's 'Dot'; 'user' imports it, and 'far'
+// imports 'user' alone, whose generic function it makes an instance of;
+// 'other' and 'base' know nothing of it. 'fresh.py' builds the same program
+// from an empty cache, and compares every object with the one kept.
+sable build --timings | grep lowered:
+$ target/dev/app
+// A member added, an overload of the type's and of the library's among them:
+// the units that depend on 'ext', and neither the library, 'base' nor 'other'.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot {\n    public fn size(_ n: Int) -> Int => n\n\n    public fn half() -> Int {\n        return x / 2\n    }\n}\n\nextension String {\n    public fn split(_ n: Int) -> Int => n\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+// Its body, where the program declares the type: its own unit alone.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot {\n    public fn size(_ n: Int) -> Int => n\n\n    public fn half() -> Int {\n        return x / 3\n    }\n}\n\nextension String {\n    public fn split(_ n: Int) -> Int => n\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+// An internal one.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot {\n    fn inner() -> Int {\n        return x\n    }\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+// A signature changed, which 'far' calls through the generic of 'user'.
+copy edits/wide.sb ext/src/lib.sb
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+// A conformance: every unit that makes a 'Dot' writes it, so that
+// the cast of what 'other' made finds it.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot: Named {\n    public fn title() -> String => \"dot\"\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+// And when what meets it changes its name for an overload beside it.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot: Named {\n    public fn title() -> String => \"dot\"\n}\n\nextension Dot {\n    public fn title(_ n: Int) -> String => \"\\(n)\"\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+// Removed, its member kept.
+write ext/src/more.sb "module Ext\n\nimport Base\n\nextension Dot {\n    public fn title() -> String => \"dot\"\n}\n"
+sable build --timings | grep lowered:
+$ target/dev/app
+$ {python} -I fresh.py {sable}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("base", "base"), .path("ext", "ext"), .path("user", "user"), .path("far", "far"), .path("other", "other")],
+}
+//--- src/main.sb
+module App
+
+import Far
+import Other
+import User
+
+fn main() { print("\(user()) \(far()) \(nameOf(other()))") }
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "base",
+    version: "0.1.0",
+}
+//--- base/src/lib.sb
+module Base
+
+public protocol Shown { fn size() -> Int }
+
+public struct Dot: Shown {
+    public let x: Int
+
+    public init(x: Int) { self.x = x }
+
+    public fn size() -> Int => x
+}
+//--- ext/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "ext",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base")],
+}
+//--- ext/src/lib.sb
+module Ext
+
+import Base
+
+public protocol Named { fn title() -> String }
+
+extension Dot {
+    public fn wide() -> Int {
+        return x * 2
+    }
+}
+
+extension Int {
+    public fn twice() -> Int {
+        return self * 2
+    }
+}
+//--- edits/wide.sb
+module Ext
+
+import Base
+
+public protocol Named { fn title() -> String }
+
+extension Dot {
+    public fn wide(_ by: Int = 5) -> Int {
+        return x * by
+    }
+}
+
+extension Int {
+    public fn twice() -> Int {
+        return self * 2
+    }
+}
+//--- user/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "user",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base"), .path("ext", "../ext")],
+}
+//--- user/src/lib.sb
+module User
+
+import Base
+import Ext
+
+public fn user() -> Int => 2.twice() + Dot(x: 3).wide()
+
+public fn nameOf(_ shown: any Shown) -> String => (shown as? any Named)?.title() ?? "no name, \(shown.size())"
+
+public fn wideOf<T>(_ value: T, _ x: Int) -> Int => Dot(x: x).wide()
+//--- far/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "far",
+    version: "0.1.0",
+    dependencies: [.path("user", "../user")],
+}
+//--- far/src/lib.sb
+module Far
+
+import User
+
+public fn far() -> Int => wideOf("a", 10)
+//--- other/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "other",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base")],
+}
+//--- other/src/lib.sb
+module Other
+
+import Base
+
+public fn other() -> any Shown => Dot(x: 3)
+//--- fresh.py
+import os, subprocess, sys
+
+def objects():
+    found = {}
+    for top in ("target", "home"):
+        for parent, _, names in os.walk(top):
+            for name in names:
+                if name.endswith((".o", ".obj")):
+                    with open(os.path.join(parent, name), "rb") as f:
+                        found[os.path.join(parent, name)] = f.read()
+    return found
+
+kept = objects()
+for top in ("target", "home"):
+    os.rename(top, top + "-kept")
+built = subprocess.run([sys.argv[1], "build"], capture_output=True)
+fresh = objects()
+wrong = [name for name in fresh if fresh[name] != kept.get(name)]
+print("failed" if built.returncode != 0 or not fresh else "different: " + ", ".join(wrong) if wrong else "the same objects")
+for top in ("target", "home"):
+    os.rename(top, top + "-fresh-" + str(len(os.listdir("."))))
+    os.rename(top + "-kept", top)
+//=== a-type-only-an-extension-s-member-mentions-is-a-dependency
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// 'user' reads a field of the 'Hidden' that 'ext's 'dot.hid()' returns, and
+// never writes its name: a field added before it moves it (#995).
+sable build --timings | grep lowered:
+$ target/dev/app
+copy edits/hidden.sb hid/src/lib.sb
+sable build --timings | grep lowered:
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("base", "base"), .path("hid", "hid"), .path("ext", "ext"), .path("user", "user")],
+}
+//--- src/main.sb
+module App
+
+import User
+
+fn main() { print("\(user())") }
+//--- base/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "base",
+    version: "0.1.0",
+}
+//--- base/src/lib.sb
+module Base
+
+public struct Dot {
+    public init() { }
+}
+//--- hid/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "hid",
+    version: "0.1.0",
+}
+//--- hid/src/lib.sb
+module Hid
+
+public struct Hidden {
+    public let total: Int
+
+    public init() {
+        total = 7
+    }
+}
+//--- edits/hidden.sb
+module Hid
+
+public struct Hidden {
+    public let other: Int
+    public let more: String
+    public let total: Int
+
+    public init() {
+        other = 1
+        more = "x"
+        total = 7
+    }
+}
+//--- ext/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "ext",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base"), .path("hid", "../hid")],
+}
+//--- ext/src/lib.sb
+module Ext
+
+import Base
+import Hid
+
+extension Dot {
+    public fn hid() -> Hidden {
+        return Hidden()
+    }
+}
+//--- user/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "user",
+    version: "0.1.0",
+    dependencies: [.path("base", "../base"), .path("ext", "../ext")],
+}
+//--- user/src/lib.sb
+module User
+
+import Base
+import Ext
+
+public fn user() -> Int => Dot().hid().total
 //=== an-override-in-an-extension-is-called-from-every-unit
 //@ steps
 //@ env: SABLE_HOME={case}/home

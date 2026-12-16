@@ -1993,10 +1993,10 @@ module is keyed by the other's shape, and, as a unit of another module
 already was, by the prints of what it reaches: of its dependencies, and of
 their types' members; of every unit's extensions' members, which any unit
 may see, once it reaches the type they extend (when the program declares
-it). Every unit is keyed by the extensions' shape, and so are the
+it). Every unit was keyed by the extensions' shape too, and so were the
 standard library's and a dependency's archives, which lower none of the
-program's code. The unit holding the entry point still takes every place. That holds
-because code is lowered from another unit's file only where the unit reaches
+program's code; since #995 only by those below ("Dependents only"). The unit
+holding the entry point still takes every place. That holds because code is lowered from another unit's file only where the unit reaches
 it by a name it writes, or one mentioned by what it names — the premise the
 keys by name of other modules (below, "Dependencies by name") rest on
 already; what a module shares beyond names (a subclass of a class that is
@@ -2104,8 +2104,8 @@ instance, a thunk), and what the program does not reach dropped. The libraries' 
 lowered; their declarations are still declared from their source, which
 ships with the compiler and holds the generic bodies the program
 instantiates. An interface built from other files than the program's, for
-other settings, or before another unit's extension of its types (which
-changes how its methods are named) is refused, and a build answers by
+other settings, or before another unit's extension conformed its types (which
+their metadata lists) is refused, and a build answers by
 building it again. What the program says and builds is what compiling it
 whole does: `InterfaceCompileTests` compares the errors, the warnings, the
 SIL and the interpreter's output. The interface keeps each function's own
@@ -2289,11 +2289,43 @@ reads no fact of the units that depend on it: separately compiled, an
 subclasses the unit sees (any module may add one), while a class that is
 not open can be subclassed only in its own module, which the unit's key
 covers; and a unit makes storage only for the globals it names (the entry
-unit, for all). The one exception is extensions: an extension adds to a
-type that units which do not depend on it can see — a conformance, or an
-overload that changes how the type's methods are named — so every unit,
-the standard library's too, is keyed by every unit's extensions'
-fingerprint. A body inside an extension is its unit's own, as any other.
+unit, for all). A body inside an extension is its unit's own, as any other.
+
+Extensions are part of their unit's interface: a file sees the members an
+extension adds only where it imports their module (docs/03 §3.2), and a
+function's symbol has the module that gives it in its name
+(`Geometry.Dot.wide$in$Drawing`), so neither an overload nor a member of the
+same name changes what a unit that does not depend on them compiles to. A
+unit's key has the shape of every extension of the units it depends on, and,
+for each member the unit names, what its signature mentions: `dot.hid()`
+lays out the `Hidden` it returns, though the unit never writes that name
+(before #995 such a unit was kept when `Hidden` changed, and read its fields
+where they had been). One kind of extension still reaches every unit, the
+standard library's included: a conformance. The metadata of a type lists the
+protocols it conforms to with the functions that meet them, which is how
+`value as? any P` finds them, and each unit that makes a value of the type
+writes that metadata, the linker keeping one. So a unit that puts an `Int` in
+an existential writes `Int`'s, with the conformance a module it never heard
+of declares. Every unit is therefore keyed by the shape of the extensions
+that conform a type, and of those that may declare what meets a conformance,
+since an overload beside it changes its name: those of the same type, of a
+class when a class is conformed (it may inherit the member), and of what is
+not known to be a type, such as a protocol, whose extensions give its
+defaults (`ConformingExtensions`). A program that conforms nothing by an
+extension has none, and links the standard library's archive every such
+program shares, whatever members it adds to the library's types. The body of
+a member of an extension of `Int`, or of any type the program does not
+declare, counts as interface, as it may be generic: the units that depend on
+it are compiled again when it changes.
+
+A package of five small units is built again after such an edit in 1.2 s
+where it took 10, most of it the standard library. compiler/ itself (a dev
+build, 15 units, `-j 2`) goes from 291 s to 114: only the standard library is
+spared, as the cuts of one package share modules and so depend on each other.
+The case `a-change-to-an-extension-compiles-the-units-that-see-it`
+of `incremental-tests.sb` holds which units each edit compiles, and that every
+object is, byte for byte, the one an empty cache gives.
+
 Clang runs on units in parallel; lowering is still one unit at a time,
 but within a unit the SIL passes that change one function at a time
 (`SilFunctionPass`: the ARC passes, `simplify`, the loop passes; #920) run
@@ -2773,9 +2805,9 @@ The key is a SHA-256 over:
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
   dependencies (the standard library depends on nothing kept);
-- and the fingerprint of the program's extensions, which can change how
-  the library's methods are named — none, in most programs, so they all
-  link one archive.
+- and the fingerprint of the conformances the program's extensions declare,
+  which the library's types' metadata lists — none, in most programs, so
+  they all link one archive.
 
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole
@@ -2943,7 +2975,8 @@ A declaration added, removed or changed in *d* changes *u*'s key exactly
 when its name is among those, so an addition that could change *u*'s
 overload resolution or name lookup (it has a name *u* writes) compiles *u*
 again, and one *u* cannot see does not. What is not by name stays as it
-was: every unit is keyed by every extension's fingerprint, and the
+was: a unit is keyed by every extension of the units it depends on and by
+every conformance an extension declares (above, "Dependents only"), and the
 units' ABI records are compared before the link, which compiles the program
 whole if two units laid a type out differently.
 
@@ -3073,10 +3106,10 @@ against the code that exists, so that it can be built one query at a time.
 | `unit_facts(unit)` | modules, imports, dotted names | `parse` heads, `file_interface.References` | `UnitFacts` |
 | `unit_graph(program)` | each unit's dependencies | `unit_facts` of every unit | `UnitGraph.Dependencies` |
 | `unit_interface(unit)` | hash of its files' fingerprints | `file_interface` | `unitInterfaces` |
-| `extensions(program)` | hash of every extension fingerprint | `file_interface` | `extensions` |
+| `conformances(program)` | hash of the extensions that conform a type, and of what may meet them | `file_interface` | `conformances` |
 | `declarations(program)` | bound declarations (a `Compilation`) | the compiled units' `parse`, the others' interface trees | `Compilation.Create` |
 | `check(unit)` | diagnostics | `declarations`, the unit's trees | `Diagnostics` |
-| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `extensions` | `SilGen.LowerUnit` |
+| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `conformances` | `SilGen.LowerUnit` |
 | `object(unit)` | `.o` | `lower` | `NativeObjects.CompileIr` |
 | `link(program)` | executable | every `object`, every ABI record | `NativeObjects.Link` |
 
@@ -3098,7 +3131,7 @@ imports decides which interfaces it reads).
 
 Early cut-off is where the gain is. An edit to an ordinary body makes
 `parse(file)` red, `file_interface(file)` runs again and its fingerprint is
-unchanged, so `unit_interface`, `unit_graph` and `extensions` are green, and
+unchanged, so `unit_interface`, `unit_graph` and `conformances` are green, and
 of `lower` and `object` only the edited unit's are red (its trees are read).
 A new public function changes one `unit_interface`, and `lower` is red for
 exactly the units whose `unit_graph` entry lists that unit — what the keys

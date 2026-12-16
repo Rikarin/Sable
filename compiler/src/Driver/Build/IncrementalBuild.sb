@@ -985,7 +985,8 @@ struct IncrementalBuild {
             }
         }
 
-        let concrete = InterfaceFingerprint.concreteTypeNames(naming)
+        let types = InterfaceFingerprint.typeNames(naming)
+        let concrete = InterfaceFingerprint.concreteOf(types)
         var read = 0
         for i in 0..<own.count {
             let unit = own[i]
@@ -1039,8 +1040,10 @@ struct IncrementalBuild {
 
         // ---- Each unit's key ---------------------------------------------------
         // Its files, and the interfaces of the units it depends on — not the
-        // whole program's (UnitGraph) — and every unit's extensions, which
-        // any unit may see. The standard library depends on no unit of the
+        // whole program's (UnitGraph) — and, of the extensions of units it
+        // does not depend on, the conformances, which the metadata of a type
+        // lists wherever it is written (ConformingExtensions, #995). The
+        // standard library depends on no unit of the
         // program, and every unit on it.
         started = BuildTimings.start(timings)
         var facts: UnitFacts[>..] = []
@@ -1129,30 +1132,34 @@ struct IncrementalBuild {
         // Each unit's interface, and its shape: the same without its
         // tokens' places (#921). The unit that sets up the globals takes
         // the places of every unit and every extension; any other, the
-        // extensions' shape, and the places of what it names.
+        // shape of the extensions of the units it depends on, and the places
+        // of what it names.
         var unitInterfaces: String[>..] = []
         var unitShapes: String[>..] = []
         var allExtensions: String[>..] = []
-        var allExtensionShapes: String[>..] = []
+        var extensionShapes: String[>..] = []
+        var extending: ExtensionPrint[>..] = []
         for i in 0..<own.count {
             var parts: String[>..] = []
             var shaped: String[>..] = []
+            var extended: String[>..] = []
             for j in 0..<own[i].trees.count {
                 parts.append(own[i].trees[j].path + "=" + faces[i][j].fingerprint)
                 shaped.append(own[i].trees[j].path + "=" + faces[i][j].shape)
                 allExtensions.append(faces[i][j].extensions)
-                allExtensionShapes.append(faces[i][j].extensionsShape)
+                extended.append(faces[i][j].extensionsShape)
+                extending.append(contentsOf: faces[i][j].extending)
             }
 
             unitInterfaces.append(IncrementalBuild.hash(parts.joined(separator: "\n")))
             unitShapes.append(IncrementalBuild.hash(shaped.joined(separator: "\n")))
+            extensionShapes.append(IncrementalBuild.hash(extended.joined(separator: "\n")))
         }
 
         let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
-        let extensionShapes = IncrementalBuild.hash(allExtensionShapes.joined(separator: "\n"))
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(extensionShapes)")
-        let ownExtensions = IncrementalBuild.ownExtensions(faces)
-        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, ownExtensions)
+        let conformances = IncrementalBuild.conformances(extending, types)
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)")
+        let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, conformances)
         standard.entry = standardEntry
 
         // A dependency's entry: its source, and the entries it was compiled
@@ -1176,7 +1183,7 @@ struct IncrementalBuild {
                 }
 
                 var options = settings.forLibrary.codeOptions
-                options.append("extensions=\(ownExtensions)")
+                options.append("conformances=\(conformances)")
                 var entries: String[>..] = [standardEntry.hash]
                 for dependency in owner.dependencies {
                     if let index = byName[dependency], let entry = own[index].entry {
@@ -1218,15 +1225,18 @@ struct IncrementalBuild {
         }
 
         // Every member of a type or an extension whose code another unit
-        // lowers, by the names a unit lowering it writes; an extension's
-        // any unit may see.
-        var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, module: String)[>..]> = [:]
+        // lowers, by the names a unit lowering it writes; where extensions
+        // conform a type, any unit may lower an extension's ('apart'), as
+        // what meets the conformance. And an extension's other members, for
+        // what their signatures mention.
+        let conforming = conformances != "none"
+        var placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[>..]> = [:]
         for d in 0..<own.count {
             for j in 0..<faces[d].count {
                 let face = faces[d][j]
-                for (prints, extending) in [(face.placed, false), (face.placedExtensions, true)] {
+                for (prints, extends, apart) in [(face.placed, false, false), (face.placedExtensions, true, conforming), (face.unplacedExtensions, true, false)] {
                     for print in prints {
-                        let entry = (unit: d, print: print, extending: extending, module: j < fileModules[d].count ? fileModules[d][j] : "")
+                        let entry = (unit: d, print: print, extending: extends, apart: apart, module: j < fileModules[d].count ? fileModules[d][j] : "")
                         if var list = placed[print.name] {
                             list.append(entry)
                             placed[print.name] = list
@@ -1255,8 +1265,8 @@ struct IncrementalBuild {
         var used = 0
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
-            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : extensionShapes)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])")
+            let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1744,9 +1754,9 @@ struct IncrementalBuild {
         IncrementalBuild.collectInterfaces(interfaces, interfaceFiles)
 
         // The standard library's entry, with its interface, for a program
-        // that extends nothing: proof that the library checks cleanly, which
+        // that conforms nothing by extension: proof that the library checks cleanly, which
         // a fresh process then need not learn again.
-        if ownExtensions == "none", let kept = standard.library, File.exists(kept.interfacePath) {
+        if conformances == "none", let kept = standard.library, File.exists(kept.interfacePath) {
             LibraryCheck.markChecked(standard.trees, program[0].options, cache.root)
         }
 
@@ -1866,7 +1876,10 @@ struct IncrementalBuild {
     /// takes, of each dependency, its modules and the fingerprints of the
     /// top-level declarations it may use — those named as the unit writes a
     /// name anywhere in its files, those every unit may use, and, closed
-    /// over, those named in the interfaces of what it uses.
+    /// over, those named in the interfaces of what it uses — and the shape
+    /// of its extensions, whole: a member they add may change what a call
+    /// the unit writes means. The extensions of a unit it does not depend
+    /// on are not its to see (#995).
     ///
     /// A unit sharing a module takes the shape of the dependency's
     /// interface — every token but not its place — and, as any other does,
@@ -1881,8 +1894,8 @@ struct IncrementalBuild {
     /// sharing its module (#921).
     static fn dependencyKey(
         _ unit: Int, _ dependencies: Int[>..], _ units: BuildUnit[>..], _ facts: UnitFacts[>..], _ faces: FileInterface[>..][>..],
-        _ interfaces: String[>..], _ shapes: String[>..], _ declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]>,
-        _ placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, module: String)[>..]>, _ visible: Set<String>,
+        _ interfaces: String[>..], _ shapes: String[>..], _ extensions: String[>..], _ declared: Dictionary<String, (unit: Int, print: DeclarationPrint, module: String)[>..]>,
+        _ placed: Dictionary<String, (unit: Int, print: DeclarationPrint, extending: Bool, apart: Bool, module: String)[>..]>, _ visible: Set<String>,
         _ moduleSees: Dictionary<String, Set<String>>, _ used: inout Int
     ) -> String {
         var parts: String[>..] = []
@@ -1914,6 +1927,12 @@ struct IncrementalBuild {
 
         for d in whole {
             parts.append("\(units[d].name):\(shapes[d])")
+        }
+
+        // Every extension of a unit it depends on, named or not: its shape
+        // is in 'shapes' above.
+        for d in byName {
+            parts.append("\(units[d].name):extensions=\(extensions[d])")
         }
 
         // What the unit writes, and what that reaches of the dependencies
@@ -1977,7 +1996,7 @@ struct IncrementalBuild {
             }
 
             if let prints = placed[name] {
-                for (d, print, extending, moduleName) in prints {
+                for (d, print, extending, apart, moduleName) in prints {
                     // A type's members, of a unit it depends on: what it
                     // cannot see, it does not lower. A member under its own
                     // name is reached through a value of its type, whatever
@@ -1986,7 +2005,7 @@ struct IncrementalBuild {
                     // field's initial value) is named as the type is. An
                     // extension's members are any unit's that reaches the
                     // type it extends.
-                    if d == unit || !extending && selected[d] == none {
+                    if d == unit || !apart && selected[d] == none {
                         continue
                     }
 
@@ -2410,31 +2429,22 @@ struct IncrementalBuild {
         return lowered
     }
 
-    /// The fingerprint of the program's own units' extensions — those that
-    /// have any — which may change how the standard library's code is
-    /// named; "none" for a program that has none, so that every such
-    /// program links the same archive. Their shape, without places: a
-    /// library's unit lowers none of their code, so where it is in its
-    /// file is nothing to it (#921).
-    static fn ownExtensions(_ faces: FileInterface[>..][>..]) -> String {
-        let nothing = IncrementalBuild.hash("")
-        var extensions: String[>..] = []
-        for unit in faces {
-            for face in unit {
-                if face.extensionsShape != nothing {
-                    extensions.append(face.extensionsShape)
-                }
-            }
-        }
-
-        return extensions.isEmpty ? "none" : IncrementalBuild.hash(extensions.joined(separator: "\n"))
+    /// The fingerprint of what of the program's extensions reaches a unit
+    /// that depends on none of them (ConformingExtensions); "none" for a
+    /// program that conforms nothing by extension, so that every such program
+    /// links the same archive of the standard library. Their shape, without
+    /// places: where it is in its file is nothing to such a unit (#921).
+    static fn conformances(_ extending: ExtensionPrint[>..], _ types: DeclaredTypes) -> String {
+        let shapes = ConformingExtensions.shapes(extending, types)
+        return shapes.isEmpty ? "none" : IncrementalBuild.hash(shapes.joined(separator: "\n"))
     }
 
     /// The build cache's key for the standard library's unit — Sable.Core
     /// and the modules the program imports, parsed for its target and
     /// profile: the files' names and text, the compiler, the target, the
-    /// settings that change code, and the program's extensions.
-    static fn standardLibraryKey(_ cache: BuildCache, _ settings: BuildSettings, _ trees: SourceFile[>..], _ extensions: String) -> CacheKey {
+    /// settings that change code, and the conformances the program's
+    /// extensions declare.
+    static fn standardLibraryKey(_ cache: BuildCache, _ settings: BuildSettings, _ trees: SourceFile[>..], _ conformances: String) -> CacheKey {
         var named: (name: String, text: String)[>..] = []
         for tree in trees {
             named.append((name: tree.path, text: tree.text))
@@ -2456,14 +2466,14 @@ struct IncrementalBuild {
         modules.sort(by: { EmbeddedFiles.ordinalLess($0, $1) })
         var options = settings.codeOptions
         options.append("modules=\(modules.joined(separator: ","))")
-        options.append("extensions=\(extensions)")
+        options.append("conformances=\(conformances)")
         return cache.key("library", "sable-std", CompilerIdentity.version, CacheKey.checksum(lines.joined(separator: "\n")), settings.native.targetOrHost.triple, options)
     }
 
     /// 'sable cache warm': puts the standard library a program importing
     /// 'imports' links — and the runtime — in 'cache' for the settings'
-    /// target and profile, as a program without extensions of its own would
-    /// find it.
+    /// target and profile, as a program that conforms nothing by extension
+    /// would find it.
     static fn warm(_ imports: String[>..], _ settings: BuildSettings, _ cache: BuildCache) -> BuildOutcome {
         let target = settings.native.targetOrHost
         let options = ParseOptions(targetOs: target.os, targetArch: target.arch, symbols: Set([settings.debugAssertions ? "DEBUG" : "RELEASE"]), minimumOs: target.minimumOs)

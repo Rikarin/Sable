@@ -213,6 +213,12 @@ public union LlvmAttribute {
     NonNull
     NoUndefined
     ReadOnly
+
+    /// The function keeps no copy of the address.
+    NoCapture
+
+    /// The function gives this parameter back.
+    Returned
     Aligned(Int)
     Dereferenceable(Int)
 
@@ -404,8 +410,8 @@ public final class LlvmModule {
     }
 
     /// The same of one that may change, whose value is what it starts with.
-    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage) -> LlvmInitializer {
-        initializer.begin(name, type, linkage, "global ", 0, false)
+    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, align: Int = 0, inComdat: Bool = false) -> LlvmInitializer {
+        initializer.begin(name, type, linkage, "global ", align, inComdat)
         return initializer
     }
 }
@@ -1299,10 +1305,13 @@ public final class LlvmBuilder {
     /// Calls a function of the module by the name C has for it, its type the
     /// result's and the arguments' (LLVMGetNamedFunction, LLVMFunctionType,
     /// LLVMBuildCall2). Where the result is 'void' what it gives is no value.
+    /// 'tail': nothing called reads this function's stack, so that what it
+    /// takes may be given back before the call, which the target makes a jump
+    /// where it can (LLVMSetTailCall).
     @discardable
-    public fn call(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[>..], attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+    public fn call(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[>..], tail: Bool = false, attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
         let output = self.output
-        let made = beginCall(output, result, attributes, name)
+        let made = beginCall(output, result, attributes, name, tail: tail)
         output.append("@")
         output.append(function)
         finishCall(output, arguments, attributes, facts)
@@ -1311,9 +1320,9 @@ public final class LlvmBuilder {
 
     /// Calls the function at an address.
     @discardable
-    public fn call(_ function: LlvmValue, _ result: LlvmType, _ arguments: LlvmValue[>..], attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
+    public fn call(_ function: LlvmValue, _ result: LlvmType, _ arguments: LlvmValue[>..], tail: Bool = false, attributes: LlvmAttributes? = none, facts: LlvmFact[>..] = [], as name: LlvmName = .Next) -> LlvmValue {
         let output = self.output
-        let made = beginCall(output, result, attributes, name)
+        let made = beginCall(output, result, attributes, name, tail: tail)
         write(output, function)
         finishCall(output, arguments, attributes, facts)
         return made
@@ -1819,6 +1828,8 @@ struct LlvmText {
         case .NonNull                    => "nonnull"
         case .NoUndefined                => "noundef"
         case .ReadOnly                   => "readonly"
+        case .NoCapture                  => "nocapture"
+        case .Returned                   => "returned"
         case .Aligned(let bytes)         => "align \(bytes)"
         case .Dereferenceable(let bytes) => "dereferenceable(\(bytes))"
         case .ResultPlace(let type)      => "sret(\(type.spelling))"
@@ -2084,12 +2095,12 @@ extension LlvmBuilder {
         output.append(blocks[block.handle].label)
     }
 
-    fn beginCall(_ output: TextBuilder, _ result: LlvmType, _ attributes: LlvmAttributes?, _ name: LlvmName) -> LlvmValue {
+    fn beginCall(_ output: TextBuilder, _ result: LlvmType, _ attributes: LlvmAttributes?, _ name: LlvmName, tail: Bool = false) -> LlvmValue {
         var made = LlvmValue(handle: -1)
         if result.kind == .Void {
-            output.append("  call ")
+            output.append(tail ? "  tail call " : "  call ")
         } else {
-            made = begin(output, result, " = call ", name)
+            made = begin(output, result, tail ? " = tail call " : " = call ", name)
         }
 
         if let given = attributes {

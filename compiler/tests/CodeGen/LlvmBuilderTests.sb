@@ -108,9 +108,11 @@ fn calls() {
         b.call("sable_release", .void, [p[0]])
         let found = b.call("strlen", .i64, [p[0]], attributes: LlvmAttributes(function: [.NoBuiltin], result: [.NoUndefined], parameters: [[.NonNull, .Aligned(8)]]))
         _ = b.call(p[0], .i1, [found, p[1]])
+        b.call("sable_retain", .void, [p[0]], tail: true, attributes: LlvmAttributes(parameters: [[.NoCapture]]))
+        b.call(p[0], .pointer, [p[0]], tail: true, attributes: LlvmAttributes(result: [.NoAlias], parameters: [[.Returned]]))
     }
 
-    expect(text == "  call void @sable_release(ptr %p0)\n  %t0 = call noundef i64 @strlen(ptr nonnull align 8 %p0) nobuiltin\n  %t1 = call i1 %p0(i64 %t0, i8 %p1)\n")
+    expect(text == "  call void @sable_release(ptr %p0)\n  %t0 = call noundef i64 @strlen(ptr nonnull align 8 %p0) nobuiltin\n  %t1 = call i1 %p0(i64 %t0, i8 %p1)\n  tail call void @sable_retain(ptr nocapture %p0)\n  %t2 = tail call noalias ptr %p0(ptr returned %p0)\n")
 }
 
 /// Sizes, offsets and distances are constants the target settles.
@@ -391,6 +393,44 @@ fn variables() {
     sizes.close()
     module_.variable("count", .i64, linkage: .External).zero()
     expect(module_.variables.build() == "@\"a.table\" = linkonce_odr hidden constant { i64, %Pair, [3 x ptr], [0 x i8] } { i64 -1, %Pair { ptr @first, i32 0 }, [3 x ptr] [ptr null, ptr @puts, ptr @\"sable.Main.run\"], [0 x i8] zeroinitializer }, comdat\n@sizes = internal constant <{ i64, i64 }> <{ i64 ptrtoint (ptr getelementptr (%Pair, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, %Pair }, ptr null, i32 0, i32 1) to i64) }>\n@count = global i64 0\n")
+}
+
+/// One that many units have is aligned after it is said that the linker
+/// keeps one.
+@test
+fn variablesTheLinkerKeepsOneOf() {
+    let module_ = LlvmModule()
+    module_.variable("slot", .pointer, linkage: .HiddenOnce, align: 8, inComdat: true).zero()
+    module_.printComdat("slot")
+    expect(module_.variables.build() == "@slot = linkonce_odr hidden global ptr null, comdat, align 8\n$slot = comdat any\n")
+}
+
+/// A function's signature, read from the text of one, is written as it was.
+@test(arguments: [
+    ("hidden void", ""),
+    ("", "ptr %p0, i64 %p1"),
+    ("linkonce_odr hidden zeroext i1", "i1 zeroext %a0, ptr nocapture readonly %a1"),
+    ("noalias nonnull align 8 dereferenceable(16) ptr", "ptr returned %a0"),
+    ("{ i1, { ptr, i64 } }", "{ ptr, ptr } %f, <4 x i32> %v, ptr noalias sret({ i64, [2 x i8] }) align 8 %r, ptr byval(%T) align 4 %b"),
+    ("%\"(Int, A) -> B\"", "%\"C<(Int, A) -> B>\" %p0, i32 %\"a name, quoted\""),
+])
+fn signaturesOfText(_ result: String, _ parameters: String) {
+    let given = result.isEmpty ? "void" : result
+    let signature = LlvmSignature(given, parameters)
+    let (body, _, _) = LlvmEmitter.begin(LlvmModule(), "f", signature.result, signature.parameters, attributes: signature.attributes, linkage: .External)
+    body.returns()
+    body.complete()
+    let written = given.replacing("linkonce_odr hidden ", with: "").replacing("hidden ", with: "")
+    expect(body.written == "define \(written) @f(\(parameters)) {\nentry:\n  ret void\n}\n")
+}
+
+/// A parameter a declaration does not name has a name of its number.
+@test
+fn signaturesOfDeclarations() {
+    let signature = LlvmSignature("void", "ptr, i1 zeroext")
+    expect(signature.result.kind == .Void)
+    expect(signature.parameters.map { $0.name } == ["a0", "a1"])
+    expect(signature.parameters[1].type.spelling == "i1")
 }
 
 /// A part may say how far something is from itself, wherever in the variable

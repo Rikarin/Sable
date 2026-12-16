@@ -17,6 +17,14 @@ import Compiler.SIL
 import Sable.Collections
 import Sable.Text
 
+/// Where a function that calls an entry keeps its vectors and its result, if
+/// it holds one (LlvmEmitter.entryPlaces): none for a parameter given as it
+/// is.
+struct EntryPlaces {
+    let result: LlvmValue?
+    let parameters: LlvmValue?[>..]
+}
+
 extension LlvmEmitter {
     static var baselineSuffix: String => "$baseline"
 
@@ -32,10 +40,6 @@ extension LlvmEmitter {
     /// What its 'PROCESSOR_AVX512' promises: those, and AVX-512's F, VL, BW
     /// and DQ.
     static var widestFeatures: String => LlvmEmitter.wideFeatures + ",+avx512f,+avx512vl,+avx512bw,+avx512dq"
-
-    /// A function's attribute of features beyond the target's, which
-    /// NativeBuild.withHostAttributes adds to the target's own.
-    static fn targetFeatures(_ features: String) -> String => "\"target-features\"=\"\(features)\""
 
     /// The size of the vector registers a build of a function has: what
     /// 'vector_bytes' is in it.
@@ -88,7 +92,7 @@ extension LlvmEmitter {
                         output.append('\n')
                     }
 
-                    output.append(entry(function, suffix))
+                    entry(function, suffix, output)
                 } else {
                     output.append(FunctionEmitter(self, function, calls: suffix).emit())
                     output.append('\n')
@@ -100,13 +104,9 @@ extension LlvmEmitter {
                 }
 
                 if entered {
-                    let linked = LlvmText.of(linkage(function.name))
-                    let inComdat = comdat("@" + LlvmEmitter.global(function.name), linked).isEmpty ? "" : " comdat"
-                    let inline = function.inline == .Never ? " noinline" : ""
-                    output.append("define \(linked)\(LlvmEmitter.returnType(function.type)) @\(LlvmEmitter.global(function.name))(\(entryCaller(function).parameters)) nounwind\(inline)\(inComdat) {\n")
-                    output.append("entry:\n\(entryCaller(function).allocas)")
-                    output.append(entryCall(function, suffix, "with"))
-                    output.append("}\n\n")
+                    let (body, given) = caller(function)
+                    entryCall(body, function, suffix, "with", given, entryPlaces(body, function))
+                    print(body, function, output)
                 }
 
                 return
@@ -144,49 +144,85 @@ extension LlvmEmitter {
         }
 
         if entered {
-            output.append(entry(function, LlvmEmitter.wideSuffix))
-            output.append(entry(function, LlvmEmitter.widestSuffix))
+            entry(function, LlvmEmitter.wideSuffix, output)
+            entry(function, LlvmEmitter.widestSuffix, output)
         }
 
-        let type = LlvmEmitter.returnType(function.type)
-        let caller = entryCaller(function)
-        fn call(_ suffix: String) -> String {
-            let label = suffix.slice(from: 1, to: suffix.count)
-            if entered && suffix != LlvmEmitter.baselineSuffix {
-                return entryCall(function, suffix, label)
-            }
-
-            let callee = LlvmEmitter.global(function.name + suffix)
-            if type == "void" {
-                return "  tail call void @\(callee)(\(caller.arguments))\n  ret void\n"
-            }
-
-            return "  %\(label).result = tail call \(type) @\(callee)(\(caller.arguments))\n  ret \(type) %\(label).result\n"
-        }
-
-        let linked = LlvmText.of(linkage(function.name))
-        let inComdat = comdat("@" + LlvmEmitter.global(function.name), linked).isEmpty ? "" : " comdat"
-        let inline = function.inline == .Never ? " noinline" : ""
         // Asked once for the program, and kept in the runtime's word (1 is
         // AVX2, 2 AVX-512 and never without 1). sable_vector_available asks;
         // the word is read again after it, for the AVX-512 bit.
-        output.append("define \(linked)\(type) @\(LlvmEmitter.global(function.name))(\(caller.parameters)) nounwind\(inline)\(inComdat) {\n")
-        output.append("entry:\n\(entered ? caller.allocas : "")  %known = load atomic i32, ptr @sable_processor_known monotonic, align 4\n")
-        output.append("  %asked = icmp ne i32 %known, 0\n")
-        output.append("  br i1 %asked, label %choose, label %ask, !prof !{!\"branch_weights\", i32 1000, i32 1}\n")
-        output.append("ask:\n  %answer = call zeroext i1 @sable_vector_available()\n  %found = load atomic i32, ptr @sable_processor_known monotonic, align 4\n  br label %choose\n")
-        output.append("choose:\n  %features = phi i32 [ %known, %entry ], [ %found, %ask ]\n")
-        output.append("  %widest.bit = and i32 %features, 2\n  %widest = icmp ne i32 %widest.bit, 0\n")
-        output.append("  br i1 %widest, label %avx512, label %narrower\n")
-        output.append("narrower:\n  %wide.bit = and i32 %features, 1\n  %wide = icmp ne i32 %wide.bit, 0\n")
-        output.append("  br i1 %wide, label %avx2, label %baseline\n")
-        output.append("avx512:\n")
-        output.append(call(LlvmEmitter.widestSuffix))
-        output.append("avx2:\n")
-        output.append(call(LlvmEmitter.wideSuffix))
-        output.append("baseline:\n")
-        output.append(call(LlvmEmitter.baselineSuffix))
-        output.append("}\n\n")
+        let (body, given) = caller(function)
+        let places = entered ? entryPlaces(body, function) : none
+        let start = body.here()
+        let ask = body.block(named: "ask")
+        let choose = body.block(named: "choose")
+        let narrower = body.block(named: "narrower")
+        let word = body.named("sable_processor_known")
+        let known = body.load(.i32, word, align: 4, ordering: .Monotonic, as: .Given("known"))
+        let asked = body.compare(.NotEqual, known, body.integer(.i32, 0), as: .Given("asked"))
+        body.branch(if: asked, choose, ask, facts: [.Weights(1000, 1)])
+        body.start(ask)
+        body.call("sable_vector_available", .i1, [], attributes: LlvmAttributes(result: [.ZeroExtended]), as: .Given("answer"))
+        let found = body.load(.i32, word, align: 4, ordering: .Monotonic, as: .Given("found"))
+        body.branch(choose)
+        body.start(choose)
+        let features = body.phi(.i32, [(value: known, from: start), (value: found, from: ask)], as: .Given("features"))
+        fn has(_ bit: Int, _ name: String) -> LlvmValue {
+            let masked = body.binary(.And, features, body.integer(.i32, bit), as: .Given("\(name).bit"))
+            return body.compare(.NotEqual, masked, body.integer(.i32, 0), as: .Given(name))
+        }
+
+        fn block(_ suffix: String) -> LlvmBlock => body.block(named: LlvmEmitter.buildLabel(suffix))
+        let widest = block(LlvmEmitter.widestSuffix)
+        let wide = block(LlvmEmitter.wideSuffix)
+        let baseline = block(LlvmEmitter.baselineSuffix)
+        body.branch(if: has(2, "widest"), widest, narrower)
+        body.start(narrower)
+        body.branch(if: has(1, "wide"), wide, baseline)
+        for (build, suffix) in [(widest, LlvmEmitter.widestSuffix), (wide, LlvmEmitter.wideSuffix), (baseline, LlvmEmitter.baselineSuffix)] {
+            body.start(build)
+            let label = LlvmEmitter.buildLabel(suffix)
+            if let placed = places, suffix != LlvmEmitter.baselineSuffix {
+                entryCall(body, function, suffix, label, given, placed)
+            } else {
+                LlvmEmitter.returnCall(body, function.name + suffix, LlvmEmitter.llvmReturnType(function.type), given, "\(label).result", tail: true)
+            }
+        }
+
+        print(body, function, output)
+    }
+
+    /// What the chooser calls a build, where it jumps to it: its suffix
+    /// without the '$'.
+    static fn buildLabel(_ suffix: String) -> String => suffix.slice(from: 1, to: suffix.count)
+
+    /// Starts a function of the function's own name and signature, compiled
+    /// for the baseline, which calls what is compiled for more: its
+    /// parameters.
+    fn caller(_ function: SilFunction) -> (body: LlvmBuilder, given: LlvmValue[>..]) {
+        var parameters: (type: LlvmType, name: String)[>..] = []
+        var attributes: LlvmAttribute[>..][>..] = []
+        for (i, a) in function.entry.arguments.enumerated() {
+            parameters.append((type: LlvmEmitter.llvmParameterType(a.type), name: "p\(i)"))
+            attributes.append(a.type is AddressType ? [.NoAlias] : [])
+        }
+
+        let promised = LlvmAttributes(function: function.inline == .Never ? [.NoUnwind, .NoInline] : [.NoUnwind], parameters: attributes)
+        let (body, given, _) = helper(LlvmEmitter.global(function.name), LlvmEmitter.llvmReturnType(function.type), parameters, attributes: promised, linkage: linkage(function.name))
+        return (body: body, given: given)
+    }
+
+    /// Ends it, and prints it.
+    fn print(_ body: LlvmBuilder, _ function: SilFunction, _ output: TextBuilder) {
+        body.complete(inComdat: inComdat(LlvmEmitter.global(function.name), linkage(function.name)))
+        output.append(body.written)
+        output.append("\n")
+    }
+
+    /// Calls a function of the program and returns what it gives.
+    static fn returnCall(_ body: LlvmBuilder, _ callee: String, _ type: LlvmType, _ arguments: LlvmValue[>..], _ name: String, tail: Bool = false) {
+        let made = body.call(LlvmEmitter.global(callee), type, arguments, tail: tail, as: .Given(name))
+        body.returns(type.kind == .Void ? none : made)
     }
 
     /// What the chooser calls a build for AVX2 or AVX-512 of a function
@@ -201,102 +237,89 @@ extension LlvmEmitter {
     /// build, so the caller, compiled for the baseline, and each entry agree.
     static var entrySuffix: String => "$entry"
 
-    /// The signature of a function calling an entry for 'function', compiled
-    /// for the baseline and of its signature: its parameters, the
-    /// arguments of a call with the same, and the places of its vectors and
-    /// its result on its stack.
-    fn entryCaller(_ function: SilFunction) -> (parameters: String, arguments: String, allocas: String) {
-        var parameters: String[>..] = []
-        var passed: String[>..] = []
-        var allocas = LlvmEmitter.returnHoldsVector(function.type) ? "  %result.place = alloca \(LlvmEmitter.returnType(function.type))\n" : ""
-        let entryArguments = function.entry.arguments
-        for i in 0..<entryArguments.count {
-            let a = entryArguments[i]
-            parameters.append(a.type is AddressType ? "ptr noalias %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
-            passed.append(a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)")
-            if !(a.type is AddressType) && LlvmEmitter.holdsVector(a.type) {
-                allocas += "  %p\(i).place = alloca \(LlvmEmitter.parameterType(a.type))\n"
-            }
+    /// The places, on the stack of a function calling an entry of the
+    /// function ('caller'), of its vectors and, where it holds one, of its
+    /// result.
+    fn entryPlaces(_ body: LlvmBuilder, _ function: SilFunction) -> EntryPlaces {
+        let result = LlvmEmitter.returnHoldsVector(function.type) ? body.slot(LlvmEmitter.llvmReturnType(function.type), as: .Given("result.place")) : none
+        var parameters: LlvmValue?[>..] = []
+        for (i, a) in function.entry.arguments.enumerated() {
+            parameters.append(LlvmEmitter.holdsVector(a.type) ? body.slot(LlvmEmitter.llvmParameterType(a.type), as: .Given("p\(i).place")) : none)
         }
 
-        return (parameters: parameters.joined(separator: ", "), arguments: passed.joined(separator: ", "), allocas: allocas)
+        return EntryPlaces(result: result, parameters: parameters)
     }
 
-    /// Its call of the entry for the build or copy with 'suffix', and its
-    /// return: each vector stored in its place first. Not a tail call: the
+    /// Calls the entry for the build or copy with 'suffix', and returns what
+    /// it gives: each vector stored in its place first. Not a tail call: the
     /// entry reads the caller's stack.
-    fn entryCall(_ function: SilFunction, _ suffix: String, _ label: String) -> String {
-        let type = LlvmEmitter.returnType(function.type)
-        let resultInMemory = LlvmEmitter.returnHoldsVector(function.type)
-        var stores = ""
-        var placed: String[>..] = resultInMemory ? ["ptr %result.place"] : []
-        let entryArguments = function.entry.arguments
-        for i in 0..<entryArguments.count {
-            let a = entryArguments[i]
-            let given = a.type is AddressType ? "ptr %p\(i)" : "\(LlvmEmitter.parameterType(a.type)) %p\(i)"
-            if !(a.type is AddressType) && LlvmEmitter.holdsVector(a.type) {
-                stores += "  store \(given), ptr %p\(i).place\n"
-                placed.append("ptr %p\(i).place")
+    fn entryCall(_ body: LlvmBuilder, _ function: SilFunction, _ suffix: String, _ label: String, _ given: LlvmValue[>..], _ places: EntryPlaces) {
+        var placed: LlvmValue[>..] = []
+        if let result = places.result {
+            placed.append(result)
+        }
+
+        for i in 0..<given.count {
+            if let place = places.parameters[i] {
+                body.store(given[i], place)
+                placed.append(place)
             } else {
-                placed.append(given)
+                placed.append(given[i])
             }
         }
 
-        let callee = LlvmEmitter.global(function.name + suffix + LlvmEmitter.entrySuffix)
-        let given = placed.joined(separator: ", ")
-        if resultInMemory {
-            return "\(stores)  call void @\(callee)(\(given))\n  %\(label).result = load \(type), ptr %result.place\n  ret \(type) %\(label).result\n"
+        let callee = function.name + suffix + LlvmEmitter.entrySuffix
+        let type = LlvmEmitter.llvmReturnType(function.type)
+        guard let result = places.result else {
+            LlvmEmitter.returnCall(body, callee, type, placed, "\(label).result")
+            return
         }
 
-        if type == "void" {
-            return "\(stores)  call void @\(callee)(\(given))\n  ret void\n"
-        }
-
-        return "\(stores)  %\(label).result = call \(type) @\(callee)(\(given))\n  ret \(type) %\(label).result\n"
+        body.call(LlvmEmitter.global(callee), .void, placed)
+        body.returns(body.load(type, result, as: .Given("\(label).result")))
     }
 
-    fn entry(_ function: SilFunction, _ suffix: String) -> String {
-        let type = LlvmEmitter.returnType(function.type)
+    /// The entry itself.
+    fn entry(_ function: SilFunction, _ suffix: String, _ output: TextBuilder) {
+        let type = LlvmEmitter.llvmReturnType(function.type)
         let resultInMemory = LlvmEmitter.returnHoldsVector(function.type)
-        var parameters: String[>..] = resultInMemory ? ["ptr noalias %result.place"] : []
-        var loads = ""
-        var passed: String[>..] = []
-        let entryArguments = function.entry.arguments
-        for i in 0..<entryArguments.count {
-            let a = entryArguments[i]
-            let t = LlvmEmitter.parameterType(a.type)
-            if a.type is AddressType {
-                parameters.append("ptr noalias %p\(i)")
-                passed.append("ptr %p\(i)")
-            } else if LlvmEmitter.holdsVector(a.type) {
-                parameters.append("ptr noalias %p\(i).place")
-                loads += "  %p\(i) = load \(t), ptr %p\(i).place\n"
-                passed.append("\(t) %p\(i)")
-            } else {
-                parameters.append("\(t) %p\(i)")
-                passed.append("\(t) %p\(i)")
-            }
+        var parameters: (type: LlvmType, name: String)[>..] = []
+        var attributes: LlvmAttribute[>..][>..] = []
+        if resultInMemory {
+            parameters.append((type: .pointer, name: "result.place"))
+            attributes.append([.NoAlias])
+        }
+
+        let arguments = function.entry.arguments
+        for (i, a) in arguments.enumerated() {
+            let placed = LlvmEmitter.holdsVector(a.type)
+            parameters.append((type: placed ? .pointer : LlvmEmitter.llvmParameterType(a.type), name: placed ? "p\(i).place" : "p\(i)"))
+            attributes.append(placed || a.type is AddressType ? [.NoAlias] : [])
         }
 
         let owned = linkage(function.name)
-        let linked = LlvmText.of(owned == LlvmEmitter.ownedLinkage ? .Internal : owned)
-
+        let linked = owned == LlvmEmitter.ownedLinkage ? .Internal : owned
         let symbol = LlvmEmitter.global(function.name + suffix + LlvmEmitter.entrySuffix)
-        let inComdat = comdat("@" + symbol, linked).isEmpty ? "" : " comdat"
-        let attributes = "noinline " + LlvmEmitter.targetFeatures(buildFeatures(suffix)!)
-        let build = LlvmEmitter.global(function.name + suffix)
-        let arguments = passed.joined(separator: ", ")
-        let text = TextBuilder()
-        text.append("define \(linked)\(resultInMemory ? "void" : type) @\(symbol)(\(parameters.joined(separator: ", "))) nounwind \(attributes)\(inComdat) {\nentry:\n\(loads)")
-        if type == "void" {
-            text.append("  call void @\(build)(\(arguments))\n  ret void\n}\n\n")
-        } else if resultInMemory {
-            text.append("  %result = call \(type) @\(build)(\(arguments))\n  store \(type) %result, ptr %result.place\n  ret void\n}\n\n")
-        } else {
-            text.append("  %result = call \(type) @\(build)(\(arguments))\n  ret \(type) %result\n}\n\n")
+        let promised = LlvmAttributes(function: [.NoUnwind, .NoInline, .Named("target-features", buildFeatures(suffix)!)], parameters: attributes)
+        let (body, given, _) = helper(symbol, resultInMemory ? .void : type, parameters, attributes: promised, linkage: linked)
+        let first = resultInMemory ? 1 : 0
+        var passed: LlvmValue[>..] = []
+        for (i, a) in arguments.enumerated() {
+            let value = given[first + i]
+            passed.append(LlvmEmitter.holdsVector(a.type) ? body.load(LlvmEmitter.llvmParameterType(a.type), value, as: .Given("p\(i)")) : value)
         }
 
-        return text.build()
+        let build = function.name + suffix
+        if resultInMemory {
+            body.store(body.call(LlvmEmitter.global(build), type, passed, as: .Given("result")), given[0])
+            body.returns()
+        } else {
+            LlvmEmitter.returnCall(body, build, type, passed, "result")
+        }
+
+        body.complete(inComdat: inComdat(symbol, linked))
+        output.append(body.written)
+        output.append("\n")
     }
 
     /// Whether the chooser has the function's builds for AVX2 and AVX-512

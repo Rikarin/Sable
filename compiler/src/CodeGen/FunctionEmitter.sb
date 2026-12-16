@@ -39,25 +39,21 @@ public final class FunctionEmitter {
     /// build of the same width calling it, may inline it.
     let entered: Bool
 
-    /// What each SIL value is called, or its constant text.
+    /// What each SIL value is called, or its constant text: the bridge's,
+    /// 'value' and 'define' to what is written here (LlvmBuilderBridge.sb).
     var names: Dictionary<SilValue, String> = [:]
 
-    var labels: Dictionary<SilBlock, String> = [:]
+    /// The entry block's arguments, as the function is given them.
+    var parameters: LlvmValue[>..] = []
 
-    /// The instructions of each SIL block, already written, keyed by the block.
-    var bodies: Dictionary<SilBlock, TextBuilder> = [:]
+    var labels: Dictionary<SilBlock, LlvmBlock> = [:]
 
-    /// For each block argument, the values that reach it and the label each comes from.
-    var incoming: Dictionary<SilArgument, (value: String, from: String)[>..]> = [:]
-
-    /// The slots whose lifetimes are marked where they are used (LlvmLifetimes).
-    var lifetimeSlots: String[>..] = []
-
-    /// Of those, the ones that start empty, and the line that empties each.
-    var clearedSlots: Dictionary<String, String> = [:]
+    /// The phi of each other block's argument, whose values the edges give
+    /// it; none for one that is storage, or nothing.
+    var phis: Dictionary<SilArgument, LlvmValue> = [:]
 
     /// The running thread's accesses in progress, once found ('accessState()').
-    var accessStateMade: String? = none
+    var accessStateMade: LlvmValue? = none
 
     /// The instruction after the one being written, in its block, or none after the last.
     var next: SilInstruction? = none
@@ -86,11 +82,11 @@ public final class FunctionEmitter {
     /// The frame's block of each headerless array that grows, made where it
     /// is first asked for: its growth and its destroy, which may come first
     /// in the function's text, tell it from the heap's array it may become.
-    var frameBlocks: Dictionary<BuiltinInst, String> = [:]
+    var frameBlocks: Dictionary<BuiltinInst, LlvmValue> = [:]
 
     /// The capacity of each headerless array of elements whose size is
     /// known only at run time, computed where the function starts.
-    var frameCapacities: Dictionary<BuiltinInst, String> = [:]
+    var frameCapacities: Dictionary<BuiltinInst, LlvmValue> = [:]
 
     var soleBlockSlotsMade: Set<SilValue>? = none
 
@@ -98,20 +94,20 @@ public final class FunctionEmitter {
 
     var bareBlocksMade: HeaderlessBlocks? = none
 
-    var threadLocalCacheMade: (key: String, cell: String)? = none
+    var threadLocalCacheMade: (key: LlvmValue, cell: LlvmValue)? = none
 
     /// Each type parameter's metadata, by name ('$metadata.T'), in unspecialised code.
-    var opaqueMetadataFound: Dictionary<String, String> = [:]
+    var opaqueMetadataFound: Dictionary<String, LlvmValue> = [:]
 
-    var opaqueSizes: Dictionary<String, String> = [:]
+    var opaqueSizes: Dictionary<String, LlvmValue> = [:]
 
-    var hiddenFields: Dictionary<String, String> = [:]
+    var hiddenFields: Dictionary<String, LlvmValue> = [:]
 
-    var runtimeMetadata: Dictionary<String, String> = [:]
+    var runtimeMetadata: Dictionary<String, LlvmValue> = [:]
 
-    var opaqueStrides: Dictionary<String, String> = [:]
+    var opaqueStrides: Dictionary<String, LlvmValue> = [:]
 
-    var opaqueArrays: Dictionary<String, String> = [:]
+    var opaqueArrays: Dictionary<String, LlvmValue> = [:]
 
     /// The memory a 'destroy_value [reuse]' kept for the 'alloc_ref
     /// [reuse]' after it in its block (ReuseMemory), by that allocation:
@@ -122,7 +118,7 @@ public final class FunctionEmitter {
     var scope: String? = none
 
     /// The trap site the runtime is told of before a call that may trap.
-    var site: String = "null"
+    var site: LlvmValue = LlvmValue(handle: 0)
 
     var writeBacks: String[>..] = []
 
@@ -313,28 +309,25 @@ extension FunctionEmitter {
     /// The uncounted destroy of an object made in the frame: an inline block
     /// made as a frame block ('soleBlocks') is passed over, with no call;
     /// any other, the runtime's.
-    fn destroyUncounted(_ type: SilType, _ pointer: String) {
+    fn destroyUncounted(_ type: SilType, _ pointer: LlvmValue) {
         guard let structType = type as? StructType, structType.isInline else {
-            line("call void @sable_destroy_uncounted(ptr \(pointer))")
+            builder.call("sable_destroy_uncounted", .void, [pointer])
             return
         }
 
-        let check = newLabel("blockframe")
-        let destroy = newLabel("blockdestroy")
-        let done = newLabel("blockdone")
-        let empty = fresh()
-        line("\(empty) = icmp eq ptr \(pointer), null")
-        line("br i1 \(empty), label %\(done), label %\(check)")
-        continueAt(check)
-        let metadata = fresh()
-        let inFrame = fresh()
-        line("\(metadata) = load ptr, ptr \(pointer)")
-        line("\(inFrame) = icmp eq ptr \(metadata), @sable_frame_block_metadata")
-        line("br i1 \(inFrame), label %\(done), label %\(destroy)")
-        continueAt(destroy)
-        line("call void @sable_destroy_uncounted(ptr \(pointer))")
-        line("br label %\(done)")
-        continueAt(done)
+        let check = builder.block("blockframe")
+        let destroy = builder.block("blockdestroy")
+        let done = builder.block("blockdone")
+        let empty = builder.compare(.Equal, pointer, builder.null())
+        builder.branch(if: empty, done, check)
+        builder.start(check)
+        let metadata = builder.load(.pointer, pointer)
+        let inFrame = builder.compare(.Equal, metadata, builder.named("sable_frame_block_metadata"))
+        builder.branch(if: inFrame, done, destroy)
+        builder.start(destroy)
+        builder.call("sable_destroy_uncounted", .void, [pointer])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// The headerless array literal a value is, or a slot holds: its elements alone, as many as its operands.
@@ -347,7 +340,7 @@ extension FunctionEmitter {
     fn frameViewed(_ value: SilValue) -> BuiltinInst? => frameArrays.holders[value] ?? frameArrays.slices[value]
 
     /// The layout of a headerless array lent to a function: a header, of which that function reads the count and the elements' address, and the elements.
-    fn lentArrayType(_ literal: BuiltinInst) -> String => "{ %SableArrayHeader, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+    fn lentArrayType(_ literal: BuiltinInst) -> LlvmType => .structure([RuntimeRecord.arrayHeader, .array(frameCapacity(literal), LlvmEmitter.llvmType((literal.type as! ArrayType).element))])
 
     /// The elements a headerless array has room for: its own, and one for
     /// each append to it; for one that grows, as many more as
@@ -379,9 +372,9 @@ extension FunctionEmitter {
     /// has as many more as StackHeaders.grownRoom bytes hold by their
     /// stride, computed where the function starts (as many as the bytes, of
     /// elements of no size, which take none).
-    fn frameCapacityText(_ literal: BuiltinInst) -> String {
+    fn frameCapacityValue(_ literal: BuiltinInst) -> LlvmValue {
         if !sizedAtRunTime(literal) || !frameArrays.grown.contains(literal) {
-            return "\(frameCapacity(literal))"
+            return builder.integer(.i64, frameCapacity(literal))
         }
 
         if let made = frameCapacities[literal] {
@@ -389,14 +382,14 @@ extension FunctionEmitter {
         }
 
         let stride = opaqueStride((literal.type as! ArrayType).element)
-        let sizeless = fresh()
-        let divisor = fresh()
-        let more = fresh()
-        let capacity = fresh()
-        entryAllocas.append("  \(sizeless) = icmp eq i64 \(stride), 0\n")
-        entryAllocas.append("  \(divisor) = select i1 \(sizeless), i64 1, i64 \(stride)\n")
-        entryAllocas.append("  \(more) = udiv i64 \(StackHeaders.grownRoom), \(divisor)\n")
-        entryAllocas.append("  \(capacity) = add nuw nsw i64 \(more), \(literal.operands.count)\n")
+        let builder = self.builder
+        let capacity = builder.atEntry {
+            let sizeless = builder.compare(.Equal, stride, builder.integer(.i64, 0))
+            let divisor = builder.select(sizeless, builder.integer(.i64, 1), stride)
+            let more = builder.binary(.DivideUnsigned, builder.integer(.i64, StackHeaders.grownRoom), divisor)
+            return builder.binary(.Add, more, builder.integer(.i64, literal.operands.count), wraps: .Never)
+        }
+
         frameCapacities[literal] = capacity
         return capacity
     }
@@ -404,33 +397,23 @@ extension FunctionEmitter {
     /// Where a headerless array's elements start in its block of the frame,
     /// past the header written there: by the layout of one lent, or of
     /// elements sized at run time, at runtimeSizedHeaderBytes.
-    fn frameRoomOf(_ literal: BuiltinInst, _ block: String) -> String {
-        let room = fresh()
-        if sizedAtRunTime(literal) {
-            line("\(room) = getelementptr inbounds i8, ptr \(block), i64 \(FunctionEmitter.runtimeSizedHeaderBytes)")
-        } else {
-            line("\(room) = getelementptr inbounds \(lentArrayType(literal)), ptr \(block), i32 0, i32 1")
-        }
-
-        return room
-    }
+    fn frameRoomOf(_ literal: BuiltinInst, _ block: LlvmValue) -> LlvmValue =>
+        sizedAtRunTime(literal)
+        ? builder.advance(block, by: builder.integer(.i64, FunctionEmitter.runtimeSizedHeaderBytes), .i8)
+        : builder.partAddress(block, lentArrayType(literal), [1])
 
     /// The layout of a headerless array appended to: its count, and its
     /// elements with room for as many more as it is appended to.
-    fn countedArrayType(_ literal: BuiltinInst) -> String => "{ i64, [\(frameCapacity(literal)) x \(LlvmEmitter.type((literal.type as! ArrayType).element))] }"
+    fn countedArrayType(_ literal: BuiltinInst) -> LlvmType => .structure([.i64, .array(frameCapacity(literal), LlvmEmitter.llvmType((literal.type as! ArrayType).element))])
 
     /// The elements of a headerless array, where the value or a slot holding
     /// it points: past its header, for one lent, or its count, for one
     /// appended to.
-    fn frameElements(_ literal: BuiltinInst, _ array: String) -> String {
+    fn frameElements(_ literal: BuiltinInst, _ array: LlvmValue) -> LlvmValue {
         // One that grows, or is moved by a write: where its header says,
         // in the frame or moved out.
         if frameArrays.grown.contains(literal) || frameArrays.moved.contains(literal) {
-            let field = fresh()
-            let elements = fresh()
-            line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 3")
-            line("\(elements) = load ptr, ptr \(field), !tbaa \(LlvmEmitter.tbaaHeader)")
-            return elements
+            return builder.load(.pointer, builder.partAddress(array, RuntimeRecord.arrayHeader, [3]), facts: [.Storage(.ArrayHeader)])
         }
 
         if frameArrays.lent.contains(literal) {
@@ -441,98 +424,84 @@ extension FunctionEmitter {
             return array
         }
 
-        let elements = fresh()
-        line("\(elements) = getelementptr inbounds \(countedArrayType(literal)), ptr \(array), i32 0, i32 1")
-        return elements
+        return builder.partAddress(array, countedArrayType(literal), [1])
     }
 
     /// The count of a headerless array: the literal's, or for one appended to, what it holds.
-    fn frameCount(_ literal: BuiltinInst, _ array: String) -> String {
+    fn frameCount(_ literal: BuiltinInst, _ array: LlvmValue) -> LlvmValue {
         if frameArrays.appended[literal] == none && !frameArrays.grown.contains(literal) {
-            return "\(literal.operands.count)"
+            return builder.integer(.i64, literal.operands.count)
         }
 
-        let count = fresh()
-        line("\(count) = load i64, ptr \(frameCountAddress(literal, array)), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmEmitter.lengthFacts)")
-        return count
+        let name = builder.name()
+        return builder.load(.i64, frameCountAddress(literal, array), facts: [.Storage(.ArrayHeader), .Range(.i64, 0, .max), .NoUndefined], as: name)
     }
 
     /// Where a headerless array appended to keeps its count: first, or in the header of one lent.
-    fn frameCountAddress(_ literal: BuiltinInst, _ array: String) -> String {
-        if !frameArrays.lent.contains(literal) {
-            return array
-        }
-
-        let field = fresh()
-        line("\(field) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-        return field
-    }
+    fn frameCountAddress(_ literal: BuiltinInst, _ array: LlvmValue) -> LlvmValue =>
+        frameArrays.lent.contains(literal) ? builder.partAddress(array, RuntimeRecord.arrayHeader, [1]) : array
 
     /// An element's address in a headerless array: its index checked against the literal's count, unless proved in range.
-    fn frameElement(_ literal: BuiltinInst, _ array: String, _ index: String, _ check: Bool) -> String {
+    fn frameElement(_ literal: BuiltinInst, _ array: LlvmValue, _ index: LlvmValue, _ check: Bool) -> LlvmValue {
         let element = (literal.type as! ArrayType).element
         let elements = frameElements(literal, array)
         if check {
             indexTraps(index, frameCount(literal, array), 1)
         }
 
-        let address = fresh()
-        line("\(address) = \(elementAt(element, elements, index))")
-        return address
+        return elementAddress(element, elements, index)
     }
 
     /// The address of an element of the headerless array a slot holds.
-    fn frameSlotElement(_ literal: BuiltinInst, _ slot: String, _ index: String, _ check: Bool) -> String {
-        let elements = fresh()
-        line("\(elements) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        return frameElement(literal, elements, index, check)
-    }
+    fn frameSlotElement(_ literal: BuiltinInst, _ slot: LlvmValue, _ index: LlvmValue, _ check: Bool) -> LlvmValue =>
+        frameElement(literal, builder.load(.pointer, slot, facts: [.Storage(.Reference)]), index, check)
 
     /// The capacity a headerless array lent or grown is made with: what the
     /// frame has room for. One that grows holding counted elements has none
     /// past its own where every object is tracked (sable_heap_tracked, for
     /// the heap's snapshots), so that its first append makes it an array of
     /// the heap, which the snapshots see holding them.
-    fn frameRoom(_ literal: BuiltinInst) -> String {
-        let capacity = frameCapacityText(literal)
-        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || capacity == "\(literal.operands.count)" {
+    fn frameRoom(_ literal: BuiltinInst) -> LlvmValue {
+        let capacity = frameCapacityValue(literal)
+        let own = literal.operands.count
+        if !frameArrays.grown.contains(literal) || (literal.type as! ArrayType).element.isTrivial || builder.integerValue(capacity) == own {
             return capacity
         }
 
-        let tracked = fresh()
-        let observed = fresh()
-        let room = fresh()
-        line("\(tracked) = load i8, ptr @sable_heap_tracked")
-        line("\(observed) = icmp ne i8 \(tracked), 0")
-        line("\(room) = select i1 \(observed), i64 \(literal.operands.count), i64 \(capacity)")
-        return room
+        let tracked = builder.load(.i8, builder.named("sable_heap_tracked"))
+        let observed = builder.compare(.NotEqual, tracked, builder.integer(.i8, 0))
+        return builder.select(observed, builder.integer(.i64, own), capacity)
     }
 
     /// The header of a headerless array lent written in its block of the
     /// frame: what a function lent it reads, and the capacity, as the
     /// runtime's would be; nothing counted, but itself, as the first of
     /// those that hold one held by its slices. Where its elements go.
-    fn writeFrameHeader(_ literal: BuiltinInst, _ block: String) -> String {
+    fn writeFrameHeader(_ literal: BuiltinInst, _ block: LlvmValue) -> LlvmValue {
         if frameArrays.held.contains(literal) {
-            line("store i32 1, ptr \(frameHolds(literal))")
+            builder.store(builder.integer(.i32, 1), frameHolds(literal))
         }
 
         let room = frameRoomOf(literal, block)
-        let countField = fresh()
-        let capacityField = fresh()
-        let elementsField = fresh()
-        line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 1")
-        line("store i64 \(literal.operands.count), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 2")
-        line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-        line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(block), i32 0, i32 3")
-        line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+        writeFrameHeader(literal, block, room, literal.operands.count)
         return room
+    }
+
+    /// The same, of so many elements, which are in 'room'.
+    fn writeFrameHeader(_ literal: BuiltinInst, _ block: LlvmValue, _ room: LlvmValue, _ count: Int) {
+        let header = RuntimeRecord.arrayHeader
+        let countField = builder.partAddress(block, header, [1])
+        builder.store(builder.integer(.i64, count), countField, facts: [.Storage(.ArrayHeader)])
+        let capacityField = builder.partAddress(block, header, [2])
+        let elementsName = builder.name()
+        builder.store(frameRoom(literal), capacityField, facts: [.Storage(.ArrayHeader)])
+        let elementsField = builder.partAddress(block, header, [3], as: elementsName)
+        builder.store(room, elementsField, facts: [.Storage(.ArrayHeader)])
     }
 
     /// The frame's block of a headerless array that grows or is held, or of
     /// elements sized at run time that is lent: its header and its room.
-    fn frameBlock(_ literal: BuiltinInst) -> String {
+    fn frameBlock(_ literal: BuiltinInst) -> LlvmValue {
         if let made = frameBlocks[literal] {
             return made
         }
@@ -541,13 +510,14 @@ extension FunctionEmitter {
         // the elements' by their stride, made where the function starts.
         if sizedAtRunTime(literal) {
             let stride = opaqueStride((literal.type as! ArrayType).element)
-            let capacity = frameCapacityText(literal)
-            let elementBytes = fresh()
-            let bytes = fresh()
-            let block = fresh()
-            entryAllocas.append("  \(elementBytes) = mul nuw nsw i64 \(stride), \(capacity)\n")
-            entryAllocas.append("  \(bytes) = add nuw nsw i64 \(elementBytes), \(FunctionEmitter.runtimeSizedHeaderBytes)\n")
-            entryAllocas.append("  \(block) = alloca i8, i64 \(bytes), align 16\n")
+            let capacity = frameCapacityValue(literal)
+            let builder = self.builder
+            let bytes = builder.atEntry {
+                let elementBytes = builder.binary(.Multiply, stride, capacity, wraps: .Never)
+                return builder.binary(.Add, elementBytes, builder.integer(.i64, FunctionEmitter.runtimeSizedHeaderBytes), wraps: .Never)
+            }
+
+            let block = builder.slot(bytes: bytes, align: 16)
             frameBlocks[literal] = block
             return block
         }
@@ -560,7 +530,7 @@ extension FunctionEmitter {
     /// The elements of a headerless array released, each where it is.
     /// 'emptied': the slot of one that grows, emptied to be appended to
     /// again, which holds it again as it was made, empty: its count 0.
-    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: LlvmValue, _ mayBeNull: Bool, emptied: LlvmValue? = none) {
         // One its slices hold: the frame's count of them, or the array of the heap it moved to.
         if frameArrays.held.contains(literal) {
             letGoOfFrameArray(literal, array)
@@ -573,131 +543,121 @@ extension FunctionEmitter {
     /// Where a held array (StackHeaders.findArrays) counts itself and its
     /// slices: the first word of counts of the frame's header, which nothing
     /// else reads.
-    fn frameHolds(_ literal: BuiltinInst) -> String {
-        let field = fresh()
-        line("\(field) = getelementptr inbounds %SableObjectHeader, ptr \(frameBlock(literal)), i32 0, i32 1")
-        return field
+    fn frameHolds(_ literal: BuiltinInst) -> LlvmValue {
+        let name = builder.name()
+        return builder.partAddress(frameBlock(literal), RuntimeRecord.objectHeader, [1], as: name)
     }
 
     /// A slice made of a held array, or the array: 'buffer' the frame's, one
     /// more counted there; null (an empty slice), nothing; else the array of
     /// the heap it moved to, retained.
-    fn holdFrameArray(_ literal: BuiltinInst, _ buffer: String) {
-        let inFrame = fresh()
-        let frame = newLabel("holdframe")
-        let other = newLabel("holdheap")
-        let done = newLabel("held")
-        line("\(inFrame) = icmp eq ptr \(buffer), \(frameBlock(literal))")
-        line("br i1 \(inFrame), label %\(frame), label %\(other)")
-        continueAt(frame)
+    fn holdFrameArray(_ literal: BuiltinInst, _ buffer: LlvmValue) {
+        let name = builder.name()
+        let frame = builder.block("holdframe")
+        let other = builder.block("holdheap")
+        let done = builder.block("held")
+        let inFrame = builder.compare(.Equal, buffer, frameBlock(literal), as: name)
+        builder.branch(if: inFrame, frame, other)
+        builder.start(frame)
         let field = frameHolds(literal)
-        let count = fresh()
-        let more = fresh()
-        line("\(count) = load i32, ptr \(field)")
-        line("\(more) = add nuw i32 \(count), 1")
-        line("store i32 \(more), ptr \(field)")
-        line("br label %\(done)")
-        continueAt(other)
-        line("call void @sable_retain(ptr \(buffer))")
-        line("br label %\(done)")
-        continueAt(done)
+        let count = builder.load(.i32, field)
+        let more = builder.binary(.Add, count, builder.integer(.i32, 1), wraps: .NoUnsigned)
+        builder.store(more, field)
+        builder.branch(done)
+        builder.start(other)
+        builder.call("sable_retain", .void, [buffer])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// A held array or a slice of it let go of: one fewer counted in the
     /// frame, the last releasing the elements there; an empty slice,
     /// nothing; the array of the heap it moved to, released.
-    fn letGoOfFrameArray(_ literal: BuiltinInst, _ buffer: String) {
-        let inFrame = fresh()
-        let frame = newLabel("letgoframe")
-        let other = newLabel("letgoheap")
-        let last = newLabel("letgolast")
-        let done = newLabel("letgone")
-        line("\(inFrame) = icmp eq ptr \(buffer), \(frameBlock(literal))")
-        line("br i1 \(inFrame), label %\(frame), label %\(other)")
-        continueAt(frame)
+    fn letGoOfFrameArray(_ literal: BuiltinInst, _ buffer: LlvmValue) {
+        let name = builder.name()
+        let frame = builder.block("letgoframe")
+        let other = builder.block("letgoheap")
+        let last = builder.block("letgolast")
+        let done = builder.block("letgone")
+        let inFrame = builder.compare(.Equal, buffer, frameBlock(literal), as: name)
+        builder.branch(if: inFrame, frame, other)
+        builder.start(frame)
         let field = frameHolds(literal)
-        let count = fresh()
-        let fewer = fresh()
-        let empty = fresh()
-        line("\(count) = load i32, ptr \(field)")
-        line("\(fewer) = sub i32 \(count), 1")
-        line("store i32 \(fewer), ptr \(field)")
-        line("\(empty) = icmp eq i32 \(fewer), 0")
-        line("br i1 \(empty), label %\(last), label %\(done)")
-        continueAt(last)
+        let count = builder.load(.i32, field)
+        let fewer = builder.binary(.Subtract, count, builder.integer(.i32, 1))
+        builder.store(fewer, field)
+        let empty = builder.compare(.Equal, fewer, builder.integer(.i32, 0))
+        builder.branch(if: empty, last, done)
+        builder.start(last)
         releaseFrameArray(literal, frameBlock(literal), false)
-        line("br label %\(done)")
-        continueAt(other)
-        line("call void @sable_release(ptr \(buffer))")
-        line("br label %\(done)")
-        continueAt(done)
+        builder.branch(done)
+        builder.start(other)
+        builder.call("sable_release", .void, [buffer])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// A held array written: while a slice holds it in the frame, first
     /// moved to an array of the heap the slot holds from then on
     /// (sable_frame_array_copy), the frame's left to the slices; one moved
     /// already made unique as any array is.
-    fn unshareFrameArray(_ literal: BuiltinInst, _ slot: String) {
-        let element = (literal.type as! ArrayType).element
-        let array = fresh()
-        let inFrame = fresh()
-        let frame = newLabel("unshareframe")
-        let copy = newLabel("unsharecopy")
-        let other = newLabel("unshareheap")
-        let done = newLabel("unshared")
-        line("\(array) = load ptr, ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
-        line("\(inFrame) = icmp eq ptr \(array), \(frameBlock(literal))")
-        line("br i1 \(inFrame), label %\(frame), label %\(other)")
-        continueAt(frame)
+    fn unshareFrameArray(_ literal: BuiltinInst, _ slot: LlvmValue) {
+        let type = ArrayType((literal.type as! ArrayType).element)
+        let frame = builder.block("unshareframe")
+        let copy = builder.block("unsharecopy")
+        let other = builder.block("unshareheap")
+        let done = builder.block("unshared")
+        let array = builder.load(.pointer, slot, facts: [.Storage(.Reference)])
+        let name = builder.name()
+        let inFrame = builder.compare(.Equal, array, frameBlock(literal), as: name)
+        builder.branch(if: inFrame, frame, other)
+        builder.start(frame)
         let field = frameHolds(literal)
-        let count = fresh()
-        let shared = fresh()
-        line("\(count) = load i32, ptr \(field)")
-        line("\(shared) = icmp ugt i32 \(count), 1")
-        line("br i1 \(shared), label %\(copy), label %\(done)")
-        continueAt(copy)
-        let fewer = fresh()
+        let count = builder.load(.i32, field)
+        let shared = builder.compare(.UnsignedGreater, count, builder.integer(.i32, 1))
+        builder.branch(if: shared, copy, done)
+        builder.start(copy)
+        let fewerName = builder.name()
         siteForRuntime()
-        line("call void @sable_frame_array_copy(ptr \(slot), ptr \(arrayMetadataOf(ArrayType(element))))")
-        line("\(fewer) = sub i32 \(count), 1")
-        line("store i32 \(fewer), ptr \(field)")
-        line("br label %\(done)")
-        continueAt(other)
-        makeUnique(slot, ArrayType(element))
-        line("br label %\(done)")
-        continueAt(done)
+        builder.call("sable_frame_array_copy", .void, [slot, arrayMetadataOf(type)])
+        let fewer = builder.binary(.Subtract, count, builder.integer(.i32, 1), as: fewerName)
+        builder.store(fewer, field)
+        builder.branch(done)
+        builder.start(other)
+        makeUnique(text(slot), type)
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// The elements of a headerless array released, each where it is (destroyFrameArray).
-    fn releaseFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
+    fn releaseFrameArray(_ literal: BuiltinInst, _ array: LlvmValue, _ mayBeNull: Bool, emptied: LlvmValue? = none) {
         let element = (literal.type as! ArrayType).element
         let grows = frameArrays.grown.contains(literal)
         if element.isTrivial && !grows {
             return
         }
 
-        let done = mayBeNull ? newLabel("arraydone") : none
+        let done = mayBeNull ? builder.block("arraydone") : none
         if let done = done {
-            let empty = fresh()
-            let release = newLabel("arrayrelease")
-            line("\(empty) = icmp eq ptr \(array), null")
-            line("br i1 \(empty), label %\(done), label %\(release)")
-            continueAt(release)
+            let empty = builder.compare(.Equal, array, builder.null())
+            let release = builder.block("arrayrelease")
+            builder.branch(if: empty, done, release)
+            builder.start(release)
         }
 
         // Grown out of the frame: an array of the heap, released.
-        var gone: String? = none
+        var gone: LlvmBlock? = none
         if grows {
-            let moved = fresh()
-            let release = newLabel("arraymoved")
-            let inFrame = newLabel("arrayinframe")
-            gone = newLabel("arraygone")
-            line("\(moved) = icmp ne ptr \(array), \(frameBlock(literal))")
-            line("br i1 \(moved), label %\(release), label %\(inFrame)")
-            continueAt(release)
-            line("call void @sable_release(ptr \(array))")
-            line("br label %\(gone!)")
-            continueAt(inFrame)
+            let name = builder.name()
+            let release = builder.block("arraymoved")
+            let inFrame = builder.block("arrayinframe")
+            gone = builder.block("arraygone")
+            let moved = builder.compare(.NotEqual, array, frameBlock(literal), as: name)
+            builder.branch(if: moved, release, inFrame)
+            builder.start(release)
+            builder.call("sable_release", .void, [array])
+            builder.branch(gone!)
+            builder.start(inFrame)
         }
 
         let elements = frameElements(literal, array)
@@ -706,89 +666,71 @@ extension FunctionEmitter {
         } else if frameArrays.appended[literal] != none || grows {
             // As many as it holds: a loop over them.
             let count = frameCount(literal, array)
-            let entry = currentLabel
-            let head = newLabel("releasehead")
-            let body = newLabel("releasebody")
+            let entry = builder.here()
+            let head = builder.block("releasehead")
+            let body = builder.block("releasebody")
             // The release is blocks of its own: the loop comes round from a block after them.
-            let step = newLabel("releasenext")
-            let after = newLabel("released")
-            line("br label %\(head)")
-            continueAt(head)
-            let index = fresh()
-            let next = fresh()
-            let more = fresh()
-            line("\(index) = phi i64 [ 0, %\(entry) ], [ \(next), %\(step) ]")
-            line("\(more) = icmp slt i64 \(index), \(count)")
-            line("br i1 \(more), label %\(body), label %\(after)")
-            continueAt(body)
-            let at = fresh()
-            line("\(at) = \(elementAt(element, elements, index))")
-            if LlvmEmitter.held(element) {
-                opaqueWitness(element, LlvmEmitter.destroyWitness, [at])
-            } else {
-                let value = fresh()
-                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-                own(false, element, value)
-            }
-
-            line("br label %\(step)")
-            continueAt(step)
-            line("\(next) = add nuw nsw i64 \(index), 1")
-            line("br label %\(head)")
-            continueAt(after)
-        } else if LlvmEmitter.held(element) {
-            // Of a size known only at run time: each destroyed by its witness, where it is.
-            for i in 0..<literal.operands.count {
-                let at = fresh()
-                line("\(at) = \(elementAt(element, elements, "\(i)"))")
-                opaqueWitness(element, LlvmEmitter.destroyWitness, [at])
-            }
+            let step = builder.block("releasenext")
+            let after = builder.block("released")
+            builder.branch(head)
+            builder.start(head)
+            let index = builder.phi(.i64)
+            builder.addIncoming(index, builder.integer(.i64, 0), from: entry)
+            let nextName = builder.name()
+            let more = builder.compare(.SignedLess, index, count)
+            builder.branch(if: more, body, after)
+            builder.start(body)
+            releaseElement(element, elements, index)
+            builder.branch(step)
+            builder.start(step)
+            let next = builder.binary(.Add, index, builder.integer(.i64, 1), wraps: .Never, as: nextName)
+            builder.addIncoming(index, next, from: step)
+            builder.branch(head)
+            builder.start(after)
         } else {
             for i in 0..<literal.operands.count {
-                let at = fresh()
-                let value = fresh()
-                line("\(at) = \(elementAt(element, elements, "\(i)"))")
-                line("\(value) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-                own(false, element, value)
+                releaseElement(element, elements, builder.integer(.i64, i))
             }
         }
 
         // Its elements moved out of the frame to a buffer: the buffer freed.
         if grows {
             let room = frameRoomOf(literal, array)
-            let moved = fresh()
-            let free = newLabel("arrayfree")
-            line("\(moved) = icmp ne ptr \(elements), \(room)")
-            line("br i1 \(moved), label %\(free), label %\(gone!)")
-            continueAt(free)
-            let size = sizedAtRunTime(literal) ? opaqueStride(element) : "\(LlvmEmitter.size(element))"
-            line("call void @sable_frame_array_free(ptr \(array), i64 \(size))")
+            let moved = builder.compare(.NotEqual, elements, room)
+            let free = builder.block("arrayfree")
+            builder.branch(if: moved, free, gone!)
+            builder.start(free)
+            let size = sizedAtRunTime(literal) ? opaqueStride(element) : builder.integer(.i64, LlvmEmitter.size(element))
+            builder.call("sable_frame_array_free", .void, [array, size])
         }
 
         if let gone = gone {
-            line("br label %\(gone)")
-            continueAt(gone)
+            builder.branch(gone)
+            builder.start(gone)
         }
 
         // Emptied: the frame's again, as it was made, empty.
         if let slot = emptied {
             let frame = frameBlock(literal)
-            let room = frameRoomOf(literal, frame)
-            let countField = fresh()
-            let capacityField = fresh()
-            let elementsField = fresh()
-            line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 1")
-            line("store i64 0, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-            line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 2")
-            line("store i64 \(frameRoom(literal)), ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)")
-            line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(frame), i32 0, i32 3")
-            line("store ptr \(room), ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-            line("store ptr \(frame), ptr \(slot), !tbaa \(LlvmEmitter.tbaaReference)")
+            writeFrameHeader(literal, frame, frameRoomOf(literal, frame), 0)
+            builder.store(frame, slot, facts: [.Storage(.Reference)])
         }
 
         if let done = done {
-            line("br label %\(done)")
-            continueAt(done)
+            builder.branch(done)
+            builder.start(done)
+        }
+    }
+
+    /// An element of a headerless array released where it is: of a size
+    /// known only at run time, by its witness.
+    fn releaseElement(_ element: SilType, _ elements: LlvmValue, _ index: LlvmValue) {
+        let at = elementAddress(element, elements, index)
+        if LlvmEmitter.held(element) {
+            opaqueWitness(element, LlvmEmitter.destroyWitness, [at])
+        } else {
+            let type = LlvmEmitter.llvmType(element)
+            own(false, element, builder.load(type, at, facts: [.Storage(LlvmEmitter.storage(of: type))]))
         }
     }
 
@@ -802,19 +744,18 @@ extension FunctionEmitter {
     }
 
     /// What a read in a loop is told of the array the loop writes, which it is not: ', !noalias' and the array's scope, or nothing.
-    fn noAlias(_ read: BuiltinInst) -> String => read.aliasScope > 0 ? ", !noalias \(emitter.aliasScopeList(function, read.aliasScope))" : ""
+    fn noAlias(_ read: BuiltinInst) -> LlvmFact[>..] => read.aliasScope > 0 ? [.NoAlias(.named(emitter.aliasScopeList(function, read.aliasScope)))] : []
 
     /// The uncounted destroy of a closure: of the object its context is, which nothing else holds.
-    fn destroyContext(_ destroy: SilInstruction, _ closure: String) {
-        let context = fresh()
-        line("\(context) = extractvalue { ptr, ptr } \(closure), 1")
+    fn destroyContext(_ destroy: SilInstruction, _ closure: LlvmValue) {
+        let context = builder.part(closure, [1])
         if !destroyHeaderless(destroy, context) {
-            line("call void @sable_destroy_uncounted(ptr \(context))")
+            builder.call("sable_destroy_uncounted", .void, [context])
         }
     }
 
     /// The uncounted destroy of an object with no header: its deinits and its fields', in place.
-    fn destroyHeaderless(_ destroy: SilInstruction, _ pointer: String) -> Bool {
+    fn destroyHeaderless(_ destroy: SilInstruction, _ pointer: LlvmValue) -> Bool {
         // A headerless array: its elements released, where it may be in a
         // slot that never held it.
         if let array = frameArrays.destroys[destroy] {
@@ -827,7 +768,7 @@ extension FunctionEmitter {
         }
 
         if let helper = emitter.headerlessDestroy(alloc.classType, fieldsAlone(alloc)) {
-            line("call void \(helper)(ptr \(pointer))")
+            builder.call(self.pointer(helper), .void, [pointer])
         }
 
         return true
@@ -865,27 +806,19 @@ extension FunctionEmitter {
     /// rather than at each access: on macOS each is a call (#346). Asked of
     /// the runtime, not read as a thread-local here, which LLVM would find
     /// again in every block that uses it.
-    fn accessState() -> String {
+    fn accessState() -> LlvmValue {
         if let state = accessStateMade {
             return state
         }
 
-        let state = fresh()
+        let builder = self.builder
+        let state = builder.atEntry { builder.call("sable_access_state_here", .pointer, []) }
         accessStateMade = state
-        entryAllocas.append("  \(state) = call ptr @sable_access_state_here()\n")
         return state
     }
 
     /// The code a function value calls: itself, or a closure's first half.
-    fn code(_ value: SilValue, _ name: String) -> String {
-        if !(value.type is ThickFunctionType) {
-            return name
-        }
-
-        let code = fresh()
-        line("\(code) = extractvalue { ptr, ptr } \(name), 0")
-        return code
-    }
+    fn code(_ value: SilValue) -> LlvmValue => value.type is ThickFunctionType ? builder.part(self.value(value), [0]) : self.value(value)
 
     /// The same storage: the same address, or the same field of the same object or of the same storage.
     static fn sameAddress(_ first: SilValue, _ second: SilValue) -> Bool {
@@ -904,13 +837,14 @@ extension FunctionEmitter {
         return false
     }
 
-    fn threadLocalCache() -> (key: String, cell: String) {
+    fn threadLocalCache() -> (key: LlvmValue, cell: LlvmValue) {
         if let cache = threadLocalCacheMade {
             return cache
         }
 
-        let cache = (key: fresh(), cell: fresh())
-        entryAllocas.append("  \(cache.key) = alloca i64, align 8\n  \(cache.cell) = alloca i64, align 8\n  store i64 0, ptr \(cache.key)\n")
+        let cache = (key: builder.slot(.i64, align: 8), cell: builder.slot(.i64, align: 8))
+        let builder = self.builder
+        builder.atEntry { builder.store(builder.integer(.i64, 0), cache.key) }
         threadLocalCacheMade = cache
         return cache
     }
@@ -924,46 +858,27 @@ extension FunctionEmitter {
     /// (its generation, runtime/parallel.c), so a freed one is never found
     /// here. None found (0) is not remembered: what makes the value is then
     /// to run once.
-    fn findThreadLocal(_ key: String, _ result: () -> String) {
-        let cache = threadLocalCache()
-        let keySlot = cache.key
-        let cellSlot = cache.cell
-
-        let known = fresh()
-        let same = fresh()
-        let remembered = fresh()
-        let found = fresh()
-        let present = fresh()
-        let kept = fresh()
-        let hit = newLabel("thread_local_known")
-        let call = newLabel("thread_local_find")
-        let done = newLabel("thread_local_found")
-        line("\(known) = load i64, ptr \(keySlot)")
-        line("\(same) = icmp eq i64 \(known), \(key)")
-        line("br i1 \(same), label %\(hit), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
-        continueAt(hit)
-        line("\(remembered) = load i64, ptr \(cellSlot)")
-        line("br label %\(done)")
-        continueAt(call)
-        line("\(found) = call i64 @sable_thread_local_find(i64 \(key))")
-        line("\(present) = icmp ne i64 \(found), 0")
-        line("\(kept) = select i1 \(present), i64 \(key), i64 0")
-        line("store i64 \(kept), ptr \(keySlot)")
-        line("store i64 \(found), ptr \(cellSlot)")
-        line("br label %\(done)")
-        continueAt(done)
-        line("\(result()) = phi i64 [ \(remembered), %\(hit) ], [ \(found), %\(call) ]")
-    }
-
-    /// Where a field of an object is.
-    fn fieldAddress(_ name: String, _ object: String, _ classType: ClassType, _ index: Int) {
-        // Where its metadata, made at run time, says (#297).
-        if classType.isLaidOutAtRunTime {
-            line("\(name) = call ptr @sable_field_address(ptr \(object), i64 \(index), ptr \(opaqueMetadata(classType)))")
-            return
-        }
-
-        line("\(name) = getelementptr inbounds \(LlvmEmitter.objectType(classType)), ptr \(object), i32 0, i32 \(LlvmEmitter.objectSlot(classType, index))")
+    fn findThreadLocal(_ key: LlvmValue) -> LlvmValue {
+        let (keySlot, cellSlot) = threadLocalCache()
+        let hit = builder.block("thread_local_known")
+        let call = builder.block("thread_local_find")
+        let done = builder.block("thread_local_found")
+        let known = builder.load(.i64, keySlot)
+        let same = builder.compare(.Equal, known, key)
+        builder.branch(if: same, hit, call, facts: [.Weights(2000, 1)])
+        builder.start(hit)
+        let remembered = builder.load(.i64, cellSlot)
+        builder.branch(done)
+        builder.start(call)
+        let found = builder.call("sable_thread_local_find", .i64, [key])
+        let zero = builder.integer(.i64, 0)
+        let present = builder.compare(.NotEqual, found, zero)
+        let kept = builder.select(present, key, zero)
+        builder.store(kept, keySlot)
+        builder.store(found, cellSlot)
+        builder.branch(done)
+        builder.start(done)
+        return builder.phi(.i64, [(value: remembered, from: hit), (value: found, from: call)])
     }
 
     /// The metadata of a type unspecialised code holds indirectly: a type
@@ -971,7 +886,9 @@ extension FunctionEmitter {
     /// made at run time from its parts' where the function starts
     /// ('sable_aggregate_type', 'sable_tuple_type'), once per instance and
     /// kept at the call that asks.
-    fn opaqueMetadata(_ type: SilType) -> String {
+    fn opaqueMetadata(_ type: SilType) -> LlvmValue {
+        let builder = self.builder
+
         // A union of opaque types: made at run time from its members'.
         if let unionType = type as? OpaqueType, unionType.name.contains(SilGen.unionName) {
             let unionName = unionType.name
@@ -979,21 +896,13 @@ extension FunctionEmitter {
                 return joined
             }
 
-            var members: String[>..] = []
+            var members: LlvmValue[>..] = []
             for member in unionName.split(SilGen.unionName) {
                 members.append(opaqueMetadata(OpaqueType(String(member))))
             }
 
-            let array = fresh()
-            entryAllocas.append("  \(array) = alloca [\(members.count) x ptr], align 8\n")
-            for i in 0..<members.count {
-                let at = fresh()
-                entryAllocas.append("  \(at) = getelementptr inbounds [\(members.count) x ptr], ptr \(array), i32 0, i32 \(i)\n")
-                entryAllocas.append("  store ptr \(members[i]), ptr \(at)\n")
-            }
-
-            let joined = fresh()
-            entryAllocas.append("  \(joined) = call ptr @sable_structural_union_type(i64 \(members.count), ptr \(array))\n")
+            let array = listAtEntry(members)
+            let joined = builder.atEntry { builder.call("sable_structural_union_type", .pointer, [builder.integer(.i64, members.count), array]) }
             opaqueMetadataFound[unionName] = joined
             return joined
         }
@@ -1015,7 +924,7 @@ extension FunctionEmitter {
             return made
         }
 
-        var parts: String[>..] = []
+        var parts: LlvmValue[>..] = []
         if let tuple = type as? TupleType {
             for element in tuple.elements {
                 parts.append(partMetadata(element))
@@ -1025,7 +934,7 @@ extension FunctionEmitter {
                 if let payload = enumCase.payload {
                     parts.append(partMetadata(payload))
                 } else {
-                    parts.append("null")
+                    parts.append(builder.null())
                 }
             }
 
@@ -1052,42 +961,52 @@ extension FunctionEmitter {
             fatalError("no metadata made at run time for \(type.description) in \(function.name)")
         }
 
-        let list = fresh()
-        entryAllocas.append("  \(list) = alloca [\(parts.count) x ptr], align 8\n")
-        for i in 0..<parts.count {
-            let at = fresh()
-            entryAllocas.append("  \(at) = getelementptr inbounds [\(parts.count) x ptr], ptr \(list), i32 0, i32 \(i)\n")
-            entryAllocas.append("  store ptr \(parts[i]), ptr \(at)\n")
-        }
+        let list = listAtEntry(parts)
+        let cache = pointer(emitter.runtimeCache())
+        let made = builder.atEntry {
+            if type is TupleType {
+                return builder.call("sable_tuple_type", .pointer, [cache, builder.integer(.i64, parts.count), list])
+            }
 
-        let made = fresh()
-        let cache = emitter.runtimeCache()
-        if type is TupleType {
-            entryAllocas.append("  \(made) = call ptr @sable_tuple_type(ptr \(cache), i64 \(parts.count), ptr \(list))\n")
-        } else if type is ClassType {
-            entryAllocas.append("  \(made) = call ptr @sable_class_type(ptr \(cache), ptr \(emitter.aggregateShape(type as NominalType)), ptr \(list))\n")
-        } else {
-            entryAllocas.append("  \(made) = call ptr @sable_aggregate_type(ptr \(cache), ptr \(emitter.aggregateShape(type as! NominalType)), ptr \(list))\n")
+            let shape = self.pointer(self.emitter.aggregateShape(type as! NominalType))
+            return builder.call(type is ClassType ? "sable_class_type" : "sable_aggregate_type", .pointer, [cache, shape, list])
         }
 
         runtimeMetadata[key] = made
         return made
     }
 
+    /// Pointers put one after another in the frame, where the function
+    /// starts, for the runtime to read.
+    fn listAtEntry(_ parts: LlvmValue[>..]) -> LlvmValue {
+        let builder = self.builder
+        let type = LlvmType.array(parts.count, .pointer)
+        let list = builder.slot(type, align: 8)
+        builder.atEntry {
+            for i in 0..<parts.count {
+                builder.store(parts[i], builder.partAddress(list, type, [i]))
+            }
+        }
+
+        return list
+    }
+
     /// An associated type's metadata, found where the function starts: from
     /// the table of its base's conformance — one the function is given,
     /// through its bases, or the registry's — as its conformer binds it.
-    fn associatedMetadata(_ associated: SilAssociatedMetadata) -> String {
+    fn associatedMetadata(_ associated: SilAssociatedMetadata) -> LlvmValue {
         let baseMetadata = opaqueMetadata(OpaqueType(associated.base))
-        var table: String
+        var table: LlvmValue
         if let given = associated.table, let passed = hidden(given) {
             table = passed
             for step in associated.path {
                 table = entryTableEntry(table, LlvmEmitter.witnessTableBases, step)
             }
         } else {
-            table = fresh()
-            entryAllocas.append("  \(table) = call ptr @sable_witness_table_cached(ptr \(emitter.witnessCache()), ptr \(baseMetadata), ptr \(emitter.protocolDescriptor(associated.protocolName)))\n")
+            let cache = pointer(emitter.witnessCache())
+            let descriptor = pointer(emitter.protocolDescriptor(associated.protocolName))
+            let builder = self.builder
+            table = builder.atEntry { builder.call("sable_witness_table_cached", .pointer, [cache, baseMetadata, descriptor]) }
         }
 
         let made = entryTableEntry(table, LlvmEmitter.witnessTableAssociated, associated.index)
@@ -1099,9 +1018,9 @@ extension FunctionEmitter {
     /// function's own, or, for an unspecialised async function's resume and
     /// drop functions, its frame's field of that name, read where the
     /// function starts.
-    fn hidden(_ name: String) -> String? {
+    fn hidden(_ name: String) -> LlvmValue? {
         if let at = function.parameterNames.firstIndex(of: name), at < function.entry.arguments.count, function.hiddenFrame == none {
-            return "%p\(at)"
+            return parameters[at]
         }
 
         guard let frame = function.hiddenFrame else {
@@ -1117,32 +1036,30 @@ extension FunctionEmitter {
             return loaded
         }
 
-        let address = fresh()
-        let loaded = fresh()
-        entryAllocas.append("  \(address) = getelementptr inbounds \(LlvmEmitter.objectType(frame)), ptr %p0, i32 0, i32 \(LlvmEmitter.objectSlot(frame, frameField))\n")
-        entryAllocas.append("  \(loaded) = load ptr, ptr \(address)\n")
+        let builder = self.builder
+        let given = parameters[0]
+        let loaded = builder.atEntry {
+            builder.load(.pointer, builder.partAddress(given, LlvmEmitter.objectLayout(frame).llvm, [LlvmEmitter.objectSlot(frame, frameField)]))
+        }
+
         hiddenFields[name] = loaded
         return loaded
     }
 
     /// An entry of a witness table's array, read where the function starts.
-    fn entryTableEntry(_ table: String, _ tableField: Int, _ index: Int) -> String {
-        let at = fresh()
-        let array = fresh()
-        let slot = fresh()
-        let entry = fresh()
-        entryAllocas.append("  \(at) = getelementptr inbounds \(emitter.witnessTableRecord), ptr \(table), i32 0, i32 \(tableField)\n")
-        entryAllocas.append(emitter.loadRef(array, at))
-        entryAllocas.append("  \(slot) = getelementptr inbounds \(emitter.refType), ptr \(array), i64 \(index)\n")
-        entryAllocas.append(emitter.loadRef(entry, slot))
-        return entry
+    fn entryTableEntry(_ table: LlvmValue, _ tableField: Int, _ index: Int) -> LlvmValue {
+        let builder = self.builder
+        return builder.atEntry {
+            let array = self.loadRef(builder.partAddress(table, self.emitter.witnessTableRecord, [tableField]))
+            return self.loadRef(builder.advance(array, by: builder.integer(.i64, index), self.emitter.llvmRefType))
+        }
     }
 
     /// A class's field's metadata, for a class's made at run time: as a
     /// part's, but a reference to an object of a generic class of another
     /// generic type ('Log<Repo<T>>', in Repo<T>) is any reference, as making
     /// that one's would lead back here.
-    fn fieldMetadata(_ part: SilType) -> String {
+    fn fieldMetadata(_ part: SilType) -> LlvmValue {
         let isGeneric = { (type: SilType) in
             guard SilType.mentionsOpaque(type), let nominal = type as? NominalType else {
                 return false
@@ -1152,23 +1069,23 @@ extension FunctionEmitter {
         }
 
         if let classType = part as? ClassType, !classType.typeArguments.isEmpty, classType.typeArguments.contains(where: isGeneric) {
-            return emitter.typeMetadataGlobal(.object)
+            return pointer(emitter.typeMetadataGlobal(.object))
         }
 
         return partMetadata(part)
     }
 
     /// A part's metadata, for one made at run time: an indirect one's, an array of them's, or a constant.
-    fn partMetadata(_ part: SilType) -> String {
+    fn partMetadata(_ part: SilType) -> LlvmValue {
         if !SilType.mentionsOpaque(part) {
-            return emitter.typeMetadataGlobal(part)
+            return pointer(emitter.typeMetadataGlobal(part))
         }
 
+        let builder = self.builder
         if part is ArrayType || part is SliceType {
             let of = partMetadata(ArrayType.elementOf(part)!)
-            let made = fresh()
-            entryAllocas.append("  \(made) = call ptr @sable_\(part is SliceType ? "slice" : "array")_type(ptr \(emitter.runtimeCache()), ptr \(of))\n")
-            return made
+            let cache = pointer(emitter.runtimeCache())
+            return builder.atEntry { builder.call(part is SliceType ? "sable_slice_type" : "sable_array_type", .pointer, [cache, of]) }
         }
 
         // A function: two words, the second counted, as any closure is,
@@ -1191,7 +1108,7 @@ extension FunctionEmitter {
                 result = written.pointee
             }
 
-            var parts: String[>..] = []
+            var parts: LlvmValue[>..] = []
             var inouts = 0
             for (i, parameter) in parameters.enumerated() {
                 var seen = parameter
@@ -1210,74 +1127,63 @@ extension FunctionEmitter {
                 parts.append(partMetadata(error))
             }
 
-            let list = fresh()
-            entryAllocas.append("  \(list) = alloca [\(parts.count) x ptr], align 8\n")
-            for i in 0..<parts.count {
-                let at = fresh()
-                entryAllocas.append("  \(at) = getelementptr inbounds [\(parts.count) x ptr], ptr \(list), i32 0, i32 \(i)\n")
-                entryAllocas.append("  store ptr \(parts[i]), ptr \(at)\n")
-            }
-
-            let like = emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit)))
-            let made = fresh()
-            entryAllocas.append("  \(made) = call ptr @sable_function_type(ptr \(emitter.runtimeCache()), ptr \(like), i64 \(parameters.count), ptr \(list), i64 \(thrown == none ? 0 : 1), i64 \(inouts))\n")
-            return made
+            let list = listAtEntry(parts)
+            let like = pointer(emitter.typeMetadataGlobal(ThickFunctionType(FunctionType([], .unit))))
+            let cache = pointer(emitter.runtimeCache())
+            let count = builder.integer(.i64, parameters.count)
+            let throwing = builder.integer(.i64, thrown == none ? 0 : 1)
+            let changes = builder.integer(.i64, inouts)
+            return builder.atEntry { builder.call("sable_function_type", .pointer, [cache, like, count, list, throwing, changes]) }
         }
 
         return opaqueMetadata(part)
     }
 
     /// The size of an opaque type's values, read from its metadata where the function starts.
-    fn opaqueSize(_ type: SilType) -> String {
+    fn opaqueSize(_ type: SilType) -> LlvmValue {
         // One held in memory whose layout is known: a constant.
         if !SilType.isIndirect(type) {
-            return "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(type)), ptr null, i32 1) to i64)"
+            return builder.sizeOf(LlvmEmitter.llvmType(type))
         }
 
         if let size = opaqueSizes[type.description] {
             return size
         }
 
-        let of = opaqueMetadata(type)
-        let at = fresh()
-        let size = fresh()
-        entryAllocas.append("  \(at) = getelementptr inbounds %SableTypeMetadata, ptr \(of), i32 0, i32 \(LlvmEmitter.metadataSizeField)\n")
-        entryAllocas.append("  \(size) = load i64, ptr \(at)\(LlvmEmitter.metadataFieldFacts)\n")
+        let size = metadataNumber(opaqueMetadata(type), LlvmEmitter.metadataSizeField)
         opaqueSizes[type.description] = size
         return size
+    }
+
+    /// A number in a type's metadata, read where the function starts.
+    fn metadataNumber(_ metadata: LlvmValue, _ field: Int) -> LlvmValue {
+        let builder = self.builder
+        return builder.atEntry {
+            builder.load(.i64, builder.partAddress(metadata, RuntimeRecord.typeMetadata, [field]), facts: LoadFacts.metadataField)
+        }
     }
 
     /// A buffer for an opaque value, of its metadata's size, made where the
     /// function starts — one for each value, which a loop reuses, so the
     /// frame does not grow as it runs.
-    fn opaqueBuffer(_ type: SilType) -> String {
+    fn opaqueBuffer(_ type: SilType) -> LlvmValue {
         // One whose layout is known: storage of its type, live where it
         // is used (LlvmLifetimes): a struct a call returns, or one made
         // to pass by value, shares memory with others never live with it.
         if !SilType.isIndirect(type) {
-            let storage = fresh()
-            entryAllocas.append("  \(storage) = alloca \(LlvmEmitter.type(type)), align \(16.max(other: LlvmEmitter.align(type)))\n")
-            lifetimeSlots.append(storage)
-            return storage
+            return builder.slot(LlvmEmitter.llvmType(type), align: 16.max(other: LlvmEmitter.align(type)), whereUsed: true)
         }
 
-        let size = opaqueSize(type)
-        let buffer = fresh()
-        entryAllocas.append("  \(buffer) = alloca i8, i64 \(size), align 16\n")
-        return buffer
+        return builder.slot(bytes: opaqueSize(type), align: 16)
     }
 
     /// The stride of an opaque type's values in an array, read from its metadata where the function starts.
-    fn opaqueStride(_ type: SilType) -> String {
+    fn opaqueStride(_ type: SilType) -> LlvmValue {
         if let stride = opaqueStrides[type.description] {
             return stride
         }
 
-        let of = opaqueMetadata(type)
-        let at = fresh()
-        let stride = fresh()
-        entryAllocas.append("  \(at) = getelementptr inbounds %SableTypeMetadata, ptr \(of), i32 0, i32 \(LlvmEmitter.metadataStrideField)\n")
-        entryAllocas.append("  \(stride) = load i64, ptr \(at)\(LlvmEmitter.metadataFieldFacts)\n")
+        let stride = metadataNumber(opaqueMetadata(type), LlvmEmitter.metadataStrideField)
         opaqueStrides[type.description] = stride
         return stride
     }
@@ -1286,9 +1192,9 @@ extension FunctionEmitter {
     /// opaque element, the runtime's, made from the element's metadata the
     /// first time any code asks ('sable_array_metadata'), found where the
     /// function starts.
-    fn arrayMetadataOf(_ type: ArrayType) -> String {
+    fn arrayMetadataOf(_ type: ArrayType) -> LlvmValue {
         if !SilType.isIndirect(type.element) {
-            return emitter.arrayMetadata(type)
+            return pointer(emitter.arrayMetadata(type))
         }
 
         let element = type.element
@@ -1296,31 +1202,32 @@ extension FunctionEmitter {
             return metadata
         }
 
-        let cache = emitter.runtimeCache()
+        let cache = pointer(emitter.runtimeCache())
         let of = opaqueMetadata(element)
-        let metadata = fresh()
-        entryAllocas.append("  \(metadata) = call ptr @sable_array_metadata(ptr \(cache), ptr \(of))\n")
+        let builder = self.builder
+        let metadata = builder.atEntry { builder.call("sable_array_metadata", .pointer, [cache, of]) }
         opaqueArrays[element.description] = metadata
         return metadata
     }
 
     /// The address of an element of an array's buffer, by its index: by the stride, for an opaque one.
-    fn elementAt(_ element: SilType, _ elements: String, _ index: String) -> String {
+    fn elementAddress(_ element: SilType, _ elements: LlvmValue, _ index: LlvmValue) -> LlvmValue {
         if !SilType.isIndirect(element) {
-            return "getelementptr inbounds \(LlvmEmitter.type(element)), ptr \(elements), i64 \(index)"
+            return builder.advance(elements, by: index, LlvmEmitter.llvmType(element))
         }
 
-        let offset = fresh()
-        line("\(offset) = mul nsw i64 \(index), \(opaqueStride(element))")
-        return "getelementptr inbounds i8, ptr \(elements), i64 \(offset)"
+        let name = builder.name()
+        let offsetName = builder.name()
+        let offset = builder.binary(.Multiply, index, opaqueStride(element), wraps: .NoSigned, as: offsetName)
+        return builder.advance(elements, by: offset, .i8, as: name)
     }
 
     /// A value stored into an element's place: an opaque one moved there.
-    fn storeElement(_ element: SilType, _ value: String, _ at: String) {
+    fn storeElement(_ element: SilType, _ value: LlvmValue, _ at: LlvmValue) {
         if LlvmEmitter.held(element) {
             opaqueMove(element, at, value)
         } else {
-            line("store \(LlvmEmitter.type(element)) \(value), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
+            builder.store(value, at, facts: [.Storage(LlvmEmitter.storage(of: LlvmEmitter.llvmType(element)))])
         }
     }
 
@@ -1329,87 +1236,58 @@ extension FunctionEmitter {
     /// targets not at all (AArch64 without +bf16, LLVM 18) and narrowed
     /// from a double on others through a float, rounding twice. This is the
     /// float a BF16 widens to exactly: its bits, the float's top sixteen.
-    fn bf16ToFloat(_ value: String) -> String {
-        let wide = fresh()
-        let shifted = fresh()
-        let result = fresh()
-        line("\(wide) = zext i16 \(value) to i32")
-        line("\(shifted) = shl i32 \(wide), 16")
-        line("\(result) = bitcast i32 \(shifted) to float")
-        return result
+    fn bf16ToFloat(_ value: LlvmValue) -> LlvmValue {
+        let wide = builder.convert(.ZeroExtend, value, to: .i32)
+        let shifted = builder.binary(.ShiftLeft, wide, builder.integer(.i32, 16))
+        return builder.convert(.Bits, shifted, to: .float)
     }
 
     /// The double a BF16 widens to exactly.
-    fn bf16ToDouble(_ value: String) -> String {
-        let result = fresh()
-        line("\(result) = fpext float \(bf16ToFloat(value)) to double")
-        return result
+    fn bf16ToDouble(_ value: LlvmValue) -> LlvmValue {
+        let name = builder.name()
+        return builder.convert(.FloatExtend, bf16ToFloat(value), to: .double, as: name)
     }
 
     /// The float rounded to the nearest BF16, ties to even, as
     /// 'BFloat16.FromSingle': a NaN stays one, made quiet.
-    fn floatToBf16(_ value: String, _ result: String) {
-        let bits = fresh()
-        let high = fresh()
-        let odd = fresh()
-        let bias = fresh()
-        let rounded = fresh()
-        let roundedHigh = fresh()
-        let quiet = fresh()
-        let isNaN = fresh()
-        let chosen = fresh()
-        line("\(bits) = bitcast float \(value) to i32")
-        line("\(high) = lshr i32 \(bits), 16")
-        line("\(odd) = and i32 \(high), 1")
-        line("\(bias) = add i32 \(odd), 32767")
-        line("\(rounded) = add i32 \(bits), \(bias)")
-        line("\(roundedHigh) = lshr i32 \(rounded), 16")
-        line("\(quiet) = or i32 \(high), 64")
-        line("\(isNaN) = fcmp uno float \(value), \(value)")
-        line("\(chosen) = select i1 \(isNaN), i32 \(quiet), i32 \(roundedHigh)")
-        line("\(result) = trunc i32 \(chosen) to i16")
+    fn floatToBf16(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let bits = builder.convert(.Bits, value, to: .i32)
+        let high = builder.binary(.ShiftRightLogical, bits, builder.integer(.i32, 16))
+        let odd = builder.binary(.And, high, builder.integer(.i32, 1))
+        let bias = builder.binary(.Add, odd, builder.integer(.i32, 32767))
+        let rounded = builder.binary(.Add, bits, bias)
+        let roundedHigh = builder.binary(.ShiftRightLogical, rounded, builder.integer(.i32, 16))
+        let quiet = builder.binary(.Or, high, builder.integer(.i32, 64))
+        let isNaN = builder.compareFloats(.Unordered, value, value)
+        let chosen = builder.select(isNaN, quiet, roundedHigh)
+        return builder.convert(.Truncate, chosen, to: .i16, as: name)
     }
 
     /// The double rounded once to the nearest BF16, as
     /// 'BFloat16.FromDouble': through a float rounded to odd, its last bit
     /// set where anything was cut off, so the second rounding never lands
     /// on a tie the first made. A NaN is the quiet one.
-    fn doubleToBf16(_ value: String, _ result: String) {
-        let single = fresh()
-        let back = fresh()
-        let inexact = fresh()
-        let magnitude = fresh()
-        let finite = fresh()
-        let adjust = fresh()
-        let bits = fresh()
-        let backMagnitude = fresh()
-        let valueMagnitude = fresh()
-        let away = fresh()
-        let down = fresh()
-        let towardZero = fresh()
-        let odd = fresh()
-        let adjusted = fresh()
-        let oddSingle = fresh()
-        let narrowed = fresh()
-        let isNaN = fresh()
-        line("\(single) = fptrunc double \(value) to float")
-        line("\(back) = fpext float \(single) to double")
-        line("\(inexact) = fcmp one double \(back), \(value)")
-        line("\(magnitude) = call float @llvm.fabs.f32(float \(single))")
-        line("\(finite) = fcmp one float \(magnitude), 0x7FF0000000000000")
-        line("\(adjust) = and i1 \(inexact), \(finite)")
-        line("\(bits) = bitcast float \(single) to i32")
-        line("\(backMagnitude) = call double @llvm.fabs.f64(double \(back))")
-        line("\(valueMagnitude) = call double @llvm.fabs.f64(double \(value))")
-        line("\(away) = fcmp ogt double \(backMagnitude), \(valueMagnitude)")
-        line("\(down) = sub i32 \(bits), 1")
-        line("\(towardZero) = select i1 \(away), i32 \(down), i32 \(bits)")
-        line("\(odd) = or i32 \(towardZero), 1")
-        line("\(adjusted) = select i1 \(adjust), i32 \(odd), i32 \(bits)")
-        line("\(oddSingle) = bitcast i32 \(adjusted) to float")
-        floatToBf16(oddSingle, narrowed)
-        line("\(isNaN) = fcmp uno double \(value), \(value)")
-        line("\(result) = select i1 \(isNaN), i16 32704, i16 \(narrowed)")
+    fn doubleToBf16(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue {
+        let single = builder.convert(.FloatTruncate, value, to: .float)
+        let back = builder.convert(.FloatExtend, single, to: .double)
+        let inexact = builder.compareFloats(.NotEqual, back, value)
+        let magnitude = builder.call("llvm.fabs.f32", .float, [single])
+        let finite = builder.compareFloats(.NotEqual, magnitude, builder.float(.float, .infinity))
+        let adjust = builder.binary(.And, inexact, finite)
+        let bits = builder.convert(.Bits, single, to: .i32)
+        let backMagnitude = builder.call("llvm.fabs.f64", .double, [back])
+        let valueMagnitude = builder.call("llvm.fabs.f64", .double, [value])
+        let away = builder.compareFloats(.Greater, backMagnitude, valueMagnitude)
+        let down = builder.binary(.Subtract, bits, builder.integer(.i32, 1))
+        let towardZero = builder.select(away, down, bits)
+        let odd = builder.binary(.Or, towardZero, builder.integer(.i32, 1))
+        let adjusted = builder.select(adjust, odd, bits)
+        let oddSingle = builder.convert(.Bits, adjusted, to: .float)
+        let narrowedName = builder.name()
+        let isNaNName = builder.name()
+        let narrowed = floatToBf16(oddSingle, as: narrowedName)
+        let isNaN = builder.compareFloats(.Unordered, value, value, as: isNaNName)
+        return builder.select(isNaN, builder.integer(.i16, 32704), narrowed, as: name)
     }
 
     /// An F16 on wasm32 is its bits, an i16 (LlvmEmitter.halfBits), and
@@ -1419,28 +1297,16 @@ extension FunctionEmitter {
     /// operation on a half. (LLVM 21 and later upgrade them to an 'fpext'
     /// and an 'fptrunc', and build what they fold into.) The float a half
     /// widens to exactly.
-    fn halfToFloat(_ value: String) -> String {
-        let result = fresh()
-        line("\(result) = call float \(intrinsic("llvm.convert.from.fp16.f32", "float", ["i16"]))(i16 \(value))")
-        return result
-    }
+    fn halfToFloat(_ value: LlvmValue) -> LlvmValue => builder.callIntrinsic("llvm.convert.from.fp16.f32", .float, [value])
 
     /// The double a half widens to exactly.
-    fn halfToDouble(_ value: String) -> String {
-        let result = fresh()
-        line("\(result) = call double \(intrinsic("llvm.convert.from.fp16.f64", "double", ["i16"]))(i16 \(value))")
-        return result
-    }
+    fn halfToDouble(_ value: LlvmValue) -> LlvmValue => builder.callIntrinsic("llvm.convert.from.fp16.f64", .double, [value])
 
     /// The float rounded once to the nearest half, ties to even.
-    fn floatToHalf(_ value: String, _ result: String) {
-        line("\(result) = call i16 \(intrinsic("llvm.convert.to.fp16.f32", "i16", ["float"]))(float \(value))")
-    }
+    fn floatToHalf(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => builder.callIntrinsic("llvm.convert.to.fp16.f32", .i16, [value], as: name)
 
     /// The double rounded once to the nearest half, ties to even.
-    fn doubleToHalf(_ value: String, _ result: String) {
-        line("\(result) = call i16 \(intrinsic("llvm.convert.to.fp16.f64", "i16", ["double"]))(double \(value))")
-    }
+    fn doubleToHalf(_ value: LlvmValue, as name: LlvmName = .Next) -> LlvmValue => builder.callIntrinsic("llvm.convert.to.fp16.f64", .i16, [value], as: name)
 
     /// A BF16's intrinsic: on the double it widens to exactly, then narrowed
     /// once — as the interpreter computes it, and with nothing asked of the
@@ -1448,51 +1314,40 @@ extension FunctionEmitter {
     /// and its exponent, from its bits and the float it widens to. An F16's
     /// on wasm32, which is its bits too (LlvmEmitter.halfBits), the same
     /// way: the double rounds once to the half, as a half's own would.
-    fn bitsFloatIntrinsic(_ op: String, _ type: SilType, _ builtin: BuiltinInst, _ operands: String[>..]) -> Bool {
+    fn bitsFloatIntrinsic(_ op: String, _ type: SilType, _ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
+        let given = builtin.operands.map { self.value($0) }
         let widened = { (index: Int) in
             if builtin.operands[index].type != type {
-                return operands[index]
+                return given[index]
             }
 
-            return type == .f16 ? self.halfToDouble(operands[index]) : self.bf16ToDouble(operands[index])
+            return type == .f16 ? self.halfToDouble(given[index]) : self.bf16ToDouble(given[index])
         }
 
-        let narrowed = { (wide: String) in
-            let name = self.fresh()
-            self.names[builtin] = name
-            if type == .f16 {
-                self.doubleToHalf(wide, name)
-            } else {
-                self.doubleToBf16(wide, name)
-            }
-
-            return name
+        let narrow = { (wide: LlvmValue) in
+            let name = builder.name()
+            self.define(builtin, type == .f16 ? self.doubleToHalf(wide, as: name) : self.doubleToBf16(wide, as: name))
         }
 
         match op {
             case "sqrt", "floor", "ceil", "trunc", "round", "round_even" => {
                 let x = widened(0)
-                let computed = fresh()
-                line("\(computed) = call double @llvm.\(op == "round_even" ? "nearbyint" : op).f64(double \(x))")
-                _ = narrowed(computed)
+                narrow(builder.call("llvm.\(op == "round_even" ? "nearbyint" : op).f64", .double, [x]))
                 return true
             }
 
             case "copysign", "minimum", "maximum" => {
                 let x = widened(0)
                 let y = widened(1)
-                let computed = fresh()
-                line("\(computed) = call double @llvm.\(op).f64(double \(x), double \(y))")
-                _ = narrowed(computed)
+                narrow(builder.call("llvm.\(op).f64", .double, [x, y]))
                 return true
             }
 
             case "remainder" => {
                 let x = widened(0)
                 let y = widened(1)
-                let computed = fresh()
-                line("\(computed) = call double @remainder(double \(x), double \(y))")
-                _ = narrowed(computed)
+                narrow(builder.call("remainder", .double, [x, y]))
                 return true
             }
 
@@ -1500,74 +1355,49 @@ extension FunctionEmitter {
                 let x = widened(0)
                 let y = widened(1)
                 let z = widened(2)
-                let computed = fresh()
-                line("\(computed) = call double @llvm.fma.f64(double \(x), double \(y), double \(z))")
-                _ = narrowed(computed)
+                narrow(builder.call("llvm.fma.f64", .double, [x, y, z]))
                 return true
             }
 
             case "scale" => {
                 let x = widened(0)
-                let low = fresh()
-                let clamped = fresh()
-                let power = fresh()
-                let computed = fresh()
-                line("\(low) = call i64 @llvm.smax.i64(i64 \(operands[1]), i64 -100000)")
-                line("\(clamped) = call i64 @llvm.smin.i64(i64 \(low), i64 100000)")
-                line("\(power) = trunc i64 \(clamped) to i32")
-                line("\(computed) = call double @llvm.ldexp.f64.i32(double \(x), i32 \(power))")
-                _ = narrowed(computed)
+                let low = builder.call("llvm.smax.i64", .i64, [given[1], builder.integer(.i64, -100000)])
+                let clamped = builder.call("llvm.smin.i64", .i64, [low, builder.integer(.i64, 100000)])
+                let power = builder.convert(.Truncate, clamped, to: .i32)
+                narrow(builder.call("llvm.ldexp.f64.i32", .double, [x, power]))
                 return true
             }
 
             case "exponent" => {
                 let x = widened(0)
-                let parts = fresh()
-                let exponent = fresh()
-                let less = fresh()
-                let wide = fresh()
-                let magnitude = fresh()
-                let finite = fresh()
-                let isZero = fresh()
-                let unlessZero = fresh()
-                line("\(parts) = call { double, i32 } @llvm.frexp.f64.i32(double \(x))")
-                line("\(exponent) = extractvalue { double, i32 } \(parts), 1")
-                line("\(less) = sub i32 \(exponent), 1")
-                line("\(wide) = sext i32 \(less) to i64")
-                line("\(magnitude) = call double @llvm.fabs.f64(double \(x))")
-                line("\(finite) = fcmp olt double \(magnitude), \(FunctionEmitter.floatInfinity)")
-                line("\(isZero) = fcmp oeq double \(magnitude), \(FunctionEmitter.floatZero)")
-                line("\(unlessZero) = select i1 \(finite), i64 \(wide), i64 \(Int.max)")
-                let result = fresh()
-                names[builtin] = result
-                line("\(result) = select i1 \(isZero), i64 \(Int.min), i64 \(unlessZero)")
+                let parts = builder.call("llvm.frexp.f64.i32", .structure([.double, .i32]), [x])
+                let exponent = builder.part(parts, [1])
+                let less = builder.binary(.Subtract, exponent, builder.integer(.i32, 1))
+                let wide = builder.convert(.SignExtend, less, to: .i64)
+                let magnitude = builder.call("llvm.fabs.f64", .double, [x])
+                let finite = builder.compareFloats(.Less, magnitude, builder.float(.double, .infinity))
+                let isZero = builder.compareFloats(.Equal, magnitude, builder.float(.double, 0.0))
+                let unlessZero = builder.select(finite, wide, builder.integer(.i64, .max))
+                define(builtin, builder.select(isZero, builder.integer(.i64, .min), unlessZero))
                 return true
             }
 
             // As any float's: the bits one away from zero, or toward it.
             case "next_up" => {
                 let x = widened(0)
-                let bits = fresh()
-                let up = fresh()
-                let down = fresh()
-                let positive = fresh()
-                let stepped = fresh()
-                let isZero = fresh()
-                let fromZero = fresh()
-                let isStuck = fresh()
-                let value = fresh()
-                line("\(bits) = or i16 \(operands[0]), 0")
-                line("\(up) = add i16 \(bits), 1")
-                line("\(down) = sub i16 \(bits), 1")
-                line("\(positive) = fcmp ogt double \(x), \(FunctionEmitter.floatZero)")
-                line("\(stepped) = select i1 \(positive), i16 \(up), i16 \(down)")
-                line("\(isZero) = fcmp oeq double \(x), \(FunctionEmitter.floatZero)")
-                line("\(fromZero) = select i1 \(isZero), i16 1, i16 \(stepped)")
-                line("\(value) = or i16 \(fromZero), 0")
-                line("\(isStuck) = fcmp ueq double \(x), \(FunctionEmitter.floatInfinity)")
-                let result = fresh()
-                names[builtin] = result
-                line("\(result) = select i1 \(isStuck), i16 \(operands[0]), i16 \(value)")
+                let zero = builder.float(.double, 0.0)
+                let one = builder.integer(.i16, 1)
+                let bits = builder.binary(.Or, given[0], builder.integer(.i16, 0))
+                let up = builder.binary(.Add, bits, one)
+                let down = builder.binary(.Subtract, bits, one)
+                let positive = builder.compareFloats(.Greater, x, zero)
+                let stepped = builder.select(positive, up, down)
+                let isZero = builder.compareFloats(.Equal, x, zero)
+                let fromZero = builder.select(isZero, one, stepped)
+                let isStuckName = builder.name()
+                let value = builder.binary(.Or, fromZero, builder.integer(.i16, 0))
+                let isStuck = builder.compareFloats(.UnorderedEqual, x, builder.float(.double, .infinity), as: isStuckName)
+                define(builtin, builder.select(isStuck, given[0], value))
                 return true
             }
 
@@ -1584,13 +1414,14 @@ extension FunctionEmitter {
     /// they are inlined. An ordering an instruction cannot take is the
     /// nearest one it can (the library refuses such a one before it gets
     /// here). A Bool is a byte in memory.
-    fn atomic(_ builtin: BuiltinInst, _ operands: String[>..], _ result: @escaping () -> String) {
-        let orderings: String[>..] = ["monotonic", "acquire", "release", "acq_rel", "seq_cst"]
+    fn atomic(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let orderings: LlvmOrdering[>..] = [.Monotonic, .Acquire, .Release, .AcquireRelease, .SequentiallyConsistent]
         if builtin.name == "atomic_fence" {
             // A relaxed fence orders nothing: it is no instruction at all.
-            ordered(operands[0], none, { ordering in
+            _ = ordered(value(builtin.operands[0]), none, { ordering in
                 if ordering != 0 {
-                    self.line("fence \(orderings[ordering])")
+                    builder.fence(orderings[ordering])
                 }
 
                 return none
@@ -1603,90 +1434,73 @@ extension FunctionEmitter {
         let op = String(head.dropFirst(7))
         let type = SilType.atomicTypes.first(where: { $0.description == typeName })!
         let isBool = type == .bool
-        let stored = isBool ? "i8" : LlvmEmitter.type(type)
+        let stored = isBool ? .i8 : LlvmEmitter.llvmType(type)
         let align = TypeLayout.size(type)
         let signed = SilType.integerInfo(type)?.signed ?? false
-        let at = rawAddress(operands[0])
+        let at = rawAddress(value(builtin.operands[0]))
 
-        let widened = { (value: String) in
-            if !isBool {
-                return value
-            }
-
-            let wide = self.fresh()
-            self.line("\(wide) = zext i1 \(value) to i8")
-            return wide
+        let widened = { (index: Int) in
+            let given = self.value(builtin.operands[index])
+            return isBool ? builder.convert(.ZeroExtend, given, to: .i8) : given
         }
 
         // What is read at the raw address, frozen (LlvmEmitterFacts.sb): the
         // memory may never have been written.
-        let narrowed = { (value: String) in
-            let frozen = self.fresh()
-            self.line("\(frozen) = freeze \(stored) \(value)")
-            if !isBool {
-                return frozen
-            }
-
-            let narrow = self.fresh()
-            self.line("\(narrow) = icmp ne i8 \(frozen), 0")
-            return narrow
+        let narrowed = { (value: LlvmValue) in
+            let frozen = builder.freeze(value)
+            return isBool ? builder.compare(.NotEqual, frozen, builder.integer(.i8, 0)) : frozen
         }
 
         match op {
             case "load" => {
-                ordered(operands[1], LlvmEmitter.type(type), { ordering in
-                    let loaded = self.fresh()
+                define(builtin, ordered(value(builtin.operands[1]), LlvmEmitter.llvmType(type), { ordering in
                     let taken = ordering == 2 ? 0 : ordering == 3 ? 1 : ordering
-                    self.line("\(loaded) = load atomic \(stored), ptr \(at) \(orderings[taken]), align \(align)")
-                    return narrowed(loaded)
-                }, result: result)
+                    return narrowed(builder.load(stored, at, align: align, ordering: orderings[taken]))
+                })!)
             }
 
             case "store" => {
-                let value = widened(operands[1])
-                ordered(operands[2], none, { ordering in
+                let value = widened(1)
+                _ = ordered(self.value(builtin.operands[2]), none, { ordering in
                     let taken = ordering == 1 ? 0 : ordering == 3 ? 2 : ordering
-                    self.line("store atomic \(stored) \(value), ptr \(at) \(orderings[taken]), align \(align)")
+                    builder.store(value, at, align: align, ordering: orderings[taken])
                     return none
                 })
             }
 
             case "compare_exchange", "compare_exchange_weak" => {
-                let expected = widened(operands[1])
-                let desired = widened(operands[2])
-                let tupleType = LlvmEmitter.type(builtin.type)
-                ordered(operands[3], tupleType, { ordering in
+                let expected = widened(1)
+                let desired = widened(2)
+                let tupleType = LlvmEmitter.llvmType(builtin.type)
+                define(builtin, ordered(value(builtin.operands[3]), tupleType, { ordering in
                     let failure = ordering == 2 ? 0 : ordering == 3 ? 1 : ordering
-                    let pair = self.fresh()
-                    let old = self.fresh()
-                    let swapped = self.fresh()
-                    let first = self.fresh()
-                    let both = self.fresh()
-                    self.line("\(pair) = cmpxchg \(op == "compare_exchange_weak" ? "weak " : "")ptr \(at), \(stored) \(expected), \(stored) \(desired) \(orderings[ordering]) \(orderings[failure]), align \(align)")
-                    self.line("\(old) = extractvalue { \(stored), i1 } \(pair), 0")
-                    self.line("\(swapped) = extractvalue { \(stored), i1 } \(pair), 1")
-                    self.line("\(first) = insertvalue \(tupleType) undef, \(LlvmEmitter.type(type)) \(narrowed(old)), 0")
-                    self.line("\(both) = insertvalue \(tupleType) \(first), i1 \(swapped), 1")
-                    return both
-                }, result: result)
+                    let pair = builder.compareExchange(at, expected, desired, orderings[ordering], orderings[failure], align: align, mayFail: op == "compare_exchange_weak")
+                    let old = builder.part(pair, [0])
+                    let swapped = builder.part(pair, [1])
+                    let firstName = builder.name()
+                    let bothName = builder.name()
+                    let first = builder.setPart(builder.undefined(tupleType), [0], narrowed(old), as: firstName)
+                    return builder.setPart(first, [1], swapped, as: bothName)
+                })!)
             }
 
             default => {
-                var rmw = op
-                if op == "exchange" {
-                    rmw = "xchg"
-                } else if op == "min" {
-                    rmw = signed ? "min" : "umin"
-                } else if op == "max" {
-                    rmw = signed ? "max" : "umax"
+                let change: LlvmAtomicChange = match op {
+                    case "exchange" => .Exchange
+                    case "add"      => .Add
+                    case "sub"      => .Subtract
+                    case "and"      => .And
+                    case "or"       => .Or
+                    case "xor"      => .Xor
+                    case "min"      => signed ? .MinimumSigned : .MinimumUnsigned
+                    case "max"      => signed ? .MaximumSigned : .MaximumUnsigned
+                    default         => fatalError("no atomic operation '\(op)'")
                 }
 
-                let operand = widened(operands[1])
-                ordered(operands[2], LlvmEmitter.type(type), { ordering in
-                    let found = self.fresh()
-                    self.line("\(found) = atomicrmw \(rmw) ptr \(at), \(stored) \(operand) \(orderings[ordering]), align \(align)")
-                    return narrowed(found)
-                }, result: result)
+                let operand = widened(1)
+                define(builtin, ordered(value(builtin.operands[2]), LlvmEmitter.llvmType(type), { ordering in
+                    narrowed(builder.change(at, change, operand, orderings[ordering], align: align))
+                })!)
             }
         }
     }
@@ -1694,49 +1508,42 @@ extension FunctionEmitter {
     /// A branch for each memory ordering, 0 to 4, of the Int given —
     /// anything else taken as 4 — each emitted by 'body', and their values,
     /// of the type given, joined in the result.
-    fn ordered(_ ordering: String, _ type: String?, _ body: (Int) -> String?, result: (() -> String)? = none) {
-        let join = newLabel("ordered")
-        var orderingLabels: String[>..] = []
+    fn ordered(_ ordering: LlvmValue, _ type: LlvmType?, _ body: (Int) -> LlvmValue?) -> LlvmValue? {
+        let join = builder.block("ordered")
+        var blocks: LlvmBlock[>..] = []
+        var cases: (value: Int, target: LlvmBlock)[>..] = []
         for i in 0..<5 {
-            orderingLabels.append(newLabel("ordering\(i)"))
+            blocks.append(builder.block("ordering\(i)"))
+            if i < 4 {
+                cases.append((value: i, target: blocks[i]))
+            }
         }
 
-        line("switch i64 \(ordering), label %\(orderingLabels[4]) [ i64 0, label %\(orderingLabels[0]) i64 1, label %\(orderingLabels[1]) i64 2, label %\(orderingLabels[2]) i64 3, label %\(orderingLabels[3]) ]")
-        var reaching: (value: String, label: String)[>..] = []
+        builder.branch(on: ordering, cases, otherwise: blocks[4])
+        var reaching: (value: LlvmValue, from: LlvmBlock)[>..] = []
         for i in 0..<5 {
-            continueAt(orderingLabels[i])
+            builder.start(blocks[i])
             if let value = body(i) {
-                reaching.append((value: value, label: currentLabel))
+                reaching.append((value: value, from: builder.here()))
             }
 
-            line("br label %\(join)")
+            builder.branch(join)
         }
 
-        continueAt(join)
-        if let type = type, let result = result {
-            var phis: String[>..] = []
-            for v in reaching {
-                phis.append("[ \(v.value), %\(v.label) ]")
-            }
-
-            line("\(result()) = phi \(type) \(phis.joined(separator: ", "))")
-        }
+        builder.start(join)
+        return type.map { self.builder.phi($0, reaching) }
     }
 
     /// A raw address, an Int, as a pointer.
-    fn rawAddress(_ address: String) -> String {
-        let pointer = fresh()
-        line("\(pointer) = inttoptr i64 \(address) to ptr")
-        return pointer
-    }
+    fn rawAddress(_ address: LlvmValue) -> LlvmValue => builder.convert(.IntegerToPointer, address, to: .pointer)
 
     /// An opaque value moved from one place to another: its bits, as every type's take is.
-    fn opaqueMove(_ type: SilType, _ destination: String, _ source: String) {
-        line("call void @llvm.memmove.p0.p0.i64(ptr \(destination), ptr \(source), i64 \(opaqueSize(type)), i1 false)")
+    fn opaqueMove(_ type: SilType, _ destination: LlvmValue, _ source: LlvmValue) {
+        builder.call("llvm.memmove.p0.p0.i64", .void, [destination, source, opaqueSize(type), builder.boolean(false)])
     }
 
     /// One of an opaque type's value witnesses, called on its values' addresses and its metadata.
-    fn opaqueWitness(_ type: SilType, _ witness: Int, _ addresses: String[>..]) {
+    fn opaqueWitness(_ type: SilType, _ witness: Int, _ addresses: LlvmValue[>..]) {
         // One whose layout is known (an inline array, or what holds one):
         // its bits moved, and what it holds copied or destroyed in place.
         if !SilType.isIndirect(type) {
@@ -1763,36 +1570,19 @@ extension FunctionEmitter {
         }
 
         let metadata = opaqueMetadata(type)
-        let witnesses = fresh()
-        let table = fresh()
-        let at = fresh()
-        let code = fresh()
-        line("\(witnesses) = getelementptr inbounds %SableTypeMetadata, ptr \(metadata), i32 0, i32 \(LlvmEmitter.metadataWitnessesField)")
-        line("\(table) = load ptr, ptr \(witnesses)\(LlvmEmitter.invariantLoad)")
-        line("\(at) = getelementptr inbounds %SableValueWitnesses, ptr \(table), i32 0, i32 \(witness)")
-        line("\(code) = load ptr, ptr \(at)\(LlvmEmitter.invariantLoad)")
-        var passed: String[>..] = []
-        for address in addresses {
-            passed.append("ptr \(address)")
-        }
-
-        line("call void \(code)(\(passed.joined(separator: ", ")), ptr \(metadata))")
+        let witnesses = builder.partAddress(metadata, RuntimeRecord.typeMetadata, [LlvmEmitter.metadataWitnessesField])
+        let table = builder.load(.pointer, witnesses, facts: LoadFacts.unchanging)
+        let at = builder.partAddress(table, RuntimeRecord.valueWitnesses, [witness])
+        let code = builder.load(.pointer, at, facts: LoadFacts.unchanging)
+        var arguments = addresses
+        arguments.append(metadata)
+        builder.call(code, .void, arguments)
     }
 
     /// A slot made where the function starts, its lifetime marked where
     /// it is used (LlvmLifetimes), so that scratch never live at once
     /// shares memory.
-    fn scratch(_ type: String, align: Int = 0) -> String {
-        let name = fresh()
-        entryAllocas.append("  ")
-        entryAllocas.append(name)
-        entryAllocas.append(" = alloca ")
-        entryAllocas.append(type)
-        entryAllocas.append(align > 0 ? ", align \(align)" : "")
-        entryAllocas.append("\n")
-        lifetimeSlots.append(name)
-        return name
-    }
+    fn scratch(_ type: LlvmType, align: Int = 0) -> LlvmValue => builder.slot(type, align: align, whereUsed: true)
 
     /// The node for a lexical scope of the function (DebugInfo.scope).
     fn scopeNode(_ scope: Int) -> String => debug!.scope(function.header, scope, suffix)
@@ -1803,7 +1593,7 @@ extension FunctionEmitter {
     /// storage the caller lends, or an object it keeps alive. Read before it
     /// is known to be needed, it faults no more than when it is: what lets
     /// LLVM load an array's buffer once before a loop that may not go round.
-    static fn dereferenceable(_ argument: SilArgument) -> String {
+    static fn dereferenceable(_ argument: SilArgument) -> LlvmAttribute[>..] {
         var size = 0
         var align = 1
         if let address = argument.type as? AddressType, !SilType.isIndirect(address.pointee), !SilType.mentionsOpaque(address.pointee) {
@@ -1814,7 +1604,7 @@ extension FunctionEmitter {
             align = TypeLayout.pointerBytes
         }
 
-        return size > 0 ? " dereferenceable(\(size)) align \(align.min(other: LlvmEmitter.heapAlign))" : ""
+        return size > 0 ? [.Dereferenceable(size), .Aligned(align.min(other: LlvmEmitter.heapAlign))] : []
     }
 
     public fn emit() -> String {
@@ -1822,82 +1612,25 @@ extension FunctionEmitter {
         // source of its own, is artificial, its code all at line 0.
         if let info = debug {
             scope = info.subprogram(function.header, suffix)
-            dbg = entryLocation
+            builder.place = entryLocation
         }
 
-        for i in 0..<function.blocks.count {
-            labels[function.blocks[i]] = "bb\(i)"
+        // Sable has no unwinding: an error is a returned value and a trap
+        // ends the program. Said, LLVM needs no unwind paths for calls.
+        var linkage = emitter.linkage(function.name)
+        if !suffix.isEmpty && linkage == LlvmEmitter.ownedLinkage {
+            linkage = .Internal
         }
 
-        // Parameters are the entry block's arguments, after where a result
-        // or an error held in memory is to be written.
-        var parameters: String[>..] = []
-        if LlvmEmitter.returnsInMemory(function.type) {
-            parameters.append("ptr noalias %result.place")
-        }
-
-        if LlvmEmitter.throwsInMemory(function.type) {
-            parameters.append("ptr noalias %error.place")
-        }
-
-        for i in 0..<function.entry.arguments.count {
-            let argument = function.entry.arguments[i]
-            names[argument] = "%p\(i)"
-
-            // An inout or ref parameter is exclusive for the call (docs/02
-            // §2.3): nothing else the callee can reach is the same storage.
-            // That is LLVM's noalias, and what lets it keep an array's buffer
-            // and count in registers across writes to elements.
-            // A reference that is never null is said so, and not undefined;
-            // a value held in memory and lent is only read (LlvmEmitterFacts.sb).
-            parameters.append(argument.type is AddressType ? "ptr noalias\(FunctionEmitter.dereferenceable(argument)) %p\(i)" : "\(LlvmEmitter.parameterType(argument.type))\(LlvmEmitter.valueAttributes(argument.type))\(LlvmEmitter.borrowedAttributes(argument))\(FunctionEmitter.dereferenceable(argument)) %p\(i)")
-
-            // A wide mask comes as its bits (MaskBits): its lanes again, first.
-            if let bits = LlvmEmitter.maskBits(argument.type) {
-                names[argument] = "%p\(i).lanes"
-                entryAllocas.append("  %p\(i).lanes = bitcast i\(bits) %p\(i) to <\(bits) x i1>\n")
-            }
-        }
-
-        // Unspecialised code's metadata (#297): what its opaque values are
-        // sized and copied by — in an async function's resume and drop
-        // functions, as its frame keeps them.
-        if let hiddenFrame = function.hiddenFrame {
-            for frameField in hiddenFrame.fields {
-                if frameField.name.hasPrefix("$metadata.") {
-                    opaqueMetadataFound[String(frameField.name.dropFirst(10))] = hidden(frameField.name)!
-                }
-            }
-        } else {
-            var i = 0
-            while i < function.parameterNames.count && i < function.entry.arguments.count {
-                if function.parameterNames[i].hasPrefix("$metadata.") {
-                    opaqueMetadataFound[String(function.parameterNames[i].dropFirst(10))] = "%p\(i)"
-                }
-
-                i += 1
-            }
-        }
-
-        for b in 1..<function.blocks.count {
-            for argument in function.blocks[b].arguments {
-                // A block's opaque argument is a buffer of its own, which each edge moves the value into.
-                if LlvmEmitter.held(argument.type) {
-                    names[argument] = opaqueBuffer(argument.type)
-                    continue
-                }
-
-                names[argument] = fresh()
-                incoming[argument] = []
-            }
-        }
+        let symbol = LlvmEmitter.global(function.name + suffix)
+        start(symbol, linkage)
+        startBlocks()
 
         // Written in reverse postorder, where every definition comes before
         // its uses; printed in the function's own order.
-        for block in FunctionEmitter.reversePostorder(function) {
-            output = TextBuilder()
-            bodies[block] = output
-            currentLabel = labels[block]!
+        let order = FunctionEmitter.reversePostorder(function)
+        for block in order {
+            builder.open(labels[block]!)
             sole.removeAll()
             let instructions = block.instructions
             for i in 0..<instructions.count {
@@ -1912,37 +1645,170 @@ extension FunctionEmitter {
             }
         }
 
-        for block in function.blocks {
-            if bodies[block] == none {
-                bodies[block] = TextBuilder("  unreachable\n")
+        if order.count < function.blocks.count {
+            let reached = Set(order)
+            for block in function.blocks {
+                if !reached.contains(block) {
+                    builder.open(labels[block]!)
+                    builder.unreachable(placed: false)
+                }
             }
         }
 
-        let text = TextBuilder()
-        // Sable has no unwinding: an error is a returned value and a trap
-        // ends the program. Said, LLVM needs no unwind paths for calls.
-        var linkage = emitter.linkage(function.name)
-        if !suffix.isEmpty && linkage == LlvmEmitter.ownedLinkage {
-            linkage = "internal "
+        let attributes = self.attributes()
+        let inComdat = emitter.inComdat(symbol, linkage, sharedGeneric: function.name.contains("$generic"))
+        if let subprogram = scope, let info = debug {
+            declareParameters(subprogram, info)
         }
 
-        let symbol = LlvmEmitter.global(function.name + suffix)
-        let inlining = function.inline == .Always ? " alwaysinline" : function.inline == .Never ? " noinline" : ""
+        builder.complete(attributes: attributes, inComdat: inComdat)
+        return builder.written
+    }
+
+    /// Starts the function: its parameters, the entry block's arguments,
+    /// come after where a result or an error held in memory is to be
+    /// written.
+    fn start(_ symbol: String, _ linkage: LlvmLinkage) {
+        var signature: (type: LlvmType, name: String)[>..] = []
+        var promised: LlvmAttribute[>..][>..] = []
+        let arguments = function.entry.arguments
+        signature.reserveCapacity(arguments.count + 2)
+        promised.reserveCapacity(arguments.count + 2)
+        parameters.reserveCapacity(arguments.count)
+        if LlvmEmitter.returnsInMemory(function.type) {
+            signature.append((type: .pointer, name: "result.place"))
+            promised.append(ValueAttributes.exclusive)
+        }
+
+        if LlvmEmitter.throwsInMemory(function.type) {
+            signature.append((type: .pointer, name: "error.place"))
+            promised.append(ValueAttributes.exclusive)
+        }
+
+        let places = signature.count
+        for i in 0..<arguments.count {
+            let argument = arguments[i]
+
+            // An inout or ref parameter is exclusive for the call (docs/02
+            // §2.3): nothing else the callee can reach is the same storage.
+            // That is LLVM's noalias, and what lets it keep an array's buffer
+            // and count in registers across writes to elements.
+            // A reference that is never null is said so, and not undefined;
+            // a value held in memory and lent is only read (LlvmEmitterFacts.sb).
+            var known = ValueAttributes.exclusive
+            if !(argument.type is AddressType) {
+                known = LlvmEmitter.valueAttributes(argument.type)
+                let borrowed = LlvmEmitter.borrowedAttributes(argument)
+                if !borrowed.isEmpty {
+                    known.append(contentsOf: borrowed)
+                }
+            }
+
+            let bytes = FunctionEmitter.dereferenceable(argument)
+            if !bytes.isEmpty {
+                known.append(contentsOf: bytes)
+            }
+
+            signature.append((type: LlvmEmitter.llvmParameterType(argument.type), name: "p\(i)"))
+            promised.append(known)
+        }
+
+        let given = builder.define(
+            symbol,
+            LlvmEmitter.llvmReturnType(function.type),
+            signature,
+            attributes: LlvmAttributes(function: [.NoUnwind], result: LlvmEmitter.definedResultAttributes(function.type), parameters: promised),
+            linkage: linkage,
+            subprogram: scope.map { LlvmMetadata.named($0) }
+        )
+        let builder = self.builder
+        for i in 0..<arguments.count {
+            let value = given[places + i]
+            parameters.append(value)
+
+            // A wide mask comes as its bits (MaskBits): its lanes again, first.
+            if let bits = LlvmEmitter.maskBits(arguments[i].type) {
+                define(arguments[i], builder.atEntry { builder.convert(.Bits, value, to: .vector(bits, .i1), as: builder.name(value, ".lanes")) })
+            } else {
+                define(arguments[i], value)
+            }
+        }
+
+        // Unspecialised code's metadata (#297): what its opaque values are
+        // sized and copied by — in an async function's resume and drop
+        // functions, as its frame keeps them.
+        if let hiddenFrame = function.hiddenFrame {
+            for frameField in hiddenFrame.fields {
+                if frameField.name.hasPrefix("$metadata.") {
+                    opaqueMetadataFound[String(frameField.name.dropFirst(10))] = hidden(frameField.name)!
+                }
+            }
+        } else {
+            for i in 0..<function.parameterNames.count.min(other: parameters.count) {
+                if function.parameterNames[i].hasPrefix("$metadata.") {
+                    opaqueMetadataFound[String(function.parameterNames[i].dropFirst(10))] = parameters[i]
+                }
+            }
+        }
+    }
+
+    /// Places the function's blocks, in the order they are printed in, with
+    /// a phi for each of their arguments.
+    fn startBlocks() {
+        let blocks = function.blocks
+        for i in 0..<blocks.count {
+            labels[blocks[i]] = builder.block(named: "bb\(i)")
+        }
+
+        for block in debug == none ? blocks : FunctionEmitter.scopeOrder(function) {
+            builder.place(labels[block]!)
+        }
+
+        for b in 1..<blocks.count {
+            for argument in blocks[b].arguments {
+                // A block's opaque argument is a buffer of its own, which each edge moves the value into.
+                if LlvmEmitter.held(argument.type) {
+                    define(argument, opaqueBuffer(argument.type))
+                    continue
+                }
+
+                // A block given nothing — a case's payload of Never, laid out as nothing — has no phi.
+                if argument.type == .unit {
+                    _ = builder.name()
+                    define(argument, builder.poison(.void))
+                    continue
+                }
+
+                builder.open(labels[blocks[b]]!)
+                let phi = builder.phi(LlvmEmitter.llvmType(argument.type))
+                phis[argument] = phi
+                define(argument, phi)
+            }
+        }
+    }
+
+    /// What LLVM is told of the function beyond its signature, once its
+    /// instructions are written.
+    fn attributes() -> LlvmAttribute[>..] {
         // The features the function is compiled for beyond the target's: a
         // build's or a copy's, and the processor's instructions it uses —
         // what LLVM then inlines only into a function with them too. The
         // baseline's build is no longer to be inlined into its chooser,
         // which has not.
         var built = emitter.buildFeatures(suffix)
-        var attributes: String
+        var always = function.inline == .Always
+        var never = function.inline == .Never
+        var cold = false
         if copy {
-            attributes = inlining
+            // As the function it is a copy of.
         } else if suffix == LlvmEmitter.baselineSuffix {
-            attributes = " alwaysinline"
+            always = true
+            never = false
         } else if suffix == LlvmEmitter.wideSuffix || suffix == LlvmEmitter.widestSuffix {
-            attributes = entered ? "" : " noinline"
+            always = false
+            never = !entered
         } else {
-            attributes = inlining + (Inliner.cold(function) ? " cold" : "")
+            cold = Inliner.cold(function)
         }
 
         if !instructionFeatures.isEmpty {
@@ -1960,162 +1826,126 @@ extension FunctionEmitter {
             if let features = built {
                 built = more.isEmpty ? features : features + "," + more
             } else {
-                attributes = attributes.replacing(" alwaysinline", with: "")
+                always = false
                 built = more
             }
         }
 
+        var attributes: LlvmAttribute[>..] = always ? [.AlwaysInline] : never ? [.NoInline] : []
+        if cold {
+            attributes.append(.Cold)
+        }
+
         if let features = built {
-            attributes += " " + LlvmEmitter.targetFeatures(features)
+            attributes.append(.Named("target-features", features))
         }
 
-        text.append("define ")
-        text.append(linkage)
-        text.append(LlvmEmitter.definedResultAttributes(function.type))
-        text.append(LlvmEmitter.returnType(function.type))
-        text.append(" @")
-        text.append(symbol)
-        text.append("(")
-        text.append(parameters.joined(separator: ", "))
-        text.append(") nounwind")
-        text.append(attributes)
-        text.append(emitter.comdat("@" + symbol, linkage, sharedGeneric: function.name.contains("$generic")).isEmpty ? "" : " comdat")
-        if let subprogram = scope {
-            text.append(" !dbg ")
-            text.append(subprogram)
-        }
+        return attributes
+    }
 
-        text.append(" {\n")
+    /// The parameters, for the debugger: each stored in a slot of its own,
+    /// as clang does at -O0, so that it can be read anywhere in the function
+    /// and not only while its register still holds it.
+    fn declareParameters(_ subprogram: String, _ info: DebugInfo) {
+        let file = info.fileOf(function.header)
+        let line = function.sourceFile == none ? 0 : function.line
+        let builder = self.builder
 
-        // The parameters, for the debugger: each stored in a slot of its
-        // own, as clang does at -O0, so that it can be read anywhere in the
-        // function and not only while its register still holds it.
-        if let subprogram = scope, let info = debug {
-            let file = info.fileOf(function.header)
-            let line = function.sourceFile == none ? 0 : function.line
-            for i in 0..<function.entry.arguments.count {
-                let argument = function.entry.arguments[i]
-                if argument.type == .unit {
-                    continue
+        // A field of an object the slot points to, and what the box a field
+        // points to holds.
+        let field = { (offset: Int) -> LlvmDebugStep[>..] in [.Dereference, .Offset(offset)] }
+        let boxedIn = { (offset: Int) -> LlvmDebugStep[>..] in [.Dereference, .Offset(offset), .Dereference, .Offset(LlvmEmitter.objectHeaderSize)] }
+        for i in 0..<function.entry.arguments.count {
+            let argument = function.entry.arguments[i]
+            if argument.type == .unit {
+                continue
+            }
+
+            let given = parameters[i]
+            let slotName = builder.name(given, ".debug")
+            var declarations: (variable: String?, steps: LlvmDebugStep[>..])[>..] = []
+            let pointee = (argument.type as? AddressType)?.pointee ?? argument.type
+            if argument.type == .object, let frame = contextType(argument), frame.isCoroutineFrame {
+                // An async function's resume function is given its
+                // frame, where its parameters and locals live across its
+                // awaits (AsyncLowering): each shown by its own name — a
+                // local's field is the name and a number — through the
+                // box of one a closure captures.
+                for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(frame) {
+                    if fieldName.hasPrefix("$") && !fieldName.hasPrefix("$metadata.") || fieldType == .unit {
+                        continue
+                    }
+
+                    let shown = FunctionEmitter.shownName(fieldName)
+                    // One whose type only metadata knows: its address is in the frame.
+                    if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
+                        let loaded = builder.atEntry { builder.load(.pointer, builder.advance(given, by: builder.integer(.i64, offset), .i8)) }
+                        declareDynamic(builder.name(given, ".\(offset).debug"), loaded, address.pointee, shown, subprogram, file, line, 0, entryLocation)
+                        continue
+                    }
+
+                    if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
+                        declarations.append((variable: info.variable(shown, subprogram, file, line, inner), steps: boxedIn(offset)))
+                    } else {
+                        declarations.append((variable: info.variable(shown, subprogram, file, line, fieldType), steps: field(offset)))
+                    }
                 }
-
-                let slot = "%p\(i).debug"
-                var declarations: (variable: String?, expression: String)[>..] = []
-                let pointee = (argument.type as? AddressType)?.pointee ?? argument.type
-                if argument.type == .object, let frame = contextType(argument), frame.isCoroutineFrame {
-                    // An async function's resume function is given its
-                    // frame, where its parameters and locals live across its
-                    // awaits (AsyncLowering): each shown by its own name — a
-                    // local's field is the name and a number — through the
-                    // box of one a closure captures.
-                    for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(frame) {
-                        if fieldName.hasPrefix("$") && !fieldName.hasPrefix("$metadata.") || fieldType == .unit {
-                            continue
-                        }
-
-                        let shown = FunctionEmitter.shownName(fieldName)
-                        // One whose type only metadata knows: its address is in the frame.
-                        if let address = fieldType as? AddressType, SilType.isIndirect(address.pointee) {
-                            let at = fresh()
-                            let loaded = fresh()
-                            entryAllocas.append("  \(at) = getelementptr inbounds i8, ptr %p\(i), i64 \(offset)\n  \(loaded) = load ptr, ptr \(at)\n")
-                            declareDynamic("%p\(i).\(offset).debug", loaded, address.pointee, shown, subprogram, file, line, 0, entryLocation)
+            } else if i < function.parameterNames.count && SilType.isIndirect(pointee) {
+                // A value whose type only metadata knows, and an inout
+                // parameter of one: given by address either way.
+                if !function.parameterNames[i].hasPrefix("$") {
+                    declareDynamic(slotName, value(argument), pointee, function.parameterNames[i], subprogram, file, line, i + 1, entryLocation)
+                }
+            } else if i < function.parameterNames.count, let inoutAddress = argument.type as? AddressType, inoutAddress.pointee is StructType || inoutAddress.pointee is ArrayType || inoutAddress.pointee is SliceType, SilType.mentionsOpaque(inoutAddress) {
+                // So is an inout parameter whose type's name has a type
+                // parameter in it, shown as the value.
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), steps: [.Dereference]))
+            } else if i < function.parameterNames.count && SilType.isInMemory(argument.type) {
+                // A value held in memory is given by its address.
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: [.Dereference]))
+            } else if i < function.parameterNames.count {
+                declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), steps: []))
+            } else if argument.type == .object, let context = contextType(argument) {
+                if let boxed = LlvmEmitter.boxedType(context), !SilType.isIndirect(boxed) {
+                    // A protocol witness's context is the box an
+                    // existential keeps its value in: that value is its self.
+                    declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), steps: field(LlvmEmitter.objectHeaderSize)))
+                } else if context.name.hasSuffix("$context") {
+                    // A closure's: what it captured, each by its own
+                    // name, as if a local — through the box of one
+                    // captured by reference.
+                    for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
+                        // One whose type only metadata knows is a local of the closure's own code, read from here.
+                        if let array = fieldType as? ArrayType, SilType.isIndirect(array.element), FunctionEmitter.declaresLocal(function, fieldName, array.element) {
                             continue
                         }
 
                         if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
-                            declarations.append((variable: info.variable(shown, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
+                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), steps: boxedIn(offset)))
                         } else {
-                            declarations.append((variable: info.variable(shown, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
-                        }
-                    }
-                } else if i < function.parameterNames.count && SilType.isIndirect(pointee) {
-                    // A value whose type only metadata knows, and an inout
-                    // parameter of one: given by address either way.
-                    if !function.parameterNames[i].hasPrefix("$") {
-                        declareDynamic(slot, names[argument]!, pointee, function.parameterNames[i], subprogram, file, line, i + 1, entryLocation)
-                    }
-                } else if i < function.parameterNames.count, let inoutAddress = argument.type as? AddressType, inoutAddress.pointee is StructType || inoutAddress.pointee is ArrayType || inoutAddress.pointee is SliceType, SilType.mentionsOpaque(inoutAddress) {
-                    // So is an inout parameter whose type's name has a type
-                    // parameter in it, shown as the value.
-                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, inoutAddress.pointee, i + 1), expression: "DW_OP_deref"))
-                } else if i < function.parameterNames.count && SilType.isInMemory(argument.type) {
-                    // A value held in memory is given by its address.
-                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: "DW_OP_deref"))
-                } else if i < function.parameterNames.count {
-                    declarations.append((variable: info.variable(function.parameterNames[i], subprogram, file, line, argument.type, i + 1), expression: ""))
-                } else if argument.type == .object, let context = contextType(argument) {
-                    if let boxed = LlvmEmitter.boxedType(context), !SilType.isIndirect(boxed) {
-                        // A protocol witness's context is the box an
-                        // existential keeps its value in: that value is its self.
-                        declarations.append((variable: info.variable("self", subprogram, file, line, boxed, i + 1), expression: "DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
-                    } else if context.name.hasSuffix("$context") {
-                        // A closure's: what it captured, each by its own
-                        // name, as if a local — through the box of one
-                        // captured by reference.
-                        for (fieldName, fieldType, offset) in LlvmEmitter.objectFields(context) {
-                            // One whose type only metadata knows is a local of the closure's own code, read from here.
-                            if let array = fieldType as? ArrayType, SilType.isIndirect(array.element), FunctionEmitter.declaresLocal(function, fieldName, array.element) {
-                                continue
-                            }
-
-                            if let inner = LlvmEmitter.boxedType(fieldType), !SilType.isIndirect(inner) {
-                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, inner), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset), DW_OP_deref, DW_OP_plus_uconst, \(LlvmEmitter.objectHeaderSize)"))
-                            } else {
-                                declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), expression: "DW_OP_deref, DW_OP_plus_uconst, \(offset)"))
-                            }
+                            declarations.append((variable: info.variable(fieldName, subprogram, file, line, fieldType), steps: field(offset)))
                         }
                     }
                 }
+            }
 
-                declarations = declarations.filter { $0.variable != none }
-                if declarations.isEmpty {
-                    continue
-                }
+            declarations = declarations.filter { $0.variable != none }
+            if declarations.isEmpty {
+                continue
+            }
 
-                entryAllocas.append(SilType.isInMemory(argument.type) ? "  \(slot) = alloca ptr\n" : "  \(slot) = alloca \(LlvmEmitter.type(argument.type))\(LlvmEmitter.storageAlignText(argument.type))\n")
-                entryAllocas.append("  store \(LlvmEmitter.valueType(argument.type)) \(names[argument]!), ptr \(slot)\n")
-                for (variable, expression) in declarations {
-                    entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(variable!), metadata !DIExpression(\(expression)))\(entryLocation)\n")
+            let slot = SilType.isInMemory(argument.type)
+                ? builder.slot(.pointer, as: slotName)
+                : builder.slot(LlvmEmitter.llvmType(argument.type), align: LlvmEmitter.storageAlign(argument.type), as: slotName)
+            let held = value(argument)
+            let location = entryLocation
+            builder.atEntry {
+                builder.store(held, slot)
+                for (variable, steps) in declarations {
+                    builder.declareVariable(.named(variable!), slot, steps, at: location)
                 }
             }
         }
-
-        let body = TextBuilder()
-        for block in debug == none ? function.blocks : FunctionEmitter.scopeOrder(function) {
-            body.append(labels[block]!)
-            body.append(":\n")
-            if block == function.entry {
-                body.append(entryAllocas.build())
-            }
-
-            for argument in block.arguments {
-                // A block given nothing — a case's payload of Never, laid out as nothing — has no phi.
-                guard let reaching = incoming[argument], argument.type != .unit else {
-                    continue
-                }
-
-                var phis: String[>..] = []
-                for edge in reaching {
-                    phis.append("[ \(edge.value), %\(edge.from) ]")
-                }
-
-                body.append("  ")
-                body.append(names[argument]!)
-                body.append(" = phi ")
-                body.append(LlvmEmitter.type(argument.type))
-                body.append(" ")
-                body.append(phis.joined(separator: ", "))
-                body.append("\n")
-            }
-
-            body.append(bodies[block]!.build())
-        }
-
-        body.append(extra.build())
-        text.append(LlvmLifetimes.mark(body.build(), lifetimeSlots, clearedSlots))
-        text.append("}\n")
-        return text.build()
     }
 
     /// Whether reaching a global sets it up first: one set up on first use
@@ -2133,18 +1963,16 @@ extension FunctionEmitter {
     /// Sets up a global on first use, unless it is: its token read, and
     /// 'sable_global_once' called with its initialiser while not 1.
     fn setUpOnFirstUse(_ name: String) {
-        let token = emitter.globalToken(name)
-        let state = fresh()
-        let ready = fresh()
-        let start = newLabel("global.start")
-        let done = newLabel("global.ready")
-        line("\(state) = load atomic i64, ptr \(token) acquire, align 8")
-        line("\(ready) = icmp eq i64 \(state), 1")
-        line("br i1 \(ready), label %\(done), label %\(start), !prof !{!\"branch_weights\", i32 2000, i32 1}")
-        continueAt(start)
-        line("call void @sable_global_once(ptr \(token), ptr @\(LlvmEmitter.global(SilGen.globalInitPrefix + name)))")
-        line("br label %\(done)")
-        continueAt(done)
+        let token = pointer(emitter.globalToken(name))
+        let start = builder.block("global.start")
+        let done = builder.block("global.ready")
+        let state = builder.load(.i64, token, align: 8, ordering: .Acquire)
+        let ready = builder.compare(.Equal, state, builder.integer(.i64, 1))
+        builder.branch(if: ready, done, start, facts: [.Weights(2000, 1)])
+        builder.start(start)
+        builder.call("sable_global_once", .void, [token, builder.named(LlvmEmitter.global(SilGen.globalInitPrefix + name))])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// Of a product by a constant 2^k (1 <= k <= n - 2) of n-bit integers,
@@ -2155,7 +1983,7 @@ extension FunctionEmitter {
     /// taken apart into scalar multiplications on every vector unit, and
     /// its test after is a 64-bit comparison, which SSE2 has not. None for
     /// any other product.
-    fn byPowerOfTwo(_ builtin: BuiltinInst, _ operands: String[>..]) -> String? {
+    fn byPowerOfTwo(_ builtin: BuiltinInst) -> LlvmValue? {
         let n = SilType.integerInfo(builtin.operands[0].type)!.bits
         for side in 0..<2 {
             guard let literal = builtin.operands[side] as? IntegerLiteralInst else {
@@ -2166,15 +1994,12 @@ extension FunctionEmitter {
             if c > 1 && (c & (c - 1)) == 0 {
                 let k = c.trailingZeroCount
                 if k <= n - 2 {
-                    let t = LlvmEmitter.type(builtin.operands[0].type)
-                    let biased = fresh()
-                    let high = fresh()
+                    let t = LlvmEmitter.llvmType(builtin.operands[0].type)
                     // The C#'s '1L << s' shifts by s mod 64.
                     let shift = (n - 1 - k) & 63
                     let bias = shift == 63 ? .min : 1 << shift
-                    line("\(biased) = add \(t) \(operands[1 - side]), \(bias)")
-                    line("\(high) = lshr \(t) \(biased), \(n - k)")
-                    return high
+                    let biased = builder.binary(.Add, value(builtin.operands[1 - side]), builder.integer(t, bias))
+                    return builder.binary(.ShiftRightLogical, biased, builder.integer(t, n - k))
                 }
             }
         }
@@ -2185,16 +2010,11 @@ extension FunctionEmitter {
     /// Bits of a signed sum or difference whose sign is set where it
     /// overflowed: a sum overflowed when it has the sign of neither operand,
     /// a difference when the operands' signs differ and it has the second's.
-    fn overflowBits(_ add: Bool, _ type: String, _ left: String, _ right: String) -> String {
-        let result = fresh()
-        let first = fresh()
-        let second = fresh()
-        let both = fresh()
-        line("\(result) = \(add ? "add" : "sub") \(type) \(left), \(right)")
-        line("\(first) = xor \(type) \(left), \(result)")
-        line("\(second) = xor \(type) \(add ? right : left), \(add ? result : right)")
-        line("\(both) = and \(type) \(first), \(second)")
-        return both
+    fn overflowBits(_ add: Bool, _ left: LlvmValue, _ right: LlvmValue) -> LlvmValue {
+        let result = builder.binary(add ? .Add : .Subtract, left, right)
+        let first = builder.binary(.Xor, left, result)
+        let second = builder.binary(.Xor, add ? right : left, add ? result : right)
+        return builder.binary(.And, first, second)
     }
 
     /// Declares, where the function starts, a variable whose type only
@@ -2202,14 +2022,17 @@ extension FunctionEmitter {
     /// metadata, so that a debugger reads both at any place in the
     /// function. The metadata is null where it is not known without asking
     /// the registry, which a debugger's slot is no reason to.
-    fn declareDynamic(_ slot: String, _ address: String, _ type: SilType, _ variable: String, _ scope: String, _ file: String, _ line: Int, _ argument: Int, _ location: String) {
-        let metadata = (type is OpaqueType || function.sourceFile != none) && metadataAtHand(type, Set()) ? opaqueMetadata(type) : "null"
+    fn declareDynamic(_ name: LlvmName, _ address: LlvmValue, _ type: SilType, _ variable: String, _ scope: String, _ file: String, _ line: Int, _ argument: Int, _ location: LlvmMetadata) {
+        let metadata = (type is OpaqueType || function.sourceFile != none) && metadataAtHand(type, Set()) ? opaqueMetadata(type) : builder.null()
         let node = debug!.dynamicVariable(variable, scope, file, line, type, argument)
-        entryAllocas.append("  \(slot) = alloca { ptr, ptr }, align 8\n")
-        entryAllocas.append("  \(slot).metadata = getelementptr inbounds { ptr, ptr }, ptr \(slot), i32 0, i32 1\n")
-        entryAllocas.append("  store ptr \(address), ptr \(slot)\n")
-        entryAllocas.append("  store ptr \(metadata), ptr \(slot).metadata\n")
-        entryAllocas.append("  call void @llvm.dbg.declare(metadata ptr \(slot), metadata \(node), metadata !DIExpression())\(location)\n")
+        let builder = self.builder
+        let slot = builder.slot(.closure, align: 8, as: name)
+        builder.atEntry {
+            let second = builder.partAddress(slot, .closure, [1], as: name.step(".metadata"))
+            builder.store(address, slot)
+            builder.store(metadata, second)
+            builder.declareVariable(.named(node), slot, at: location)
+        }
     }
 
     /// Whether a type's metadata is had or made from what the function has already, asking nothing of the registry.
@@ -2281,10 +2104,8 @@ extension FunctionEmitter {
         return false
     }
 
-    /// The '!dbg' attachment for the function's prologue: its own line.
-    var entryLocation: String => function.sourceFile == none
-        ? ", !dbg \(debug!.location(0, 0, scope!))"
-        : ", !dbg \(debug!.location(function.header.line, 1, scope!))"
+    /// The place of the function's prologue: its own line.
+    var entryLocation: LlvmMetadata => .named(function.sourceFile == none ? debug!.location(0, 0, scope!) : debug!.location(function.header.line, 1, scope!))
 
     /// The variable a field of an async function's frame is: a local's
     /// field is its name, '$' and a number.
@@ -2486,49 +2307,41 @@ extension FunctionEmitter {
         return name
     }
 
-    /// Instructions as they are written, a line each (LlvmEmitter.loadRef).
-    fn raw(_ lines: String) {
-        output.append(lines)
-    }
-
     /// The object an optional class reference holds, or null: what a weak reference is made from.
-    fn weakTarget(_ optional: EnumType, _ value: String) -> String {
+    fn weakTarget(_ optional: EnumType, _ value: LlvmValue) -> LlvmValue {
         if LlvmEmitter.isNullable(optional) {
             return value
         }
 
-        let type = LlvmEmitter.type(optional)
-        let tag = fresh()
-        let word = fresh()
-        let pointer = fresh()
-        let present = fresh()
-        let target = fresh()
-        line("\(tag) = extractvalue \(type) \(value), 0")
-        line("\(word) = extractvalue \(type) \(value), 1, 0")
-        line("\(pointer) = inttoptr i64 \(word) to ptr")
-        line("\(present) = icmp eq \(LlvmEmitter.tagType(optional)) \(tag), \(optional.caseIndex("Some"))")
-        line("\(target) = select i1 \(present), ptr \(pointer), ptr null")
-        return target
+        let tag = builder.part(value, [0])
+        let word = builder.part(value, [1, 0])
+        let pointer = builder.convert(.IntegerToPointer, word, to: .pointer)
+        let present = builder.compare(.Equal, tag, builder.integer(LlvmEmitter.llvmTagType(optional), optional.caseIndex("Some")))
+        return builder.select(present, pointer, builder.null())
     }
 
     /// An object a weak reference held, or null, as the optional it reads as.
-    fn weakOptional(_ optional: EnumType, _ target: String) -> String {
+    fn weakOptional(_ optional: EnumType, _ target: LlvmValue) -> LlvmValue {
         if LlvmEmitter.isNullable(optional) {
             return target
         }
 
-        let type = LlvmEmitter.type(optional)
-        let absent = fresh()
-        let tag = fresh()
-        let word = fresh()
-        let tagged = fresh()
-        let name = fresh()
-        line("\(absent) = icmp eq ptr \(target), null")
-        line("\(tag) = select i1 \(absent), \(LlvmEmitter.tagType(optional)) \(optional.caseIndex("None")), \(LlvmEmitter.tagType(optional)) \(optional.caseIndex("Some"))")
-        line("\(word) = ptrtoint ptr \(target) to i64")
-        line("\(tagged) = insertvalue \(type) zeroinitializer, \(LlvmEmitter.tagType(optional)) \(tag), 0")
-        line("\(name) = insertvalue \(type) \(tagged), i64 \(word), 1, 0")
-        return name
+        let tagType = LlvmEmitter.llvmTagType(optional)
+        let absent = builder.compare(.Equal, target, builder.null())
+        let tag = builder.select(absent, builder.integer(tagType, optional.caseIndex("None")), builder.integer(tagType, optional.caseIndex("Some")))
+        let word = builder.convert(.PointerToInteger, target, to: .i64)
+        let tagged = builder.setPart(builder.zero(LlvmEmitter.llvmType(optional)), [0], tag)
+        return builder.setPart(tagged, [1, 0], word)
+    }
+
+    /// The references of a value that its copy or destroy tests first
+    /// ('own'); none where it tests none.
+    fn testedReferences(_ type: SilType) -> Int[>..][>..] {
+        guard let references = emitter.countedReferences(type), references.count >= 3 || SilType.isInMemory(type) else {
+            return []
+        }
+
+        return references
     }
 
     /// A retain (copy) or release (destroy) of a value, as its type needs.
@@ -2538,58 +2351,35 @@ extension FunctionEmitter {
     /// first, here, for empty or immortal, which a retain or release would
     /// leave as it is (#526). A large struct whose fields are mostly empty
     /// arrays is then copied for the price of a test a field.
-    fn own(_ copy: Bool, _ type: SilType, _ value: String) {
-        let inMemory = SilType.isInMemory(type)
-        let found = value == "null" ? none : emitter.countedReferences(type)
-        guard let references = found, !references.isEmpty, inMemory || references.count >= 3 else {
-            emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
+    fn own(_ copy: Bool, _ type: SilType, _ value: LlvmValue) {
+        let references = builder.isNull(value) ? [] : testedReferences(type)
+        if references.isEmpty {
+            emitter.ownership(output, "  ", copy, type, text(value), dbg: dbg)
             return
         }
 
-        let llvmType = LlvmEmitter.type(type)
-        var counted: String? = none
+        let inMemory = SilType.isInMemory(type)
+        var counted: LlvmValue? = none
         for path in references {
-            var indices: String[>..] = []
-            var steps: String[>..] = []
-            for index in path {
-                indices.append("\(index)")
-                steps.append("i32 \(index)")
-            }
-
-            let reference = fresh()
+            var reference: LlvmValue
             if inMemory {
-                let at = fresh()
-                line("\(at) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, \(steps.joined(separator: ", "))")
-                line("\(reference) = load ptr, ptr \(at)")
+                let name = builder.name()
+                reference = builder.load(.pointer, builder.partAddress(value, LlvmEmitter.llvmType(type), path), as: name)
             } else {
-                line("\(reference) = extractvalue \(llvmType) \(value), \(indices.joined(separator: ", "))")
+                reference = builder.part(value, path)
             }
 
-            let quiet = fresh()
-            line("\(quiet) = call i1 @sable.quiet(ptr \(reference))")
-            if let before = counted {
-                let both = fresh()
-                line("\(both) = and i1 \(before), \(quiet)")
-                counted = both
-            } else {
-                counted = quiet
-            }
+            let quiet = builder.call("sable.quiet", .i1, [reference])
+            counted = counted.map { self.builder.binary(.And, $0, quiet) } ?? quiet
         }
 
-        let witness = newLabel("own")
-        let done = newLabel("owned")
-        line("br i1 \(counted!), label %\(done), label %\(witness)")
-        continueAt(witness)
-        emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
-        line("br label %\(done)")
-        continueAt(done)
-    }
-
-    /// Starts a new LLVM block inside the current SIL block: after a check, the code that runs when it passes.
-    fn continueAt(_ label: String) {
-        output.append(label)
-        output.append(":\n")
-        currentLabel = label
+        let witness = builder.block("own")
+        let done = builder.block("owned")
+        builder.branch(if: counted!, done, witness)
+        builder.start(witness)
+        emitter.ownership(output, "  ", copy, type, text(value), dbg: dbg)
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// Traps unless the index, and the elements after it, as many as are
@@ -2599,57 +2389,50 @@ extension FunctionEmitter {
     /// count less as many, which is below 0 in an array of fewer — a signed
     /// pair LLVM folds against a loop's own test of the index (#888), where
     /// it could not see through 'usub.sat' of the count.
-    fn indexTraps(_ index: String, _ count: String, _ elements: Int) {
-        let outside = fresh()
+    fn indexTraps(_ index: LlvmValue, _ count: LlvmValue, _ elements: Int) {
+        var outside: LlvmValue
         if elements > 1 {
-            let last = fresh()
-            let negative = fresh()
-            let past = fresh()
-            line("\(last) = sub nsw i64 \(count), \(elements)")
-            line("\(negative) = icmp slt i64 \(index), 0")
-            line("\(past) = icmp sgt i64 \(index), \(last)")
-            line("\(outside) = or i1 \(negative), \(past)")
+            let name = builder.name()
+            let last = builder.binary(.Subtract, count, builder.integer(.i64, elements), wraps: .NoSigned)
+            let negative = builder.compare(.SignedLess, index, builder.integer(.i64, 0))
+            let past = builder.compare(.SignedGreater, index, last)
+            outside = builder.binary(.Or, negative, past, as: name)
         } else {
-            line("\(outside) = icmp uge i64 \(index), \(count)")
+            outside = builder.compare(.UnsignedGreaterOrEqual, index, count)
         }
 
         trapIf(outside, "array index out of range")
     }
 
     /// An offset into bytes below zero traps, as an index out of range.
-    fn negativeOffsetTraps(_ offset: String) {
-        let negative = fresh()
-        line("\(negative) = icmp slt i64 \(offset), 0")
-        trapIf(negative, "array index out of range")
+    fn negativeOffsetTraps(_ offset: LlvmValue) {
+        trapIf(builder.compare(.SignedLess, offset, builder.integer(.i64, 0)), "array index out of range")
     }
 
     /// The scalar at a cursor of a string, or where the next starts: an
     /// ASCII byte's read in place, any other's a call. The cursor is known
     /// to be in range.
-    fn asciiOrCall(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
-        let call = newLabel("wide")
-        let done = newLabel("scalar")
-        let bytes = fresh()
-        let at = fresh()
-        let value = fresh()
-        let ascii = fresh()
-        let fast = fresh()
-        let slow = fresh()
-        let narrow = newLabel("ascii")
-        line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[0]), i64 1")
-        line("\(at) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[1])")
-        line("\(value) = load i8, ptr \(at)")
-        line("\(ascii) = icmp sgt i8 \(value), -1")
-        line("br i1 \(ascii), label %\(narrow), label %\(call)")
-        continueAt(narrow)
+    fn asciiOrCall(_ builtin: BuiltinInst) -> LlvmValue {
+        let text = value(builtin.operands[0])
+        let cursor = value(builtin.operands[1])
+        let call = builder.block("wide")
+        let done = builder.block("scalar")
+        let narrow = builder.block("ascii")
+        let one = builder.integer(.i64, 1)
+        let bytes = builder.advance(text, by: one, RuntimeRecord.stringHeader)
+        let byte = builder.load(.i8, builder.advance(bytes, by: cursor, .i8))
+        let ascii = builder.compare(.SignedGreater, byte, builder.integer(.i8, -1))
+        builder.branch(if: ascii, narrow, call)
+        builder.start(narrow)
         let scalar = builtin.name.hasSuffix("_scalar")
-        line(scalar ? "\(fast) = zext i8 \(value) to i32" : "\(fast) = add i64 \(operands[1]), 1")
-        line("br label %\(done)")
-        continueAt(call)
-        line("\(slow) = call \(scalar ? "i32" : "i64") @sable_\(builtin.name)(ptr \(operands[0]), i64 \(operands[1]))")
-        line("br label %\(done)")
-        continueAt(done)
-        line("\(result()) = phi \(scalar ? "i32" : "i64") [ \(fast), %\(narrow) ], [ \(slow), %\(call) ]")
+        let fast = scalar ? builder.convert(.ZeroExtend, byte, to: .i32) : builder.binary(.Add, cursor, one)
+        builder.branch(done)
+        builder.start(call)
+        let type: LlvmType = scalar ? .i32 : .i64
+        let slow = builder.call("sable_\(builtin.name)", type, [text, cursor])
+        builder.branch(done)
+        builder.start(done)
+        return builder.phi(type, [(value: fast, from: narrow), (value: slow, from: call)])
     }
 
     /// Branches to a trap with this message when the condition holds, and carries on otherwise.
@@ -2658,21 +2441,21 @@ extension FunctionEmitter {
     /// a scope's code stays one run of addresses, which CodeView needs to
     /// describe the scope as a block (S_BLOCK32) at all. In an optimised
     /// build LLVM's block placement moves it out of the way.
-    fn trapIf(_ condition: String, _ message: String) {
-        let trap = newLabel("trap")
-        let ok = newLabel("ok")
-        line("br i1 \(condition), label %\(trap), label %\(ok)")
-        continueAt(trap)
-        line("call void @sable_trap_at(ptr \(emitter.trapMessage(message)), ptr \(site))")
-        output.append("  unreachable\n")
-        continueAt(ok)
+    fn trapIf(_ condition: LlvmValue, _ message: String) {
+        let trap = builder.block("trap")
+        let ok = builder.block("ok")
+        builder.branch(if: condition, trap, ok)
+        builder.start(trap)
+        builder.call("sable_trap_at", .void, [pointer(emitter.trapMessage(message)), site])
+        builder.unreachable(placed: false)
+        builder.start(ok)
     }
 
     /// Before a call into the runtime that can trap: tells it where the call
     /// is, so that its trap names the line (the runtime's
     /// 'sable_trap_site').
     fn siteForRuntime() {
-        line("store ptr \(site), ptr @sable_trap_site")
+        builder.store(site, builder.named("sable_trap_site"))
     }
 
     /// The same, before one that copies an array's elements where another
@@ -2684,7 +2467,7 @@ extension FunctionEmitter {
     }
 
     /// The size of what an address holds, in bytes, as LLVM lays it out.
-    fn storageSize(_ address: SilValue) -> String => "ptrtoint (ptr getelementptr (\(LlvmEmitter.type((address.type as! AddressType).pointee)), ptr null, i32 1) to i64)"
+    fn storageSize(_ address: SilValue) -> LlvmValue => builder.sizeOf(LlvmEmitter.llvmType((address.type as! AddressType).pointee))
 
     /// An access begun (runtime/exclusivity.c's list, the running thread's):
     /// inline where none is in progress and the list has room, as nearly
@@ -2692,77 +2475,58 @@ extension FunctionEmitter {
     /// in the runtime, which checks it and grows the list. The trap's place
     /// is given, not stored for the runtime in a thread-local, which on
     /// macOS is a call (#346).
-    fn beginAccess(_ address: SilValue, _ storage: String, _ modify: Bool) {
+    fn beginAccess(_ address: SilValue, _ storage: LlvmValue, _ modify: Bool) {
         let state = accessState()
-        let countAt = fresh()
-        let count = fresh()
-        let capacityAt = fresh()
-        let capacity = fresh()
-        let empty = fresh()
-        let room = fresh()
-        let alone = fresh()
-        let inlineLabel = newLabel("access_alone")
-        let call = newLabel("access_call")
-        let done = newLabel("access_begun")
-        line("\(countAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
-        line("\(count) = load i64, ptr \(countAt)")
-        line("\(capacityAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 2")
-        line("\(capacity) = load i64, ptr \(capacityAt)")
-        line("\(empty) = icmp eq i64 \(count), 0")
-        line("\(room) = icmp sgt i64 \(capacity), 0")
-        line("\(alone) = and i1 \(empty), \(room)")
-        line("br i1 \(alone), label %\(inlineLabel), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
-        continueAt(inlineLabel)
-        let list = fresh()
-        line("\(list) = load ptr, ptr \(state)")
-        let sizeAt = fresh()
-        let modifyAt = fresh()
-        line("store ptr \(storage), ptr \(list)")
-        line("\(sizeAt) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i32 0, i32 1")
-        line("store i64 \(storageSize(address)), ptr \(sizeAt)")
-        line("\(modifyAt) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i32 0, i32 2")
-        line("store i32 \(modify ? 1 : 0), ptr \(modifyAt)")
-        line("store i64 1, ptr \(countAt)")
-        line("br label %\(done)")
-        continueAt(call)
-        line("call void @sable_access_begin(ptr \(state), ptr \(storage), i64 \(storageSize(address)), i32 \(modify ? 1 : 0), ptr \(site))")
-        line("br label %\(done)")
-        continueAt(done)
+        let inlineLabel = builder.block("access_alone")
+        let call = builder.block("access_call")
+        let done = builder.block("access_begun")
+        let zero = builder.integer(.i64, 0)
+        let countAt = builder.partAddress(state, RuntimeRecord.accesses, [1])
+        let count = builder.load(.i64, countAt)
+        let capacity = builder.load(.i64, builder.partAddress(state, RuntimeRecord.accesses, [2]))
+        let empty = builder.compare(.Equal, count, zero)
+        let room = builder.compare(.SignedGreater, capacity, zero)
+        let alone = builder.binary(.And, empty, room)
+        builder.branch(if: alone, inlineLabel, call, facts: [.Weights(2000, 1)])
+        builder.start(inlineLabel)
+        let size = storageSize(address)
+        let modifies = builder.integer(.i32, modify ? 1 : 0)
+        let list = builder.load(.pointer, state)
+        builder.store(storage, list)
+        builder.store(size, builder.partAddress(list, RuntimeRecord.access, [1]))
+        builder.store(modifies, builder.partAddress(list, RuntimeRecord.access, [2]))
+        builder.store(builder.integer(.i64, 1), countAt)
+        builder.branch(done)
+        builder.start(call)
+        builder.call("sable_access_begin", .void, [state, storage, size, modifies, site])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// An access ended: inline where it is the latest, as accesses nest; else in the runtime, which finds it.
-    fn endAccess(_ storage: String) {
+    fn endAccess(_ storage: LlvmValue) {
         let state = accessState()
-        let countAt = fresh()
-        let count = fresh()
-        let pending = fresh()
-        let look = newLabel("access_last")
-        let call = newLabel("access_find")
-        let done = newLabel("access_ended")
-        line("\(countAt) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
-        line("\(count) = load i64, ptr \(countAt)")
-        line("\(pending) = icmp sgt i64 \(count), 0")
-        line("br i1 \(pending), label %\(look), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
-        continueAt(look)
-        let list = fresh()
-        let last = fresh()
-        let at = fresh()
-        let latest = fresh()
-        let same = fresh()
-        let pop = newLabel("access_pop")
-        line("\(list) = load ptr, ptr \(state)")
-        line("\(last) = sub i64 \(count), 1")
-        line("\(at) = getelementptr inbounds { ptr, i64, i32 }, ptr \(list), i64 \(last), i32 0")
-        line("\(latest) = load ptr, ptr \(at)")
-        line("\(same) = icmp eq ptr \(latest), \(storage)")
-        line("br i1 \(same), label %\(pop), label %\(call), !prof !{!\"branch_weights\", i32 2000, i32 1}")
-        continueAt(pop)
-        line("store i64 \(last), ptr \(countAt)")
-        line("br label %\(done)")
-        continueAt(call)
-        line("call void @sable_access_end(ptr \(state), ptr \(storage))")
-        line("br label %\(done)")
-        continueAt(done)
+        let look = builder.block("access_last")
+        let call = builder.block("access_find")
+        let done = builder.block("access_ended")
+        let countAt = builder.partAddress(state, RuntimeRecord.accesses, [1])
+        let count = builder.load(.i64, countAt)
+        let pending = builder.compare(.SignedGreater, count, builder.integer(.i64, 0))
+        builder.branch(if: pending, look, call, facts: [.Weights(2000, 1)])
+        builder.start(look)
+        let pop = builder.block("access_pop")
+        let list = builder.load(.pointer, state)
+        let last = builder.binary(.Subtract, count, builder.integer(.i64, 1))
+        let latest = builder.load(.pointer, builder.partAddress(list, RuntimeRecord.access, after: last, [0]))
+        let same = builder.compare(.Equal, latest, storage)
+        builder.branch(if: same, pop, call, facts: [.Weights(2000, 1)])
+        builder.start(pop)
+        builder.store(last, countAt)
+        builder.branch(done)
+        builder.start(call)
+        builder.call("sable_access_end", .void, [state, storage])
+        builder.branch(done)
+        builder.start(done)
     }
 
     /// A plain read or write of shared storage, in a checked build: a trap
@@ -2772,23 +2536,19 @@ extension FunctionEmitter {
     fn checkAccess(_ address: SilValue, _ modify: Bool) {
         // Storage of nothing, a Void a generic type holds: no access can
         // overlap it.
-        if LlvmEmitter.type((address.type as! AddressType).pointee) == "void" {
+        if LlvmEmitter.llvmType((address.type as! AddressType).pointee).kind == .Void {
             return
         }
 
         let state = accessState()
-        let at = fresh()
-        let count = fresh()
-        let busy = fresh()
-        let check = newLabel("access")
-        let free = newLabel("unaccessed")
-        line("\(at) = getelementptr inbounds { ptr, i64, i64 }, ptr \(state), i32 0, i32 1")
-        line("\(count) = load i64, ptr \(at)")
-        line("\(busy) = icmp ne i64 \(count), 0")
-        line("br i1 \(busy), label %\(check), label %\(free), !prof !{!\"branch_weights\", i32 1, i32 2000}")
-        continueAt(check)
-        line("call void @sable_access_check(ptr \(state), ptr \(name(address)), i64 \(storageSize(address)), i32 \(modify ? 1 : 0), ptr \(site))")
-        line("br label %\(free)")
-        continueAt(free)
+        let check = builder.block("access")
+        let free = builder.block("unaccessed")
+        let count = builder.load(.i64, builder.partAddress(state, RuntimeRecord.accesses, [1]))
+        let busy = builder.compare(.NotEqual, count, builder.integer(.i64, 0))
+        builder.branch(if: busy, check, free, facts: [.Weights(1, 2000)])
+        builder.start(check)
+        builder.call("sable_access_check", .void, [state, value(address), storageSize(address), builder.integer(.i32, modify ? 1 : 0), site])
+        builder.branch(free)
+        builder.start(free)
     }
 }

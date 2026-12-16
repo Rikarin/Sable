@@ -3,8 +3,9 @@ module Compiler.CodeGen
 // What the files that write IR as text and those moved onto LlvmBuilder
 // share, while there are both (docs/05 §5.8, "Moving a file"): a value or a
 // type as text, and text as a value. All of it is here, and goes with the
-// last file that writes text. A moved file calls 'value', 'define' and the
-// typed 'trapIf'; the rest is for the callers of moved functions.
+// last file that writes text. A moved file calls 'value' and 'define', and
+// 'pointer' for a global another names; the rest is for the callers of moved
+// functions.
 
 import Compiler.SIL
 import Sable.Text
@@ -36,9 +37,14 @@ extension FunctionEmitter {
         names[value] = builder.text(of: made)
     }
 
-    fn trapIf(_ condition: LlvmValue, _ message: String) {
-        trapIf(builder.text(of: condition), message)
-    }
+    fn pointer(_ text: String) -> LlvmValue => builder.value(.pointer, text)
+
+    fn index(_ text: String) -> LlvmValue => builder.value(.i64, text)
+
+    fn text(_ value: LlvmValue) -> String => builder.text(of: value)
+
+    /// The label of a SIL block.
+    fn label(_ block: SilBlock) -> String => builder.blocks[labels[block]!.handle].label
 
     // What both write into: the builder's, by the names it had here.
 
@@ -51,14 +57,19 @@ extension FunctionEmitter {
 
     var extra: TextBuilder => builder.end
 
-    var currentLabel: String {
-        get => builder.current
-        set { builder.current = newValue }
+    var currentLabel: String => builder.current
+
+    /// The place in the source of what is written, as it ends a line.
+    var dbg: String => builder.placeText
+
+    var lifetimeSlots: String[>..] {
+        get => builder.lifetimes
+        set { builder.lifetimes = newValue }
     }
 
-    var dbg: String {
-        get => builder.place
-        set { builder.place = newValue }
+    var clearedSlots: Dictionary<String, String> {
+        get => builder.cleared
+        set { builder.cleared = newValue }
     }
 
     /// The next temporary's name.
@@ -80,9 +91,231 @@ extension FunctionEmitter {
         let output = builder.output
         output.append("  ")
         output.append(text)
-        output.append(builder.place)
+        output.append(builder.placeText)
         output.append("\n")
     }
+}
+
+// What FunctionEmitter.sb's helpers are to the files not moved: each the
+// helper, its values given and taken as text. Those whose arguments tell the
+// two apart have the helper's name, the others end in 'Text'.
+extension FunctionEmitter {
+    fn continueAt(_ label: String) {
+        let output = builder.output
+        output.append(label)
+        output.append(":\n")
+        builder.current = label
+    }
+
+    /// A value that reaches a block's argument, and the label it comes from.
+    fn addIncoming(_ argument: SilArgument, _ value: String, _ from: String) {
+        if let phi = phis[argument] {
+            builder.addIncoming(phi, builder.value(builder.values[phi.handle].type, value), from: builder.block(named: from))
+        }
+    }
+
+    /// Where a field of an object is.
+    fn fieldAddress(_ name: String, _ object: String, _ classType: ClassType, _ index: Int) {
+        // Where its metadata, made at run time, says (#297).
+        if classType.isLaidOutAtRunTime {
+            line("\(name) = call ptr @sable_field_address(ptr \(object), i64 \(index), ptr \(opaqueMetadataText(classType)))")
+            return
+        }
+
+        line("\(name) = getelementptr inbounds \(LlvmEmitter.objectType(classType)), ptr \(object), i32 0, i32 \(LlvmEmitter.objectSlot(classType, index))")
+    }
+
+    fn trapIf(_ condition: String, _ message: String) {
+        trapIf(builder.value(.i1, condition), message)
+    }
+
+    fn indexTraps(_ index: String, _ count: String, _ elements: Int) {
+        indexTraps(self.index(index), self.index(count), elements)
+    }
+
+    fn negativeOffsetTraps(_ offset: String) {
+        negativeOffsetTraps(index(offset))
+    }
+
+    fn own(_ copy: Bool, _ type: SilType, _ value: String) {
+        // Its type is looked for only where it is asked for.
+        if value == "null" || testedReferences(type).isEmpty {
+            emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
+            return
+        }
+
+        own(copy, type, builder.value(LlvmEmitter.llvmValueType(type), value))
+    }
+
+    fn weakTarget(_ optional: EnumType, _ value: String) -> String => text(weakTarget(optional, builder.value(LlvmEmitter.llvmType(optional), value)))
+
+    fn weakOptional(_ optional: EnumType, _ target: String) -> String => text(weakOptional(optional, pointer(target)))
+
+    fn rawAddress(_ address: String) -> String => text(rawAddress(index(address)))
+
+    /// At no place in the source, where the typed one is at the builder's.
+    fn loadRef(_ address: String) -> String {
+        let place = builder.place
+        builder.place = none
+        let made = text(loadRef(pointer(address)))
+        builder.place = place
+        return made
+    }
+
+    // ---- The frame's ----------------------------------------------------
+
+    fn scratch(_ type: String, align: Int = 0) -> String => text(scratch(.written(type), align: align))
+
+    fn destroyUncounted(_ type: SilType, _ value: String) {
+        destroyUncounted(type, pointer(value))
+    }
+
+    fn destroyContext(_ destroy: SilInstruction, _ closure: String) {
+        destroyContext(destroy, builder.value(.closure, closure))
+    }
+
+    fn destroyHeaderless(_ destroy: SilInstruction, _ value: String) -> Bool => destroyHeaderless(destroy, pointer(value))
+
+    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
+        destroyFrameArray(literal, pointer(array), mayBeNull, emptied: emptied.map { self.pointer($0) })
+    }
+
+    fn holdFrameArray(_ literal: BuiltinInst, _ buffer: String) {
+        holdFrameArray(literal, pointer(buffer))
+    }
+
+    fn letGoOfFrameArray(_ literal: BuiltinInst, _ buffer: String) {
+        letGoOfFrameArray(literal, pointer(buffer))
+    }
+
+    fn unshareFrameArray(_ literal: BuiltinInst, _ slot: String) {
+        unshareFrameArray(literal, pointer(slot))
+    }
+
+    fn writeFrameHeader(_ literal: BuiltinInst, _ block: String) -> String => text(writeFrameHeader(literal, pointer(block)))
+
+    fn frameBlockText(_ literal: BuiltinInst) -> String => text(frameBlock(literal))
+
+    fn frameRoomOf(_ literal: BuiltinInst, _ block: String) -> String => text(frameRoomOf(literal, pointer(block)))
+
+    fn frameElements(_ literal: BuiltinInst, _ array: String) -> String => text(frameElements(literal, pointer(array)))
+
+    fn frameCount(_ literal: BuiltinInst, _ array: String) -> String => text(frameCount(literal, pointer(array)))
+
+    fn frameCountAddress(_ literal: BuiltinInst, _ array: String) -> String => text(frameCountAddress(literal, pointer(array)))
+
+    fn frameElement(_ literal: BuiltinInst, _ array: String, _ index: String, _ check: Bool) -> String => text(frameElement(literal, pointer(array), self.index(index), check))
+
+    fn frameSlotElement(_ literal: BuiltinInst, _ slot: String, _ index: String, _ check: Bool) -> String => text(frameSlotElement(literal, pointer(slot), self.index(index), check))
+
+    // ---- Types known only at run time -----------------------------------
+
+    fn opaqueMetadataText(_ type: SilType) -> String => text(opaqueMetadata(type))
+
+    fn partMetadataText(_ type: SilType) -> String => text(partMetadata(type))
+
+    fn arrayMetadataText(_ type: ArrayType) -> String => text(arrayMetadataOf(type))
+
+    fn opaqueSizeText(_ type: SilType) -> String => text(opaqueSize(type))
+
+    fn opaqueStrideText(_ type: SilType) -> String => text(opaqueStride(type))
+
+    fn opaqueBufferText(_ type: SilType) -> String => text(opaqueBuffer(type))
+
+    fn opaqueMove(_ type: SilType, _ destination: String, _ source: String) {
+        opaqueMove(type, pointer(destination), pointer(source))
+    }
+
+    fn opaqueWitness(_ type: SilType, _ witness: Int, _ addresses: String[>..]) {
+        opaqueWitness(type, witness, addresses.map { self.pointer($0) })
+    }
+
+    fn storeElement(_ element: SilType, _ value: String, _ at: String) {
+        storeElement(element, builder.value(LlvmEmitter.llvmValueType(element), value), pointer(at))
+    }
+
+    /// The instruction that gives an element's address, for a 'line'.
+    fn elementAt(_ element: SilType, _ elements: String, _ index: String) -> String {
+        if !SilType.isIndirect(element) {
+            return "getelementptr inbounds \(LlvmEmitter.type(element)), ptr \(elements), i64 \(index)"
+        }
+
+        let name = builder.name()
+        let offset = builder.binary(.Multiply, self.index(index), opaqueStride(element), wraps: .NoSigned, as: name)
+        return "getelementptr inbounds i8, ptr \(elements), i64 \(text(offset))"
+    }
+
+    fn noAliasText(_ read: BuiltinInst) -> String => LlvmText.facts(noAlias(read))
+
+    // ---- Floats that are their bits -------------------------------------
+
+    /// The name that text gives a value made later.
+    static fn named(_ result: String) -> LlvmName => .Given(String(result.dropFirst(1)))
+
+    fn bf16ToFloat(_ value: String) -> String => text(bf16ToFloat(builder.value(.i16, value)))
+
+    fn bf16ToDouble(_ value: String) -> String => text(bf16ToDouble(builder.value(.i16, value)))
+
+    fn halfToFloat(_ value: String) -> String => text(halfToFloat(builder.value(.i16, value)))
+
+    fn halfToDouble(_ value: String) -> String => text(halfToDouble(builder.value(.i16, value)))
+
+    fn floatToBf16(_ value: String, _ result: String) {
+        _ = floatToBf16(builder.value(.float, value), as: FunctionEmitter.named(result))
+    }
+
+    fn doubleToBf16(_ value: String, _ result: String) {
+        _ = doubleToBf16(builder.value(.double, value), as: FunctionEmitter.named(result))
+    }
+
+    fn floatToHalf(_ value: String, _ result: String) {
+        _ = floatToHalf(builder.value(.float, value), as: FunctionEmitter.named(result))
+    }
+
+    fn doubleToHalf(_ value: String, _ result: String) {
+        _ = doubleToHalf(builder.value(.double, value), as: FunctionEmitter.named(result))
+    }
+}
+
+extension LlvmText {
+    static fn facts(_ facts: LlvmFact[>..]) -> String {
+        if facts.isEmpty {
+            return ""
+        }
+
+        let output = TextBuilder()
+        LlvmText.facts(output, facts)
+        return output.build()
+    }
+
+    static fn before(_ attributes: LlvmAttribute[>..]) -> String {
+        if attributes.isEmpty {
+            return ""
+        }
+
+        if attributes.count == 1 {
+            return LlvmText.of(attributes[0]) + " "
+        }
+
+        let output = TextBuilder()
+        LlvmText.before(output, attributes)
+        return output.build()
+    }
+
+    static fn after(_ attributes: LlvmAttribute[>..]) -> String {
+        if attributes.isEmpty {
+            return ""
+        }
+
+        let output = TextBuilder()
+        LlvmText.after(output, attributes)
+        return output.build()
+    }
+}
+
+extension LlvmMetadata {
+    /// The node DebugInfo and the alias scopes call so, '!12'.
+    static fn named(_ node: String) -> LlvmMetadata => LlvmMetadata(handle: DebugInfo.numberOf(node))
 }
 
 extension LlvmEmitter {
@@ -90,7 +323,9 @@ extension LlvmEmitter {
 
     static fn partType(_ type: SilType) -> String => LlvmEmitter.llvmPartType(type).spelling
 
-    static fn valueType(_ type: SilType) -> String => LlvmEmitter.llvmValueType(type).spelling
+    static fn parameterType(_ type: SilType) -> String => LlvmEmitter.llvmParameterType(type).spelling
+
+    static fn returnType(_ type: FunctionType) -> String => LlvmEmitter.llvmReturnType(type).spelling
 
     /// What an access, or storage, says of its alignment, after its address
     /// or its type (accessAlign, storageAlign).

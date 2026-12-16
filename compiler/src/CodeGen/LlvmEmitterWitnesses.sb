@@ -47,16 +47,16 @@ extension LlvmEmitter {
     /// Void, or Never — as the empty struct, since LLVM has no parameters
     /// of type void; a mask of more than 32 lanes as the integer of its
     /// bits (maskBits); anything else as its value.
-    static fn parameterType(_ type: SilType) -> String {
+    static fn llvmParameterType(_ type: SilType) -> LlvmType {
         if type == .unit {
-            return "{}"
+            return .empty
         }
 
         if let bits = LlvmEmitter.maskBits(type) {
-            return "i\(bits)"
+            return .integer(bits)
         }
 
-        return LlvmEmitter.valueType(type)
+        return LlvmEmitter.llvmValueType(type)
     }
 
     /// The lanes of a mask passed as an integer: one of more than 32
@@ -119,15 +119,15 @@ extension LlvmEmitter {
     /// What a function returns at the LLVM level. A throwing one returns
     /// '{ i1 thrown, result, error }' — the discriminated return of docs/04
     /// §2.2 — and the caller branches on the flag.
-    static fn returnType(_ type: FunctionType) -> String {
+    static fn llvmReturnType(_ type: FunctionType) -> LlvmType {
         // One held in memory is written where the caller says, and is no part of what is returned.
-        let result = type.result == .unit || LlvmEmitter.returnsInMemory(type) ? none : LlvmEmitter.type(type.result)
+        let result = type.result == .unit || LlvmEmitter.returnsInMemory(type) ? none : LlvmEmitter.llvmType(type.result)
         guard let thrown = type.thrown else {
-            return result ?? "void"
+            return result ?? .void
         }
 
-        let error = LlvmEmitter.throwsInMemory(type) ? none : LlvmEmitter.type(thrown)
-        var parts: String[>..] = ["i1"]
+        let error = LlvmEmitter.throwsInMemory(type) ? none : LlvmEmitter.llvmType(thrown)
+        var parts: LlvmType[>..] = [.i1]
         if let result = result {
             parts.append(result)
         }
@@ -136,7 +136,7 @@ extension LlvmEmitter {
             parts.append(error)
         }
 
-        return "{ \(parts.joined(separator: ", ")) }"
+        return .structure(parts)
     }
 
     // ---- Enum layout: TypeLayout's (a nullable reference, a niche, or a tag and a payload area) ----
@@ -157,6 +157,8 @@ extension LlvmEmitter {
 
     /// A tagged enum's tag: a byte, or four for more than 256 cases.
     static fn tagType(_ type: EnumType) -> String => type.cases.count <= 256 ? "i8" : "i32"
+
+    static fn llvmTagType(_ type: EnumType) -> LlvmType => .integer(LlvmEmitter.tagBytes(type) * 8)
 
     static fn tagBytes(_ type: EnumType) -> Int => TypeLayout.tagBytes(type)
 
@@ -544,7 +546,7 @@ extension LlvmEmitter {
             // By case: the payload of each that holds references, where it is.
             let tagType = LlvmEmitter.tagType(enumType)
             // A value is there (all zeros where it was taken or destroyed): its tag is a case's.
-            body.append("  %tag = load \(tagType), ptr %v\(LlvmEmitter.tagRange(enumType))\n  %area = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 1\n")
+            body.append("  %tag = load \(tagType), ptr %v\(LlvmText.facts(LlvmEmitter.tagRange(enumType)))\n  %area = getelementptr inbounds \(llvmType), ptr %v, i32 0, i32 1\n")
             let arms = TextBuilder()
             let cases = TextBuilder()
             for i in 0..<enumType.cases.count {
@@ -853,16 +855,16 @@ extension LlvmEmitter {
     /// may define as well — a generic instance, a thunk — is kept once by
     /// the linker. A copy of another unit's function (SilUnitInfo.copied)
     /// is the unit's own, beside the other's under the same name.
-    fn linkage(_ function: String) -> String {
+    fn linkage(_ function: String) -> LlvmLinkage {
         guard let unit = silModule?.unit else {
-            return "internal "
+            return .Internal
         }
 
         if unit.copied.contains(function) {
-            return "internal "
+            return .Internal
         }
 
-        return unit.owned.contains(function) ? LlvmEmitter.ownedLinkage : "linkonce_odr hidden "
+        return unit.owned.contains(function) ? LlvmEmitter.ownedLinkage : .HiddenOnce
     }
 
     /// How a function only its own unit defines is linked: seen by the
@@ -873,7 +875,7 @@ extension LlvmEmitter {
     /// linker binds every reference to it, it is no export, and in the
     /// executable it is a local symbol. A 'linkonce_odr' one is hidden too,
     /// so that the linker keeps one copy and the loader binds nothing to it.
-    static var ownedLinkage: String => "hidden "
+    static var ownedLinkage: LlvmLinkage => .Hidden
 
     /// A 'declare' for every function the unit refers to and does not
     /// define: the program's other functions, with the signatures their own
@@ -897,11 +899,11 @@ extension LlvmEmitter {
             if let type = unit.external[name] {
                 var parameters = LlvmEmitter.resultPlaces(type)
                 for p in type.parameters {
-                    parameters.append(p is AddressType ? "ptr noalias" : LlvmEmitter.parameterType(p) + LlvmEmitter.valueAttributes(p))
+                    parameters.append(p is AddressType ? "ptr noalias" : LlvmEmitter.parameterType(p) + LlvmText.after(LlvmEmitter.valueAttributes(p)))
                 }
 
                 // What its unit's definition says of its references (LlvmEmitterFacts.sb).
-                declarations.append("declare hidden \(LlvmEmitter.definedResultAttributes(type))\(LlvmEmitter.returnType(type)) @\(LlvmEmitter.global(name))(\(parameters.joined(separator: ", ")))\n")
+                declarations.append("declare hidden \(LlvmText.before(LlvmEmitter.definedResultAttributes(type)))\(LlvmEmitter.returnType(type)) @\(LlvmEmitter.global(name))(\(parameters.joined(separator: ", ")))\n")
             } else {
                 declarations.append("declare hidden void @\(LlvmEmitter.global(name))()\n")
             }

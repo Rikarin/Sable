@@ -567,9 +567,9 @@ fn main() {
 //=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
 // The call may write the array, so each binding holds the element as it
 // was bound, whatever the call does to the array after (#784).
-// 'outer' reads only fields of bits after the call: its slot holds the
-// element unretained ("array_get_borrowed", no destroy_addr), a copy of its
-// bits; 'handingOn' hands the whole element on, which keeps a copy:
+// 'outer' reads only fields of bits after the call: they are loaded before
+// it, where the array holds the element ("array_get_borrowed"), and there is
+// no slot (#1060); 'handingOn' hands the whole element on, which keeps a copy:
 // "array_get" and its destroy_addr; 'tagged', whose Tag a deinit may see
 // go, the same.
 // After LLVM's passes, 'outer' copies, retains and releases nothing: the
@@ -3086,8 +3086,8 @@ fn main() {
 //=== an-element-held-in-memory-bound-by-let-is-read-where-the-array-holds-it
 // 'let style = tree.styles[i]' of a struct with an inline array (#643):
 // handed on by address and read by field, it is read in the array, not
-// copied whole into the binding's slot. Written before its last read, it
-// keeps its copy, of its bits, in a slot that holds it unmanaged (#784).
+// copied whole into the binding's slot. Written before its last read, its
+// field is loaded before the write (#1060).
 module Test
 // 416 bytes of plain data.
 struct Style {
@@ -4021,3 +4021,359 @@ fn main() {
 //@ source: a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
 //@ run: dump sil -O --function Test.Pass.covered --function Test.Pass.lentInABranch --function Test.Pass.edgeReadInABranch --function Test.Pass.edgeReadAfter --function Test.Pass.lentAfter --function Test.Pass.lentAfterInABranch --function Test.Pass.unboundInABranch --function Test.Pass.inPlaceInABranch
 //@ view: grep ^sil @|alloc_stack \$Test|array_get|load_borrow|end_borrow
+//=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array-with-references
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'change' leaves the tree, writes the element, replaces the array, empties
+// it, writes one entry, or lets go of the tree: what is read of 'style' after
+// it is what it was as it was bound.
+module Test
+
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { gone += 1 }
+}
+
+var gone = 0
+
+struct Style {
+    var a: Int
+    var b: Int
+    var edges: Int[12]
+    var list: Int[>..] = [1]
+    var name: String? = none
+    var tag: Tag
+}
+
+fn made(_ n: Int) -> Style => Style(a: n, b: n + 1, edges: [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11], list: [n, n], name: "n\(n)", tag: Tag(n))
+
+final class Tree {
+    var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 }
+    init() { }
+}
+
+final class Owner {
+    var tree: Tree? = none
+    let held: Tree
+    init(_ tree: Tree) {
+        held = tree
+        self.tree = tree
+    }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k]
+
+fn basis(_ style: Style) -> Int {
+    let a = style.a
+    if a % 7 != 3 {
+        return a
+    }
+
+    return style.b > 0 ? 100 : 200
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never) fn lentInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k >= 0 {
+            a = edge(style, k)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.b
+    }
+
+    @inline(never) fn elementInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k > 3 {
+            a = style.edges[k]
+        } else if k > 1 {
+            a = basis(style)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.edges[2]
+    }
+
+    @inline(never) fn elementAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let a = edge(style, k)
+        let m = tree.change(i)
+        return a + m + style.edges[k]
+    }
+
+    @inline(never) fn lentAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + edge(style, k)
+    }
+
+    @inline(never) fn inlinedAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + basis(style)
+    }
+
+    @inline(never) fn inlinedAround(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let before = basis(style)
+        let m = k > 0 ? tree.change(i) : 0
+        return before + m + basis(style) + style.list.count + (style.name?.count ?? 0) + style.tag.n
+    }
+
+    @inline(never) fn changedInALoop(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var total = 0
+        for j in 0..<k {
+            total += style.edges[j]
+            if j == 1 {
+                total += tree.change(i)
+            }
+        }
+
+        return total
+    }
+
+    @inline(never) fn boundInALoop(_ i: Int, _ k: Int) -> Int {
+        var total = 0
+        for j in 0..<k {
+            if i >= tree.styles.count {
+                break
+            }
+
+            let style = tree.styles[i]
+            if j % 2 == 0 {
+                total += edge(style, j)
+                continue
+            }
+
+            total += basis(style)
+            total += tree.change(i) + style.a
+        }
+
+        return total
+    }
+
+    @inline(never) fn changedOnOneWay(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        guard k > 0 else {
+            return edge(style, 0)
+        }
+
+        if k > 2 {
+            return tree.change(i) + style.edges[k] + style.edges[k + 1]
+        }
+
+        return edge(style, k) + style.a
+    }
+}
+
+@inline(never)
+fn throughOwner(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.tree!.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.tree!.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn throughHeld(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.held.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.held.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn taken(_ i: Int, _ k: Int) -> Int {
+    let tree = kept!
+    let style = tree.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = tree.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+var kept: Tree? = none
+
+/// A tree whose 'change' leaves it, writes the element, replaces the array,
+/// empties it, or lets go of the tree.
+fn tree(_ how: Int) -> Owner {
+    let tree = Tree()
+    tree.styles = [made(10), made(20)]
+    let owner = Owner(tree)
+    kept = tree
+    tree.change = [weak tree, weak owner] { i in
+        match how {
+            case 0 => return 1000
+            case 1 => tree?.styles[i] = made(500)
+            case 2 => tree?.styles = [made(600), made(700)]
+            case 3 => tree?.styles.clear()
+            case 4 => tree?.styles[i].edges[2] = 900
+            default => {
+                owner?.tree = none
+                kept = none
+            }
+        }
+
+        return 2000
+    }
+    return owner
+}
+
+fn main() {
+    let asked: ((Pass, Int, Int) -> Int)[>..] = [
+        { $0.lentInABranch($1, $2) },
+        { $0.elementInABranch($1, $2) },
+        { $0.elementAfter($1, $2) },
+        { $0.lentAfter($1, $2) },
+        { $0.inlinedAfter($1, $2) },
+        { $0.inlinedAround($1, $2) },
+        { $0.changedInALoop($1, $2) },
+        { $0.boundInALoop($1, $2) },
+        { $0.changedOnOneWay($1, $2) },
+    ]
+    for how in 0...5 {
+        var line = "\(how):"
+        for ask in asked {
+            for k in [0, 2, 5] {
+                let owner = tree(how)
+                line += " \(ask(Pass(tree: owner.held), k % 2, k))"
+            }
+        }
+
+        for k in [0, 5] {
+            line += " \(throughOwner(tree(how), 1, k)) \(throughHeld(tree(how), 0, k))"
+            _ = tree(how)
+            line += " \(taken(1, k))"
+        }
+
+        print(line)
+    }
+
+    kept = none
+    print("gone \(gone)")
+}
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+// What #784 left (#1060): an inlined helper with a branch in it reads the
+// binding through one borrow of it all, over several blocks. Each field is
+// read on its own, so none of these copies the element, its lists or its
+// names. The only copy left is of 'tree.measure', to call it.
+module Test
+
+// 416 bytes of plain data, as Anbu's LayoutStyle, and four empty lists and four absent names, never read.
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[100] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var c: F32 = 0
+    var d: F32 = 0
+    var list0: Int[>..] = []
+    var name0: String? = none
+    var list1: Int[>..] = []
+    var name1: String? = none
+    var list2: Int[>..] = []
+    var name2: String? = none
+    var list3: Int[>..] = []
+    var name3: String? = none
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> F32 => style.edges[k]
+
+fn basis(_ style: Style) -> F32 {
+    let basis = style.a
+    if !basis.isNaN {
+        return basis
+    }
+
+    return style.b > 0 ? 0 : 1
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn fieldsReadLate(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        return m + style.a + style.b
+    }
+
+    @inline(never)
+    fn inlinedBeforeInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        var a: F32 = 0
+        if k >= 0 {
+            a = basis(style)
+        }
+
+        let m = tree.measure(i)
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn inlinedAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        return m + basis(style)
+    }
+
+    @inline(never)
+    fn inlinedAfterInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        if k >= 0 {
+            return m + basis(style)
+        }
+
+        return m
+    }
+
+    @inline(never)
+    fn neverReadAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = basis(style)
+        let m = tree.measure(i)
+        return a + m
+    }
+
+    @inline(never)
+    fn notBound(_ i: Int, _ k: Int) -> F32 {
+        let a = basis(tree.styles[i])
+        let m = tree.measure(i)
+        return a + m
+    }
+}
+
+fn main() {
+    let t = Tree()
+    t.styles.append(Style())
+    let p = Pass(tree: t)
+    print(p.fieldsReadLate(0, 1))
+    print(p.inlinedBeforeInABranch(0, 1))
+    print(p.inlinedAfter(0, 1))
+    print(p.inlinedAfterInABranch(0, 1))
+    print(p.neverReadAfter(0, 1))
+    print(p.notBound(0, 1))
+}
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied-in-optimised-sil
+//@ source: an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+//@ run: dump sil -O --function Test.Pass.fieldsReadLate --function Test.Pass.inlinedBeforeInABranch --function Test.Pass.inlinedAfter --function Test.Pass.inlinedAfterInABranch --function Test.Pass.neverReadAfter --function Test.Pass.notBound
+//@ view: grep ^sil @|alloc_stack \$Test|array_get|load \[copy|copy_value
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied-counted
+//@ source: an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations

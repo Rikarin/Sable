@@ -165,6 +165,10 @@ public final class BorrowLets: SilFunctionPass {
                 BorrowLets.unmanage(slot, uses)
                 BorrowLets.readBorrowed(read, stored)
                 current.forget()
+            } else if BorrowLets.lendBeforeChange(slot, function, current) {
+                // Read where the array holds it until a call may write the
+                // array, its fields of bits read after loaded before (#788).
+                current.forget()
             } else if let read = copied as? BuiltinInst, read.name == "array_get", emptied.isEmpty, BorrowLets.storedAsRead(read, stored, function),
                 BorrowLets.bitsAlone(slot, stored, current.get()) {
                 // An element of an array that may change while the binding
@@ -176,10 +180,6 @@ public final class BorrowLets: SilFunctionPass {
                 // so nothing is retained nor destroyed (#784).
                 BorrowLets.unmanage(slot, current.get())
                 BorrowLets.readBorrowed(read, stored)
-                current.forget()
-            } else if BorrowLets.lendBeforeChange(slot, function, current) {
-                // Read where the array holds it until a call may write the
-                // array, its fields of bits read after loaded before (#788).
                 current.forget()
             } else if let made = copied as? StructInst, let wrapped = BorrowLets.wrapped(made, uses), wrapped.copy.block! === stored.block! {
                 // A struct of one copied reference and trivial fields beside
@@ -394,7 +394,8 @@ public final class BorrowLets: SilFunctionPass {
     /// element where the array holds it, and each field of bits read once
     /// the array may have changed ('style.b') is loaded as the element is
     /// bound, as if read there: the value from before the call. Copying the
-    /// element whole was copying every byte of it (#788, #1061). The array's borrow lasts to the last of
+    /// element whole was copying every byte of it (#788), and retaining what
+    /// it refers to (#1060, #1061). The array's borrow lasts to the last of
     /// the reads in place, on each way.
     static fn lendBeforeChange(_ slot: AllocStackInst, _ function: SilFunction, _ current: UsesOnce) -> Bool {
         if function.type.isAsync || slot.block == none || !SilType.isInMemory(slot.elementType) {
@@ -460,14 +461,28 @@ public final class BorrowLets: SilFunctionPass {
         // is used; else loaded as it is bound, if it can be.
         var inPlace: SilInstruction[>..] = []
         var hoisted: SilInstruction[>..] = []
+        var wholes: LoadBorrowInst[>..] = []
         for leaf in BorrowLets.leavesOf(reads, uses) {
             if let points = BorrowLets.pointsOf(leaf, uses), !points.contains(where: { p in changed.at(p) }) {
                 inPlace.append(contentsOf: points)
             } else if BorrowLets.loadsEarly(leaf, uses) {
                 hoisted.append(leaf)
+            } else if let whole = leaf as? LoadBorrowInst, BorrowLets.partsApart(whole, uses) {
+                wholes.append(whole)
             } else {
                 return false
             }
+        }
+
+        // A borrow of it all only to read fields of bits, as an inlined
+        // 'basis(style)' makes, is a read of each, and asked of again.
+        if !wholes.isEmpty {
+            for whole in wholes {
+                BorrowLets.readApart(whole, function, uses)
+            }
+
+            current.forget()
+            return BorrowLets.lendBeforeChange(slot, function, current)
         }
 
         // The loads made early are made after the last read in place in the
@@ -623,6 +638,97 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         return computed.operands.allSatisfy({ operand in BorrowLets.canMake(operand, isKnown, depth + 1) })
+    }
+
+    /// True when a borrow of a whole struct or tuple is read only a part at
+    /// a time, each part one that can be loaded early: its fields of bits,
+    /// elements of an inline array in it, and copies of its references.
+    static fn partsApart(_ whole: SilInstruction, _ uses: Uses) -> Bool {
+        return uses.of(whole).allSatisfy({ user in
+            if user is EndBorrowInst && whole is LoadBorrowInst {
+                return true
+            }
+
+            if !(user is StructExtractInst || user is TupleExtractInst) {
+                return false
+            }
+
+            if user.type.isTrivial && !SilType.isInMemory(user.type) {
+                return true
+            }
+
+            if let array = user.type as? FixedArrayType {
+                return uses.of(user).allSatisfy({ u in BorrowLets.elementOfBits(u, user, array) })
+            }
+
+            if user.type is StructType || user.type is TupleType, BorrowLets.partsApart(user, uses) {
+                return true
+            }
+
+            return !user.type.isTrivial && !SilType.isInMemory(user.type) && uses.of(user).allSatisfy({ u in u is CopyValueInst })
+        })
+    }
+
+    /// Reads each part a borrow of a whole slot is read for (see
+    /// partsApart) through its own address, where the part is read.
+    static fn readApart(_ whole: LoadBorrowInst, _ function: SilFunction, _ uses: Uses) {
+        fn placeBefore(_ made: SilInstruction, _ at: SilInstruction) -> SilInstruction {
+            let block = at.block!
+            block.instructions.insert(SilEdit.placed(made, block, at.location), at: SilEdit.indexOf(block.instructions, at))
+            return made
+        }
+
+        fn addressOf(_ path: SilInstruction[>..], _ at: SilInstruction) -> SilValue {
+            var address = whole.address
+            for step in path {
+                if let field = step as? StructExtractInst {
+                    address = placeBefore(StructElementAddrInst(address, field.fieldIndex), at)
+                } else {
+                    address = placeBefore(TupleElementAddrInst(address, (step as! TupleExtractInst).element), at)
+                }
+            }
+
+            return address
+        }
+
+        fn parts(_ holder: SilInstruction, _ path: SilInstruction[>..]) {
+            for user in uses.of(holder) {
+                if user is EndBorrowInst {
+                    continue
+                }
+
+                var reached = path
+                reached.append(user)
+                if user.type.isTrivial && !SilType.isInMemory(user.type) {
+                    Uses.replace(function, user, placeBefore(LoadInst(addressOf(reached, user), .Trivial), user))
+                } else if user.type is FixedArrayType {
+                    for element in uses.of(user) {
+                        let borrow = placeBefore(LoadBorrowInst(addressOf(reached, element)), element)
+                        element.setOperand(0, borrow)
+                        let block = element.block!
+                        block.instructions.insert(SilEdit.placed(EndBorrowInst(borrow), block, element.location), at: SilEdit.indexOf(block.instructions, element) + 1)
+                    }
+                } else if uses.of(user).allSatisfy({ u in u is CopyValueInst }) {
+                    for copy in uses.of(user) {
+                        Uses.replace(function, copy, placeBefore(LoadInst(addressOf(reached, copy), .Copy), copy))
+                        SilEdit.remove(copy.block!, copy)
+                    }
+                } else {
+                    parts(user, reached)
+                }
+
+                SilEdit.remove(user.block!, user)
+            }
+        }
+
+        parts(whole, [])
+        for user in uses.of(whole) {
+            if user is EndBorrowInst {
+                SilEdit.remove(user.block!, user)
+            }
+        }
+
+        SilEdit.remove(whole.block!, whole)
     }
 
     /// Makes a read of a part of the slot one of the element, 'read', in the

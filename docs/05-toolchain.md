@@ -2579,6 +2579,12 @@ with them, and needed by nothing at run time:
   of its own (docs/06 §6.2). Before, each `linkonce_odr` record was a weak
   definition the loader coalesced across images by name: a bind for every
   pointer to one, and an entry in the export trie.
+- **An extension's member says its module** where the type is another
+  module's: `Sable.Core.Int.tag$in$Two.A` is what `extension Int` of `Two.A`
+  gives, beside `Sable.Core.Int.tag$in$Two.B`, so two modules that do not see
+  one another may each give a type a member of one name (spec/SYNTAX.md §11).
+  The module comes last, after the parameters an overload is told by. The type's
+  own module's extensions name a member as its body does.
 - **Shortened by substitutions** (`SymbolNames`), as Swift's mangling is:
   a name is written chain by chain — a qualified name such as
   `Sable.Core.Collection` — and a run of a chain's parts is `~` and a letter

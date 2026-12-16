@@ -949,7 +949,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(modifiers, container)) {
             reportDuplicate(identifier, name, existing)
             return
         }
@@ -1235,6 +1235,10 @@ public final class Compilation {
                 continue
             }
 
+            if !Compilation.repeats(earlier, container, function.declaredAccessibility) {
+                continue
+            }
+
             let labels = TextBuilder()
             for parameter in function.parameters {
                 labels.append((parameter.label ?? parameter.name) + ":")
@@ -1253,6 +1257,12 @@ public final class Compilation {
             )
             if let related = earlier.declaredHere("declared first here") {
                 diagnostic.related.append(related)
+            }
+
+            if let file = tree, let written = Compilation.programsOwn(earlier, file) {
+                let library = CoreLibrary.moduleOf(file) ?? CoreLibrary.moduleName
+                reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters"), written.tree)
+                return
             }
 
             reportDeclaration(diagnostic, tree)
@@ -1476,7 +1486,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name), !Compilation.isPropertyDefault(declaration, container, existing) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)), !Compilation.isPropertyDefault(declaration, container, existing) {
             reportDuplicate(binding.identifier, name, existing)
             return
         }
@@ -1942,7 +1952,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -1962,7 +1972,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -1984,7 +1994,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(unionType, name) {
+        if let existing = Compilation.findExisting(unionType, name, .Public) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -2023,7 +2033,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(enumType, name) {
+        if let existing = Compilation.findExisting(enumType, name, .Public) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -2509,7 +2519,10 @@ public final class Compilation {
         }
     }
 
-    static fn findExisting(_ container: Symbol, _ name: String) -> Symbol? {
+    /// The declaration of a name that another in 'container', seen at
+    /// 'accessibility', would repeat. Functions may be overloaded, so they
+    /// are not looked at here (checkRedeclaration).
+    static fn findExisting(_ container: Symbol, _ name: String, _ accessibility: Accessibility) -> Symbol? {
         var members: Symbol[>..] = []
         if let moduleSymbol = container as? ModuleSymbol {
             members = moduleSymbol.members(named: name)
@@ -2525,14 +2538,33 @@ public final class Compilation {
             }
         }
 
-        // Functions may be overloaded, so only non-function clashes count.
         for member in members {
-            if !(member is FunctionSymbol) {
+            if !(member is FunctionSymbol) && Compilation.repeats(member, container, accessibility) {
                 return member
             }
         }
 
         return none
+    }
+
+    /// Whether a member that 'container' is to have, seen at 'accessibility',
+    /// repeats an earlier one of its name. Two modules may each give a type
+    /// one, so long as neither's file sees the other's: each is then as good
+    /// as not declared to the other (spec/SYNTAX.md §11, #1018).
+    static fn repeats(_ earlier: Symbol, _ container: Symbol, _ accessibility: Accessibility) -> Bool {
+        guard let ext = container as? ExtensionSymbol, let home = ext.declaringModule, let other = Visibility.moduleOf(earlier), other !== home else {
+            return true
+        }
+
+        if Visibility.sees(ext.file, earlier, earlier.declaredAccessibility, of: other) {
+            return true
+        }
+
+        guard let before = earlier.containingSymbol as? ExtensionSymbol, accessibility == .Public || accessibility == .Package && Visibility.sharesPackage(ext.file, before.file!) else {
+            return false
+        }
+
+        return ext.isAtHome || before.file!.header.imports.contains(home.name)
     }
 
     /// A property of a protocol's extension with the name of one of the
@@ -2562,6 +2594,19 @@ public final class Compilation {
             || declaresRequirement && other.containingSymbol is ExtensionSymbol
     }
 
+    /// Where a declaration that one in the standard library's 'tree' repeats
+    /// is written, where that is in the program: the library's is never the
+    /// one too many, whichever was declared first.
+    static fn programsOwn(_ earlier: Symbol, _ tree: SourceFile) -> (span: TextSpan, tree: SourceFile)? {
+        guard CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)), let file = (earlier.containingSymbol as? ExtensionSymbol)?.file, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(file)),
+            !earlier.declaringSyntax.isEmpty else {
+            return none
+        }
+
+        let written = earlier.declaringSyntax[0]
+        return (span: Symbol.nameTokenOf(earlier, written)?.span ?? written.span, tree: file)
+    }
+
     fn reportDuplicate(_ identifier: SyntaxToken, _ name: String, _ existing: Symbol) {
         // One a generator wrote is not the program's to change: it is the
         // program's own that is told, where it is.
@@ -2581,6 +2626,11 @@ public final class Compilation {
                 reportDeclaration(diagnostic, own)
                 return
             }
+        }
+
+        if let scope = currentScope, let written = Compilation.programsOwn(existing, scope.tree) {
+            reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(name)' is already declared by '\(scope.moduleSymbol.name)', whose type this extends"), written.tree)
+            return
         }
 
         var place = ""

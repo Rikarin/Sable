@@ -1058,6 +1058,13 @@ A member that is not seen is as good as not declared: it hides no other of its
 name, and no overload is chosen with it. So two files may mean two members by
 one name, each the one it sees.
 
+Two modules may each give a type a member of one name, parameters and labels,
+where neither's file sees the other's. A file that imports both means its own
+module's, if it is one of the two, and otherwise neither: naming it there is an
+error that names the modules (S2003, S3008). Two in one module, or one in a file
+that sees the other, are S2000, as is one of a name that the type's own module
+declares `public`; what that module keeps to itself takes no name.
+
 A **conformance** is not hidden. A type conforms wherever the program says so
 once (§9), in every file, so a value may be passed as a `T: P` or an `any P`,
 and gone through by a `for`, with no import. What meets the conformance's

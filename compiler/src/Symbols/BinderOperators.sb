@@ -1058,6 +1058,7 @@ extension Binder {
 
         guard let resolved = found else {
             if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Prefix) {
+                reportRivalOperators(node)
                 let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
                 return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
             }
@@ -1196,6 +1197,7 @@ extension Binder {
         }
 
         if let method = findUserUnaryOperator(syntax.operatorToken.text, operand.type, .Postfix) {
+            reportRivalOperators(node)
             let owner = (operand.type as? NamedTypeSymbol).map { TypeSubstitution.forType($0) }
             return BoundUnaryOperator(node, Binder.userResultType(method, operand.type, owner), .UserDefined, userOperand(method, operand), method: method)
         }
@@ -1588,6 +1590,7 @@ extension Binder {
             // defaults, which say what follows from '<', as the derivation
             // below does, with no call of the default.
             if let own = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral), !(Binder.isDerivedFromLess(kind) && Binder.isProtocolExtensionMember(own.method) && !(left.type is TypeParameterSymbol)) {
+                reportRivalOperators(syntax)
                 let (passedLeft, passedRight) = userOperands(own, left, right)
                 return BoundBinaryOperator(syntax, Binder.userResultType(own.method, passedLeft.type, own.owner), .UserDefined, passedLeft, passedRight, method: own.method)
             }
@@ -1602,6 +1605,7 @@ extension Binder {
             // '>' and '<=' pass their operands to '<' the other way round.
             let swapped = kind == .GreaterThan || kind == .LessThanOrEqual
             if let basisSymbol = derivedFrom, let basis = findUserOperator(basisSymbol, left.type, right.type, swapped: swapped) {
+                reportRivalOperators(syntax)
                 let (passedLeft, passedRight) = userOperands(basis, left, right)
                 return BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: basis.method)
             }
@@ -1663,6 +1667,7 @@ extension Binder {
         }
 
         if let method = findUserOperator(symbol, left.type, right.type) {
+            reportRivalOperators(syntax)
             let (passedLeft, passedRight) = userOperands(method, left, right)
             return BoundBinaryOperator(syntax, Binder.userResultType(method.method, passedLeft.type, method.owner), .UserDefined, passedLeft, passedRight, method: method.method)
         }
@@ -1903,6 +1908,7 @@ extension Binder {
 
     /// Looks for a one-operand 'operator' member on the operand's type.
     fn findUserUnaryOperator(_ symbol: String, _ operand: TypeSymbol, _ fixity: OperatorFixity) -> FunctionSymbol? {
+        rivalOperators = none
         // '-x' on an x: T where T: SignedNumeric: the protocol's
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
@@ -1927,6 +1933,7 @@ extension Binder {
         // requirements hold: '-v' on a SIMD<F32, 4>, from 'extension SIMD
         // where Scalar: SignedNumeric', and not on a SIMD<U8, 4>.
         let members = TypeSubstitution.forType(named)
+        var fit: FunctionSymbol? = none
         for member in named.originalDefinition.members {
             guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
                 continue
@@ -1941,11 +1948,44 @@ extension Binder {
             }
 
             if conversions.hasImplicitConversion(operand, members.apply(function.parameters[0].type)) {
-                return function
+                if fit.map({ prefers(function, over: $0) }) ?? true {
+                    fit = function
+                }
             }
         }
 
-        return none
+        return fit
+    }
+
+    /// Whether an operator another module's extension gives takes the place
+    /// of one found before it: the one of this file's module does (#1018).
+    /// Two imported ones are noted, for what asked to report.
+    fn prefers(_ function: FunctionSymbol, over current: FunctionSymbol) -> Bool {
+        guard Visibility.areRivals(current, function) else {
+            return false
+        }
+
+        for i in 0..<function.parameters.count {
+            if !function.parameters[i].type.equals(current.parameters[i].type) {
+                return false
+            }
+        }
+
+        guard let own = Visibility.ownOf(current, function, scope) else {
+            rivalOperators = (current, function)
+            return false
+        }
+
+        return own === function
+    }
+
+    /// Reports an operator that two modules the file imports both give.
+    fn reportRivalOperators(_ syntax: SyntaxNode) {
+        if let (first, second) = rivalOperators {
+            diagnosticBag.add(Visibility.givenTwice(first, second, syntax.span))
+        }
+
+        rivalOperators = none
     }
 
     /// True for a type '==' compares without an operator of its own: the
@@ -2142,7 +2182,11 @@ extension Binder {
                 }
 
                 if let current = fit {
-                    if let specific = Binder.moreSpecific(function, current.method), specific === function {
+                    if let specific = Binder.moreSpecific(function, current.method) {
+                        if specific === function {
+                            fit = UserOperator(function, leftParameter, rightParameter, members)
+                        }
+                    } else if prefers(function, over: current.method) {
                         fit = UserOperator(function, leftParameter, rightParameter, members)
                     }
                 } else {

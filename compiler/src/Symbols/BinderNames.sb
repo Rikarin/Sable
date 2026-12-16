@@ -310,7 +310,8 @@ extension Binder {
                 return BoundTypeExpression(syntax, type)
             }
 
-            return bindMemberGroup(syntax, none, inherited.members, inherited.owner, inherited.substitution)
+            // One the type's own module keeps to itself hides nothing here.
+            return bindMemberGroup(syntax, none, inherited.members.count > 1 ? inherited.members.filter { isAccessible($0) } : inherited.members, inherited.owner, inherited.substitution)
         }
 
         // One a constrained extension declares, where its requirements do not hold.
@@ -586,6 +587,16 @@ extension Binder {
         // (SilGen.defaultProperty). Read first, the default would be read
         // whatever the type has: an array's 'underestimatedCount' through
         // a 'Sequence' type parameter was the 0 of Sequence's extension.
+        if members.count > 1, !(members[0] is FunctionSymbol) {
+            guard let one = meant(members, MemberAccessExpressionSyntax.cast(syntax)?.name.node ?? syntax) else {
+                return BoundError(syntax)
+            }
+
+            if one !== members[0] {
+                members = [one]
+            }
+        }
+
         if members.count > 1, let first = members[0] as? FieldSymbol, let declaredIn = first.containingSymbol as? ExtensionSymbol,
             declaredIn.extendedType.originalDefinition.typeKind == .Protocol, let requirement = Binder.propertyRequirement(members, first) {
             members = [requirement]
@@ -847,6 +858,23 @@ extension Binder {
     // -----------------------------------------------------------------------
     // What extensions give, seen from here (spec/SYNTAX.md §11)
     // -----------------------------------------------------------------------
+
+    /// Of the members a name that is no function's has in a type, the one
+    /// meant here. Two modules may each give the type one (#1018): it is the
+    /// one of this file's module, and of two imported neither, as reported.
+    fn meant(_ members: Symbol[>..], _ at: SyntaxNode) -> Symbol? {
+        var chosen = members[0]
+        for other in members where Visibility.areRivals(chosen, other) && !(other is FunctionSymbol) {
+            guard let own = Visibility.ownOf(chosen, other, scope) else {
+                diagnosticBag.add(Visibility.givenTwice(chosen, other, at.span))
+                return none
+            }
+
+            chosen = own
+        }
+
+        return chosen
+    }
 
     /// Whether a member counts in this file: any but one of an extension
     /// the file does not see.

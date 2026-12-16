@@ -112,6 +112,69 @@ struct Visibility {
         return ext.isAtHome || scope.importedModules.contains(where: { $0 === home })
     }
 
+    /// Whether a file sees a member of a type that its own extension, in the
+    /// module 'home', is to give another of the same name: what makes the two
+    /// one declaration too many (#1018). Asked as members are declared, so of
+    /// the file's imports as they are written.
+    static fn sees(_ file: SourceFile?, _ member: Symbol, _ accessibility: Accessibility, of home: ModuleSymbol) -> Bool {
+        guard let from = file else {
+            return true
+        }
+
+        // A type's cases are as visible as it is.
+        if member is UnionCaseSymbol || member is EnumCaseSymbol {
+            return true
+        }
+
+        let ext = member.containingSymbol as? ExtensionSymbol
+        if accessibility == .Internal || accessibility == .Private || accessibility == .Package && !Visibility.sharesPackage(ext?.file ?? (member.containingSymbol as? NamedTypeSymbol)?.file, from) {
+            return false
+        }
+
+        return (ext?.isAtHome ?? true) || from.header.imports.contains(home.name)
+    }
+
+    /// The module whose extension gives a member to another module's type;
+    /// none for a member of the type's own module.
+    static fn giverOf(_ member: Symbol) -> ModuleSymbol? {
+        return (member.containingSymbol as? ExtensionSymbol)?.givenBy
+    }
+
+    /// Whether two modules' extensions each give a type one of these.
+    static fn areRivals(_ first: Symbol, _ second: Symbol) -> Bool {
+        guard let a = Visibility.giverOf(first), let b = Visibility.giverOf(second) else {
+            return false
+        }
+
+        return a !== b
+    }
+
+    /// Of two rivals, the one this file's own module gives, as a module's
+    /// own declaration of a name is taken before an import's.
+    static fn ownOf(_ first: Symbol, _ second: Symbol, _ scope: FileScope?) -> Symbol? {
+        guard Visibility.areRivals(first, second), let file = scope else {
+            return none
+        }
+
+        if Visibility.giverOf(first) === file.moduleSymbol {
+            return first
+        }
+
+        return Visibility.giverOf(second) === file.moduleSymbol ? second : none
+    }
+
+    /// What is said of a name two modules' extensions give a type, where a
+    /// file sees both.
+    static fn givenTwice(_ first: Symbol, _ second: Symbol, _ span: TextSpan) -> SableDiagnostic {
+        let type = (first.containingSymbol as? ExtensionSymbol)?.extendedType.toDisplayString() ?? ""
+        let modules = [Visibility.giverOf(first)?.name ?? "", Visibility.giverOf(second)?.name ?? ""].sorted()
+        return .error(
+            .ERR_AmbiguousName,
+            span,
+            "'\(first.name)' is ambiguous: both '\(modules[0])' and '\(modules[1])' give '\(type)' one, and this file imports the two"
+        )
+    }
+
     /// 'reaches', of a member: true for one no extension declares.
     static fn reaches(_ member: Symbol, _ scope: FileScope?) -> Bool {
         guard let ext = member.containingSymbol as? ExtensionSymbol, let file = scope else {

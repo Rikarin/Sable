@@ -3555,7 +3555,13 @@ builder.complete(attributes: [.NoInline], inComdat: true)
   debugger, with the steps to it from its slot.
 - `slot(type)` is storage made where the function starts, `slot(bytes:align:)`
   the same of a size known only then, and `whereUsed` marks one that shares
-  memory with others never live at once.
+  memory with others never live at once. What empties such a slot goes where
+  its life starts: `atStart(of: slot) { ... }`.
+- `sizeOf(type)`, `offsetOf(type, path)` and `difference(a, b)` are constants
+  the target settles. `difference` takes two sizes or offsets, or two
+  addresses. An alignment is `offsetOf(.structure([.i8, type]), [1])`.
+- `clear(address, type)` leaves storage all zeros. Not `store(zero(type), ...)`,
+  which the text spells `null` or `0` where it has `zeroinitializer`.
 
 There is no way in for text. What has no method yet gets one, with its C
 function's name, by the file that first needs it ("The files left", below).
@@ -3631,12 +3637,13 @@ value as text and back, `value(_:)` and `define(_:_:)` over
 text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
 `fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
 types, alignments, facts and attributes as text. Its second half is
-`FunctionEmitter.sb`'s helpers over text, some forty of one line each:
-traps and index checks, ownership, weak references, an array's frame block,
-metadata and witnesses of opaque types, and halves that are their bits; and
-`FunctionEmitterNumeric.sb`'s, some fifteen: slices' parts and elements, an
-array's count, its room for one more and its last element. Two go the other
-way, `branchIfSole` and `inlineNext`: typed, over text of files not moved yet.
+`FunctionEmitter.sb`'s, `FunctionEmitterNumeric.sb`'s and
+`FunctionEmitterInstructions.sb`'s helpers over text, some fifty-five of one
+line each: traps and index checks, ownership, an array's frame block, metadata
+and witnesses of opaque types, slices' parts and elements, an array's count,
+its room for one more and its last element, what other threads reach (`share`,
+`branchIfSole` and their like), constants, and halves that are their bits. One
+goes the other way, `inlineNext`: typed, over text of a file not moved yet.
 Besides it `LlvmEmitter` still writes `LlvmModule`'s two lists into the module
 and `FunctionEmitter.intrinsic` adds to one, and `FunctionEmitter.own` hands
 the builder's output to `LlvmEmitter.ownership`, which writes text. **Stage 5
@@ -3656,8 +3663,12 @@ What surprised:
   So a helper whose result changes gets another name for its text, and
   `grep -r 'Llvm[A-Z][A-Za-z]*(' ` over the IR finds any left.
 - **Places.** Text added to `entryAllocas` and `extra` had no place in the
-  source and `line`'s had one: `atEntry` sets none, `atEnd` keeps it, and
-  `unreachable(placed: false)` is for after a trap.
+  source and `line`'s had one: `atEntry` sets none, `atEnd` keeps it unless
+  `placed: false`, as do `branch` and `unreachable`, and the text's `loadRef`
+  had none where the builder's has one.
+- **A value that only passes through** keeps its name, `names[cast] =
+  name(cast.value)`: making a value of it to take its text again costs time.
+  `value(_:_:)` and `pointer(_:)` are for where its type is known already.
 - **Constants.** `integerValue(_:)` is how code asks whether an operand is
   known as it is compiled, instead of parsing its name. LLVM's builder folds
   more than the emitter does, so in stage 6 more values will be constants.
@@ -3685,9 +3696,8 @@ text there has to be called through `text(_:)` until that file has moved too):
 
 | File | Lines | Calls | What the builder has not yet, that it needs |
 |---|---:|---|---|
-| `FunctionEmitterInstructions` | 2,030 | `ownership` (1), `Vectorised`'s `buildCallee` (2) | the address of a field as a constant, and a difference of constants (an object's size less its header's, 4); `switch`es whose cases go to blocks of their own (`atEnd`) |
-| `FunctionEmitterBuiltins` | 1,510 | `Numeric` (32), `Instructions`' `share` family (9), `Metadata`, `Simd`, `InlineArrays`, `CAbi` (one each, whole) | inline assembly (2) |
-| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Instructions`' `share` family (7), `Witnesses`' `arrayMetadata` (8) | none found |
+| `FunctionEmitterBuiltins` | 1,510 | `Numeric` (32), `Metadata`, `Simd`, `InlineArrays`, `CAbi` (one each, whole) | inline assembly (2) |
+| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Witnesses`' `arrayMetadata` (8) | none found |
 | `LlvmEmitterWitnesses` | 1,290 | `Metadata`'s `typeMetadataGlobal` (1) | variables and constants of the module; helper functions by `define` (15) |
 | `LlvmEmitterMetadata` | 1,580 | `ownership` (6), `trapMessage` (10) | the module's constants (21), with offsets and differences of addresses in them |
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
@@ -3722,7 +3732,7 @@ other waits for it or takes it from the owner's branch:
 
 | Method | Owner | Also needs it |
 |---|---|---|
-| a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | `Instructions` | `Witnesses` (an alignment, 1), `Metadata` |
+| a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | there: `offsetOf`, `difference` | `Witnesses` (an alignment, 1), `Metadata` |
 | variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` | `Metadata`, `Plugins`, `Hot`, `Debug`; `Builtins` one or two, left as text till then |
 | `dllexport` (`LLVMSetDLLStorageClass`) | `CAbi` | `Plugins`, `Hot` |
 
@@ -3811,7 +3821,7 @@ today.
 |---|---|---|---|---|
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 (`FunctionEmitter`, `Numeric` done) | `FunctionEmitterInstructions`, `Builtins`, `BuiltinsMore` (5,180 lines left), an issue a file | size | none | as 2 |
+| 3 (`FunctionEmitter`, `Numeric`, `Instructions` done) | `Builtins`, `BuiltinsMore` (3,150 lines left), an issue a file | size | none | as 2 |
 | 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Hot`, `Plugins` (7,000), three issues | C's calling conventions on targets not at hand | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |

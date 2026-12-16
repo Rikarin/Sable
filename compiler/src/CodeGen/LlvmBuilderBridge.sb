@@ -32,6 +32,15 @@ extension FunctionEmitter {
     /// What a SIL value is in LLVM.
     fn value(_ value: SilValue) -> LlvmValue => builder.value(LlvmEmitter.llvmValueType(value.type), name(value))
 
+    /// The same, its type known.
+    fn value(_ value: SilValue, _ type: LlvmType) -> LlvmValue => builder.value(type, name(value))
+
+    /// The same of an address or a reference.
+    fn pointer(_ value: SilValue) -> LlvmValue => builder.value(.pointer, name(value))
+
+    /// The same of one that reaches a phi, whose type it has.
+    fn incoming(_ value: SilValue, _ phi: LlvmValue) -> LlvmValue => builder.value(builder.values[phi.handle].type, name(value))
+
     /// Says what a SIL value is in LLVM.
     fn define(_ value: SilValue, _ made: LlvmValue) {
         names[value] = builder.text(of: made)
@@ -42,9 +51,6 @@ extension FunctionEmitter {
     fn index(_ text: String) -> LlvmValue => builder.value(.i64, text)
 
     fn text(_ value: LlvmValue) -> String => builder.text(of: value)
-
-    /// The label of a SIL block.
-    fn label(_ block: SilBlock) -> String => builder.blocks[labels[block]!.handle].label
 
     // What both write into: the builder's, by the names it had here.
 
@@ -61,16 +67,6 @@ extension FunctionEmitter {
 
     /// The place in the source of what is written, as it ends a line.
     var dbg: String => builder.placeText
-
-    var lifetimeSlots: String[>..] {
-        get => builder.lifetimes
-        set { builder.lifetimes = newValue }
-    }
-
-    var clearedSlots: Dictionary<String, String> {
-        get => builder.cleared
-        set { builder.cleared = newValue }
-    }
 
     /// The next temporary's name.
     fn fresh() -> String {
@@ -107,13 +103,6 @@ extension FunctionEmitter {
         builder.current = label
     }
 
-    /// A value that reaches a block's argument, and the label it comes from.
-    fn addIncoming(_ argument: SilArgument, _ value: String, _ from: String) {
-        if let phi = phis[argument] {
-            builder.addIncoming(phi, builder.value(builder.values[phi.handle].type, value), from: builder.block(named: from))
-        }
-    }
-
     fn trapIf(_ condition: String, _ message: String) {
         trapIf(builder.value(.i1, condition), message)
     }
@@ -136,9 +125,10 @@ extension FunctionEmitter {
         own(copy, type, builder.value(LlvmEmitter.llvmValueType(type), value))
     }
 
-    fn weakTarget(_ optional: EnumType, _ value: String) -> String => text(weakTarget(optional, builder.value(LlvmEmitter.llvmType(optional), value)))
-
-    fn weakOptional(_ optional: EnumType, _ target: String) -> String => text(weakOptional(optional, pointer(target)))
+    /// The same of a SIL value.
+    fn own(_ copy: Bool, _ type: SilType, _ value: SilValue) {
+        own(copy, type, name(value))
+    }
 
     fn rawAddress(_ address: String) -> String => text(rawAddress(index(address)))
 
@@ -155,26 +145,8 @@ extension FunctionEmitter {
 
     fn scratch(_ type: String, align: Int = 0) -> String => text(scratch(.written(type), align: align))
 
-    fn destroyUncounted(_ type: SilType, _ value: String) {
-        destroyUncounted(type, pointer(value))
-    }
-
-    fn destroyContext(_ destroy: SilInstruction, _ closure: String) {
-        destroyContext(destroy, builder.value(.closure, closure))
-    }
-
-    fn destroyHeaderless(_ destroy: SilInstruction, _ value: String) -> Bool => destroyHeaderless(destroy, pointer(value))
-
-    fn destroyFrameArray(_ literal: BuiltinInst, _ array: String, _ mayBeNull: Bool, emptied: String? = none) {
-        destroyFrameArray(literal, pointer(array), mayBeNull, emptied: emptied.map { self.pointer($0) })
-    }
-
     fn holdFrameArray(_ literal: BuiltinInst, _ buffer: String) {
         holdFrameArray(literal, pointer(buffer))
-    }
-
-    fn letGoOfFrameArray(_ literal: BuiltinInst, _ buffer: String) {
-        letGoOfFrameArray(literal, pointer(buffer))
     }
 
     fn unshareFrameArray(_ literal: BuiltinInst, _ slot: String) {
@@ -200,8 +172,6 @@ extension FunctionEmitter {
     // ---- Types known only at run time -----------------------------------
 
     fn opaqueMetadataText(_ type: SilType) -> String => text(opaqueMetadata(type))
-
-    fn partMetadataText(_ type: SilType) -> String => text(partMetadata(type))
 
     fn arrayMetadataText(_ type: ArrayType) -> String => text(arrayMetadataOf(type))
 
@@ -236,6 +206,36 @@ extension FunctionEmitter {
 
     fn noAliasText(_ read: BuiltinInst) -> String => LlvmText.facts(noAlias(read))
 
+    // ---- What other threads reach ---------------------------------------
+
+    fn share(_ type: SilType, _ value: String) {
+        share(type, builder.value(LlvmEmitter.llvmValueType(type), value))
+    }
+
+    fn shareValue(_ share: BuiltinInst, _ operand: String) -> String => text(shareValue(share, pointer(operand)))
+
+    fn shareInto(_ owner: String, _ share: () -> (), _ mayBeNull: Bool) {
+        shareInto(pointer(owner), share, mayBeNull)
+    }
+
+    fn shareIntoArray(_ slot: String, _ element: SilType, _ value: String) {
+        shareIntoArray(pointer(slot), element, builder.value(LlvmEmitter.llvmValueType(element), value))
+    }
+
+    fn branchIfSole(_ also: String, _ strongField: String, _ yes: String, _ no: String, _ shared: Bool) {
+        branchIfSole(builder.value(.i1, also), pointer(strongField), builder.block(named: yes), builder.block(named: no), shared)
+    }
+
+    // ---- Constants ------------------------------------------------------
+
+    fn constantText(_ value: SilValue) -> String? => constant(value).map { self.text($0) }
+
+    /// A number's literal as the module's constants write it.
+    static fn numberLiteral(_ value: SilValue) -> String? {
+        let builder = LlvmBuilder(LlvmModule())
+        return FunctionEmitter.number(value, builder).map { builder.text(of: $0) }
+    }
+
     // ---- Floats that are their bits -------------------------------------
 
     /// The name that text gives a value made later.
@@ -257,11 +257,6 @@ extension FunctionEmitter {
 // The same for FunctionEmitterNumeric.sb's, which take and give a slice, an
 // array or an element's address.
 extension FunctionEmitter {
-    /// FunctionEmitterInstructions.sb's, which writes text: goes as it moves.
-    fn branchIfSole(_ also: LlvmValue, _ strongField: LlvmValue, _ yes: LlvmBlock, _ no: LlvmBlock, _ shared: Bool) {
-        branchIfSole(text(also), text(strongField), builder.blocks[yes.handle].label, builder.blocks[no.handle].label, shared)
-    }
-
     /// LlvmEmitterWitnesses.sb's, which writes text: goes as it moves.
     fn inlineNext(_ array: InlineArrayType, _ element: LlvmValue) -> LlvmValue =>
         pointer(emitter.inlineNext(array, text(element), { self.fresh() }, { text in self.line(text) }))
@@ -360,11 +355,9 @@ extension LlvmEmitter {
 
     static fn returnType(_ type: FunctionType) -> String => LlvmEmitter.llvmReturnType(type).spelling
 
-    /// What an access, or storage, says of its alignment, after its address
-    /// or its type (accessAlign, storageAlign).
-    static fn accessAlignText(_ address: SilValue, _ type: SilType) -> String => LlvmEmitter.alignText(LlvmEmitter.accessAlign(address, type))
-
-    static fn storageAlignText(_ type: SilType) -> String => LlvmEmitter.alignText(LlvmEmitter.storageAlign(type))
-
-    static fn alignText(_ align: Int) -> String => align == 0 ? "" : ", align \(align)"
+    /// What storage says of its alignment, after its type (storageAlign).
+    static fn storageAlignText(_ type: SilType) -> String {
+        let align = LlvmEmitter.storageAlign(type)
+        return align == 0 ? "" : ", align \(align)"
+    }
 }

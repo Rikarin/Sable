@@ -353,6 +353,11 @@ public final class LlvmBuilder {
     let entry: TextBuilder = TextBuilder()
     let end: TextBuilder = TextBuilder()
 
+    /// Whether a block of the function's end is being written ('atEnd'), and
+    /// those that come after it.
+    var ending: Bool = false
+    var after: TextBuilder[>..] = []
+
     /// How many temporaries and blocks the function has.
     var temporaries: Int = 0
     var labels: Int = 0
@@ -489,6 +494,50 @@ public final class LlvmBuilder {
     /// The bytes a value of the type takes, an 'i64' the target settles
     /// (LLVMConstGEP2 of null, LLVMConstPtrToInt).
     public fn sizeOf(_ type: LlvmType) -> LlvmValue => add(LlvmText(.i64, .Written, text: "ptrtoint (ptr getelementptr (\(type.spelling), ptr null, i32 1) to i64)"))
+
+    /// How far into a value of the type a part of it is, or a part of that:
+    /// the path's, in bytes, as 'sizeOf' is (LLVMConstGEP2 of null,
+    /// LLVMConstPtrToInt).
+    public fn offsetOf(_ type: LlvmType, _ path: Int[>..]) -> LlvmValue {
+        let output = TextBuilder()
+        output.append("ptrtoint (ptr getelementptr (")
+        output.append(type.spelling)
+        output.append(", ptr null, i32 0")
+        for index in path {
+            output.append(", i32 ")
+            output.append(index)
+        }
+
+        output.append(") to i64)")
+        return add(LlvmText(.i64, .Written, text: output.build()))
+    }
+
+    /// A constant less another: of two sizes or offsets, or of two
+    /// addresses, how far the first is from the second, an 'i64'
+    /// (LLVMConstSub, LLVMConstPtrToInt).
+    public fn difference(_ left: LlvmValue, _ right: LlvmValue) -> LlvmValue {
+        let output = TextBuilder()
+        output.append("sub (i64 ")
+        writeNumber(output, left)
+        output.append(", i64 ")
+        writeNumber(output, right)
+        output.append(")")
+        return add(LlvmText(.i64, .Written, text: output.build()))
+    }
+
+    /// A constant struct of these parts (LLVMConstStructInContext).
+    public fn structure(_ parts: LlvmValue[>..]) -> LlvmValue {
+        let output = TextBuilder()
+        var types: LlvmType[>..] = []
+        for i in 0..<parts.count {
+            output.append(i == 0 ? "{ " : ", ")
+            writeTyped(output, parts[i])
+            types.append(values[parts[i].handle].type)
+        }
+
+        output.append(" }")
+        return add(LlvmText(.structure(types), .Written, text: output.build()))
+    }
 
     /// The address of a function or a variable of the module, by the name C
     /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
@@ -752,6 +801,32 @@ public final class LlvmBuilder {
         finish(output, facts)
     }
 
+    /// Leaves storage for a value of the type all zeros (LLVMConstNull,
+    /// LLVMBuildStore), 'align' as a load's.
+    public fn clear(_ address: LlvmValue, _ type: LlvmType, align: Int = 0, facts: LlvmFact[>..] = []) {
+        let output = self.output
+        output.append("  store ")
+        output.append(type.spelling)
+        output.append(" zeroinitializer")
+        writeAddress(output, address)
+        writeAlign(output, align)
+        finish(output, facts)
+    }
+
+    /// Builds what empties a slot live only where it is used: 'body', where
+    /// the slot's life starts and not here, at no place of the source
+    /// (LLVMPositionBuilderBefore).
+    public fn atStart(of slot: LlvmValue, _ body: () -> ()) {
+        let output = self.output
+        let place = placeText
+        self.output = TextBuilder()
+        placeText = ""
+        body()
+        cleared[text(of: slot)] = self.output.build()
+        self.output = output
+        placeText = place
+    }
+
     /// The address so many values of the type on, in the same storage
     /// (LLVMBuildInBoundsGEP2), or, not 'inBounds', wherever that is
     /// (LLVMBuildGEP2).
@@ -768,8 +843,9 @@ public final class LlvmBuilder {
 
     /// The address of a part of the value of the type at the address, or of
     /// a part of it: the path's (LLVMBuildInBoundsGEP2). 'after': of the
-    /// value so many on from there.
-    public fn partAddress(_ address: LlvmValue, _ type: LlvmType, after count: LlvmValue? = none, _ path: Int[>..], as name: LlvmName = .Next) -> LlvmValue {
+    /// value so many on from there. 'element': of the array's the path
+    /// leads to, by its index.
+    public fn partAddress(_ address: LlvmValue, _ type: LlvmType, after count: LlvmValue? = none, _ path: Int[>..], element: LlvmValue? = none, as name: LlvmName = .Next) -> LlvmValue {
         let output = self.output
         let made = begin(output, .pointer, " = getelementptr inbounds ", name)
         output.append(type.spelling)
@@ -784,6 +860,11 @@ public final class LlvmBuilder {
         for index in path {
             output.append(", i32 ")
             output.append(index)
+        }
+
+        if let last = element {
+            output.append(", ")
+            writeTyped(output, last)
         }
 
         finish(output)
@@ -916,16 +997,42 @@ public final class LlvmBuilder {
     }
 
     /// Places the block at the function's end (LLVMAppendExistingBasicBlock),
-    /// builds in it what 'body' does, and comes back.
-    public fn atEnd(_ block: LlvmBlock, _ body: () -> ()) {
+    /// builds in it what 'body' does, and comes back. 'placed': at the place
+    /// in the source, or at none.
+    public fn atEnd(_ block: LlvmBlock, placed: Bool = true, _ body: () -> ()) {
         let output = self.output
         let current = self.current
-        self.output = TextBuilder()
+        let place = placeText
+
+        // One put there in another's body comes after that one.
+        let inside = ending
+        ending = true
+        self.output = inside ? TextBuilder() : end
+        if inside {
+            after.append(self.output)
+        }
+
+        if !placed {
+            placeText = ""
+        }
+
         start(block)
         body()
-        end.append(self.output.build())
         self.output = output
         self.current = current
+        placeText = place
+        if inside {
+            return
+        }
+
+        ending = false
+        if !after.isEmpty {
+            for text in after {
+                end.append(text.build())
+            }
+
+            after.removeAll()
+        }
     }
 
     /// Builds what 'body' does where the function starts, before the entry
@@ -942,12 +1049,16 @@ public final class LlvmBuilder {
         return made
     }
 
-    /// LLVMBuildBr.
-    public fn branch(_ target: LlvmBlock) {
+    /// LLVMBuildBr. 'placed' as for 'unreachable'.
+    public fn branch(_ target: LlvmBlock, placed: Bool = true) {
         let output = self.output
         output.append("  br")
         writeTarget(output, target)
-        finish(output)
+        if placed {
+            finish(output)
+        } else {
+            output.append("\n")
+        }
     }
 
     /// LLVMBuildCondBr.
@@ -980,7 +1091,7 @@ public final class LlvmBuilder {
             output.append(" ")
         }
 
-        output.append("]")
+        output.append(cases.isEmpty ? " ]" : "]")
         finish(output)
     }
 
@@ -1407,6 +1518,18 @@ extension LlvmBuilder {
             output.append(", ptr ")
             write(output, address)
         }
+    }
+
+    /// A constant as an integer: an address's.
+    fn writeNumber(_ output: TextBuilder, _ value: LlvmValue) {
+        if values[value.handle].type.kind != .Pointer {
+            write(output, value)
+            return
+        }
+
+        output.append("ptrtoint (ptr ")
+        write(output, value)
+        output.append(" to i64)")
     }
 
     fn writePath(_ output: TextBuilder, _ path: Int[>..]) {

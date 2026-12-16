@@ -111,6 +111,42 @@ fn calls() {
     expect(text == "  call void @sable_release(ptr %p0)\n  %t0 = call noundef i64 @strlen(ptr nonnull align 8 %p0) nobuiltin\n  %t1 = call i1 %p0(i64 %t0, i8 %p1)\n")
 }
 
+/// Sizes, offsets and distances are constants the target settles.
+@test
+fn constantsTheTargetSettles() {
+    let pair = LlvmType.structure([.i8, .array(4, .pointer)])
+    let text = built([.pointer]) { b, p in
+        b.store(b.offsetOf(pair, [1, 2]), p[0])
+        b.store(b.difference(b.sizeOf(pair), b.offsetOf(pair, [1])), p[0])
+        b.store(b.difference(b.named("there"), b.named("here")), p[0])
+        b.store(b.structure([b.integer(.i8, 3), b.named("there")]), p[0])
+        b.store(b.integer(.i128, wide: BigInt(1) << 100), p[0])
+        b.store(b.integer(.i128, wide: BigInt(-4)), p[0])
+    }
+
+    expect(text == "  store i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 0, i32 1, i32 2) to i64), ptr %p0\n  store i64 sub (i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, [4 x ptr] }, ptr null, i32 0, i32 1) to i64)), ptr %p0\n  store i64 sub (i64 ptrtoint (ptr @there to i64), i64 ptrtoint (ptr @here to i64)), ptr %p0\n  store { i8, ptr } { i8 3, ptr @there }, ptr %p0\n  store i128 1267650600228229401496703205376, ptr %p0\n  store i128 -4, ptr %p0\n")
+}
+
+/// What empties a slot goes where its life starts, and its element's address
+/// is one step.
+@test
+fn slotsEmptiedAsTheirLifeStarts() {
+    let row = LlvmType.structure([.i64, .array(4, .pointer)])
+    let builder = LlvmBuilder(LlvmModule())
+    let given = builder.define("f", .void, [(type: .i64, name: "p0")])
+    let entry = builder.block(named: "bb0")
+    builder.place(entry)
+    builder.open(entry)
+    builder.place = LlvmMetadata(handle: 3)
+    let slot = builder.slot(row, whereUsed: true)
+    builder.atStart(of: slot) { builder.clear(slot, row) }
+    builder.call("first", .void, [])
+    _ = builder.load(.pointer, builder.partAddress(slot, row, [1], element: given[0]))
+    builder.returns()
+    builder.complete()
+    expect(builder.written == "define internal void @f(i64 %p0) {\nbb0:\n  %t0 = alloca { i64, [4 x ptr] }\n  call void @first(), !dbg !3\n  call void @llvm.lifetime.start.p0(i64 -1, ptr %t0)\n  store { i64, [4 x ptr] } zeroinitializer, ptr %t0\n  %t1 = getelementptr inbounds { i64, [4 x ptr] }, ptr %t0, i32 0, i32 1, i64 %p0, !dbg !3\n  %t2 = load ptr, ptr %t1, !dbg !3\n  ret void, !dbg !3\n}\n")
+}
+
 /// An intrinsic is declared once, by the first call of it.
 @test
 fn intrinsicsAreDeclaredByTheirCalls() {
@@ -230,6 +266,26 @@ fn storageSizedAtRunTime() {
     }
 
     expect(text == "  %t0 = mul nuw nsw i64 %p1, 4\n  %t1 = alloca i8, i64 %t0, align 16\n  store double 0x3FF8000000000000, ptr %t1\n  %t2 = getelementptr i8, ptr %p0, i64 %p1\n  %t3 = getelementptr inbounds { i8, i64 }, ptr %p0, i64 %p1, i32 1\n")
+}
+
+/// A block put at the end while another is written there comes after it.
+@test
+fn blocksPutAtTheEnd() {
+    let text = built { b, _ in
+        b.place = LlvmMetadata(handle: 7)
+        let outer = b.block("outer")
+        let inner = b.block("inner")
+        b.atEnd(outer, placed: false) {
+            b.call("f", .void, [])
+            b.atEnd(inner) { b.unreachable() }
+            b.branch(inner)
+        }
+
+        b.branch(outer, placed: false)
+        b.branch(on: b.integer(.i8, 1), [], otherwise: outer)
+    }
+
+    expect(text == "  br label %outer0\n  switch i8 1, label %outer0 [  ], !dbg !7\nouter0:\n  call void @f()\n  br label %inner1\ninner1:\n  unreachable\n")
 }
 
 /// What is built where the function starts is at no place of the source.

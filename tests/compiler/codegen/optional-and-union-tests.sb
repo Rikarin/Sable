@@ -2284,3 +2284,146 @@ fn main() {
     print("\(unwrapped(true)) \(unwrapped(false))")
     print("\(wanted(true)) \(wanted(false))")
 }
+//=== what-a-chain-reaches-is-changed-alike-by-a-call-and-an-assignment
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+// #1033: a 'mutating' member is called on what '?.' and '?[i]' reach where
+// an assignment there is accepted: in an object on the way, whoever holds
+// it, and in a value's own variable.
+module Test
+
+struct Inner { var m: Int = 1
+    mutating fn bump() { m += 1 } }
+struct Count { var n: Int
+    var inner: Inner = Inner()
+    lazy var once: Int = 7
+    mutating fn bump() { n += 1 }
+    mutating fn taken() -> Int { n += 1; return n }
+    subscript(_ by: Int) -> Int { get { return n * by }
+        set { n = newValue / by } }
+}
+class Holder {
+    var plain: Count = Count(n: 1)
+    var maybe: Count? = Count(n: 1)
+    var list: Count[] = [Count(n: 1), Count(n: 2)]
+    var gaps: Count?[] = [none, Count(n: 2)]
+    var table: [String: Count] = ["a": Count(n: 1)]
+    var pair: (Count, Int) = (Count(n: 1), 2)
+    var maybePair: (Count, Int)? = (Count(n: 1), 2)
+    var next: Holder? = none
+}
+struct Value { var plain: Count = Count(n: 1)
+    var maybe: Count? = Count(n: 1)
+    var list: Count[] = [Count(n: 1)]
+    var pair: (Count, Int) = (Count(n: 1), 2)
+    let holder: Holder = Holder() }
+
+fn index(_ i: Int) -> Int { print("index \(i)"); return i }
+fn held(_ h: Holder?) -> Holder? { print("held"); return h }
+
+fn objects(_ h: Holder?) {
+    h?.plain.bump()
+    h?.plain.n += 10
+    h?.maybe?.bump()
+    h?.maybe?.n += 10
+    h?.list[index(1)].bump()
+    h?.list[0].n += 10
+    h?.gaps[1]?.bump()
+    h?.gaps[0]?.bump()
+    h?.table["a"]?.bump()
+    h?.table["b"]?.bump()
+    h?.pair.0.bump()
+    h?.pair.0.n += 10
+    h?.maybePair?.0.bump()
+    h?.maybePair?.0.n += 10
+    h?.plain.inner.bump()
+    h?.plain[2] += 2
+    h?.next?.list[0].bump()
+    held(h)?.maybe?.bump()
+    print("\(h?.plain.taken() ?? -1) \(h?.maybe?.taken() ?? -1) \(h?.plain.once ?? -1)")
+}
+
+fn shown(_ h: Holder) -> String {
+    let list = h.list.map({ $0.n })
+    return "\(h.plain.n) \(h.plain.inner.m) \(h.maybe?.n ?? 0) \(list[0]) \(list[1]) \(h.gaps[1]?.n ?? 0) \(h.table["a"]?.n ?? 0) \(h.pair.0.n) \(h.maybePair?.0.n ?? 0)"
+}
+
+@main
+fn main() {
+    let holder = Holder()
+    let next = Holder()
+    holder.next = next
+    objects(holder)
+    objects(none)
+    print(shown(holder))
+    print(shown(next))
+
+    var value: Value? = Value()
+    let copy = value
+    value?.plain.bump()
+    value?.maybe?.bump()
+    value?.list[index(0)].bump()
+    value?.pair.0.bump()
+    value?.pair.0.n += 10
+    value?.holder.plain.bump()
+    print("\(value!.plain.n) \(value!.maybe!.n) \(value!.list[0].n) \(value!.pair.0.n) \(value!.holder.plain.n)")
+    print("\(copy!.plain.n) \(copy!.maybe!.n) \(copy!.list[0].n) \(copy!.pair.0.n)")
+
+    // The object is one, so a 'let' of the struct that holds it is enough.
+    copy?.holder.list[0].bump()
+    print(value!.holder.list[0].n)
+    var none1: Value? = none
+    none1?.list[index(0)].bump()
+    none1?.pair.0.bump()
+    print(none1?.plain.n ?? 0)
+}
+//=== what-a-chain-does-not-change-is-refused-alike
+//@ run: check
+//@ agree:
+//@ view: claims
+// #1033: what may not be changed through a chain may not be by any of them.
+module Test
+
+struct Count { var n: Int
+    lazy var once: Int = 7
+    mutating fn bump() { n += 1 } }
+class Holder { let fixed: Count? = Count(n: 1)
+    var maybe: Count? = Count(n: 1) }
+struct Value { var plain: Count = Count(n: 1)
+    var list: Count[] = [Count(n: 1)]
+    var maybe: Count? = Count(n: 1) }
+
+fn add(_ n: inout Int) { n += 1 }
+
+fn refused(_ h: Holder?, _ v: Value?) {
+    let mine: Value? = Value()
+    h?.fixed?.n = 1          //! S3010
+    h?.fixed?.n += 1         //! S3010
+    h?.fixed?.bump()         //! S3041
+    v?.plain.n = 1           //! S3010
+    v?.plain.n += 1          //! S3010
+    v?.plain.bump()          //! S3041
+    v?.list[0].n = 1         //! S3010
+    v?.list[0].bump()        //! S3041
+    mine?.maybe?.n += 1      //! S3010
+    mine?.maybe?.bump()      //! S3041
+    _ = mine?.plain.once     //! S3041
+}
+//=== a-chain-is-no-inout-argument
+//@ run: check
+//@ agree:
+// #1033: the call has a place to write, or there is none to give it.
+module Test
+
+struct Count { var n: Int }
+struct Value { var maybe: Count? = Count(n: 1)
+    var number: Int? = 1 }
+fn set(_ c: inout Count?) { c = none }
+fn add(_ n: inout Int?) { n = 2 }
+
+fn main() {
+    var v: Value? = Value()
+    set(&v?.maybe)
+    add(&v?.number)
+    set(&v!.maybe)
+}

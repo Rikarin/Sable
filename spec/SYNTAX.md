@@ -1989,7 +1989,11 @@ and do nothing when it has none: the right side, the indices on the way and,
 for a compound operator, the read of the place are evaluated only when it
 has. An object reached is written where it is; a value is written in the
 optional's payload, so an optional struct variable keeps the change (it must
-be a `var`). Used as a value, the assignment is what was stored, wrapped:
+be a `var`). A `mutating` member is called by the same rule: `c?.bump()`,
+`box?.items[0].bump()` and `p?.pair.0.bump()` change what the chain reaches
+where an assignment there would (S3041 where it would not). A chain is no
+`inout` argument: the call has one place to write, and a chain may reach none,
+so it is unwrapped first (`&p!.x`). Used as a value, the assignment is what was stored, wrapped:
 none when nothing was.
 
 ```sable

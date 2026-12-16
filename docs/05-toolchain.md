@@ -3570,6 +3570,15 @@ run and one tree):
 | Stage 2 | 40.4 s | 539 million |
 | Stage 2, measured again | 37.9 s | 541 million |
 | With `FunctionEmitter` | 37.3 s | 531 million |
+| The same, measured again | 43.6 s | 531 million |
+| With `FunctionEmitterNumeric` | 43.1 s | 517 million |
+
+On a machine others use, the time of one build moves by a fifth from run to
+run, more than a file's move does (the objects do not move at all). A program
+of the file's own work, emitted in a second and some twenty times by each
+compiler in turn, says more: 1,500 functions of arrays, slices and numbers
+took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before (medians of 22;
+the best of each, 1.17 s and 1.14 s), and 26.4 million objects against 28.3.
 
 Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
 kept already, and asking for one makes no text. Of the objects left, 55% are
@@ -3624,7 +3633,10 @@ text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
 types, alignments, facts and attributes as text. Its second half is
 `FunctionEmitter.sb`'s helpers over text, some forty of one line each:
 traps and index checks, ownership, weak references, an array's frame block,
-metadata and witnesses of opaque types, and floats that are their bits.
+metadata and witnesses of opaque types, and halves that are their bits; and
+`FunctionEmitterNumeric.sb`'s, some fifteen: slices' parts and elements, an
+array's count, its room for one more and its last element. Two go the other
+way, `branchIfSole` and `inlineNext`: typed, over text of files not moved yet.
 Besides it `LlvmEmitter` still writes `LlvmModule`'s two lists into the module
 and `FunctionEmitter.intrinsic` adds to one, and `FunctionEmitter.own` hands
 the builder's output to `LlvmEmitter.ownership`, which writes text. **Stage 5
@@ -3649,6 +3661,18 @@ What surprised:
 - **Constants.** `integerValue(_:)` is how code asks whether an operand is
   known as it is compiled, instead of parsing its name. LLVM's builder folds
   more than the emitter does, so in stage 6 more values will be constants.
+- **What a name's order costs to keep.** Where an early name is a helper's
+  result, the helper takes `as:` (`elementAddress`, `convert`, `checked`).
+  Where the order differs on one path only (a half's `exponent`, widened
+  first and numbered last), the names are all taken first, on every path.
+- **Half constants.** The emitter writes a half's infinity by its bits,
+  `0xHFC00` (`half(bits:)`), in one place and as a double's in the others
+  (`float(_:_:)`). LLVM has one constant for both.
+- **Types made again and again.** `.structure([.i64, .i1])` is an object and
+  a string each time. One asked for by a common instruction is an `@immortal
+  static let` in a struct of its own (`NumericTypes`, `RuntimeRecord`), since
+  an extension of `FunctionEmitter` can keep none. Facts are made once too,
+  but not `@immortal` (`LoadFacts.header`, `headerLength`, `reference`).
 - **Spellings LLVM treats alike** but the text does not: a zero is `0`,
   `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
   `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
@@ -3662,7 +3686,6 @@ text there has to be called through `text(_:)` until that file has moved too):
 | File | Lines | Calls | What the builder has not yet, that it needs |
 |---|---:|---|---|
 | `FunctionEmitterInstructions` | 2,030 | `ownership` (1), `Vectorised`'s `buildCallee` (2) | the address of a field as a constant, and a difference of constants (an object's size less its header's, 4); `switch`es whose cases go to blocks of their own (`atEnd`) |
-| `FunctionEmitterNumeric` | 1,680 | `Witnesses`' inline arrays' globals (21, names), `branchIfSole` (4) | a `half` constant spelt `0xHFC00` (2), as `float(_:_:)` does not yet |
 | `FunctionEmitterBuiltins` | 1,510 | `Numeric` (32), `Instructions`' `share` family (9), `Metadata`, `Simd`, `InlineArrays`, `CAbi` (one each, whole) | inline assembly (2) |
 | `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Instructions`' `share` family (7), `Witnesses`' `arrayMetadata` (8) | none found |
 | `LlvmEmitterWitnesses` | 1,290 | `Metadata`'s `typeMetadataGlobal` (1) | variables and constants of the module; helper functions by `define` (15) |
@@ -3672,6 +3695,13 @@ text there has to be called through `text(_:)` until that file has moved too):
 | `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
 | `LlvmEmitterCAbi` | 840 | none but names | `byval`, `dllexport`; an export's name on wasm is `.Named` |
 | `LlvmEmitterPlugins`, `Hot` | 990 | each other | `tail` calls, the module's variables, `dllexport` |
+
+`FunctionEmitterNumeric` has moved (#1028), and what it is called for is
+typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
+and its count 2, with no helper; `overflowing` is `checked(_:_:_:_:as:)`; an
+array's elements are `elements(_:)`; the rest has the name it had, and gives
+its value where it took a result's name. `numeric`, `numericIntrinsic` and
+`inline` take the builtin alone and define what it gives.
 
 `ownership` is the one helper nearly all share. It stays as it is for callers
 (`FunctionEmitter.own`, or `emitter.ownership(output, ...)`), so no file waits
@@ -3693,7 +3723,7 @@ other waits for it or takes it from the owner's branch:
 | Method | Owner | Also needs it |
 |---|---|---|
 | a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | `Instructions` | `Witnesses` (an alignment, 1), `Metadata` |
-| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` | `Metadata`, `Plugins`, `Hot`, `Debug`; `Numeric` and `Builtins` one or two, left as text till then |
+| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` | `Metadata`, `Plugins`, `Hot`, `Debug`; `Builtins` one or two, left as text till then |
 | `dllexport` (`LLVMSetDLLStorageClass`) | `CAbi` | `Plugins`, `Hot` |
 
 Inline assembly (`LLVMGetInlineAsm`) is `Builtins`' alone, and `tail` calls
@@ -3781,7 +3811,7 @@ today.
 |---|---|---|---|---|
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 (`FunctionEmitter` done) | `FunctionEmitterInstructions`, `Numeric`, `Builtins`, `BuiltinsMore` (6,850 lines left), an issue a file | size | none | as 2 |
+| 3 (`FunctionEmitter`, `Numeric` done) | `FunctionEmitterInstructions`, `Builtins`, `BuiltinsMore` (5,180 lines left), an issue a file | size | none | as 2 |
 | 4 | `LlvmEmitterWitnesses`, `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `CAbi`, `Hot`, `Plugins` (7,000), three issues | C's calling conventions on targets not at hand | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |

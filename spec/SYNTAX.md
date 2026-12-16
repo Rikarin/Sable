@@ -62,6 +62,10 @@ Re-export:
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+What a module does not declare `public` (or `package`, within the workspace) has
+no name outside it. An import cannot name it (S3040), and as Sable.Core is
+imported by nobody, a name it keeps to itself is not there at all (S2002).
+
 What a file sees is what it imports itself: an import in another file of its
 module brings nothing to it, nor does one in a module it imports. That holds
 for what a module's extensions give the types of others as well (§11).

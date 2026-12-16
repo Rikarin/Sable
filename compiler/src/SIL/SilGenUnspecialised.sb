@@ -376,8 +376,10 @@ extension SilGen {
     /// name it uses, 'S.Iter.Element', read one step at a time from its
     /// root type parameter — each step an associated type of a protocol the
     /// step before conforms to, found in the table of that conformance: one
-    /// the function is given, or the registry's.
-    fn associatedRecipes(_ function: SilFunction, _ symbol: Symbol, _ shape: GenericShape) {
+    /// the function is given, or the registry's. False where a type the code
+    /// holds a value of has no such way to it: nothing says what it is.
+    @discardable
+    fn associatedRecipes(_ function: SilFunction, _ symbol: Symbol, _ shape: GenericShape) -> Bool {
         var names = SortedSet<String>()
 
         // A union may hold itself, in an array or a box of a case: each
@@ -403,6 +405,17 @@ extension SilGen {
                 collect(array.element)
             } else if let slice = type as? SliceType {
                 collect(slice.element)
+            } else if let fixed = type as? FixedArrayType {
+                collect(fixed.element)
+            } else if let closure = type as? ThickFunctionType {
+                // A closure's, whose metadata is made from its signature's
+                // types: a lazy sequence's '(Base.Element) -> T' (#1030).
+                for parameter in closure.signature.parameters {
+                    collect(parameter)
+                }
+
+                collect(closure.signature.result)
+                collect(closure.signature.thrown)
             } else if let tuple = type as? TupleType {
                 for element in tuple.elements {
                     collect(element)
@@ -435,10 +448,15 @@ extension SilGen {
             }
         }
 
+        // What the code holds or makes a value of; then what is only handed
+        // to it, whose metadata it may not read: a requirement's own view
+        // of its result, 'Self.Item', which a template's witness writes
+        // through as the type that is.
         let opaqueMetadata = "opaque_metadata:"
+        var handed: SilType[>..] = []
         for block in function.blocks {
             for argument in block.arguments {
-                collect(argument.type)
+                handed.append(argument.type)
             }
 
             for instruction in block.instructions {
@@ -447,7 +465,11 @@ extension SilGen {
                 }
 
                 if instruction.hasResult {
-                    collect(instruction.type)
+                    if instruction.type is ThickFunctionType {
+                        handed.append(instruction.type)
+                    } else {
+                        collect(instruction.type)
+                    }
                 }
 
                 if let metadata = instruction as? MetadataInst {
@@ -456,27 +478,25 @@ extension SilGen {
             }
         }
 
-        // A union's are its members'.
-        var unions: String[>..] = []
-        for name in names {
-            if name.contains(SilGen.unionName) {
-                unions.append(name)
-            }
+        let held = SilGen.unionMembers(names)
+        for type in handed {
+            collect(type)
         }
 
-        for unionType in unions {
-            names.remove(unionType)
-            for member in unionType.split(SilGen.unionName) {
-                if member.contains(character: '.') {
-                    names.insert(member)
-                }
-            }
-        }
+        names = SilGen.unionMembers(names)
 
+        // Those another declaration's requirements gave a way to already: a
+        // template's witness, generic over parameters of its own too.
         var made = Set<String>()
-        for name in names {
+        for known in function.associatedMetadata {
+            made.insert(known.name)
+        }
+
+        var complete = true
+        for name in names where !made.contains(name) {
             let steps = name.split(separator: '.')
             guard let root = shape.parameters.first(where: { SilGen.parameterName($0) == steps[0] }) else {
+                complete = complete && !held.contains(name)
                 continue
             }
 
@@ -494,6 +514,7 @@ extension SilGen {
                 }
 
                 guard let step = associated, let declaring = step.containingSymbol as? NamedTypeSymbol else {
+                    complete = complete && !held.contains(name)
                     break
                 }
 
@@ -520,6 +541,27 @@ extension SilGen {
                 i += 1
             }
         }
+
+        return complete
+    }
+
+    /// Opaque types' names, a union's as its members'.
+    static fn unionMembers(_ names: SortedSet<String>) -> SortedSet<String> {
+        var members = SortedSet<String>()
+        for name in names {
+            if !name.contains(SilGen.unionName) {
+                members.insert(name)
+                continue
+            }
+
+            for member in name.split(SilGen.unionName) {
+                if member.contains(character: '.') {
+                    members.insert(String(member))
+                }
+            }
+        }
+
+        return members
     }
 
     /// 'Base.Associated' as the binder names it: bare inside its protocol,

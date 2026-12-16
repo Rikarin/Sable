@@ -908,7 +908,8 @@ declare the type (below). An entry for a requirement generic
 over parameters of its own is compiled once for those too: their metadata and
 tables come among the type arguments'. A witness that asks for the conformance
 itself — a requirement left to the protocol's default, whose `Self` it is —
-takes it to have the template being made.
+takes it to have the template being made. One that holds a value of a type
+nothing gives the metadata of has no template either.
 
 **Opening and casting in a program built in units** (#953). A unit's object
 is linked again where its key is the same, and its key has the types its code

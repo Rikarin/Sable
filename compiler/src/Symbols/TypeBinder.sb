@@ -1137,14 +1137,42 @@ public final class TypeBinder {
     public fn bindExtensionWhereClause(_ ext: ExtensionSymbol, _ declaration: ExtensionDeclarationSyntax, _ scope: FileScope?) {
         self.`defer`(about: ext, { self.bindWhereClause(declaration.whereClause, ext, scope) })
         if let clause = declaration.whereClause, declaration.baseTypes != none {
-            deferLate(about: ext, { self.checkConditionalConformance(ext, clause) })
+            deferLate(about: ext, { self.checkConditionalConformance(ext, clause.node) })
+        }
+    }
+
+    /// 'extension Int?': what it wraps, as 'where Wrapped == Int' says it.
+    fn bindExtensionOfOptional(_ ext: ExtensionSymbol, _ element: TypeSyntax, _ scope: FileScope?) {
+        self.`defer`(about: ext, {
+            let type = self.bindType(element, ext, scope)
+            if !type.isError {
+                ext.sameTypeRequirements.append(SameTypeRequirement(self.compilation.core.optional.typeParameters[0], type))
+            }
+        })
+    }
+
+    /// 'extension<T: P & Q> T?': what its parameter is asked, as 'where T:
+    /// P & Q' says it.
+    fn bindExtensionOfOptional(_ ext: ExtensionSymbol, constrainedBy parameter: GenericParameterSyntax, conforms: Bool, _ scope: FileScope?) {
+        guard let constraint = parameter.constraint else {
+            return
+        }
+
+        self.`defer`(about: ext, {
+            for part in CompositionTypeSymbol.partsOf(self.bindType(constraint, ext, scope)) where !part.isError {
+                ext.conformanceRequirements.append(ConformanceRequirement(self.compilation.core.optional.typeParameters[0], part))
+            }
+        })
+
+        if conforms {
+            deferLate(about: ext, { self.checkConditionalConformance(ext, constraint.node) })
         }
     }
 
     /// Asks whether an extension's conformance holds, of the extended type's
     /// own parameters, which meet what it requires of them: one that asks
     /// about itself, or without end, holds of no type (docs/03 §3.2).
-    fn checkConditionalConformance(_ ext: ExtensionSymbol, _ clause: WhereClauseSyntax) {
+    fn checkConditionalConformance(_ ext: ExtensionSymbol, _ asked: SyntaxNode) {
         guard !ext.conformances.isEmpty, ext.unmet(.empty, .forSymbol(ext)) != none, let chain = ConformanceQuestions.current.endlessChain(of: ext) else {
             return
         }
@@ -1152,7 +1180,7 @@ public final class TypeBinder {
         let protocols = ext.conformances.map({ $0.toDisplayString() }).joined(separator: " & ")
         diagnosticBag.error(
             .ERR_EndlessConformance,
-            clause.node.span,
+            asked.span,
             "no '\(ConformanceChecker.written(ext.extendedType))' conforms to '\(protocols)' by this extension: \(ConformanceQuestions.describe(chain))"
         )
     }

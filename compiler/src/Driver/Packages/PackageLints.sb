@@ -1,0 +1,335 @@
+module Main
+
+// What of a package is linted, and compiled with what (#1100): one answer
+// for 'sable check', 'sable lint' and 'sable fix' and for the language
+// server, so that a file has the same lints in an editor as in CI.
+//
+// A lint may ask who uses a declaration (unused_internal), so a package's
+// files are linted as one program: its library's, its binaries' entry files,
+// and those under 'tests/' and 'benches/', as 'sable test' builds them. What
+// only a test or one binary uses is used. A binary that cannot be in that
+// program is compiled with the library alone, and linted there (apart); of
+// its file the others know the names it writes.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.IO
+
+/// Files compiled together, and those of them that are linted there.
+struct LintProgram {
+    /// The program: a member's files, what its generators wrote for them
+    /// and its dependencies' libraries.
+    let files: SourceFile[>..]
+
+    /// The files linted: written by hand, and the member's own.
+    let linted: SourceFile[>..]
+
+    /// The package's files that are not in the program and may use what it
+    /// declares.
+    var elsewhere: SourceFile[>..] = []
+
+    /// The program with only some of its linted files linted: those of these
+    /// names, or all.
+    fn only(_ names: Set<String>?) -> LintProgram {
+        guard let chosen = names else {
+            return self
+        }
+
+        return LintProgram(files: files, linted: linted.filter { chosen.contains($0.path) }, elsewhere: elsewhere)
+    }
+
+    /// The program with its files as they were parsed, without the nodes a
+    /// compilation made of them: a check of it keeps none of those here.
+    fn unread() -> LintProgram {
+        let files = self.files.map { SourceFile($0.path, $0.parsed, packageName: $0.packageName, workspace: $0.workspace, directory: $0.directory) }
+        let paths = Set(linted.map { $0.path })
+        return LintProgram(files: files, linted: files.filter { paths.contains($0.path) }, elsewhere: elsewhere)
+    }
+
+    /// The lints of the program's linted files.
+    fn lints(_ compilation: Compilation, _ configuration: LintConfiguration) -> (diagnostic: SableDiagnostic, tree: SourceFile)[>..] {
+        return Lints.runByFile(compilation, configuration, linted, elsewhere: elsewhere)
+    }
+}
+
+/// Which files of a package are linted: its library's and its binaries',
+/// and those under its 'tests/' and 'benches/'. Asked of a path alone, as
+/// the language server has files that are not on the disk yet.
+struct PackageFiles {
+    /// The directories, each with a separator at its end.
+    let directories: String[>..]
+
+    /// 'src/bin/', where only a binary's entry file is compiled.
+    let binaries: String
+
+    /// The library's root file and the binaries' entry files, wherever they are.
+    let named: Set<String>
+
+    init(_ member: LocalPackage) {
+        let under = { (name: String) in LspWorkspace.fullPath(Path.join(member.directory, name)) + LspWorkspace.separator }
+        directories = ["src", "tests", "benches"].map { under($0) }
+        binaries = under("src") + "bin" + LspWorkspace.separator
+        var files = Set(member.bins.map { LspWorkspace.fullPath($0.path) })
+        if let library = member.libraryFile {
+            files.insert(LspWorkspace.fullPath(library))
+        }
+
+        named = files
+    }
+
+    fn has(_ path: String) -> Bool {
+        let full = LspWorkspace.fullPath(path)
+        return named.contains(full) || !full.hasPrefix(binaries) && directories.contains(where: { full.hasPrefix($0) })
+    }
+}
+
+/// How a member is linted.
+struct PackageLints {
+    /// Its library, its binaries and its tests as one program.
+    let together: LintProgram
+
+    /// Each binary that cannot be in it, with the library.
+    let apart: LintProgram[>..]
+
+    /// Its library, each binary and its tests as each is built: what is
+    /// linted of a package whose files do not compile as one program. A
+    /// target with an error leaves the others' files linted.
+    static fn targets(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, target: NativeTarget? = none) throws(PackageError) -> LintProgram[>..] {
+        let own = PackageLints.handWritten(graph, member)
+        var programs: LintProgram[>..] = []
+        if !graph.librarySources(graph.packages[member.name]!).isEmpty {
+            let files = try PackageBuilder.program(graph, member.name, none, generated, target: target)
+            programs.append(LintProgram(files: files, linted: files.filter { own.contains($0.path) }))
+        }
+
+        for bin in member.bins {
+            let files = try PackageBuilder.program(graph, member.name, bin, generated, target: target)
+            programs.append(LintProgram(files: files, linted: [files[0]]))
+        }
+
+        if let written = tests {
+            let paths = PackageLints.names(graph, member, PackageBuilder.testFiles(member))
+            var files = try PackageBuilder.testProgram(graph, member.name, written, target: target)
+            files.append(TestHarness.testingImport(files[0]))
+            programs.append(LintProgram(files: files, linted: files.filter { paths.contains($0.path) }))
+        }
+
+        // Each knows what the others' own files write.
+        for i in 0..<programs.count {
+            var elsewhere: SourceFile[>..] = []
+            for (j, other) in programs.enumerated() {
+                if j != i {
+                    elsewhere.append(contentsOf: other.linted)
+                }
+            }
+
+            programs[i].elsewhere = elsewhere
+        }
+
+        return programs
+    }
+
+    /// How a member's files are linted. 'generated' is what its generators
+    /// wrote for its library and binaries, and 'tests' for those, its tests
+    /// and its benches: none where there are none, or where they are left
+    /// out.
+    static fn of(_ graph: PackageGraph, _ member: LocalPackage, _ generated: GeneratedSources, tests: GeneratedSources?, target: NativeTarget? = none) throws(PackageError) -> PackageLints {
+        let resolved = graph.packages[member.name]!
+        let written = tests ?? generated
+        var entries: SourceFile[>..] = []
+        for bin in member.bins {
+            entries.append(try PackageBuilder.parse(graph, resolved, bin.path, false, target))
+        }
+
+        var testTrees: SourceFile[>..] = []
+        if tests != none {
+            for file in PackageBuilder.testFiles(member) {
+                testTrees.append(try PackageBuilder.parse(graph, resolved, file, false, target))
+            }
+        }
+
+        let alone = PackageLints.apart(entries, testTrees)
+        let own = PackageLints.handWritten(graph, member)
+        var files: SourceFile[>..] = []
+        var linted: SourceFile[>..] = []
+        for (i, entry) in entries.enumerated() {
+            if !alone.contains(entry.path) {
+                files.append(entry)
+                linted.append(entry)
+                for path in written.forOrigin(member.bins[i].path) {
+                    files.append(try PackageBuilder.parse(graph, resolved, path, false, target))
+                }
+            }
+        }
+
+        let libraries = tests == none
+            ? try PackageBuilder.program(graph, member.name, none, written, target: target) : try PackageBuilder.testProgram(graph, member.name, written, target: target)
+        let testPaths = Set(testTrees.map { $0.path })
+        files.append(contentsOf: libraries)
+        linted.append(contentsOf: libraries.filter { own.contains($0.path) || testPaths.contains($0.path) })
+        if tests != none {
+            files.append(TestHarness.testingImport(files[0]))
+        }
+
+        let others = entries.filter { alone.contains($0.path) }
+        var apart: LintProgram[>..] = []
+        for (i, entry) in entries.enumerated() {
+            if alone.contains(entry.path) {
+                let program = try PackageBuilder.program(graph, member.name, member.bins[i], generated, target: target)
+                apart.append(LintProgram(files: program, linted: [program[0]]))
+            }
+        }
+
+        return PackageLints(together: LintProgram(files: files, linted: linted, elsewhere: others), apart: apart)
+    }
+
+    /// What the generators write for a member: for its library and binaries,
+    /// and with its dev-dependencies' for its tests and benches, where it
+    /// has any.
+    static fn generated(_ graph: PackageGraph, _ member: LocalPackage) -> (library: GeneratedSources?, tests: GeneratedSources?) {
+        let library = PackageGenerators.run(graph, member.name, optimise: false)
+        return (library: library, tests: PackageBuilder.testFiles(member).isEmpty ? none : PackageGenerators.run(graph, member.name, dev: true, optimise: false))
+    }
+
+    /// Hands 'body' each program a member is linted as, read again from the
+    /// disk each time it is asked for: the whole first, on trial, then those
+    /// apart from it; and where 'body' says that the whole does not compile,
+    /// each target by itself. Whether every one compiled.
+    ///
+    /// 'only': the member's files to lint, and others under its directory,
+    /// which are compiled and linted with the whole.
+    static fn visit(
+        _ graph: PackageGraph,
+        _ member: LocalPackage,
+        _ generated: (library: GeneratedSources?, tests: GeneratedSources?),
+        target: NativeTarget? = none,
+        only named: String[>..]? = none,
+        _ body: (() -> LintProgram, Bool) -> Bool
+    ) throws(PackageError) -> Bool {
+        let library = generated.library ?? .nothing
+        let resolved = graph.packages[member.name]!
+        let own = Set(PackageLints.own(member).map { NativeBuild.fullPath($0) })
+        let extra = (named ?? []).filter { !own.contains(NativeBuild.fullPath($0)) }
+        let chosen = named.map { PackageLints.names(graph, member, $0) }
+        let read = { (program: LintProgram) in program.only(chosen) }
+
+        // What was read once is there to be read again.
+        let first = try PackageLints.of(graph, member, library, tests: generated.tests, target: target)
+        if first.together.files.isEmpty {
+            return true
+        }
+
+        let whole = {
+            let now = (try? PackageLints.of(graph, member, library, tests: generated.tests, target: target)) ?? first
+            let more = extra.compactMap { try? PackageBuilder.parse(graph, resolved, $0, false, target) }
+            var files = now.together.files
+            var linted = now.together.linted
+            files.append(contentsOf: more)
+            linted.append(contentsOf: more)
+            return read(LintProgram(files: files, linted: linted, elsewhere: now.together.elsewhere))
+        }
+
+        if body(whole, extra.isEmpty) {
+            var compiled = true
+            for i in 0..<first.apart.count {
+                if chosen == none || !read(first.apart[i]).linted.isEmpty {
+                    compiled = body({ read(((try? PackageLints.of(graph, member, library, tests: generated.tests, target: target)) ?? first).apart[i]) }, false) && compiled
+                }
+            }
+
+            return compiled
+        }
+
+        if !extra.isEmpty {
+            return false
+        }
+
+        let targets = try PackageLints.targets(graph, member, library, tests: generated.tests, target: target)
+        var compiled = true
+        for i in 0..<targets.count {
+            if chosen == none || !read(targets[i]).linted.isEmpty {
+                compiled = body({ read(((try? PackageLints.targets(graph, member, library, tests: generated.tests, target: target)) ?? targets)[i]) }, false) && compiled
+            }
+        }
+
+        return compiled
+    }
+
+    /// A member's files that are linted: its library's, its binaries' entry
+    /// files, its tests and its benches.
+    static fn own(_ member: LocalPackage) -> String[>..] {
+        var files = member.librarySources()
+        files.append(contentsOf: member.bins.map { $0.path })
+        files.append(contentsOf: PackageBuilder.testFiles(member))
+        let covered = PackageFiles(member)
+        return files.filter { covered.has($0) }
+    }
+
+    /// Files by the member of the workspace whose directory each is in, the
+    /// deepest; none where one is in none, or in one with no file a command
+    /// builds, as the standard library's package is.
+    static fn byMember(_ workspace: Workspace, _ files: String[>..]) -> (member: LocalPackage, files: String[>..])[>..]? {
+        var groups: (member: LocalPackage, files: String[>..])[>..] = []
+        for file in files {
+            let full = LspWorkspace.fullPath(file)
+            var found: LocalPackage? = none
+            for member in workspace.members {
+                if LspWorkspace.isUnder(full, member.directory) && member.directory.utf8Count > (found?.directory.utf8Count ?? -1) {
+                    found = member
+                }
+            }
+
+            guard let member = found else {
+                return none
+            }
+
+            if let at = groups.firstIndex(where: { $0.member.name == member.name }) {
+                groups[at].files.append(full)
+            } else if PackageLints.own(member).isEmpty {
+                return none
+            } else {
+                groups.append((member: member, files: [full]))
+            }
+        }
+
+        return groups
+    }
+
+    /// The names of the member's library files, as its programs have them:
+    /// not what its build script or its generators wrote.
+    static fn handWritten(_ graph: PackageGraph, _ member: LocalPackage) -> Set<String> => PackageLints.names(graph, member, member.librarySources())
+
+    static fn names(_ graph: PackageGraph, _ member: LocalPackage, _ paths: String[>..]) -> Set<String> {
+        let resolved = graph.packages[member.name]!
+        return Set(paths.map { PackageGenerators.fileName(graph, resolved, $0) })
+    }
+
+    /// The entry files that cannot be in one program with the others and
+    /// the tests, by their paths: one that declares a name an earlier entry
+    /// or a test file declares in the same module ('main', for two binaries
+    /// of one module), and one that starts with statements where there is
+    /// another, as a program has one such file (S2008).
+    static fn apart(_ entries: SourceFile[>..], _ tests: SourceFile[>..]) -> Set<String> {
+        var alone = Set<String>()
+        if entries.isEmpty {
+            return alone
+        }
+
+        let modules = Set(entries.map { $0.moduleName ?? Compilation.impliedEntryModule })
+        var taken = Compilation.declaredNames(tests.filter { modules.contains($0.header.moduleName ?? "") }, extensions: false)
+        for entry in entries {
+            let names = Compilation.declaredNames([entry], extensions: false)
+            let statements = CompilationUnitSyntax.cast(entry.root).map { Compilation.firstTopLevelStatement($0) != none } ?? false
+            if statements && entries.count > 1 || !names.isDisjoint(with: taken) {
+                alone.insert(entry.path)
+                continue
+            }
+
+            taken = taken.union(names)
+        }
+
+        return alone
+    }
+}

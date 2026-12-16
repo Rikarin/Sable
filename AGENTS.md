@@ -79,8 +79,8 @@ tools/stdlib-coverage.sh Sable.Core
   CI platform. For each of `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `x86_64-apple-macos`, `aarch64-apple-macos`,
   `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, `sable lint lib
-  --target <t>` and `sable lint compiler/src --target <t>` must report
-  nothing that test looks for (a redundant type in macOS's ARM-only AES code
+  --target <t>`, and in `compiler/` `sable lint --target <t>` (its tests too,
+  as the package), must report nothing that test looks for (a redundant type in macOS's ARM-only AES code
   once cost a two-hour CI run).
 - A case with `agree: interpret` builds the program natively and runs it in
   the SIL interpreter too; both must agree.

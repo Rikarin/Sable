@@ -1,0 +1,456 @@
+//@ no-file
+//@ steps
+//@ env: SABLE_HOME={case}/home
+// What of a package is linted (#1100): every file of it that a command
+// builds, its library's, its binaries' and those under tests/ and benches/,
+// the same by 'sable check', 'sable lint' and 'sable fix' and in an editor.
+
+//=== a-packages-tests-and-benches-are-linted
+// And once each: the library is in the tests' program too.
+sable check -q
+sable lint
+sable check -q --deny-warnings
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = twice(n)
+    expect(twice(n) == 4)
+}
+//--- benches/app-bench.sb
+module AppBenches
+
+import App
+import Sable.Testing
+
+@bench
+fn doubling(_ b: Bencher) {
+    let spare = 3
+    b.iterate { twice(21) }
+}
+//=== the-levels-of-the-manifest-hold-for-the-tests
+sable check -q
+sable lint
+sable lint --allow unused_result --allow redundant_types
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", lints: ["redundant_types": "error", "unused_local": "allow"] }
+//--- tests/app-tests.sb
+module AppTests
+
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = n.byteSwapped
+    expect(n.byteSwapped == 4)
+}
+//=== each-member-of-a-workspaces-tests-are-linted
+sable check -q
+sable lint
+sable lint -p b
+//--- package.sb
+import Sable.Build
+
+let manifest = Workspace { members: ["a", "b"] }
+//--- a/package.sb
+import Sable.Build
+
+let manifest = Package { name: "a", version: "0.1.0" }
+//--- a/src/lib.sb
+module A
+
+public fn one() -> Int => 1
+//--- a/tests/one-tests.sb
+module ATests
+
+import A
+import Sable.Testing
+
+@test
+fn oneIsOne() {
+    let spareA = 1
+    expect(one() == 1)
+}
+//--- b/package.sb
+import Sable.Build
+
+let manifest = Package { name: "b", version: "0.1.0" }
+//--- b/src/lib.sb
+module B
+
+public fn one() -> Int => 1
+//--- b/tests/one-tests.sb
+module BTests
+
+import B
+import Sable.Testing
+
+@test
+fn oneIsOne() {
+    let spareB = 1
+    expect(one() == 1)
+}
+//=== what-only-a-test-or-one-binary-uses-is-used
+// 'ofNone' alone is unused. The two binaries each have a 'main' in module
+// App, so they are no one program: 'other' is linted with the library alone,
+// and what it names is used.
+sable check -q | grep unused_internal
+sable lint | grep unused_internal
+sable lint src | grep unused_internal
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+
+// Used by a test, by the binary 'app', by the binary 'other', by none.
+internal fn ofTests() -> Int => 1
+internal fn ofMain() -> Int => 2
+internal fn ofOther() -> Int => 3
+internal fn ofNone() -> Int => 4
+//--- src/main.sb
+module App
+
+@main
+fn main() {
+    let spare = 1
+    print(ofMain())
+}
+//--- src/bin/other.sb
+module App
+
+@main
+fn main() {
+    let spare = 2
+    print(ofOther())
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = twice(n)
+    expect(twice(n) == 4)
+}
+//--- tests/inside-tests.sb
+module App
+
+import Sable.Testing
+
+@test
+fn one() {
+    let spare = ofTests()
+}
+//--- benches/app-bench.sb
+module AppBenches
+
+import App
+import Sable.Testing
+
+@bench
+fn doubling(_ b: Bencher) {
+    let spare = 3
+    b.iterate { twice(21) }
+}
+//=== the-language-server-reports-what-the-command-line-does
+//@ timeout: 100
+// Each file's diagnostics, by line and code.
+$ {python} -I compare.py {sable}
+//--- compare.py
+# 'sable check' and 'sable lint', and what 'sable lsp' says of each file.
+import json
+import os
+import re
+import subprocess
+import sys
+
+sable = sys.argv[1]
+files = ["src/lib.sb", "src/main.sb", "src/bin/other.sb", "tests/app-tests.sb", "tests/inside-tests.sb", "benches/app-bench.sb"]
+
+
+def printed(*arguments):
+    run = subprocess.run([sable, *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    text = run.stdout.decode("utf-8").replace("\\", "/")
+    return sorted((p, int(l), c) for c, p, l in re.findall(r"\[(S\d+)\][^\n]*\n *--> ([^\n:]+):(\d+)", text))
+
+
+def uri(path):
+    return "file:///" + os.path.abspath(path).replace("\\", "/").lstrip("/")
+
+
+def name(sent):
+    return next((f for f in files if sent.endswith("/" + f)), None)
+
+
+server = subprocess.Popen([sable, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def send(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode("utf-8")
+    server.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    server.stdin.flush()
+
+
+def read():
+    length = 0
+    while (line := server.stdout.readline().strip()):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+    return json.loads(server.stdout.read(length)) if length else None
+
+
+checked = printed("check", "-q")
+send({"id": 1, "method": "initialize", "params": {"processId": None, "rootUri": uri("."), "capabilities": {}}})
+send({"method": "initialized", "params": {}})
+for path in files:
+    with open(path, encoding="utf-8") as f:
+        send({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri(path), "languageId": "sable", "version": 1, "text": f.read()}}})
+
+# A file is diagnosed more than once while the package is read: each file's
+# last word is what is compared, once every one has had what the check says.
+said = {}
+while any(said.get(path) != [d for d in checked if d[0] == path] for path in files):
+    message = read()
+    if message is None:
+        break
+    if message.get("method") == "textDocument/publishDiagnostics":
+        path = name(message["params"]["uri"])
+        if path:
+            said[path] = sorted((path, d["range"]["start"]["line"] + 1, d["code"]) for d in message["params"]["diagnostics"])
+server.kill()
+
+for path, line, code in checked:
+    print(f"{path}:{line} {code}")
+print("sable lint:", "the same" if printed("lint") == checked else printed("lint"))
+print("sable lsp:", "the same" if sorted(d for f in said.values() for d in f) == checked else said)
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+
+// Used by a test, by the binary 'app', by the binary 'other', by none.
+internal fn ofTests() -> Int => 1
+internal fn ofMain() -> Int => 2
+internal fn ofOther() -> Int => 3
+internal fn ofNone() -> Int => 4
+//--- src/main.sb
+module App
+
+@main
+fn main() {
+    let spare = 1
+    print(ofMain())
+}
+//--- src/bin/other.sb
+module App
+
+@main
+fn main() {
+    let spare = 2
+    print(ofOther())
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = twice(n)
+    expect(twice(n) == 4)
+}
+//--- tests/inside-tests.sb
+module App
+
+import Sable.Testing
+
+@test
+fn one() {
+    let spare = ofTests()
+}
+//--- benches/app-bench.sb
+module AppBenches
+
+import App
+import Sable.Testing
+
+@bench
+fn doubling(_ b: Bencher) {
+    let spare = 3
+    b.iterate { twice(21) }
+}
+//=== paths-in-a-package-are-linted-as-the-package-is
+// With its library, its dependencies and its manifest's levels; only what is
+// named is linted. A file that is not the package's own, here its manifest
+// and 'extra', is compiled with it. From outside the package, or beside it,
+// files are a program of their own.
+sable lint tests
+sable lint benches/app-bench.sb package.sb
+sable lint extra
+sable lint tests/none.sb
+cd ..
+sable lint {case}/src
+//--- extra/more.sb
+module More
+
+import App
+
+fn four() -> Int {
+    let spare = 1
+    return twice(2)
+}
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = twice(n)
+    expect(twice(n) == 4)
+}
+//--- benches/app-bench.sb
+module AppBenches
+
+import App
+import Sable.Testing
+
+@bench
+fn doubling(_ b: Bencher) {
+    let spare = 3
+    b.iterate { twice(21) }
+}
+//=== fix-mends-a-packages-tests-and-benches
+sable fix --check
+sable fix tests
+sable check -q
+sable fix
+$ {python} -I -c "print(*[open(f).read() for f in ('src/lib.sb', 'tests/app-tests.sb', 'benches/app-bench.sb')], sep='---')"
+sable check -q
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let two = 2 as Int
+    let n = two as Int
+    let _ = twice(n)
+    expect(twice(n) == 4)
+}
+//--- benches/app-bench.sb
+module AppBenches
+
+import App
+import Sable.Testing
+
+@bench
+fn doubling(_ b: Bencher) {
+    let spare = 3 as Int
+    b.iterate { twice(spare) }
+}
+//=== a-package-that-is-no-one-program-is-linted-target-by-target
+// The test gives 'twice' an overload of the same signature in the library's
+// own module: an error of the tests alone. The library and its binary are
+// linted all the same by 'check'; 'lint' and 'fix' say what does not compile.
+sable check -q
+sable lint
+sable fix
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- src/lib.sb
+module App
+
+public fn twice(_ n: Int) -> Int {
+    let same = n as Int
+    return same * 2
+}
+//--- src/main.sb
+module App
+
+@main
+fn main() {
+    let spare = twice(1)
+}
+//--- tests/app-tests.sb
+module AppTests
+
+import App
+import Sable.Testing
+
+@test
+fn doubles() {
+    let spare = 1
+    expect(twice("a") == 4)
+}

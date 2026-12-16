@@ -110,9 +110,7 @@ struct LspLibrary {
 }
 
 /// A diagnostic as the C#'s record compares it: by code, severity, span
-/// and message. Read by compiler/tests alone, which the package's lint
-/// does not see.
-@allow(unused_internal)
+/// and message.
 fn sameDiagnostic(_ a: SableDiagnostic, _ b: SableDiagnostic) -> Bool {
     return a.code == b.code && a.severity == b.severity && a.span.start == b.span.start && a.span.length == b.span.length && a.message == b.message
 }
@@ -161,6 +159,11 @@ final class Analysis {
 
     /// The level of each lint in this package: its manifest's '[lints]'.
     var lintConfiguration: LintConfiguration = .`default`
+
+    /// The files that are linted (LanguageProject.linted), and the
+    /// package's files compiled apart from these.
+    var linted: PackageFiles? = none
+    var elsewhere: SourceFile[>..] = []
 
     /// The dependencies' files that are no document of the snapshot, what
     /// the generators wrote among them.
@@ -255,13 +258,13 @@ final class Analysis {
                 // Its own module's files but the one it stands for, and the
                 // modules below it: the same for each file of the module
                 // once another needs that one.
-                let key = unit + "\n" + Library.importsOf(tree).joined(separator: " ")
-                if let before = standing[key], before.count > 1 || before.contains(tree.fileName) {
+                let needing = unit + "\n" + Library.importsOf(tree).joined(separator: " ")
+                if let before = standing[needing], before.count > 1 || before.contains(tree.fileName) {
                     continue
                 }
 
                 if LspLibrary.module(unit, machine).contains(where: { $0.fileName == tree.fileName }) {
-                    standing[key, default: Set<String>()].insert(tree.fileName)
+                    standing[needing, default: Set<String>()].insert(tree.fileName)
                 }
 
                 for file in LspLibrary.forProgram([tree], machine) {
@@ -313,6 +316,11 @@ final class Analysis {
         let compilation = Compilation(files, LspLibrary.machineOf(machine))
         let analysis = Analysis(snapshot, key, compilation)
         analysis.lintConfiguration = lints
+        if let project = snapshot.layout.projects.first(where: { $0.directory == key }) {
+            analysis.linted = project.linted
+            analysis.elsewhere = project.apart.compactMap { snapshot.documents[LspWorkspace.fullPath($0)]?.file }
+        }
+
         analysis.generated = generated.ran
         analysis.generatedTrees = generated.trees
         for (diagnostic, tree) in generated.diagnostics {
@@ -419,6 +427,13 @@ final class Analysis {
             }
         }
 
+        // What a binary compiled apart writes is a use of what these declare.
+        for tree in elsewhere {
+            if later.documents[LspWorkspace.fullPath(tree.path)]?.file !== tree {
+                return false
+            }
+        }
+
         // Nothing added to the package: as many files as it compiles.
         var own = 0
         for (_, document) in later.documents {
@@ -478,8 +493,13 @@ final class Analysis {
     /// program that type-checks; here a file is linted once it has no
     /// errors of its own, so its warnings do not wait for every other file
     /// to be right, while a lint over code that does not bind would only
-    /// add noise.
+    /// add noise. A package's file is linted where 'sable check' lints it,
+    /// with the same other files (PackageLints).
     fn lintsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        if let files = linted, !files.has(tree.path) {
+            return []
+        }
+
         if diagnosticsOf(tree).contains(where: { $0.severity == .Error }) {
             return []
         }
@@ -488,7 +508,7 @@ final class Analysis {
             return known
         }
 
-        let found = Lints.run(compilation, lintConfiguration, [tree])
+        let found = LintProgram(files: [], linted: [tree], elsewhere: elsewhere).lints(compilation, lintConfiguration).map { $0.diagnostic }
         lints[tree] = found
         return found
     }

@@ -238,7 +238,7 @@ features, build profiles and build scripts are all described in
 | `sable bench` | run `@bench` functions and compare with a baseline |
 | `sable fuzz` | fuzz `@fuzz` functions with libFuzzer |
 | `sable fmt` | format source; there are no options, by design |
-| `sable lint`, `sable fix` | run the lints, at the levels your manifest sets; apply their fixes |
+| `sable lint`, `sable fix` | run the lints over the package, its tests and benches too, at the levels your manifest sets; apply their fixes |
 | `sable doc` | generate documentation |
 | `sable debug` | build with debug info and run under lldb (or gdb with `--gdb`), with Sable-aware formatters |
 | `sable diag` | read a running program's counters, traces, heap and tasks |

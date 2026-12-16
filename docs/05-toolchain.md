@@ -3337,12 +3337,25 @@ the declarations but cannot read, write or run anything.
 
 - `sable fmt` has **no options**. One style, enforced, settled by argument once
   and then never again. Go's decision, and it was correct.
-- `sable check` runs the lint set. Lints are in three tiers: `error` (always
+- `sable check` runs the lint set over every file of a package that a command
+  builds: its library's, its binaries' entry files and those under `tests/`
+  and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per package by
   the manifest's `lints:` (and for a workspace's members by its `shared:`,
   §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
+- `sable lint` runs the lints without the rest of the check, and
+  `sable lint <paths>` over some files: inside a package its own files are
+  compiled with it and have its manifest's levels (`sable lint tests`), and
+  files outside one, or run from outside it, are a program of their own.
+- The library, the binaries and the tests are linted as one program, so what
+  only the tests or one binary uses is not unused. A binary that declares a
+  name another binary or a test of its module declares (two with a `main`),
+  or one of several that start with statements, is linted with the library
+  alone; a name it writes counts as a use of whatever the others declare by
+  that name. The language server lints the same files by the same rule
+  (`PackageLints`), so an editor and CI report the same.
 - `sable check` and `sable lint` take `--target <triple>`: the code is
   checked as it is compiled for that target, its `#if os(...)` and
   `#if arch(...)` branches and the library's for it, so code only another

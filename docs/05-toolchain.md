@@ -2927,9 +2927,9 @@ frames, a server between requests. A function's new body runs from the next
 call on; one running finishes in its old body.
 
 - *Through slots, not patched code.* A program built with `--hot` calls each
-  function its own units own through a stub of its name, which jumps to what
-  a slot holds — the body, at first — so every call, closure, vtable and
-  witness table reaches it through the slot (compiler/src/CodeGen/LlvmEmitterHot.sb).
+  function its files declare through a stub of its name, which jumps to what
+  a slot holds — the body, at first — so every call, vtable and witness
+  table reaches it through the slot (compiler/src/CodeGen/LlvmEmitterHot.sb).
   A reload writes another body's address there: data, which every platform
   lets a program write, where code patched in place is refused on macOS.
 - *A patch is the unit compiled again* (`--emit patch`), as a plugin is
@@ -2943,14 +2943,21 @@ call on; one running finishes in its old body.
 - *Its IR can be read.* `--emit llvm-ir` with `--hot`, or beside
   `--emit plugin` or `--emit patch`, prints the file's unit as that build
   emits it, and builds nothing (#726).
+- *What a body made is its own.* An async function suspended as the patch
+  comes, and a generator at its `yield`, go on and end in their old body:
+  that body laid out the frame they left, and the new one may hold more
+  (#980). So does a closure made before, with what it captured, and with it
+  the functions and types declared in the same body. None of these has a slot
+  (`SilUnitInfo.declared`): a patch gives new bodies to what is declared at
+  the level of a file or a type, and what is in such a body comes with it.
 - *Bodies only.* A patch carries the manifest of the program's files —
   their interfaces, the declarations' shapes — and one that differs (a
   signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:
   the program has to restart to see it. Migrating state across a layout
   change, which the issue names next, is not built. Nor is a generic
-  function's instance replaced, nor a closure made before the patch: each
-  keeps the body it was made of. A change that calls a function of the
-  library the program never linked traps when it is called.
+  function's instance replaced: it keeps the body it was made of. A change
+  that calls a function of the library the program never linked traps when it
+  is called.
 - *Measured* (Windows x64, a shared machine under load, a 40-line program
   importing Sable.Concurrency, Sable.Interop, Sable.IO and Sable.Time, from
   the save to the program printing what the new body returns): 514–576 ms

@@ -123,6 +123,194 @@ fn main() {
     print("\(value()) \(greeter.greet())")
     print("replaced \(try! HotReload.applyPending())")
 }
+//=== what-a-body-left-behind-goes-on-in-it-after-a-patch
+//@ steps
+//@ env: SABLE_CHECK_LEAKS=1
+//@ timeout: 600
+// A patch comes while two async functions wait, a generator is at its
+// 'yield', a closure is held and a function with one and a type of its own
+// is running, and gives each of their bodies more to hold (#980): those go
+// on in the bodies that made them, as nothing says how another's lay out
+// what they hold, and the next call of each is the new body's. The async
+// functions say that they have begun, as a busy machine may be slow to start
+// them and a patch that came first would be what they begin in.
+sable build main.sb --hot -o main | -
+cd bodies
+sable build main.sb --emit patch -o patches/1.patch | -
+cd .
+$ ./main
+env SABLE_HOT_PATCHES={case}/bodies/patches
+$ ./main
+//--- main.sb
+module Main
+
+import Sable.Concurrency
+import Sable.Interop
+
+@main
+async fn main() {
+    let gate = Channel<Int>()
+    let begun = Channel<Int>()
+    async let child = work(gate, begun)
+    let spawned = Task.spawn { await work(gate, begun) + 1 }
+    _ = await begun.receive()
+    _ = await begun.receive()
+    for _ in 0..<50 {
+        await yieldNow()
+    }
+
+    let add = adder(1)
+    var sum = 0
+    let nested = outer(1) {
+        sum = counting { apply() }
+    }
+
+    _ = await gate.send(10)
+    _ = await gate.send(10)
+    print("before: async \(await child) \(await spawned.value), generator \(sum), closure \(add(1)), nested \(nested)")
+    _ = await gate.send(10)
+    print("after: async \(await work(gate, begun)), generator \(counting({ })), closure \(adder(1)(1)), nested \(outer(1, { }))")
+}
+
+fn apply() {
+    do {
+        print("replaced \(try HotReload.applyPending() > 0)")
+    } catch {
+        print(error.description())
+    }
+}
+
+async fn work(_ gate: Channel<Int>, _ begun: Channel<Int>) -> Int {
+    let a = 1
+    _ = await begun.send(a)
+    let first = await gate.receive() ?? 0
+    return a + first
+}
+
+fn counting(_ replace: () -> Void) -> Int {
+    let step = 2
+    let steps = { () -> some Sequence<Int> in
+        for i in 0..<3 {
+            yield i * step
+        }
+    }
+    var sum = 0
+    for value in steps() {
+        if value == 0 {
+            replace()
+        }
+
+        sum += value
+    }
+
+    return sum
+}
+
+fn adder(_ n: Int) -> (Int) -> Int {
+    return { $0 + n }
+}
+
+fn outer(_ n: Int, _ replace: () -> Void) -> Int {
+    struct Scale {
+        let by: Int
+
+        fn scaled(_ m: Int) -> Int => m * by
+    }
+
+    fn inner(_ m: Int) -> Int => m + n
+    let scale = Scale { by: 3 }
+    let before = inner(1)
+    replace()
+    return before * 100 + inner(1) + scale.scaled(1)
+}
+//--- bodies/main.sb
+module Main
+
+import Sable.Concurrency
+import Sable.Interop
+
+@main
+async fn main() {
+    let gate = Channel<Int>()
+    let begun = Channel<Int>()
+    async let child = work(gate, begun)
+    let spawned = Task.spawn { await work(gate, begun) + 1 }
+    _ = await begun.receive()
+    _ = await begun.receive()
+    for _ in 0..<50 {
+        await yieldNow()
+    }
+
+    let add = adder(1)
+    var sum = 0
+    let nested = outer(1) {
+        sum = counting { apply() }
+    }
+
+    _ = await gate.send(10)
+    _ = await gate.send(10)
+    print("before: async \(await child) \(await spawned.value), generator \(sum), closure \(add(1)), nested \(nested)")
+    _ = await gate.send(10)
+    print("after: async \(await work(gate, begun)), generator \(counting({ })), closure \(adder(1)(1)), nested \(outer(1, { }))")
+}
+
+fn apply() {
+    do {
+        print("replaced \(try HotReload.applyPending() > 0)")
+    } catch {
+        print(error.description())
+    }
+}
+
+async fn work(_ gate: Channel<Int>, _ begun: Channel<Int>) -> Int {
+    let a = 1
+    _ = await begun.send(a)
+    let text = "held \(a) across the await"
+    let more = [a, 2, 3]
+    let first = await gate.receive() ?? 0
+    return a + first + more.count * 100 + text.utf8Count
+}
+
+fn counting(_ replace: () -> Void) -> Int {
+    let step = 2
+    let words = ["a", "b"]
+    let steps = { () -> some Sequence<Int> in
+        for i in 0..<3 {
+            let held = "\(i) of \(words.count)"
+            yield i * step * 10 + (i == 0 ? 0 : held.utf8Count)
+        }
+    }
+    var sum = 0
+    for value in steps() {
+        if value == 0 {
+            replace()
+        }
+
+        sum += value
+    }
+
+    return sum
+}
+
+fn adder(_ n: Int) -> (Int) -> Int {
+    let text = "\(n) more"
+    return { text.utf8Count + $0 + n }
+}
+
+fn outer(_ n: Int, _ replace: () -> Void) -> Int {
+    struct Scale {
+        let name: String
+        let by: Int
+
+        fn scaled(_ m: Int) -> Int => m * by + name.utf8Count
+    }
+
+    fn inner(_ text: String, _ m: Int) -> Int => m + n + text.utf8Count
+    let scale = Scale { name: "scale", by: 3 }
+    let before = inner("seven..", 1)
+    replace()
+    return before * 100 + inner("", 1) + scale.scaled(1)
+}
 //=== a-hot-unit-calls-its-functions-through-slots
 //@ run: build {file} --hot --emit llvm-ir
 //@ view: grep -o call void @sable_hot_register\(ptr @"sablehot\.table"|c"sable\.global\.M\.total\\00"|c"sable-plugin 1\\0A|sablehot

@@ -4,15 +4,22 @@ module Compiler.CodeGen
 // "Hot reload"), a debug program whose functions' bodies a rebuilt unit
 // replaces as it runs.
 //
-// A program built so (SilModule.hotManifest) calls each function its unit
-// owns through a stub of the function's name and type, which jumps to what
-// a slot holds — the body, at first. Every call, every closure, vtable and
-// witness table reaches the function through the stub, so writing another
-// body's address into the slot is all a reload does: a data write, which
-// no platform forbids, as code patched in place would be on macOS. The unit
+// A program built so (SilModule.hotManifest) calls each function its files
+// declare through a stub of the function's name and type, which jumps to
+// what a slot holds — the body, at first. Every call, vtable and witness
+// table reaches the function through the stub, so writing another body's
+// address into the slot is all a reload does: a data write, which no
+// platform forbids, as code patched in place would be on macOS. The unit
 // also registers a table, by name, of its slots, of the globals and of the
 // functions of other units it calls, with its manifest
 // ('sable_hot_register').
+//
+// What a body is made of has no slot (SilUnitInfo.declared): a closure, a
+// function or a type's method declared in it, and an async function's
+// resume and drop functions. What those take — the context a closure
+// captured, the frame a suspended function left — is laid out by the body
+// that made it, which the manifest says nothing of, so they are always that
+// body's own, and it finishes in itself (#980).
 //
 // A patch (SilModule.hotPatch) is the unit compiled again, as a plugin is
 // (LlvmEmitter.Plugins.cs), but bound to the program rather than given its
@@ -104,16 +111,16 @@ extension LlvmEmitter {
         return none
     }
 
-    /// A hot program's unit: each function it owns renamed '$hot', and in
-    /// its place a stub through its slot; and the table it registers as it
-    /// starts.
+    /// A hot program's unit: each function its files declare renamed '$hot',
+    /// and in its place a stub through its slot; and the table it registers
+    /// as it starts.
     fn hotStubs(_ ir: String, _ silModule: SilModule) -> String {
-        let owned = silModule.unit?.owned ?? Set()
+        let declared = silModule.unit?.declared ?? Set()
         let output = TextBuilder()
         let stubs = TextBuilder()
         var slots: String[>..] = []
         for line in ir.split(separator: '\n') {
-            guard let found = LlvmEmitter.definition(line), owned.contains(found.name) else {
+            guard let found = LlvmEmitter.definition(line), declared.contains(found.name) else {
                 output.append(line)
                 output.append('\n')
                 continue
@@ -211,29 +218,29 @@ extension LlvmEmitter {
     /// A patch's own functions, by name, exported for the program to put in
     /// its slots: 'sable_hot_functions', and how many.
     fn hotExports(_ silModule: SilModule) -> String {
-        var owned: String[>..] = []
-        for name in silModule.unit?.owned ?? Set() {
+        var declared: String[>..] = []
+        for name in silModule.unit?.declared ?? Set() {
             if let function = silModule.find(name), !function.blocks.isEmpty, reachable?.contains(name) ?? true {
-                owned.append(name)
+                declared.append(name)
             }
         }
 
-        owned.sort()
+        declared.sort()
         let export = windows ? "dllexport " : ""
         let text = TextBuilder()
-        for i in 0..<owned.count {
-            text.append("@\"sable.hot.export.\(i)\" = private unnamed_addr constant [\(owned[i].utf8Count + "sable.".count + 1) x i8] c\"sable.\(owned[i])\\00\"\n")
+        for i in 0..<declared.count {
+            text.append("@\"sable.hot.export.\(i)\" = private unnamed_addr constant [\(declared[i].utf8Count + "sable.".count + 1) x i8] c\"sable.\(declared[i])\\00\"\n")
         }
 
         var rows: String[>..] = []
-        for i in 0..<owned.count {
-            rows.append("{ ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(owned[i])) }")
+        for i in 0..<declared.count {
+            rows.append("{ ptr, ptr } { ptr @\"sable.hot.export.\(i)\", ptr @\(LlvmEmitter.global(declared[i])) }")
         }
 
-        text.append("@sable_hot_functions = \(export)constant [\(owned.count) x { ptr, ptr }] [")
+        text.append("@sable_hot_functions = \(export)constant [\(declared.count) x { ptr, ptr }] [")
         text.append(rows.joined(separator: ", "))
         text.append("]\n")
-        text.append("@sable_hot_function_count = \(export)constant i64 \(owned.count)\n")
+        text.append("@sable_hot_function_count = \(export)constant i64 \(declared.count)\n")
         return text.build()
     }
 }

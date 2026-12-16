@@ -68,7 +68,11 @@ public final class Binder {
 
     /// What tests have established about bindings, innermost frame last:
     /// 'if let' and 'is' narrow a binding's type within what they guard.
-    var narrowed: Dictionary<Symbol, TypeSymbol>[>..] = []
+    var narrowed: Narrowings[>..] = []
+
+    /// Whether an operator is being bound again, of what else its narrowed
+    /// operands are known to be (bindKnownOperator).
+    var retriesOperator: Bool = false
 
     /// Mutable bindings that a closure or local function writes from
     /// outside its own body. Such a body can run during any call, so a call
@@ -872,7 +876,7 @@ public final class Binder {
         names.symbols.append(symbol)
     }
 
-    fn pushNarrowing(_ frame: Dictionary<Symbol, TypeSymbol>) {
+    fn pushNarrowing(_ frame: Narrowings) {
         narrowed.append(frame)
     }
 
@@ -937,13 +941,13 @@ public final class Binder {
     /// narrowings that cannot go stale: the body runs later, when a 'var'
     /// may hold something else, but what was learnt about a 'let' stays
     /// true.
-    fn enterNestedBody() -> Dictionary<Symbol, TypeSymbol>[>..] {
+    fn enterNestedBody() -> Narrowings[>..] {
         let saved = narrowed
-        var stable: Dictionary<Symbol, TypeSymbol> = [:]
+        var stable: Narrowings = [:]
         for frame in saved {
-            for (symbol, type) in frame {
+            for (symbol, types) in frame {
                 if Binder.isStableBinding(symbol) {
-                    stable[symbol] = type
+                    stable[symbol, default: []].append(contentsOf: types)
                 }
             }
         }
@@ -952,7 +956,7 @@ public final class Binder {
         return saved
     }
 
-    fn exitNestedBody(_ saved: Dictionary<Symbol, TypeSymbol>[>..]) {
+    fn exitNestedBody(_ saved: Narrowings[>..]) {
         narrowed = saved
     }
 
@@ -1862,6 +1866,12 @@ public final class Binder {
             if inner == .Existential || inner == .Upcast {
                 return BoundConversion(syntax, target, convert(expression, optional.underlyingType, syntax), .OptionalWrap)
             }
+        }
+
+        // A 'dog' a test narrowed to an 'any Aged', where the Dog it is
+        // declared is wanted (#999).
+        if conversion == none, let known = knownConversion(expression, target) {
+            return convert(read(expression, of: known.type), target, syntax)
         }
 
         guard let kind = conversion else {

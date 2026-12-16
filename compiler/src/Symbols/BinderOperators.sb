@@ -698,38 +698,38 @@ extension Binder {
     /// the shapes docs/03 §3.5 names, 'x is T', 'x != none' and
     /// 'x == none', combined with '&&'. Anything else establishes nothing,
     /// which is always safe.
-    static fn narrowingsWhen(_ condition: BoundExpression, _ holds: Bool) -> Dictionary<Symbol, TypeSymbol> {
-        var map: Dictionary<Symbol, TypeSymbol> = [:]
-        Binder.collectNarrowings(condition, holds, &map)
+    fn narrowingsWhen(_ condition: BoundExpression, _ holds: Bool) -> Narrowings {
+        var map: Narrowings = [:]
+        collectNarrowings(condition, holds, &map)
         return map
     }
 
-    static fn collectNarrowings(_ node: BoundExpression, _ whenTrue: Bool, _ into: inout Dictionary<Symbol, TypeSymbol>) {
+    fn collectNarrowings(_ node: BoundExpression, _ whenTrue: Bool, _ into: inout Narrowings) {
         if let binary = node as? BoundBinaryOperator {
             // 'a && b' establishes both when it holds, and neither when it
             // does not: either side could be the one that failed.
             if binary.operatorKind == .LogicalAnd && whenTrue {
-                Binder.collectNarrowings(binary.left, true, &into)
-                Binder.collectNarrowings(binary.right, true, &into)
+                collectNarrowings(binary.left, true, &into)
+                collectNarrowings(binary.right, true, &into)
                 return
             }
 
             if binary.operatorKind == .LogicalOr && !whenTrue {
-                Binder.collectNarrowings(binary.left, false, &into)
-                Binder.collectNarrowings(binary.right, false, &into)
+                collectNarrowings(binary.left, false, &into)
+                collectNarrowings(binary.right, false, &into)
                 return
             }
         }
 
         if let negation = node as? BoundUnaryOperator, negation.operatorKind == .Not {
-            Binder.collectNarrowings(negation.operand, !whenTrue, &into)
+            collectNarrowings(negation.operand, !whenTrue, &into)
             return
         }
 
         if let test = node as? BoundTypeTest {
             if whenTrue {
-                if let tested = Binder.bindingOf(test.operand), let narrowed = Binder.testedAs(test.testedType, of: test.operand.type) {
-                    into[tested] = narrowed
+                if let tested = Binder.bindingOf(test.operand), let narrowed = testedAs(test.testedType, of: test.operand.type) {
+                    into[tested, default: []].append(narrowed)
                 }
 
                 return
@@ -739,7 +739,7 @@ extension Binder {
             // union's other cases are what it can still hold.
             if let structural = StructuralUnionTypeSymbol.of(test.operand.type), structural.cases.contains(where: { $0.equals(test.testedType) }) {
                 if let excluded = Binder.bindingOf(test.operand) {
-                    into[excluded] = StructuralUnionTypeSymbol.create(structural.cases.filter { !$0.equals(test.testedType) })
+                    into[excluded, default: []].append(StructuralUnionTypeSymbol.create(structural.cases.filter { !$0.equals(test.testedType) }))
                 }
 
                 return
@@ -766,55 +766,14 @@ extension Binder {
                 return
             }
 
+            // Nothing, where a test before it said more: 'x is Dog && x != none'.
             if let symbol = Binder.bindingOf(tested) {
-                into[symbol] = optional.underlyingType
+                let earlier = into[symbol]?.last ?? narrowedType(symbol)
+                if earlier == none || earlier is OptionalTypeSymbol {
+                    into[symbol, default: []].append(optional.underlyingType)
+                }
             }
         }
-    }
-
-    /// What 'x is T' narrows an 'x' of a type to: T, and for a protocol, its
-    /// existential, which a value of it is read as (#849). 'AnyObject' is
-    /// itself, a reference and no box (#938), and says nothing of a value
-    /// whose type is a class already: that keeps its type, none here, and an
-    /// optional one is what it holds (#982). So does a '@noncopy' value keep
-    /// its type, which no existential can hold (#1008).
-    static fn testedAs(_ tested: TypeSymbol, of known: TypeSymbol) -> TypeSymbol? {
-        if Copyability.isNoncopyable(known), Binder.asksExistential(tested) {
-            return tested is OptionalTypeSymbol ? none : (known as? OptionalTypeSymbol)?.underlyingType
-        }
-
-        if ClassBound.isAnyObjectProtocol(tested) {
-            let optional = known as? OptionalTypeSymbol
-            let held = optional?.underlyingType ?? known
-            if !ClassBound.isClass(held) {
-                return tested
-            }
-
-            return optional == none ? none : held
-        }
-
-        if let protocolType = tested as? NamedTypeSymbol, protocolType.typeKind == .Protocol {
-            return ExistentialTypeSymbol(protocolType)
-        }
-
-        if let composition = tested as? CompositionTypeSymbol {
-            return ExistentialTypeSymbol(composition)
-        }
-
-        return tested
-    }
-
-    /// Whether a test asks for an existential, or for what may hold one.
-    static fn asksExistential(_ tested: TypeSymbol) -> Bool {
-        if let optional = tested as? OptionalTypeSymbol {
-            return Binder.asksExistential(optional.underlyingType)
-        }
-
-        if let structural = StructuralUnionTypeSymbol.of(tested) {
-            return structural.cases.contains(where: { Binder.asksExistential($0) })
-        }
-
-        return tested is ExistentialTypeSymbol || tested is CompositionTypeSymbol || (tested as? NamedTypeSymbol)?.typeKind == .Protocol
     }
 
     static fn bindingOf(_ expression: BoundExpression) -> Symbol? {
@@ -1277,11 +1236,11 @@ extension Binder {
         // The right side of 'a && b' is evaluated only when 'a' holds, and
         // of 'a || b' only when it does not: what that says about a binding
         // holds there ('i != none && i > 3' reads 'i' unwrapped).
-        var shortCircuit: Dictionary<Symbol, TypeSymbol>? = none
+        var shortCircuit: Narrowings? = none
         if operatorKind == SableKind.AmpersandAmpersandToken.raw {
-            shortCircuit = Binder.narrowingsWhen(left, true)
+            shortCircuit = narrowingsWhen(left, true)
         } else if operatorKind == SableKind.PipePipeToken.raw {
-            shortCircuit = Binder.narrowingsWhen(left, false)
+            shortCircuit = narrowingsWhen(left, false)
         }
 
         if let frame = shortCircuit {
@@ -1688,6 +1647,10 @@ extension Binder {
         if let method = findUserOperator(symbol, left.type, right.type) {
             let (passedLeft, passedRight) = userOperands(method, left, right)
             return BoundBinaryOperator(syntax, Binder.userResultType(method.method, passedLeft.type, method.owner), .UserDefined, passedLeft, passedRight, method: method.method)
+        }
+
+        if let known = bindKnownOperator(syntax, kind, left, right, operatorToken, symbol, symbolOverride) {
+            return known
         }
 
         if reportUnseen(left.type, symbol, syntax, { self.findUserOperator(symbol, left.type, right.type)?.method }) {

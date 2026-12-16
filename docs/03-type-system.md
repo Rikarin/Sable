@@ -497,7 +497,12 @@ Narrowing is tracked per-binding in a flow lattice over the union's case set,
 and is invalidated on assignment to the binding or on a call that could mutate
 it (for `var` captured by reference).
 
-Narrowing adds what can be done with a binding and never takes anything away:
+Narrowing adds what can be done with a binding and never takes anything away. A
+test that says less than is known, as `puppy is Dog` of a `Puppy`, leaves the type
+what it is (and an optional one is what it holds). One that says something else, as
+`dog is Aged` of a `Dog`, makes `dog` an `any Aged`, and what that lacks is still
+had of the type known before: a member or a subscript of a `Dog`'s, an operator,
+and a place that takes a `Dog`. The same goes for an optional:
 inside `if c != none` (or after `guard c != none`, or in the body of
 `while c != none`), `c` is still the optional it is declared wherever an
 optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`

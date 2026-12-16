@@ -476,6 +476,13 @@ public struct ConformanceChecker {
     /// reaches the override, and reads what it returns as the base's type.
     static fn checkOverrides(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         for member in type.members {
+            // One that takes no slot replaces nothing: marked 'override', it
+            // is refused where it is written (Compilation.checkDispatched).
+            let takesSlot = ConformanceChecker.mayTakeSlot(member)
+            if !takesSlot && ((member as? FunctionSymbol)?.isOverride ?? (member as? FieldSymbol)?.isOverride ?? false) {
+                continue
+            }
+
             if let property = member as? FieldSymbol, property.isOverride {
                 ConformanceChecker.checkPropertyOverride(type, property, diagnostics)
                 continue
@@ -489,7 +496,18 @@ public struct ConformanceChecker {
             // have several, each overriding its own (#818).
             let name = ConformanceChecker.memberName(function)
 
-            guard let found = ConformanceChecker.findOverridden(type, function) else {
+            let overriding = ConformanceChecker.findOverridden(type, function)
+            let hidden = function.isStatic || takesSlot && overriding != none ? none : (overriding ?? ConformanceChecker.findOverridden(type, function, dispatched: false))?.method
+            if let given = hidden, function.isOverride || ConformanceChecker.sees(type, function, given) {
+                ConformanceChecker.reportUndispatched(type, function, given, diagnostics)
+                continue
+            }
+
+            if !takesSlot {
+                continue
+            }
+
+            guard let found = overriding else {
                 if !function.isOverride {
                     continue
                 }
@@ -574,6 +592,46 @@ public struct ConformanceChecker {
                 diagnostics
             )
         }
+    }
+
+    /// Whether a member of a class may take a slot in its vtable for where
+    /// it is written: in the class, or in an extension that is as good as it.
+    /// A static one is never found through a vtable, so it is all the same.
+    public static fn mayTakeSlot(_ member: Symbol) -> Bool {
+        if (member as? FunctionSymbol)?.isStatic ?? (member as? FieldSymbol)?.isStatic ?? false {
+            return true
+        }
+
+        return (member.containingSymbol as? ExtensionSymbol)?.takesSlots ?? true
+    }
+
+    /// Whether a base class's member is seen where one of this class of its
+    /// name is written: one that is not takes no name there.
+    static fn sees(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ given: FunctionSymbol) -> Bool {
+        guard let home = Visibility.moduleOf(given), home !== Visibility.moduleOf(function) else {
+            return true
+        }
+
+        let file = (function.containingSymbol as? ExtensionSymbol)?.file ?? type.file
+        return Visibility.sees(file, given, given.declaredAccessibility, of: home)
+    }
+
+    /// Of two methods or properties of one signature, a class's and a base
+    /// class's, one takes no slot: a call through the base would not reach
+    /// the other.
+    static fn reportUndispatched(_ type: NamedTypeSymbol, _ member: Symbol, _ given: Symbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let base = ConformanceChecker.ownerName(given)
+        let name = (member as? FunctionSymbol).map { ConformanceChecker.memberName($0) } ?? member.name
+        let (extended, whose) = ConformanceChecker.mayTakeSlot(member) ? (given, base) : (member, type.name)
+        let placed = (extended.containingSymbol as? ExtensionSymbol)?.isAtHome == true ? "with a 'where' clause" : "in another module than the class"
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_NotDispatched,
+            member,
+            "'\(type.name).\(name)' cannot replace '\(base).\(given.name)': an extension \(placed) gives '\(whose)' its own, "
+            + "so a call through '\(base)' would never reach this one; give it another name",
+            given.declaredHere("the member it would replace")
+        )
     }
 
     /// The method an override that replaces nothing would replace but that
@@ -701,6 +759,11 @@ public struct ConformanceChecker {
     /// the same type, writable if the base's is, and not 'final'.
     static fn checkPropertyOverride(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         guard let found = ConformanceChecker.findOverriddenProperty(type, property.name), found.property.isStatic == property.isStatic else {
+            if let given = ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property {
+                ConformanceChecker.reportUndispatched(type, property, given, diagnostics)
+                return
+            }
+
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_NothingToOverride,
@@ -733,6 +796,20 @@ public struct ConformanceChecker {
             return
         }
 
+        // What is stored is read and written where it is, by no slot.
+        if !property.isStatic && (!overridden.isComputed || !property.isComputed) {
+            let stored = overridden.isComputed ? "it is stored itself" : "that one is stored"
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotDispatched,
+                property,
+                "'\(type.name).\(property.name)' cannot override '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)': \(stored), "
+                + "and only a computed property overrides another; a read through '\(ConformanceChecker.ownerName(overridden))' would never reach it",
+                overridden.declaredHere("the property it would replace")
+            )
+            return
+        }
+
         let baseWritable = overridden.isComputed ? overridden.hasSetter : overridden.isMutable
         let writable = property.isComputed ? property.hasSetter : property.isMutable
         if baseWritable && !writable {
@@ -747,8 +824,9 @@ public struct ConformanceChecker {
     }
 
     /// The nearest base-class property of this name, if any, and the base's
-    /// type arguments as this type sees them.
-    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none) -> OverriddenProperty? {
+    /// type arguments as this type sees them. 'dispatched': as in
+    /// 'findOverridden'.
+    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> OverriddenProperty? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -756,12 +834,12 @@ public struct ConformanceChecker {
 
             let seen = TypeSubstitution.forType(baseClass)
             for member in baseClass.members(named: name) {
-                if let found = member as? FieldSymbol {
+                if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched {
                     return OverriddenProperty(property: found, seen: seen)
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen) {
+            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen, dispatched: dispatched) {
                 return inherited
             }
         }
@@ -791,8 +869,10 @@ public struct ConformanceChecker {
 
     /// The base-class member a function replaces, if any, and what the
     /// base's type parameters are where this type inherits it: 'class Ints:
-    /// Box<Int>' sees 'Box.get() -> T' as returning Int.
-    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none) -> Overridden? {
+    /// Box<Int>' sees 'Box.get() -> T' as returning Int. One that may take a
+    /// slot, or, not 'dispatched', one that takes none and so is replaced by
+    /// nothing.
+    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> Overridden? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -801,7 +881,7 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched else {
                     continue
                 }
 
@@ -830,7 +910,7 @@ public struct ConformanceChecker {
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen) {
+            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched) {
                 return inherited
             }
         }

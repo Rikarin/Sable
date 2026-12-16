@@ -64,6 +64,16 @@ static const SableTypeMetadata *witnessed_element(const SableMetadata *type) {
     return ((const SableArrayInstance *)(const void *)type)->element;
 }
 
+// What copies an array's element of a @noncopy type: nothing may. An array
+// written while a slice holds its buffer would copy the elements, and both
+// would then destroy each (#1046). At the write, whose place the compiled
+// code has stored.
+void sable_array_refuse_copy(void *destination, const void *source) {
+    (void)destination;
+    (void)source;
+    trap_here("an array of @noncopy values changed while a slice of it is kept");
+}
+
 static void element_copy(const SableMetadata *type, void *destination, const void *source) {
     if (type->copy_element == witnessed_element_copy) {
         const SableTypeMetadata *element = witnessed_element(type);

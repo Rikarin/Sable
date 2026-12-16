@@ -4264,3 +4264,193 @@ fn main() {
     let found = numbers(files)
     print("\(found.count) \(found[0]) \(found[39]) \(numbers([]).count)")
 }
+
+//=== a-store-into-a-kept-slice-of-noncopy-elements-is-refused
+//@ run: check
+// #1046: the slice and the array would each hold the elements after it, and
+// destroy them.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+    mutating fn bump() { n += 10 }
+}
+
+struct Page {
+    var files: File[:]
+    mutating fn put() { files[0] = File(n: 1) }
+}
+
+extension File[:] {
+    mutating fn put(_ n: Int) { self[0] = File(n: n) }
+}
+
+fn setFirst(_ files: inout File[:]) { files[0] = File(n: 9) }
+fn bump(_ file: inout File) { file.n += 10 }
+
+fn changed(_ files: File[>..]) {
+    var view = files[0..<2]
+    view[0] = File(n: 9)
+    view[0].n = 5
+    view[0].n += 5
+    view[0].bump()
+    bump(&view[0])
+    setFirst(&view)
+    setFirst(&view[0..<1])
+    view.put(7)
+    view[0..<1].put(8)
+    view.swapAt(0, 1)
+    view.sort(by: { $0.n < $1.n })
+    view.fill(File(n: 3))
+    let set: (inout File[:]) -> () = setFirst
+    set(&view)
+    let later = { view[0] = File(n: 4) }
+    later()
+    var page = Page(files: view)
+    page.files[0] = File(n: 2)
+}
+
+fn main() {
+}
+
+//=== a-lent-slice-of-noncopy-elements-changes-the-array
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1046: each file is closed once. A slice itself may be given another.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+    deinit { print("closed \(n)") }
+    mutating fn bump() { n += 10 }
+}
+
+extension File[:] {
+    mutating fn put(_ n: Int) { self[0] = File(n: n) }
+}
+
+fn two() -> File[>..] {
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    files.append(File(n: 2))
+    return files
+}
+
+fn setFirst(_ files: inout File[:]) { files[0] = File(n: 9) }
+
+fn change(_ files: inout File[:]) {
+    setFirst(&files[1..<2])
+    setFirst(&files)
+    files[0].bump()
+    files[0..<1][0].n += 1
+    files[1...].put(30)
+}
+
+fn other(files: out File[:]) { files = two()[1...] }
+
+fn main() {
+    var files = two()
+    setFirst(&files[0..<1])
+    print("\(files[0].n) \(files[1].n)")
+    change(&files)
+    print("\(files[0].n) \(files[1].n)")
+    change(&files[0...])
+    files.put(7)
+    files[1...].put(8)
+    print("\(files[0].n) \(files[1].n)")
+    var view = files[0..<2]
+    view = view[1...]
+    print(view[0].n)
+    other(&view)
+    print(view[0].n)
+    files[0] = File(n: 5)
+    print("end")
+}
+
+//=== an-array-of-noncopy-elements-is-read-while-a-slice-of-it-is-kept
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1046: reading an element copied all of them, for both to close. What
+// lets the array's elements go leaves them to the slice.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+    deinit { print("closed \(n)") }
+    mutating fn bump() { n += 10 }
+}
+
+fn look(_ file: File) { print("look \(file.n)") }
+
+fn main() {
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    files.append(File(n: 2))
+    var held: File?[>..] = []
+    held.append(File(n: 4))
+    let rest = held[0...]
+    let view = files[0..<2]
+    look(files[0])
+    look(view[1])
+    print(held[0] == none)
+    for i in 0..<(view.count - 2) {
+        files[i] = File(n: 8)
+    }
+
+    files.clear()
+    files.append(File(n: 3))
+    print("\(view[0].n) \(files[0].n) \(rest.count)")
+    print("end")
+}
+
+//=== an-array-of-noncopy-elements-changed-while-a-slice-is-kept-traps
+//@ steps
+//@ stderr: grep -o fatal error: .*|at [\w.-]+\.sb:\d+:\d+
+// #1046: the write would copy the elements, for both to close. At the write,
+// optimised or not.
+sable run held.sb -- set
+sable run -O0 held.sb -- set
+sable run held.sb -- append
+sable run held.sb -- last
+sable run held.sb -- lend
+sable run held.sb -- loop
+sable run held.sb -- none
+//--- held.sb
+module Test
+
+import Sable.IO
+
+@noncopy
+struct File {
+    var n: Int
+    deinit { print("closed \(n)") }
+}
+
+fn setFirst(_ files: inout File[:]) { files[0] = File(n: 9) }
+
+fn main() {
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    files.append(File(n: 2))
+    let view = files[0..<2]
+    match Environment.arguments().last ?? "" {
+        case "set" => {
+            files[0] = File(n: 3)
+        }
+
+        case "append" => files.append(File(n: 3))
+        case "last"   => print(files.removeLast().n)
+        case "lend"   => setFirst(&files)
+        case "loop" => {
+            for i in 0..<view.count {
+                files[i] = File(n: i)
+            }
+        }
+        default => print("none")
+    }
+
+    print(view[0].n)
+}

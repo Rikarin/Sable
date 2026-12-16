@@ -49,9 +49,11 @@ struct ClosureField {
 /// one marked '@sideways', which says what the types cannot: that the
 /// objects it holds are never the ones that hold its own (a component's own
 /// build, beside the builder that holds the component; parts a class makes
-/// itself, typed with a base class a holder of it derives from). The
-/// graph is of constructions: a generic class's fields hold what its type
-/// arguments make of them, starting from its own parameters, and a way round
+/// itself, typed with a base class a holder of it derives from); nor is one
+/// marked '@allow(reference_cycle)', which code empties as the objects are
+/// to go, so that every way round through it is broken there. The graph is
+/// of constructions: a generic class's fields hold what its type arguments
+/// make of them, starting from its own parameters, and a way round
 /// counts only when it comes back to that same construction — 'Box<T>'
 /// holding a 'Holder<T>' that holds a 'Box<T>' is a cycle; a chain that
 /// reaches 'Box<[T]>' instead is not. A construction nested deeper than
@@ -152,6 +154,7 @@ public final class CycleChecker {
             + "and are never freed; make one of these references 'weak' or 'unowned'"
             + (ownKind ? ", or mark '@sideways' the single one if it points across, not back up"
                 : ", or mark '@sideways' one that points across or down, never back to an object that holds it")
+            + ", or '@allow(\(CycleChecker.allowedName))' one that code empties before they are to go"
         ))
         diagnostics.restore(previous)
     }
@@ -265,8 +268,9 @@ public final class CycleChecker {
         for holder in holders {
             for field in CycleChecker.storedFields(holder) {
                 // A '@sideways' link points across, to an object no ancestor
-                // of this one: neither a way down nor a way back up.
-                if field.referenceKind != .Strong || field.hasAttribute("sideways") {
+                // of this one, and one code lets go of keeps nothing: neither
+                // a way down nor a way back up.
+                if !CycleChecker.keeps(field) {
                     continue
                 }
 
@@ -320,6 +324,33 @@ public final class CycleChecker {
         }
 
         return none
+    }
+
+    /// Whether a field may keep an object alive round a cycle: a strong one
+    /// that is not marked '@sideways', as what it holds never leads back, nor
+    /// '@allow(reference_cycle)', as code lets go of it (#976).
+    static fn keeps(_ field: FieldSymbol) -> Bool {
+        return field.referenceKind == .Strong && !field.hasAttribute("sideways") && !CycleChecker.isLetGoOf(field)
+    }
+
+    /// What '@allow' calls this warning, on the field whose reference code
+    /// empties before the objects are to go.
+    static let allowedName: String = "reference_cycle"
+
+    static fn isLetGoOf(_ field: FieldSymbol) -> Bool {
+        for attribute in field.attributes where attribute.name == "allow" {
+            guard let list = attribute.argumentList else {
+                continue
+            }
+
+            for written in list.split(",") {
+                if written.trimmed(where: { c in !(c == '_' || c.isLetter) }) == CycleChecker.allowedName {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     static fn isClass(_ type: TypeSymbol) -> Bool {
@@ -604,7 +635,7 @@ public final class CycleChecker {
     /// The classes a class's stored fields, its superclasses' included, hold
     /// strongly, each with the field: each construction a field holds and
     /// those of the subclasses of it declared, but not the class's own kind,
-    /// nor one nested too deeply, nor what a '@sideways' field holds.
+    /// nor one nested too deeply, nor what a marked field holds ('keeps').
     fn edges(_ type: NamedTypeSymbol) -> StrongEdge[>..] {
         if let known = edgesKnown.index(type) {
             return edgesOf[known]
@@ -617,8 +648,7 @@ public final class CycleChecker {
             current = CycleChecker.superclassOf(named)
             let substitution = TypeSubstitution.forType(named)
             for field in CycleChecker.storedFields(named.originalDefinition) {
-                // A '@sideways' field holds objects that never hold this one.
-                if field.referenceKind != .Strong || field.hasAttribute("sideways") {
+                if !CycleChecker.keeps(field) {
                     continue
                 }
 
@@ -805,7 +835,7 @@ public final class CycleChecker {
                 }
 
                 var visiting = Set<Symbol>()
-                if CycleChecker.isClass(owner) && !field.isStatic && !field.isComputed && field.referenceKind == .Strong
+                if CycleChecker.isClass(owner) && !field.isStatic && !field.isComputed && field.referenceKind == .Strong && !CycleChecker.isLetGoOf(field)
                     && CycleChecker.holdsClosure(field.type, &visiting) {
                     return ClosureField(owner: owner, field: field)
                 }

@@ -146,3 +146,113 @@ fn recursiveTypesGoWithTheirProgram() {
     twice()
     expect(noLeaks: twice)
 }
+
+/// Two compiles of a program, on a thread of their own, keep nothing: once
+/// first, for what the compiler keeps of the library.
+fn expectGone(_ source: String, optLevel: String = "0") {
+    let host = NativeTarget.host
+    let other = Compilation([], ParseOptions(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"])))
+    _ = SilGen.evaluateConstants(other)
+    let twice = {
+        Thread.spawn {
+            for _ in 0..<2 {
+                let (compiled, _, errors) = Pipeline.compileCollected(
+                    [SourceFile("twice.sb", ParsedFile.parse("module Twice\n\(source)", .init(targetOs: host.os, targetArch: host.arch, symbols: Set<String>(["DEBUG"]))))],
+                    optLevel: optLevel
+                )
+                expect(errors.isEmpty && compiled != none, errors.joined(separator: "\n"))
+            }
+        }.join()
+
+        _ = SilGen.evaluateConstants(other)
+    }
+
+    // Once first, for what the compiler keeps of the library.
+    twice()
+    expect(noLeaks: twice)
+}
+
+/// Functions inlined into one another name one another by where their
+/// instructions were written, and go with their module (#976).
+@test
+fn functionsInlinedIntoOneAnotherGoWithTheirProgram() {
+    expectGone(
+        """
+        @inline(always)
+        fn first(_ n: Int) -> Int => n == 0 ? 1 : second(n - 1)
+
+        @inline(always)
+        fn second(_ n: Int) -> Int => n == 0 ? 2 : third(n - 1)
+
+        @inline(always)
+        fn third(_ n: Int) -> Int => n == 0 ? 3 : first(n - 1)
+
+        @main
+        fn main() {
+            print("\\(first(10)) \\(second(7)) \\(third(9))")
+        }
+        """,
+        optLevel: "2"
+    )
+}
+
+/// What the symbols of a program hold of one another is let go of as its
+/// compilation goes (CompilationRelease): each reference marked
+/// '@allow(reference_cycle)' in them (#976).
+@test
+fn symbolsGoWithTheirProgram() {
+    expectGone("""
+        protocol Shape {
+            associatedtype Part
+            var parts: Part[>..] { get }
+            fn area() -> Int
+        }
+
+        protocol Sized { var size: Int { get } }
+
+        extension<T: Sized> T[]: Sized { var size: Int => self.map({ $0.size }).reduce(0, { $0 + $1 }) }
+        extension Int: Sized { var size: Int => self }
+        extension Optional<T>: Sized where T: Sized { var size: Int => self?.size ?? 0 }
+
+        struct Pair<A, B = A>: Shape where A: Sized {
+            let a: A
+            let b: B
+            var parts: A[>..] => [a]
+            fn area() -> Int => a.size
+        }
+
+        extension Pair where A == B { fn same() -> Bool => true }
+
+        @derive(Debug, Equatable)
+        struct Grid<T> { var cells: T[>..] = [] }
+
+        class Holder {
+            var count: Int = 0 { didSet { changes += 1 } }
+            var changes: Int = 0
+            var name: String = "n" {
+                get { return field }
+                set { field = newValue }
+            }
+        }
+
+        fn hidden<T: Sized>(_ value: T) -> some Sized => [value]
+        fn shown(_ value: some Sized) -> Int {
+            struct Local { let n: Int }
+            return Local(n: value.size).n
+        }
+        fn total<S: Shape>(_ s: S) -> Int where S.Part: Sized => s.parts.map({ $0.size }).reduce(0, { $0 + $1 })
+
+        @main
+        fn main() {
+            let holder = Holder()
+            holder.count = 2
+            holder.name = "m"
+            let pair: Pair<Int, Int> = Pair(a: 1, b: 2)
+            let grid = Grid<Int>()
+            let step = 3
+            fn stepped(_ n: Int, by: Int = step) -> Int => n <= 0 ? 0 : stepped(n - by) + 1
+            print("\\(stepped(9))")
+            print("\\(holder.changes) \\(pair.same()) \\(total(pair)) \\(hidden(3).size) \\(shown(4)) \\(grid == grid) \\([1, 2].size)")
+        }
+        """)
+}

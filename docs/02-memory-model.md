@@ -143,7 +143,9 @@ ARC leaks cycles. Sable does three things about it:
    (dynamic shape matters) but catches the parent/child mistake every time. A
    reference that points across or down rather than back up (a YAML alias's
    node, a component's own build beside the builder holding the component) is
-   marked `@sideways`, and is no step of a way round.
+   marked `@sideways`, and is no step of a way round. Where the objects do
+   form a cycle and code breaks it, the reference that code empties is marked
+   `@allow(reference_cycle)`, and only the ways round through it are allowed.
 3. **`sable check --leaks`** — a debug-build heap walker that reports
    unreachable-but-retained subgraphs at exit. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)

@@ -35,10 +35,11 @@ public final class SilBlock: Hashable {
     public var arguments: SilArgument[>..] = []
 
     // Its instructions, whose branches hold their targets, this block and
-    // others: a cycle S3460 reports, on purpose; SilFunction's deinit
-    // empties each block, and whatever drops a block from its function
-    // empties it then (letGo), or a loop of dropped blocks outlives the
-    // function, and the process (#939).
+    // others, round every loop. SilFunction's deinit empties each block,
+    // and whatever drops a block from its function empties it then (letGo),
+    // or a loop of dropped blocks outlives the function, and the process
+    // (#939).
+    @allow(reference_cycle)
     public var instructions: SilInstruction[>..] = []
 
     /// For branch coverage, the outcome of a decision that entering this
@@ -184,6 +185,43 @@ public enum SilInline {
     Never
 }
 
+/// What a function is known by outside its body: what a debugger and a
+/// message say of it. Code inlined out of a function names this and not the
+/// function (SilInlined): three functions that call one another in a ring
+/// are each inlined into the next, and would otherwise keep one another,
+/// and any function inlined away would stay, with its body, for its name.
+public final class SilFunctionHeader {
+    public internal(set) var name: String
+
+    /// For an instance of a generic function, its name as Sable writes it —
+    /// 'Demo.describe<Int>', 'M.Stack<Int>.push' — where 'name' is
+    /// 'Demo.describe$of$Int': for a debugger to show. None for any other
+    /// function.
+    public var displayName: String? = none
+
+    public internal(set) var type: FunctionType
+
+    /// The source file and line it was declared at, for debug information.
+    public var sourceFile: String? = none
+
+    public var line: Int = 0
+
+    /// For a thunk that only forwards to another function — an
+    /// existential's witness — that function's name: a debugger steps
+    /// through the thunk into it, rather than over the call.
+    public var trampolineTarget: String? = none
+
+    /// The blocks within the function's body that a debugger tells apart,
+    /// so that a name shadowed in one shows only there; scope 'n' of a
+    /// SilLocation is the 'n'-th.
+    public var scopes: SilScope[>..] = []
+
+    init(_ name: String, _ type: FunctionType) {
+        self.name = name
+        self.type = type
+    }
+}
+
 /// A SIL function: a signature and blocks, the first of which is the entry.
 ///
 /// Equal only to itself, and hashed by a number of its own, as a block is:
@@ -195,13 +233,18 @@ public final class SilFunction: Hashable {
     /// The order it was made in, which keys it in a table.
     public let serial: Int
 
-    public internal(set) var name: String
+    /// What it is known by outside its body.
+    public let header: SilFunctionHeader
 
-    /// For an instance of a generic function, its name as Sable writes it —
-    /// 'Demo.describe<Int>', 'M.Stack<Int>.push' — where 'name' is
-    /// 'Demo.describe$of$Int': for a debugger to show. None for any other
-    /// function.
-    public var displayName: String? = none
+    public internal(set) var name: String {
+        get { return header.name }
+        set { header.name = newValue }
+    }
+
+    public var displayName: String? {
+        get { return header.displayName }
+        set { header.displayName = newValue }
+    }
 
     /// The name a message shows the function by, as the program writes it:
     /// without the parameter types and labels that tell overloads apart,
@@ -281,7 +324,11 @@ public final class SilFunction: Hashable {
     /// not. Printed as 'vectorised'.
     public var vectorised: Bool = false
 
-    public internal(set) var type: FunctionType
+    public internal(set) var type: FunctionType {
+        get { return header.type }
+        set { header.type = newValue }
+    }
+
     public var blocks: SilBlock[>..] = []
 
     /// The decisions of its source that lowering marked, for branch
@@ -289,20 +336,25 @@ public final class SilFunction: Hashable {
     /// reached.
     public var decisions: SilDecision[>..] = []
 
-    /// The source file and line it was declared at, for debug information.
-    public var sourceFile: String? = none
+    public var sourceFile: String? {
+        get { return header.sourceFile }
+        set { header.sourceFile = newValue }
+    }
 
-    public var line: Int = 0
+    public var line: Int {
+        get { return header.line }
+        set { header.line = newValue }
+    }
 
     /// Whether the compiler made it rather than its file's author: a member
     /// '@derive' made, whose code is at the attribute. Its lines are not the
     /// file's to count for coverage.
     public var derived: Bool = false
 
-    /// For a thunk that only forwards to another function — an
-    /// existential's witness — that function's name: a debugger steps
-    /// through the thunk into it, rather than over the call.
-    public var trampolineTarget: String? = none
+    public var trampolineTarget: String? {
+        get { return header.trampolineTarget }
+        set { header.trampolineTarget = newValue }
+    }
 
     /// The name of each parameter, 'self' included, for a debugger.
     public var parameterNames: String[>..] = []
@@ -320,15 +372,12 @@ public final class SilFunction: Hashable {
     /// copied by.
     public var hiddenFrame: ClassType? = none
 
-    /// The blocks within the function's body that a debugger tells apart,
-    /// so that a name shadowed in one shows only there; scope 'n' of a
-    /// SilLocation is the 'n'-th.
-    public var scopes: SilScope[>..] = []
+    /// The header's: added to there, in place.
+    public var scopes: SilScope[>..] => header.scopes
 
     public init(_ name: String, _ type: FunctionType) {
         serial = SilFunction.made.add(1, ordering: .Relaxed) + 1
-        self.name = name
-        self.type = type
+        header = SilFunctionHeader(name, type)
     }
 
     // Its blocks branch to one another, around every loop: it owns them,

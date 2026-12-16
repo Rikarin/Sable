@@ -233,7 +233,8 @@ extension SilGen {
 
     /// The member of an array that implements a protocol's method: one an
     /// array extension declares (those of the array's own kind first, then
-    /// the slice's), or else the protocol's default.
+    /// the slice's), or else a protocol's default: one that refines the
+    /// requirement's and the array conforms to, before the requirement's own.
     public fn arrayImplementation(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
         if SilGen.isExtensionOnly(requirement) {
             return requirement
@@ -260,16 +261,54 @@ extension SilGen {
                 }
             }
 
-            return SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
+            let wanted = protocolType.originalDefinition
+            let supertypes = compilation.arraySupertypes(array, conformingTo: wanted)
+            let sees = { (f: Symbol) in self.compilation.arraySees(array, f, wanted) }
+            return SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: true, sees) ?? SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] })
+                ?? SilGen.refinedDefault(of: array, supertypes, wanted, requirement, relatedOnly: false, sees)
         }
 
         return none
     }
 
+    /// The instance of a generic protocol by which a type has a default of
+    /// the protocol's: the 'P<N>' of a 'struct A: P<N>' (#1013). Of several,
+    /// the first that the default's extension is for.
+    fn instanceGiving(_ member: FunctionSymbol, _ type: TypeSymbol) -> NamedTypeSymbol? {
+        guard let owner = SilGen.ownerOf(member)?.originalDefinition else {
+            return none
+        }
+
+        var supertypes: TypeSymbol[>..] = []
+        if let array = type as? ArrayTypeSymbol {
+            supertypes = compilation.arraySupertypes(array, conformingTo: owner)
+        } else if let optional = type as? OptionalTypeSymbol {
+            supertypes = Conversions.supertypes(core.optional.construct([optional.underlyingType]))
+        } else {
+            supertypes = Conversions.supertypes(type)
+        }
+
+        var first: NamedTypeSymbol? = none
+        for supertype in supertypes {
+            guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === owner, instance.typeArguments.count == owner.typeParameters.count else {
+                continue
+            }
+
+            guard let ext = SilGen.extensionOf(member), ext.unmet(by: type, through: instance, none) != none else {
+                return instance
+            }
+
+            first = first ?? instance
+        }
+
+        return first
+    }
+
     /// The subscript an array extension gives arrays of this kind that meets
     /// a protocol's subscript requirement: one of its labels, taking and
-    /// giving what it does ('subscript(key: String) -> Int'). None where
-    /// only the array's own indexing of its elements meets it.
+    /// giving what it does ('subscript(key: String) -> Int'). Or the default
+    /// a protocol gives, where the array's own indexing of its elements does
+    /// not meet it; none where that does.
     public fn arraySubscript(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> FunctionSymbol? {
         for member in compilation.arrayMembersMeeting(array, requirement.name, SilGen.owner(requirement)) {
             if let f = member as? FunctionSymbol, f.functionKind == .Subscript, !f.isStatic, SilGen.sameLabels(f, requirement), SilGen.parametersFit(f, requirement),
@@ -278,7 +317,23 @@ extension SilGen {
             }
         }
 
-        return none
+        guard let fallback = arrayImplementation(array, requirement), fallback.functionKind == .Subscript, fallback.containingSymbol is ExtensionSymbol,
+            SilGen.parameterFits(fallback.returnType, requirement.returnType), !compilation.arrayIndexingMeets(array, requirement) else {
+            return none
+        }
+
+        return fallback
+    }
+
+    /// The default a protocol's extension gives arrays of this kind for a
+    /// property requirement, instance or static, as 'defaultProperty' has a
+    /// named type's.
+    public fn arrayDefaultProperty(_ array: ArrayTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
+        guard let proto = ConformanceSight.protocolOf(requirement)?.originalDefinition else {
+            return none
+        }
+
+        return SilGen.defaultProperty(of: array, compilation.arraySupertypes(array, conformingTo: proto), proto, requirement, { f in self.compilation.arraySees(array, f, proto) })
     }
 
     /// The instance property an array extension gives arrays of this kind
@@ -461,53 +516,36 @@ extension SilGen {
     /// of a protocol refining it that the type conforms to, or failing that
     /// of any protocol it conforms to, as the conformance checker finds it.
     static fn defaultProperty(_ concrete: NamedTypeSymbol, _ requirement: FieldSymbol) -> FieldSymbol? {
-        var unrelated: FieldSymbol? = none
         guard let requiredProtocol = requirement.containingSymbol as? NamedTypeSymbol else {
             return none
         }
 
         var sight = ConformanceSight(concrete, requiredProtocol)
+        return SilGen.defaultProperty(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, { sight.counts($0) })
+    }
 
+    /// The same for a type that has these supertypes, of the defaults that
+    /// count.
+    static fn defaultProperty(
+        of conformer: TypeSymbol, _ supertypes: TypeSymbol[>..], _ requiredProtocol: NamedTypeSymbol, _ requirement: FieldSymbol, _ counts: (Symbol) -> Bool
+    ) -> FieldSymbol? {
         // The most refined protocol's: one refining the requirement's before
         // the requirement's own, whatever order the conformances were
         // declared in ('Dictionary: Sequence' and, in an extension,
         // 'Collection', whose 'underestimatedCount' is its count).
+        var unrelated: FieldSymbol? = none
         var best: (protocolType: NamedTypeSymbol, found: FieldSymbol)? = none
-        var seen = Set<NamedTypeSymbol>()
-        var pending: NamedTypeSymbol[>..] = []
-        var head = 0
-        var type: NamedTypeSymbol? = concrete.originalDefinition
-        while let at = type {
-            for conformed in at.baseTypes {
-                if let named = conformed as? NamedTypeSymbol {
-                    pending.append(named.originalDefinition)
-                }
-            }
-
-            type = SilGen.superclassOf(at)?.originalDefinition
-        }
-
-        while head < pending.count {
-            let protocolType = pending[head]
-            head += 1
-            if protocolType.typeKind != .Protocol || !seen.insert(protocolType) {
+        for supertype in supertypes {
+            guard let protocolType = supertype as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let found = SilGen.defaultPropertyIn(protocolType, requirement, counts) else {
                 continue
             }
 
-            if let found = SilGen.defaultPropertyIn(protocolType, requirement, &sight) {
-                if Conversions.satisfies(protocolType, requiredProtocol.originalDefinition, of: concrete) {
-                    if best.map({ Conversions.satisfies(protocolType, $0.protocolType, of: concrete) }) ?? true {
-                        best = (protocolType: protocolType, found: found)
-                    }
-                } else if unrelated == none {
-                    unrelated = found
+            if Conversions.satisfies(protocolType, requiredProtocol, of: conformer) {
+                if best.map({ Conversions.satisfies(protocolType, $0.protocolType, of: conformer) }) ?? true {
+                    best = (protocolType: protocolType, found: found)
                 }
-            }
-
-            for inherited in protocolType.baseTypes {
-                if let named = inherited as? NamedTypeSymbol {
-                    pending.append(named.originalDefinition)
-                }
+            } else if unrelated == none {
+                unrelated = found
             }
         }
 
@@ -515,14 +553,14 @@ extension SilGen {
             return chosen.found
         }
 
-        return SilGen.defaultPropertyIn(requiredProtocol, requirement, &sight) ?? unrelated
+        return SilGen.defaultPropertyIn(requiredProtocol, requirement, counts) ?? unrelated
     }
 
     /// The property an extension of the protocol gives for the requirement:
     /// the C#'s local 'In' of 'defaultProperty'.
-    static fn defaultPropertyIn(_ protocolType: NamedTypeSymbol, _ requirement: FieldSymbol, _ sight: inout ConformanceSight) -> FieldSymbol? {
+    static fn defaultPropertyIn(_ protocolType: NamedTypeSymbol, _ requirement: FieldSymbol, _ counts: (Symbol) -> Bool) -> FieldSymbol? {
         for member in protocolType.originalDefinition.members {
-            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic, f.isComputed, sight.counts(f) {
+            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic == requirement.isStatic, f.isComputed, counts(f) {
                 return f
             }
         }
@@ -537,53 +575,38 @@ extension SilGen {
     /// conformance checker finds it: 'extension Int: Summable {}' has its
     /// '+' from AdditiveArithmetic's extension, the built-in one.
     static fn refinedDefault(_ concrete: NamedTypeSymbol, _ requiredProtocol: NamedTypeSymbol, _ requirement: FunctionSymbol, relatedOnly: Bool = false) -> FunctionSymbol? {
-        var unrelated: FunctionSymbol? = none
         var sight = ConformanceSight(concrete, requiredProtocol)
-        var seen = Set<NamedTypeSymbol>()
-        var pending: NamedTypeSymbol[>..] = []
-        var head = 0
-        var type: NamedTypeSymbol? = concrete.originalDefinition
-        while let at = type {
-            for conformed in at.baseTypes {
-                if let named = conformed as? NamedTypeSymbol {
-                    pending.append(named.originalDefinition)
-                }
-            }
+        return SilGen.refinedDefault(of: concrete, Conversions.supertypes(concrete), requiredProtocol, requirement, relatedOnly: relatedOnly, { sight.counts($0) })
+    }
 
-            type = SilGen.superclassOf(at)?.originalDefinition
-        }
-
-        while head < pending.count {
-            let protocolType = pending[head]
-            head += 1
-            if protocolType.typeKind != .Protocol || !seen.insert(protocolType) {
+    /// The same for a type that has these supertypes, of the defaults that
+    /// count. Each is asked with its arguments: 'extension P: Q where T: R'
+    /// makes a 'P<N>' a Q, where its N is an R.
+    static fn refinedDefault(
+        of conformer: TypeSymbol, _ supertypes: TypeSymbol[>..], _ requiredProtocol: NamedTypeSymbol, _ requirement: FunctionSymbol, relatedOnly: Bool, _ counts: (Symbol) -> Bool
+    ) -> FunctionSymbol? {
+        var unrelated: FunctionSymbol? = none
+        for supertype in supertypes {
+            guard let protocolType = supertype as? NamedTypeSymbol, protocolType.typeKind == .Protocol, protocolType.originalDefinition !== requiredProtocol else {
                 continue
             }
 
-            if protocolType !== requiredProtocol {
-                var defaults: FunctionSymbol[>..] = []
-                for member in protocolType.members {
-                    if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name,
-                        f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, f.parameters.count == requirement.parameters.count,
-                        SilGen.sameLabels(f, requirement), sight.counts(f) {
-                        defaults.append(f)
-                    }
-                }
-
-                if let found = SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] }) {
-                    if Conversions.satisfies(protocolType, requiredProtocol, of: concrete) {
-                        return found
-                    }
-
-                    if unrelated == none {
-                        unrelated = found
-                    }
+            var defaults: FunctionSymbol[>..] = []
+            for member in protocolType.originalDefinition.members {
+                if let f = member as? FunctionSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name,
+                    f.isStatic == requirement.isStatic || requirement.functionKind == .Operator, f.parameters.count == requirement.parameters.count,
+                    SilGen.sameLabels(f, requirement), counts(f) {
+                    defaults.append(f)
                 }
             }
 
-            for inherited in protocolType.baseTypes {
-                if let named = inherited as? NamedTypeSymbol {
-                    pending.append(named.originalDefinition)
+            if let found = SilGen.firstBest(defaults, { f in [!SilGen.parametersFit(f, requirement)] }) {
+                if Conversions.satisfies(protocolType, requiredProtocol, of: conformer) {
+                    return found
+                }
+
+                if unrelated == none {
+                    unrelated = found
                 }
             }
         }

@@ -450,7 +450,7 @@ extension SilGen {
         }
 
         noteOpening()
-        var carried: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+        var carried: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] = []
         for each in arrayProtocols() {
             if asked.contains(each.protocolType) {
                 carried.append(each)
@@ -670,13 +670,22 @@ extension SilGen {
         var concrete: TypeSymbol = core.optional
         var requiredTables: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
         if let array = type as? ArrayTypeSymbol {
-            // The first that declares it of one type parameter's elements:
-            // 'extension<Element> Element[:]: Collection'.
+            // The first that declares it of one type parameter's elements,
+            // whatever they are: 'extension<Element> Element[:]: Collection';
+            // or of those that meet the condition of a protocol's extension.
             var found: NamedTypeSymbol? = none
             for carrier in protocolType.arrayConformers {
-                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, extended.elementType is TypeParameterSymbol, carrier.typeParameters.count == 1 {
+                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, extended.elementType is TypeParameterSymbol, carrier.typeParameters.count == 1,
+                    Conversions.gives(carrier.baseTypes, protocolType, of: extended, .empty, none) {
                     found = carrier
                     break
+                }
+            }
+
+            if found == none, let each = arrayProtocols().first(where: { $0.protocolType === protocolType && Compilation.matchArray($0.carrier, array) != none }) {
+                found = each.carrier
+                for wanted in each.requirements {
+                    requiredTables.append((parameter: each.carrier.typeParameters[0], protocolType: wanted))
                 }
             }
 
@@ -811,7 +820,19 @@ extension SilGen {
         }
 
         var made = false
+        let (ofArrays, ofOptionals) = structuralUnserved()
         for entry in loweredTypesInOrder() {
+            let structural = entry.type is ArrayTypeSymbol ? ofArrays : entry.type is OptionalTypeSymbol ? ofOptionals : []
+            if !structural.isEmpty, let value = entry.silType, !SilType.mentionsOpaque(value) {
+                for protocolType in structural {
+                    if let at = protocolType.declarations.first, Conversions.satisfies(entry.type, protocolType),
+                        templated.insert(SilGen.templateKey("instance \(value.description)", SilGen.qualifiedName(protocolType))) {
+                        made = true
+                        _ = witnessTable(entry.type, value, protocolType, at)
+                    }
+                }
+            }
+
             guard let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind != .Protocol, let nominal = entry.silType as? NominalType,
                 !SilType.mentionsOpaque(nominal), !instance.originalDefinition.declarations.isEmpty else {
                 continue
@@ -839,6 +860,32 @@ extension SilGen {
         }
 
         return made
+    }
+
+    /// The protocols arrays, and optionals, conform to that the one template
+    /// of every array or optional may not serve: 'extension Int[]: P', and
+    /// what a protocol's extension gives where its condition is met
+    /// ('extension P: Q where T: R', #1012). The library has none.
+    fn structuralUnserved() -> (arrays: NamedTypeSymbol[>..], optionals: NamedTypeSymbol[>..]) {
+        if let known = unservedStructural {
+            return known
+        }
+
+        let served = arrayProtocols().filter({ $0.requirements.isEmpty })
+        var arrays: NamedTypeSymbol[>..] = []
+        for carrier in compilation.arrayCarriers {
+            for proto in Compilation.leadsTo(carrier.baseTypes) {
+                if SilGen.isRecorded(proto) && !arrays.contains(where: { $0 === proto }) && !served.contains(where: { $0.carrier === carrier && $0.protocolType === proto }) {
+                    arrays.append(proto)
+                }
+            }
+        }
+
+        var optionals = SilGen.protocolsUnderConditions(core.optional)
+        optionals.append(contentsOf: SilGen.protocolsUnrecorded(core.optional))
+        let found = (arrays: arrays, optionals: optionals.filter({ SilGen.isRecorded($0) }))
+        unservedStructural = found
+        return found
     }
 
     /// Whether a generic type's conformances can have template tables: it
@@ -913,6 +960,13 @@ extension SilGen {
                 if found[name] == none {
                     found[name] = protocolType.originalDefinition
                     pendingTypes.append(contentsOf: protocolType.baseTypes)
+
+                    // What conforms it to another may ask of its arguments.
+                    for extended in protocolType.originalDefinition.extensions where extended.isConstrained && !extended.conformances.isEmpty {
+                        for requirement in extended.conformanceRequirements {
+                            pendingTypes.append(requirement.constraint)
+                        }
+                    }
                 }
             }
         }

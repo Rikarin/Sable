@@ -209,28 +209,9 @@ extension Compilation {
 
         carrier.baseTypes = protocols
 
-        var registered = Set<NamedTypeSymbol>()
-        var pending: NamedTypeSymbol[>..] = []
-        for proto in protocols {
-            if let named = proto as? NamedTypeSymbol {
-                pending.append(named)
-            }
-        }
-
-        // The C# pushes them on a stack, so the last is taken first.
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            let proto = next.originalDefinition
-            if registered.contains(proto) {
-                continue
-            }
-
-            registered.insert(proto)
-            proto.arrayConformers.append(carrier)
-            for refined in proto.baseTypes {
-                if let parent = refined as? NamedTypeSymbol, parent.typeKind == .Protocol {
-                    pending.append(parent)
-                }
+        for proto in Compilation.leadsTo(protocols) {
+            if !proto.arrayConformers.contains(where: { $0 === carrier }) {
+                proto.arrayConformers.append(carrier)
             }
         }
 
@@ -239,6 +220,90 @@ extension Compilation {
         // once every signature is bound, as a named type's is.
         findArrayMembers(carrier)
         typeBinder.deferConformanceCheck(carrier)
+    }
+
+    /// The protocols these are, or lead to: those they refine, or an
+    /// extension conforms them to, whatever its conditions, through every
+    /// level.
+    public static fn leadsTo(_ given: TypeSymbol[>..]) -> NamedTypeSymbol[>..] {
+        var found: NamedTypeSymbol[>..] = []
+        var seen = Set<NamedTypeSymbol>()
+        var pending = given
+
+        // Taken from the end, as the C# pushed them on a stack.
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            for part in CompositionTypeSymbol.partsOf(next) {
+                guard let proto = (part as? NamedTypeSymbol)?.originalDefinition, proto.typeKind == .Protocol, seen.insert(proto) else {
+                    continue
+                }
+
+                found.append(proto)
+                pending.append(contentsOf: proto.baseTypes)
+            }
+        }
+
+        return found
+    }
+
+    /// What conforms every array of a kind, or every optional, to a protocol
+    /// an extension now conforms to another ('extension P: Q') conforms them
+    /// to that other too, and to what it leads to: whichever of the two
+    /// declarations is bound first (#1012).
+    static fn passOnConformers(of proto: NamedTypeSymbol, to conformance: TypeSymbol) {
+        if proto.arrayConformers.isEmpty && proto.optionalConformances.isEmpty {
+            return
+        }
+
+        for other in Compilation.leadsTo([conformance]) {
+            for carrier in proto.arrayConformers {
+                if !other.arrayConformers.contains(where: { $0 === carrier }) {
+                    other.arrayConformers.append(carrier)
+                }
+            }
+
+            for ext in proto.optionalConformances {
+                if !other.optionalConformances.contains(where: { $0 === ext }) {
+                    other.optionalConformances.append(ext)
+                }
+            }
+        }
+    }
+
+    /// What such arrays conform to, through every level, by the extensions
+    /// that conform them to a protocol or to one leading to it, read for
+    /// this array.
+    public fn arraySupertypes(_ array: ArrayTypeSymbol, conformingTo proto: NamedTypeSymbol) -> TypeSymbol[>..] {
+        var found: TypeSymbol[>..] = []
+        for carrier in proto.originalDefinition.arrayConformers {
+            guard let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution, none) == none else {
+                continue
+            }
+
+            for written in carrier.baseTypes {
+                let conformance = substitution.apply(written)
+                found.append(conformance)
+                found.append(contentsOf: Conversions.supertypes(conformance))
+            }
+        }
+
+        return found
+    }
+
+    /// Whether an array's own indexing, by an Int giving an element, meets a
+    /// protocol's subscript requirement.
+    public fn arrayIndexingMeets(_ array: ArrayTypeSymbol, _ requirement: FunctionSymbol) -> Bool {
+        guard let proto = (requirement.containingSymbol as? NamedTypeSymbol)?.originalDefinition, requirement.parameters.count == 1, !requirement.isStatic else {
+            return false
+        }
+
+        fn read(_ written: TypeSymbol) -> TypeSymbol => AssociatedTypes.throughBase(proto, array, written).apply(written)
+
+        guard let position = read(requirement.parameters[0].type) as? NamedTypeSymbol, position.typeKind == .Builtin, position.name == "Int" else {
+            return false
+        }
+
+        return read(requirement.returnType).equals(array.elementType)
     }
 
     /// What may meet a conformance's requirements: of the members the file
@@ -377,7 +442,7 @@ extension Compilation {
     static fn arrayConformance(_ array: ArrayTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> (carrier: NamedTypeSymbol, substitution: TypeSubstitution)? {
         for carrier in proto.originalDefinition.arrayConformers {
             if let substitution = Compilation.matchArray(carrier, array), Compilation.unmet(carrier, substitution, context) == none,
-                Conversions.gives(carrier.baseTypes, proto, of: array, context) {
+                Conversions.gives(carrier.baseTypes, proto, of: array, substitution, context) {
                 return (carrier: carrier, substitution: substitution)
             }
         }

@@ -1610,7 +1610,9 @@ extension SilGen {
             }
         }
 
-        var seen = Set<String>()
+        // Each instance of a generic protocol is asked: 'extension P: Q where
+        // T: R' may hold for the second only (#1013).
+        var seen: Dictionary<String, NamedTypeSymbol[>..]> = [:]
         var found: String[>..] = []
         while let next = pending.dequeue() {
             guard let protocolType = next as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
@@ -1618,11 +1620,15 @@ extension SilGen {
             }
 
             let name = SilGen.qualifiedName(protocolType)
-            if !seen.insert(name) {
+            var instances = seen[name] ?? []
+            if instances.isEmpty {
+                found.append(name)
+            } else if instances.contains(where: { $0.equals(protocolType) }) {
                 continue
             }
 
-            found.append(name)
+            instances.append(protocolType)
+            seen[name] = instances
             let arguments = TypeSubstitution.forType(protocolType)
             for refined in protocolType.originalDefinition.baseTypes {
                 // What an extension of the protocol gives where the type
@@ -1644,10 +1650,20 @@ extension SilGen {
     /// own that no record can say ('where T.Item == Int', #1011); and what a
     /// generic base class conforms to, as the type's own, for only the type
     /// is named, so the tables are its, and no instance's of the base class
-    /// are made for it (#978).
+    /// are made for it (#978); and by a record that asks of an array or an
+    /// optional what no record of those says ('extension Int[]: P').
     fn addHeldConformances(_ named: NamedTypeSymbol, _ nominal: NominalType) {
         var candidates = SilGen.protocolsUnderConditions(named.originalDefinition)
         candidates.append(contentsOf: SilGen.protocolsUnrecorded(named.originalDefinition))
+        if named.typeArguments.contains(where: { $0 is ArrayTypeSymbol || $0 is OptionalTypeSymbol }) && !nominal.conditionalConformances.isEmpty {
+            let symbols = SilGen.protocolSymbols(named.originalDefinition)
+            for conditional in nominal.conditionalConformances {
+                if !nominal.conformances.contains(conditional.protocolName), let protocolType = symbols[conditional.protocolName] {
+                    candidates.append(protocolType)
+                }
+            }
+        }
+
         if named.typeKind == .Class {
             for supertype in Conversions.supertypes(named) {
                 if let base = supertype as? NamedTypeSymbol, base.typeKind == .Class, base.isConstructed, base !== named {
@@ -1658,7 +1674,7 @@ extension SilGen {
 
         for protocolType in candidates {
             let name = SilGen.qualifiedName(protocolType)
-            if !nominal.conformances.contains(name) && Conversions.gives([named], protocolType, of: named, none) {
+            if !nominal.conformances.contains(name) && Conversions.gives([named], protocolType, of: named, .empty, none) {
                 nominal.conformances.append(name)
             }
         }
@@ -1868,8 +1884,10 @@ extension SilGen {
 
     /// Adds the conformances a protocol's extension gives a generic type
     /// where it meets 'Self: R', and meets that where its arguments are what
-    /// its conformance to R asks. One with another condition is left out, as
-    /// above: it is found of an instance whose arguments are known.
+    /// its conformance to R asks, or 'T: R', where the T of a generic
+    /// protocol is one of its arguments ('extension G: P<X>', #1013). One
+    /// with another condition is left out, as above: it is found of an
+    /// instance whose arguments are known.
     static fn addUnderConditions(_ type: NamedTypeSymbol, _ found: inout (protocolName: String, requirements: ArgumentRequirement<TypeSymbol>[>..])[>..]) {
         let under = SilGen.protocolsUnderConditions(type)
         if under.isEmpty {
@@ -1925,13 +1943,18 @@ extension SilGen {
                         expressible = ext.sameTypeRequirements.isEmpty
                         for requirement in ext.conformanceRequirements {
                             for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
-                                guard let wanted = part as? NamedTypeSymbol, let selfType = protocolType.selfTypeParameter, requirement.subject.equals(selfType),
-                                    let more = asks[SilGen.qualifiedName(wanted)] else {
+                                guard let wanted = part as? NamedTypeSymbol else {
                                     expressible = false
                                     continue
                                 }
 
-                                requirements.append(contentsOf: more)
+                                if let selfType = protocolType.selfTypeParameter, requirement.subject.equals(selfType), let more = asks[SilGen.qualifiedName(wanted)] {
+                                    requirements.append(contentsOf: more)
+                                } else if let more = SilGen.asksOfArgument(type, protocolType, requirement.subject, wanted) {
+                                    requirements.append(contentsOf: more)
+                                } else {
+                                    expressible = false
+                                }
                             }
                         }
                     }
@@ -1950,6 +1973,29 @@ extension SilGen {
                 found.append((protocolName: name, requirements: requirements))
             }
         }
+    }
+
+    /// What 'T: R', of a generic protocol's own T, asks of the arguments of
+    /// a generic type that conforms to the protocol: that the one the T is
+    /// conforms to R, or nothing, where it is a type that does. None where no
+    /// record can say it, as where the type conforms by two instances.
+    static fn asksOfArgument(_ type: NamedTypeSymbol, _ proto: NamedTypeSymbol, _ subject: TypeSymbol, _ wanted: NamedTypeSymbol) -> ArgumentRequirement<TypeSymbol>[>..]? {
+        let definition = proto.originalDefinition
+        guard let index = definition.typeParameters.firstIndex(where: { $0 === subject }), SilGen.isRecorded(wanted) else {
+            return none
+        }
+
+        let instances = SilGen.supertypesOf(type, definition)
+        if instances.count != 1 || index >= instances[0].typeArguments.count {
+            return none
+        }
+
+        let given = instances[0].typeArguments[index]
+        if let own = type.typeParameters.firstIndex(where: { $0 === given }) {
+            return [.Conforms(argument: own, protocolName: SilGen.qualifiedName(wanted))]
+        }
+
+        return SilGen.isKnown(given) && Conversions.satisfies(given, wanted) ? [] : none
     }
 
     public static fn storedFields(_ type: NamedTypeSymbol) -> FieldSymbol[>..] {

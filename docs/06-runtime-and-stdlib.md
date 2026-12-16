@@ -922,7 +922,10 @@ made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
 conforms is one. What a record cannot ask — something of an associated type
 (`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
 a generic protocol, a class — an instance made at run time does not conform
-by; one whose type arguments are known as it is compiled does.
+by; one whose type arguments are known as it is compiled does. So it is for
+what a generic protocol's extension gives (`extension P: Q where T: R`, of a
+`struct G<X>: P<X>`): its members are copied for each type, so it has no
+template.
 
 **Opening and casting in a program built in units** (#953). A unit's object
 is linked again where its key is the same, and its key has the types its code
@@ -945,7 +948,10 @@ compiled; and where a witness is copied for each type, the unit that found no
 template for it says so to those that depend on it. The units say which
 instances they name too, and the one the program starts in makes the tables of
 those whose unit was not told (#1031): it is compiled again when a unit names
-another instance of such a type, and of no other. A cast to an instance of a generic protocol, below, has no registry to
+another instance of such a type, and of no other. An array's or optional's
+conformance that the one template of them all may not serve (`extension Int[]:
+P`, or through `extension P: Q where T: R`, #1012) the unit that names the
+array makes the table of. A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.

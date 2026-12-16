@@ -15,6 +15,9 @@ compile the same sources, this checkout's, library and runtime too:
   examples  each examples/*.sb, for every target
   targets   the modules of '--wide', whose code differs most by target (the
             processors' instructions, C's calls, atomics), for every target
+  c         a program made here of C's calling conventions ('c_program'), as
+            a program and as a library, for every target and those that
+            differ from one of them by little else (EVERY)
 
 '--only compiler,examples' runs some of them; '--keep' leaves the files of
 those that agree too. Exits with 1 where any differs, or where one compiler
@@ -32,8 +35,98 @@ import sys
 
 TARGETS = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu",
            "aarch64-unknown-linux-gnu", "x86_64-apple-macos", "aarch64-apple-macos", "wasm32-wasi"]
+EVERY = TARGETS + ["aarch64-apple-ios", "aarch64-apple-ios-simulator", "aarch64-linux-android", "x86_64-linux-android",
+                   "wasm32-browser"]
 WIDE = ["Sable.Core", "Sable.Math", "Sable.Crypto", "Sable.Concurrency", "Sable.Interop", "Sable.IO.Hashing",
         "Sable.Collections"]
+
+# What C passes by value, by how a convention may tell it from another: the
+# attribute and the fields of a struct.
+STRUCTS = {
+    "Byte": ("", ["U8"]), "Bytes2": ("", ["I8[2]"]), "Bytes3": ("", ["I8[3]"]), "Bytes5": ("", ["I8[5]"]),
+    "Bytes12": ("", ["I8[12]"]), "Bytes16": ("", ["I8[16]"]), "Bytes17": ("", ["I8[17]"]),
+    "Flag": ("", ["Bool"]), "Small": ("", ["U8", "Bool", "I16"]), "Half": ("", ["I32"]), "Halves": ("", ["I32", "U32"]),
+    "Halves3": ("", ["I32", "I32", "I32"]), "Word": ("", ["Int"]), "Words": ("", ["Int", "UInt"]),
+    "Words3": ("", ["Int", "Int", "Int"]), "WordByte": ("", ["Int", "I8"]), "Large": ("", ["Int", "Int", "Int", "I8"]),
+    "Float1": ("", ["F32"]), "Float2": ("", ["F32", "F32"]), "Float3": ("", ["F32", "F32", "F32"]),
+    "Float4": ("", ["F32", "F32", "F32", "F32"]), "Float5": ("", ["F32", "F32", "F32", "F32", "F32"]),
+    "Double1": ("", ["F64"]), "Double2": ("", ["F64", "F64"]), "Double3": ("", ["F64", "F64", "F64"]),
+    "Double4": ("", ["F64", "F64", "F64", "F64"]), "Double5": ("", ["F64", "F64", "F64", "F64", "F64"]),
+    "FloatDouble": ("", ["F32", "F64"]), "DoubleFloat": ("", ["F64", "F32"]), "FloatInt": ("", ["F32", "I32"]),
+    "DoubleInt": ("", ["F64", "I32"]), "WordDouble": ("", ["Int", "F64"]), "DoubleWord": ("", ["F64", "Int"]),
+    "FloatsInt": ("", ["F32", "F32", "I32"]), "IntFloats": ("", ["I32", "F32", "F32", "F32"]),
+    "FloatArray": ("", ["F32[4]"]), "DoubleArray": ("", ["F64[2]"]), "DoubleArray5": ("", ["F64[5]"]),
+    "IntArray": ("", ["I32[4]"]), "WordArray": ("", ["Int[3]"]), "FloatsThenInt": ("", ["F32[2]", "I32"]),
+    "Wrapped": ("", ["Half"]), "WrappedDouble": ("", ["Double1"]), "WrappedTwice": ("", ["WrappedDouble"]),
+    "NestedFloats": ("", ["Float2", "F32"]), "NestedMixed": ("", ["Halves", "F64"]), "NestedLarge": ("", ["Words", "Double2"]),
+    "NestedArray": ("", ["Float2[2]"]), "NestedArrays": ("", ["FloatsThenInt[2]", "U8"]),
+    "Packed": ("@packed", ["U8", "Int"]), "PackedFloat": ("@packed", ["U8", "F32"]), "PackedLevel": ("@packed", ["I32", "F32"]),
+    "PackedLarge": ("@packed", ["U8", "Int", "Int"]), "Aligned16": ("@align(16)", ["Int"]),
+    "Aligned16Words": ("@align(16)", ["Int", "Int"]), "Aligned16Floats": ("@align(16)", ["F32", "F32"]),
+    "Aligned16Array": ("@align(16)", ["F32[4]"]), "Aligned16Large": ("@align(16)", ["Int", "Int", "Int"]),
+    "Address": ("", ["RawPtr<U8>"]), "WrappedAddress": ("", ["Address"]),
+    # C's pointer is no address of Sable's on WebAssembly: these are not there.
+    "AddressWord": ("", ["RawPtr<U8>", "Int"]), "AddressDouble": ("", ["RawPtr<U8>", "F64"]),
+    "AddressLarge": ("", ["RawPtr<U8>", "Int", "RawPtr<U8>"]),
+}
+SCALARS = {"I8": "-1", "I16": "-2", "I32": "-3", "Int": "-4", "U8": "1", "U16": "2", "U32": "3", "UInt": "4",
+           "F32": "1.5", "F64": "2.5", "Bool": "true", "RawPtr<U8>": "RawPtr<U8>.null"}
+
+
+def c_program(wasm):
+    """Each type, alone, after others, past the registers, before '...' and
+    as the result: of a C function called by its name and by its address, of
+    an exported one, and of one C is given the address of."""
+    structs = {name: what for name, what in STRUCTS.items()
+               if not wasm or len(what[1]) == 1 or "RawPtr<U8>" not in what[1]}
+
+    def value(type):
+        if type.endswith("]"):
+            element, count = type[:-1].split("[")
+            return "[" + ", ".join([value(element)] * int(count)) + "]"
+        if type in SCALARS:
+            return SCALARS[type]
+        return f"{type}(" + ", ".join(f"f{i}: {value(f)}" for i, f in enumerate(structs[type][1])) + ")"
+
+    out = ["module CAbi", "", "import Sable.Interop", ""]
+    for name, (attribute, fields) in structs.items():
+        out += ([attribute] if attribute else []) + [f"struct {name} {{"] + [f"    var f{i}: {f}" for i, f in enumerate(fields)] + ["}", ""]
+    main = []
+    for type in list(SCALARS) + list(structs):
+        calls = []
+        name = "Pointer" if type == "RawPtr<U8>" else type
+        shapes = {
+            "alone": ([type], type),
+            "taken": ([type], "()"),
+            "integers": (["Int"] * 5 + [type, type, "Int", type], type),
+            "floats": (["F64"] * 7 + [type, type, "F32", type], "I8"),
+            "between": (["I8", type, "Bool", type, "F32", type, "U16", type, "Words", type], "Double2"),
+            "large": ([type, "Large", type, "Float4", type], "Large"),
+        }
+        for shape, (parameters, result) in shapes.items():
+            declared = ", ".join(f"_ p{i}: {p}" for i, p in enumerate(parameters))
+            given = ", ".join(value(p) for p in parameters)
+            called = f"{shape}_{name}"
+            out += [f'@extern("c")', f"unsafe fn c_{called}({declared}) -> {result}", ""]
+            out += [f'@export("c", "e_{called}")', f"fn e_{called}({declared}) -> {result} {{"]
+            out += ([] if result == "()" else [f"    return {value(result)}"]) + ["}", ""]
+            out += [f"fn b_{called}({declared}) -> {result} {{"]
+            out += ([] if result == "()" else [f"    return {value(result)}"]) + ["}", ""]
+            drop = "" if result == "()" else "_ = "
+            calls += [f"{drop}c_{called}({given})", f"{drop}cFunction(b_{called}).function()({given})",
+                      f"{drop}cFunction(c_{called}).function()({given})"]
+        out += ['@extern("c")', f"unsafe fn c_variadic_{name}(_ p0: {type}, _ p1: Int, _ rest: CVarArg...) -> {type}", ""]
+        calls += [f"_ = c_variadic_{name}({value(type)}, 1)",
+                  f"_ = c_variadic_{name}({value(type)}, 1, " + ", ".join(
+                      v if t.startswith("RawPtr") else f"{v} as {t}" for t, v in SCALARS.items()) + ")"]
+        out += [f"unsafe fn calls_{name}() {{"] + ["    " + line for line in calls] + ["}", ""]
+        main += [f"calls_{name}()"]
+    if wasm:
+        out += ['@extern("js", "page.draw")', "fn draw(_ at: F64, _ shown: Bool) -> I8", "", '@extern("js", "now")', "fn now() -> F64", "",
+                '@export("js", "frame")', "fn frame(_ at: F64) {", "}", ""]
+        main += ["_ = draw(now(), true)"]
+    out += ["fn main() {", "    unsafe {"] + ["        " + line for line in main] + ["    }", "}", ""]
+    return "\n".join(out)
 
 
 class Comparison:
@@ -78,12 +171,12 @@ class Comparison:
         for side, lines in (("old", left), ("new", right)):
             print(f"    {side}: {lines[at][:300].decode('utf8', 'replace') if at < len(lines) else '(no line)'}")
 
-    def program(self, name, arguments, output_option):
+    def program(self, name, arguments, output_option, **more):
         def write(side):
             written = self.work / side / (name.replace("/", "_") + ".ll")
             written.parent.mkdir(parents=True, exist_ok=True)
             written.unlink(missing_ok=True)
-            code, said = self.sable(side, arguments + ["--emit", "llvm-ir", output_option, str(written)])
+            code, said = self.sable(side, arguments + ["--emit", "llvm-ir", output_option, str(written)], **more)
             if code != 0:
                 written.unlink(missing_ok=True)
                 return written, "\n".join(said.strip().splitlines()[:6])
@@ -93,13 +186,17 @@ class Comparison:
             (old, old_why), (new, new_why) = both.map(write, ["old", "new"])
         self.files(name, old, new, old_why or new_why)
 
-    def compiler(self):
-        """compiler/ is a package: its units are what its build hands clang,
-        here a program that keeps them."""
+    def stand_in(self):
+        """A program to give as clang, which keeps the IR it is handed."""
         stand_in = self.work / ("clang.exe" if os.name == "nt" else "clang-stand-in")
         code, said = self.sable("old", ["build", "tools/llvm/stand-in-clang.sb", "-o", str(stand_in)])
         if code != 0:
             sys.exit("tools/llvm/stand-in-clang.sb: " + said)
+        return str(stand_in)
+
+    def compiler(self):
+        """compiler/ is a package: its units are what its build hands clang."""
+        stand_in = self.stand_in()
         for profile in ["dev", "release"]:
             units = {}
             for side in self.compilers:
@@ -114,7 +211,7 @@ class Comparison:
                 for embedded in ["compiler", "lib", "runtime", "docs", "tools/lldb", "tools/gdb"]:
                     shutil.copytree(embedded, sources / embedded, ignore=shutil.ignore_patterns("target"))
                 code, said = self.sable(side, ["-j", "2", "build", "--timings"] + (["--release"] if profile == "release" else []),
-                                        cwd=sources / "compiler", home="home", CC=str(stand_in), SABLE_IR_OUT=str(units[side]))
+                                        cwd=sources / "compiler", home="home", CC=stand_in, SABLE_IR_OUT=str(units[side]))
                 wrote = len(list(units[side].iterdir()))
                 print(f"  compiler, {profile}, {side}: {wrote} units, exit status {code}")
                 for line in said.splitlines():
@@ -134,7 +231,7 @@ def main():
     parser.add_argument("old")
     parser.add_argument("new")
     parser.add_argument("--work", default="target/compare-ir")
-    parser.add_argument("--only", default="compiler,modules,examples,targets")
+    parser.add_argument("--only", default="compiler,modules,examples,targets,c")
     parser.add_argument("--wide", default=",".join(WIDE))
     parser.add_argument("--module", action="append", help="these library modules alone")
     parser.add_argument("--keep", action="store_true")
@@ -159,6 +256,21 @@ def main():
             if tested.name in given.wide.split(","):
                 for target in TARGETS:
                     comparison.program(f"{tested.name}-{target}", ["test", tested.as_posix(), "--target", target], "--harness-out")
+    if "c" in parts:
+        stand_in = comparison.stand_in()
+        standard = work / "standard"
+        standard.mkdir(exist_ok=True)
+        for target in EVERY:
+            wasm = target.startswith("wasm32")
+            source = work / ("c-wasm.sb" if wasm else "c.sb")
+            source.write_text(c_program(wasm), encoding="utf8", newline="\n")
+            comparison.program(f"c-program-{target}", ["build", str(source), "--target", target], "-o")
+            if not wasm:
+                # A plugin, the library whose IR is printed, and which has the
+                # standard library's built and linked first: not for this
+                # host's clang to do for every target.
+                comparison.program(f"c-library-{target}", ["build", str(source), "--target", target, "--emit", "plugin"], "-o",
+                                   CC=stand_in, SABLE_IR_OUT=str(standard))
     for name, why in comparison.neither:
         print(f"  {name}: neither compiler wrote IR\n    " + why.replace("\n", "\n    "))
     print(f"{comparison.same} alike, {comparison.bytes / 1e6:.0f} MB; {len(comparison.different)} different; "

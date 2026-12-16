@@ -44,7 +44,7 @@ extension FunctionLowering {
         // union, and the narrowed read is its 'Some' case.
         if let optional = sub(declared) as? OptionalTypeSymbol {
             // 'x is Dog?' of a 'Dog??' holds of 'none' too: 'narrowedCast'.
-            if !narrowedToOptional(expression, optional), sub(expression.type).equals(sub(optional.underlyingType)), let lowered = lowerType(optional) as? EnumType {
+            if !asksOptional(expression) || !narrowedToOptional(expression, optional), sub(expression.type).equals(sub(optional.underlyingType)), let lowered = lowerType(optional) as? EnumType {
                 return (whole: whole, cases: [lowered.caseIndex("Some")])
             }
 
@@ -72,9 +72,19 @@ extension FunctionLowering {
         return cases.contains(-1) ? none : (whole: whole, cases: cases)
     }
 
-    /// Whether a read of a binding is as the optional a test asked it for,
-    /// 'x is Dog?': what it holds, or 'none', as one (#1043). Not lowering's
-    /// own locals, which are read as what they hold and have no type.
+    /// Whether the test that narrowed a binding asked for an optional.
+    fn asksOptional(_ expression: BoundExpression) -> Bool {
+        if let local = expression as? BoundLocalAccess {
+            return local.asksOptional
+        }
+
+        return (expression as? BoundParameterAccess)?.asksOptional ?? false
+    }
+
+    /// Whether a read of a binding is as another optional than it is
+    /// declared, 'x is Dog?': what it holds, or 'none', as one (#1043). Not
+    /// lowering's own locals, which are read as what they hold and have no
+    /// type.
     fn narrowedToOptional(_ expression: BoundExpression, _ declared: TypeSymbol) -> Bool =>
         expression.type is OptionalTypeSymbol && !declared.isError && !isOpaqueHere(expression.type) && !isOpaqueHere(declared)
 
@@ -135,12 +145,15 @@ extension FunctionLowering {
             return none
         }
 
-        if let optional = held as? OptionalTypeSymbol {
+        // Past each optional: two tests leave a 'Dog??' as a Dog.
+        var depth = 0
+        while let optional = held as? OptionalTypeSymbol {
             held = sub(optional.underlyingType)
+            depth += 1
         }
 
         if held.equals(narrowed) {
-            return none
+            return depth > 1 ? binding.whole : none
         }
 
         // 'u is AnyObject' of what is no class yet: the object it holds (#982).
@@ -218,19 +231,23 @@ extension FunctionLowering {
         var held = value
         var heldType = sub(declared)
         if narrowedToOptional(expression, heldType) {
+            if isOwned(value), isMoveOnly(expression), let taken = optionalTaken(value, heldType, sub(expression.type)) {
+                return taken
+            }
+
             return unionForced(owned(value), heldType, sub(expression.type), expression, "a narrowed value that is not '\(expression.type.toDisplayString())'")
         }
 
-        if let optional = heldType as? OptionalTypeSymbol, let optionalType = value.type as? EnumType {
-            guard let payload = narrowedPayload(expression, value, optionalType, [optionalType.caseIndex("Some")]) else {
+        while let optional = heldType as? OptionalTypeSymbol, let optionalType = held.type as? EnumType {
+            guard let payload = narrowedPayload(expression, held, optionalType, [optionalType.caseIndex("Some")]) else {
                 return none
             }
 
             held = payload
             heldType = sub(optional.underlyingType)
-        } else {
-            held = owned(value)
         }
+
+        held = owned(held)
 
         let narrowed = sub(expression.type)
         if StructuralUnionTypeSymbol.of(heldType) != none || ClassBound.isAnyObjectProtocol(narrowed) {
@@ -343,13 +360,96 @@ extension FunctionLowering {
     /// out of the binding, whose borrow ends when it does. None for
     /// any other expression.
     fn narrowedLent(_ expression: BoundExpression) -> SilValue? {
-        guard let narrowed = narrowedUnion(expression), narrowed.cases.count == 1, isMoveOnly(expression), let whole = borrow(narrowed.whole), let unionType = whole.type as? EnumType else {
+        guard isMoveOnly(expression) else {
+            return none
+        }
+
+        guard let narrowed = narrowedUnion(expression) else {
+            return innermostLent(expression)
+        }
+
+        guard narrowed.cases.count == 1, let whole = borrow(narrowed.whole), let unionType = whole.type as? EnumType else {
             return none
         }
 
         let payload = heldCase(whole, unionType, narrowed.cases[0])
         lentFrom[payload] = whole
         return payload
+    }
+
+    /// What a binding of an optional of optionals holds past all of them,
+    /// where tests have left it as that: lent, as by 'narrowedLent'.
+    fn innermostLent(_ expression: BoundExpression) -> SilValue? {
+        guard let binding = narrowedBinding(expression), narrowedCast(expression) != none else {
+            return none
+        }
+
+        let narrowed = sub(expression.type)
+        var held = sub(binding.declared)
+        while let optional = held as? OptionalTypeSymbol {
+            held = sub(optional.underlyingType)
+        }
+
+        guard held.equals(narrowed), let whole = borrow(binding.whole) else {
+            return none
+        }
+
+        var payload = whole
+        while payload.type != lowerType(narrowed), let optional = payload.type as? EnumType {
+            payload = heldCase(payload, optional, optional.caseIndex("Some"))
+        }
+
+        lentFrom[payload] = whole
+        return payload
+    }
+
+    /// Whether a binding read as another optional than it is declared,
+    /// 'x is Dog?' of a 'Dog??' (narrowedToOptional), is 'none': at any
+    /// depth, asked of it where it is, as a @noncopy one cannot be read as
+    /// the other without a move. None for any other expression.
+    fn narrowedIsNone(_ expression: BoundExpression, _ equal: Bool) -> SilValue? {
+        guard narrowedUnion(expression) == none, let binding = narrowedBinding(expression), narrowedToOptional(expression, sub(binding.declared)) else {
+            return none
+        }
+
+        var depth = 0
+        var inner = sub(binding.declared)
+        while !inner.equals(sub(expression.type)) {
+            guard let optional = inner as? OptionalTypeSymbol else {
+                return none
+            }
+
+            inner = sub(optional.underlyingType)
+            depth += 1
+        }
+
+        guard depth > 0, let whole = borrow(binding.whole) else {
+            return none
+        }
+
+        let isNone = function.addBlock()
+        let joined = function.addBlock()
+        let answer = joined.addArgument(.bool)
+        var held = whole
+        for _ in 0...depth {
+            guard let optional = held.type as? EnumType else {
+                break
+            }
+
+            let index = optional.caseIndex("Some")
+            let present = function.addBlock()
+            let payload = FunctionLowering.payload(present, optional.cases[index].payload)
+            jump(SwitchEnumInst(held, [(caseIndex: index, target: present)], isNone))
+            current = present
+            held = payload
+        }
+
+        branch(joined, [emit(IntegerLiteralInst(.bool, equal ? 0 : 1))])
+        current = isNone
+        branch(joined, [emit(IntegerLiteralInst(.bool, equal ? 1 : 0))])
+        current = joined
+        end(whole)
+        return answer
     }
 
     /// Whether an expression's value, as this instance has it, is @noncopy.
@@ -404,6 +504,50 @@ extension FunctionLowering {
 
         let result = owned(payload)
         end(value)
+        return result
+    }
+
+    /// An owned @noncopy optional of optionals as the one it holds, 'none'
+    /// where it is 'none' at any depth before it: moved out, as it cannot be
+    /// copied (#1043). None, with nothing lowered, where it holds no such
+    /// optional.
+    fn optionalTaken(_ value: SilValue, _ known: TypeSymbol, _ asked: TypeSymbol) -> SilValue? {
+        var inner = known
+        while !inner.equals(asked) {
+            guard let optional = inner as? OptionalTypeSymbol else {
+                return none
+            }
+
+            inner = sub(optional.underlyingType)
+        }
+
+        guard let type = lowerType(asked) as? EnumType else {
+            return none
+        }
+
+        let joined = function.addBlock()
+        let result = joined.addArgument(type)
+        var held = value
+        inner = known
+        while !inner.equals(asked), let optional = inner as? OptionalTypeSymbol, let lowered = held.type as? EnumType {
+            let index = lowered.caseIndex("Some")
+            let present = function.addBlock()
+            let empty = function.addBlock()
+            let payload = FunctionLowering.payload(present, lowered.cases[index].payload)
+            jump(SwitchEnumInst(held, [(caseIndex: index, target: present)], empty))
+            _ = unhold(held)
+
+            current = empty
+            destroy(held)
+            branch(joined, emit(EnumInst(type, type.caseIndex("None"), none)))
+
+            current = present
+            held = payloadTaken(payload, held)
+            inner = sub(optional.underlyingType)
+        }
+
+        branch(joined, held)
+        current = joined
         return result
     }
 

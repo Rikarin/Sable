@@ -517,6 +517,10 @@ struct PackageBuilder {
     /// having said why it failed. 'graph' is resolved for this machine, and
     /// its build scripts have run for the tool's package and what it
     /// depends on. BuildTool.
+    ///
+    /// The warnings of a tool on disk, whose source is the user's own, are
+    /// said when it is built, not when it is found up to date; a git or
+    /// registry tool's never, as nothing can be done of them here (#1069).
     static fn buildTool(_ graph: PackageGraph, _ tool: ResolvedPackage, _ bin: BinTarget, _ directory: String) throws(PackageError) -> (path: String, kind: String)? {
         if !NativeObjects.compilerAvailable {
             Lines.writeError("error: cannot run '\(NativeBuild.compilerPath)'; set CC to a clang that can link for this platform\n")
@@ -525,10 +529,10 @@ struct PackageBuilder {
 
         let profile = Profile.release
         let generated = PackageGenerators.run(graph, tool.name, optimise: !profile.debugAssertions)
-        PackageBuilder.report(generated.warnings)
         if !generated.errors.isEmpty {
+            var reported = tool.isOnDisk ? generated.warnings : []
+            PackageBuilder.report(reported)
             PackageBuilder.report(generated.errors)
-            var reported = generated.warnings
             reported.append(contentsOf: generated.errors)
             DiagnosticDocs.writeHint(reported)
             return none
@@ -539,9 +543,18 @@ struct PackageBuilder {
         var request = BuildRequest()
         request.profile = profile.name
         let settings = PackageUnits.settingsFor(graph, tool.name, profile, request, none)
-        let warned = BuildWarnings({ PackageBuilder.report($0) })
+        let warned = BuildWarnings({ warnings in
+            if tool.isOnDisk {
+                PackageBuilder.report(generated.warnings)
+                PackageBuilder.report(warnings)
+            }
+        })
+
         let outcome = IncrementalBuild.build(try PackageUnits.of(graph, tool.name, bin, generated), settings, executable, Path.join(directory, "cache"), warned: warned)
-        warned.rest(outcome.warnings)
+        if outcome.kind != "fresh" {
+            warned.rest(outcome.warnings)
+        }
+
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
             DiagnosticDocs.writeHint(outcome.errors)

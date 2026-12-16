@@ -726,7 +726,10 @@ let manifest = Package {
   `target/tools/<package>-<version>/`, incrementally and cached as any
   binary is. It is built when it is first needed, by `sable tool run <name>
   [args...]`, `sable tool list` or a build script that runs it (§5.6), and
-  found up to date after; there is no separate restore step. `sable install`
+  found up to date after; there is no separate restore step. The warnings of
+  a `.path` tool, whose source is the user's own, are printed when it is
+  built and not when it is found up to date; those of a git or registry tool,
+  and of what it depends on, never are. Its errors always are. `sable install`
   (the global tools in `$SABLE_HOME/bin`) is apart from this. A tool's
   executable called `sable-<name>`, like one `sable install` put in
   `$SABLE_HOME/bin`, is also run as `sable <name>` (§5.1, "Commands of

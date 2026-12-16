@@ -3864,9 +3864,12 @@ run and one tree):
 | With `FunctionEmitter` | 37.3 s | 531 million |
 | The same, measured again | 43.6 s | 531 million |
 | With `FunctionEmitterNumeric` | 43.1 s | 517 million |
+| `FunctionEmitter` alone, on a busier machine | 43.1 s | 531 million |
+| With `FunctionEmitterInstructions`, without `Numeric` | 41.5 s | 503 million |
 
 On a machine others use, the time of one build moves by a fifth from run to
-run, more than a file's move does (the objects do not move at all). A program
+run, more than a file's move does (the objects do not move at all): the last
+two rows' four rounds overlap, 43.1–44.3 s and 41.5–44.4 s. A program
 of the file's own work, emitted in a second and some twenty times by each
 compiler in turn, says more: 1,500 functions of arrays, slices and numbers
 took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before (medians of 22;

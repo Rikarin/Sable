@@ -133,6 +133,7 @@ extension SilGen {
         var changed = true
         while changed {
             changed = silModule.unit != none && lowerProgramInstances()
+            changed = instanceTables() || changed
             // The protocols asked about, worked out again only once making
             // a table has asked about more: what they are made of only
             // grows. Each instance worked them out anew (#706).
@@ -380,7 +381,10 @@ extension SilGen {
                 requirements.append((parameter: definition.typeParameters[requirement.argument], protocolType: protocols[requirement.protocolName]!))
             }
 
-            _ = templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements)
+            if !templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements) {
+                _ = untemplated.insert(SilGen.templateKey(SilGen.qualifiedName(definition), conformance.protocolName))
+            }
+
             templatesMade.remove(TypePairKey(definition, protocolType))
         }
 
@@ -749,6 +753,61 @@ extension SilGen {
         }
 
         return loweredAny
+    }
+
+    /// In a unit, the tables of the instances of generic types it names that
+    /// no template serves (#1011): another unit may cast one, the library it
+    /// is of among them, and that unit has only templates to find. The unit
+    /// that names the instance makes them, whoever asks, as its object is
+    /// kept without knowing who does; for a template that could not be made
+    /// only of a body of the type's, the unit that tried says so. True when
+    /// it made one.
+    fn instanceTables() -> Bool {
+        if silModule.unit == none {
+            return false
+        }
+
+        var made = false
+        for entry in loweredTypesInOrder() {
+            guard let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind != .Protocol, let nominal = entry.silType as? NominalType,
+                !SilType.mentionsOpaque(nominal), !instance.originalDefinition.declarations.isEmpty else {
+                continue
+            }
+
+            let definition = instance.originalDefinition
+            var protocols = SilGen.protocolsUnrecorded(definition)
+            let all = !hasTemplates(definition)
+            if all || !untemplated.isEmpty {
+                let typeName = SilGen.qualifiedName(definition)
+                for supertype in Conversions.supertypes(instance) {
+                    if let named = supertype as? NamedTypeSymbol, all || untemplated.contains(SilGen.templateKey(typeName, SilGen.qualifiedName(named))) {
+                        protocols.append(named)
+                    }
+                }
+            }
+
+            for protocolType in protocols {
+                if protocolType.typeKind == .Protocol && protocolType.originalDefinition.typeParameters.isEmpty && SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType)
+                    && templated.insert(SilGen.templateKey("instance \(nominal.description)", SilGen.qualifiedName(protocolType))) && Conversions.satisfies(instance, protocolType) {
+                    made = true
+                    _ = witnessTable(instance, nominal, protocolType, definition.declarations[0])
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// Whether a generic type's conformances can have template tables: it
+    /// is laid out at run time, and its members are compiled once.
+    fn hasTemplates(_ definition: NamedTypeSymbol) -> Bool {
+        return SilGen.isPlainGeneric(definition) && !definition.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable }) && !isInHierarchy(definition)
+    }
+
+    /// Whether a class has a superclass, or may have a subclass: its members
+    /// are then instances for each class's arguments, none compiled once.
+    fn isInHierarchy(_ type: NamedTypeSymbol) -> Bool {
+        return type.typeKind == .Class && (isInherited(type) || type.isOpen || SilGen.superclassOf(type) != none)
     }
 
     /// Whether a generic type conforms to one of the protocols named, with

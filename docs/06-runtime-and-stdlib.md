@@ -922,7 +922,13 @@ the same for the rest (`SilUnit.asked`): each unit of the program for its own
 types, of what the libraries ask; and the unit the program starts in, which
 depends on every other's interface, of what the program's units ask of each
 other's types, and for a library's types that the library asking does not
-see. A cast to an instance of a generic protocol, below, has no registry to
+see. An instance of a generic type is found by its template, and where there is
+none the unit that names the instance makes its tables, whoever asks (#1011):
+of a class with a superclass or that may have a subclass, of a type not laid
+out at run time, and of a conformance no record says (`where T == Int`), which
+an instance has only where its type arguments are known as it is compiled; and
+where a witness is copied for each type, the unit that found no template for it
+says so to the others. A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.

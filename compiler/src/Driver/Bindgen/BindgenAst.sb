@@ -38,9 +38,7 @@ extension Bindgen {
         }
 
         for node in all {
-            if ClangJson.kind(node) == "EnumDecl" {
-                context.enumDecls.insert(ClangJson.id(node))
-            }
+            Bindgen.noteEnums(node, context)
         }
 
         // The header's own declarations: clang marks those of an included
@@ -177,8 +175,6 @@ extension Bindgen {
                 context.enums[id] = Bindgen.identifier(name)
                 context.enumByName["enum " + name] = Bindgen.identifier(name)
                 context.kinds[Bindgen.identifier(name)] = name.contains("FlagBits") ? .Flags : .Enum
-            } else {
-                context.enumIds.insert(id)
             }
         }
 
@@ -524,18 +520,20 @@ extension Bindgen {
                 // of another type ('0x16762004u' is an unsigned int's).
                 var value = next
                 if let text = Bindgen.firstValue(constant) {
-                    value = (try? Int.parse(text)) ?? 0
+                    // One past Int's, of an enum of an unsigned 64-bit integer, is its bits.
+                    value = (try? Int.parse(text)) ?? (try? U64.parse(text)).map { $0 unchecked as Int } ?? 0
                 }
 
                 next = value &+ 1
                 values.append((Bindgen.nameOf(constant), value))
             }
 
+            let raw = Bindgen.enumInteger(node, context, unbindable)
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(Bindgen.asCInt(value))\n")
-                        constantTypes[constant] = "CInt"
+                        constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw))\n")
+                        constantTypes[constant] = raw
                     }
                 }
 
@@ -546,13 +544,6 @@ extension Bindgen {
                 continue
             }
 
-            // Its integer: the type it is fixed to ('enum Shade : NSInteger', a CLong), else C's int.
-            var raw = "CInt"
-            let fixed = ClangJson.get(node, "fixedUnderlyingType")
-            if let spelled = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType"), let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0).sable, Bindgen.isInteger(mapped) {
-                raw = mapped
-            }
-
             var caseNames: String[>..] = []
             for (constant, _) in values {
                 caseNames.append(Bindgen.identifier(constant))
@@ -560,9 +551,10 @@ extension Bindgen {
 
             context.cases[name] = caseNames
             if context.kinds[name] == .Flags {
-                body.append("\n/// C's flags '\(name)': any set of them.\n@flags\npublic enum \(name): U32 {\n")
+                let bits = Bindgen.enumLayout(node, context, 0).size * 8
+                body.append("\n/// C's flags '\(name)': any set of them.\n@flags\npublic enum \(name): U\(bits) {\n")
                 for (constant, value) in values {
-                    body.append("    \(Bindgen.identifier(constant)) = \(value unchecked as U32)\n")
+                    body.append("    \(Bindgen.identifier(constant)) = \((value unchecked as U64) & (U64.max >> (64 - bits as U64)))\n")
                 }
 
                 body.append("}\n")
@@ -574,7 +566,7 @@ extension Bindgen {
             body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
             body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
             for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(raw == "CInt" ? Bindgen.asCInt(value) : value))\n")
+                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(Bindgen.enumValue(value, raw)))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")

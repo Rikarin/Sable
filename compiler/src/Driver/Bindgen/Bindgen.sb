@@ -182,9 +182,6 @@ final class BindgenContext {
 
     var enumByName: [String: String] = [:]
 
-    /// Anonymous enums: their constants are the module's.
-    var enumIds: Set<String> = Set()
-
     /// Typedef names bound as themselves: handles, flags and function pointers.
     var named: [String: Mapped] = [:]
 
@@ -243,7 +240,11 @@ final class BindgenContext {
     var definedTags: Set<String> = Set()
 
     /// Every enum clang saw, named or not, by id.
-    var enumDecls: Set<String> = Set()
+    var enumDecls: [String: ClangNode] = [:]
+
+    /// Those, by clang's spelling of their type: 'enum Heat', and of one of
+    /// no name that a record's field declares, the field's type's.
+    var enumBySpelling: [String: ClangNode] = [:]
 
     init() { }
 
@@ -624,6 +625,73 @@ struct Bindgen {
             context.nested[outerId, default: []].append(parts[p])
             Bindgen.nestedRecords(parts[p], name, context)
         }
+    }
+
+    /// The enum, as one clang saw, and those declared in the record and in its own.
+    static fn noteEnums(_ node: ClangNode, _ context: BindgenContext) {
+        if ClangJson.kind(node) == "EnumDecl" {
+            context.enumDecls[ClangJson.id(node)] = node
+            if !Bindgen.nameOf(node).isEmpty {
+                context.enumBySpelling[Bindgen.tagSpelling(node)] = node
+            }
+
+            return
+        }
+
+        if ClangJson.kind(node) != "RecordDecl" {
+            return
+        }
+
+        // One of no name is the type of the field after it, or of an array of it.
+        var unnamed: ClangNode? = none
+        for part in ClangJson.objects(node, "inner") {
+            Bindgen.noteEnums(part, context)
+            let kind = ClangJson.kind(part)
+            if kind == "EnumDecl" {
+                unnamed = Bindgen.nameOf(part).isEmpty ? part : none
+            } else if kind == "FieldDecl", let declared = unnamed {
+                var spelled = Bindgen.strip(Bindgen.qualType(part))
+                if let (element, _) = Bindgen.arrayType(spelled) {
+                    spelled = Bindgen.strip(element)
+                }
+
+                if spelled.hasPrefix("enum ") {
+                    context.enumBySpelling[spelled] = declared
+                }
+
+                unnamed = none
+            }
+        }
+    }
+
+    /// The spelling of the integer an enum is fixed to ('enum Heat : long'),
+    /// through every typedef; none for one that is C's int.
+    static fn fixedInteger(_ node: ClangNode) -> String? {
+        let fixed = ClangJson.get(node, "fixedUnderlyingType")
+        return (ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType")).map { Bindgen.strip($0) }
+    }
+
+    /// The Sable type of an enum's integer: the type it is fixed to
+    /// ('enum Shade : NSInteger', a CLong), else C's int.
+    static fn enumInteger(_ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> String {
+        guard let spelled = Bindgen.fixedInteger(node), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
+            return "CInt"
+        }
+
+        let integer = Bindgen.scalar(mapped, context)
+        return integer == "Bool" ? "U8" : Bindgen.isInteger(integer) ? mapped : "CInt"
+    }
+
+    /// An enum's layout: its integer's.
+    static fn enumLayout(_ node: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
+        if let spelled = Bindgen.fixedInteger(node) {
+            let layout = Bindgen.layout(spelled, context, depth + 1)
+            if layout.size > 0 {
+                return layout
+            }
+        }
+
+        return CLayout(size: 4, align: 4, scalars: "int")
     }
 
     /// How many '[n]' or '[]' a type's spelling has.

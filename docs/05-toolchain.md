@@ -3927,6 +3927,10 @@ with `FunctionEmitterBuiltinsMore` and before (medians of 40), and 25.6 million
 objects against 25.9.
 `LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
 of a program of C functions, whose emitting took as long.
+`Vectorised`, `Plugins` and `Hot` made 15,000 fewer of 450.9 million. Their
+time is not settled: two rounds on a machine full of other work gave 68.7 and
+69.4 s before, 77.9 and 58.2 s after, and the SIL passes, which did not
+change, moved the same way (151.7 and 153.3 s, 159.9 and 135.8 s).
 
 Stage 2's gain was the types: `llvmType` keeps a union's as a struct's was
 kept already, and asking for one makes no text. Of the objects left, 55% are
@@ -3980,6 +3984,9 @@ at and can choose; now a protocol would be a call through a table, for one.
    scalars, each alone, after others, past the registers, before `...` and as
    the result, of functions called by name and by address, exported and given
    to C, as a program and, but on WebAssembly, as a library, for twelve targets.
+   Its part `plugins` is for `--emit plugin`, `--hot` and `--emit patch`, with
+   and without `-g`, on every target but WebAssembly: each unit clang is given,
+   the standard library's and what starts a plugin among them.
 4. Drop from the bridge what has no caller left, the text forms of helpers
    first: calling one from a moved file is the sign that it was missed.
 
@@ -4078,8 +4085,6 @@ text there has to be called through `text(_:)` until that file has moved too):
 |---|---:|---|---|
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
 | `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
-| `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
-| `LlvmEmitterPlugins`, `Hot` | 990 | each other | `tail` calls |
 
 `FunctionEmitterNumeric` has moved (#1028), and what it is called for is
 typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
@@ -4126,6 +4131,24 @@ bridge has it with the operands' text too, for `builtinMore`, which is to drop
 them. What is called as the image is loaded is one function of calls,
 `constructor(_:_:)`.
 
+`LlvmEmitterVectorised`, `Plugins` and `Hot` have moved (#1082). A call that
+may leave its caller's frame to what it calls is `call(..., tail: true)`, and
+a variable has `align:` and `inComdat:`, for what every unit of a plugin makes
+and the linker keeps one of. `LlvmEmitter.begin(module, name, result,
+parameters)` starts a small function in any module, as `helper` does in the
+emitter's, and `LlvmEmitter.handOn` ends one that stands in for another: calls
+that with what it was given and returns what it gives. A global's storage and
+token have their names, `globalStorageName` and `globalTokenName`.
+`hotStubs` and `pluginImports` still go over a unit's text once it is written:
+they read in it what is defined and declared, rename a function to `$hot` and
+put a loaded value where a runtime variable's name was. What they **add** (the
+loads, slots, names, thunks, stubs, a hot program's table) the builder makes,
+in a module of its own whose variables are printed among its functions
+(`LlvmModule.printing(at:)`, the bridge's). What a function takes and gives is
+read from the text once, into an `LlvmSignature`, the bridge's too: its
+declaration is all they have of it. Stage 5 asks the builder instead, for a
+function's signature and the uses of a name, and these go.
+
 `ownership` is the one helper nearly all share, and is moved: `ownership(builder,
 what, type, value)`. The bridge has it over text, with a builder made for each
 call, for one place in `Instructions` (`share`); `FunctionEmitter.own` over
@@ -4137,7 +4160,7 @@ text calls the typed one.
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
 2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays`. After
-   `Witnesses`: `Vectorised` with `Plugins` and `Hot`.
+   `Witnesses`: `Vectorised` with `Plugins` and `Hot` (done).
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
 Two would add the same methods in these places, so each has an owner, and the
@@ -4145,13 +4168,14 @@ other waits for it or takes it from the owner's branch:
 
 | Method | Owner | Also needs it |
 |---|---|---|
-| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | there | `Plugins`, `Hot`, `Debug` |
+| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | there | `Debug` |
 
-Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and `tail` calls
-(`LLVMSetTailCall`) `Vectorised`'s, `Plugins`' and `Hot`'s, which go together.
+Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and so are `tail`
+calls (`LLVMSetTailCall`).
 `memset` and `memcpy` need no method: they are `call`s, whose attributes say
 an address's alignment. Attributes seen only in `LlvmEmitter`'s declarations
-(`nocapture`, `allockind` and their like) are stage 5's.
+(`allockind` and its like) are stage 5's; `nocapture` and `returned` are there,
+since a plugin's thunk promises what the runtime's function does.
 
 ### What else reads or writes the text
 
@@ -4161,7 +4185,7 @@ an address's alignment. Attributes seen only in `LlvmEmitter`'s declarations
 | `LlvmLifetimes.mark` | from the builder's own record of slots and uses |
 | `LlvmEmitter.externalDeclarations`' regular expression | the builder declares what is called |
 | `NativeBuild.forTarget`: header, processor attributes, `define internal` made `define` | set on the module and its functions |
-| hot reload's and plugins' text replacements | linkage and names given to the builder |
+| `hotStubs` and `pluginImports`: what is defined, declared and named, and its renaming (what they add is the builder's already) | linkage and names given to the builder, a declaration's type asked of it |
 | `NativeSplit`, a file's parts for parallel clangs | ThinLTO's partitions in process; kept as a split of the module if those measure slower |
 | `NativeTarget.probe`, `clang -emit-llvm` for a data layout | the target machine's |
 | `NativeBuild.compileAbsent`, `NativeBuildPlugins`' small modules | the builder |
@@ -4233,7 +4257,7 @@ today.
 | 1 | The packaging repository, shim and four libraries (all four made and checked by github.com/SableLang/LLVM's CI; no release made yet) | none left | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
-| 4 (`LlvmEmitterWitnesses`, `Metadata`, `CAbi` done) | `Simd`, `Vectorised`, `InlineArrays`, `Hot`, `Plugins` (3,240 left), two issues | size | none | as 2 |
+| 4 (`LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot` done) | `Simd`, `InlineArrays` (1,710 left), an issue | size | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |

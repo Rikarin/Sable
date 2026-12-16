@@ -135,13 +135,9 @@ extension FunctionEmitter {
     }
 
     fn own(_ copy: Bool, _ type: SilType, _ value: String) {
-        // Its type is looked for only where it is asked for.
-        if value == "null" || testedReferences(type).isEmpty {
-            emitter.ownership(output, "  ", copy, type, value, dbg: dbg)
-            return
+        if !type.isTrivial && value != "null" {
+            own(copy, type, builder.value(LlvmEmitter.bridgedType(type), value))
         }
-
-        own(copy, type, builder.value(LlvmEmitter.llvmValueType(type), value))
     }
 
     /// The same of a SIL value.
@@ -276,10 +272,6 @@ extension FunctionEmitter {
 // The same for FunctionEmitterNumeric.sb's, which take and give a slice, an
 // array or an element's address.
 extension FunctionEmitter {
-    /// LlvmEmitterWitnesses.sb's, which writes text: goes as it moves.
-    fn inlineNext(_ array: InlineArrayType, _ element: LlvmValue) -> LlvmValue =>
-        pointer(emitter.inlineNext(array, text(element), { self.fresh() }, { text in self.line(text) }))
-
     fn slice(_ type: SliceType, _ text: String) -> LlvmValue => builder.value(LlvmEmitter.llvmType(type), text)
 
     /// Part of a slice: 0 its buffer, 1 where its run starts, 2 its count.
@@ -348,21 +340,111 @@ extension LlvmText {
         LlvmText.before(output, attributes)
         return output.build()
     }
-
-    static fn after(_ attributes: LlvmAttribute[>..]) -> String {
-        if attributes.isEmpty {
-            return ""
-        }
-
-        let output = TextBuilder()
-        LlvmText.after(output, attributes)
-        return output.build()
-    }
 }
 
 extension LlvmMetadata {
     /// The node DebugInfo and the alias scopes call so, '!12'.
     static fn named(_ node: String) -> LlvmMetadata => LlvmMetadata(handle: DebugInfo.numberOf(node))
+}
+
+// What LlvmEmitterWitnesses.sb's are to the files not moved: names with their
+// sign, types as they are spelt, and code built at the end of the text given.
+extension LlvmEmitter {
+    var globals: TextBuilder => llvm.variables
+
+    /// Ends a function made for others to call, and prints it among those.
+    fn keep(_ body: LlvmBuilder) {
+        body.complete()
+        helpers.append(body.written)
+        helpers.append("\n")
+    }
+
+    /// The name that a file that writes text gives with its sign.
+    static fn named(_ text: String) -> String => String(text.dropFirst(1))
+
+    /// What a value of the type is, for a reference without asking all that
+    /// llvmValueType does.
+    static fn bridgedType(_ type: SilType) -> LlvmType => LlvmEmitter.isCountedReference(type) ? .pointer : LlvmEmitter.llvmValueType(type)
+
+    /// What builds at the text's end, at the place in the source.
+    fn building(_ output: TextBuilder, _ dbg: String = "") -> LlvmBuilder {
+        let builder = LlvmBuilder(llvm)
+        builder.output = output
+        builder.placeText = dbg
+        return builder
+    }
+
+    fn ownership(_ output: TextBuilder, _ indent: String, _ copy: Bool, _ type: SilType, _ value: String, dbg: String = "") {
+        ownership(output, indent, copy ? .Copy : .Destroy, type, value, dbg: dbg)
+    }
+
+    fn ownership(_ output: TextBuilder, _ _indent: String, _ what: Witnessing, _ type: SilType, _ value: String, dbg: String = "") {
+        if !type.isTrivial {
+            let builder = building(output, dbg)
+            ownership(builder, what, type, builder.value(LlvmEmitter.bridgedType(type), value))
+        }
+    }
+
+    fn ownershipAt(_ body: TextBuilder, _ what: Witnessing, _ type: SilType, _ address: String, _ loaded: String) {
+        let builder = building(body)
+        ownershipAt(builder, what, type, builder.value(.pointer, address), FunctionEmitter.named(loaded))
+    }
+
+    fn stringConstant(_ value: String) -> String => "@" + stringConstantName(value)
+
+    fn arrayConstant(_ type: ArrayType, _ elements: String[>..]) -> String {
+        let builder = LlvmBuilder(llvm)
+        let element = LlvmEmitter.llvmType(type.element)
+        return "@" + arrayConstantName(type, elements.map { builder.value(element, $0) }, of: builder)
+    }
+
+    fn trapMessage(_ message: String) -> String => "@" + trapMessageName(message)
+
+    fn classMetadata(_ type: ClassType) -> String => "@" + classMetadataName(type)
+
+    fn arrayMetadata(_ type: ArrayType) -> String => "@" + arrayMetadataName(type)
+
+    fn elementDestroyer(_ type: SilType) -> String => elementDestroyerName(type).map { "@" + $0 } ?? "null"
+
+    fn inlineLayoutGlobal(_ type: StructType) -> String => "@" + inlineLayoutName(type)
+
+    fn inlineArrayGlobal(_ type: InlineArrayType) -> String => "@" + inlineArrayName(type)
+
+    fn inlineHead(_ array: InlineArrayType) -> String => "@" + inlineHeadName(array)
+
+    fn skipFunction(_ type: StructType) -> String => "@" + skipFunctionName(type)
+
+    fn arraySkipFunction(_ array: InlineArrayType) -> String => "@" + arraySkipName(array)
+
+    fn fieldFunction(_ type: StructType, _ slot: Int) -> String => "@" + fieldFunctionName(type, slot)
+
+    var sharedLinkage: String => metadataLinkage == .Internal ? "internal" : "linkonce_odr hidden"
+
+    static fn objectType(_ type: ClassType) -> String => LlvmEmitter.llvmObjectType(type).spelling
+
+    static fn fieldsType(_ type: ClassType) -> String => LlvmEmitter.llvmFieldsType(type).spelling
+
+    static fn metadataType(_ type: ClassType) -> String => LlvmEmitter.llvmMetadataType(type).spelling
+
+    static fn nicheType(_ niche: TypeLayout.NicheLayout) -> String => LlvmEmitter.llvmNicheType(niche).spelling
+
+    static fn tagType(_ type: EnumType) -> String => LlvmEmitter.llvmTagType(type).spelling
+
+    /// The bytes a value of the LLVM type takes, as a constant.
+    static fn sizeOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr (\(llvmType), ptr null, i32 1) to i64)"
+
+    /// The alignment of the LLVM type, as a constant: where it lands after a
+    /// byte.
+    static fn alignmentOf(_ llvmType: String) -> String => "ptrtoint (ptr getelementptr ({ i8, \(llvmType) }, ptr null, i32 0, i32 1) to i64)"
+
+    static fn escape(_ bytes: U8[>..]) -> String {
+        let output = TextBuilder()
+        for byte in bytes {
+            LlvmText.escape(output, byte)
+        }
+
+        return output.build()
+    }
 }
 
 extension LlvmEmitter {

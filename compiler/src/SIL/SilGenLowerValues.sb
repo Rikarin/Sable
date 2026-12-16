@@ -863,7 +863,7 @@ extension FunctionLowering {
     /// that type's own field — a named type's, an Optional's, or the one an
     /// array extension gives arrays or slices of its kind (#882) — or else
     /// the default the nearest protocol's extension gives, a refining
-    /// protocol's before the requirement's own, as the witness table has it.
+    /// protocol's before the requirement's own, as the witness table has it (#1064).
     /// So for what an extension gives for a requirement, which is used where
     /// the type has no better (#1059). None for any other property, and
     /// where the property is itself the one.
@@ -939,20 +939,31 @@ extension FunctionLowering {
         let known = sub(on.referencedType)
         if let array = known as? ArrayTypeSymbol {
             guard let own = generator.arrayStaticProperty(array, property) else {
-                return none
+                return staticDefault(access, on, known)
             }
 
             return BoundFieldAccess(access.syntax, none, own, type: access.type)
         }
 
         guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, meeting: property) else {
-            return none
+            return staticDefault(access, on, known)
         }
 
         // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
         let witness = BoundFieldAccess(access.syntax, none, own, type: access.type)
         witness.substitution = .forType(concrete)
         return witness
+    }
+
+    /// The static property a protocol's extension gives the type by default
+    /// for a requirement, through the type (#1064): what is written goes to
+    /// its setter. None for the requirement itself, and where none is given.
+    fn staticDefault(_ access: BoundFieldAccess, _ on: BoundTypeExpression, _ known: TypeSymbol) -> BoundFieldAccess? {
+        guard let given = defaultStaticField(access.field, known), given !== access.field else {
+            return none
+        }
+
+        return BoundFieldAccess(access.syntax, on, given, type: access.type)
     }
 
     /// A type's own static property (not its protocols' defaults) that meets
@@ -1103,16 +1114,8 @@ extension FunctionLowering {
 
     /// A member reached through '?.': the receiver is optional, and the
     /// member is not the optional's own.
-    fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol) -> Bool {
-        guard sub(receiver.type) is OptionalTypeSymbol else {
-            return false
-        }
-
-        if let owner = member.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === core.optional {
-            return false
-        }
-
-        return true
+    fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol, _ written: SyntaxNode) -> Bool {
+        return sub(receiver.type) is OptionalTypeSymbol && !Binder.isOptionalsOwn(written, receiver, member, core.optional)
     }
 
     /// 'x?.call()': the method called on what the optional holds. A mutating
@@ -1137,7 +1140,7 @@ extension FunctionLowering {
             // An object on the way is where the value is: it is held, and
             // what it is read from need not be a place (#1033).
             guard let field = optional as? BoundFieldAccess, let inner = field.receiver, let reached = field.type as? OptionalTypeSymbol, !field.flattensChain,
-                isChainedThrough(inner, field.field), !sub(reached.underlyingType).isReferenceType else {
+                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType else {
                 break
             }
 
@@ -1155,7 +1158,7 @@ extension FunctionLowering {
     /// itself or not.
     /// None for anything else.
     fn chainedPart(_ expression: BoundExpression) -> (receiver: BoundExpression, through: (BoundExpression) -> BoundExpression, isOptional: Bool)? {
-        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field) {
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field, access.syntax) {
             let flattens = access.flattensChain
             let type = flattens ? reached : reached.underlyingType
             return (receiver: receiver, through: { through in BoundFieldAccess(access.syntax, through, access.field, type: type) }, isOptional: flattens)

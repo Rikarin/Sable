@@ -659,6 +659,17 @@ keeps it — the view is the elements copied into a buffer of their own, as
 in units, a call into another unit's generic code it cannot see the body of
 is taken to keep what it is given.)
 
+An inline array of `@noncopy` values is one itself (§2.3): it is moved, never
+copied, and ends each value it holds once. It is made, read, changed and gone
+over where it is, as any is, and `append`, `insert(_:at:)`, `removeLast()` and
+`remove(at:)` move values in and out. A slice of one is always the array's own
+storage, lent to a call or to a `for`, since its elements cannot be copied into
+a buffer of their own: giving it a name, storing it, returning it or capturing
+it is an error (S3058). A callee that keeps the slice it was lent is found as
+the slice comes back, which then traps: "a slice of an inline array of @noncopy
+values is kept after the call it was lent for". Where it must be kept, the
+heap's kinds share their buffer with the slice (§2.3).
+
 An inline array takes at most 64 KiB (S7004): it is copied whole, and held on
 a stack that may be 256 KiB. The heap's kinds hold any number.
 

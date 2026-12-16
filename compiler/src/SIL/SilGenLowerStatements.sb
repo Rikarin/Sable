@@ -906,20 +906,34 @@ extension FunctionLowering {
         return lowerType(sequence.type).flatMap({ ArrayType.elementOf($0) })
     }
 
+    /// Whether a slice is written as a range of an inline array, or the
+    /// whole of one viewed.
+    fn viewsInlineArray(_ slice: BoundExpression) -> Bool {
+        if let range = slice as? BoundIndexAccess, slicingRange(range) != none {
+            return lowerType(range.receiver.type) is FixedArrayType || viewsInlineArray(range.receiver)
+        }
+
+        if let view = slice as? BoundConversion, isArrayView(view) {
+            return lowerType(view.operand.type) is FixedArrayType
+        }
+
+        return false
+    }
+
     /// 'for x in array': a counting loop over the array, or the slice, which
     /// is kept in a slot of its own so that every way out of the loop
     /// releases it with the rest. 'offset' is given each element's.
     fn forArray(_ loop: BoundForEach, offset: LocalSymbol? = none) {
         // An array of move-only values is walked where it is, each element lent (#345).
-        if loop.element != none, let moveOnly = lowerType(loop.sequence.type) as? ArrayType, SilGen.isMoveOnly(moveOnly) {
+        if loop.element != none, let moveOnly = lowerType(loop.sequence.type), moveOnly is ArrayType || moveOnly is FixedArrayType, SilGen.isMoveOnly(moveOnly), let elementType = ArrayType.elementOf(moveOnly) {
             if let place = moveOnlyPlace(loop.sequence) as SilValue? ?? lentPlace(loop.sequence) {
-                forArrayInPlace(loop, place, moveOnly.element)
+                forArrayInPlace(loop, place, elementType)
                 return
             }
 
             // A borrowed parameter's, a field's, a call's result: the value lent.
             if let lentArray = borrow(loop.sequence) {
-                forArrayInPlace(loop, lentArray, moveOnly.element)
+                forArrayInPlace(loop, lentArray, elementType)
                 if !isParameter(lentArray) {
                     end(lentArray)
                 }
@@ -931,6 +945,16 @@ extension FunctionLowering {
         // So is a slice of them, which holds the buffer for as long as the
         // loop runs: kept in a slot of the loop's own (#1047).
         if loop.element != none, let view = lowerType(loop.sequence.type) as? SliceType, SilGen.isMoveOnly(view.element) {
+            // One of an inline array is the array's storage, lent for the loop (#1086).
+            if viewsInlineArray(loop.sequence) {
+                if let lentView = borrow(loop.sequence) {
+                    forArrayInPlace(loop, lentView, view.element)
+                    end(lentView)
+                }
+
+                return
+            }
+
             guard let slice = self.expression(loop.sequence) else {
                 return
             }

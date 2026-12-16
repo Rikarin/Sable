@@ -121,6 +121,8 @@ public final class LendInlineArrays: SilFunctionPass {
         for user in uses.of(value) {
             if let destroy = user as? DestroyValueInst {
                 SilEdit.remove(destroy.block!, destroy)
+            } else if let end = user as? BuiltinInst, end.name == "fixed_lend_end" {
+                SilEdit.remove(end.block!, end)
             } else if bind, let store = user as? StoreInst, LendInlineArrays.holdsUnretained(store, value, uses) {
                 // 'let bytes = text.utf8Slice()': the binding holds the view as it is.
             } else if Uses.consumes(user, value) {
@@ -302,6 +304,24 @@ public final class LendInlineArrays: SilFunctionPass {
         return BorrowHeld.keepers(array, function, switches)
     }
 
+    /// Whether the builtin is a view, to read, of an inline array of
+    /// @noncopy elements (#1086). They cannot be copied out, so it is the
+    /// array's storage, lent, whether this pass proves that nothing keeps it
+    /// or not: 'fixed_lend_end', which lowering ends it with, traps where a
+    /// callee kept it, and is not needed where this pass does. (One to change,
+    /// 'fixed_lend_mut_copy', is the same, and 'fixed_restore' checks it.)
+    public static fn lendsNoncopyable(_ view: BuiltinInst) -> Bool {
+        guard view.name == "slice_of" || view.name == "array_slice", let array = LendInlineArrays.viewed(view) else {
+            return false
+        }
+
+        return SilGen.isMoveOnly(array.element)
+    }
+
+    /// What a view of an inline array of @noncopy values kept after the
+    /// call it was lent for traps with, interpreted and compiled.
+    public static var keptMoveOnly: String => "a slice of an inline array of @noncopy values is kept after the call it was lent for"
+
     /// Whether the builtin is a view this pass may make a lend: of an
     /// inline array, or a string's bytes ('string_utf8_bytes').
     static fn isView(_ view: BuiltinInst) -> Bool => view.name == "string_utf8_bytes" || LendInlineArrays.viewed(view) != none
@@ -437,6 +457,10 @@ public final class LendInlineArrays: SilFunctionPass {
                 }
 
                 if builtin.name == "fixed_restore" && change {
+                    continue
+                }
+
+                if builtin.name == "fixed_lend_end" {
                     continue
                 }
 

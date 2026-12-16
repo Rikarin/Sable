@@ -209,12 +209,48 @@ public struct MoveChecker {
                 report(.ERR_CopyOfNoncopyable, copied, held.type, "the elements are of @noncopy type '\(written(MoveChecker.part(held.type)))', so they cannot be copied into an array", none)
             }
         }
+
+        // A slice of an inline array of them is a view of the array itself,
+        // lent: kept, it would have to be the elements copied (#1086).
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var k = 0
+                while k < instruction.operands.count {
+                    if let view = instruction.operands[k] as? BuiltinInst, LendInlineArrays.lendsNoncopyable(view), MoveChecker.keeps(instruction, k), reported.insert(SilLocationKey(view.location)) {
+                        report(
+                            .ERR_CopyOfNoncopyable,
+                            view,
+                            view.type,
+                            "a slice of an inline array of @noncopy type '\(written(MoveChecker.part(view.type)))' is the array's own storage, lent for a call or a loop, so it cannot be kept",
+                            none
+                        )
+                    }
+
+                    k += 1
+                }
+            }
+        }
+    }
+
+    /// Whether an instruction keeps a slice it is given: holds it, hands it
+    /// on or makes another reference to it, rather than reading it for as
+    /// long as it runs.
+    static fn keeps(_ user: SilInstruction, _ operand: Int) -> Bool {
+        if let builtin = user as? BuiltinInst, builtin.name == "fixed_lend_end" {
+            return false
+        }
+
+        return !(user is DestroyValueInst) && (user is CopyValueInst || SilVerifier.consumed(user).contains(operand))
     }
 
     /// The type that is @noncopy, not an array, a slice or an optional of it.
     public static fn part(_ type: SilType) -> SilType {
         if let array = type as? ArrayType {
             return MoveChecker.part(array.element)
+        }
+
+        if let inline = type as? FixedArrayType {
+            return MoveChecker.part(inline.element)
         }
 
         if let slice = type as? SliceType {

@@ -397,7 +397,7 @@ public final class SilInterpreter {
 
         if let counted = value as? Counted {
             if !(try SilInterpreter.alive(counted)).immortal {
-                counted.immortal = true
+                counted.makeImmortal()
                 state.live.remove(counted)
                 state.immortal.append((type: type, object: counted))
             }
@@ -689,7 +689,7 @@ abstract class Counted: Hashable {
 
     let serial: Int
     var strong: Int = 1
-    var immortal: Bool = false
+    private(set) var immortal: Bool = false
 
     /// Made in a frame (docs/04 §3.7), as native code would.
     var onStack: Bool = false
@@ -705,6 +705,13 @@ abstract class Counted: Hashable {
 
     init() {
         serial = Counted.made.add(1, ordering: .Relaxed) + 1
+    }
+
+    /// Never counted again, and its count never one: every check of
+    /// uniqueness finds it shared, as natively.
+    fn makeImmortal() {
+        immortal = true
+        strong = 1 << 30
     }
 
     operator == (lhs: Counted, rhs: Counted) -> Bool {
@@ -1890,7 +1897,7 @@ extension SilInterpreter {
         for argument in arguments {
             if let given = argument as? String {
                 let made = HeapString(given)
-                made.immortal = true
+                made.makeImmortal()
                 passed.append(made)
             } else {
                 passed.append(argument)
@@ -2194,7 +2201,7 @@ extension SilInterpreter {
                 immortal = made
             } else {
                 immortal = HeapString(literal.value)
-                immortal.immortal = true
+                immortal.makeImmortal()
                 literals[literal] = immortal
             }
 
@@ -2697,7 +2704,7 @@ extension SilInterpreter {
                         return true
                     }
 
-                    return soleBuffer.strong == 1 && !soleBuffer.immortal
+                    return soleBuffer.strong == 1
                 }
 
                 // An empty array holds no buffer, and is as unique as one can be.
@@ -2707,7 +2714,7 @@ extension SilInterpreter {
                 }
 
                 if let counted = held as? Counted {
-                    return counted.strong == 1 && !counted.immortal
+                    return counted.strong == 1
                 }
 
                 if held == none {
@@ -2869,7 +2876,7 @@ extension SilInterpreter {
 
                 let buffer = HeapArray(ArrayType(.u8), elements)
                 if name == "string_utf8_lend" {
-                    buffer.immortal = true
+                    buffer.makeImmortal()
                     buffer.onStack = true
                     return SliceValue(buffer, 0, bytes.count)
                 }
@@ -4896,6 +4903,15 @@ extension SilInterpreter {
         }
     }
 
+    /// A shared buffer a copy has taken the place of: one reference fewer,
+    /// unless it is immortal, which nothing counts.
+    fn letGo(_ buffer: HeapArray) {
+        if !buffer.immortal {
+            buffer.strong -= 1
+            releases += 1
+        }
+    }
+
     /// The array at an address, made unique — copied if it is shared — so
     /// that it can be changed.
     fn unique(_ addressValue: SilValue, _ address: StorageReference) throws(SilTrap) -> HeapArray {
@@ -4915,8 +4931,7 @@ extension SilInterpreter {
             try retain(type.element, element)
         }
 
-        array.strong -= 1
-        releases += 1
+        letGo(array)
         try address.set(copy)
         return copy
     }
@@ -4962,8 +4977,7 @@ extension SilInterpreter {
             try retain(type.element, element)
         }
 
-        buffer.strong -= 1
-        releases += 1
+        letGo(buffer)
         let unique = SliceValue(copy, 0, view.count)
         try address.set(unique)
         return unique

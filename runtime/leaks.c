@@ -1372,9 +1372,11 @@ SableString *sable_heap_report(int64_t which) {
 // ---- Immortal objects ------------------------------------------------------
 
 // '@immortal static let' (docs/02 §2.2): each object the global's value holds
-// is made immortal once the global is set. Its count is never touched again
-// (sable_retain and sable_release, and compiled code's inline forms, skip an
-// object with the flag) and it is never released, so it is no longer one of
+// is made immortal once the global is set. Its count is set to one no check
+// of uniqueness passes, so that a copy of the global's value that is changed
+// is copied first (#1026), and never touched again (sable_retain and
+// sable_release, and compiled code's inline forms, skip an object with the
+// flag), and it is never released, so it is no longer one of
 // the live objects a leak is counted from. What it keeps alive is no leak
 // either: those objects are found at exit, by walking from the immortal
 // ones, before anything is reported. What it holds is shared as a global's
@@ -1394,6 +1396,7 @@ void sable_make_immortal(void *pointer) {
         return;
     }
 
+    __atomic_store_n(&object->strong, SABLE_IMMORTAL_COUNT, __ATOMIC_RELAXED);
     flags_set(object, SABLE_IMMORTAL);
     object_gone(object);
     spin_lock(&tracked_lock);

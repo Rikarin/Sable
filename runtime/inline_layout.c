@@ -236,7 +236,7 @@ static SableBlock *unique_copy(SableBlock **slot, int64_t room);
 
 static inline SableBlock *unique_block(SableBlock **slot, int64_t room) {
     SableBlock *block = *slot;
-    if (strong_count(&block->header) == 1 && !(block->header.flags & SABLE_IMMORTAL) && block->length + room <= block->capacity) {
+    if (strong_count(&block->header) == 1 && block->length + room <= block->capacity) {
         return block;
     }
 
@@ -249,7 +249,7 @@ __attribute__((noinline)) static SableBlock *unique_copy(SableBlock **slot, int6
     int64_t capacity = needed <= block->capacity ? block->capacity : needed < 2 * block->capacity ? 2 * block->capacity : needed;
     // Grown in place, by realloc, only when it came from malloc: one from a
     // size class is copied below, as a shared one is.
-    if (strong_count(&block->header) == 1 && !(block->header.flags & (SABLE_IMMORTAL | SABLE_STACK | SABLE_CLASS_MASK))) {
+    if (strong_count(&block->header) == 1 && !(block->header.flags & (SABLE_STACK | SABLE_CLASS_MASK))) {
         SableBlock *grown = realloc(block, sizeof(SableBlock) + (size_t)capacity);
         if (grown == NULL) {
             sable_trap("out of memory");

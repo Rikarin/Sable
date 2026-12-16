@@ -151,8 +151,11 @@ types along it, each step naming the field that holds the next object
 
 **Immortal objects.** An object with the immortal flag (bit 0 of the flags)
 is never counted: `sable_retain`, `sable_release` and compiled code's inline
-forms of them leave it alone, `isUnique` is false for it, and it is never
-released. String literals are made so, in read-only memory. So is every
+forms of them leave it alone, and it is never released. Its count is never
+one: two in a literal, 2^30 in an object made immortal as the program runs.
+So every check of uniqueness, which asks for a count of one, finds it shared
+with no test of the flag: `isUnique` is false for it, and a copy of an
+immortal array, dictionary or set that is changed is copied first. String literals are made so, in read-only memory. So is every
 object an `@immortal static let` holds (SYNTAX.md §20): once the global's
 initial value is stored, `sable_make_immortal` is given each strong
 reference the value holds — through structs, tuples, unions and closure

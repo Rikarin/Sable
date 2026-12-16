@@ -592,7 +592,8 @@ static bool is_mapped(const SableArray *array) {
     return array->header.type == &mapped_metadata || array->header.type == &mapped_writable_metadata;
 }
 
-// Whether the array is the only reference to a buffer it may change.
+// Whether the array is the only reference to a buffer it may change: never
+// so for an immortal one, whose count is not one.
 static bool uniquely_held(const SableArray *array) {
     return strong_count(&array->header) == 1 && !is_mapped(array);
 }
@@ -685,7 +686,7 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
 // releases seen. What the buffer holds stays shared, as a buffer that is
 // not may hold; stored anywhere another thread reaches, it is shared again.
 void sable_array_unshare(SableArray *array) {
-    if (array != NULL && strong_count(&array->header) == 1 && (object_flags(&array->header) & SABLE_IMMORTAL) == 0) {
+    if (array != NULL && strong_count(&array->header) == 1) {
         flags_clear(&array->header, SABLE_SHARED);
     }
 }

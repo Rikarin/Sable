@@ -1233,7 +1233,7 @@ bool sable_existential_cast(void *box, const SableTypeMetadata *to, void *into) 
 void *sable_box_unique(void **slot, const SableTypeMetadata *type) {
     SableObject *box = *slot;
     int64_t offset = type->alignment > (int64_t)sizeof(SableObject) ? type->alignment : (int64_t)sizeof(SableObject);
-    if (strong_count(box) == 1 && !(object_flags(box) & SABLE_IMMORTAL)) {
+    if (strong_count(box) == 1) {
         return (char *)box + offset;
     }
 

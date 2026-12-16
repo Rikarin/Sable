@@ -239,15 +239,15 @@ extension Bindgen {
 
         // Objective-C's classes and protocols: a type of each the headers declare, any other an object.
         for node in all {
-            // '@class C' and '@protocol P;' declare them too, with nothing in them.
+            // '@class C' and '@protocol P;' declare them too, before they are defined or after: the
+            // declaration that says most is the definition.
             let kind = ClangJson.kind(node)
             if kind == "ObjCInterfaceDecl", let objcClass = ClangJson.string(node, "name") {
-                let superclass = ClangJson.get(node, "super")
-                if context.objcClasses[objcClass] == none || ClangJson.has(node, "inner") || (ClangJson.isObject(superclass) && ClangJson.count(superclass) > 0) {
+                if context.objcClasses[objcClass].map({ Bindgen.declares($0) < Bindgen.declares(node) }) ?? true {
                     context.objcClasses[objcClass] = node
                 }
             } else if kind == "ObjCProtocolDecl", let objcProtocol = ClangJson.string(node, "name") {
-                if context.objcProtocols[objcProtocol] == none || ClangJson.has(node, "inner") || ClangJson.has(node, "protocols") {
+                if context.objcProtocols[objcProtocol].map({ Bindgen.declares($0) < Bindgen.declares(node) }) ?? true {
                     context.objcProtocols[objcProtocol] = node
                 }
             }
@@ -255,24 +255,28 @@ extension Bindgen {
 
         // Those '--bind' names, of any header read, else the headers' own.
         var whole = Set<String>()
+        var messagesAsked: (String, String, String)[>..] = []
         for given in options.bind {
             let named = given.trimmed()
             let bytes = named.utf8Bytes()
             if bytes.count > 3 && (bytes[0] == 0x2D || bytes[0] == 0x2B) && bytes[1] == 0x5B && named.hasSuffix("]"), let space = named.firstIndex(of: " ") {
                 // '-[Class selector]', '+[Class selector]'.
                 let objcClass = named.slice(from: 2, to: space.utf8Offset)
-                context.objcMessages.modify(objcClass, default: Set()) { $0.insert(named.slice(from: 0, to: 1) + named.slice(from: space.utf8Offset + 1, to: bytes.count - 1).trimmed()) }
+                let message = named.slice(from: 0, to: 1) + named.slice(from: space.utf8Offset + 1, to: bytes.count - 1).trimmed()
+                messagesAsked.append((named, objcClass, message))
             } else if let dot = named.firstIndex(of: ".") {
                 // 'Class.name'.
                 let objcClass = named.slice(from: 0, to: dot.utf8Offset)
-                context.objcMessages.modify(objcClass, default: Set()) { $0.insert(named.slice(from: dot.utf8Offset, to: bytes.count)) }
+                messagesAsked.append((named, objcClass, named.slice(from: dot.utf8Offset, to: bytes.count)))
             } else {
                 whole.insert(named)
             }
         }
 
-        for name in whole {
-            context.objcMessages.remove(name)
+        for (_, name, message) in messagesAsked {
+            if !whole.contains(name) {
+                context.objcMessages.modify(name, default: Set()) { $0.insert(message) }
+            }
         }
 
         for node in options.bind.isEmpty ? own : all {
@@ -288,6 +292,28 @@ extension Bindgen {
                     context.kinds[Bindgen.identifier(name)] = .Handle
                 }
             }
+        }
+
+        // One that is of nothing the headers declare is no binding of what was asked for.
+        let categories = Bindgen.categories(all)
+        var unknown: String[>..] = []
+        for given in options.bind {
+            let name = given.trimmed()
+            if whole.contains(name) && !context.objcBound.contains(name) {
+                unknown.append("'\(name)'")
+            }
+        }
+
+        for (named, name, message) in messagesAsked {
+            let isClass = context.objcClasses[name] != none
+            guard let declared = context.objcClasses[name] ?? context.objcProtocols[name], Bindgen.messages(declared, isClass, context, categories).contains(where: { Bindgen.isNamed($0, Set([message])) }) else {
+                unknown.append("'\(named)'")
+                continue
+            }
+        }
+
+        if !unknown.isEmpty {
+            throw BindgenError("the headers declare no class, protocol or message named \(unknown.joined(separator: ", ")), which '--bind' asks for")
         }
 
         // Handles: a typedef of a pointer to a struct nothing defines.
@@ -632,7 +658,7 @@ extension Bindgen {
         }
 
         if !context.objcBound.isEmpty {
-            Bindgen.objc(body, all, context, unbindable, &skipped)
+            Bindgen.objc(body, categories, context, unbindable, &skipped)
         }
 
         // Function-pointer typedefs: the CFunction type, by their name.

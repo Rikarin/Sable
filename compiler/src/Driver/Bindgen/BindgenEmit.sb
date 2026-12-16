@@ -599,14 +599,7 @@ extension Bindgen {
     /// for a struct returned in memory), as ObjCRuntime finds it in libobjc
     /// opened as the program runs; its selector registered once, as the
     /// program starts.
-    static fn objc(_ body: TextBuilder, _ all: ClangNode[>..], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
-        var categories: [String: ClangNode[>..]] = [:]
-        for n in all {
-            if ClangJson.kind(n) == "ObjCCategoryDecl", let named = ClangJson.string(ClangJson.get(n, "interface"), "name") {
-                categories[named, default: []].append(n)
-            }
-        }
-
+    static fn objc(_ body: TextBuilder, _ categories: [String: ClangNode[>..]], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
         var senders: [String: String] = [:]
         var selectors: [String: String] = [:]
         let declarations = TextBuilder()
@@ -675,15 +668,16 @@ extension Bindgen {
                 let instance = ClangJson.bool(method, "instance") == true
                 let place = "\(instance ? "-" : "+")[\(name) \(selector)]"
                 if !instance && !isClass {
+                    if let chosen = context.objcMessages[name], Bindgen.isNamed(method, chosen) {
+                        skipped.append("\(place): it is sent to a class, which a protocol is not")
+                    }
+
                     continue
                 }
 
                 // '--bind''s messages alone, where it names some of this one's.
-                if let chosen = context.objcMessages[name] {
-                    let first = Bindgen.identifier(selector.split(separator: ':')[0])
-                    if !chosen.contains((instance ? "-" : "+") + selector) && !chosen.contains("." + selector) && !chosen.contains("." + first) {
-                        continue
-                    }
+                if let chosen = context.objcMessages[name], !Bindgen.isNamed(method, chosen) {
+                    continue
                 }
 
                 var parameters: ClangNode[>..] = []
@@ -840,6 +834,38 @@ extension Bindgen {
         }
 
         body.append(declarations.build())
+    }
+
+    /// Objective-C's categories, by the name of the class each is of, in order.
+    static fn categories(_ all: ClangNode[>..]) -> [String: ClangNode[>..]] {
+        var categories: [String: ClangNode[>..]] = [:]
+        for n in all {
+            if ClangJson.kind(n) == "ObjCCategoryDecl", let named = ClangJson.string(ClangJson.get(n, "interface"), "name") {
+                categories[named, default: []].append(n)
+            }
+        }
+
+        return categories
+    }
+
+    /// How much a declaration of a class or protocol says: 2 where it has
+    /// messages or properties, as a definition alone has, 1 where it has a
+    /// superclass or protocols (which clang gives '@class C' after the
+    /// definition too, with its attributes), 0 where it names it alone.
+    static fn declares(_ node: ClangNode) -> Int {
+        if ClangJson.objects(node, "inner").contains(where: { !(ClangJson.kind($0) ?? "").hasSuffix("Attr") }) {
+            return 2
+        }
+
+        return ClangJson.string(ClangJson.get(node, "super"), "name") != none || !ClangJson.objects(node, "protocols").isEmpty ? 1 : 0
+    }
+
+    /// Whether '--bind' names the message: one of '-selector', '+selector'
+    /// and '.name', the selector or its method's name.
+    static fn isNamed(_ method: ClangNode, _ chosen: Set<String>) -> Bool {
+        let selector = Bindgen.nameOf(method)
+        let first = Bindgen.identifier(selector.split(separator: ':')[0])
+        return chosen.contains((ClangJson.bool(method, "instance") == true ? "-" : "+") + selector) || chosen.contains("." + selector) || chosen.contains("." + first)
     }
 
     /// Every message an object of the class or protocol takes, the nearest declaration of each.

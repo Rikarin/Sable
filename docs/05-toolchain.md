@@ -497,7 +497,8 @@ a program that sends nothing builds and runs where there is none. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
-`-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a class
+`-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a name no
+class, protocol or message has is an error, and a class
 not bound is a `RawPtr<Opaque>` where a message takes or returns one. An
 object that may be null (`_Nullable`, `nullable`, `__nullable`) is optional,
 `NSColor?`, sent as null where it is `none` and `none` where null comes back;

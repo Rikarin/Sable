@@ -1,0 +1,303 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// A function's uses, kept as they are while calls are made direct,
+/// inlined and their closures and contexts taken away: whoever changes the
+/// function says what came, went and was inlined, and no instruction the
+/// change did not touch is looked at again. The inliner makes a change for
+/// each closure of a function, and a function of hundreds of checks, each
+/// with a closure for its message, would otherwise be walked whole for
+/// each of them, or for each of them times each other (#1075).
+///
+/// KeptUses finds what a pass changed by itself, but walks the function to
+/// find it and takes no new blocks.
+final class LiveUses {
+    let function: SilFunction
+    var uses: Uses? = none
+
+    /// Each block's place in the function, and the blocks that branch to each.
+    var position: Dictionary<SilBlock, Int> = [:]
+    var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+
+    /// The values whose uses may not be in the order they appear in.
+    var mixed: Set<SilValue> = Set()
+
+    /// The values whose uses changed since 'takeChanged' was last called.
+    var changed: SilValue[>..] = []
+
+    /// The function's dominators as its blocks are now, where asked for.
+    var tree: DominatorTree? = none
+
+    /// How many instructions were looked at to answer, and how many
+    /// questions were: what a test bounds the passes' work by.
+    var work: Int = 0
+
+    init(_ function: SilFunction) {
+        self.function = function
+    }
+
+    /// The function's uses, found when first asked for.
+    fn found() -> Uses {
+        if let known = uses {
+            return known
+        }
+
+        let made = Uses(function)
+        for block in function.blocks {
+            work += block.instructions.count
+        }
+
+        uses = made
+        return made
+    }
+
+    /// Finds where each block is and what branches to it, the first time that is asked for.
+    fn findBlocks() {
+        if !position.isEmpty {
+            return
+        }
+
+        work += function.blocks.count
+        for b in 0..<function.blocks.count {
+            let block = function.blocks[b]
+            position[block] = b
+            for next in block.successors {
+                predecessors[next, default: []].append(block)
+            }
+        }
+    }
+
+    /// The block's place in the function.
+    fn place(_ block: SilBlock) -> Int {
+        findBlocks()
+        return position[block]!
+    }
+
+    /// The instructions that use the value, each once, in the order they appear.
+    fn of(_ value: SilValue) -> SilInstruction[>..] {
+        let known = found()
+        work += 1
+        let users = known.of(value)
+        if users.count < 2 || !mixed.contains(value) && inOrderOfBlocks(users) {
+            return users
+        }
+
+        let sorted = ordered(users)
+        known.uses[value] = sorted
+        mixed.remove(value)
+        return sorted
+    }
+
+    /// Whether no instruction is in a block before the one's before it: what
+    /// is in one block keeps its order as the block is split.
+    fn inOrderOfBlocks(_ instructions: SilInstruction[>..]) -> Bool {
+        findBlocks()
+        var last = 0
+        for instruction in instructions {
+            let at = position[instruction.block!]!
+            if at < last {
+                return false
+            }
+
+            last = at
+        }
+
+        return true
+    }
+
+    /// The instructions, which are in the function, in the order they appear.
+    fn ordered<T: SilInstruction>(_ instructions: T[>..]) -> T[>..] {
+        if instructions.count < 2 {
+            return instructions
+        }
+
+        findBlocks()
+        var inBlock: Dictionary<SilBlock, T[>..]> = [:]
+        var blocks: SilBlock[>..] = []
+        for instruction in instructions {
+            let block = instruction.block!
+            if inBlock[block] == none {
+                blocks.append(block)
+            }
+
+            inBlock[block, default: []].append(instruction)
+        }
+
+        blocks.sort(by: { a, b in position[a]! < position[b]! })
+        var sorted: T[>..] = []
+        for block in blocks {
+            let here = inBlock[block]!
+            if here.count == 1 {
+                sorted.append(here[0])
+                continue
+            }
+
+            var wanted = Dictionary<SilInstruction, T>()
+            for instruction in here {
+                wanted[instruction as SilInstruction] = instruction
+            }
+
+            work += block.instructions.count
+            for instruction in block.instructions {
+                if let one = wanted[instruction] {
+                    sorted.append(one)
+                }
+            }
+        }
+
+        return sorted
+    }
+
+    /// The instruction has come into the function: it uses its operands.
+    fn enter(_ user: SilInstruction) {
+        let known = found()
+        for operand in LiveUses.distinctOperands(user) {
+            if known.uses[operand] != none {
+                mixed.insert(operand)
+            }
+
+            known.add(user, operand)
+            changed.append(operand)
+        }
+    }
+
+    /// The instruction has left the function, or is about to: it uses nothing.
+    fn leave(_ user: SilInstruction) {
+        let known = found()
+        for operand in LiveUses.distinctOperands(user) {
+            known.forget(user, operand)
+            changed.append(operand)
+        }
+    }
+
+    /// Whatever uses 'from' now uses 'to'.
+    fn replace(_ from: SilValue, _ to: SilValue) {
+        let known = found()
+        let users = known.of(from)
+        if users.isEmpty {
+            return
+        }
+
+        if known.uses[to] != none || mixed.contains(from) {
+            mixed.insert(to)
+        }
+
+        for user in users {
+            if !SilEdit.holds(user.operandList, to) {
+                known.add(user, to)
+            }
+        }
+
+        known.redirect(from, to)
+        known.uses[from] = none
+        changed.append(from)
+        changed.append(to)
+    }
+
+    /// Inlines an 'apply' of the callee.
+    fn inline(_ call: SilInstruction, _ callee: SilFunction) {
+        findBlocks()
+        let block = call.block!
+        let before = function.blocks.count
+        let after = block.successors
+        leave(call)
+        var replaced: Dictionary<SilValue, SilValue> = [:]
+        Inliner.copyIn(function, call, callee, &replaced)
+
+        // The first block made is the rest of the call's, which now branches
+        // to what the call's did; the others are the callee's.
+        let rest = function.blocks[before]
+        for next in after {
+            let known = predecessors[next]!
+            predecessors[next] = known.map({ $0 === block ? rest : $0 })
+        }
+
+        for b in before..<function.blocks.count {
+            let made = function.blocks[b]
+            position[made] = b
+            if b == before {
+                continue
+            }
+
+            for instruction in made.instructions {
+                enter(instruction)
+            }
+
+            for next in made.successors {
+                predecessors[next, default: []].append(made)
+            }
+        }
+
+        for next in block.successors {
+            predecessors[next, default: []].append(block)
+        }
+
+        for (from, to) in replaced {
+            replace(from, to)
+        }
+
+        tree = none
+    }
+
+    /// Whether every path to 'then' passes 'first', two instructions of the
+    /// function: the one before the other in their block, or in a block that
+    /// dominates its. Most are a branch or two apart, which is seen without
+    /// the function's dominators.
+    fn before(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
+        let above = first.block!
+        var block = then.block!
+        if above === block {
+            return SilEdit.indexOf(above.instructions, first) < SilEdit.indexOf(above.instructions, then)
+        }
+
+        findBlocks()
+        for _ in 0..<16 {
+            guard let only = onlyPredecessor(block) else {
+                break
+            }
+
+            work += 1
+            if only === above {
+                return true
+            }
+
+            block = only
+        }
+
+        if tree == none {
+            tree = DominatorTree(function)
+            work += function.blocks.count
+        }
+
+        return tree!.dominates(above, then.block!)
+    }
+
+    /// The one block that branches to the block; none for the entry, and
+    /// where there are more.
+    fn onlyPredecessor(_ block: SilBlock) -> SilBlock? {
+        guard let known = predecessors[block], let first = known.first, block !== function.entry else {
+            return none
+        }
+
+        return known.contains(where: { $0 !== first }) ? none : first
+    }
+
+    /// The values whose uses changed since this was last called.
+    fn takeChanged() -> SilValue[>..] {
+        let taken = changed
+        changed = []
+        return taken
+    }
+
+    /// The values the instruction uses, each once.
+    static fn distinctOperands(_ user: SilInstruction) -> SilValue[>..] {
+        let operands = user.operandList
+        if operands.count < 2 {
+            return operands
+        }
+
+        var seen = Set<SilValue>()
+        return operands.filter({ seen.insert($0) })
+    }
+}

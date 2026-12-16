@@ -164,8 +164,9 @@ public final class Inliner: SilPass {
             }
 
             // Both, as the C#'s '|' does.
-            let witnesses = Simplify.directWitnesses(function)
-            let direct = Simplify.directCalls(function)
+            let uses = LiveUses(function)
+            let witnesses = Simplify.directWitnesses(function, uses)
+            let direct = Simplify.directCalls(function, uses)
             if !(witnesses || direct) {
                 return
             }
@@ -186,6 +187,7 @@ public final class Inliner: SilPass {
     static fn calls(_ function: SilFunction, _ silModule: SilModule, _ named: (FunctionRefInst) -> Bool, _ references: Dictionary<String, Int>?, _ known: KnownCallees) -> (call: SilInstruction, callee: SilFunction)[>..] {
         var found: (call: SilInstruction, callee: SilFunction)[>..] = []
         let immortal = Inliner.immortalValues(function)
+        let loops = LoopBlocks(function)
         for block in function.blocks {
             for call in block.instructions {
                 if !(call is ApplyInst) && !(call is TryApplyInst) {
@@ -196,7 +198,7 @@ public final class Inliner: SilPass {
                     continue
                 }
 
-                if Inliner.inlinable(callee, function, call, references, known) || immortal.contains(call) && Inliner.inlinableOnce(callee, function) {
+                if Inliner.inlinable(callee, function, call, references, known, loops) || immortal.contains(call) && Inliner.inlinableOnce(callee, function) {
                     found.append((call: call, callee: callee))
                 }
             }
@@ -209,7 +211,7 @@ public final class Inliner: SilPass {
     /// '@inline(always)' says whatever the callee's size or loops — but not
     /// when it calls itself, which no inliner can. Otherwise the callee's
     /// cost decides.
-    static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?, _ known: KnownCallees) -> Bool {
+    static fn inlinable(_ callee: SilFunction, _ caller: SilFunction, _ call: SilInstruction, _ references: Dictionary<String, Int>?, _ known: KnownCallees, _ loops: LoopBlocks) -> Bool {
         if callee === caller || callee.inline == .Never || callee.vectorised || callee.blocks.isEmpty || callee.isUnspecialised && !Inliner.concreteWitness(callee) {
             return false
         }
@@ -239,7 +241,7 @@ public final class Inliner: SilPass {
         // stack, where it does not escape; inlined into a loop, it may be
         // made on the heap each time round, as an allocation in a loop is
         // promoted only when it is gone within its block.
-        if facts.allocatesForItself && Inliner.inLoop(call.block!) {
+        if facts.allocatesForItself && loops.contains(call.block!) {
             return false
         }
 
@@ -624,27 +626,6 @@ public final class Inliner: SilPass {
     public static fn cold(_ function: SilFunction) -> Bool =>
         !function.blocks.isEmpty && !function.blocks.contains(where: { $0.terminator is ReturnInst || $0.terminator is ThrowInst }) && !Inliner.loops(function)
 
-    /// True when a block can be reached again from itself.
-    static fn inLoop(_ block: SilBlock) -> Bool {
-        var seen = Set<SilBlock>()
-        var pending: SilBlock[>..] = []
-        pending.append(contentsOf: block.successors)
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            if next === block {
-                return true
-            }
-
-            if seen.insert(next) {
-                for successor in next.successors {
-                    pending.append(successor)
-                }
-            }
-        }
-
-        return false
-    }
-
     /// Whether a call to the function, anywhere, would be inlined as it
     /// stands: what another pass asks before making a call direct only for
     /// the inliner's sake.
@@ -935,15 +916,59 @@ public final class Inliner: SilPass {
     /// thousands of calls would otherwise be walked once for each (#924).
     static fn inline(_ caller: SilFunction, _ calls: (call: SilInstruction, callee: SilFunction)[>..]) {
         var replaced: Dictionary<SilValue, SilValue> = [:]
+        let tails = Inliner.cutAfter(calls)
         for (call, callee) in calls {
-            Inliner.copyIn(caller, call, callee, &replaced)
+            Inliner.copyIn(caller, call, callee, &replaced, tails[call] ?? [])
         }
 
         Simplify.replaceAll(caller, replaced)
     }
 
-    /// Puts a copy of the callee's body where the call is, noting what the call's result has become.
-    static fn copyIn(_ caller: SilFunction, _ apply: SilInstruction, _ callee: SilFunction, _ replaced: inout Dictionary<SilValue, SilValue>) {
+    /// Cuts each block of several of the calls after the first of them, and
+    /// gives what came after each, up to the next and with it: each call's
+    /// block then ends in it, and what follows is moved once, where the
+    /// block's whole rest would be moved again for each of its calls. A
+    /// block whose calls are not in the order given is left whole.
+    static fn cutAfter(_ calls: (call: SilInstruction, callee: SilFunction)[>..]) -> Dictionary<SilInstruction, SilInstruction[>..]> {
+        var tails: Dictionary<SilInstruction, SilInstruction[>..]> = [:]
+        var inBlock: Dictionary<SilBlock, SilInstruction[>..]> = [:]
+        for (call, _) in calls {
+            inBlock[call.block!, default: []].append(call)
+        }
+
+        for (block, here) in inBlock {
+            if here.count < 2 {
+                continue
+            }
+
+            var places: Int[>..] = []
+            for i in 0..<block.instructions.count {
+                if places.count < here.count && block.instructions[i] === here[places.count] {
+                    places.append(i)
+                }
+            }
+
+            if places.count < here.count {
+                continue
+            }
+
+            for k in 0..<here.count {
+                let end = k + 1 < here.count ? places[k + 1] + 1 : block.instructions.count
+                tails[here[k]] = SilInstruction[>..](block.instructions[(places[k] + 1)..<end])
+            }
+
+            while block.instructions.count > places[0] + 1 {
+                block.instructions.removeLast()
+            }
+        }
+
+        return tails
+    }
+
+    /// Puts a copy of the callee's body where the call is, noting what the
+    /// call's result has become. 'tail' is what comes after the call's block
+    /// as it is (cutAfter).
+    static fn copyIn(_ caller: SilFunction, _ apply: SilInstruction, _ callee: SilFunction, _ replaced: inout Dictionary<SilValue, SilValue>, _ tail: SilInstruction[>..] = []) {
         let block = apply.block!
         let at = SilEdit.indexOf(block.instructions, apply)
         var rest: SilBlock
@@ -963,6 +988,11 @@ public final class Inliner: SilPass {
                 moved.block = rest
                 rest.instructions.append(moved)
                 i += 1
+            }
+
+            for moved in tail {
+                moved.block = rest
+                rest.instructions.append(moved)
             }
 
             while block.instructions.count > at {

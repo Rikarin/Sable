@@ -866,3 +866,56 @@ fn searchesByWhatAMatchHasAgreeWithTheBacktracker() {
         expect(try Regex(pattern).count(in: piece) == Regex(pattern, options: .Backtracking).count(in: piece))
     }
 }
+
+// A place whose byte no match starts with is turned away by the byte alone
+// (#1092): nothing allocated, once the first match tried has worked the bytes
+// out. What it retains, nothing, is counted in
+// tests/compiler/codegen/text-library-tests.sb.
+@test
+fn aPlaceNoMatchCanStartAtAllocatesNothing() {
+    let number = try! Regex("[0-9]+(\\.[0-9]+)?")
+    let text = Substring("let value = compute(with: argument)")
+    _ = number.matchEnd(in: text, startingAt: text.startIndex)
+    let before = MemoryStatistics.current()
+    var found = 0
+    for at in 0...text.utf8Count {
+        if number.matchEnd(in: text, startingAt: String.Index(utf8Offset: at)) != none {
+            found += 1
+        }
+    }
+
+    let after = MemoryStatistics.current()
+    expect(found == 0)
+    expect(after.allocations == before.allocations)
+}
+
+// What the first bytes turn away is what the engines find no match at: of
+// patterns that match nothing, start wide, or look at what is beside them.
+@test(arguments: ["[0-9]+", "é|→+", "x*", "(?:)", "\\bcat", "^a", "(?m)^a", "[^a]", "(?i)K", "a|b|$", "\\w+", "(a)\\1"])
+fn matchEndAgreesWithAWholeMatchAtEachPlace(_ pattern: String) {
+    let regex = try! Regex(pattern, options: pattern.contains("\\1") ? .Backtracking : .None)
+    let text = "a cat→é kK 12\nab aa x"
+    for index in 0..<2 {
+        // The second time with the first bytes known, and in a piece.
+        let piece = index == 0 ? Substring(text) : text[String.Index(utf8Offset: 2)..<String.Index(utf8Offset: text.utf8Count - 1)]
+        var at = piece.startIndex.utf8Offset
+        while at <= piece.endIndex.utf8Offset {
+            let place = String.Index(utf8Offset: at)
+            var expected: String.Index? = none
+            for found in regex.matches(in: piece) {
+                if found.range.lowerBound == place {
+                    expected = found.range.upperBound
+                }
+            }
+
+            let end = regex.matchEnd(in: piece, startingAt: place)
+            if let wanted = expected {
+                expect(end == wanted, "\(pattern) at \(at)")
+            }
+
+            let fresh = try! Regex(pattern, options: regex.options)
+            expect(fresh.matchEnd(in: piece, startingAt: place) == end, "\(pattern) at \(at)")
+            at = at < text.utf8Count ? at + text[place...].first!.utf8Length : at + 1
+        }
+    }
+}

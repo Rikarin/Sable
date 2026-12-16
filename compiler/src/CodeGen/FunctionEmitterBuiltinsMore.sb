@@ -1167,7 +1167,7 @@ extension FunctionEmitter {
         // runtime's, given its slot, the array in the frame and its room
         // there, as an append that grows it is; the slot holds the frame's
         // array or the heap's it moved to, the same in layout.
-        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all" || name == "array_remove_last" || name == "array_clear", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all" || name == "array_append_taken" || name == "array_remove_last" || name == "array_clear", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
             // Held by a slice or a copy: moved to the heap first, so that
             // they see no change, and a run appended from one of them is
             // never the array's own.
@@ -1232,7 +1232,8 @@ extension FunctionEmitter {
 
             let source = builtin.operands[1].type as! SliceType
             let (buffer, start, count) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
-            line("call void @sable_frame_array_append_all(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlock(growing)), ptr \(room), ptr \(buffer), i64 \(start), i64 \(count))")
+            let append = name == "array_append_taken" ? "sable_frame_array_append_taken" : "sable_frame_array_append_all"
+            line("call void @\(append)(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlock(growing)), ptr \(room), ptr \(buffer), i64 \(start), i64 \(count))")
             return true
         }
 
@@ -1244,11 +1245,11 @@ extension FunctionEmitter {
 
         // The element, borrowed, handed over where it is: in a slot
         // of the frame's own for a value, its buffer for an opaque one.
-        if name == "array_append_all" {
+        if name == "array_append_all" || name == "array_append_taken" {
             let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
             let source = builtin.operands[1].type as! SliceType
             let (buffer, start, count) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
-            line("call void @sable_array_append_all(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(buffer), i64 \(start), i64 \(count))")
+            line("call void @\(name == "array_append_taken" ? "sable_array_append_taken" : "sable_array_append_all")(ptr \(operands[0]), ptr \(arrayMetadataOf(arrayType)), ptr \(buffer), i64 \(start), i64 \(count))")
             return true
         }
 
@@ -1292,6 +1293,29 @@ extension FunctionEmitter {
                 line("store \(LlvmEmitter.type(taken)) zeroinitializer, ptr \(element)")
             }
 
+            return true
+        }
+
+        // One load, and then either a hole where it was or a reference more.
+        if name == "array_take_or_copy" {
+            let taken = ((builtin.operands[0].type as! AddressType).pointee as! ArrayType).element
+            let array = fresh()
+            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            let element = inlineElement(array, operands[1], taken, check: false)
+            let value = result()
+            let llvmType = LlvmEmitter.type(taken)
+            let take = newLabel("take")
+            let copy = newLabel("copy")
+            let done = newLabel("taken")
+            line("\(value) = load \(llvmType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(llvmType))")
+            line("br i1 \(operands[2]), label %\(take), label %\(copy)")
+            continueAt(take)
+            line("store \(llvmType) zeroinitializer, ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(llvmType))")
+            line("br label %\(done)")
+            continueAt(copy)
+            own(true, taken, value)
+            line("br label %\(done)")
+            continueAt(done)
             return true
         }
 

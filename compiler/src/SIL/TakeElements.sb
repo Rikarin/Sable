@@ -1,0 +1,379 @@
+module Compiler.SIL
+
+// An array handed over whole, its elements moved out of it and not copied (#1093).
+
+import Sable.Collections
+
+/// What the two passes below ask of a function.
+struct Handed {
+    /// Whether an array was handed to the function to end: an owned
+    /// parameter, or what a call gave back. One made here is left alone:
+    /// nothing copies its elements for nobody, and it may be in the frame.
+    static fn over(_ value: SilValue, _ function: SilFunction) -> Bool {
+        guard value.type is ArrayType, Handed.moves((value.type as! ArrayType).element) else {
+            return false
+        }
+
+        if value is ApplyInst {
+            return true
+        }
+
+        guard let argument = value as? SilArgument, !argument.isGuaranteed else {
+            return false
+        }
+
+        let block = argument.block
+        if block === function.entry {
+            return true
+        }
+
+        // A throwing call's, on the way that did not throw.
+        var given = false
+        for before in function.blocks {
+            if let last = before.instructions.last, before.successors.contains(where: { $0 === block }) {
+                guard let call = last as? TryApplyInst, call.normal === block else {
+                    return false
+                }
+
+                given = true
+            }
+        }
+
+        return given
+    }
+
+    /// Whether an element's copy is worth a move: it holds a reference, and
+    /// is a value to load and store.
+    static fn moves(_ element: SilType) -> Bool {
+        return !element.isTrivial && !SilGen.isMoveOnly(element) && !SilType.isInMemory(element) && !SilType.isIndirect(element) && !SilType.mentionsOpaque(element)
+    }
+
+    /// Whether a path from just after one instruction comes to one of some
+    /// others before it comes to 'stop'.
+    static fn reaches(_ from: SilInstruction, _ targets: Set<SilInstruction>, stop: SilInstruction?) -> Bool {
+        guard let block = from.block else {
+            return true
+        }
+
+        return Handed.reaches(block, SilEdit.indexOf(block.instructions, from) + 1, targets, stop: stop)
+    }
+
+    /// The same, from an instruction of a block on, by its place there.
+    static fn reaches(_ block: SilBlock, _ start: Int, _ targets: Set<SilInstruction>, stop: SilInstruction?) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = []
+        // Whether the walk goes on past the block's instructions from 'start'.
+        fn found(_ block: SilBlock, _ start: Int) -> Bool {
+            for i in start..<block.instructions.count {
+                let instruction = block.instructions[i]
+                if targets.contains(instruction) {
+                    return true
+                }
+
+                if let end = stop, instruction === end {
+                    return false
+                }
+            }
+
+            for next in block.successors {
+                if seen.insert(next) {
+                    pending.append(next)
+                }
+            }
+
+            return false
+        }
+
+        if found(block, start) {
+            return true
+        }
+
+        while !pending.isEmpty {
+            if found(pending.removeLast(), 0) {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+/// 'made.append(contentsOf: given)' of an array the function was handed and
+/// does nothing more with: the view of it is the array itself
+/// ('slice_of_take'), and the run is appended by a builtin that consumes it
+/// ('array_append_taken') — where nothing else holds the buffer, which is
+/// asked as it runs, the elements are moved, none retained and none
+/// released; where something does, they are copied as they were.
+///
+/// Before BorrowParameters, which would borrow a parameter only read so and
+/// leave the caller's reference to its elements for it to let go of.
+public final class TakeAppended: SilFunctionPass {
+    public init() { }
+
+    public var name: String => "take-appended"
+
+    public fn run(_ function: SilFunction) {
+        var known: Uses? = none
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let append = instruction as? BuiltinInst, append.name == "array_append_all", append.operands.count == 2, (append.operands[0].type as? AddressType)?.pointee is ArrayType,
+                    let view = append.operands[1] as? BuiltinInst, view.name == "slice_of", view.operands.count == 1, view.block === block, Handed.over(view.operands[0], function) else {
+                    continue
+                }
+
+                let uses = known ?? Uses(function)
+                known = uses
+                if take(append, view, uses) {
+                    known = none
+                }
+            }
+        }
+    }
+
+    fn take(_ append: BuiltinInst, _ view: BuiltinInst, _ uses: Uses) -> Bool {
+        let array = view.operands[0]
+
+        // The view: appended, then let go of.
+        var letGo: SilInstruction? = none
+        for user in uses.of(view) {
+            if user === append {
+                continue
+            }
+
+            guard user is DestroyValueInst, letGo == none, user.block === append.block else {
+                return false
+            }
+
+            letGo = user
+        }
+
+        guard let viewEnd = letGo else {
+            return false
+        }
+
+        // The array: nothing but its end after the view, on every path, and
+        // no second view of it on a turn of a loop it is from outside of.
+        var ends = Set<SilInstruction>()
+        var others = Set<SilInstruction>()
+        others.insert(view)
+        for user in uses.of(array) {
+            if user is DestroyValueInst {
+                ends.insert(user)
+            } else {
+                others.insert(user)
+            }
+        }
+
+        let made = array as? SilInstruction
+        if Handed.reaches(view, others, stop: made) {
+            return false
+        }
+
+        // An end the view comes before on one path and not on another stays
+        // one path's, and the array with it.
+        var after: SilInstruction[>..] = []
+        for end in ends {
+            var only = Set<SilInstruction>()
+            only.insert(end)
+            if !Handed.reaches(view, only, stop: made) {
+                continue
+            }
+
+            let missed = made.map({ Handed.reaches($0, only, stop: view) }) ?? Handed.reaches((array as! SilArgument).block, 0, only, stop: view)
+            if missed {
+                return false
+            }
+
+            after.append(end)
+        }
+
+        if after.isEmpty {
+            return false
+        }
+
+        for end in after {
+            SilEdit.remove(end.block!, end)
+        }
+
+        SilEdit.remove(viewEnd.block!, viewEnd)
+        view.rename("slice_of_take")
+        append.rename("array_append_taken")
+        return true
+    }
+}
+
+/// 'for each in given { made.append(each) }' of an array the function was
+/// handed: the loop holds the array in a slot of its own, and lends each
+/// element to its variable, which a use that keeps it copies. Where the
+/// slot's is the only reference to the buffer — asked once, as the loop
+/// begins: nothing can make another while it runs — and nothing reads the
+/// variable again on that turn, the element is moved out instead, and a hole
+/// left where it was ('array_take_or_copy'), which the array passes over as
+/// it ends: after a 'break', a 'return' or a throw too, when it lets go of
+/// what the loop did not take. Where the buffer is shared, the element is
+/// copied as it was.
+///
+/// After the ARC passes, which give the slot the array itself where it was
+/// the last use of it, and take away the copies that were only read.
+public final class TakeWalked: SilFunctionPass {
+    public init() { }
+
+    public var name: String => "take-walked"
+
+    public fn run(_ function: SilFunction) {
+        var known: Uses? = none
+        var dominators: DominatorTree? = none
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst, !slot.unmanaged, slot.elementType is ArrayType, Handed.over(store.value, function) else {
+                    continue
+                }
+
+                let uses = known ?? Uses(function)
+                known = uses
+                let tree = dominators ?? DominatorTree(function)
+                dominators = tree
+                if take(function, store, slot, uses, tree) {
+                    known = none
+                }
+            }
+        }
+    }
+
+    fn take(_ function: SilFunction, _ given: StoreInst, _ slot: AllocStackInst, _ uses: Uses, _ dominators: DominatorTree) -> Bool {
+        // The slot: given the array, and the empty one after the loop; read
+        // for its count, and for one element a turn.
+        var element: BuiltinInst? = none
+        var borrow: LoadBorrowInst? = none
+        for user in uses.of(slot) {
+            if let store = user as? StoreInst {
+                if store === given {
+                    continue
+                }
+
+                guard store.address === slot, (store.value as? BuiltinInst)?.name == "array_empty" else {
+                    return false
+                }
+            } else if user is LoadBorrowInst || (user as? LoadInst)?.kind == .Copy {
+                for reader in uses.of(user) {
+                    if reader is EndBorrowInst || reader is DestroyValueInst || (reader as? BuiltinInst)?.name == "array_count" {
+                        continue
+                    }
+
+                    guard let get = reader as? BuiltinInst, get.name == "array_get_borrowed", element == none, let from = user as? LoadBorrowInst else {
+                        return false
+                    }
+
+                    element = get
+                    borrow = from
+                }
+            } else if !(user is DestroyAddrInst || user is DeallocStackInst) {
+                return false
+            }
+        }
+
+        guard let each = element, let lent = borrow else {
+            return false
+        }
+
+        // The loop's variable, which holds the element unretained.
+        let readers = uses.of(each)
+        guard readers.count == 1, let bound = readers[0] as? StoreInst, bound.value === each, let variable = bound.address as? AllocStackInst, variable.unmanaged,
+            TakeWalked.goesUp(each.operands[1], bound, given, function) else {
+            return false
+        }
+
+        // Everything that reads it, and the end of the array's borrow: none may
+        // come after the element has gone.
+        var reads = Set<SilInstruction>()
+        var copies: LoadInst[>..] = []
+        for user in uses.of(variable) {
+            if user === bound || user is DeallocStackInst {
+                continue
+            }
+
+            reads.insert(user)
+            if let load = user as? LoadInst {
+                if load.kind == .Copy {
+                    copies.append(load)
+                }
+            } else if user is LoadBorrowInst {
+                for reader in uses.of(user) {
+                    reads.insert(reader)
+                }
+            } else {
+                return false
+            }
+        }
+
+        for end in uses.of(lent) where end is EndBorrowInst {
+            reads.insert(end)
+        }
+
+        var unique: BuiltinInst? = none
+        for copy in copies {
+            guard let home = copy.block, let from = given.block, from === home || dominators.dominates(from, home), bound.block === home || dominators.dominates(bound.block!, home),
+                !Handed.reaches(copy, reads, stop: bound) else {
+                continue
+            }
+
+            var sole = unique
+            if sole == none {
+                let asked = SilEdit.placed(BuiltinInst("ref_is_unique", .bool, [slot]), from, given.location)
+                from.instructions.insert(asked, at: SilEdit.indexOf(from.instructions, given) + 1)
+                unique = asked
+                sole = asked
+            }
+
+            let taken = SilEdit.placed(BuiltinInst("array_take_or_copy", copy.type, [slot, each.operands[1], sole!]), home, copy.location)
+            home.instructions[SilEdit.indexOf(home.instructions, copy)] = taken
+            uses.redirect(copy, taken)
+        }
+
+        return unique != none
+    }
+
+    /// Whether the index is a loop's, from where it starts up, never back:
+    /// so that no element is asked for twice. Each way round adds to it; the
+    /// others begin the loop, with an array of its own ('given').
+    static fn goesUp(_ index: SilValue, _ turn: SilInstruction, _ given: SilInstruction, _ function: SilFunction) -> Bool {
+        guard let argument = index as? SilArgument, argument.block !== function.entry, let at = argument.block.arguments.firstIndex(of: argument) else {
+            return false
+        }
+
+        for block in function.blocks {
+            guard let last = block.instructions.last, block.successors.contains(where: { $0 === argument.block }) else {
+                continue
+            }
+
+            var passed: SilValue[>..] = []
+            if let branch = last as? BranchInst {
+                passed.append(branch.operands[at])
+            } else if let branch = last as? CondBranchInst {
+                if branch.whenTrue === argument.block {
+                    passed.append(branch.trueArguments[at])
+                }
+
+                if branch.whenFalse === argument.block {
+                    passed.append(branch.falseArguments[at])
+                }
+            } else {
+                return false
+            }
+
+            for value in passed {
+                if let sum = value as? BuiltinInst, sum.name == "add_Int" || sum.name == "wrapping_add_Int", sum.operands[0] === argument, let step = sum.operands[1] as? IntegerLiteralInst, step.wideValue > 0 {
+                    continue
+                }
+
+                var begins = Set<SilInstruction>()
+                begins.insert(last)
+                if Handed.reaches(turn, begins, stop: given) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+}

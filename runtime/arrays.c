@@ -104,6 +104,22 @@ static void elements_copy(const SableMetadata *type, char *destination, const ch
     }
 }
 
+static bool uniquely_held(const SableArray *array);
+
+// A run of elements moved or copied to storage that holds none yet. They are
+// moved where the buffer they are in is given up for it and nothing else
+// holds it: it is left with none, and frees its room as it is let go of.
+static void elements_take(const SableMetadata *type, char *destination, SableArray *buffer, int64_t start, int64_t count) {
+    int64_t size = type->element_size;
+    if (start != 0 || count != buffer->count || buffer->header.type == &sable_lent_array_metadata || !uniquely_held(buffer)) {
+        elements_copy(type, destination, buffer->elements + start * size, count);
+        return;
+    }
+
+    memcpy(destination, buffer->elements, (size_t)(count * size));
+    buffer->count = 0;
+}
+
 static void element_destroy(const SableMetadata *type, void *element) {
     if (type->destroy_element == witnessed_element_destroy) {
         const SableTypeMetadata *of = witnessed_element(type);
@@ -391,7 +407,6 @@ typedef struct RegionArray {
     int64_t depth;                     // how many nested blocks of the region were open when it was made
 } RegionArray;
 
-static bool uniquely_held(const SableArray *array);
 static void share_copy(SableArray *copy, const SableArray *array);
 
 static inline bool in_region(const SableArray *array) {
@@ -818,31 +833,48 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
     array->count = count;
 }
 
-// A run of another array's elements added at the end, each copied, grown as
-// sable_array_append_all grows an array. The run is never its own: one that
-// is sliced and grows is moved to the heap before it grows while a slice
-// holds it (StackHeaders.findArrays). Leaving the frame's room, it is grown
+// Room for so many elements more in a frame array, grown as
+// sable_array_append_all grows an array. Leaving the frame's room, it is grown
 // from what it holds, as an array of the heap holding as many, its capacity
 // its count, would be: not by half the room again, which an array of the
 // heap never had (19 Ints appended to '[]' took 24, not 19), as
 // sable_frame_array_grow does for one element (#807).
-void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
-    if (count == 0) {
-        return;
-    }
-
-    int64_t size = type->element_size;
+static void frame_array_make_room(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, int64_t count) {
     SableArray *array = *slot;
     if (array->count + count > array->capacity) {
         int64_t held = array == frame && frame->elements == room ? array->count : array->capacity;
         int64_t wanted = held + held / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
         frame_array_resize(slot, type, frame, room, wanted < 4 ? 4 : wanted);
-        array = *slot;
+    }
+}
+
+// A run of another array's elements added at the end, each copied. The run is
+// never its own: one that is sliced and grows is moved to the heap before it
+// grows while a slice holds it (StackHeaders.findArrays).
+void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
+    if (count == 0) {
+        return;
     }
 
+    frame_array_make_room(slot, type, frame, room, count);
+    int64_t size = type->element_size;
+    SableArray *array = *slot;
     elements_copy(type, array->elements + array->count * size, buffer->elements + start * size, count);
     array->count += count;
+}
+
+// The same, of a run given up: moved where it can be (elements_take), and
+// the buffer it is in let go of.
+void sable_frame_array_append_taken(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, SableArray *buffer, int64_t start, int64_t count) {
+    if (count != 0) {
+        frame_array_make_room(slot, type, frame, room, count);
+        SableArray *array = *slot;
+        elements_take(type, array->elements + array->count * type->element_size, buffer, start, count);
+        array->count += count;
+    }
+
+    sable_release(buffer);
 }
 
 // A frame array with no runtime header that its slices hold
@@ -977,6 +1009,20 @@ void sable_array_append_all(SableArray **slot, const SableMetadata *type, const 
     elements_copy(type, added, source, count);
     share_stored(array, type, added, count);
     array->count += count;
+}
+
+// The same, of a run given up: its elements moved where nothing else holds
+// the buffer it is in (elements_take), which is let go of.
+void sable_array_append_taken(SableArray **slot, const SableMetadata *type, SableArray *buffer, int64_t start, int64_t count) {
+    if (count != 0) {
+        SableArray *array = with_room(slot, type, count);
+        char *added = array->elements + array->count * type->element_size;
+        elements_take(type, added, buffer, start, count);
+        share_stored(array, type, added, count);
+        array->count += count;
+    }
+
+    sable_release(buffer);
 }
 
 // 'count' holes added at the end at once: zeros, which destroying, copying

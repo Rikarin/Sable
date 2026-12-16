@@ -4438,3 +4438,303 @@ fn main() {
 //@ source: arrays-compared-are-lent-not-retained
 //@ run: dump sil -O --function Test.Rules.same --function Test.Rules.differs --function Test.Rules.named --function Test.lent
 //@ view: grep ^sil @|copy_value|destroy|"slice_of|load 
+//=== an-array-handed-over-has-its-elements-moved-out-of-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// An array handed over to a function that takes its elements and does
+// nothing more with it: where nothing else holds its buffer they are moved
+// out, and otherwise copied (#1093). Each is ended once either way, what a
+// loop did not come to included.
+module Test
+
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("bye \(n)") }
+}
+
+struct Named {
+    let name: String
+    let item: Item
+}
+
+enum Failure: Error { Bad }
+
+fn items(_ from: Int, _ count: Int = 3) -> Item[>..] {
+    var made: Item[>..] = []
+    for i in 0..<count { made.append(Item(from + i)) }
+    return made
+}
+
+fn itemsOrThrow(_ from: Int, _ fails: Bool) throws -> Item[>..] {
+    if fails { throw Failure.Bad }
+    return items(from)
+}
+
+@inline(never)
+fn appended(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    kept.append(contentsOf: given)
+}
+
+@inline(never)
+fn appendedIf(_ yes: Bool, _ given: consuming Item[>..], to kept: inout Item[>..]) {
+    if yes {
+        kept.append(contentsOf: given)
+        print("appended")
+    } else {
+        print("not appended")
+    }
+    print("asked")
+}
+
+@inline(never)
+fn appendedTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    kept.append(contentsOf: given)
+    kept.append(contentsOf: given)
+}
+
+@inline(never)
+fn appendedInALoop(_ given: consuming Item[>..], to kept: inout Item[>..], _ times: Int) {
+    for _ in 0..<times { kept.append(contentsOf: given) }
+}
+
+@inline(never)
+fn appendedAndRead(_ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    kept.append(contentsOf: given)
+    return given.count + given[0].n
+}
+
+@inline(never)
+fn walked(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn walkedUntil(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        if item.n == last { break }
+        kept.append(item)
+    }
+    print("left")
+}
+
+@inline(never)
+fn walkedUntilReturned(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    for item in given {
+        kept.append(item)
+        if kept.count == last { return last }
+    }
+    return 0
+}
+
+@inline(never)
+fn walkedUntilThrown(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) throws {
+    for item in given {
+        if item.n == last { throw Failure.Bad }
+        kept.append(item)
+    }
+}
+
+@inline(never)
+fn walkedSome(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given where item.n % 2 == 0 { kept.append(item) }
+}
+
+@inline(never)
+fn walkedKeptTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        kept.append(item)
+        kept.append(item)
+        if item.n < 0 { kept.append(item) }
+    }
+}
+
+@inline(never)
+fn walkedReadAfter(_ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    var sum = 0
+    for item in given {
+        kept.append(item)
+        sum += item.n
+    }
+    return sum
+}
+
+@inline(never)
+fn walkedInALoop(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        for _ in 0..<2 { kept.append(item) }
+    }
+}
+
+@inline(never)
+fn walkedTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given { kept.append(item) }
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn walkedCaptured(_ given: consuming Item[>..], to kept: inout Item[>..]) -> () -> Int {
+    let counted = { given.count }
+    for item in given { kept.append(item) }
+    return counted
+}
+
+@inline(never)
+fn walkedClosures(_ given: consuming Item[>..]) -> (() -> Int)[>..] {
+    var made: (() -> Int)[>..] = []
+    for item in given { made.append({ item.n }) }
+    return made
+}
+
+@inline(never)
+fn named(_ given: consuming Named[>..], to kept: inout Named[>..], _ names: inout String[>..]) {
+    for each in given {
+        names.append(each.name)
+        kept.append(each)
+    }
+}
+
+@inline(never)
+fn optionals(_ given: consuming Item?[>..], to kept: inout Item?[>..]) {
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn madeHere(_ kept: inout Item[>..], _ fails: Bool) throws {
+    kept.append(contentsOf: items(10))
+    for item in items(20) { kept.append(item) }
+    kept.append(contentsOf: try itemsOrThrow(30, fails))
+    for item in try itemsOrThrow(40, fails) { kept.append(item) }
+}
+
+@inline(never)
+fn generic<T>(_ given: consuming T[>..], to kept: inout T[>..], _ walking: Bool) {
+    if walking {
+        for each in given { kept.append(each) }
+    } else {
+        kept.append(contentsOf: given)
+    }
+}
+
+/// Gives an array of three that nothing else holds, or one it holds itself.
+final class Source {
+    let shared: Item[>..]?
+    init(_ shared: Item[>..]?) { self.shared = shared }
+    @inline(never)
+    fn give() -> Item[>..] { return shared ?? items(0) }
+}
+
+/// A function given both.
+fn each(_ name: String, _ use: (Source, inout Item[>..]) throws -> Void) {
+    print("- \(name)")
+    for source in [Source(none), Source(items(10))] {
+        var kept: Item[>..] = []
+        do {
+            try use(source, &kept)
+        } catch {
+            print("threw")
+        }
+        print("kept \(kept.map({ $0.n })), held \((source.shared ?? []).map({ $0.n }))")
+    }
+}
+
+fn main() {
+    each("appended") { appended($0.give(), to: &$1) }
+    each("appended, or so") { appendedIf(true, $0.give(), to: &$1) }
+    each("not appended") { appendedIf(false, $0.give(), to: &$1) }
+    each("appended twice") { appendedTwice($0.give(), to: &$1) }
+    each("appended in a loop") { appendedInALoop($0.give(), to: &$1, 2) }
+    each("appended no times") { appendedInALoop($0.give(), to: &$1, 0) }
+    each("appended and read") { print(appendedAndRead($0.give(), to: &$1)) }
+    each("walked") { walked($0.give(), to: &$1) }
+    each("walked until") { walkedUntil(1, $0.give(), to: &$1) }
+    each("walked until returned") { print(walkedUntilReturned(2, $0.give(), to: &$1)) }
+    each("walked until thrown") { try walkedUntilThrown(2, $0.give(), to: &$1) }
+    each("walked some") { walkedSome($0.give(), to: &$1) }
+    each("kept twice") { walkedKeptTwice($0.give(), to: &$1) }
+    each("read after") { print(walkedReadAfter($0.give(), to: &$1)) }
+    each("in a loop") { walkedInALoop($0.give(), to: &$1) }
+    each("walked twice") { walkedTwice($0.give(), to: &$1) }
+    each("captured") { let counted = walkedCaptured($0.give(), to: &$1); print(counted()) }
+    each("closures") { print(walkedClosures($0.give()).map({ $0() })) }
+    each("generic, walked") { generic($0.give(), to: &$1, true) }
+    each("generic, appended") { generic($0.give(), to: &$1, false) }
+
+    print("- made here")
+    for fails in [false, true] {
+        var kept: Item[>..] = []
+        do { try madeHere(&kept, fails) } catch { print("threw") }
+        print("kept \(kept.map({ $0.n }))")
+    }
+
+    print("- named")
+    var names: String[>..] = []
+    var all: Named[>..] = []
+    named(items(0).map({ Named(name: "item number \($0.n) of them", item: $0) }), to: &all, &names)
+    print(names)
+    print(all.map({ $0.item.n }))
+
+    print("- optionals")
+    var maybe: Item?[>..] = []
+    optionals([Item(1), none, Item(3)], to: &maybe)
+    print(maybe.count)
+
+    var strings: String[>..] = ["one that is too long to be held in place"]
+    generic(["another that is too long to be held in place"], to: &strings, false)
+    generic(["a third that is too long to be held in place"], to: &strings, true)
+    generic([], to: &strings, false)
+    print(strings)
+}
+//=== an-array-handed-over-has-its-elements-moved-out-of-it-optimised
+//@ source: an-array-handed-over-has-its-elements-moved-out-of-it
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-array-handed-over-retains-none-of-its-elements
+// A thousand made and handed over: each item is retained by
+// nobody but the array it is in (#1093); what is shared is retained as it is
+// copied, 1000 for each of the two ways.
+module Test
+
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+@inline(never)
+fn items(_ count: Int) -> Item[>..] {
+    var made: Item[>..] = []
+    made.reserveCapacity(count)
+    for i in 0..<count { made.append(Item(i)) }
+    return made
+}
+
+@inline(never)
+fn appended(_ given: consuming Item[>..]) -> Int {
+    var kept: Item[>..] = []
+    kept.append(contentsOf: given)
+    return kept.count
+}
+
+@inline(never)
+fn walked(_ given: consuming Item[>..]) -> Int {
+    var kept: Item[>..] = []
+    kept.reserveCapacity(1000)
+    for item in given { kept.append(item) }
+    return kept.count
+}
+
+fn main() {
+    print(appended(items(1000)) + walked(items(1000)))
+    let shared = items(1000)
+    print(appended(shared) + walked(shared) + shared.count)
+}
+//=== an-array-handed-over-retains-none-of-its-elements-counted
+//@ source: an-array-handed-over-retains-none-of-its-elements
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-array-handed-over-retains-none-of-its-elements-in-optimised-sil
+//@ source: an-array-handed-over-retains-none-of-its-elements
+//@ run: dump sil -O --function Test.appended --function Test.walked
+//@ view: grep ^sil @|ref_is_unique|array_take|array_append|load \[copy|slice_of|destroy_value

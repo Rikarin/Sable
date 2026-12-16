@@ -311,9 +311,10 @@ static bool topology_read(Topology *topology);
 // ---- Libraries (foreign.c) ---------------------------------------------------
 
 // The program's own symbols for a path of NULL. 'flags': LIBRARY_GLOBAL, its
-// symbols are given to libraries loaded after it. NULL, or false, with why in
+// symbols are given to libraries loaded after it; LIBRARY_STAYS, it is never
+// unloaded, however often it is closed. NULL, or false, with why in
 // 'message', where one fails. A symbol there may still be at NULL.
-enum { LIBRARY_GLOBAL = 1 };
+enum { LIBRARY_GLOBAL = 1, LIBRARY_STAYS = 2 };
 
 static void *library_open(const char *path, int flags, char **message);
 static bool library_symbol(void *library, const char *name, void **address, char **message);

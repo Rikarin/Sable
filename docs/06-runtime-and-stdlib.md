@@ -5968,6 +5968,9 @@ What holds it together:
   to C to be called on any thread (docs/02 §2.7).
 - **A library stays open while anything of it is held**: a `DynamicLibrary`,
   a function value (which holds it in its context) or a `LibraryVariable`.
+  `DynamicLibrary.open(name, staysLoaded: true)` never unloads it (POSIX's
+  `RTLD_NODELETE`, a pinned module on Windows), for one that leaves exit
+  handlers behind when closed and would crash the process as it ends (#1067).
 - **Owners close once.** `OwnedFd` and `OwnedHandle` are `@noncopy`.
 
 `OsString` (Sable.IO) is the system's own text: POSIX's bytes, or Windows'

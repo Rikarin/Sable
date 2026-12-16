@@ -3229,7 +3229,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stage 2 built, stage 3 begun)
+## 5.8 LLVM in the compiler (a design, its stages 2 and 3 built, stage 4 begun)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -3625,6 +3625,8 @@ run and one tree):
 | With `FunctionEmitterBuiltins` | 54.5 s | 456 million |
 | The same, measured again | 65.2 s | 451.0 million |
 | With `LlvmEmitterMetadata` | 64.6 s | 450.9 million |
+| The same with `LlvmEmitterWitnesses`, on a busier machine | 63.7 s | 449 million |
+| With `FunctionEmitterBuiltinsMore` | 64.1 s | 444 million |
 
 On a machine others use, the time of one build moves by a fifth from run to
 run, more than a file's move does (the objects do not move at all): the rounds of
@@ -3634,6 +3636,9 @@ twenty times by each compiler in turn, says more: 1,500 functions of arrays,
 slices and numbers took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before
 (medians of 22; the best of each, 1.17 s and 1.14 s), and 26.4 million objects
 against 28.3.
+As many that append to arrays, set their elements and slice them took 2.31 s
+with `FunctionEmitterBuiltinsMore` and before (medians of 40), and 25.6 million
+objects against 25.9.
 `LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
 of a program of C functions, whose emitting took as long.
 
@@ -3695,17 +3700,16 @@ at and can choose; now a protocol would be a call through a table, for one.
 **The bridge**, `LlvmBuilderBridge.sb`, is all that text and builder share: a
 value as text and back, `value(_:)` and `define(_:_:)` over
 `FunctionEmitter.names`, the builder's output and counters under the names the
-text files know (`output`, `entryAllocas`, `extra`, `currentLabel`, `dbg`,
+text files know (`output`, `entryAllocas`, `currentLabel`, `dbg`,
 `fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
-types, alignments, facts and attributes as text. Its second half is
+types, alignments and facts as text. Its second half is
 `FunctionEmitter.sb`'s, `FunctionEmitterNumeric.sb`'s and
-`FunctionEmitterInstructions.sb`'s helpers over text, some fifty of one
-line each: traps and index checks, ownership, an array's frame block, metadata
-and witnesses of opaque types, slices' parts and elements, an array's count,
-its room for one more and its last element, what other threads reach (`share`
-and its like), constants, and halves that are their bits. A few go the other
-way, typed, over text of a file not moved yet: `inlineNext`, `lendHeader`, and
-what hands a builtin on (`builtinMore`, `simd`, `fixedBuiltin`).
+`FunctionEmitterInstructions.sb`'s helpers over text, some twenty of one
+line each, for `Simd` and `InlineArrays`: traps and index checks,
+ownership, metadata and witnesses of opaque types, slices' parts and elements,
+an array's element, a number's literal, and halves that are their bits. A few
+go the other way, typed, over text of a file not moved yet: `lendHeader`, and
+what hands a builtin on (`simd`, `fixedBuiltin`).
 Its third is `LlvmEmitterWitnesses.sb`'s: a moved function that makes a
 variable or a function gives its **name**, without the `@`, and is called
 `trapMessageName`, `classMetadataName` and so on; `classMetadata` and
@@ -3786,7 +3790,6 @@ text there has to be called through `text(_:)` until that file has moved too):
 
 | File | Lines | Calls | What the builder has not yet, that it needs |
 |---|---:|---|---|
-| `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Witnesses`' `arrayMetadata` (8) | none found |
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
 | `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
 | `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
@@ -3803,11 +3806,18 @@ its value where it took a result's name. `numeric`, `numericIntrinsic` and
 called by `callRuntime(_:_:_:as:)`, which extends a `Bool` it is given or gives
 as C does: no `zeroext` is written at a call. `callRuntime(builtin, name,
 arguments)` defines what it gives as the builtin's value too, and
-`callForAddress` the same of an address, an Int to Sable. `BuiltinsMore` has
-many of these. A string's length and bytes are `textLength` and `textBytes`.
-It hands `BuiltinsMore`, `Simd` and `InlineArrays` their builtins
-through the bridge (`builtinMore(_:)`, `simd(_:)`, `fixedBuiltin(_:)`): each
-of those goes as its file takes the builtin alone.
+`callForAddress` the same of an address, an Int to Sable. A string's length and
+bytes are `textLength` and `textBytes`. It hands `Simd` and `InlineArrays` their
+builtins through the bridge (`simd(_:)`, `fixedBuiltin(_:)`): each of those goes
+as its file takes the builtin alone.
+
+`FunctionEmitterBuiltinsMore` has moved (#1040), the last of stage 3. Most of it
+is calls of the runtime, and one arm has all that are the builtin's name and
+what it is given: `runtimeArguments(builtin, making:)` gives those as C takes
+them, a slice as its three parts (`partsOf(_:)`, for `InlineArrays` too) and the
+metadata of an array to make. A float spelt in decimal is `float(_:decimal:)`:
+the text of a bound was, and `float(_:_:)` writes it by its bits; LLVM has one
+constant for both.
 
 `LlvmEmitterCAbi` has moved (#1036). `byval` is the attribute `.ByValue(type)`
 and `dllexport` the linkage `.Exported`, for `Plugins` and `Hot` too, whose
@@ -3840,9 +3850,8 @@ text calls the typed one.
 1. `Instructions`, `Numeric` and `Witnesses`, by three. They call each other
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
-2. After `Numeric` and `Instructions`: `BuiltinsMore`, and `Simd`
-   with `InlineArrays`. After `Witnesses`: `Vectorised` with `Plugins` and
-   `Hot`.
+2. After `Numeric` and `Instructions`: `Simd` with `InlineArrays`. After
+   `Witnesses`: `Vectorised` with `Plugins` and `Hot`.
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
 Two would add the same methods in these places, so each has an owner, and the
@@ -3935,9 +3944,9 @@ today.
 
 | # | What | Risk | Gain | Done when |
 |---|---|---|---|---|
-| 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
+| 1 | The packaging repository, shim and four libraries (all four made and checked by github.com/SableLang/LLVM's CI; no release made yet) | none left | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
-| 3 (`FunctionEmitter`, `Numeric`, `Instructions`, `Builtins` done) | `BuiltinsMore` (1,640 lines left), an issue a file | size | none | as 2 |
+| 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
 | 4 (`LlvmEmitterWitnesses`, `Metadata`, `CAbi` done) | `Simd`, `Vectorised`, `InlineArrays`, `Hot`, `Plugins` (3,240 left), two issues | size | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |

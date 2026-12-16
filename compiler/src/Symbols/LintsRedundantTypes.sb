@@ -106,7 +106,7 @@ final class RedundantTypesLint: Lint {
                 found = RedundantTypesLint.arrayOfMembers(context, array)
             }
 
-            guard let spot = found, !spot.edits.isEmpty, let member = RedundantTypesLint.memberOf(node) else {
+            guard let spot = found, !spot.edits.isEmpty, let member = RedundantTypesLint.memberOf(node), !RedundantTypesLint.dependsOnTarget(context, node) else {
                 continue
             }
 
@@ -120,6 +120,56 @@ final class RedundantTypesLint: Lint {
         }
 
         return spots
+    }
+
+    /// Whether a type that would be taken out, or the type of the value it is
+    /// written for, is another on another target (TargetTypes, #1094): the
+    /// same without it only here. 'count as CLong' of an Int changes nothing
+    /// on macOS, and on Windows is what makes the code compile.
+    static fn dependsOnTarget(_ context: LintContext, _ node: SyntaxNode) -> Bool {
+        let types = context.compilation.targetTypes
+        if types.names.isEmpty {
+            return false
+        }
+
+        let model = context.model
+        fn depends(_ value: SyntaxNode) -> Bool {
+            var dependence = TargetDependence(types, from: node, { model.getBoundNode($0) })
+            return model.getBoundNode(value).map({ dependence.of($0) }) ?? false
+        }
+
+        if let statement = LocalDeclarationStatementSyntax.cast(node) {
+            let annotated = statement.declarator.typeAnnotation.map({ types.named(in: $0.node) }) ?? false
+            return annotated || (statement.declarator.initializer.map({ depends($0.value.node) }) ?? false)
+        }
+
+        if let cast = CastExpressionSyntax.cast(node) {
+            return types.named(in: cast.type.node) || depends(cast.expression.node)
+        }
+
+        // 'Box<Int>(length)' of a 'CLong' is a 'Box<Int>' without it only here.
+        if GenericNameSyntax.cast(node) != none {
+            if let parent = node.parent, let call = InvocationExpressionSyntax.cast(parent), let list = call.argumentList,
+                list.arguments.contains(where: { depends($0.expression.node) }) {
+                return true
+            }
+
+            return types.named(in: node)
+        }
+
+        if let closure = BraceClosureExpressionSyntax.cast(node) {
+            return closure.header.map({ types.named(in: $0.node) }) ?? false
+        }
+
+        if let closure = ClosureExpressionSyntax.cast(node) {
+            return types.named(in: closure.signature.node)
+        }
+
+        if let access = MemberAccessExpressionSyntax.cast(node) {
+            return types.named(in: access.expression.node)
+        }
+
+        return ArrayExpressionSyntax.cast(node) != none && types.named(in: node)
     }
 
     /// The member a node is bound in, the outermost bindable declaration

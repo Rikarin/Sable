@@ -273,6 +273,7 @@ and Sublime Text, and any other editor with LSP support can run `sable lsp`.
 | | |
 |---|---|
 | [spec/SYNTAX.md](spec/SYNTAX.md) | **The language reference**, with an example for every construct |
+| [docs/10-best-practices.md](docs/10-best-practices.md) | Best practices: which construct to reach for, what each costs, and how to write Sable when coming from C# |
 | [examples/](examples/) | Sample programs, from hello world to an async service and a static site generator |
 | [docs/01-overview.md](docs/01-overview.md) | The design: what Sable is for, and what it deliberately leaves out |
 | [docs/02-memory-model.md](docs/02-memory-model.md) | Inline values, regions, reference counting, and how references are checked |

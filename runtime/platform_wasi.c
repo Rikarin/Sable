@@ -1488,6 +1488,15 @@ static bool signal_raise(int signal) {
     return false;
 }
 
+static bool signal_ignored(int signal) {
+    (void)signal;
+    return false;
+}
+
+static void signal_end(int signal) {
+    (void)signal;
+}
+
 // ---- Service managers ------------------------------------------------------
 
 static int service_control(int call) {

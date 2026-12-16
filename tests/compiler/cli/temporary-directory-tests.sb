@@ -96,3 +96,174 @@ import Sable.Testing
 fn oneIsOne() {
     assertEqual(one(), 1)
 }
+//=== a-command-stopped-leaves-nothing-in-the-temporary-directory
+//@ steps
+//@ requires: os:linux|macos
+//@ timeout: 600
+//@ env: TMP={case}/tmp TEMP={case}/tmp TMPDIR={case}/tmp
+// #1035: 'sable run', 'sable test' and 'sable bench', sent a signal while the
+// program runs or while clang builds it, end what they started, remove what
+// they wrote and end by the signal. What each runs waits for ever.
+$ {python} -I -c "import os; os.mkdir('tmp')"
+start run sable run waits.sb
+wait run ^waiting$
+signal run INT
+end run
+start again sable run waits.sb
+wait again ^waiting$
+signal again TERM
+end again
+start test sable test waits-tests.sb | -
+wait test file testing
+signal test INT
+end test
+start bench sable bench waits-benches.sb | -
+wait bench file benching
+signal bench INT
+end bench
+sable build cc.sb -o cc | -
+env CC={case}/cc
+start build sable run other.sb
+wait build file building
+signal build TERM
+end build
+$ {python} -I -c "import os; print(sorted(os.listdir('tmp')))"
+//--- waits.sb
+import Sable.Concurrency
+import Sable.IO
+
+print("waiting")
+Console.flush()
+while true {
+    Thread.sleep(.seconds(1))
+}
+//--- waits-tests.sb
+module Waits
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+
+@test
+fn waits() {
+    try! File.write("testing", "")
+    while true {
+        Thread.sleep(.seconds(1))
+    }
+}
+//--- waits-benches.sb
+module Waits
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+
+@bench
+fn waits() {
+    try! File.write("benching", "")
+    while true {
+        Thread.sleep(.seconds(1))
+    }
+}
+//--- other.sb
+print("not built")
+//--- cc.sb
+import Sable.Concurrency
+import Sable.IO
+
+// Stands for clang, at work until it is stopped.
+try! File.write("building", "")
+while true {
+    Thread.sleep(.seconds(1))
+}
+//=== a-command-stopped-on-windows-leaves-nothing-in-the-temporary-directory
+//@ steps
+//@ source: a-command-stopped-leaves-nothing-in-the-temporary-directory
+//@ requires: os:windows
+//@ timeout: 600
+//@ env: TMP={case}/tmp TEMP={case}/tmp TMPDIR={case}/tmp
+// The same by the console's events, Ctrl+C and Ctrl+Break: each ends as a
+// program that does not catch them, with STATUS_CONTROL_C_EXIT.
+$ {python} -I -c "import os; os.mkdir('tmp')"
+start run sable run waits.sb
+wait run ^waiting$
+signal run INT
+end run
+start again sable run waits.sb
+wait again ^waiting$
+signal again QUIT
+end again
+start test sable test waits-tests.sb | -
+wait test file testing
+signal test INT
+end test
+start bench sable bench waits-benches.sb | -
+wait bench file benching
+signal bench INT
+end bench
+sable build cc.sb -o cc | -
+env CC={case}/cc
+start build sable run other.sb
+wait build file building
+signal build QUIT
+end build
+$ {python} -I -c "import os; print(sorted(os.listdir('tmp')))"
+//=== a-program-that-answers-the-signal-ends-in-its-own-way-and-its-directory-goes
+//@ steps
+//@ timeout: 600
+//@ env: TMP={case}/tmp TEMP={case}/tmp TMPDIR={case}/tmp
+// The signal is the program's while 'sable run' runs it: one that catches it
+// ends when it likes, and its exit code is the command's.
+$ {python} -I -c "import os; os.mkdir('tmp')"
+start run sable run answers.sb
+wait run ^ready$
+signal run INT
+end run
+$ {python} -I -c "import os; print(sorted(os.listdir('tmp')))"
+//--- answers.sb
+module Answers
+
+import Sable.IO
+import Sable.Process
+
+@main
+async fn main() {
+    let signals = try! Signals.on([.Interrupt])
+    print("ready")
+    Console.flush()
+    for await signal in signals {
+        print("answered \(signal == .Interrupt)")
+        Process.exit(3)
+    }
+}
+//=== what-a-killed-command-left-a-later-one-removes-and-never-what-is-in-use
+//@ steps
+//@ timeout: 600
+//@ env: TMP={case}/tmp TEMP={case}/tmp TMPDIR={case}/tmp
+// #1035: 'others' is run by 'sable run', so its own directory is one of those
+// it counts: beside it are, first, that of a command killed whose program
+// still runs and that of one running; then, once the program has ended, the
+// running one's alone; and one that no 'sable' made in this way is not
+// touched.
+$ {python} -I -c "import os; os.mkdir('tmp')"
+write tmp/sable-run-other/kept.txt ""
+start killed sable run waits.sb
+wait killed ^waiting$
+start running sable run waits.sb
+wait running ^waiting$
+$ {python} -I -c "import os; os.kill({killed.pid}, 9)"
+sable run others.sb
+kill killed
+until ^2$ -- sable run others.sb
+end running
+$ {python} -I -c "import os; print(sorted(os.listdir('tmp')))"
+//--- waits.sb
+import Sable.IO
+
+print("waiting")
+Console.flush()
+_ = Console.readLine()
+//--- others.sb
+import Sable.IO
+
+print(try! Directory.list("tmp").count - 1)

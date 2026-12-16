@@ -1143,6 +1143,10 @@ static void signal_let_go(int signal);
 static void signal_arrived(int signal);
 // The signal sent to this process.
 static bool signal_raise(int signal);
+// Whether this process ignores it now; and this process ended as it ends one
+// that does nothing about it.
+static bool signal_ignored(int signal);
+static void signal_end(int signal);
 
 // ---- Service managers ------------------------------------------------------
 

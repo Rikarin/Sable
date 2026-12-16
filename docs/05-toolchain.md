@@ -64,6 +64,20 @@ object a line on standard output — `severity`, `code`, `message`, `file`,
 `--offline`; and `sable -V` prints the version. None of them changes what a
 build produces.
 
+**A command that is stopped.** What a command writes to the temporary
+directory is all in one directory of its own there, `sable-<command>-…`,
+which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
+`test` and `bench` end what they started, remove it, and end as the signal
+ends a program, so that a shell is told so (on Windows with
+`STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
+signal is the program's, which may catch it: `sable run` waits for it, and
+ends by the signal if the program did, else with the program's exit code. A
+command that is killed leaves its directory to a later one, which removes it
+when it makes its own: the process that made a directory holds a lock on the
+file `in-use` in it, which the system lets go with the process, and the
+directory stays while any process still runs a program in it
+(compiler/src/CodeGen/Scratch.sb).
+
 **Commands of packages.** A name that is no built-in command runs the
 executable `sable-<name>`, as git and cargo run theirs (#786): `sable db
 migrate` is `sable-db migrate`. It is looked for, in order, among the

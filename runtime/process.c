@@ -597,6 +597,16 @@ bool sable_signal_raise(int64_t signal) {
     return signal_raise((int)signal);
 }
 
+// What the compiler asks, which catches the signals to end only to remove
+// what it wrote first (compiler/src/Driver/Interrupts.sb).
+int64_t sable_signal_ignored(int64_t signal) {
+    return signal_ignored((int)signal) ? 1 : 0;
+}
+
+void sable_signal_end(int64_t signal) {
+    signal_end((int)signal);
+}
+
 // ---- This process ---------------------------------------------------------------
 
 // The program ended here, as main returning the status would end it, but

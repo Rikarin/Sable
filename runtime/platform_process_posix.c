@@ -1297,6 +1297,24 @@ static bool signal_raise(int number) {
     return kill(getpid(), number) == 0;
 }
 
+static bool signal_ignored(int number) {
+    struct sigaction action;
+    return number > 0 && number < NSIG && sigaction(number, NULL, &action) == 0 && !(action.sa_flags & SA_SIGINFO) && action.sa_handler == SIG_IGN;
+}
+
+static void signal_end(int number) {
+    terminal_restore();
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = SIG_DFL;
+    sigaction(number, &action, NULL);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, number);
+    pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+    kill(getpid(), number);
+}
+
 // ---- Service managers ------------------------------------------------------
 
 // Windows' alone.

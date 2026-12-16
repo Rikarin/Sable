@@ -1,0 +1,202 @@
+module Compiler.CodeGen
+
+// Where a command keeps what it needs only while it runs: what clang and the
+// linker are given and write, a harness and the program 'sable run' builds,
+// a download (#935, #1035).
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+
+/// One directory of the temporary directory for all a command makes there,
+/// 'sable-<command>-<letters>', made when the first of it is. A command that
+/// ends, whether by itself or stopped (Interrupts), removes it whole.
+///
+/// One that is killed cannot, so each also removes, as it makes its own, what
+/// the killed have left. Such a directory is told from one in use by its
+/// lock: the process that made it holds a lock on a file in it, which the
+/// system lets go however the process ends. The program 'sable run' started
+/// may have outlived it, and runs on from the directory: while any process
+/// runs a program of it, or was given a path in it, it is left for a later
+/// command. Nothing is judged by its age.
+public struct Scratch {
+    /// The file the process that made a directory holds locked. It has a
+    /// byte in it once it is: an empty one is of a directory being made.
+    static var lockName: String => "in-use"
+
+    struct State {
+        /// What the directory is named for: the command.
+        var command = "build"
+        var directory: FilePath? = none
+        var lock: FileHandle? = none
+
+        /// Directories made elsewhere, beside what is built (NativeBuild.linkIn).
+        var elsewhere: Set<String> = Set()
+
+        init() { }
+    }
+
+    static let state: Mutex<State> = Mutex(State())
+
+    /// The command the directory is named for.
+    public static fn forCommand(_ name: String) {
+        Scratch.state.withLock { (state: inout State) in
+            state.command = name
+        }
+    }
+
+    /// A new empty directory in the command's own.
+    public static fn directory(startingWith start: String) throws(IoError) -> TempDirectory {
+        return try Temp.directory(startingWith: start, in: try Scratch.own())
+    }
+
+    /// One beside what is being built, which a stopped command removes too.
+    public static fn directory(startingWith start: String, beside place: String) throws(IoError) -> TempDirectory {
+        let made = try Temp.directory(startingWith: start, in: FilePath(place))
+        _ = Scratch.state.withLock { (state: inout State) in
+            state.elsewhere.insert("\(made.path)")
+        }
+
+        return made
+    }
+
+    /// The command's own directory, made the first time.
+    static fn own() throws(IoError) -> FilePath {
+        return try Scratch.state.withLock { (state: inout State) throws(IoError) in
+            if let made = state.directory {
+                return made
+            }
+
+            let made = try Temp.directory(startingWith: "sable-\(state.command)-").keep()
+            state.directory = made
+            state.lock = Scratch.locked(made)
+            Scratch.removeAbandoned(in: Environment.temporaryDirectory.absolute(), but: made.fileName ?? "")
+            return made
+        }
+    }
+
+    /// The lock of a directory just made; none where the file system has no
+    /// locks, and the directory is then never taken for an abandoned one.
+    static fn locked(_ directory: FilePath) -> FileHandle? {
+        let path = directory.appending(Scratch.lockName)
+        do {
+            let file = try File.open(path, options: .writing)
+            // Waits for no one but another command looking at it.
+            try file.lock()
+            try file.write([0x31])
+            try file.flush()
+            return file
+        } catch {
+            _ = try? File.remove(path)
+            return none
+        }
+    }
+
+    /// Removes the directories whose commands were killed and that nothing
+    /// is run from any more.
+    static fn removeAbandoned(in temporary: FilePath, but own: String) {
+        guard let names = try? Directory.list(temporary) else {
+            return
+        }
+
+        var abandoned: (name: String, lock: FileHandle)[>..] = []
+        for name in names {
+            let path = temporary.appending(name).appending(Scratch.lockName)
+            guard name.hasPrefix("sable-"), name != own, File.exists(path) else {
+                continue
+            }
+
+            var options = OpenOptions()
+            options.read = true
+            options.write = true
+            guard let lock = try? File.open(path, options: options) else {
+                continue
+            }
+
+            if (try? lock.tryLock()) == true, let metadata = try? lock.metadata(), metadata.size > 0 {
+                abandoned.append((name: name, lock: lock))
+            } else {
+                lock.close()
+            }
+        }
+
+        // Asked only where there is something to remove: the processes there
+        // are, which may take a while to list. Where they cannot be, nothing
+        // is removed.
+        let running = abandoned.isEmpty ? none : try? Process.list()
+        for each in abandoned {
+            each.lock.close()
+            if let processes = running, !processes.contains(where: { Scratch.uses($0, each.name) }) {
+                _ = Scratch.clear(temporary.appending(each.name))
+            }
+        }
+    }
+
+    /// Whether a process runs a program of the directory, or was given a
+    /// path in it: by its name, which is no one else's, as a system may say
+    /// the directories above it another way than the environment does.
+    static fn uses(_ process: RunningProcess, _ name: String) -> Bool {
+        return (process.executablePath?.contains(name) ?? false) || (process.arguments?.contains(where: { $0.contains(name) }) ?? false)
+    }
+
+    /// Removes a directory, its lock's file last: where something in it
+    /// cannot be removed yet, it stays one a later command will. Whether it
+    /// is gone.
+    static fn clear(_ directory: FilePath) -> Bool {
+        var emptied = true
+        for name in (try? Directory.list(directory)) ?? [] {
+            if name == Scratch.lockName {
+                continue
+            }
+
+            let path = directory.appending(name)
+            if (try? Directory.remove(path, recursive: true)) == none && (try? File.remove(path)) == none {
+                emptied = false
+            }
+        }
+
+        return emptied && (try? Directory.remove(directory, recursive: true)) != none
+    }
+
+    /// Removes the command's directory with all in it, as it ends. Windows
+    /// keeps a program's file while anything runs it and, briefly, after it
+    /// ends (a virus scanner reading it): tried again for about two seconds,
+    /// and what is held still is left to a later command.
+    public static fn remove() {
+        let (own, lock, elsewhere) = Scratch.state.withLock { (state: inout State) in
+            let held = (state.directory, state.lock, state.elsewhere)
+            state.directory = none
+            state.lock = none
+            state.elsewhere = Set()
+            return held
+        }
+
+        for path in elsewhere {
+            _ = try? Directory.remove(path, recursive: true)
+        }
+
+        guard let directory = own else {
+            return
+        }
+
+        lock?.close()
+        Scratch.retried { Scratch.clear(directory) || !Directory.exists(directory) }
+    }
+
+    /// Does what may have to wait for another process to let go of a file,
+    /// until it is done, for about two seconds on Windows and once elsewhere.
+    public static fn retried(_ done: () -> Bool) {
+        #if os(windows)
+        var wait = 10
+        var waited = 0
+        while !done() && waited < 2_000 {
+            Thread.sleep(.milliseconds(wait))
+            waited += wait
+            wait = wait * 2 < 250 ? wait * 2 : 250
+        }
+        #else
+        _ = done()
+        #endif
+    }
+}

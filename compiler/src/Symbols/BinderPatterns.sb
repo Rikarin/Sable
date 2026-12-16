@@ -562,6 +562,7 @@ extension Binder {
 
         for armSyntax in syntax.arms {
             pushScope()
+            pushNarrowing(narrowingsLeft(subject, remaining))
 
             var patterns: BoundPattern[>..] = []
             var guardExpression: BoundExpression? = none
@@ -627,10 +628,11 @@ extension Binder {
                 arms.append(BoundMatchArm(caseBlock.node, patterns, guardExpression, BoundBlock(caseBlock.node, [], statements)))
             }
 
+            popNarrowing()
             popScope()
 
             if guardExpression == none {
-                remaining = Binder.remaining(remaining, patterns)
+                remaining = self.remaining(remaining, patterns)
             }
         }
 
@@ -681,8 +683,8 @@ extension Binder {
 
     /// One of an arm's patterns. A bare 'let v', after arms that took some
     /// of the subject's values, binds what is left: the value after 'none',
-    /// as '.Some(let v)' would; the last case of a union after the others,
-    /// as 'let v as T' would.
+    /// as '.Some(let v)' would; the members of a union the arms before did
+    /// not take, as 'let v as T' would (#1002).
     fn bindArmPattern(_ pattern: PatternSyntax, _ subject: TypeSymbol, _ remaining: TypeSymbol) -> BoundPattern {
         let saved = comparingNames
         comparingNames = true
@@ -692,9 +694,6 @@ extension Binder {
     }
 
     fn bindArmPatternCore(_ pattern: PatternSyntax, _ subject: TypeSymbol, _ remaining: TypeSymbol) -> BoundPattern {
-        // Only a single type is narrowed to: a binding of it reads it
-        // straight out of the subject, where several left would be a union
-        // of their own, which the subject would have to be converted to.
         // '(let v)' is 'let v'.
         var inner = pattern.node
         while let parenthesized = ParenthesizedPatternSyntax.cast(inner) {
@@ -702,36 +701,36 @@ extension Binder {
         }
 
         // A bare name is compared, not bound (#890).
-        if BindingPatternSyntax.cast(inner)?.letOrVarKeyword == none || remaining.equals(subject) || remaining.isError || remaining is StructuralUnionTypeSymbol {
+        if BindingPatternSyntax.cast(inner)?.letOrVarKeyword == none || remaining.equals(subject) || remaining.isError {
             return bindPattern(pattern, subject)
         }
 
-        let binding = bindPattern(pattern, remaining) as! BoundBindingPattern
-        if let optional = subject as? OptionalTypeSymbol, remaining.equals(optional.underlyingType) {
-            return BoundSomePattern(pattern.node, optional, binding)
+        // A value that may be 'none' still is bound as the optional it is.
+        let optional = subject as? OptionalTypeSymbol
+        if optional != none && Binder.optionalDepth(remaining) == Binder.optionalDepth(subject) {
+            return bindPattern(pattern, subject)
         }
 
-        return BoundTypeTestPattern(pattern.node, subject, remaining, binding.local)
-    }
-
-    /// What of 'type' an unguarded arm leaves for the arms after it: an
-    /// optional without 'none', a union without the cases it tested for.
-    static fn remaining(_ type: TypeSymbol, _ patterns: BoundPattern[>..]) -> TypeSymbol {
-        var left = type
-        var alternatives: BoundPattern[>..] = []
-        for pattern in patterns {
-            Binder.alternatives(pattern, &alternatives)
-        }
-
-        for pattern in alternatives {
-            if let optional = left as? OptionalTypeSymbol, let literal = pattern as? BoundLiteralPattern, literal.value == none {
-                left = optional.underlyingType
-            } else if let test = pattern as? BoundTypeTestPattern, let cases = StructuralUnionTypeSymbol.of(left), cases.cases.contains(where: { $0.equals(test.testedType) }) {
-                left = StructuralUnionTypeSymbol.create(cases.cases.filter { !$0.equals(test.testedType) })
+        // One member left is bound as the type it is. Several are the union
+        // the value is in, read as a union of those: it goes where the whole
+        // union does too, with nothing moved from one to the other. Not a
+        // @noncopy one, which cannot be lent as a smaller one.
+        let held = optional?.underlyingType ?? subject
+        if remaining is OptionalTypeSymbol || remaining.equals(held) || StructuralUnionTypeSymbol.of(remaining) != none {
+            let binding = bindPattern(pattern, held)
+            if let local = (binding as? BoundBindingPattern)?.local, !(remaining is OptionalTypeSymbol), !remaining.equals(held), !isNoncopyableUnion(remaining) {
+                narrowed[narrowed.count - 1][local] = [remaining]
             }
+
+            if let optional {
+                return BoundSomePattern(pattern.node, optional, binding)
+            }
+
+            return binding
         }
 
-        return left
+        let member = bindPattern(pattern, remaining) as! BoundBindingPattern
+        return Binder.typeTestPattern(pattern.node, subject, remaining, member.local)
     }
 
     /// Takes back what a '@Sendable' payload said of the names a pattern binds.

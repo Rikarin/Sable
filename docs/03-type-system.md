@@ -297,6 +297,22 @@ the type itself, a class derived from it, a type that conforms to the protocol
 (`case let n as any Named`), and, for a narrower union, its own members. One that
 only some values of a member match, as a subclass, covers nothing.
 
+What the cases before it cover, without a `where`, is not left for a case: a plain
+`let s` is of the members left, as one type or a smaller union, and so is the
+subject, where it is a local or a parameter, in that case and in `default`:
+
+```sable
+fn f(_ u: Dog | Int | String) -> Int => match u {
+    case let d as any Named => 1
+    case let i as Int => i
+    case let s => s.count             // s: String, and so is u
+}
+```
+
+Several members left are a smaller union that also goes where the whole one does.
+A value that may still be `none` stays the optional it is, and a `@noncopy` union
+of which several members are left stays whole.
+
 `@frozen` unions promise never to gain a case, so downstream modules may match
 them exhaustively without `default`. Non-`@frozen` public unions require a
 `default` in other modules — this is the library-evolution escape valve and it

@@ -72,6 +72,83 @@ extension Binder {
         return Binder.isAlwaysA(conversions.classify(known, tested, false))
     }
 
+    /// A union without the members each value of which is one of the type
+    /// tested for, what a test that failed leaves of it; itself where that
+    /// leaves nothing, and any other type.
+    fn without(_ type: TypeSymbol, _ tested: TypeSymbol) -> TypeSymbol {
+        guard let structural = StructuralUnionTypeSymbol.of(type) else {
+            return type
+        }
+
+        let left = structural.cases.filter { !Conversions.isAlways($0, tested, conversions.equivalence) }
+        return left.isEmpty || left.count == structural.cases.count ? type : StructuralUnionTypeSymbol.create(left)
+    }
+
+    /// What of 'type' an unguarded arm leaves for the arms after it: an
+    /// optional without 'none', a union without the members it took.
+    fn remaining(_ type: TypeSymbol, _ patterns: BoundPattern[>..]) -> TypeSymbol {
+        var alternatives: BoundPattern[>..] = []
+        for pattern in patterns {
+            Binder.alternatives(pattern, &alternatives)
+        }
+
+        var left = type
+        for pattern in alternatives {
+            left = remaining(left, after: pattern)
+        }
+
+        return left
+    }
+
+    fn remaining(_ left: TypeSymbol, after pattern: BoundPattern) -> TypeSymbol {
+        // Whether an arm before took the 'none' of what the pattern asks.
+        let unwrapped = Binder.optionalDepth(left) < Binder.optionalDepth(pattern.inputType)
+        if let held = pattern as? BoundSomePattern {
+            if unwrapped {
+                return remaining(left, after: held.payload)
+            }
+
+            guard let optional = left as? OptionalTypeSymbol else {
+                return left
+            }
+
+            let value = remaining(optional.underlyingType, after: held.payload)
+            return value.equals(optional.underlyingType) ? left : OptionalTypeSymbol(value)
+        }
+
+        if let literal = pattern as? BoundLiteralPattern, literal.value == none, !unwrapped, let optional = left as? OptionalTypeSymbol {
+            return optional.underlyingType
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            return remaining(remaining(left, after: either.left), after: either.right)
+        }
+
+        if let test = pattern as? BoundTypeTestPattern, !(pattern.inputType is OptionalTypeSymbol) {
+            return without(left, test.testedType)
+        }
+
+        return left
+    }
+
+    /// What the arms before it left of a 'match''s subject says of the
+    /// binding that is, in an arm's 'where' and its body: 'default' after
+    /// 'case is Int' of an 'Int | String' reads a String (#1002). Nothing
+    /// where it may be 'none' still, or is a @noncopy union of several
+    /// members, which cannot be lent as a smaller one.
+    fn narrowingsLeft(_ subject: BoundExpression, _ remaining: TypeSymbol) -> Narrowings {
+        guard subject is BoundLocalAccess || subject is BoundParameterAccess, let binding = Binder.bindingOf(subject),
+            !remaining.equals(subject.type), !remaining.isError, !(remaining is OptionalTypeSymbol), !isNoncopyableUnion(remaining) else {
+            return [:]
+        }
+
+        return [binding: [remaining]]
+    }
+
+    fn isNoncopyableUnion(_ type: TypeSymbol) -> Bool {
+        return StructuralUnionTypeSymbol.of(type)?.cases.contains(where: { Copyability.isNoncopyable($0) }) ?? false
+    }
+
     /// The types a narrowed binding is known to have besides the one it is
     /// read as: those earlier tests gave it, the last first, and the one it
     /// is declared. Empty for any other expression, and for a binding that

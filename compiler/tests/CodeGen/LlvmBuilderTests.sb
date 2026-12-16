@@ -144,6 +144,93 @@ fn namesAreTakenBeforehandOrGiven() {
     expect(text == "  %t1 = add i8 %p0, %p0\n  %t0 = or i8 %t1, %p0\n  %held = and i8 %t1, %p0\n")
 }
 
+/// A function is its parameters and its blocks, which are placed in one
+/// order and written in another; what is known of it last is said of it last.
+@test
+fn functions() {
+    let builder = LlvmBuilder(LlvmModule())
+    let given = builder.define(
+        "$f",
+        .i64,
+        [(type: .pointer, name: "place"), (type: .i64, name: "p0")],
+        attributes: LlvmAttributes(function: [.NoUnwind], result: [.NoUndefined], parameters: [[.NoAlias]]),
+        linkage: .HiddenOnce,
+        subprogram: LlvmMetadata(handle: 4)
+    )
+    let first = builder.block(named: "bb0")
+    let last = builder.block(named: "bb1")
+    builder.place(last)
+    builder.place(first)
+    builder.open(first)
+    builder.store(given[1], given[0])
+    builder.branch(last)
+    builder.open(last)
+    builder.place = LlvmMetadata(handle: 12)
+    builder.returns(given[1])
+    builder.complete(attributes: [.NoInline, .Cold, .Named("target-features", "+avx2")], inComdat: true)
+    expect(builder.written == "define linkonce_odr hidden noundef i64 @$f(ptr noalias %place, i64 %p0) nounwind noinline cold \"target-features\"=\"+avx2\" comdat !dbg !4 {\nbb1:\n  ret i64 %p0, !dbg !12\nbb0:\n  store i64 %p0, ptr %place\n  br label %bb1\n}\n")
+}
+
+/// A phi made before its values: first in a block placed, and in one
+/// started there, its values in the order they are given.
+@test
+fn phisWhoseValuesComeLater() {
+    let builder = LlvmBuilder(LlvmModule())
+    let given = builder.define("f", .void, [(type: .i1, name: "p0")])
+    let entry = builder.block(named: "bb0")
+    let loop = builder.block(named: "bb1")
+    builder.place(entry)
+    builder.place(loop)
+    builder.open(loop)
+    let turn = builder.phi(.i64)
+    let zero = builder.integer(.i64, 0)
+    builder.open(entry)
+    builder.addIncoming(turn, zero, from: entry)
+    builder.branch(loop)
+    builder.open(loop)
+    let inner = builder.block("inner")
+    let before = builder.here()
+    builder.branch(inner)
+    builder.start(inner)
+    let count = builder.phi(.i64)
+    builder.addIncoming(count, turn, from: before)
+    let more = builder.binary(.Add, count, builder.integer(.i64, 1))
+    builder.addIncoming(count, more, from: inner)
+    builder.addIncoming(turn, more, from: inner)
+    builder.branch(if: given[0], inner, loop)
+    builder.complete()
+    expect(builder.written == "define internal void @f(i1 %p0) {\nbb0:\n  br label %bb1\nbb1:\n  %t0 = phi i64 [ 0, %bb0 ], [ %t2, %inner0 ]\n  br label %inner0\ninner0:\n  %t1 = phi i64 [ %t0, %bb1 ], [ %t2, %inner0 ]\n  %t2 = add i64 %t1, 1\n  br i1 %p0, label %inner0, label %bb1\n}\n")
+}
+
+/// Storage whose size is known as the function starts, and a step that may
+/// leave the storage it starts in.
+@test
+fn storageSizedAtRunTime() {
+    let text = built([.pointer, .i64]) { b, p in
+        let room = b.slot(bytes: b.atEntry { b.binary(.Multiply, p[1], b.integer(.i64, 4), wraps: .Never) }, align: 16)
+        b.store(b.float(.double, 1.5), room)
+        _ = b.advance(p[0], by: p[1], .i8, inBounds: false)
+        _ = b.partAddress(p[0], .structure([.i8, .i64]), after: p[1], [1])
+    }
+
+    expect(text == "  %t0 = mul nuw nsw i64 %p1, 4\n  %t1 = alloca i8, i64 %t0, align 16\n  store double 0x3FF8000000000000, ptr %t1\n  %t2 = getelementptr i8, ptr %p0, i64 %p1\n  %t3 = getelementptr inbounds { i8, i64 }, ptr %p0, i64 %p1, i32 1\n")
+}
+
+/// What is built where the function starts is at no place of the source.
+@test
+fn placesInTheSource() {
+    let text = built([.pointer]) { b, p in
+        b.place = LlvmMetadata(handle: 7)
+        let slot = b.slot(.pointer, as: b.name(p[0], ".debug"))
+        b.atEntry { b.store(p[0], slot) }
+        b.declareVariable(LlvmMetadata(handle: 8), slot, [.Dereference, .Offset(16)], at: b.place)
+        b.call("sable_trap", .void, [])
+        b.unreachable(placed: false)
+    }
+
+    expect(text == "  %p0.debug = alloca ptr\n  store ptr %p0, ptr %p0.debug\n  call void @llvm.dbg.declare(metadata ptr %p0.debug, metadata !8, metadata !DIExpression(DW_OP_deref, DW_OP_plus_uconst, 16)), !dbg !7\n  call void @sable_trap(), !dbg !7\n  unreachable\n")
+}
+
 /// Every function of LLVM's C API that the builder's comments name is one
 /// sable-llvm has.
 @test

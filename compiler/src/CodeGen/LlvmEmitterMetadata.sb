@@ -58,7 +58,7 @@ extension LlvmEmitter {
 
     /// The runtime's 'SableWitnessTable', but for its requirements, which
     /// follow inline ('witnessTableEntries' bytes on).
-    var witnessTableRecord: String => "{ \(refType), i64, \(refType), i64, \(refType), i64, \(refType), i64 }"
+    var witnessTableRecord: LlvmType => .structure([llvmRefType, .i64, llvmRefType, .i64, llvmRefType, .i64, llvmRefType, .i64])
 
     // 'relative' (declared with the class): whether the records' pointers
     // to data are relative (#300, 'SableRef' in runtime/objects.c): the
@@ -71,7 +71,9 @@ extension LlvmEmitter {
     // absolute everywhere: a call through one is as quick as before.
 
     /// The LLVM type of a record's pointer to data.
-    var refType: String => relative ? "i64" : "ptr"
+    var llvmRefType: LlvmType => relative ? .i64 : .pointer
+
+    var refType: String => llvmRefType.spelling
 
     /// A null 'SableRef', typed.
     var nullRef: String => relative ? "i64 0" : "ptr null"
@@ -112,21 +114,6 @@ extension LlvmEmitter {
         }
 
         return (type: "[\(targets.count) x \(refType)]", value: "[\(refs.joined(separator: ", "))]")
-    }
-
-    /// Instructions that read the 'SableRef' at 'address' into 'result', a
-    /// 'ptr': a load, and where records are relative, the distance's
-    /// decoding. Each reads metadata or a witness table, which never
-    /// changes ('invariantLoad').
-    fn loadRef(_ result: String, _ address: String) -> String {
-        if !relative {
-            return "  \(result) = load ptr, ptr \(address)\(LlvmEmitter.invariantLoad)\n"
-        }
-
-        return "  \(result).bits = load i64, ptr \(address)\(LlvmEmitter.invariantLoad)\n"
-            + "  \(result).null = icmp eq i64 \(result).bits, 0\n"
-            + "  \(result).at = getelementptr i8, ptr \(address), i64 \(result).bits\n"
-            + "  \(result) = select i1 \(result).null, ptr null, ptr \(result).at\n"
     }
 
     /// Where a witness table's requirements start, in bytes.
@@ -1148,16 +1135,29 @@ extension FunctionEmitter {
         return false
     }
 
+    /// What the 'SableRef' at the address points at: a load, and where
+    /// records are relative, the distance's decoding. Each reads metadata or
+    /// a witness table, which never changes ('LoadFacts.unchanging').
+    fn loadRef(_ address: LlvmValue) -> LlvmValue {
+        if !emitter.relative {
+            return builder.load(.pointer, address, facts: LoadFacts.unchanging)
+        }
+
+        let name = builder.name()
+        let bits = builder.load(.i64, address, facts: LoadFacts.unchanging, as: name.step(".bits"))
+        let absent = builder.compare(.Equal, bits, builder.integer(.i64, 0), as: name.step(".null"))
+        let at = builder.advance(address, by: bits, .i8, inBounds: false, as: name.step(".at"))
+        return builder.select(absent, builder.null(), at, as: name)
+    }
+
     /// A load of the pointer at an index of one of a witness table's arrays, its field 'field'.
     fn tableEntry(_ table: String, _ field: Int, _ index: Int) -> String {
         let at = fresh()
-        line("\(at) = getelementptr inbounds \(emitter.witnessTableRecord), ptr \(table), i32 0, i32 \(field)")
-        let array = fresh()
-        raw(emitter.loadRef(array, at))
+        line("\(at) = getelementptr inbounds \(emitter.witnessTableRecord.spelling), ptr \(table), i32 0, i32 \(field)")
+        let array = loadRef(at)
         let slot = fresh()
         line("\(slot) = getelementptr inbounds \(emitter.refType), ptr \(array), i64 \(index)")
-        let entry = fresh()
-        raw(emitter.loadRef(entry, slot))
+        let entry = loadRef(slot)
         return "getelementptr i8, ptr \(entry), i64 0"
     }
 
@@ -1171,11 +1171,11 @@ extension FunctionEmitter {
     /// A witness of the metadata's value-witness table (MetadataBuiltin's 'Witness').
     fn metadataWitness(_ metadata: String, _ witness: Int) -> String {
         let table = fresh()
-        line("\(table) = load ptr, ptr \(metadataField(metadata, LlvmEmitter.metadataWitnessesField))\(LlvmEmitter.invariantLoad)")
+        line("\(table) = load ptr, ptr \(metadataField(metadata, LlvmEmitter.metadataWitnessesField))\(LlvmText.facts(LoadFacts.unchanging))")
         let at = fresh()
         line("\(at) = getelementptr inbounds %SableValueWitnesses, ptr \(table), i32 0, i32 \(witness)")
         let witnessFunction = fresh()
-        line("\(witnessFunction) = load ptr, ptr \(at)\(LlvmEmitter.invariantLoad)")
+        line("\(witnessFunction) = load ptr, ptr \(at)\(LlvmText.facts(LoadFacts.unchanging))")
         return witnessFunction
     }
 
@@ -1223,7 +1223,7 @@ extension FunctionEmitter {
                     index = LlvmEmitter.metadataFieldCountField
                 }
 
-                line("\(result()) = load i64, ptr \(metadataField(operands[0], index))\(LlvmEmitter.metadataFieldFacts)")
+                line("\(result()) = load i64, ptr \(metadataField(operands[0], index))\(LlvmText.facts(LoadFacts.metadataField))")
                 return true
             }
 
@@ -1292,7 +1292,7 @@ extension FunctionEmitter {
                 line("\(header) = load ptr, ptr \(operands[0])")
                 let at = fresh()
                 line("\(at) = getelementptr inbounds \(LlvmEmitter.objectMetadataHead), ptr \(header), i32 0, i32 \(LlvmEmitter.objectMetadataTypeField)")
-                line("\(result()) = load ptr, ptr \(at)\(LlvmEmitter.invariantLoad)")
+                line("\(result()) = load ptr, ptr \(at)\(LlvmText.facts(LoadFacts.unchanging))")
                 return true
             }
 
@@ -1348,7 +1348,7 @@ extension FunctionEmitter {
             case "box_project" => {
                 let alignment = fresh()
                 let offset = fresh()
-                line("\(alignment) = load i64, ptr \(metadataField(operands[1], LlvmEmitter.metadataAlignmentField))\(LlvmEmitter.metadataFieldFacts)")
+                line("\(alignment) = load i64, ptr \(metadataField(operands[1], LlvmEmitter.metadataAlignmentField))\(LlvmText.facts(LoadFacts.metadataField))")
                 let wider = fresh()
                 line("\(wider) = icmp ugt i64 \(alignment), \(LlvmEmitter.objectHeaderSize)")
                 line("\(offset) = select i1 \(wider), i64 \(alignment), i64 \(LlvmEmitter.objectHeaderSize)")
@@ -1419,8 +1419,8 @@ extension FunctionEmitter {
 
             // An error of one, boxed as 'any Error' by its type's eraser, which the runtime finds.
             case "union_inject" => {
-                let unionMetadata = opaqueMetadata(builtin.operands[0].type)
-                let payloadMetadata = opaqueMetadata((builtin.operands[1].type as! AddressType).pointee)
+                let unionMetadata = opaqueMetadataText(builtin.operands[0].type)
+                let payloadMetadata = opaqueMetadataText((builtin.operands[1].type as! AddressType).pointee)
                 line("call void @sable_union_inject(ptr \(operands[0]), ptr \(unionMetadata), ptr \(operands[1]), ptr \(payloadMetadata))")
                 return true
             }
@@ -1431,7 +1431,7 @@ extension FunctionEmitter {
             }
 
             case "opaque_erase_error" => {
-                let errorMetadata = opaqueMetadata(builtin.operands[0].type)
+                let errorMetadata = opaqueMetadataText(builtin.operands[0].type)
                 line("\(result()) = call ptr @sable_opaque_erase_error(ptr \(operands[0]), ptr \(errorMetadata))")
                 return true
             }
@@ -1541,13 +1541,13 @@ extension FunctionEmitter {
             let slot = fresh()
             // The requirements are pointers: 4 bytes each on wasm32 (#483).
             line("\(slot) = getelementptr inbounds i8, ptr \(operands[0]), i64 \(LlvmEmitter.witnessTableEntries + LlvmEmitter.pointerBytes * index)")
-            line("\(result()) = load ptr, ptr \(slot)\(LlvmEmitter.invariantLoad)")
+            line("\(result()) = load ptr, ptr \(slot)\(LlvmText.facts(LoadFacts.unchanging))")
             return true
         }
 
         // An opaque type's metadata, found where the function starts.
         if builtin.name.hasPrefix("opaque_metadata:") {
-            names[builtin] = opaqueMetadata(OpaqueType(builtin.name.slice(from: "opaque_metadata:".count, to: builtin.name.count)))
+            names[builtin] = opaqueMetadataText(OpaqueType(builtin.name.slice(from: "opaque_metadata:".count, to: builtin.name.count)))
             return true
         }
 

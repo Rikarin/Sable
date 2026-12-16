@@ -254,6 +254,54 @@ fn phisWhoseValuesComeLater() {
     expect(builder.written == "define internal void @f(i1 %p0) {\nbb0:\n  br label %bb1\nbb1:\n  %turn = phi i64 [ 0, %bb0 ], [ %t1, %inner0 ]\n  br label %inner0\ninner0:\n  %t0 = phi i64 [ %turn, %bb1 ], [ %t1, %inner0 ]\n  %t1 = add i64 %t0, 1\n  br i1 %p0, label %inner0, label %bb1\n}\n")
 }
 
+/// What C's calling conventions ask for: a struct on the stack, a function
+/// of any arguments, one a Windows DLL exports, and those kept for the link.
+@test
+fn functionsOfCs() {
+    let owner = LlvmModule()
+    let pair = LlvmType.structure([.i64, .i8])
+    let first = LlvmAttributes(result: [.SignExtended], parameters: [[.ByValue(pair), .Aligned(8)]])
+    owner.declare("\"c_log\"", .i8, [.pointer, .i32], variadic: true, attributes: first)
+    owner.declare("c_any", .void, [], variadic: true)
+    owner.keep(["\"frame\"", "\"draw\""])
+    expect(owner.declares("c_any"))
+    expect(owner.declarations.build() == "declare signext i8 @\"c_log\"(ptr byval({ i64, i8 }) align 8, i32, ...)\ndeclare void @c_any(...)\n@llvm.compiler.used = appending global [2 x ptr] [ptr @\"frame\", ptr @\"draw\"], section \"llvm.metadata\"\n\n")
+    let builder = LlvmBuilder(owner)
+    let given = builder.define("e", .i8, [(type: .pointer, name: "c0")], attributes: first, linkage: .Exported)
+    let entry = builder.block(named: "entry")
+    builder.place(entry)
+    builder.open(entry)
+    let made = builder.callVariadic("\"c_log\"", .i8, [given[0], builder.integer(.i32, 1), builder.float(.double, 1.5)], fixed: 2, attributes: LlvmAttributes(parameters: first.parameters))
+    builder.callVariadic("c_any", .void, [], fixed: 0)
+    builder.returns(made)
+    builder.complete()
+    expect(builder.written == "define dllexport signext i8 @e(ptr byval({ i64, i8 }) align 8 %c0) {\nentry:\n  %t0 = call i8 (ptr, i32, ...) @\"c_log\"(ptr byval({ i64, i8 }) align 8 %c0, i32 1, double 0x3FF8000000000000)\n  call void (...) @c_any()\n  ret i8 %t0\n}\n")
+}
+
+/// A builder that has completed a function builds another, which has nothing
+/// of the first.
+@test
+fn oneFunctionAfterAnother() {
+    let builder = LlvmBuilder(LlvmModule())
+    for name in ["first", "second"] {
+        let given = builder.define(name, .i64, [(type: .i1, name: "p0")])
+        let entry = builder.block("bb")
+        let there = builder.block("bb")
+        builder.place(entry)
+        builder.place(there)
+        builder.open(there)
+        let value = builder.phi(.i64)
+        builder.returns(value)
+        builder.open(entry)
+        let slot = builder.slot(.i64)
+        let loaded = builder.load(.i64, slot)
+        builder.branch(if: given[0], there, there)
+        builder.addIncoming(value, loaded, from: entry)
+        builder.complete()
+        expect(builder.written == "define internal i64 @\(name)(i1 %p0) {\nbb0:\n  %t1 = alloca i64\n  %t2 = load i64, ptr %t1\n  br i1 %p0, label %bb1, label %bb1\nbb1:\n  %t0 = phi i64 [ %t2, %bb0 ]\n  ret i64 %t0\n}\n")
+    }
+}
+
 /// Storage whose size is known as the function starts, and a step that may
 /// leave the storage it starts in.
 @test

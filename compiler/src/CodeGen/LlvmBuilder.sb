@@ -219,6 +219,10 @@ public union LlvmAttribute {
     /// The parameter is where the result, of the type, is to be written.
     ResultPlace(LlvmType)
 
+    /// The parameter is a value of the type, which a call copies onto the
+    /// stack, and the function has the address of the copy ('byval').
+    ByValue(LlvmType)
+
     /// One LLVM's own code has no number for, and its value: a target's, as
     /// 'target-features' (LLVMCreateStringAttribute).
     Named(String, String)
@@ -239,9 +243,14 @@ public struct LlvmAttributes {
     }
 }
 
-/// Who a definition is for (LLVMSetLinkage, LLVMSetVisibility).
+/// Who a definition is for (LLVMSetLinkage, LLVMSetVisibility,
+/// LLVMSetDLLStorageClass).
 public enum LlvmLinkage {
     External
+
+    /// What loads the Windows DLL it is in too, which finds nothing there
+    /// that is not marked so ('dllexport').
+    Exported
 
     /// The program's other units', and nobody's outside it.
     Hidden
@@ -287,8 +296,9 @@ public final class LlvmModule {
     public init() { }
 
     /// Declares a function that is called here and defined elsewhere
-    /// (LLVMFunctionType, LLVMAddFunction, LLVMSetVisibility).
-    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[>..], attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .External) {
+    /// (LLVMFunctionType, LLVMAddFunction, LLVMSetVisibility). 'variadic': it
+    /// takes any arguments after those.
+    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[>..], variadic: Bool = false, attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .External) {
         declared.insert(name)
         declarations.append("declare ")
         declarations.append(LlvmText.of(linkage))
@@ -308,12 +318,32 @@ public final class LlvmModule {
             }
         }
 
+        if variadic {
+            declarations.append(parameters.isEmpty ? "..." : ", ...")
+        }
+
         declarations.append(")")
         LlvmText.after(declarations, attributes.function)
         declarations.append("\n")
     }
 
     public fn declares(_ name: String) -> Bool => declared.contains(name)
+
+    /// Keeps the functions of these names until they are linked, though
+    /// nothing in the module seems to use them: their addresses are in
+    /// 'llvm.compiler.used'. Said once (LLVMAddGlobal, LLVMSetLinkage,
+    /// LLVMSetSection, LLVMConstArray2, LLVMSetInitializer).
+    public fn keep(_ names: String[>..]) {
+        declarations.append("@llvm.compiler.used = appending global [")
+        declarations.append(names.count)
+        declarations.append(" x ptr] [")
+        for i in 0..<names.count {
+            declarations.append(i == 0 ? "ptr @" : ", ptr @")
+            declarations.append(names[i])
+        }
+
+        declarations.append("], section \"llvm.metadata\"\n\n")
+    }
 
     /// Defines a variable that never changes: its name, as C has it, and its
     /// type, its value to be said to what this gives (LLVMAddGlobal,
@@ -525,7 +555,8 @@ public final class LlvmInitializer {
 
 // ---- The builder --------------------------------------------------------
 
-/// Builds one function: each instruction goes at the end of the block being
+/// Builds one function, and when it is complete another, whose values and
+/// blocks are its own: each instruction goes at the end of the block being
 /// written (LLVMPositionBuilderAtEnd).
 ///
 /// 'define' comes first, then the blocks in the order they are printed in
@@ -605,6 +636,10 @@ public final class LlvmBuilder {
     /// LLVMSetValueName2, LLVMAddAttributeAtIndex). 'subprogram': what a
     /// debugger knows it as (LLVMSetSubprogram).
     public fn define(_ name: String, _ result: LlvmType, _ parameters: (type: LlvmType, name: String)[>..], attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .Internal, subprogram: LlvmMetadata? = none) -> LlvmValue[>..] {
+        if !written.isEmpty {
+            startAgain()
+        }
+
         self.subprogram = subprogram
 
         // Room for most functions' at once, not as they grow.
@@ -1220,6 +1255,24 @@ public final class LlvmBuilder {
         return made
     }
 
+    /// Calls a function that takes any arguments after its 'fixed' first
+    /// ones, whose types are these (LLVMFunctionType, LLVMBuildCall2).
+    @discardable
+    public fn callVariadic(_ function: String, _ result: LlvmType, _ arguments: LlvmValue[>..], fixed: Int, attributes: LlvmAttributes? = none, as name: LlvmName = .Next) -> LlvmValue {
+        let output = self.output
+        let made = beginCall(output, result, attributes, name)
+        output.append("(")
+        for i in 0..<fixed {
+            output.append(values[arguments[i].handle].type.spelling)
+            output.append(", ")
+        }
+
+        output.append("...) @")
+        output.append(function)
+        finishCall(output, arguments, attributes, [])
+        return made
+    }
+
     /// Calls an intrinsic, which the first call of it declares
     /// (LLVMAddFunction: LLVM gives it its attributes by its name).
     @discardable
@@ -1663,6 +1716,7 @@ struct LlvmText {
 
     static fn of(_ linkage: LlvmLinkage) -> String => match linkage {
         case .External   => ""
+        case .Exported   => "dllexport "
         case .Hidden     => "hidden "
         case .HiddenOnce => "linkonce_odr hidden "
         case .Internal   => "internal "
@@ -1686,6 +1740,7 @@ struct LlvmText {
         case .Aligned(let bytes)         => "align \(bytes)"
         case .Dereferenceable(let bytes) => "dereferenceable(\(bytes))"
         case .ResultPlace(let type)      => "sret(\(type.spelling))"
+        case .ByValue(let type)          => "byval(\(type.spelling))"
         case .Named(let name, let value) => "\"\(name)\"=\"\(value)\""
     }
 
@@ -1760,10 +1815,32 @@ struct LlvmText {
         output.append(number)
     }
 
+    /// An attribute, with no string made of it where it has a part that
+    /// many have.
+    static fn write(_ output: TextBuilder, _ attribute: LlvmAttribute) {
+        match attribute {
+            case .Aligned(let bytes) => {
+                output.append("align ")
+                output.append(bytes)
+            }
+            case .ResultPlace(let type) => {
+                output.append("sret(")
+                output.append(type.spelling)
+                output.append(")")
+            }
+            case .ByValue(let type) => {
+                output.append("byval(")
+                output.append(type.spelling)
+                output.append(")")
+            }
+            default => output.append(LlvmText.of(attribute))
+        }
+    }
+
     /// Attributes before what they are of, each with a space after it.
     static fn before(_ output: TextBuilder, _ attributes: LlvmAttribute[>..]) {
         for attribute in attributes {
-            output.append(LlvmText.of(attribute))
+            LlvmText.write(output, attribute)
             output.append(" ")
         }
     }
@@ -1772,12 +1849,31 @@ struct LlvmText {
     static fn after(_ output: TextBuilder, _ attributes: LlvmAttribute[>..]) {
         for attribute in attributes {
             output.append(" ")
-            output.append(LlvmText.of(attribute))
+            LlvmText.write(output, attribute)
         }
     }
 }
 
 extension LlvmBuilder {
+    /// Forgets the function that is complete, but for the room it took.
+    fn startAgain() {
+        values.removeAll(keepingCapacity: true)
+        values.append(LlvmText(.pointer, .Written, text: "null"))
+        blocks.removeAll(keepingCapacity: true)
+        runs.removeAll(keepingCapacity: true)
+        phis.removeAll(keepingCapacity: true)
+        lifetimes.removeAll(keepingCapacity: true)
+        cleared.removeAll()
+        opened = -1
+        head.clear()
+        entry.clear()
+        end.clear()
+        temporaries = 0
+        labels = 0
+        place = none
+        written = ""
+    }
+
     fn add(_ text: LlvmText) -> LlvmValue {
         values.append(text)
         return LlvmValue(handle: values.count - 1)

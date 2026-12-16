@@ -5,6 +5,7 @@ module Main
 // node's reference (the header it is in) is kept by its place in the dump.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Text
 
@@ -125,7 +126,7 @@ extension Bindgen {
 
         var asked: String[>..] = []
         for m in macros {
-            if (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
+            if m.isUtf8 && (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
                 asked.append(m.name)
             }
         }
@@ -190,7 +191,7 @@ extension Bindgen {
                 continue
             }
 
-            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+            let pointee = Lexer.slice(spelled, 0, spelled.utf8Count - 1)
             guard !pointee.contains(character: '*'), let table = context.structByName[pointee.trimmed()] else {
                 continue
             }
@@ -261,13 +262,13 @@ extension Bindgen {
             let bytes = named.utf8Bytes()
             if bytes.count > 3 && (bytes[0] == 0x2D || bytes[0] == 0x2B) && bytes[1] == 0x5B && named.hasSuffix("]"), let space = named.firstIndex(of: " ") {
                 // '-[Class selector]', '+[Class selector]'.
-                let objcClass = named.slice(from: 2, to: space.utf8Offset)
-                let message = named.slice(from: 0, to: 1) + named.slice(from: space.utf8Offset + 1, to: bytes.count - 1).trimmed()
+                let objcClass = Lexer.slice(named, 2, space.utf8Offset)
+                let message = Lexer.slice(named, 0, 1) + Lexer.slice(named, space.utf8Offset + 1, bytes.count - 1).trimmed()
                 messagesAsked.append((named, objcClass, message))
             } else if let dot = named.firstIndex(of: ".") {
                 // 'Class.name'.
-                let objcClass = named.slice(from: 0, to: dot.utf8Offset)
-                messagesAsked.append((named, objcClass, named.slice(from: dot.utf8Offset, to: bytes.count)))
+                let objcClass = Lexer.slice(named, 0, dot.utf8Offset)
+                messagesAsked.append((named, objcClass, Lexer.slice(named, dot.utf8Offset, bytes.count)))
             } else {
                 whole.insert(named)
             }
@@ -334,7 +335,7 @@ extension Bindgen {
 
             let spelled = Bindgen.strip(Bindgen.qualType(node))
             ownTypedefs.insert(name)
-            let pointee = spelled.hasSuffix("*") ? spelled.slice(from: 0, to: spelled.utf8Count - 1) : ""
+            let pointee = spelled.hasSuffix("*") ? Lexer.slice(spelled, 0, spelled.utf8Count - 1) : ""
             if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") && !pointee.contains(character: '*') && context.structByName[pointee.trimmed()] == none {
                 context.named[name] = Mapped.of(Bindgen.identifier(name)).withPointer()
                 context.kinds[Bindgen.identifier(name)] = .Handle
@@ -747,7 +748,7 @@ extension Bindgen {
                     }
 
                     let header = Bindgen.mapField(f, context, unbindable).sable ?? ""
-                    if header.hasPrefix("RawPtr<") && headers[header.slice(from: 7, to: header.utf8Count - 1)] != none {
+                    if header.hasPrefix("RawPtr<") && headers[Lexer.slice(header, 7, header.utf8Count - 1)] != none {
                         starts = (Bindgen.identifier(Bindgen.nameOf(f)), header)
                         break
                     }
@@ -819,7 +820,7 @@ extension Bindgen {
 
                         /// Puts 'next' first in this struct's chain, in place of what '\(startField)' pointed at.
                         public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            \(startField) = next.cast(to: \(pointer.slice(from: 7, to: pointer.utf8Count - 1)).self)
+                            \(startField) = next.cast(to: \(Lexer.slice(pointer, 7, pointer.utf8Count - 1)).self)
                         }
 
                     """)
@@ -871,15 +872,24 @@ extension Bindgen {
         // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
         // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)',
         // and an unsigned literal, '0x20u', whose type is clang's).
+        var notUtf8 = Set<String>()
         for macro in macros {
             if bound.contains(macro.name) {
                 continue
             }
 
+            // One that is not the header's text, or is another name of one.
+            if !macro.isUtf8 || (Bindgen.otherName(macro.body).map { notUtf8.contains($0) } ?? false) {
+                bound.insert(macro.name)
+                notUtf8.insert(macro.name)
+                skipped.append("macro \(macro.name): its text is not UTF-8")
+                continue
+            }
+
             if !Bindgen.isUnsignedLiteral(macro.body), let text = Bindgen.integerLiteral(macro.body) {
                 let negative = text.hasPrefix("-")
-                let digits = negative ? text.slice(from: 1, to: text.utf8Count) : text
-                let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(digits.slice(from: 2, to: digits.utf8Count)) : (try? Int.parse(digits))
+                let digits = negative ? Lexer.slice(text, 1, text.utf8Count) : text
+                let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(Lexer.slice(digits, 2, digits.utf8Count)) : (try? Int.parse(digits))
                 if let value = parsed, bound.insert(macro.name) {
                     constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(negative ? 0 &- value : value)\n")
                     constantTypes[macro.name] = "Int"
@@ -1069,7 +1079,7 @@ extension Bindgen {
     static fn parseHex(_ digits: String) -> Int? {
         var significant = digits
         while significant.utf8Count > 1 && significant.hasPrefix("0") {
-            significant = significant.slice(from: 1, to: significant.utf8Count)
+            significant = Lexer.slice(significant, 1, significant.utf8Count)
         }
 
         if significant.isEmpty || significant.utf8Count > 16 {
@@ -1096,6 +1106,6 @@ extension Bindgen {
             end -= 1
         }
 
-        return name.slice(from: 0, to: end).hasSuffix("Flags")
+        return Lexer.slice(name, 0, end).hasSuffix("Flags")
     }
 }

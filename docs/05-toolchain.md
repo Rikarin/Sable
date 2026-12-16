@@ -530,7 +530,7 @@ declare no C function (an Objective-C header's messages are sent through
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
-has no constant of) is listed in a comment.
+has no constant of, or whose text is not UTF-8) is listed in a comment.
 
 A class AppKit or Foundation calls back — an `NSView` that is an
 `NSTextInputClient`, an accessibility element — is defined at run time,

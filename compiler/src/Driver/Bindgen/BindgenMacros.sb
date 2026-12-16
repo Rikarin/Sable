@@ -8,6 +8,7 @@ module Main
 // hand here; Define is Sable.Text's Regex, with lookahead.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
 import Sable.IO
 import Sable.Text
@@ -42,7 +43,7 @@ extension Bindgen {
                 let joined = (found[2].map { "\($0)" } ?? "").replacing("\\\r\n", with: " ").replacing("\\\n", with: " ")
                 let body = Bindgen.withoutComments(joined).trimmed()
                 if !body.isEmpty && !guards.contains(name) {
-                    macros.append(Macro(name: name, body: body))
+                    macros.append(Macro(name: name, body: body, isUtf8: source.isUtf8 || !body.contains(character: '\u{FFFD}')))
                 }
             }
         }
@@ -98,7 +99,7 @@ extension Bindgen {
                 continue
             }
 
-            let rest = text.slice(from: 8, to: text.utf8Count)
+            let rest = Lexer.slice(text, 8, text.utf8Count)
             let bytes = rest.utf8Bytes()
             var end = 0
             while end < bytes.count && Bindgen.isWord(bytes[end]) {
@@ -110,7 +111,7 @@ extension Bindgen {
                 continue
             }
 
-            defined[rest.slice(from: 0, to: end)] = Bindgen.spaced(rest.slice(from: end, to: bytes.count))
+            defined[Lexer.slice(rest, 0, end)] = Bindgen.spaced(Lexer.slice(rest, end, bytes.count))
         }
 
         return defined
@@ -155,10 +156,10 @@ extension Bindgen {
                 end = end.min(other: n - 1)
                 i = end + 1
             } else if c == 0x2F && i + 1 < n && bytes[i + 1] == 0x2F {
-                builder.append(text.slice(from: start, to: i))
+                builder.append(Lexer.slice(text, start, i))
                 return builder.build()
             } else if c == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
-                builder.append(text.slice(from: start, to: i))
+                builder.append(Lexer.slice(text, start, i))
                 builder.append(" ")
                 guard let close = Bindgen.find(bytes, "*/", i + 2) else {
                     return builder.build()
@@ -171,7 +172,7 @@ extension Bindgen {
             }
         }
 
-        builder.append(text.slice(from: start, to: n))
+        builder.append(Lexer.slice(text, start, n))
         return builder.build()
     }
 
@@ -234,7 +235,7 @@ extension Bindgen {
             at += 1
         }
 
-        return at == n ? body.slice(from: start, to: end) : none
+        return at == n ? Lexer.slice(body, start, end) : none
     }
 
     /// Whether the body is an integer literal with 'u' or 'U' ('0x20u',
@@ -294,7 +295,7 @@ extension Bindgen {
                 at += 1
             }
 
-            literals.append(body.slice(from: start, to: at))
+            literals.append(Lexer.slice(body, start, at))
             at += 1
             while at < n && Bindgen.isSpace(b[at]) {
                 at += 1
@@ -319,7 +320,7 @@ extension Bindgen {
             while i < b.count {
                 if b[i] != 0x5C {
                     let end = Bindgen.scalarEnd(c, i)
-                    text.append(c.slice(from: i, to: end))
+                    text.append(Lexer.slice(c, i, end))
                     i = end
                     continue
                 }
@@ -328,7 +329,7 @@ extension Bindgen {
                 let escape = b[i]
                 if escape == 0x6E || escape == 0x74 || escape == 0x72 || escape == 0x5C || escape == 0x22 {
                     text.append("\\")
-                    text.append(c.slice(from: i, to: i + 1))
+                    text.append(Lexer.slice(c, i, i + 1))
                     i += 1
                 } else if escape == 0x27 {
                     text.append("'")
@@ -350,7 +351,7 @@ extension Bindgen {
                         }
 
                         // As an int's 32 bits are parsed: past them, too large.
-                        value = (try? Int.parse(c.slice(from: i + 1, to: at), radix: 16)) ?? 0x80
+                        value = (try? Int.parse(Lexer.slice(c, i + 1, at), radix: 16)) ?? 0x80
                         if digits > 8 {
                             value = 0x80
                         }
@@ -390,7 +391,7 @@ extension Bindgen {
         var text = ""
         while v > 0 {
             let d = v % 16
-            text = digits.slice(from: d, to: d + 1) + text
+            text = Lexer.slice(digits, d, d + 1) + text
             v /= 16
         }
 
@@ -423,7 +424,7 @@ extension Bindgen {
             }
         }
 
-        let first = body.slice(from: 0, to: end)
+        let first = Lexer.slice(body, 0, end)
         let storage = ["extern", "static", "inline", "__inline", "__inline__", "typedef", "struct", "union", "enum", "const", "volatile", "register", "_Pragma", "__pragma", "__extension__", "_Noreturn", "_Alignas", "alignas", "_Static_assert", "static_assert"]
         return depth == 0 && !storage.contains(first)
     }
@@ -538,7 +539,7 @@ extension Bindgen {
             }
         }
 
-        return body.slice(from: start, to: end)
+        return Lexer.slice(body, start, end)
     }
 
     /// A macro that is a limit of a type, 'stdint.h''s, 'limits.h''s or
@@ -662,7 +663,7 @@ extension Bindgen {
             at += 1
         }
 
-        return at == n ? literal.slice(from: start, to: end) : none
+        return at == n ? Lexer.slice(literal, start, end) : none
     }
 
     /// A float's constant: NaN, an infinity, or the literal written as
@@ -685,13 +686,13 @@ extension Bindgen {
         var power = ""
         if let exponent = text.firstIndex(where: { $0 == 'e' || $0 == 'E' }) {
             let e = exponent.utf8Offset
-            mantissa = text.slice(from: 0, to: e)
-            power = "e" + text.slice(from: e + 1, to: text.utf8Count)
+            mantissa = Lexer.slice(text, 0, e)
+            power = "e" + Lexer.slice(text, e + 1, text.utf8Count)
         }
 
         let negative = mantissa.hasPrefix("-")
         if negative {
-            mantissa = mantissa.slice(from: 1, to: mantissa.utf8Count)
+            mantissa = Lexer.slice(mantissa, 1, mantissa.utf8Count)
         }
 
         if mantissa.hasPrefix(".") {

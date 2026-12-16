@@ -1,0 +1,155 @@
+module Sable.Security
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Time
+
+/// What remembers which challenges and codes of a `UserManager` were used,
+/// so that each signs in once: a passkey ceremony's challenge (WebAuthn
+/// §13.4.3), a two-factor challenge, and a one-time code (RFC 6238 §5.2).
+/// `IdentityOptions.singleUses` holds one, a `MemorySingleUseStore` unless
+/// told.
+///
+/// An application on several servers that sign their tokens with one key
+/// needs a store they share, or a challenge used at one is good at another:
+/// a database's unique key, or Redis's `SET key "" NX PXAT`, which is
+/// `take` whole. So does one that keeps its key across a restart, for what
+/// was used just before it. A use is remembered for a minute more than it
+/// could be used again: servers' clocks may differ by as much.
+///
+/// A use's key is a hash: it says nothing of the challenge, the code or
+/// the user, and is of one length.
+///
+/// ```sable
+/// let uses: any SingleUseStore = MemorySingleUseStore()
+/// let now = UtcDateTime.unixEpoch
+/// let end = now.adding(.minutes(5))
+/// assert(try! await uses.take("a challenge", of: "ada", until: end, at: now))
+/// assert(!(try! await uses.take("a challenge", of: "ada", until: end, at: now)))
+/// assert(try! await uses.isTaken("a challenge", at: now))
+/// assert(!(try! await uses.isTaken("a challenge", at: end)))
+/// ```
+public protocol SingleUseStore: Sendable {
+    /// Takes the key, at the time, and remembers it until the other: true
+    /// if no one had, false if it is taken. Of two calls at once, one
+    /// alone gives true: looking and taking are one step. The user is whose
+    /// challenge or code it is, for a store that bounds what it remembers
+    /// of each; a key is taken for all of them. Throws, taking nothing,
+    /// where it cannot remember it: what is used is then refused, never
+    /// taken unremembered.
+    async fn take(_ key: String, of userId: String, until end: UtcDateTime, at now: UtcDateTime) throws(IdentityError) -> Bool
+
+    /// Whether the key is taken at the time. `take` decides: this only
+    /// refuses a used challenge before anything else is done by it.
+    async fn isTaken(_ key: String, at now: UtcDateTime) throws(IdentityError) -> Bool
+}
+
+/// A `SingleUseStore` in the process's memory, the default. What has
+/// expired is forgotten at the next use. It is bounded, in all and for
+/// each user, so that one user cannot fill it for the others, and refuses
+/// a use past either bound (`TooManyUses`) rather than forget one that
+/// could then be used again. Only what would have signed in counts, so a
+/// stranger cannot fill it.
+///
+/// It knows nothing of the uses at another process, or before a restart:
+/// `SingleUseStore` says when that matters. Managers in one process that
+/// share a key share one, given in the options of each.
+///
+/// ```sable
+/// let uses = MemorySingleUseStore(maximumPerUser: 1)
+/// let now = UtcDateTime.unixEpoch
+/// assert(try! await uses.take("a", of: "ada", until: now.adding(.seconds(30)), at: now))
+/// do {
+///     _ = try await uses.take("b", of: "ada", until: now.adding(.seconds(30)), at: now)
+/// } catch {
+///     assert(error == .TooManyUses)
+/// }
+/// assert(try! await uses.take("b", of: "ada", until: now.adding(.seconds(60)), at: now.adding(.seconds(30))))
+/// assert(uses.count == 1)
+/// ```
+@immutable
+public final class MemorySingleUseStore: SingleUseStore {
+    /// How many uses it remembers at once.
+    public let maximum: Int
+
+    /// How many of them may be of one user.
+    public let maximumPerUser: Int
+
+    let uses: Mutex<SingleUses>
+
+    /// A store of the most uses, 100,000 in all and 1,000 of a user unless
+    /// told.
+    public init(maximum: Int = 100_000, maximumPerUser: Int = 1_000) {
+        precondition(maximum > 0 && maximumPerUser > 0, "a store of single uses remembers one at least")
+        self.maximum = maximum
+        self.maximumPerUser = maximumPerUser
+        uses = Mutex(SingleUses())
+    }
+
+    /// How many uses it remembers: those not expired at the last one.
+    public var count: Int => uses.withLock { $0.ends.count }
+
+    public async fn take(_ key: String, of userId: String, until end: UtcDateTime, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        return try uses.withLock { (all: inout SingleUses) throws(IdentityError) in
+            all.forget(at: now)
+            if all.ends[key] != none {
+                return false
+            }
+
+            let own = all.counts[userId] ?? 0
+            if all.ends.count >= maximum || own >= maximumPerUser {
+                throw .TooManyUses
+            }
+
+            all.ends[key] = end
+            all.counts[userId] = own + 1
+            all.order.push(SingleUse { key: key, userId: userId, end: end })
+            return true
+        }
+    }
+
+    public async fn isTaken(_ key: String, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        return uses.withLock { (all: inout SingleUses) in
+            guard let end = all.ends[key] else {
+                return false
+            }
+
+            return now < end
+        }
+    }
+}
+
+struct SingleUse: Sendable {
+    let key: String
+    let userId: String
+    let end: UtcDateTime
+}
+
+extension SingleUse: Comparable {
+    public operator == (a: SingleUse, b: SingleUse) -> Bool => a.end == b.end
+    public operator < (a: SingleUse, b: SingleUse) -> Bool => a.end < b.end
+}
+
+struct SingleUses {
+    // When each key taken may be forgotten.
+    var ends: [String: UtcDateTime] = [:]
+
+    // How many of them are each user's; none of a user of none.
+    var counts: [String: Int] = [:]
+
+    // The same, the first to be forgotten first.
+    let order: PriorityQueue<SingleUse> = PriorityQueue()
+
+    mutating fn forget(at now: UtcDateTime) {
+        while let first = order.peek() {
+            if now < first.end {
+                return
+            }
+
+            _ = order.pop()
+            ends[first.key] = none
+            let left = counts[first.userId]! - 1
+            counts[first.userId] = left == 0 ? none : left
+        }
+    }
+}

@@ -1,0 +1,81 @@
+module SingleUseStoreTests
+
+// SingleUseStore and MemorySingleUseStore (Sable.Security), and
+// UserManager's use of one when two requests come at once, tested with
+// '@test'. Time is a TestClock's, or given.
+
+import Sable.Concurrency
+import Sable.Security
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+let start: UtcDateTime = UtcDateTime.of(year: 2026, month: 12, day: 11, hour: 9, minute: 0, second: 0)!
+
+@test
+async fn aKeyIsTakenOnceUntilItExpires() throws {
+    let uses = MemorySingleUseStore()
+    expect(uses.maximum == 100_000 && uses.maximumPerUser == 1_000 && uses.count == 0)
+    let end = start.adding(.minutes(5))
+    expect(!(try await uses.isTaken("a", at: start)))
+    expect(try await uses.take("a", of: "ada", until: end, at: start))
+    expect(try await uses.isTaken("a", at: start))
+    let last = end.adding(.milliseconds(-1))
+    expect(!(try await uses.take("a", of: "ada", until: end, at: last)))
+    // Not by another user either: a key is one, whoever's it is.
+    expect(!(try await uses.take("a", of: "bob", until: end, at: last)))
+    expect(try await uses.isTaken("a", at: last))
+    expect(!(try await uses.isTaken("a", at: end)))
+    expect(try await uses.take("a", of: "ada", until: end.adding(.minutes(5)), at: end))
+    assertEqual(uses.count, 1)
+}
+
+@test
+async fn whatHasExpiredIsForgottenWhateverTheOrderItCameIn() throws {
+    let uses = MemorySingleUseStore()
+    for (key, seconds) in [("c", 30), ("a", 10), ("d", 40), ("b", 20)] {
+        expect(try await uses.take(key, of: "ada", until: start.adding(.seconds(seconds)), at: start))
+    }
+
+    expect(!(try await uses.take("c", of: "ada", until: start.adding(.seconds(60)), at: start.adding(.seconds(20)))))
+    assertEqual(uses.count, 2)
+    expect(try await uses.take("e", of: "ada", until: start.adding(.seconds(60)), at: start.adding(.seconds(40))))
+    assertEqual(uses.count, 1)
+}
+
+@test
+async fn aFullStoreRefusesRatherThanForgetOneThatIsGood() throws {
+    let uses = MemorySingleUseStore(maximum: 3, maximumPerUser: 2)
+    let end = start.adding(.seconds(30))
+    expect(try await uses.take("a1", of: "ada", until: end, at: start))
+    expect(try await uses.take("a2", of: "ada", until: end, at: start))
+    // Ada's are many enough; Bob has room yet, for one.
+    await expectThrows(IdentityError.TooManyUses) { _ = try await uses.take("a3", of: "ada", until: end, at: start) }
+    expect(try await uses.take("b1", of: "bob", until: end, at: start))
+    await expectThrows(IdentityError.TooManyUses) { _ = try await uses.take("b2", of: "bob", until: end, at: start) }
+    // One taken is said to be, full or not; one refused was not taken.
+    expect(!(try await uses.take("a1", of: "ada", until: end, at: start)))
+    expect(!(try await uses.isTaken("a3", at: start)))
+    assertEqual(uses.count, 3)
+    expect(try await uses.take("a3", of: "ada", until: end.adding(.seconds(30)), at: end))
+    assertEqual(uses.count, 1)
+    assertEqual(IdentityError.TooManyUses.description(), "too many challenges and codes were used lately to take another")
+    assertEqual(IdentityError.ChallengeUsed.description(), "the challenge was used")
+}
+
+@test
+async fn ofManyThatTakeAKeyAtOnceOneDoes() throws {
+    let uses = MemorySingleUseStore()
+    var taken = 0
+    await withTaskGroup(of: Int.self) { group in
+        for _ in 0..<32 {
+            group.spawn { (try! await uses.take("a", of: "ada", until: start.adding(.minutes(5)), at: start)) ? 1 : 0 }
+        }
+
+        for await one in group {
+            taken += one
+        }
+    }
+
+    assertEqual(taken, 1)
+}

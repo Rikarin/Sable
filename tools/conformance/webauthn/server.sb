@@ -51,9 +51,10 @@ struct Failure: Error {
     fn description() -> String => message
 }
 
-/// A ceremony an options request began, until its result comes, or it
-/// is refused: its challenge is taken once.
+/// What an options request asked for: the ceremony its challenge began.
+/// That the challenge is good, and once, is the UserManager's to say.
 struct Ceremony: Sendable {
+    let began: UtcDateTime
     let registration: Bool
     let challenge: U8[>..]
     let userId: String
@@ -64,7 +65,8 @@ struct Ceremony: Sendable {
 
 /// The four endpoints, over one store of users. A ceremony's user
 /// verification is what its options request asked for: a UserManager of
-/// each, sharing the store and the key their challenges are made with.
+/// each, sharing the store, the key their challenges are made with, and
+/// what remembers those used.
 @immutable
 final class FidoServer: Sendable {
     /// The relying party, as configured: its user verification each
@@ -75,24 +77,26 @@ final class FidoServer: Sendable {
     let preferring: UserManager
     let discouraging: UserManager
 
-    /// The ceremonies begun and not yet ended.
-    let pending: Mutex<Ceremony[>..]>
+    /// The ceremonies begun within the relying party's timeout.
+    let begun: Mutex<Ceremony[>..]>
 
     init<C: Clock>(site: RelyingParty, clock: C) where C.Instant == UtcDateTime {
         self.site = site
         let store = MemoryUserStore()
         let key = SymmetricKey.random(byteCount: 32)
-        verifying = FidoServer.manager(site, .Required, store, key, clock)
-        preferring = FidoServer.manager(site, .Preferred, store, key, clock)
-        discouraging = FidoServer.manager(site, .Discouraged, store, key, clock)
-        pending = Mutex([])
+        let uses = MemorySingleUseStore()
+        verifying = FidoServer.manager(site, .Required, store, key, uses, clock)
+        preferring = FidoServer.manager(site, .Preferred, store, key, uses, clock)
+        discouraging = FidoServer.manager(site, .Discouraged, store, key, uses, clock)
+        begun = Mutex([])
     }
 
-    static fn manager<C: Clock>(_ site: RelyingParty, _ verification: UserVerification, _ store: MemoryUserStore, _ key: SymmetricKey, _ clock: C) -> UserManager where C.Instant == UtcDateTime {
+    static fn manager<C: Clock>(_ site: RelyingParty, _ verification: UserVerification, _ store: MemoryUserStore, _ key: SymmetricKey, _ uses: MemorySingleUseStore, _ clock: C) -> UserManager where C.Instant == UtcDateTime {
         var party = site
         party.userVerification = verification
         // Any user name the tool sends; no lockout, as a test fails on purpose.
-        let options = IdentityOptions(lockout: .disabled, userNameCharacters: none, relyingParty: party)
+        var options = IdentityOptions(lockout: .disabled, userNameCharacters: none, relyingParty: party)
+        options.singleUses = uses
         return UserManager(store: store, options: options, tokenKey: key, clock: clock)
     }
 
@@ -158,7 +162,7 @@ final class FidoServer: Sendable {
         }
 
         let options = users.passkeyCreationOptions(for: user!)
-        begin(Ceremony { registration: true, challenge: options.challenge, userId: user!.id, userVerification: verification })
+        begin(Ceremony { began: users.now, registration: true, challenge: options.challenge, userId: user!.id, userVerification: verification })
         var excluded: JsonValue[>..] = []
         for passkey in user!.passkeys {
             excluded.append(descriptor(passkey))
@@ -200,7 +204,7 @@ final class FidoServer: Sendable {
     async fn attestationResult(_ request: JsonValue, _ body: String) async throws(Failure) {
         try checkCredential(request, ["clientDataJSON", "attestationObject"])
         let registration = try identity { () throws(IdentityError) in try PasskeyRegistration.parse(json: body) }
-        let ceremony = try take(registration.clientDataJson, registration: true)
+        let ceremony = try ceremony(registration.clientDataJson, registration: true)
         let users = users(ceremony.userVerification)
         guard let user = try await identity({ () async throws(IdentityError) in try await users.findById(ceremony.userId) }) else {
             throw Failure("the user of the ceremony is gone")
@@ -226,7 +230,7 @@ final class FidoServer: Sendable {
         }
 
         let options = users.passkeyRequestOptions(for: user)
-        begin(Ceremony { registration: false, challenge: options.challenge, userId: user.id, userVerification: verification })
+        begin(Ceremony { began: users.now, registration: false, challenge: options.challenge, userId: user.id, userVerification: verification })
         var allowed: JsonValue[>..] = []
         for passkey in user.passkeys {
             allowed.append(descriptor(passkey))
@@ -259,7 +263,7 @@ final class FidoServer: Sendable {
         }
 
         let assertion = try identity { () throws(IdentityError) in try PasskeyAssertion.parse(json: body) }
-        let ceremony = try take(assertion.clientDataJson, registration: false)
+        let ceremony = try ceremony(assertion.clientDataJson, registration: false)
         let users = users(ceremony.userVerification)
         guard let user = try await identity({ () async throws(IdentityError) in try await users.findById(ceremony.userId) }) else {
             throw Failure("the user of the ceremony is gone")
@@ -287,14 +291,15 @@ final class FidoServer: Sendable {
     // ---- What the endpoints share ----------------------------------------------
 
     fn begin(_ ceremony: Ceremony) {
-        pending.withLock { (all: inout Ceremony[>..]) in
+        let timeout = site.timeout
+        begun.withLock { (all: inout Ceremony[>..]) in
+            all = all.filter { ceremony.began <= $0.began.adding(timeout) }
             all.append(ceremony)
         }
     }
 
-    // The ceremony of the client's data's challenge, ended: a challenge is
-    // taken once, whatever becomes of the result.
-    fn take(_ clientDataJson: U8[:], registration: Bool) throws(Failure) -> Ceremony {
+    // The ceremony of the client's data's challenge.
+    fn ceremony(_ clientDataJson: U8[:], registration: Bool) throws(Failure) -> Ceremony {
         var value = JsonValue.Null
         do {
             value = try parse(bytes: clientDataJson)
@@ -313,18 +318,12 @@ final class FidoServer: Sendable {
             throw Failure("the client's data's challenge is not Base64url")
         }
 
-        let found = pending.withLock { (all: inout Ceremony[>..]) -> Ceremony? in
-            for i in 0..<all.count {
-                if all[i].registration == registration && constantTimeEquals(all[i].challenge, challenge) {
-                    return all.remove(at: i)
-                }
-            }
-
-            return none
+        let found = begun.withLock { (all: inout Ceremony[>..]) in
+            all.first { $0.registration == registration && constantTimeEquals($0.challenge, challenge) }
         }
 
         guard let ceremony = found else {
-            throw Failure("the challenge is not one this server gave for a \(registration ? "registration" : "sign-in"), or it was taken")
+            throw Failure("the challenge is not one this server gave for a \(registration ? "registration" : "sign-in")")
         }
 
         return ceremony

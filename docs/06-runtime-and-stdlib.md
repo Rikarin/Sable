@@ -2030,7 +2030,11 @@ Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
                     Keycloak), ClaimsTransformation, ClaimRenaming; Policy
                     (and, or, not; roles, claims, schemes, checks, named
                     requirements), Authorizer, ResourceHandler,
-                    AuthorizationResult (why denied)
+                    AuthorizationResult (why denied); UserManager (accounts
+                    in a UserStore, passwords, second factors, passkeys by a
+                    RelyingParty), each challenge good once by a
+                    SingleUseStore (MemorySingleUseStore, one process's;
+                    servers that share a key share a store)
 Sable.Diagnostics   Logger (structured, with the current span's ids;
                     Logger.Of<T>, of T's name, which a container injects
                     through Sable.DependencyInjection; scopes in a

@@ -837,6 +837,9 @@ struct Authenticator {
     var count: U32 = 0
     var origin: String = "https://example.org"
 
+    // Whether it counts its signatures; many passkeys' providers' do not.
+    var counts: Bool = true
+
     fn coseKey() -> U8[>..] {
         let point = key.publicKey.bytes
         return WebAuthnTests.coseKey([(1, .integer(2)), (3, .integer(-7)), (-1, .integer(1)), (-2, .Bytes(value: point[1..<33].toArray())), (-3, .Bytes(value: point[33...].toArray()))])
@@ -857,7 +860,10 @@ struct Authenticator {
     }
 
     mutating fn assert(_ options: PasskeyRequestOptions, handle: U8[>..]? = none) -> PasskeyAssertion {
-        count += 1
+        if counts {
+            count += 1
+        }
+
         var data = Sha256.hash(utf8: "example.org").bytes
         data.append(0x05)
         var counter = U8[>..](repeating: 0, count: 4)
@@ -988,12 +994,160 @@ async fn aPasskeySignInThatIsNotOneFails() throws {
     assertEqual(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions(), handle: "someone else".utf8Bytes())), .Failed)
     var stranger = Authenticator()
     assertEqual(try await users.signIn(passkey: stranger.assert(users.passkeyRequestOptions())), .Failed)
-    // A replay: the count did not go up.
-    let replayed = authenticator.assert(users.passkeyRequestOptions())
-    expect(try await users.signIn(passkey: replayed).succeeded)
-    assertEqual(try await users.signIn(passkey: replayed), .Failed)
+    // A cloned authenticator: the count did not go up.
+    let next = users.passkeyRequestOptions()
+    var cloned = authenticator
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    assertEqual(try await users.signIn(passkey: cloned.assert(next)), .Failed)
     // None of it counted to a lockout.
     assertEqual(try await users.findById(ada.id)!.accessFailedCount, 0)
+}
+
+@test(arguments: [true, false])
+async fn anAssertionsChallengeSignsInOnce(_ counts: Bool) throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.counts = counts
+    _ = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    let request = users.passkeyRequestOptions()
+    let captured = authenticator.assert(request)
+    expect(try await users.signIn(passkey: captured).succeeded)
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(passkey: captured) }
+    // Nor does another assertion of it, to the last second it is good; nor
+    // once it has expired, and is forgotten.
+    await clock.advance(by: .minutes(5))
+    let again = authenticator.assert(request)
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(passkey: again) }
+    await clock.advance(by: .minutes(1))
+    assertEqual(try await users.signIn(passkey: captured), .Failed)
+    expect(try await users.signIn(passkey: authenticator.assert(users.passkeyRequestOptions())).succeeded)
+    assertEqual(try await users.findById(ada.id)!.passkeys[0].signCount, counts ? 3 : 0)
+}
+
+@test
+async fn aFailedAssertionLeavesItsChallengeGood() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    var authenticator = Authenticator()
+    _ = try await users.addPasskey(ada, authenticator.register(users.passkeyCreationOptions(for: ada)))
+    let request = users.passkeyRequestOptions()
+    var stranger = Authenticator()
+    assertEqual(try await users.signIn(passkey: stranger.assert(request)), .Failed)
+    expect(try await users.signIn(passkey: authenticator.assert(request)).succeeded)
+}
+
+@test
+async fn aRegistrationsChallengeRegistersOnce() throws {
+    let users = manager(TestClock(at: start))
+    let ada = try await users.create(userName: "ada")
+    let options = users.passkeyCreationOptions(for: ada)
+    let first = Authenticator().register(options)
+    let registered = try await users.addPasskey(ada, first)
+    // Neither the same one, nor another credential's, for the user as they
+    // were or as they are.
+    for user in [ada, registered] {
+        await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.addPasskey(user, first) }
+        await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.addPasskey(user, Authenticator().register(options)) }
+    }
+
+    assertEqual(try await users.findById(ada.id)!.passkeys.count, 1)
+}
+
+// Two servers of one key: one store of uses
+// between them takes a challenge once; a store each, as they have unless
+// told, takes it at each.
+@test(arguments: [true, false])
+async fn serversThatShareAStoreTakeAChallengeOnceBetweenThem(_ shared: Bool) throws {
+    let clock = TestClock(at: start)
+    let store = MemoryUserStore()
+    let key = SymmetricKey.random(byteCount: 32)
+    let uses = MemorySingleUseStore()
+    var servers: UserManager[>..] = []
+    for _ in 0..<2 {
+        var options = IdentityOptions(relyingParty: site())
+        if shared {
+            options.singleUses = uses
+        }
+
+        servers.append(UserManager(store: store, hasher: .pbkdf2Sha256(iterations: 100), options: options, tokenKey: key, clock: clock))
+    }
+
+    let ada = try await servers[0].create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.counts = false
+    _ = try await servers[0].addPasskey(ada, authenticator.register(servers[1].passkeyCreationOptions(for: ada)))
+    let captured = authenticator.assert(servers[0].passkeyRequestOptions())
+    expect(try await servers[0].signIn(passkey: captured).succeeded)
+    if shared {
+        await expectThrows(IdentityError.ChallengeUsed) { _ = try await servers[1].signIn(passkey: captured) }
+    } else {
+        expect(try await servers[1].signIn(passkey: captured).succeeded)
+    }
+}
+
+/// A store that answers whether a key is taken only once two have asked:
+/// both requests of a race then find it is not, and take it at once.
+@immutable
+final class RacedSingleUses: SingleUseStore {
+    let uses: MemorySingleUseStore
+    let asked: Atomic<Int>
+    let gate: Channel<Int>
+
+    init() {
+        uses = MemorySingleUseStore()
+        asked = Atomic(0)
+        gate = Channel()
+    }
+
+    async fn take(_ key: String, of userId: String, until end: UtcDateTime, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        return try await uses.take(key, of: userId, until: end, at: now)
+    }
+
+    async fn isTaken(_ key: String, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        let taken = try await uses.isTaken(key, at: now)
+        if asked.add(1) == 1 {
+            gate.close()
+        }
+
+        _ = await gate.receive()
+        return taken
+    }
+}
+
+@test
+async fn ofTwoAssertionsOfAChallengeAtOnceOneSignsIn() throws {
+    let clock = TestClock(at: start)
+    let store = MemoryUserStore()
+    let key = SymmetricKey.random(byteCount: 32)
+    let maker = UserManager(store: store, options: IdentityOptions(relyingParty: site()), tokenKey: key, clock: clock)
+    let ada = try await maker.create(userName: "ada")
+    var authenticator = Authenticator()
+    authenticator.counts = false
+    _ = try await maker.addPasskey(ada, authenticator.register(maker.passkeyCreationOptions(for: ada)))
+    var options = IdentityOptions(relyingParty: site())
+    options.singleUses = RacedSingleUses()
+    let users = UserManager(store: store, options: options, tokenKey: key, clock: clock)
+    let captured = authenticator.assert(users.passkeyRequestOptions())
+    var ended: String[>..] = []
+    await withTaskGroup(of: String.self) { group in
+        for _ in 0..<2 {
+            group.spawn {
+                do {
+                    return try await users.signIn(passkey: captured).succeeded ? "signed in" : "failed"
+                } catch {
+                    return error.description()
+                }
+            }
+        }
+
+        for await one in group {
+            ended.append(one)
+        }
+    }
+
+    assertEqual(ended.sorted(), ["signed in", "the challenge was used"])
 }
 
 @test

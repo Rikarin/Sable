@@ -1403,7 +1403,7 @@ public final class Compilation {
         }
 
         if !ext.declaringSyntax.isEmpty {
-            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none {
+            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none || ext.saysArguments {
                 return true
             }
         }
@@ -2420,7 +2420,8 @@ public final class Compilation {
                 }
             }
 
-            guard let extended = wrapped != none ? core.optional : resolveExtendedType(declaration, pending.container, scope) else {
+            let resolved = wrapped != none ? (type: core.optional, name: none as AliasSymbol?) : resolveExtendedType(declaration, pending.container, scope)
+            guard let (extended, named) = resolved else {
                 continue
             }
 
@@ -2432,7 +2433,7 @@ public final class Compilation {
             if let element = wrapped {
                 attachOptionalExtension(ext, declaration, element, scope)
             } else {
-                ext.typeParameterAliases = Compilation.aliasTypeParameters(declaration, ext, extended)
+                bindExtendedArguments(ext, declaration, named, pending.container, scope)
             }
 
             recordDeclaration(declaration.node, ext)
@@ -2552,22 +2553,29 @@ public final class Compilation {
         )
     }
 
-    /// Resolves the name an extension extends, without its arguments.
-    fn resolveExtendedType(_ declaration: ExtensionDeclarationSyntax, _ container: Symbol, _ scope: FileScope?) -> NamedTypeSymbol? {
+    /// Resolves the name an extension extends, without its arguments: the
+    /// type, and what the name is, where it is an alias.
+    fn resolveExtendedType(_ declaration: ExtensionDeclarationSyntax, _ container: Symbol, _ scope: FileScope?) -> (type: NamedTypeSymbol, name: AliasSymbol?)? {
         let syntax = unparenthesised(declaration.type)
         var found: Symbol? = none
         if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
             found = typeBinder.lookup(simple.identifier.text, container, scope, simple.node.span)
         } else if let qualified = QualifiedNameSyntax.cast(syntax.node) {
-            found = typeBinder.bindDefinition(qualified, container, scope)
+            if Compilation.writesArguments(qualified.left) {
+                reportDeclaration(
+                    .ERR_CannotExtend,
+                    qualified.left.node.span,
+                    "a type declared in a generic one is extended for every one of those: write '\(Compilation.nameOf(qualified.left)).\(qualified.right.identifier.text)'"
+                )
+                return none
+            }
+
+            found = typeBinder.bindExtended(qualified, container, scope)
         }
 
-        if let aliasSymbol = found as? AliasSymbol {
-            found = aliasSymbol.aliasedType
-        }
-
-        if let named = found as? NamedTypeSymbol {
-            return named.originalDefinition
+        let name = found as? AliasSymbol
+        if let aliased = name?.aliasedType ?? (found as? TypeSymbol), let named = aliased as? NamedTypeSymbol {
+            return (type: named.originalDefinition, name: name)
         }
 
         // A name that is no type's is what it is anywhere else; a qualified
@@ -2583,48 +2591,6 @@ public final class Compilation {
 
         reportDeclaration(.ERR_CannotExtend, declaration.type.node.span, "only a named type, an array type or an optional can be extended")
         return none
-    }
-
-    /// Binds the names an extension writes for the type's parameters.
-    ///
-    /// 'extension Array<T>' on 'struct Array<Element>' means T is Element
-    /// under another name, for the length of the extension.
-    static fn aliasTypeParameters(_ declaration: ExtensionDeclarationSyntax, _ ext: ExtensionSymbol, _ extended: NamedTypeSymbol) -> AliasSymbol[>..] {
-        var syntax = declaration.type.node
-        while let parenthesized = ParenthesizedTypeSyntax.cast(syntax) {
-            syntax = parenthesized.type.node
-        }
-
-        var arguments: TypeArgumentListSyntax? = none
-        if let simple = SimpleNameTypeSyntax.cast(syntax) {
-            arguments = simple.typeArgumentList
-        } else if let qualified = QualifiedNameSyntax.cast(syntax) {
-            arguments = qualified.right.typeArgumentList
-        }
-
-        guard let list = arguments else {
-            return []
-        }
-
-        var aliases: AliasSymbol[>..] = []
-        var i = 0
-        for argument in list.arguments {
-            if i >= extended.typeParameters.count {
-                break
-            }
-
-            // Only a bare name introduces one; 'Array<Int>' extends nothing new.
-            if let name = SimpleNameTypeSyntax.cast(argument.node), name.typeArgumentList == none {
-                let target = extended.typeParameters[i]
-                let aliasSymbol = AliasSymbol(name.identifier.text, ext, name.node, .Private)
-                aliasSymbol.typeResolver = { target }
-                aliases.append(aliasSymbol)
-            }
-
-            i += 1
-        }
-
-        return aliases
     }
 
     /// Reports a member that says it is found through the class's vtable

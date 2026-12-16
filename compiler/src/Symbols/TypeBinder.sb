@@ -1166,6 +1166,25 @@ public final class TypeBinder {
         }
     }
 
+    /// 'extension Box<Int>': what an argument says its parameter is, as
+    /// 'where T == Int' says it.
+    fn bindExtensionArgument(_ ext: ExtensionSymbol, _ parameter: TypeParameterSymbol, _ argument: TypeSyntax, _ scope: FileScope?) {
+        self.`defer`(about: ext, {
+            let type = self.bindTypeArgument(ext.extendedType, argument, ext, scope)
+            if type.isError {
+                return
+            }
+
+            if TypeBinder.isValueParameter(parameter) != (type is ValueTypeArgumentSymbol || (type as? TypeParameterSymbol)?.isValue == true) {
+                let what = TypeBinder.isValueParameter(parameter) ? "a value" : "a type"
+                self.diagnosticBag.error(.ERR_ValueGenericArgument, argument.node.span, "'\(parameter.name)' of '\(ext.name)' is \(what), and '\(argument.node.text.trimmed())' is not")
+                return
+            }
+
+            ext.sameTypeRequirements.append(SameTypeRequirement(parameter, type))
+        })
+    }
+
     /// 'extension Int?': what it wraps, as 'where Wrapped == Int' says it.
     fn bindExtensionOfOptional(_ ext: ExtensionSymbol, _ element: TypeSyntax, _ scope: FileScope?) {
         self.`defer`(about: ext, {
@@ -2156,7 +2175,16 @@ public final class TypeBinder {
         return type
     }
 
-    fn bindQualifiedName(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?, bare: Bool = false) -> TypeSymbol {
+    /// What a dotted name an extension extends names, 'M.Box' or
+    /// 'M.Box<Int>', its arguments aside: the generic type, or the alias.
+    fn bindExtended(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?) -> Symbol {
+        let previous = diagnosticBag.anchoredAt(syntax.node)
+        let type = bindQualifiedName(syntax, context, scope, extended: true)
+        diagnosticBag.restore(previous)
+        return names[syntax.right.node] ?? type
+    }
+
+    fn bindQualifiedName(_ syntax: QualifiedNameSyntax, _ context: Symbol, _ scope: FileScope?, bare: Bool = false, extended: Bool = false) -> TypeSymbol {
         // A dotted name may be a module path, so try the longest module first.
         // An alias the file imported stands for the module it names:
         // 'M.Vector' after 'import Sable.Math as M'.
@@ -2190,6 +2218,10 @@ public final class TypeBinder {
             }
 
             compilation.reportUse(diagnosticBag, member, right.node.span, context, scope, syntax.node)
+
+            if extended {
+                return resolved(right.node, member, (member as? AliasSymbol)?.aliasedType ?? (member as? TypeSymbol) ?? ErrorTypeSymbol.instance)
+            }
 
             if bare && TypeBinder.isBare(member, right) {
                 return resolved(right.node, member, (member as? NamedTypeSymbol)!)
@@ -2284,6 +2316,10 @@ public final class TypeBinder {
                 "'\(named.toDisplayString())' has no type named "
                 + "'\(right.identifier.text)'"
             )
+        }
+
+        if extended {
+            return resolved(right.node, member, (member as? AliasSymbol)?.aliasedType ?? (member as? TypeSymbol) ?? ErrorTypeSymbol.instance)
         }
 
         if bare && TypeBinder.isBare(member, right) {

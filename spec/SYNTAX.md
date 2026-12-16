@@ -1086,6 +1086,38 @@ class. Its members are called directly, so they may not be marked `override`,
 member of the same signature (S3116). A subclass in a file that does not see
 it may have such a member, which is another one.
 
+### Extensions of some of a generic type
+
+An extension of a generic type by its name alone, `extension Box`, is of every
+one, and names the type's parameters as it declares them. Arguments after the
+name say which it is of:
+
+```sable
+struct Box<T> { var value: T }
+
+extension Box<Int> { }           // of Box<Int> alone: where T == Int
+extension Box<Int[]> { }         // where T == Int[]
+extension Box<Item> { }          // of every Box: Item, no type in scope, is T
+extension Pair<Each, Each> { }   // where Second == First, both called Each
+extension Pair<Key, Box<Key>> { }
+extension Slots<T, 4> { }        // a value parameter's value
+```
+
+An argument that is only a name stands for the parameter in its place, under
+that name for the length of the extension, where it is the parameter's own name
+or that of **no type or constant in scope**; a name that is a type's in scope is
+that type. So `extension Box<Int>` is never every Box's with `Int` for a name.
+The second time a name stands for a parameter, the two are one type. Any other
+argument is what its parameter is, as a `where` clause says it, for conformances
+too: `extension Box<Int>: P` is `extension Box: P where T == Int`. There are as
+many arguments as parameters (S3000).
+
+An extension of an alias is of what the alias names: after
+`alias Names = Box<String>`, `extension Names` is `extension Box<String>`, and
+after `alias Result<T> = Outcome<T, AppError>`, `extension Result<T>` is
+`extension Outcome<T, AppError>`. A type declared in a generic one is extended
+for every one of those, `extension Outer.Inner` (S3031).
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in

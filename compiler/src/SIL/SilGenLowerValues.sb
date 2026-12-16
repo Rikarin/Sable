@@ -1131,8 +1131,9 @@ extension FunctionLowering {
         return optionalChain(chained, optional, { through in called(reachedBy(through)) }, flatten: flatten, changes: true)
     }
 
-    /// For 'h?.file' or 'h?.0', which a chain goes on from: the 'h', and the
-    /// field or element of what it holds, which is optional itself or not.
+    /// For 'h?.file', 'h?.0' or 'h?.files[0]', which a chain goes on from:
+    /// the 'h', and the field or element of what it holds, which is optional
+    /// itself or not.
     /// None for anything else.
     fn chainedPart(_ expression: BoundExpression) -> (receiver: BoundExpression, through: (BoundExpression) -> BoundExpression, isOptional: Bool)? {
         if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field) {
@@ -1145,6 +1146,18 @@ extension FunctionLowering {
             let tuple = optional.underlyingType as? TupleTypeSymbol {
             let type = tuple.elementTypes[element.index]
             return (receiver: element.receiver, through: { through in BoundTupleElementAccess(element.syntax, type, through, element.index) }, isOptional: sub(type) is OptionalTypeSymbol)
+        }
+
+        let wrapped = expression as? BoundConversion
+        let wraps = wrapped?.conversionKind == .OptionalWrap
+        if let index = (wraps ? wrapped!.operand : expression) as? BoundIndexAccess, wraps || index.type is OptionalTypeSymbol,
+            let receiver = Binder.chainedIndexReceiver(index, core.optional) {
+            return (receiver: receiver, through: { through in
+                let made = BoundIndexAccess(index.syntax, index.type, through, index.indices)
+                made.subscriptFunction = index.subscriptFunction
+                made.substitution = index.substitution
+                return made
+            }, isOptional: !wraps)
         }
 
         return none
@@ -1164,16 +1177,23 @@ extension FunctionLowering {
     fn optionalChain(_ chained: BoundExpression, _ receiver: BoundExpression, _ through: @escaping (BoundExpression) -> BoundExpression, flatten: Bool = false, changes: Bool = false) -> SilValue? {
         // 'h?.file?.n' where 'h' holds a file that cannot be copied: the rest
         // of the chain is reached inside the first, while 'h' lends it (#991).
-        if !changes && isMoveOnly(receiver), let first = chainedPart(receiver) {
-            if first.isOptional {
-                return optionalChain(chained, first.receiver, { reached in BoundChainRest(chained, first.through(reached), through, flatten) }, flatten: true)
-            }
-
-            return optionalChain(chained, first.receiver, { reached in through(first.through(reached)) }, flatten: flatten)
-        }
-
+        // So is what 'h?.file?.bump()' changes, which stays in 'h' (#1010).
         let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
         let changesInPlace = changes && !unwrappedType.isReferenceType
+        if changesInPlace || isMoveOnly(receiver), let first = chainedPart(receiver) {
+            if first.isOptional {
+                return optionalChain(
+                    chained,
+                    first.receiver,
+                    { reached in BoundChainRest(chained, first.through(reached), through, flatten, changes) },
+                    flatten: true,
+                    changes: changes
+                )
+            }
+
+            return optionalChain(chained, first.receiver, { reached in through(first.through(reached)) }, flatten: flatten, changes: changes)
+        }
+
         var borrows: SilValue[>..] = []
         var place: SilValue? = none
         var received: SilValue? = none

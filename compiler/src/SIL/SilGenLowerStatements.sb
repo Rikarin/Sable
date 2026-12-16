@@ -1239,7 +1239,7 @@ extension FunctionLowering {
         }
 
         let dispatch = function.addBlock()
-        let error = dispatch.addArgument(errorType)
+        var error: SilValue = dispatch.addArgument(errorType)
 
         handlers.append(LoweringHandler(block: dispatch, type: errorType, scopes: scopes.count, temporaries: temporaries.count))
         self.statement(doStatement.body)
@@ -1250,43 +1250,32 @@ extension FunctionLowering {
 
         // Each catch in turn; one that does not match, or whose guard
         // fails, passes the error to the next, and the last to whatever
-        // handles errors outside. The error lives until a catch is chosen.
+        // handles errors outside. The error lives until a catch is chosen,
+        // and is the one's that names it where it cannot be copied (#1010).
+        // What a catch binds ends with it.
         current = dispatch
         for clause in doStatement.catches {
             let handlerBlock = function.addBlock()
             let next = function.addBlock()
-
-            _ = hold(error)
+            var patterns: BoundPattern[>..] = []
             if let caught = clause.pattern {
-                self.pattern(caught, error, handlerBlock, next)
-            } else {
-                branch(handlerBlock)
+                patterns.append(caught)
+            } else if let local = clause.errorLocal {
+                patterns.append(BoundBindingPattern(clause.syntax, local.type, local))
             }
 
-            current = handlerBlock
-            if let local = clause.errorLocal {
-                var bound: SilValue = error
-                if !error.type.isTrivial {
-                    bound = emit(CopyValueInst(error))
-                }
-
-                bindLocal(local, bound, clause.syntax)
-            }
-
-            if let guardExpression = clause.guardExpression {
-                let guarded = function.addBlock()
-                condition(guardExpression, guarded, next)
-                current = guarded
-            }
-
-            _ = unhold(error)
-            destroy(error)
+            let arm = BoundMatchArm(clause.syntax, patterns, clause.guardExpression, clause.body)
+            scopes.append([])
+            let returned = enterArm(arm, moved: false, error, handlerBlock, next, none, 0)
             self.statement(clause.body)
             if current != none {
+                runDefers(scopes.count - 1)
                 branch(after)
             }
 
+            let bound = scopes.removeLast()
             current = next
+            error = passOver(arm, returned, bound) ?? error
         }
 
         // Nothing caught it: on to whatever handles errors outside — unless

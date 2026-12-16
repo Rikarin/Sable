@@ -3870,3 +3870,275 @@ fn main() {
     print("\(h.file is any Named) \(h.file is File) \(h.file == none)")
     print(f.name())
 }
+
+//=== a-chain-is-asked-for-none-where-a-noncopy-value-holds-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1010: 'h?.file == none' asks inside the chain, while 'h' lends it.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() -> Int {
+        n += 10
+        return n
+    }
+}
+
+@noncopy
+struct Holder {
+    var file: File?
+    var whole: File
+    var files: File[]
+    var maybe: File?[]
+}
+
+@noncopy
+struct Outer {
+    var holder: Holder?
+}
+
+class Shared {
+    var holder: Holder? = Holder(file: none, whole: File(90), files: [], maybe: [File(91)])
+}
+
+fn holder(_ n: Int) -> Holder? {
+    if n == 0 {
+        return none
+    }
+
+    return Holder(file: n == 1 ? none : File(n), whole: File(n * 10), files: [File(n * 100)], maybe: [none])
+}
+
+@main
+fn main() {
+    for n in 0...2 {
+        let h = holder(n)
+        print("\(h?.file == none) \(h?.file != none) \(none == h?.file) \(h?.whole == none) \(h?.files == none)")
+        print("\(h?.files[0] == none) \(h?.maybe[0] == none) \(h?.maybe[0] != none) \(h?.file is File) \(h?.files[0].n ?? -1) \(h?.maybe[0]?.n ?? -1)")
+    }
+    print(holder(3)?.file == none)
+
+    let outer: Outer? = Outer(holder: holder(4))
+    print("\(outer?.holder?.file == none) \(outer?.holder?.files[0] == none) \(outer?.holder?.maybe[0] == none)")
+    let pair: (File?, Int)? = (File(5), 6)
+    print("\(pair?.0 == none) \(pair?.1 == none)")
+    let shared: Shared? = Shared()
+    print("\(shared?.holder?.file == none) \(shared?.holder?.maybe[0] == none) \(shared?.holder?.whole.n ?? 0)")
+}
+
+//=== a-chain-changes-what-an-optional-in-an-optional-holds
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1010: 'h?.file?.bump()' changes the file in 'h', as 'h?.file?.n += 5'
+// does, whether or not it can be copied; each was S7000.
+module Test
+
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+
+    mutating fn bump() {
+        n += 10
+    }
+
+    mutating fn next() -> Int? {
+        n += 1
+        return n > 100 ? none : n
+    }
+}
+
+struct Count {
+    var n: Int
+    var items: Int[>..] = []
+
+    mutating fn bump() -> Int {
+        n += 1
+        return n
+    }
+}
+
+@noncopy
+struct Holder {
+    var file: File?
+    var maybe: File?[>..]
+    var count: Count?
+}
+
+class Shared {
+    var holder: Holder? = Holder(file: File(50), maybe: [], count: Count(n: 1))
+}
+
+fn within(_ h: inout Holder?) {
+    h?.file?.bump()
+}
+
+@main
+fn main() {
+    var h: Holder? = Holder(file: File(1), maybe: [File(2), none], count: Count(n: 3))
+    h?.file?.bump()
+    h?.file?.n += 5
+    within(&h)
+    print("\(h?.file?.next() ?? -1) \(h?.file?.n ?? -1)")
+    h?.maybe[0]?.n += 10
+    h?.maybe[1]?.n += 10
+    print("\(h?.maybe[0]?.n ?? -1) \(h?.maybe[1]?.n ?? -1)")
+    print("\(h?.count?.bump() ?? -1) \(h?.count?.bump() ?? -1)")
+    h?.count?.items.append(4)
+    print("\(h?.count?.n ?? -1) \(h?.count?.items.count ?? -1)")
+
+    var shared: Shared? = Shared()
+    shared?.holder?.file?.bump()
+    shared?.holder?.count?.items.append(4)
+    print("\(shared?.holder?.file?.n ?? -1) \(shared?.holder?.count?.bump() ?? -1) \(shared?.holder?.count?.items.count ?? -1)")
+
+    h = none
+    h?.file?.bump()
+    print("\(h?.file?.next() ?? -1)")
+}
+
+//=== a-noncopy-error-is-the-catchs-that-names-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1010: the error is moved to the 'catch' that names it and is closed once,
+// as that ends; one whose 'where' does not hold gives it back.
+module Test
+
+@noncopy
+struct Bad: Error {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("closed \(n)")
+    }
+}
+
+struct Other: Error {
+    let m: String
+}
+
+struct Third: Error { }
+
+fn fail(_ n: Int) throws(Bad) -> Int {
+    if n > 0 {
+        throw Bad(n)
+    }
+
+    return 0
+}
+
+fn either(_ n: Int) throws(Bad | Other) -> Int {
+    if n < 0 {
+        throw Other(m: "other \(n)")
+    }
+
+    return try fail(n)
+}
+
+fn wider(_ n: Int) throws(Bad | Other | Third) -> Int {
+    if n == 99 {
+        throw Third()
+    }
+
+    return try either(n)
+}
+
+fn again(_ n: Int) throws(Bad) {
+    do {
+        _ = try fail(n)
+    } catch {
+        print("again \(error.n)")
+        throw error
+    }
+}
+
+fn keep(_ bad: consuming Bad) -> Int => bad.n
+
+@main
+fn main() {
+    do {
+        _ = try fail(1)
+    } catch {
+        print(error.n)
+    }
+    print("after")
+
+    do {
+        _ = try fail(2)
+    } catch let e {
+        print(keep(move e))
+    }
+
+    for n in 3...5 {
+        do {
+            _ = try fail(n)
+        } catch let e where e.n == 3 {
+            print("three")
+        } catch let e as Bad where e.n == 4 {
+            print("four \(e.n)")
+        } catch {
+            print("not \(error.n)")
+        }
+    }
+
+    for n in [6, -6, 0] {
+        do {
+            print(try either(n))
+        } catch let e as Bad {
+            print("bad \(e.n)")
+        } catch let e as Other {
+            print(e.m)
+        }
+    }
+
+    for n in [7, -7, 99] {
+        do {
+            print(try wider(n))
+        } catch let e as Bad where e.n > 7 {
+            print("more")
+        } catch let e as Other {
+            print(e.m)
+        } catch let e as Bad {
+            print("wide \(e.n)")
+        } catch _ {
+            print("third")
+        }
+    }
+
+    do {
+        try again(8)
+    } catch let e as Bad {
+        print("bad \(e.n)")
+    }
+
+    do {
+        try again(9)
+    } catch _ {
+        print("any")
+    }
+
+    print(try fail(10) catch { error.n })
+    print((try? fail(11)) == none)
+}

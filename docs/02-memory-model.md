@@ -229,6 +229,12 @@ A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
 conforms, and `f` keeps its type where they hold, as there is no `any P` for it
 to be read as; an optional is then what it holds, and a union stays the union.
 
+An error may be `@noncopy` where a function says which it throws, `throws(E)`:
+a `catch` that names it has the error itself, which ends with the catch or is
+thrown on, and one whose `where` does not hold gives it back for the next.
+In a `?.` chain each step is lent out of the one before: `h?.file?.n` and
+`h?.file == none` borrow, and `h?.file?.bump()` changes the file in `h`.
+
 A generic parameter is given a type that may be copied unless it says
 `~Copyable` (docs/03 §3.4), so any of these, `File[]` and `File | Int` as much
 as `File`, is refused where it is given (S3204).

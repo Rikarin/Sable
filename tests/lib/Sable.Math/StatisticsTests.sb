@@ -251,6 +251,103 @@ fn aHistogramOfOneValueOrNoneHasABinAUnitWide() {
     expect(VarianceKind.Sample != VarianceKind.Population)
 }
 
+/// Whether each of a histogram's edges is past the one before it.
+fn rise(_ edges: F64[>..]) -> Bool => (1..<edges.count).allSatisfy({ edges[$0 - 1] < edges[$0] })
+
+@test(arguments: [1e17, -1e17, 9007199254740992.0, 9007199254740991.0, 3e200, 1.7976931348623157e308, -1.7976931348623157e308, 0.0, 5e-324, 1e-300, 0.1])
+fn equalValuesOfAnySizeAreCountedInBinsThatHaveAWidth(_ x: F64) {
+    for bins in [1, 3, 4, 1000] {
+        let h = histogram([x, x], bins: bins)
+        expect(h.total == 2 && rise(h.edges), "\(x) in \(bins) bins: \(h.edges[0])...\(h.edges[bins])")
+        expect(histogram([x], bins: bins, range: x...x).edges == h.edges)
+    }
+}
+
+@test
+fn equalSinglesOfAnySizeAreCounted() {
+    let extremes: F32[>..] = [1e17, .greatestFiniteMagnitude, -F32.greatestFiniteMagnitude, .leastNonzeroMagnitude]
+    for x in extremes {
+        let h = histogram([x, x, x], bins: 4)
+        expect(h.total == 3 && rise(h.edges), "\(x)")
+    }
+}
+
+@test
+fn infinitiesAreLeftOutOfAHistogramAsNaNIs() {
+    let values: F64[>..] = [1.0, .infinity, 2.0, -F64.infinity, nan, 4.0]
+    let h = histogram(values, bins: 3)
+    expect(h.counts == [1, 1, 1])
+    expect(h.edges == [1.0, 2.0, 3.0, 4.0])
+    expect(histogram(values, bins: 3, range: 1.0...4.0).counts == h.counts)
+    expect(histogram([F64.infinity, -F64.infinity], bins: 2).total == 0)
+}
+
+@test
+fn aHistogramWiderThanAnF64HoldsIsCounted() {
+    let values = [-1.7e308, 0.0, 1.7e308]
+    let h = histogram(values, bins: 3)
+    expect(h.counts == [1, 1, 1] && rise(h.edges), "\(h.edges)")
+    expect(h.edges[0] == -1.7e308 && h.edges[3] == 1.7e308)
+    expect(histogram(values, bins: 3, range: -1.7e308...1.7e308).edges == h.edges)
+    let greatest = F64.greatestFiniteMagnitude
+    expect(histogram([greatest, -greatest, 1.0], bins: 2).counts == [1, 2])
+}
+
+@test(traps: "a histogram over the range 0.0...inf, which is not finite")
+fn aHistogramOverARangeWithoutAnEndIsATrap() {
+    _ = histogram([1.0], bins: 2, range: 0.0...F64.infinity)
+}
+
+@test
+fn aHistogramCountsEachFiniteValueOnce() {
+    // Every size, infinities and NaN among them; and a few of one size, which may be equal.
+    let anySize = Gen.number(in: U64.min...U64.max).map { F64.fromBits($0) }
+    let special = Gen.element(of: [F64.infinity, -F64.infinity, F64.nan, 0.0, 1e17, 1e17 + 16.0, F64.greatestFiniteMagnitude, -F64.greatestFiniteMagnitude, 5e-324])
+    let values = Gen.oneOf([anySize, special, Gen.finite()]).array(count: 0...8)
+    forAll(values, Gen.number(in: 1...20), cases: 2000) { xs, bins in
+        let finite = xs.filter({ $0.isFinite })
+        let h = histogram(xs, bins: bins)
+        expect(h.total == finite.count && h.counts.count == bins && h.edges.count == bins + 1)
+        expect(h.edges.allSatisfy({ $0.isFinite }) && (1...bins).allSatisfy({ h.edges[$0 - 1] <= h.edges[$0] }))
+        if let least = finite.min(), let greatest = finite.max() {
+            expect(histogram(xs, bins: bins, range: least...greatest).counts == h.counts)
+        }
+    }
+}
+
+@test
+fn aCorrelationIsTheSameAtEverySize() {
+    let sizes = [1.0, 1e-90, 1e90, 1e-160, 1e160, 1e-300, 1e300, 1e-320]
+    for a in sizes {
+        let xs = [1.0 * a, 2.0 * a, 3.0 * a]
+        // The least of them have only a few digits left.
+        assertNear(correlation(xs, xs), 1.0)
+        for b in sizes {
+            assertNear(correlation(xs, [3.0 * b, 2.0 * b, 1.0 * b]), -1.0, 1e-3)
+            assertNear(correlation(xs, [1.0 * b, 3.0 * b, 2.0 * b]), 0.5, 1e-3)
+        }
+    }
+
+    let greatest = F64.greatestFiniteMagnitude
+    assertNear(correlation([greatest, -greatest, 0.0], [1.0, -1.0, 0.0]), 1.0)
+    let small: F32[>..] = [1e-38, 2e-38, 3e-38]
+    let large: F32[>..] = [1e38, 2e38, 3e38]
+    expect(correlation(small, large) == 1.0)
+    expect(correlation([Int.min, 0, Int.max], [1, 2, 3]) == 1.0)
+}
+
+@test
+fn aCorrelationWithAListThatDoesNotVaryIsNaN() {
+    for x in [0.0, 1.0, 1e-200, 1e200, 1.7e308] {
+        expect(correlation([x, x, x], [1.0, 2.0, 3.0]).isNaN, "\(x)")
+        expect(correlation([1e-200, 2e-200, 3e-200], [x, x, x]).isNaN, "\(x)")
+    }
+
+    let nothing: F64[>..] = []
+    expect(correlation(nothing, nothing).isNaN && correlation([1.0], [1.0]).isNaN)
+    expect(correlation([1.0, 2.0, F64.infinity], [1.0, 2.0, 3.0]).isNaN && correlation([1e-200, 2e-200, nan], [1.0, 2.0, 3.0]).isNaN)
+}
+
 @test
 fn benchmarksAreSummedUpByTheseStatistics() {
     let result = BenchStatistics([3.0, 1.0, 2.0])

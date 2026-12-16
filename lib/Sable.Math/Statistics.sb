@@ -100,8 +100,56 @@ fn wideVariance<T: Measurable>(_ values: T[:], _ kind: VarianceKind) -> F64 {
 }
 
 fn wideCorrelation<T: Measurable>(_ xs: T[:], _ ys: T[:]) -> F64 {
-    let together = wideCovariance(xs, ys, .Population)
-    let spread = (wideVariance(xs, .Population) * wideVariance(ys, .Population)).squareRoot()
+    if xs.count != ys.count || xs.isEmpty {
+        return .nan
+    }
+
+    let vx = wideVariance(xs, .Population)
+    let vy = wideVariance(ys, .Population)
+    if !isOrdinary(vx) || !isOrdinary(vy) || !isOrdinary(vx * vy) {
+        // Squares of deviations below about 1e-140, or above 1e140, or the
+        // product of two variances, may leave what an F64 holds. A list
+        // scaled by a power of two correlates as it did.
+        guard let left = scaledToOne(xs), let right = scaledToOne(ys) else {
+            return .nan
+        }
+
+        return correlationOf(wideCovariance(left, right, .Population), wideVariance(left, .Population), wideVariance(right, .Population))
+    }
+
+    return correlationOf(wideCovariance(xs, ys, .Population), vx, vy)
+}
+
+// Whether a variance, or the product of two, is neither zero nor so small
+// or so large that it lost what it was made of.
+fn isOrdinary(_ spread: F64) -> Bool => spread >= 1e-280 && spread <= 1e300
+
+// The values' measures, the greatest of them made about 1 by a power of
+// two, which loses nothing; none where they do not vary, or one is
+// infinite or NaN.
+fn scaledToOne<T: Measurable>(_ values: T[:]) -> F64[>..]? {
+    var greatest = 0.0
+    var varies = false
+    for value in values {
+        let x = value.measure
+        if !x.isFinite {
+            return none
+        }
+
+        varies = varies || value != values[0]
+        greatest = greatest > x.abs() ? greatest : x.abs()
+    }
+
+    if !varies {
+        return none
+    }
+
+    let power = 0 - greatest.exponent
+    return values.map({ $0.measure.scaled(byPowerOfTwo: power) })
+}
+
+fn correlationOf(_ together: F64, _ vx: F64, _ vy: F64) -> F64 {
+    let spread = (vx * vy).squareRoot()
     if together.isNaN || spread == 0.0 {
         return .nan
     }
@@ -455,13 +503,15 @@ public fn mode<T: Measurable>(_ values: T[:]) -> T[>..] {
 }
 
 /// The values counted into 'bins' bins of equal width from the least to
-/// the greatest of them, or over the range given; NaN, and values outside
-/// the range, are not counted. One bin of width 1 around a run of equal
-/// values, as NumPy makes it.
+/// the greatest of them, or over the range given. NaN, infinities and
+/// values outside the range are not counted. A run of equal values has a
+/// range of width 1 around it, as NumPy makes it, or, where the values are
+/// so large that such bins would have no width, one just wide enough.
 ///
 /// ```sable
 /// let h = histogram([1.0, 2.0, 2.0, 3.0, 4.0], bins: 3)
 /// assert(h.counts.count == 3 && h.counts[0] == 1 && h.counts[1] == 2 && h.counts[2] == 2)
+/// assert(histogram([1.0, F64.infinity, 2.0, F64.nan], bins: 2).counts == [1, 1])
 /// ```
 public fn histogram<T: Measurable>(_ values: T[:], bins: Int) -> Histogram {
     var low = 0.0
@@ -469,7 +519,7 @@ public fn histogram<T: Measurable>(_ values: T[:], bins: Int) -> Histogram {
     var seen = false
     for value in values {
         let x = value.measure
-        if x.isNaN {
+        if !x.isFinite {
             continue
         }
 
@@ -487,25 +537,37 @@ public fn histogram<T: Measurable>(_ values: T[:], bins: Int) -> Histogram {
     return counted(values, bins, low, high)
 }
 
-/// The values counted into 'bins' bins of equal width over the range.
+/// The values counted into 'bins' bins of equal width over the range, whose
+/// ends are finite. NaN, infinities and values outside the range are not
+/// counted.
 public fn histogram<T: Measurable>(_ values: T[:], bins: Int, range: ClosedRange<F64>) -> Histogram {
     return counted(values, bins, range.lowerBound, range.upperBound)
 }
 
 fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -> Histogram {
     precondition(bins > 0, "a histogram of \(bins) bins")
+    precondition(from.isFinite && to.isFinite, "a histogram over the range \(from)...\(to), which is not finite")
     var low = from
     var high = to
     if low == high {
-        low = low - 0.5
-        high = high + 0.5
+        // Half a unit each way, or as far as gives each bin four of the
+        // values an F64 can be there.
+        let step = 2.0 * F64(bins) * low.ulp
+        let half = step > 0.5 ? step : 0.5
+        low = (low - half).isFinite ? low - half : -F64.greatestFiniteMagnitude
+        high = (high + half).isFinite ? high + half : .greatestFiniteMagnitude
     }
+
+    // Halved where the width is more than an F64 holds.
+    let scale = (high - low).isFinite ? 1.0 : 0.5
+    let start = low * scale
+    let width = high * scale - start
 
     var edges: F64[>..] = []
     var i = 0
     while i <= bins {
         // Each edge from the ends, so the last is the range's end exactly.
-        edges.append(i == bins ? high : low + (high - low) * (F64(i) / F64(bins)))
+        edges.append(i == bins ? high : (start + width * (F64(i) / F64(bins))) / scale)
         i += 1
     }
 
@@ -522,7 +584,7 @@ fn counted<T: Measurable>(_ values: T[:], _ bins: Int, _ from: F64, _ to: F64) -
             continue
         }
 
-        var bin = Int(((x - low) / (high - low) * F64(bins)).rounded(.Down))
+        var bin = Int(((x * scale - start) / width * F64(bins)).rounded(.Down))
         bin = bin >= bins ? bins - 1 : bin
         // Rounding may put a value on an edge into the next bin or the last.
         if bin > 0 && x < edges[bin] {

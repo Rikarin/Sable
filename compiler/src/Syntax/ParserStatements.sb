@@ -1776,7 +1776,33 @@ extension Parser {
         return InterpolatedStringExpressionSyntax.make(openToken: openToken, contents: .list(contents), closeToken: close)
     }
 
+    /// A hole, by what a lookahead before read of it if one did: a hole's
+    /// text is lexed and parsed by itself, so what it gives does not depend
+    /// on who asks.
     fn parseInterpolationHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> GreenNode {
+        let at = tokenTextStart + part.span.start
+        if let known = holes[at] {
+            for diagnostic in known.diagnostics {
+                diagnostics.add(diagnostic)
+            }
+
+            return known.node
+        }
+
+        let hole = readHole(part, raw, tokenTextStart)
+        for diagnostic in hole.diagnostics {
+            diagnostics.add(diagnostic)
+        }
+
+        // Read for good, it is not read again.
+        if lookahead > 0 {
+            holes[at] = hole
+        }
+
+        return hole.node
+    }
+
+    fn readHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> ParsedHole {
         // raw is '\(' + inner + ')', but an unterminated hole has no ')'.
         let rawCount = raw.utf8Count
         let openCount = rawCount < 2 ? rawCount : 2
@@ -1789,6 +1815,8 @@ extension Parser {
         let innerParser = Parser.over(inner, options)
         innerParser.inHole = true
         let expression = innerParser.parseExpression()
+        readAgain += innerParser.tokens.count + innerParser.readAgain
+        var reported: SableDiagnostic[>..] = []
 
         // A colon after the expression starts its format spec, '\(x:08x)',
         // one token running to the closing paren.
@@ -1820,7 +1848,7 @@ extension Parser {
                     return DiagnosticFix(fix.title, changes)
                 })
 
-                diagnostics.add(shifted)
+                reported.append(shifted)
             }
         }
 
@@ -1834,6 +1862,7 @@ extension Parser {
 
         let openToken = Tokens.make(.InterpolationStartToken, openText, [], [])
         let close = terminated ? Tokens.make(.InterpolationEndToken, ")", closeLeading, []) : Tokens.missing(.InterpolationEndToken, leading: closeLeading)
-        return InterpolationSyntax.make(openToken: openToken, expression: expression, formatToken: format, closeToken: close)
+        let node = InterpolationSyntax.make(openToken: openToken, expression: expression, formatToken: format, closeToken: close)
+        return ParsedHole(node: node, diagnostics: reported)
     }
 }

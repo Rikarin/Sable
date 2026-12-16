@@ -234,7 +234,7 @@ fn phisWhoseValuesComeLater() {
     builder.place(entry)
     builder.place(loop)
     builder.open(loop)
-    let turn = builder.phi(.i64)
+    let turn = builder.phi(.i64, as: .Given("turn"))
     let zero = builder.integer(.i64, 0)
     builder.open(entry)
     builder.addIncoming(turn, zero, from: entry)
@@ -251,7 +251,7 @@ fn phisWhoseValuesComeLater() {
     builder.addIncoming(turn, more, from: inner)
     builder.branch(if: given[0], inner, loop)
     builder.complete()
-    expect(builder.written == "define internal void @f(i1 %p0) {\nbb0:\n  br label %bb1\nbb1:\n  %t0 = phi i64 [ 0, %bb0 ], [ %t2, %inner0 ]\n  br label %inner0\ninner0:\n  %t1 = phi i64 [ %t0, %bb1 ], [ %t2, %inner0 ]\n  %t2 = add i64 %t1, 1\n  br i1 %p0, label %inner0, label %bb1\n}\n")
+    expect(builder.written == "define internal void @f(i1 %p0) {\nbb0:\n  br label %bb1\nbb1:\n  %turn = phi i64 [ 0, %bb0 ], [ %t1, %inner0 ]\n  br label %inner0\ninner0:\n  %t0 = phi i64 [ %turn, %bb1 ], [ %t1, %inner0 ]\n  %t1 = add i64 %t0, 1\n  br i1 %p0, label %inner0, label %bb1\n}\n")
 }
 
 /// Storage whose size is known as the function starts, and a step that may
@@ -301,6 +301,73 @@ fn placesInTheSource() {
     }
 
     expect(text == "  %p0.debug = alloca ptr\n  store ptr %p0, ptr %p0.debug\n  call void @llvm.dbg.declare(metadata ptr %p0.debug, metadata !8, metadata !DIExpression(DW_OP_deref, DW_OP_plus_uconst, 16)), !dbg !7\n  call void @sable_trap(), !dbg !7\n  unreachable\n")
+}
+
+/// A variable is its name, its type and its value, whose parts' types are
+/// the variable's, and what is said of it after.
+@test
+fn variables() {
+    let module_ = LlvmModule()
+    let pair = LlvmType.named("Pair", [.pointer, .i32])
+    let table = module_.constant("\"a.table\"", .structure([.i64, pair, .array(3, .pointer), .array(0, .i8)]), linkage: .HiddenOnce, inComdat: true)
+    table.open()
+    table.integer(-1)
+    table.open()
+    table.address("first")
+    table.zero()
+    table.close()
+    table.open()
+    table.zero()
+    table.address("puts")
+    table.function("Main.run")
+    table.close()
+    table.zero()
+    table.close()
+    let sizes = module_.constant("sizes", .packed([.i64, .i64]), linkage: .Internal)
+    sizes.open()
+    sizes.sizeOf(pair)
+    sizes.alignOf(pair)
+    sizes.close()
+    module_.variable("count", .i64, linkage: .External).zero()
+    expect(module_.variables.build() == "@\"a.table\" = linkonce_odr hidden constant { i64, %Pair, [3 x ptr], [0 x i8] } { i64 -1, %Pair { ptr @first, i32 0 }, [3 x ptr] [ptr null, ptr @puts, ptr @\"sable.Main.run\"], [0 x i8] zeroinitializer }, comdat\n@sizes = internal constant <{ i64, i64 }> <{ i64 ptrtoint (ptr getelementptr (%Pair, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({ i8, %Pair }, ptr null, i32 0, i32 1) to i64) }>\n@count = global i64 0\n")
+}
+
+/// A text is its bytes, those a quoted one cannot have as their digits.
+@test
+fn textsAsVariables() {
+    let module_ = LlvmModule()
+    for (text, bytes) in [("plain", 6), ("a\"b\\\n\u{E9}", 8)] {
+        module_.constant("t", .array(bytes, .i8), linkage: .Private, unnamed: true, align: 1).string(text, terminated: true)
+    }
+
+    expect(module_.variables.build() == "@t = private unnamed_addr constant [6 x i8] c\"plain\\00\", align 1\n@t = private unnamed_addr constant [8 x i8] c\"a\\22b\\5C\\0A\\C3\\A9\\00\", align 1\n")
+}
+
+/// An array of a builder's constants is one constant for the module, and a
+/// variable's value.
+@test
+fn constantsOfABuilder() {
+    let module_ = LlvmModule()
+    let first = LlvmBuilder(module_)
+    let second = LlvmBuilder(module_)
+    let one = first.array(.i64, [first.integer(.i64, 1), first.integer(.i64, 2)])
+    let same = second.array(.i64, [second.integer(.i64, 1), second.integer(.i64, 2)])
+    let narrow = second.array(.i32, [second.integer(.i32, 1), second.integer(.i32, 2)])
+    expect(first.identity(one) == second.identity(same))
+    expect(first.identity(one) != second.identity(narrow))
+    module_.constant("a", .array(2, .i64), linkage: .Private, align: 8).value(one, of: first)
+    expect(module_.variables.build() == "@a = private constant [2 x i64] [i64 1, i64 2], align 8\n")
+    expect(first.isNamed(first.named(".str.4"), ".str."))
+    expect(!first.isNamed(first.named("puts"), ".str."))
+    expect(!first.isNamed(one, ".str."))
+}
+
+/// A function another unit defines is declared as that unit defines it.
+@test
+fn declarationsOfOtherUnits() {
+    let module_ = LlvmModule()
+    module_.declare("f", .i1, [.pointer, .i8], attributes: LlvmAttributes(result: [.NoUndefined], parameters: [[.NoAlias]]), linkage: .Hidden)
+    expect(module_.declarations.build() == "declare hidden noundef i1 @f(ptr noalias, i8)\n")
 }
 
 /// Every function of LLVM's C API that the builder's comments name is one

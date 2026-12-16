@@ -63,6 +63,10 @@ public final class TypeBinder {
     var late: DeferredWork[>..] = []
     let cycles: CycleChecker = CycleChecker()
 
+    /// What each generic declaration asked about makes of its type
+    /// parameters (UnionArguments.sb).
+    var usesOf: Dictionary<Symbol, GenericUses> = [:]
+
     public init(_ compilation: Compilation) {
         self.compilation = compilation
     }
@@ -156,6 +160,7 @@ public final class TypeBinder {
         forced = 0
         forcedLate = 0
         names = [:]
+        usesOf = [:]
     }
 
     /// Defers binding a signature, or a part of one, of 'symbol'. What it
@@ -1700,6 +1705,8 @@ public final class TypeBinder {
                 + Conversions.because(subjectType, substitution.apply(requirement.constraint), equivalence)
             )
         }
+
+        checkUnions(definition, substitution, span, context)
     }
 
     // -----------------------------------------------------------------------
@@ -2288,6 +2295,8 @@ public final class TypeBinder {
             }
         }
 
+        // What a type conforms to may bind later than this.
+        deferLate(about: context, { self.checkUnions(aliasSymbol, substitution, span, context) })
         return substitution.apply(aliased)
     }
 
@@ -2650,13 +2659,9 @@ public final class TypeBinder {
                 type = ExistentialTypeSymbol(type)
             }
 
-            if let existential = type as? ExistentialTypeSymbol, !existential.constraint.equals(compilation.core.error) {
-                type = error(
-                    .ERR_OpenExistentialInUnion,
-                    member.node.span,
-                    "a union's cases are closed, and '\(type.toDisplayString())' is not: anything can conform to "
-                    + "'\(existential.constraint.toDisplayString())'; name the conforming types instead"
-                )
+            // '(any P)?' too: the union is then optional, and holds an 'any P'.
+            if let existential = ((type as? OptionalTypeSymbol)?.underlyingType ?? type) as? ExistentialTypeSymbol, !existential.constraint.equals(compilation.core.error) {
+                type = error(.ERR_OpenExistentialInUnion, member.node.span, "\(openReason(existential)); name the conforming types instead")
             }
 
             cases.append(type)
@@ -2679,18 +2684,8 @@ public final class TypeBinder {
     /// S3150 where a union with 'any Error' in it has a member that is no
     /// Error, which a value of it, any error at all, could not be.
     fn checkErrorUnion(_ unionType: StructuralUnionTypeSymbol, _ at: TextSpan, _ context: Symbol) {
-        let equivalence = TypeEquivalence.forSymbol(context)
-        for type in unionType.cases {
-            if Conversions.satisfies(type, compilation.core.error, equivalence) {
-                continue
-            }
-
-            diagnosticBag.error(
-                .ERR_OpenExistentialInUnion,
-                at,
-                "a union with 'any Error' is any error at all, and '\(type.toDisplayString())' is not an Error: name the error types instead"
-            )
-            return
+        if let why = whyOpen(unionType, .forSymbol(context)) {
+            diagnosticBag.error(.ERR_OpenExistentialInUnion, at, "\(why): name the error types instead")
         }
     }
 

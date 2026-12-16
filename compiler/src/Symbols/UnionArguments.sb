@@ -1,0 +1,234 @@
+module Compiler.Symbols
+
+// S3150 where a type argument makes a union open (#1000): 'T | Int' is
+// closed for any type but an 'any P', which 'Or<any Named>', 'Box<any Named>'
+// and 'f(named)' would put in it. A union written whole is checked where it
+// is written (TypeBinder.bindUnion).
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What a generic declaration makes of its type parameters: the unions one
+/// of them is a member of, and the other generic types it gives them to.
+struct GenericUses {
+    var unions: StructuralUnionTypeSymbol[>..] = []
+    var types: NamedTypeSymbol[>..] = []
+
+    mutating fn add(_ type: TypeSymbol) {
+        if type is ExistentialTypeSymbol || type.isError {
+            return
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol, structural.cases.contains(where: { $0 is TypeParameterSymbol || $0 is DependentMemberTypeSymbol }) {
+            unions.append(structural)
+        } else if let named = type as? NamedTypeSymbol, named.isConstructed {
+            types.append(named)
+        }
+
+        for part in type.componentTypes {
+            add(part)
+        }
+    }
+}
+
+extension TypeBinder {
+    /// Why a union cannot have the members it has, a whole sentence but for
+    /// how to mend it; none where it can: one that is 'any P', or is no Error
+    /// beside an 'any Error'.
+    fn whyOpen(_ type: TypeSymbol, _ equivalence: TypeEquivalence) -> String? {
+        guard let structural = StructuralUnionTypeSymbol.of((type as? OptionalTypeSymbol)?.underlyingType ?? type) else {
+            return none
+        }
+
+        var holdsError = false
+        for member in structural.cases {
+            guard let existential = member as? ExistentialTypeSymbol else {
+                continue
+            }
+
+            if !existential.constraint.equals(compilation.core.error) {
+                return openReason(existential)
+            }
+
+            holdsError = true
+        }
+
+        if !holdsError {
+            return none
+        }
+
+        for member in structural.cases {
+            if !Conversions.satisfies(member, compilation.core.error, equivalence) {
+                return "a union with 'any Error' is any error at all, and '\(member.toDisplayString())' is not an Error"
+            }
+        }
+
+        return none
+    }
+
+    fn openReason(_ existential: ExistentialTypeSymbol) -> String {
+        return "a union's cases are closed, and '\(existential.toDisplayString())' is not: anything can conform to '\(existential.constraint.toDisplayString())'"
+    }
+
+    /// S3150 where what is given for the type parameters of a declaration, an
+    /// alias, a type or a function, makes a union it writes with one of them
+    /// open, or one of a generic type it gives them to.
+    public fn checkUnions(_ declaration: Symbol, _ given: TypeSubstitution, _ span: TextSpan, _ context: Symbol?, _ at: SyntaxNode? = none) {
+        guard given.parameters.contains(where: { given.lookup($0).map({ TypeBinder.mentionsExistential($0) }) ?? false }) else {
+            return
+        }
+
+        var seen: Symbol[>..] = []
+        guard let found = openUnion(declaration, given, .forSymbol(context), &seen) else {
+            return
+        }
+
+        let previous = diagnosticBag.anchoredAt(at)
+        diagnosticBag.error(
+            .ERR_OpenExistentialInUnion,
+            span,
+            "'\(declaration.name)' has the union '\(found.written.toDisplayString())', here '\(found.made.toDisplayString())': \(found.why)"
+        )
+        diagnosticBag.restore(previous)
+    }
+
+    fn openUnion(_ declaration: Symbol, _ given: TypeSubstitution, _ equivalence: TypeEquivalence, _ seen: inout Symbol[>..]) -> (written: TypeSymbol, made: TypeSymbol, why: String)? {
+        if seen.contains(where: { $0 === declaration }) {
+            return none
+        }
+
+        seen.append(declaration)
+        let uses = genericUses(declaration)
+        for written in uses.unions {
+            let made = given.apply(written)
+            if let why = whyOpen(made, equivalence) {
+                return (written: written, made: made, why: why)
+            }
+        }
+
+        for type in uses.types {
+            guard let made = given.apply(type) as? NamedTypeSymbol, made.typeArguments.contains(where: { TypeBinder.mentionsExistential($0) }) else {
+                continue
+            }
+
+            if let found = openUnion(made.originalDefinition, .forType(made), equivalence, &seen) {
+                return found
+            }
+        }
+
+        return none
+    }
+
+    static fn mentionsExistential(_ type: TypeSymbol) -> Bool {
+        return type is ExistentialTypeSymbol || type.componentTypes.contains(where: { TypeBinder.mentionsExistential($0) })
+    }
+
+    /// What a generic declaration makes of its type parameters, in its
+    /// signature, its members' and, where its source is at hand, their bodies.
+    fn genericUses(_ declaration: Symbol) -> GenericUses {
+        if let known = usesOf[declaration] {
+            return known
+        }
+
+        var uses = GenericUses()
+        if let aliasSymbol = declaration as? AliasSymbol {
+            uses.add(aliasSymbol.aliasedType)
+        } else if let function = declaration as? FunctionSymbol {
+            addUses(of: function, &uses)
+        } else if let type = declaration as? NamedTypeSymbol {
+            for baseType in type.baseTypes {
+                uses.add(baseType)
+            }
+
+            for member in type.members {
+                // What is there only under a condition is checked where it is
+                // used, as the function it is.
+                if let declaredIn = member.containingSymbol as? ExtensionSymbol, declaredIn.isConstrained {
+                    continue
+                }
+
+                if let function = member as? FunctionSymbol {
+                    addUses(of: function, &uses)
+                } else if let field = member as? FieldSymbol {
+                    uses.add(field.type)
+                    addUses(writtenIn: field, type, &uses)
+                } else if let unionCase = member as? UnionCaseSymbol {
+                    for payload in unionCase.payload {
+                        uses.add(payload.type)
+                    }
+                }
+            }
+        }
+
+        usesOf[declaration] = uses
+        return uses
+    }
+
+    fn addUses(of function: FunctionSymbol, _ uses: inout GenericUses) {
+        for parameter in function.parameters {
+            uses.add(parameter.type)
+        }
+
+        uses.add(function.returnType)
+        if let thrown = function.thrownType {
+            uses.add(thrown)
+        }
+
+        addUses(writtenIn: function, function, &uses)
+    }
+
+    /// The types written in a declaration's body, as the code there sees
+    /// them. One it cannot tell here, as it names a type parameter of a
+    /// function inside, is left to where that is used.
+    fn addUses(writtenIn symbol: Symbol, _ context: Symbol, _ uses: inout GenericUses) {
+        guard let declaration = symbol.declaringSyntaxKnown.first, let scope = compilation.fileScopeOf(declaration) else {
+            return
+        }
+
+        // Each is bound, and reported, where it is written: not here again.
+        let waiting = late.count
+        diagnosticBag.suppress()
+        defer {
+            diagnosticBag.unsuppress()
+            late.removeLast(late.count - waiting)
+        }
+
+        for node in declaration.descendantNodes() {
+            var type: TypeSymbol? = none
+            if let written = UnionTypeSyntax.cast(node) {
+                type = bindType(written.asType, context, scope)
+            } else if let written = SimpleNameTypeSyntax.cast(node), written.typeArgumentList != none {
+                type = bindType(written.asType, context, scope)
+            } else if let written = GenericNameSyntax.cast(node) {
+                type = bindGenericName(written, context, scope)
+            }
+
+            if let bound = type, !TypeSubstitution.containsError(bound) {
+                uses.add(bound)
+            }
+        }
+    }
+}
+
+extension Binder {
+    /// S3150 where what a function is given for its type parameters, called
+    /// or taken as a value, makes a union of its open. Its type's are checked
+    /// where the type is given them, but for a member of an extension's.
+    fn checkUnions(_ function: FunctionSymbol, _ given: TypeSubstitution, _ syntax: SyntaxNode) {
+        if diagnosticBag.isSuppressed {
+            return
+        }
+
+        if function.containingSymbol is ExtensionSymbol {
+            compilation.typeBinder.checkUnions(function, given, syntax.span, containingSymbol, syntax)
+        } else if !function.typeParameters.isEmpty {
+            var own: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for typeParameter in function.typeParameters {
+                own[typeParameter] = given.lookup(typeParameter)
+            }
+
+            compilation.typeBinder.checkUnions(function, TypeSubstitution(own), syntax.span, containingSymbol, syntax)
+        }
+    }
+}

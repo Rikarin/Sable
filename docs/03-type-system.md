@@ -26,7 +26,9 @@ protocol with open conformance, because the case set would not be closed. This
 is the restriction that makes exhaustiveness checking decidable. `any Error` is
 the exception, as what a throw of several error types widens to: a union with it
 is any error at all, so its other members are Errors too, and `Int | any Error`
-is refused (S3150).
+is refused (S3150). `Int | (any P)?` is refused as well, and a type argument that
+makes such a union is refused where it is written: `Or<any P>` with `alias Or<T> =
+T | Int`, and a generic type or function that has a union with its parameter in it.
 
 **An existential holds what the union holds.** A union put in an existential
 — an `any Any`, or in code generic over what it catches an `any Debug` or an

@@ -1,1412 +1,1012 @@
 module Compiler.CodeGen
 
-// src/Sable.CodeGen/LlvmEmitter.cs, lines 6952-8230: the second half of
-// FunctionEmitter.Builtin, from 'string_buffer_make' to the end of its
-// second 'switch (builtin.Name)', then the 'cmp_' builtins and the throw for
-// a builtin with no lowering. 'builtin' (FunctionEmitterBuiltins.sb) calls
-// 'builtinMore' for any builtin its own cases do not take.
-//
-// The C#'s switch has cases with 'when' guards, whose failure falls to a
-// later case: here each case is an 'if' in the C#'s order, which returns
-// when it has written the builtin. The cases are split, in order, into
-// helpers that say whether they wrote it, so that no one method is the
-// whole 1,250 lines. The C#'s local function 'Result()' is the 'result'
-// closure the caller gives.
+// The builtins after those of FunctionEmitterBuiltins.sb, whose match's last
+// arm calls 'builtinMore': strings' buffers and bytes, the system, arrays and
+// slices, and Int's and F64's comparisons and conversions. Those that read
+// metadata are 'metadataBuiltin''s (LlvmEmitterMetadata.sb).
 
 import Compiler.SIL
 import Sable.Collections
 import Sable.Text
 
 extension FunctionEmitter {
-    fn builtinMore(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
-        if builtinStrings(builtin, operands, result) {
-            return
-        }
-
-        if builtinSystem(builtin, operands, result) {
-            return
-        }
-
-        if builtinArrays(builtin, operands, result) {
-            return
-        }
-
-        if builtinSlices(builtin, operands, result) {
-            return
-        }
-
+    fn builtinMore(_ builtin: BuiltinInst) {
         let name = builtin.name
-        match name {
-            case "convert_Int_F64" => {
-                line("\(result()) = sitofp i64 \(operands[0]) to double")
-                return
-            }
-
-            case "convert_F64_Int" => {
-                // Out of range (or NaN) has no Int; fptosi would give poison.
-                let low = fresh()
-                let high = fresh()
-                let inside = fresh()
-                let outside = fresh()
-                line("\(low) = fcmp oge double \(operands[0]), -9.2233720368547758e18")
-                line("\(high) = fcmp olt double \(operands[0]), 9.2233720368547758e18")
-                line("\(inside) = and i1 \(low), \(high)")
-                line("\(outside) = xor i1 \(inside), true")
-                trapIf(outside, "F64 does not fit in Int")
-                line("\(result()) = fptosi double \(operands[0]) to i64")
-                return
-            }
-
-            case "print_Int" => {
-                line("call void @sable_print_int(i64 \(operands[0]))")
-                return
-            }
-
-            case "print_F64" => {
-                line("call void @sable_print_f64(double \(operands[0]))")
-                return
-            }
-
-            case "print_Bool" => {
-                line("call void @sable_print_bool(i1 zeroext \(operands[0]))")
-                return
-            }
-
-            case "print_Char" => {
-                line("call void @sable_print_char(i32 \(operands[0]))")
-                return
-            }
-
-            default => { }
-        }
-
         if name.hasPrefix("cmp_") {
             // The relation between 'cmp_' and the last '_', which has none of its own.
-            let parts = name.split(separator: '_')
-            let relation = String(parts[1])
-            let operandType = String(parts[parts.count - 1])
+            let relation = String(name.split(separator: '_')[1])
+            let left = value(builtin.operands[0])
+            let right = value(builtin.operands[1])
+            let made = name.hasSuffix("_F64")
+                ? builder.compareFloats(FunctionEmitter.floatPredicate(relation), left, right)
+                : builder.compare(FunctionEmitter.integerPredicate(relation, true), left, right)
+            define(builtin, made)
+            return
+        }
 
-            var instruction = "icmp"
-            var predicate = ""
-            var type = ""
-            if operandType == "F64" {
-                instruction = "fcmp"
-                predicate = match relation {
-                    case "eq" => "oeq"
-                    case "ne" => "une"
-                    case "lt" => "olt"
-                    case "le" => "ole"
-                    case "gt" => "ogt"
-                    default   => "oge"
-                }
-
-                type = "double"
-            } else {
-                predicate = match relation {
-                    case "eq" => "eq"
-                    case "ne" => "ne"
-                    case "lt" => "slt"
-                    case "le" => "sle"
-                    case "gt" => "sgt"
-                    default   => "sge"
-                }
-
-                type = match operandType {
-                    case "Bool" => "i1"
-                    case "Char" => "i32"
-                    default     => "i64"
-                }
-            }
-
-            line("\(result()) = \(instruction) \(predicate) \(type) \(operands[0]), \(operands[1])")
+        if builtinArrays(builtin) || builtinSlices(builtin) || builtinStrings(builtin) || builtinSystem(builtin) || builtinNumbers(builtin) || metadataBuiltin(builtin) {
             return
         }
 
         fatalError("no LLVM lowering for builtin \"\(name)\"")
     }
 
-    /// The C#'s cases from 'string_buffer_make' to 'io_write_error': string
-    /// buffers, a string's bytes, and searching bytes.
-    fn builtinStrings(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+    // ---- Strings and bytes ----------------------------------------------
+
+    /// String buffers, a string's bytes, and searching bytes.
+    fn builtinStrings(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
         let name = builtin.name
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
         match name {
-            case "string_buffer_make", "string_buffer_grow" => {
-                let made = fresh()
-                let arguments = name == "string_buffer_make" ? "i64 \(operands[0])" : "ptr \(rawAddress(operands[0])), i64 \(operands[1]), i64 \(operands[2])"
-                line("\(made) = call ptr @sable_\(name)(\(arguments))")
-                line("\(result()) = ptrtoint ptr \(made) to i64")
+            case "string_buffer_make" => callForAddress(builtin, "sable_string_buffer_make", [given(0)])
+            case "string_buffer_grow" => {
+                let made = builder.name()
+                let grown = callRuntime("sable_string_buffer_grow", .pointer, [rawAddress(given(0)), given(1), given(2)], as: made)
+                define(builtin, builder.convert(.PointerToInteger, grown, to: .i64))
             }
 
             case "string_buffer_copy" => {
-                let bytes = fresh()
-                let from = fresh()
-                line("\(bytes) = getelementptr inbounds %SableStringHeader, ptr \(operands[1]), i64 1")
-                line("\(from) = getelementptr inbounds i8, ptr \(bytes), i64 \(operands[2])")
-                line("call void @llvm.memmove.p0.p0.i64(ptr \(rawAddress(operands[0])), ptr \(from), i64 \(operands[3]), i1 false)")
+                let from = builder.advance(textBytes(given(1)), by: given(2), .i8)
+                builder.call("llvm.memmove.p0.p0.i64", .void, [rawAddress(given(0)), from, given(3), builder.boolean(false)])
             }
 
-            case "string_buffer_valid" => line("\(result()) = call zeroext i1 @sable_string_buffer_valid(ptr \(rawAddress(operands[0])), i64 \(operands[1]))")
+            case "string_buffer_valid" => {
+                let made = builder.name()
+                define(builtin, callRuntime("sable_string_buffer_valid", .i1, [rawAddress(given(0)), given(1)], as: made))
+            }
 
-            case "string_buffer_take" => line("\(result()) = call ptr @sable_string_buffer_take(ptr \(rawAddress(operands[0])), i64 \(operands[1]), i64 \(operands[2]))")
-
-            // The first bytes of five words as a string, in one call that
-            // makes nothing else.
-            case "string_from_ascii_words" => line("\(result()) = call ptr @sable_string_from_ascii_words(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]), i64 \(operands[4]), i64 \(operands[5]))")
+            case "string_buffer_take" => {
+                let made = builder.name()
+                define(builtin, callRuntime("sable_string_buffer_take", .pointer, [rawAddress(given(0)), given(1), given(2)], as: made))
+            }
 
             case "string_utf8_slice" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_string_utf8_slice(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
+                callRuntime(builtin, "sable_string_utf8_slice", runtimeArguments(builtin))
             }
 
-            // A byte searched for in a slice of bytes, or counted.
-            case "bytes_find", "bytes_count" => {
-                let type = builtin.operands[0].type as! SliceType
-                let buffer = slicePart(operands[0], type, 0)
-                let start = slicePart(operands[0], type, 1)
-                let count = slicePart(operands[0], type, 2)
-                line("\(result()) = call i64 @sable_\(name)(ptr \(buffer), i64 \(start), i64 \(count), i8 \(operands[1]))")
-            }
-
-            case "bytes_find_any" => {
-                let type = builtin.operands[0].type as! SliceType
-                let buffer = slicePart(operands[0], type, 0)
-                let start = slicePart(operands[0], type, 1)
-                let count = slicePart(operands[0], type, 2)
-                let setType = builtin.operands[1].type as! SliceType
-                let setBuffer = slicePart(operands[1], setType, 0)
-                let setStart = slicePart(operands[1], setType, 1)
-                let setCount = slicePart(operands[1], setType, 2)
-                line("\(result()) = call i64 @sable_bytes_find_any(ptr \(buffer), i64 \(start), i64 \(count), ptr \(setBuffer), i64 \(setStart), i64 \(setCount))")
-            }
-
-            // A slice of bytes, to the runtime as its buffer, start and count.
-            case "utf8_validate", "string_from_utf8_unchecked" => {
-                let type = builtin.operands[0].type as! SliceType
-                let buffer = slicePart(operands[0], type, 0)
-                let start = slicePart(operands[0], type, 1)
-                let count = slicePart(operands[0], type, 2)
-                let called = name == "utf8_validate" ? "i64 @sable_utf8_validate" : "ptr @sable_string_from_utf8_unchecked"
-                line("\(result()) = call \(called)(ptr \(buffer), i64 \(start), i64 \(count))")
-            }
-
-            case "io_write", "io_write_error" => line("call void @sable_\(name)(ptr \(operands[0]))")
-
+            // The first bytes of five words as a string, in one call that
+            // makes nothing else; a byte searched for in a slice of bytes,
+            // or counted; and a slice of bytes looked at, or made a string.
+            case "string_from_ascii_words", "bytes_find", "bytes_count", "bytes_find_any", "utf8_validate", "string_from_utf8_unchecked", "io_write", "io_write_error" =>
+                callRuntime(builtin, "sable_\(name)", runtimeArguments(builtin))
             default => return false
         }
 
         return true
     }
 
-    /// The C#'s cases from 'trap' to 'min_F64': traps, the debugger, files,
-    /// the file system, time, processes, the environment, strings from and to
-    /// numbers, and integers' and floats' absolute values and extremes.
-    fn builtinSystem(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+    // ---- The system -----------------------------------------------------
+
+    /// Traps, the debugger, files, the file system, time, processes, the
+    /// environment, and strings from and to numbers.
+    fn builtinSystem(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
         let name = builtin.name
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
         match name {
-            case "trap" => line("call void @sable_trap_with(ptr \(operands[0]), ptr \(operands[1]))")
-
-            case "backtrace_capture" => line("\(result()) = call ptr @sable_backtrace_capture()")
-
-            case "trap_uncaught" => line("call void @sable_trap_uncaught(ptr \(operands[0]), ptr \(operands[1]))")
+            case "trap" => callRuntime(builtin, "sable_trap_with", runtimeArguments(builtin))
 
             // A closure to the runtime as its code and context, two
             // pointers, as C takes them on every target; and back the
             // same way, through a slot, rather than as a struct C returns.
-            case "trap_hook_set" => {
-                let code = fresh()
-                let context = fresh()
-                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
-                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
-                line("call void @sable_trap_hook_set(ptr \(code), ptr \(context))")
-            }
-
+            case "trap_hook_set", "panic_catch" => callRuntime(builtin, "sable_\(name)", [builder.part(given(0), [0]), builder.part(given(0), [1])])
             case "trap_hook_take" => {
-                let code = fresh()
-                let context = fresh()
-                let slot = fresh()
-                entryAllocas.append("  \(slot) = alloca { ptr, ptr }, align 8\n")
-                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
-                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
-                line("call void @sable_trap_hook_take(ptr \(slot), ptr \(code), ptr \(context))")
-                line("\(result()) = load { ptr, ptr }, ptr \(slot)")
+                let code = builder.part(given(0), [0])
+                let context = builder.part(given(0), [1])
+                let slot = builder.slot(.closure, align: 8)
+                callRuntime("sable_trap_hook_take", .void, [slot, code, context])
+                define(builtin, builder.load(.closure, slot))
             }
-
-            case "trap_expected" => line("call void @sable_trap_expected()")
-
-            case "panic_catch" => {
-                let code = fresh()
-                let context = fresh()
-                line("\(code) = extractvalue { ptr, ptr } \(operands[0]), 0")
-                line("\(context) = extractvalue { ptr, ptr } \(operands[0]), 1")
-                line("\(result()) = call ptr @sable_panic_catch(ptr \(code), ptr \(context))")
-            }
-
-            case "watchdog" => line("call void @sable_watchdog(i64 \(operands[0]), i64 \(operands[1]), ptr \(operands[2]))")
-
-            case "debugger_attached" => line("\(result()) = call zeroext i1 @sable_debugger_attached()")
 
             // The trap instruction a debugger stops at, in the caller's
             // own code, so that it stops on the line that asked — when
             // one is attached: with none, a trap instruction would end
             // the program, as Debugger.break() does not.
             case "debugger_break" => {
-                let attached = fresh()
-                line("\(attached) = call zeroext i1 @sable_debugger_attached()")
+                let attached = callRuntime("sable_debugger_attached", .i1, [])
                 if emitter.target.family == .Wasi {
                     return true
                 }
 
-                let stop = newLabel("debugtrap")
-                let go = newLabel("debugged")
-                line("br i1 \(attached), label %\(stop), label %\(go)")
-                extra.append(stop)
-                extra.append(":\n")
-                extra.append("  call void @llvm.debugtrap()")
-                extra.append(dbg)
-                extra.append("\n")
-                extra.append("  br label %\(go)\n")
-                continueAt(go)
+                let stop = builder.block("debugtrap")
+                let go = builder.block("debugged")
+                builder.branch(if: attached, stop, go)
+                builder.atEnd(stop) {
+                    builder.call("llvm.debugtrap", .void, [])
+                    builder.branch(go, placed: false)
+                }
+
+                builder.start(go)
             }
 
-            case "io_read_line", "io_succeeded", "io_argument_count" => {
-                let type = name == "io_read_line" ? "ptr" : name == "io_succeeded" ? "zeroext i1" : "i64"
-                line("\(result()) = call \(type) @sable_\(name)()")
+            // A function of the runtime's of the builtin's name: traps and
+            // the debugger; files by handle (runtime/io.c); the file system
+            // by path (runtime/fs.c), and watching it (runtime/watch.c);
+            // time, processes, signals, the terminal and the environment;
+            // and what the program says of itself.
+            case "backtrace_capture", "trap_uncaught", "trap_expected", "watchdog", "debugger_attached",
+                "io_read_line", "io_succeeded", "io_argument_count", "io_read_file", "io_list_directory", "io_environment",
+                "io_file_exists", "io_is_directory", "io_remove_file", "io_make_directory", "io_write_file",
+                "file_error", "file_error_code", "file_open", "file_write", "file_seek", "file_sync", "file_close", "file_set_length", "file_flush_standard",
+                "file_standard", "file_map", "file_map_store", "file_map_flush", "file_map_advise", "file_canonical", "file_copy",
+                "fs_set_permissions", "fs_make_directory", "fs_set_time", "fs_remove", "fs_remove_tree", "fs_rename", "fs_link", "fs_open_directory",
+                "fs_watch", "fs_watch_event", "fs_close_directory", "fs_unwatch",
+                "time_monotonic", "time_suspending", "time_wall_clock", "time_sleep",
+                "process_run", "process_spawn", "process_pipe", "process_signal", "process_exit_code", "process_child_id", "process_exit_event",
+                "process_ended", "process_release", "process_exit", "process_abort", "process_status", "process_status_signal", "process_error",
+                "process_error_code", "process_id", "process_error_output", "process_current_directory", "process_executable_path", "process_service",
+                "process_notify", "process_change_directory",
+                "signal_watch", "signal_event", "signal_take", "signal_raise", "signal_unwatch",
+                "terminal_size", "terminal_mode", "terminal_read", "terminal_is", "terminal_styles", "terminal_show",
+                "pty_open", "pty_name", "pty_call", "pty_attach",
+                "env_set", "env_remove", "env_all", "system_text", "system_number", "heap_report", "memory_allocations", "memory_statistic", "memory_counting",
+                "measurement", "diagnostics_event", "string_split" => callRuntime(builtin, "sable_\(name)", runtimeArguments(builtin))
+
+            // The same, of one that makes an array, given the metadata to make it with.
+            case "file_read", "file_metadata", "fs_metadata", "fs_read_link", "fs_next_entry", "fs_watch_take", "env_bytes" => callRuntime(builtin, "sable_\(name)", runtimeArguments(builtin, making: true))
+            case "io_argument" => {
+                siteForRuntime()
+                callRuntime(builtin, "sable_io_argument", runtimeArguments(builtin))
             }
-
-            case "io_read_file", "io_list_directory", "io_environment" => line("\(result()) = call ptr @sable_\(name)(ptr \(operands[0]))")
-
-            case "io_file_exists", "io_is_directory", "io_remove_file", "io_make_directory" => line("\(result()) = call zeroext i1 @sable_\(name)(ptr \(operands[0]))")
-
-            case "io_write_file" => line("\(result()) = call zeroext i1 @sable_io_write_file(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
-
-            // Files by handle (runtime/io.c).
-            case "file_error", "file_error_code" => line("\(result()) = call i64 @sable_\(name)()")
-
-            case "file_open" => line("\(result()) = call i64 @sable_file_open(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-
-            case "file_read" => line("\(result()) = call ptr @sable_file_read(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
-
-            case "file_write" => {
-                let type = builtin.operands[1].type as! SliceType
-                let buffer = slicePart(operands[1], type, 0)
-                let start = slicePart(operands[1], type, 1)
-                let count = slicePart(operands[1], type, 2)
-                line("\(result()) = call i64 @sable_file_write(i64 \(operands[0]), ptr \(buffer), i64 \(start), i64 \(count), i64 \(operands[2]))")
-            }
-
-            case "file_seek" => line("\(result()) = call i64 @sable_file_seek(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-
-            case "file_sync", "file_close" => line("\(result()) = call zeroext i1 @sable_\(name)(i64 \(operands[0]))")
-
-            case "file_set_length" => line("\(result()) = call zeroext i1 @sable_file_set_length(i64 \(operands[0]), i64 \(operands[1]))")
-
-            case "file_metadata" => line("\(result()) = call ptr @sable_file_metadata(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(.int))))")
-
-            case "file_flush_standard" => line("call void @sable_file_flush_standard(i64 \(operands[0]))")
-
-            case "file_standard" => line("\(result()) = call i64 @sable_file_standard(i64 \(operands[0]))")
-
-            case "file_map" => line("\(result()) = call ptr @sable_file_map(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-
-            case "file_map_store" => {
-                let type = builtin.operands[2].type as! SliceType
-                let buffer = slicePart(operands[2], type, 0)
-                let start = slicePart(operands[2], type, 1)
-                let count = slicePart(operands[2], type, 2)
-                line("\(result()) = call zeroext i1 @sable_file_map_store(ptr \(operands[0]), i64 \(operands[1]), ptr \(buffer), i64 \(start), i64 \(count))")
-            }
-
-            case "file_map_flush" => line("\(result()) = call zeroext i1 @sable_file_map_flush(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-
-            case "file_map_advise" => line("call void @sable_file_map_advise(ptr \(operands[0]), i64 \(operands[1]))")
-
-            case "file_canonical" => line("\(result()) = call ptr @sable_file_canonical(ptr \(operands[0]))")
-
-            case "file_copy" => line("\(result()) = call zeroext i1 @sable_file_copy(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
-
-            // The file system by path (runtime/fs.c), and watching it (runtime/watch.c).
-            case "fs_metadata" => line("\(result()) = call ptr @sable_fs_metadata(ptr \(operands[0]), i1 zeroext \(operands[1]), ptr \(emitter.arrayMetadata(ArrayType(.int))))")
-
-            case "fs_set_permissions", "fs_make_directory" => line("\(result()) = call zeroext i1 @sable_\(name)(ptr \(operands[0]), i64 \(operands[1]))")
-
-            case "fs_set_time" => line("\(result()) = call zeroext i1 @sable_fs_set_time(ptr \(operands[0]), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
-
-            case "fs_remove" => line("\(result()) = call zeroext i1 @sable_fs_remove(ptr \(operands[0]), i1 zeroext \(operands[1]))")
-
-            case "fs_remove_tree" => line("\(result()) = call zeroext i1 @sable_fs_remove_tree(ptr \(operands[0]))")
-
-            case "fs_rename" => line("\(result()) = call zeroext i1 @sable_fs_rename(ptr \(operands[0]), ptr \(operands[1]), i1 zeroext \(operands[2]))")
-
-            case "fs_link" => line("\(result()) = call zeroext i1 @sable_fs_link(ptr \(operands[0]), ptr \(operands[1]), i64 \(operands[2]))")
-
-            case "fs_read_link" => line("\(result()) = call ptr @sable_fs_read_link(ptr \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
-
-            case "fs_open_directory" => line("\(result()) = call i64 @sable_fs_open_directory(ptr \(operands[0]))")
-
-            case "fs_watch" => line("\(result()) = call i64 @sable_fs_watch(ptr \(operands[0]), i1 zeroext \(operands[1]))")
-
-            case "fs_watch_event" => line("\(result()) = call i64 @sable_fs_watch_event(i64 \(operands[0]))")
-
-            case "fs_next_entry", "fs_watch_take" => line("\(result()) = call ptr @sable_\(name)(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
-
-            case "fs_close_directory", "fs_unwatch" => line("call void @sable_\(name)(i64 \(operands[0]))")
-
-            case "time_monotonic", "time_suspending", "time_wall_clock" => line("\(result()) = call i64 @sable_\(name)()")
-
-            case "process_run" => line("\(result()) = call ptr @sable_process_run(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]))")
-
-            case "process_spawn" => line("\(result()) = call i64 @sable_process_spawn(ptr \(operands[0]), ptr \(operands[1]), ptr \(operands[2]), i64 \(operands[3]), ptr \(operands[4]), ptr \(operands[5]))")
-
-            case "process_pipe", "process_signal" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]), i64 \(operands[1]))")
-
-            case "process_exit_code" => line("\(result()) = call i64 @sable_process_exit_code(i64 \(operands[0]), i1 zeroext \(operands[1]))")
-
-            case "process_child_id", "process_exit_event", "signal_watch", "signal_event", "signal_take", "terminal_size", "terminal_mode", "terminal_read" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]))")
-
-            case "process_ended", "signal_raise", "terminal_is", "terminal_styles" => line("\(result()) = call zeroext i1 @sable_\(name)(i64 \(operands[0]))")
-
-            case "process_release", "process_exit", "signal_unwatch", "terminal_show" => line("call void @sable_\(name)(i64 \(operands[0]))")
-
-            case "pty_open" => line("\(result()) = call i64 @sable_pty_open()")
-
-            case "pty_name" => line("\(result()) = call ptr @sable_pty_name(i64 \(operands[0]))")
-
-            case "pty_call" => line("\(result()) = call i64 @sable_pty_call(i64 \(operands[0]), i64 \(operands[1]), i64 \(operands[2]))")
-
-            case "pty_attach" => line("\(result()) = call zeroext i1 @sable_pty_attach(ptr \(operands[0]), i1 zeroext \(operands[1]))")
-
-            case "process_abort" => line("call void @sable_process_abort()")
-
-            case "process_status", "process_status_signal", "process_error", "process_error_code", "process_id", "memory_allocations" => line("\(result()) = call i64 @sable_\(name)()")
-
-            case "process_error_output", "process_current_directory", "process_executable_path" => line("\(result()) = call ptr @sable_\(name)()")
-
-            case "process_service" => line("\(result()) = call i64 @sable_process_service(i64 \(operands[0]))")
-
-            case "process_notify" => line("\(result()) = call i64 @sable_process_notify(ptr \(operands[0]), ptr \(operands[1]))")
-
-            case "process_change_directory" => line("\(result()) = call zeroext i1 @sable_process_change_directory(ptr \(operands[0]))")
-
-            case "time_sleep" => line("call void @sable_time_sleep(i64 \(operands[0]))")
 
             case "io_argument_bytes" => {
                 siteForRuntime()
-                line("\(result()) = call ptr @sable_io_argument_bytes(i64 \(operands[0]), ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
+                callRuntime(builtin, "sable_io_argument_bytes", runtimeArguments(builtin, making: true))
             }
 
-            case "env_set" => line("\(result()) = call zeroext i1 @sable_env_set(ptr \(operands[0]), ptr \(operands[1]))")
-
-            case "env_remove" => line("\(result()) = call zeroext i1 @sable_env_remove(ptr \(operands[0]))")
-
-            case "env_bytes" => line("\(result()) = call ptr @sable_env_bytes(ptr \(emitter.arrayMetadata(ArrayType(.u8))))")
-
-            case "env_all" => line("\(result()) = call ptr @sable_env_all()")
-
-            case "system_text", "heap_report" => line("\(result()) = call ptr @sable_\(name)(i64 \(operands[0]))")
-
-            case "system_number", "memory_statistic", "measurement" => line("\(result()) = call i64 @sable_\(name)(i64 \(operands[0]))")
-
-            case "memory_counting" => line("call void @sable_memory_counting(i1 zeroext \(operands[0]))")
-
-            case "diagnostics_event" => line("call void @sable_diagnostics_event(ptr \(operands[0]))")
-
-            case "io_argument" => {
-                siteForRuntime()
-                line("\(result()) = call ptr @sable_io_argument(i64 \(operands[0]))")
-            }
-
-            case "string_split" => line("\(result()) = call ptr @sable_string_split(ptr \(operands[0]), i32 \(operands[1]))")
-
-            case "string_from_Char" => line("\(result()) = call ptr @sable_string_from_char(i32 \(operands[0]))")
-
-            case "string_from_Int" => line("\(result()) = call ptr @sable_string_from_int(i64 \(operands[0]))")
-
-            case "string_from_F64" => line("\(result()) = call ptr @sable_string_from_f64(double \(operands[0]))")
-
-            case "string_from_Bool" => line("\(result()) = call ptr @sable_string_from_bool(i1 zeroext \(operands[0]))")
-
-            case "string_to_Int", "string_to_F64", "string_to_F32" => {
-                let (target, function) = match name {
-                    case "string_to_Int" => ("i64", "sable_string_to_int")
-                    case "string_to_F32" => ("float", "sable_string_to_f32")
-                    default              => ("double", "sable_string_to_f64")
-                }
-
-                let slot = scratch(target)
-                let ok = fresh()
-                let value = fresh()
-                let partial = fresh()
-                line("store \(target) zeroinitializer, ptr \(slot)")
-                // A float is read from a range of the string's bytes.
-                let range = name == "string_to_Int" ? "" : ", i64 \(operands[1]), i64 \(operands[2])"
-                line("\(ok) = call zeroext i1 @\(function)(ptr \(operands[0])\(range), ptr \(slot))")
-                line("\(value) = load \(target), ptr \(slot)")
-                line("\(partial) = insertvalue { i1, \(target) } poison, i1 \(ok), 0")
-                line("\(result()) = insertvalue { i1, \(target) } \(partial), \(target) \(value), 1")
-            }
-
-            case "char_to_Int" => line("\(result()) = sext i32 \(operands[0]) to i64")
-
-            // A scalar is below U+110000 and not a surrogate: tested inline,
-            // so that a decoder makes its scalars with no call, and one known
-            // to be ASCII with nothing at all.
-            case "char_from_Int" => {
-                let inRange = fresh()
-                let surrogateOffset = fresh()
-                let notSurrogate = fresh()
-                let ok = fresh()
-                let truncated = fresh()
-                let value = fresh()
-                let partial = fresh()
-                line("\(inRange) = icmp ult i64 \(operands[0]), 1114112")
-                line("\(surrogateOffset) = sub i64 \(operands[0]), 55296")
-                line("\(notSurrogate) = icmp ugt i64 \(surrogateOffset), 2047")
-                line("\(ok) = and i1 \(inRange), \(notSurrogate)")
-                line("\(truncated) = trunc i64 \(operands[0]) to i32")
-                line("\(value) = select i1 \(ok), i32 \(truncated), i32 0")
-                line("\(partial) = insertvalue { i1, i32 } poison, i1 \(ok), 0")
-                line("\(result()) = insertvalue { i1, i32 } \(partial), i32 \(value), 1")
-            }
-
-            case "char_is_digit" => line("\(result()) = call zeroext i1 @sable_\(name)(i32 \(operands[0]))")
-
-            case "abs_Int" => {
-                let isMin = fresh()
-                line("\(isMin) = icmp eq i64 \(operands[0]), -9223372036854775808")
-                trapIf(isMin, "integer overflow")
-                let negated = fresh()
-                let negative = fresh()
-                line("\(negated) = sub i64 0, \(operands[0])")
-                line("\(negative) = icmp slt i64 \(operands[0]), 0")
-                line("\(result()) = select i1 \(negative), i64 \(negated), i64 \(operands[0])")
-            }
-
-            case "min_Int", "max_Int" => {
-                let less = fresh()
-                line("\(less) = icmp slt i64 \(operands[0]), \(operands[1])")
-                let (whenLess, otherwise) = name == "min_Int" ? (operands[0], operands[1]) : (operands[1], operands[0])
-                line("\(result()) = select i1 \(less), i64 \(whenLess), i64 \(otherwise)")
-            }
-
-            case "abs_F64" => line("\(result()) = call double @llvm.fabs.f64(double \(operands[0]))")
-
-            case "min_F64", "max_F64" => line("\(result()) = call double @llvm.\(name == "min_F64" ? "minnum" : "maxnum").f64(double \(operands[0]), double \(operands[1]))")
-
-            default => return false
+            case "string_from_Char" => callRuntime(builtin, "sable_string_from_char", runtimeArguments(builtin))
+            case "string_from_Int"  => callRuntime(builtin, "sable_string_from_int", runtimeArguments(builtin))
+            case "string_from_F64"  => callRuntime(builtin, "sable_string_from_f64", runtimeArguments(builtin))
+            case "string_from_Bool" => callRuntime(builtin, "sable_string_from_bool", runtimeArguments(builtin))
+            case "string_to_Int"    => define(builtin, numberRead(builtin, "sable_string_to_int", .i64))
+            case "string_to_F64"    => define(builtin, numberRead(builtin, "sable_string_to_f64", .double))
+            case "string_to_F32"    => define(builtin, numberRead(builtin, "sable_string_to_f32", .float))
+            default                 => return false
         }
 
         return true
     }
 
-    /// The C#'s cases from 'array_empty' to 'array_remove_last': arrays,
-    /// in the frame, viewed by a slice or on the heap. A case with a 'when'
-    /// is an 'if' with its guard, so that one whose guard fails goes on to
-    /// the next, as the C#'s switch does.
-    fn builtinArrays(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
+    /// A string read as a number, with whether it is one: a float from a
+    /// range of the string's bytes.
+    fn numberRead(_ builtin: BuiltinInst, _ function: String, _ type: LlvmType) -> LlvmValue {
+        let slot = scratch(type)
+        builder.clear(slot, type)
+        var arguments = runtimeArguments(builtin)
+        arguments.append(slot)
+        let isNumber = callRuntime(function, .i1, arguments)
+        return found(isNumber, builder.load(type, slot), builtin.type)
+    }
+
+    /// Whether there is a value, and the value.
+    fn found(_ isThere: LlvmValue, _ value: LlvmValue, _ type: SilType) -> LlvmValue =>
+        builder.setPart(builder.setPart(builder.poison(LlvmEmitter.llvmType(type)), [0], isThere), [1], value)
+
+    // ---- Numbers --------------------------------------------------------
+
+    /// Int's, F64's and Char's conversions, extremes and absolute values,
+    /// and what prints them.
+    fn builtinNumbers(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
         let name = builtin.name
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
+        match name {
+            case "convert_Int_F64" => define(builtin, builder.convert(.SignedToFloat, given(0), to: .double))
+            case "convert_F64_Int" => {
+                // Out of range (or NaN) has no Int; fptosi would give poison.
+                let low = builder.compareFloats(.GreaterOrEqual, given(0), builder.float(.double, decimal: "-9.2233720368547758e18"))
+                let high = builder.compareFloats(.Less, given(0), builder.float(.double, decimal: "9.2233720368547758e18"))
+                let inside = builder.binary(.And, low, high)
+                trapIf(builder.binary(.Xor, inside, builder.boolean(true)), "F64 does not fit in Int")
+                define(builtin, builder.convert(.FloatToSigned, given(0), to: .i64))
+            }
 
-        // The empty array is no buffer; the empty slice, no buffer and no elements.
-        if name == "array_empty" {
-            names[builtin] = builtin.type is SliceType ? "zeroinitializer" : "null"
-            return true
+            case "print_Int"     => callRuntime(builtin, "sable_print_int", [given(0)])
+            case "print_F64"     => callRuntime(builtin, "sable_print_f64", [given(0)])
+            case "print_Bool"    => callRuntime(builtin, "sable_print_bool", [given(0)])
+            case "print_Char"    => callRuntime(builtin, "sable_print_char", [given(0)])
+            case "char_is_digit" => callRuntime(builtin, "sable_char_is_digit", [given(0)])
+            case "char_to_Int"   => define(builtin, builder.convert(.SignExtend, given(0), to: .i64))
+
+            // A scalar is below U+110000 and not a surrogate: tested inline,
+            // so that a decoder makes its scalars with no call, and one known
+            // to be ASCII with nothing at all.
+            case "char_from_Int" => {
+                let inRange = builder.compare(.UnsignedLess, given(0), builder.integer(.i64, 0x110000))
+                let surrogateOffset = builder.binary(.Subtract, given(0), builder.integer(.i64, 0xD800))
+                let notSurrogate = builder.compare(.UnsignedGreater, surrogateOffset, builder.integer(.i64, 0x7FF))
+                let isScalar = builder.binary(.And, inRange, notSurrogate)
+                let truncated = builder.convert(.Truncate, given(0), to: .i32)
+                define(builtin, found(isScalar, builder.select(isScalar, truncated, builder.integer(.i32, 0)), builtin.type))
+            }
+
+            case "abs_Int" => {
+                let zero = builder.integer(.i64, 0)
+                trapIf(builder.compare(.Equal, given(0), builder.integer(.i64, .min)), "integer overflow")
+                let negated = builder.binary(.Subtract, zero, given(0))
+                define(builtin, builder.select(builder.compare(.SignedLess, given(0), zero), negated, given(0)))
+            }
+
+            case "min_Int" => define(builtin, builder.select(builder.compare(.SignedLess, given(0), given(1)), given(0), given(1)))
+            case "max_Int" => define(builtin, builder.select(builder.compare(.SignedLess, given(0), given(1)), given(1), given(0)))
+            case "abs_F64" => define(builtin, builder.call("llvm.fabs.f64", .double, [given(0)]))
+            case "min_F64" => define(builtin, builder.call("llvm.minnum.f64", .double, [given(0), given(1)]))
+            case "max_F64" => define(builtin, builder.call("llvm.maxnum.f64", .double, [given(0), given(1)]))
+            default        => return false
         }
 
-        if name == "no_context" {
-            names[builtin] = "null"
-            return true
+        return true
+    }
+
+    // ---- Arrays ---------------------------------------------------------
+
+    /// The array in a place.
+    static fn arrayAt(_ slot: SilValue) -> ArrayType => (slot.type as! AddressType).pointee as! ArrayType
+
+    /// The same of one that may be of a slice: none where it is an array's.
+    static fn viewAt(_ slot: SilValue) -> SliceType? => (slot.type as? AddressType)?.pointee as? SliceType
+
+    /// The buffer of the array in a place.
+    fn bufferAt(_ slot: LlvmValue) -> LlvmValue => builder.load(.pointer, slot, facts: LoadFacts.reference)
+
+    /// What an access of an element says of its storage.
+    static fn elementFacts(_ type: LlvmType) -> LlvmFact[>..] => StorageFacts.of(LlvmEmitter.storage(of: type))
+
+    /// The same, and the loop's scope of one that nothing else there is an
+    /// access of (SilBuiltins' 'aliasScope').
+    fn scopedFacts(_ builtin: BuiltinInst, _ type: LlvmType) -> LlvmFact[>..] {
+        if builtin.aliasScope <= 0 {
+            return FunctionEmitter.elementFacts(type)
         }
 
-        // An array of constants: the immortal one in read-only memory.
-        if name == "array_literal" && SilBuiltins.isConstantArray(builtin) {
-            var texts: String[>..] = []
-            var all = true
-            for operand in builtin.operands {
-                if let text = constantText(operand) {
-                    texts.append(text)
+        return [.Storage(LlvmEmitter.storage(of: type)), .AliasScope(.named(emitter.aliasScopeList(function, builtin.aliasScope)))]
+    }
+
+    /// Arrays, in the frame, viewed by a slice or on the heap.
+    fn builtinArrays(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
+        match builtin.name {
+            // The empty array is no buffer; the empty slice, no buffer and no elements.
+            case "array_empty"                                     => define(builtin, builtin.type is SliceType ? builder.zero(LlvmEmitter.llvmType(builtin.type)) : builder.null())
+            case "no_context"                                      => define(builtin, builder.null())
+            case "array_literal"                                   => arrayLiteral(builtin)
+            case "array_literal_stack"                             => arrayLiteralInFrame(builtin)
+            case "array_get", "array_get_borrowed"                 => arrayGet(builtin)
+            case "array_set", "array_set_unique"                   => arraySet(builtin)
+            case "array_append"                                    => arrayAppend(builtin)
+            case "array_element_addr", "array_element_addr_unique", "array_element_ref" => define(builtin, arrayElement(builtin))
+
+            // The array header is { object header (16), count, capacity, elements }:
+            // the count and the elements are read in place, not through a
+            // call. A slice's count is its own.
+            case "array_count" => {
+                if let inFrame = frameArray(builtin.operands[0]) {
+                    define(builtin, frameCount(inFrame, given(0)))
                 } else {
-                    all = false
+                    define(builtin, builtin.operands[0].type is SliceType ? builder.part(given(0), [2]) : count(given(0)))
                 }
             }
 
-            if all {
-                names[builtin] = emitter.arrayConstant(builtin.type as! ArrayType, texts)
-                return true
-            }
-        }
-
-        // One nothing reads the header of (StackHeaders.FindArrays): its elements alone.
-        if name == "array_literal_stack" && frameArrays.arrays.contains(builtin) {
-            let element = (builtin.type as! ArrayType).element
-            var memory: String
-
-            // Of elements whose size is known only at run time: as many
-            // as its operands, by their stride, in a block of the frame
-            // made where the function starts (a loop's turns reuse it),
-            // each element moved there. Lent, sliced, appended to or
-            // grown (#765): the header such a one has written in the
-            // frame first, its room past it (frameBlock).
-            if SilType.isIndirect(element) {
-                if frameArrays.lent.contains(builtin) {
-                    let block = frameBlockText(builtin)
-                    memory = writeFrameHeader(builtin, block)
-                    names[builtin] = block
-                } else {
-                    let stride = opaqueStrideText(element)
-                    let bytes = fresh()
-                    memory = fresh()
-                    entryAllocas.append("  \(bytes) = mul nuw nsw i64 \(stride), \(operands.count)\n")
-                    entryAllocas.append("  \(memory) = alloca i8, i64 \(bytes), align 16\n")
-                    names[builtin] = memory
-                }
-
-                for i in 0..<operands.count {
-                    let at = fresh()
-                    line("\(at) = \(elementAt(element, memory, "\(i)"))")
-                    storeElement(element, operands[i], at)
-                }
-
-                return true
-            }
-
-            // One lent to a function that only counts and reads it:
-            // of its header, what that function reads, and the
-            // capacity, as the runtime's would be; nothing counted.
-            if frameArrays.lent.contains(builtin) {
-                let lent = frameArrays.grown.contains(builtin) || frameArrays.held.contains(builtin) ? frameBlockText(builtin) : scratch(lentArrayType(builtin).spelling, align: LlvmEmitter.heapAlign)
-                memory = writeFrameHeader(builtin, lent)
-                names[builtin] = lent
-            } else if frameArrays.appended[builtin] != none {
-                // Appended to: its count before its elements and their room.
-                let countedArray = scratch(countedArrayType(builtin).spelling, align: LlvmEmitter.heapAlign)
-                line("store i64 \(operands.count), ptr \(countedArray), !tbaa \(LlvmEmitter.tbaaHeader)")
-                memory = fresh()
-                line("\(memory) = getelementptr inbounds \(countedArrayType(builtin).spelling), ptr \(countedArray), i32 0, i32 1")
-                names[builtin] = countedArray
-            } else {
-                memory = scratch("[\(operands.count) x \(LlvmEmitter.type(element))]", align: LlvmEmitter.heapAlign)
-                names[builtin] = memory
-            }
-
-            for i in 0..<operands.count {
-                let at = fresh()
-                line("\(at) = getelementptr inbounds [\(operands.count) x \(LlvmEmitter.type(element))], ptr \(memory), i64 0, i64 \(i)")
-                line("store \(LlvmEmitter.type(element)) \(operands[i]), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-            }
-
-            return true
-        }
-
-        if name == "array_count" {
-            if let inFrame = frameArray(builtin.operands[0]) {
-                names[builtin] = frameCount(inFrame, operands[0])
-                return true
-            }
-        }
-
-        // Appended to where it is: the room for it was left when it was
-        // made, one element for each append, none in a loop.
-        if name == "array_append" {
-            // Appended to in a loop: where it is while there is room; when
-            // not, grown, the first time into an array of the heap that the
-            // slot then holds, whose header is the frame's in layout.
-            if let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
-                // Held by a slice or a copy: moved to the heap first, so that they see no change.
-                if frameArrays.held.contains(growing) {
-                    unshareFrameArray(growing, operands[0])
-                }
-
-                let element = (growing.type as! ArrayType).element
-                let array = fresh()
-                let countField = fresh()
-                let count = fresh()
-                let capacityField = fresh()
-                let capacity = fresh()
-                let room = fresh()
-                let grow = newLabel("framegrow")
-                let place = newLabel("frameappend")
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-                line("\(count) = load i64, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
-                line("\(capacity) = load i64, ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(room) = icmp ult i64 \(count), \(capacity)")
-                line("br i1 \(room), label %\(place), label %\(grow), !prof !{!\"branch_weights\", i32 10, i32 1}")
-                continueAt(grow)
-                let inFrame = frameRoomOf(growing, frameBlockText(growing))
-                line("call void @sable_frame_array_grow(ptr \(operands[0]), ptr \(arrayMetadataText(ArrayType(element))), ptr \(frameBlockText(growing)), ptr \(inFrame))")
-                line("br label %\(place)")
-                continueAt(place)
-                let held = fresh()
-                let heldCount = fresh()
-                line("\(held) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                let elements = frameElements(growing, held)
-                let at = fresh()
-                line("\(at) = \(elementAt(element, elements, count))")
-                storeElement(element, operands[1], at)
-                let grown = fresh()
-                line("\(grown) = add nuw nsw i64 \(count), 1")
-                line("\(heldCount) = getelementptr inbounds %SableArrayHeader, ptr \(held), i32 0, i32 1")
-                line("store i64 \(grown), ptr \(heldCount), !tbaa \(LlvmEmitter.tbaaHeader)")
-                return true
-            }
-
-            if let appended = frameArray(builtin.operands[0]) {
-                let element = (appended.type as! ArrayType).element
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                let count = frameCount(appended, array)
-                let elements = frameElements(appended, array)
-                let at = fresh()
-                line("\(at) = \(elementAt(element, elements, count))")
-                storeElement(element, operands[1], at)
-                let grown = fresh()
-                line("\(grown) = add nuw nsw i64 \(count), 1")
-                line("store i64 \(grown), ptr \(frameCountAddress(appended, array)), !tbaa \(LlvmEmitter.tbaaHeader)")
-                return true
-            }
-        }
-
-        if name == "array_get" || name == "array_get_borrowed" {
-            if let frameRead = frameArray(builtin.operands[0]) {
-                let element = frameElement(frameRead, operands[0], operands[1], !builtin.inBounds)
-                // Held in memory: borrowed where it is, or copied into a buffer of its own.
-                if LlvmEmitter.held(builtin.type) {
-                    if name == "array_get_borrowed" {
-                        names[builtin] = element
-                    } else {
-                        let buffer = opaqueBufferText(builtin.type)
-                        names[builtin] = buffer
-                        opaqueWitness(builtin.type, LlvmEmitter.copyWitness, [buffer, element])
+            case "array_make_unique" => {
+                if let unique = frameArray(builtin.operands[0]) {
+                    if frameArrays.moved.contains(unique) {
+                        unshareFrameArray(unique, given(0))
                     }
+                } else if let unique = FunctionEmitter.viewAt(builtin.operands[0]) {
+                    // A slice made the only reference to its buffer: the runtime
+                    // copies its run alone when the buffer is shared.
+                    siteForCopy(unique.element)
+                    callRuntime("sable_slice_make_unique", .void, [given(0), arrayMetadataOf(ArrayType(unique.element))])
+                } else {
+                    makeUnique(given(0), FunctionEmitter.arrayAt(builtin.operands[0]))
+                }
+            }
 
+            // Set once, in place: shared first if the buffer is, as a store into it would be.
+            case "array_init_once" => {
+                let element = (builtin.operands[0].type as! ArrayType).element
+                let at = inlineElement(given(0), given(1), element)
+                if !element.isTrivial {
+                    shareInto(given(0), { self.share(element, given(2)) }, true)
+                }
+
+                storeElement(element, given(2), at)
+            }
+
+            case "array_capacity" => callRuntime(builtin, "sable_array_capacity", [given(0)])
+            case "array_shares"   => define(builtin, arrayShares(builtin))
+
+            // A slice's elements stored over [from, to) of the array or
+            // the slice at the address: the runtime checks the counts,
+            // and stores nothing when the slice is still that range's view.
+            case "array_store_slice" => {
+                let viewed = FunctionEmitter.viewAt(builtin.operands[0])
+                let element = viewed?.element ?? FunctionEmitter.arrayAt(builtin.operands[0]).element
+                let (buffer, start, count) = partsOf(given(3))
+                siteForRuntime()
+                callRuntime(viewed == none ? "sable_array_store_slice" : "sable_slice_store_slice", .void, [given(0), arrayMetadataOf(ArrayType(element)), given(1), given(2), buffer, start, count])
+            }
+
+            // 'f(&xs[1..<3])': the array made unique and lent as the
+            // range's view, the buffer's one reference the view's for
+            // the call (sable_array_lend_range); and given back after.
+            case "array_lend_range" => {
+                siteForRuntime()
+                callRuntime("sable_array_lend_range", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1), given(2)])
+                let lent = builder.load(.pointer, given(0))
+                let length = builder.binary(.Subtract, given(2), given(1))
+                define(builtin, makeSlice(builtin.type as! SliceType, lent, given(1), length))
+            }
+
+            case "array_return_range" => {
+                let (buffer, start, count) = partsOf(given(3))
+                siteForRuntime()
+                callRuntime("sable_array_return_range", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1), given(2), buffer, start, count])
+            }
+
+            // 'f(&slice[1..<3])': the same, of a slice in a place
+            // (sable_slice_lend_range), the lenders before it kept in
+            // the slot at operand 3 for the return.
+            case "slice_lend_range" => {
+                let type = FunctionEmitter.sliceAt(builtin.operands[0])
+                siteForRuntime()
+                callRuntime("sable_slice_lend_range", .void, [given(0), arrayMetadataOf(ArrayType(type.element)), given(1), given(2), given(3)])
+                let whole = builder.load(LlvmEmitter.llvmType(type), given(0))
+                let startName = builder.name()
+                let lengthName = builder.name()
+                let buffer = builder.part(whole, [0])
+                let start = builder.binary(.Add, builder.part(whole, [1]), given(1), as: startName)
+                let length = builder.binary(.Subtract, given(2), given(1), as: lengthName)
+                define(builtin, makeSlice(builtin.type as! SliceType, buffer, start, length))
+            }
+
+            case "slice_return_range" => {
+                let type = FunctionEmitter.sliceAt(builtin.operands[0])
+                let (buffer, start, count) = partsOf(given(4))
+                siteForRuntime()
+                callRuntime("sable_slice_return_range", .void, [given(0), arrayMetadataOf(ArrayType(type.element)), given(1), given(2), given(3), buffer, start, count])
+            }
+
+            case "array_truncate", "array_reserve", "array_append_all", "array_append_taken", "array_remove_last", "array_clear" => {
+                if let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
+                    changeFrameArray(builtin, growing)
+                } else {
+                    changeArray(builtin)
+                }
+            }
+
+            // The element, borrowed, handed over where it is: in a slot
+            // of the frame's own for a value, its buffer for an opaque one.
+            case "array_append_repeating" => {
+                let type = FunctionEmitter.arrayAt(builtin.operands[0])
+                var repeated = given(1)
+                if !LlvmEmitter.held(type.element) {
+                    let slot = builder.slot(LlvmEmitter.llvmType(type.element), align: 16)
+                    builder.store(repeated, slot)
+                    repeated = slot
+                }
+
+                siteForRuntime()
+                callRuntime("sable_array_append_repeating", .void, [given(0), arrayMetadataOf(type), repeated, given(2)])
+            }
+
+            case "array_append_holes" => {
+                siteForRuntime()
+                callRuntime("sable_array_append_holes", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1)])
+            }
+
+            // One load, and then either a hole where it was or a reference more.
+            case "array_take_or_copy" => {
+                let taken = FunctionEmitter.arrayAt(builtin.operands[0]).element
+                let element = inlineElement(bufferAt(given(0)), given(1), taken, check: false)
+                let type = LlvmEmitter.llvmType(taken)
+                let take = builder.block("take")
+                let copy = builder.block("copy")
+                let done = builder.block("taken")
+                let value = builder.load(type, element, facts: FunctionEmitter.elementFacts(type))
+                define(builtin, value)
+                builder.branch(if: given(2), take, copy)
+                builder.start(take)
+                builder.store(builder.zero(type), element, facts: FunctionEmitter.elementFacts(type))
+                builder.branch(done)
+                builder.start(copy)
+                own(true, taken, value)
+                builder.branch(done)
+                builder.start(done)
+            }
+
+            case "array_append_utf8" => callRuntime("sable_array_append_utf8", .void, [given(0), arrayMetadataOf(FunctionEmitter.arrayAt(builtin.operands[0])), given(1), given(2), given(3)])
+
+            // Where a trivial element was is left as it is: nothing
+            // destroys one, and no one reads a hole.
+            case "array_take" => {
+                let type = FunctionEmitter.arrayAt(builtin.operands[0])
+                let taken = type.element
+                let at = mutableElement(given(0), given(1), type, share: shareAfterSlowPath(builtin.operands[0]))
+                if LlvmEmitter.held(taken) {
+                    let buffer = opaqueBuffer(taken)
+                    define(builtin, buffer)
+                    opaqueMove(taken, buffer, at)
+                    clearBytes(at, opaqueSize(taken))
                     return true
                 }
 
-                let value = result()
-                line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(builtin.type)))\(noAliasText(builtin))")
-                if name == "array_get" {
-                    own(true, builtin.type, value)
+                let elementType = LlvmEmitter.llvmType(taken)
+                define(builtin, builder.load(elementType, at))
+                if !taken.isTrivial {
+                    builder.clear(at, elementType)
                 }
+            }
 
-                return true
+            case "array_append_room" => define(builtin, appendRoom(builtin))
+            default                  => return false
+        }
+
+        return true
+    }
+
+    /// An array of elements on the heap.
+    fn arrayLiteral(_ builtin: BuiltinInst) {
+        // An array of constants: the immortal one in read-only memory.
+        if SilBuiltins.isConstantArray(builtin) {
+            let constants = builtin.operands.compactMap { self.constant($0) }
+            if constants.count == builtin.operands.count {
+                define(builtin, builder.named(emitter.arrayConstantName(builtin.type as! ArrayType, constants, of: builder)))
+                return
             }
         }
 
-        // The only reference to elements that never move: written where they are.
-        if name == "array_set" || name == "array_set_unique" {
-            if let frameWritten = frameArray(builtin.operands[0]) {
-                if frameArrays.moved.contains(frameWritten) {
-                    unshareFrameArray(frameWritten, operands[0])
-                }
+        appendedLiteral(builtin)
+    }
 
-                let elementType = LlvmEmitter.type((frameWritten.type as! ArrayType).element)
-                let element = frameSlotElement(frameWritten, operands[0], operands[1], !builtin.inBounds)
-                let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
-                let replaced = (frameWritten.type as! ArrayType).element
-                if LlvmEmitter.held(replaced) {
-                    opaqueWitness(replaced, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
-                    return true
-                }
-
-                if replaced.isTrivial {
-                    line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
-                    return true
-                }
-
-                // Nothing else can see the elements: the new one needs no sharing, the old one is released.
-                let old = fresh()
-                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
-                own(false, replaced, old)
-                return true
-            }
+    /// Elements that are not all literals: appended, one by one;
+    /// an opaque type's always, its size known only at run time.
+    fn appendedLiteral(_ builtin: BuiltinInst) {
+        let type = builtin.type as! ArrayType
+        let slot = scratch(.pointer)
+        builder.store(builder.null(), slot)
+        for operand in builtin.operands {
+            storeElement(type.element, value(operand), appendSlot(slot, type))
         }
 
-        if name == "array_element_addr" || name == "array_element_addr_unique" {
-            if let frameAddressed = frameArray(builtin.operands[0]) {
-                if name == "array_element_addr_unique" && frameArrays.moved.contains(frameAddressed) {
-                    unshareFrameArray(frameAddressed, operands[0])
-                }
+        define(builtin, builder.load(.pointer, slot))
+    }
 
-                names[builtin] = frameSlotElement(frameAddressed, operands[0], operands[1], !builtin.inBounds)
-                return true
-            }
+    /// An array literal that does not escape its frame: made there.
+    fn arrayLiteralInFrame(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let element = (builtin.type as! ArrayType).element
+        let count = builtin.operands.count
+
+        // One nothing reads the header of (StackHeaders.findArrays): its elements alone.
+        if frameArrays.arrays.contains(builtin) {
+            headerlessLiteral(builtin, element)
+            return
         }
 
-        if name == "array_make_unique", let unique = frameArray(builtin.operands[0]) {
-            if frameArrays.moved.contains(unique) {
-                unshareFrameArray(unique, operands[0])
-            }
-
-            return true
+        if LlvmEmitter.held(element) {
+            appendedLiteral(builtin)
+            return
         }
 
-        // An array literal that does not escape its frame: made there,
-        // header and elements, each element stored where it goes.
+        // Header and elements, each element stored where it goes.
         // Room is left for the appends it is proved to have
         // (StackHeaders.Room): its capacity is theirs too, so that
         // they append where it is and nothing moves to the heap.
-        if name == "array_literal_stack" && !LlvmEmitter.held((builtin.type as! ArrayType).element) {
-            let arrayType = builtin.type as! ArrayType
-            let room = StackHeaders.room(builtin, LlvmEmitter.size(arrayType.element))
-            let layout = "{ [48 x i8], [\(operands.count + room) x \(LlvmEmitter.type(arrayType.element))] }"
-            let memory = scratch(layout, align: LlvmEmitter.heapAlign)
-            let made = result()
-            line("\(made) = call ptr @sable_stack_array(ptr \(memory), ptr \(emitter.arrayMetadata(arrayType)), i64 \(operands.count))")
-            if room > 0 {
-                let capacity = fresh()
-                line("\(capacity) = getelementptr inbounds %SableArrayHeader, ptr \(made), i32 0, i32 2")
-                line("store i64 \(operands.count + room), ptr \(capacity), !tbaa \(LlvmEmitter.tbaaHeader)")
-            }
-
-            for i in 0..<operands.count {
-                let element = fresh()
-                line("\(element) = getelementptr inbounds \(layout), ptr \(memory), i32 0, i32 1, i64 \(i)")
-                line("store \(LlvmEmitter.type(arrayType.element)) \(operands[i]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(arrayType.element)))")
-            }
-
-            return true
+        let room = StackHeaders.room(builtin, LlvmEmitter.size(element))
+        let type = LlvmEmitter.llvmType(element)
+        let layout = LlvmType.structure([.array(48, .i8), .array(count + room, type)])
+        let memory = scratch(layout, align: LlvmEmitter.heapAlign)
+        let made = callRuntime("sable_stack_array", .pointer, [memory, arrayMetadataOf(builtin.type as! ArrayType), builder.integer(.i64, count)])
+        define(builtin, made)
+        if room > 0 {
+            builder.store(builder.integer(.i64, count + room), builder.partAddress(made, RuntimeRecord.arrayHeader, [2]), facts: LoadFacts.header)
         }
 
-        // Elements that are not all literals: appended, one by one;
-        // an opaque type's always, its size known only at run time.
-        if name == "array_literal" || name == "array_literal_stack" {
-            let arrayType = builtin.type as! ArrayType
-            let slot = scratch("ptr")
-            line("store ptr null, ptr \(slot)")
-            for i in 0..<operands.count {
-                let element = appendSlot(slot, arrayType)
-                storeElement(arrayType.element, operands[i], element)
-            }
-
-            line("\(result()) = load ptr, ptr \(slot)")
-            return true
+        let facts = FunctionEmitter.elementFacts(type)
+        for i in 0..<count {
+            builder.store(value(builtin.operands[i]), builder.partAddress(memory, layout, [1], element: builder.integer(.i64, i)), facts: facts)
         }
+    }
 
-        // The array header is { object header (16), count, capacity, elements }:
-        // the count and the elements are read in place, not through a
-        // call. A slice's count is its own.
-        if name == "array_count" {
-            if let counted = builtin.operands[0].type as? SliceType {
-                names[builtin] = slicePart(operands[0], counted, 2)
+    fn headerlessLiteral(_ builtin: BuiltinInst, _ element: SilType) {
+        let builder = self.builder
+        let count = builtin.operands.count
+        var memory: LlvmValue
+
+        // Of elements whose size is known only at run time: as many
+        // as its operands, by their stride, in a block of the frame
+        // made where the function starts (a loop's turns reuse it),
+        // each element moved there. Lent, sliced, appended to or
+        // grown (#765): the header such a one has written in the
+        // frame first, its room past it (frameBlock).
+        if SilType.isIndirect(element) {
+            if frameArrays.lent.contains(builtin) {
+                let block = frameBlock(builtin)
+                memory = writeFrameHeader(builtin, block)
+                define(builtin, block)
             } else {
-                names[builtin] = count(operands[0])
+                let stride = opaqueStride(element)
+                let bytes = builder.atEntry { builder.binary(.Multiply, stride, builder.integer(.i64, count), wraps: .Never) }
+                memory = builder.slot(bytes: bytes, align: 16)
+                define(builtin, memory)
             }
 
-            return true
+            for i in 0..<count {
+                storeElement(element, value(builtin.operands[i]), elementAddress(element, memory, builder.integer(.i64, i)))
+            }
+
+            return
         }
 
-        if name == "array_get" || name == "array_get_borrowed" {
-            var element: String
-            if let viewed = builtin.operands[0].type as? SliceType {
-                element = sliceElement(operands[0], operands[1], viewed, check: !builtin.inBounds)
+        let type = LlvmEmitter.llvmType(element)
+        let elements = LlvmType.array(count, type)
+        if frameArrays.lent.contains(builtin) {
+            // One lent to a function that only counts and reads it:
+            // of its header, what that function reads, and the
+            // capacity, as the runtime's would be; nothing counted.
+            let lent = frameArrays.grown.contains(builtin) || frameArrays.held.contains(builtin) ? frameBlock(builtin) : scratch(lentArrayType(builtin), align: LlvmEmitter.heapAlign)
+            memory = writeFrameHeader(builtin, lent)
+            define(builtin, lent)
+        } else if frameArrays.appended[builtin] != none {
+            // Appended to: its count before its elements and their room.
+            let counted = countedArrayType(builtin)
+            let countedArray = scratch(counted, align: LlvmEmitter.heapAlign)
+            builder.store(builder.integer(.i64, count), countedArray, facts: LoadFacts.header)
+            memory = builder.partAddress(countedArray, counted, [1])
+            define(builtin, countedArray)
+        } else {
+            memory = scratch(elements, align: LlvmEmitter.heapAlign)
+            define(builtin, memory)
+        }
+
+        let start = builder.integer(.i64, 0)
+        let facts = FunctionEmitter.elementFacts(type)
+        for i in 0..<count {
+            builder.store(value(builtin.operands[i]), builder.partAddress(memory, elements, after: start, [], element: builder.integer(.i64, i)), facts: facts)
+        }
+    }
+
+    /// An element read: copied out, or borrowed where it is.
+    fn arrayGet(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let array = value(builtin.operands[0])
+        let index = value(builtin.operands[1])
+        let borrowed = builtin.name == "array_get_borrowed"
+        let element = builtin.type
+        let inFrame = frameArray(builtin.operands[0])
+        var at: LlvmValue
+        if let read = inFrame {
+            at = frameElement(read, array, index, !builtin.inBounds)
+        } else if let viewed = builtin.operands[0].type as? SliceType {
+            at = sliceElement(array, index, viewed, check: !builtin.inBounds)
+        } else {
+            at = inlineElement(array, index, (builtin.operands[0].type as! ArrayType).element, check: !builtin.inBounds)
+        }
+
+        // Held in memory: borrowed where it is, or copied into a buffer of its own.
+        if LlvmEmitter.held(element) {
+            if borrowed {
+                define(builtin, at)
+            } else if inFrame == none, let stored = storedWhereRead(builtin) {
+                copyWhereStored(builtin, stored, at)
             } else {
-                element = inlineElement(operands[0], operands[1], (builtin.operands[0].type as! ArrayType).element, check: !builtin.inBounds)
+                let buffer = opaqueBuffer(element)
+                define(builtin, buffer)
+                opaqueWitness(element, LlvmEmitter.copyWitness, [buffer, at])
             }
 
-            // An opaque element: borrowed where it is, or copied into a buffer of its own.
-            let opaqueElement = builtin.type
-            if LlvmEmitter.held(opaqueElement) {
-                if name == "array_get_borrowed" {
-                    names[builtin] = element
-                } else if let stored = storedWhereRead(builtin) {
-                    // Copied once, into the slot it is stored in, rather
-                    // than into a buffer and moved from there (#784). What
-                    // the slot held is let go of after the element is
-                    // copied in and retained, as a copy then a destroy
-                    // would: a deinit it runs, or the array it holds, is
-                    // after the read. Its references are kept in registers;
-                    // or the parts that hold any, moved aside, and
-                    // destroyed there.
-                    let slot = self.name(stored.address)
-                    names[builtin] = slot
-                    folded.insert(stored)
-                    var held: String[>..] = []
-                    var aside: String? = none
-                    if stored.kind == .Assign {
-                        if let references = emitter.countedReferences(opaqueElement) {
-                            held = referencesAt(opaqueElement, slot, references)
-                        } else {
-                            aside = moveAside(opaqueElement, slot)
-                        }
-                    }
+            return
+        }
 
-                    opaqueMove(opaqueElement, slot, element)
-                    own(true, opaqueElement, slot)
-                    for reference in held {
-                        line("call void @sable.release(ptr \(reference))")
-                    }
+        let type = LlvmEmitter.llvmType(element)
+        var facts = FunctionEmitter.elementFacts(type)
+        if builtin.aliasScope > 0 {
+            facts.append(contentsOf: noAlias(builtin))
+        }
 
-                    if let old = aside {
-                        own(false, opaqueElement, old)
-                    }
+        let read = builder.load(type, at, facts: facts)
+        define(builtin, read)
+        if !borrowed {
+            own(true, element, read)
+        }
+    }
+
+    /// An element copied once, into the slot it is stored in, rather
+    /// than into a buffer and moved from there (#784). What
+    /// the slot held is let go of after the element is
+    /// copied in and retained, as a copy then a destroy
+    /// would: a deinit it runs, or the array it holds, is
+    /// after the read. Its references are kept in registers;
+    /// or the parts that hold any, moved aside, and
+    /// destroyed there.
+    fn copyWhereStored(_ builtin: BuiltinInst, _ stored: StoreInst, _ at: LlvmValue) {
+        let type = builtin.type
+        let slot = pointer(stored.address)
+        define(builtin, slot)
+        folded.insert(stored)
+        var held: LlvmValue[>..] = []
+        var aside: LlvmValue? = none
+        if stored.kind == .Assign {
+            if let references = emitter.countedReferences(type) {
+                held = referencesAt(type, slot, references)
+            } else {
+                aside = moveAside(type, slot)
+            }
+        }
+
+        opaqueMove(type, slot, at)
+        own(true, type, slot)
+        for reference in held {
+            builder.call("sable.release", .void, [reference])
+        }
+
+        if let old = aside {
+            own(false, type, old)
+        }
+    }
+
+    /// An element written in place of what is there, which is let go of.
+    /// 'old' and 'new': what the load of the one and the store of the other say.
+    fn replaceElement(_ element: SilType, _ at: LlvmValue, _ value: LlvmValue, old: LlvmFact[>..], new: LlvmFact[>..]) {
+        let replaced = builder.load(LlvmEmitter.llvmType(element), at, facts: old)
+        builder.store(value, at, facts: new)
+        own(false, element, replaced)
+    }
+
+    fn arraySet(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        let index = value(builtin.operands[1])
+        let written = value(builtin.operands[2])
+        let unique = builtin.name == "array_set_unique"
+
+        // The only reference to elements that never move: written where they are.
+        if let inFrame = frameArray(builtin.operands[0]) {
+            if frameArrays.moved.contains(inFrame) {
+                unshareFrameArray(inFrame, slot)
+            }
+
+            let element = (inFrame.type as! ArrayType).element
+            let at = frameSlotElement(inFrame, slot, index, !builtin.inBounds)
+            if LlvmEmitter.held(element) {
+                opaqueWitness(element, LlvmEmitter.assignWithTakeWitness, [at, written])
+                return
+            }
+
+            // Nothing else can see the elements: the new one needs no sharing, the old one is released.
+            let type = LlvmEmitter.llvmType(element)
+            let facts = scopedFacts(builtin, type)
+            if element.isTrivial {
+                builder.store(written, at, facts: facts)
+            } else {
+                replaceElement(element, at, written, old: FunctionEmitter.elementFacts(type), new: facts)
+            }
+
+            return
+        }
+
+        var element: SilType
+        var at: LlvmValue
+        var scoped = false
+        if let view = FunctionEmitter.viewAt(builtin.operands[0]) {
+            // Unique already — the loop's 'array_make_unique' made it so —
+            // the element written where it is, its index checked against
+            // the slice's count, as an array's is: no call per element.
+            element = view.element
+            at = unique
+                ? sliceElement(builder.load(LlvmEmitter.llvmType(view), slot), index, view, check: !builtin.inBounds)
+                : sliceMutableElement(slot, index, view)
+        } else {
+            let array = FunctionEmitter.arrayAt(builtin.operands[0])
+            element = array.element
+            if unique {
+                // Unique already: the element written where it is, its index checked.
+                at = inlineElement(bufferAt(slot), index, element, check: !builtin.inBounds)
+                scoped = true
+            } else {
+                let address = builtin.operands[0]
+                if sole.contains(where: { FunctionEmitter.sameAddress($0, address) }) {
+                    // The only reference to its buffer still: the index checked, and the write in place.
+                    at = inlineElement(bufferAt(slot), index, element)
                 } else {
-                    let buffer = opaqueBufferText(opaqueElement)
-                    names[builtin] = buffer
-                    opaqueWitness(opaqueElement, LlvmEmitter.copyWitness, [buffer, element])
+                    at = mutableElement(slot, index, array, share: shareAfterSlowPath(address))
+                    sole.append(address)
                 }
 
-                return true
-            }
-
-            let value = result()
-            line("\(value) = load \(LlvmEmitter.type(builtin.type)), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(builtin.type)))\(noAliasText(builtin))")
-            if name == "array_get" {
-                own(true, builtin.type, value)
-            }
-
-            return true
-        }
-
-        // Set once, in place: shared first if the buffer is, as a store into it would be.
-        if name == "array_init_once" {
-            let elementType = (builtin.operands[0].type as! ArrayType).element
-            let at = inlineElement(operands[0], operands[1], elementType)
-            if !elementType.isTrivial {
-                shareInto(operands[0], { self.share(elementType, operands[2]) }, true)
-            }
-
-            storeElement(elementType, operands[2], at)
-            return true
-        }
-
-        if name == "array_append" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            // In the copy of a loop VersionLoops checked the room of before
-            // it: where it goes, with no check and no call, so that LLVM
-            // keeps the count in a register for the loop.
-            if builtin.inBounds && arrayType.element.isTrivial {
-                let loaded = fresh()
-                let countField = fresh()
-                let elementsField = fresh()
-                let elements = fresh()
-                let direct = fresh()
-                let grown = fresh()
-                line("\(loaded) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                let count = countOf(loaded)
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(loaded), i32 0, i32 1")
-                line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(loaded), i32 0, i32 3")
-                line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(direct) = \(elementAt(arrayType.element, elements, count))")
-                line("\(grown) = add nuw i64 \(count), 1")
-                line("store i64 \(grown), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                storeElement(arrayType.element, operands[1], direct)
-                return true
-            }
-
-            let place: (String) -> () = { at in
-                self.shareIntoArray(operands[0], arrayType.element, operands[1])
-                self.storeElement(arrayType.element, operands[1], at)
-            }
-
-            // The buffer shared on the runtime's path, once the element
-            // is there: sharing a buffer walks its elements.
-            if let share = shareAfterSlowPath(builtin.operands[0]) {
-                appendSlot(operands[0], arrayType, place, share)
-                return true
-            }
-
-            place(appendSlot(operands[0], arrayType))
-            return true
-        }
-
-        let pointedSlice = builtin.operands.isEmpty ? none : (builtin.operands[0].type as? AddressType)?.pointee as? SliceType
-
-        // A slice made the only reference to its buffer: the runtime
-        // copies its run alone when the buffer is shared.
-        if name == "array_make_unique" {
-            if let unique = pointedSlice {
-                siteForCopy(unique.element)
-                line("call void @sable_slice_make_unique(ptr \(operands[0]), ptr \(arrayMetadataText(ArrayType(unique.element))))")
-                return true
-            }
-        }
-
-        // Unique already — the loop's 'array_make_unique' made it so —
-        // the element written where it is, its index checked against
-        // the slice's count, as an array's is: no call per element.
-        if name == "array_set_unique" {
-            if let unique = pointedSlice {
-                let elementType = LlvmEmitter.type(unique.element)
-                let slice = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(unique)), ptr \(operands[0])")
-                let element = sliceElement(slice, operands[1], unique, check: !builtin.inBounds)
-                shareIntoArray(operands[0], unique.element, operands[2])
-                if LlvmEmitter.held(unique.element) {
-                    opaqueWitness(unique.element, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
-                    return true
+                // What is replaced is destroyed, which may run a deinit that shares any array.
+                if !element.isTrivial {
+                    sole.removeAll()
                 }
-
-                let old = fresh()
-                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-                own(false, unique.element, old)
-                return true
             }
         }
 
-        if name == "array_set" || name == "array_set_unique" {
-            if let written = pointedSlice {
-                let elementType = LlvmEmitter.type(written.element)
-                let element = sliceMutableElement(operands[0], operands[1], written)
-                shareIntoArray(operands[0], written.element, operands[2])
-                if LlvmEmitter.held(written.element) {
-                    opaqueWitness(written.element, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
-                    return true
-                }
+        shareIntoArray(slot, element, written)
+        if LlvmEmitter.held(element) {
+            opaqueWitness(element, LlvmEmitter.assignWithTakeWitness, [at, written])
+            return
+        }
 
-                let old = fresh()
-                line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-                line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-                own(false, written.element, old)
-                return true
+        let type = LlvmEmitter.llvmType(element)
+        let facts = scoped ? scopedFacts(builtin, type) : FunctionEmitter.elementFacts(type)
+        replaceElement(element, at, written, old: facts, new: facts)
+    }
+
+    /// An element's address to write.
+    fn arrayElement(_ builtin: BuiltinInst) -> LlvmValue {
+        let slot = value(builtin.operands[0])
+        let index = value(builtin.operands[1])
+        // One only read is where it is, as one unique already is; in the
+        // frame or not, its slot holds the array.
+        let unique = builtin.name == "array_element_addr_unique" || builtin.name == "array_element_ref"
+        if builtin.name != "array_element_ref", let inFrame = frameArray(builtin.operands[0]) {
+            if unique && frameArrays.moved.contains(inFrame) {
+                unshareFrameArray(inFrame, slot)
             }
+
+            return frameSlotElement(inFrame, slot, index, !builtin.inBounds)
         }
 
         // Unique already, or only read, the element's address is where it is.
-        if name == "array_element_addr_unique" || name == "array_element_ref" {
-            if let addressedUnique = pointedSlice {
-                let slice = fresh()
-                line("\(slice) = load \(LlvmEmitter.type(addressedUnique)), ptr \(operands[0])")
-                names[builtin] = sliceElement(slice, operands[1], addressedUnique, check: !builtin.inBounds)
-                return true
+        if let view = FunctionEmitter.viewAt(builtin.operands[0]) {
+            return unique
+                ? sliceElement(builder.load(LlvmEmitter.llvmType(view), slot), index, view, check: !builtin.inBounds)
+                : sliceMutableElement(slot, index, view)
+        }
+
+        let array = FunctionEmitter.arrayAt(builtin.operands[0])
+        return unique ? inlineElement(bufferAt(slot), index, array.element, check: !builtin.inBounds) : mutableElement(slot, index, array)
+    }
+
+    fn arrayAppend(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        let appended = value(builtin.operands[1])
+
+        // Appended to where it is: the room for it was left when it was
+        // made, one element for each append, none in a loop.
+        if let inFrame = frameArray(builtin.operands[0]) {
+            if frameArrays.grown.contains(inFrame) {
+                appendGrowing(inFrame, slot, appended)
+                return
             }
 
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let array = fresh()
-            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-            names[builtin] = inlineElement(array, operands[1], arrayType.element, check: !builtin.inBounds)
-            return true
+            let element = (inFrame.type as! ArrayType).element
+            let array = bufferAt(slot)
+            let count = frameCount(inFrame, array)
+            storeElement(element, appended, elementAddress(element, frameElements(inFrame, array), count))
+            let grown = builder.binary(.Add, count, builder.integer(.i64, 1), wraps: .Never)
+            builder.store(grown, frameCountAddress(inFrame, array), facts: LoadFacts.header)
+            return
         }
 
-        if name == "array_element_addr" {
-            if let addressed = pointedSlice {
-                names[builtin] = sliceMutableElement(operands[0], operands[1], addressed)
-                return true
+        let type = FunctionEmitter.arrayAt(builtin.operands[0])
+        // In the copy of a loop VersionLoops checked the room of before
+        // it: where it goes, with no check and no call, so that LLVM
+        // keeps the count in a register for the loop.
+        if builtin.inBounds && type.element.isTrivial {
+            let array = bufferAt(slot)
+            let countFieldName = builder.name()
+            let elementsFieldName = builder.name()
+            let elementsName = builder.name()
+            let directName = builder.name()
+            let grownName = builder.name()
+            let count = countOf(array)
+            let countField = builder.partAddress(array, RuntimeRecord.arrayHeader, [1], as: countFieldName)
+            let elementsField = builder.partAddress(array, RuntimeRecord.arrayHeader, [3], as: elementsFieldName)
+            let elements = builder.load(.pointer, elementsField, facts: LoadFacts.header, as: elementsName)
+            let direct = elementAddress(type.element, elements, count, as: directName)
+            let grown = builder.binary(.Add, count, builder.integer(.i64, 1), wraps: .NoUnsigned, as: grownName)
+            builder.store(grown, countField, facts: LoadFacts.header)
+            storeElement(type.element, appended, direct)
+            return
+        }
+
+        let place: (LlvmValue) -> () = { at in
+            self.shareIntoArray(slot, type.element, appended)
+            self.storeElement(type.element, appended, at)
+        }
+
+        // The buffer shared on the runtime's path, once the element
+        // is there: sharing a buffer walks its elements.
+        if let share = shareAfterSlowPath(builtin.operands[0]) {
+            _ = appendSlot(slot, type, place, share)
+            return
+        }
+
+        place(appendSlot(slot, type))
+    }
+
+    /// Appended to in a loop: where it is while there is room; when
+    /// not, grown, the first time into an array of the heap that the
+    /// slot then holds, whose header is the frame's in layout.
+    fn appendGrowing(_ growing: BuiltinInst, _ slot: LlvmValue, _ appended: LlvmValue) {
+        // Held by a slice or a copy: moved to the heap first, so that they see no change.
+        if frameArrays.held.contains(growing) {
+            unshareFrameArray(growing, slot)
+        }
+
+        let builder = self.builder
+        let element = (growing.type as! ArrayType).element
+        let array = bufferAt(slot)
+        let count = builder.load(.i64, builder.partAddress(array, RuntimeRecord.arrayHeader, [1]), facts: LoadFacts.headerLength)
+        let capacity = builder.load(.i64, builder.partAddress(array, RuntimeRecord.arrayHeader, [2]), facts: LoadFacts.headerLength)
+        let grow = builder.block("framegrow")
+        let place = builder.block("frameappend")
+        builder.branch(if: builder.compare(.UnsignedLess, count, capacity), place, grow, facts: [.Weights(10, 1)])
+        builder.start(grow)
+        let room = frameRoomOf(growing, frameBlock(growing))
+        callRuntime("sable_frame_array_grow", .void, [slot, arrayMetadataOf(ArrayType(element)), frameBlock(growing), room])
+        builder.branch(place)
+        builder.start(place)
+        let held = bufferAt(slot)
+        let countFieldName = builder.name()
+        storeElement(element, appended, elementAddress(element, frameElements(growing, held), count))
+        let grown = builder.binary(.Add, count, builder.integer(.i64, 1), wraps: .Never)
+        builder.store(grown, builder.partAddress(held, RuntimeRecord.arrayHeader, [1], as: countFieldName), facts: LoadFacts.header)
+    }
+
+    /// Whether two arrays, or slices, are the same buffer, all of it, or the
+    /// same part of one. An inline array shares its elements with nothing.
+    fn arrayShares(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        if builtin.operands.contains(where: { $0.type is FixedArrayType }) {
+            return builder.boolean(false)
+        }
+
+        let buffer = { (index: Int) in
+            let value = self.value(builtin.operands[index])
+            return builtin.operands[index].type is SliceType ? builder.part(value, [0]) : value
+        }
+
+        let span = { (index: Int) in
+            let value = self.value(builtin.operands[index])
+            if builtin.operands[index].type is SliceType {
+                let start = builder.part(value, [1])
+                return (start, builder.part(value, [2]))
             }
+
+            return (builder.integer(.i64, 0), self.count(value))
         }
 
-        if name == "array_make_unique" {
-            makeUnique(operands[0], (builtin.operands[0].type as! AddressType).pointee as! ArrayType)
-            return true
+        let name = builder.name()
+        let first = buffer(0)
+        let same = builder.compare(.Equal, first, buffer(1), as: name)
+        let (start, count) = span(0)
+        let (otherStart, otherCount) = span(1)
+        let sameStart = builder.binary(.And, same, builder.compare(.Equal, start, otherStart))
+        let sameSpan = builder.binary(.And, sameStart, builder.compare(.Equal, count, otherCount))
+        return builder.binary(.And, sameSpan, builder.boolean(true))
+    }
+
+    /// The room an append has with no check (SilBuiltins): none for an
+    /// array in the frame, whose appends are its own.
+    fn appendRoom(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        let zero = builder.integer(.i64, 0)
+        if frameArray(builtin.operands[0]) != none {
+            return builder.binary(.Add, zero, zero)
         }
 
-        // Unique already: the element written where it is, its index checked.
-        if name == "array_set_unique" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let elementType = LlvmEmitter.type(arrayType.element)
-            let array = fresh()
-            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-            let element = inlineElement(array, operands[1], arrayType.element, check: !builtin.inBounds)
-            shareIntoArray(operands[0], arrayType.element, operands[2])
-            let replacedUnique = arrayType.element
-            if LlvmEmitter.held(replacedUnique) {
-                opaqueWitness(replacedUnique, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
-                return true
+        let array = headed(bufferAt(value(builtin.operands[0])))
+        let count = countOf(array)
+        let capacity = builder.load(.i64, builder.partAddress(array, RuntimeRecord.arrayHeader, [2]), facts: LoadFacts.headerLength)
+        let left = builder.binary(.Subtract, capacity, count)
+        let strongField = builder.partAddress(array, RuntimeRecord.objectHeader, [1])
+        let strong = builder.load(.i32, strongField, align: 4, ordering: .Unordered, facts: StorageFacts.count)
+        let isOne = builder.compare(.Equal, strong, builder.integer(.i32, 1))
+        let flags = builder.load(.i32, builder.advance(strongField, by: builder.integer(.i64, 4), .i8), align: 4, ordering: .Unordered, facts: StorageFacts.count)
+        let shared = builder.binary(.And, flags, builder.integer(.i32, 512))
+        let alone = builder.compare(.Equal, shared, builder.integer(.i32, 0))
+        return builder.select(builder.binary(.And, isOne, alone), left, zero)
+    }
+
+    /// 'array_truncate', 'array_reserve', 'array_append_all', 'array_append_taken',
+    /// 'array_remove_last' and 'array_clear' of an array on the heap.
+    fn changeArray(_ builtin: BuiltinInst) {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        if builtin.name == "array_clear" {
+            let old = builder.load(.pointer, slot)
+            builder.store(builder.null(), slot)
+            builder.call("sable.release", .void, [old])
+            return
+        }
+
+        let type = FunctionEmitter.arrayAt(builtin.operands[0])
+        match builtin.name {
+            case "array_truncate" => callRuntime("sable_array_truncate", .void, [slot, arrayMetadataOf(type), value(builtin.operands[1])])
+            case "array_reserve" => {
+                siteForCopy(type.element)
+                callRuntime("sable_array_reserve", .void, [slot, arrayMetadataOf(type), value(builtin.operands[1])])
             }
 
-            let old = fresh()
-            let scope = builtin.aliasScope > 0 ? ", !alias.scope \(emitter.aliasScopeList(function, builtin.aliasScope))" : ""
-            line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
-            line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))\(scope)")
-            own(false, arrayType.element, old)
-            return true
-        }
-
-        if name == "array_set" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let elementType = LlvmEmitter.type(arrayType.element)
-            var element: String
-            let address = builtin.operands[0]
-            if sole.contains(where: { FunctionEmitter.sameAddress($0, address) }) {
-                // The only reference to its buffer still: the index checked, and the write in place.
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                element = inlineElement(array, operands[1], arrayType.element)
-            } else {
-                element = mutableElement(operands[0], operands[1], arrayType, share: shareAfterSlowPath(address))
-                sole.append(address)
+            case "array_append_all", "array_append_taken" => {
+                let (buffer, start, count) = partsOf(value(builtin.operands[1]))
+                callRuntime(builtin.name == "array_append_taken" ? "sable_array_append_taken" : "sable_array_append_all", .void, [slot, arrayMetadataOf(type), buffer, start, count])
             }
 
-            // What is replaced is destroyed, which may run a deinit that shares any array.
-            if !arrayType.element.isTrivial {
-                sole.removeAll()
-            }
-
-            shareIntoArray(operands[0], arrayType.element, operands[2])
-            let replaced = arrayType.element
-            if LlvmEmitter.held(replaced) {
-                opaqueWitness(replaced, LlvmEmitter.assignWithTakeWitness, [element, operands[2]])
-                return true
-            }
-
-            let old = fresh()
-            line("\(old) = load \(elementType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-            line("store \(elementType) \(operands[2]), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(elementType))")
-            own(false, arrayType.element, old)
-            return true
-        }
-
-        if name == "array_element_addr" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            names[builtin] = mutableElement(operands[0], operands[1], arrayType)
-            return true
-        }
-
-        if name == "array_capacity" {
-            line("\(result()) = call i64 @sable_array_capacity(ptr \(operands[0]))")
-            return true
-        }
-
-        // An array is its buffer, all of it: the same one, or the same part of one.
-        // An inline array shares its elements with nothing.
-        if name == "array_shares" && builtin.operands.contains(where: { $0.type is FixedArrayType }) {
-            names[builtin] = "false"
-            return true
-        }
-
-        if name == "array_shares" {
-            let buffer: (Int) -> String = { operand in
-                if let type = builtin.operands[operand].type as? SliceType {
-                    return self.slicePart(operands[operand], type, 0)
+            default => {
+                let at = lastSlot(slot, type, share: shareAfterSlowPath(builtin.operands[0]))
+                if LlvmEmitter.held(type.element) {
+                    let buffer = opaqueBuffer(type.element)
+                    define(builtin, buffer)
+                    opaqueMove(type.element, buffer, at)
+                } else {
+                    define(builtin, builder.load(LlvmEmitter.llvmType(type.element), at))
                 }
-
-                return operands[operand]
             }
+        }
+    }
 
-            let span: (Int) -> String[>..] = { operand in
-                if let type = builtin.operands[operand].type as? SliceType {
-                    return [self.slicePart(operands[operand], type, 1), self.slicePart(operands[operand], type, 2)]
-                }
-
-                return ["0", self.count(operands[operand])]
-            }
-
-            var same = fresh()
-            line("\(same) = icmp eq ptr \(buffer(0)), \(buffer(1))")
-            let ones = span(0)
-            let others = span(1)
-            for i in 0..<ones.count {
-                let part = fresh()
-                let both = fresh()
-                line("\(part) = icmp eq i64 \(ones[i]), \(others[i])")
-                line("\(both) = and i1 \(same), \(part)")
-                same = both
-            }
-
-            line("\(result()) = and i1 \(same), true")
-            return true
+    /// The same of a headerless array that grows (StackHeaders.findArrays): the
+    /// runtime's, given its slot, the array in the frame and its room
+    /// there, as an append that grows it is; the slot holds the frame's
+    /// array or the heap's it moved to, the same in layout.
+    fn changeFrameArray(_ builtin: BuiltinInst, _ growing: BuiltinInst) {
+        let builder = self.builder
+        let slot = value(builtin.operands[0])
+        // Held by a slice or a copy: moved to the heap first, so that
+        // they see no change, and a run appended from one of them is
+        // never the array's own.
+        if frameArrays.held.contains(growing) {
+            unshareFrameArray(growing, slot)
         }
 
-        // A slice's elements stored over [from, to) of the array or
-        // the slice at the address: the runtime checks the counts,
-        // and stores nothing when the slice is still that range's view.
-        if name == "array_store_slice" {
-            let pointee = (builtin.operands[0].type as! AddressType).pointee
-            let element = (pointee as? SliceType)?.element ?? (pointee as! ArrayType).element
-            let called = pointee is SliceType ? "sable_slice_store_slice" : "sable_array_store_slice"
-            let source = builtin.operands[3].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[3], source, 0), slicePart(operands[3], source, 1), slicePart(operands[3], source, 2))
-            siteForRuntime()
-            line("call void @\(called)(ptr \(operands[0]), ptr \(arrayMetadataText(ArrayType(element))), i64 \(operands[1]), i64 \(operands[2]), ptr \(buffer), i64 \(start), i64 \(count))")
-            return true
-        }
-
-        // 'f(&xs[1..<3])': the array made unique and lent as the
-        // range's view, the buffer's one reference the view's for
-        // the call (sable_array_lend_range); and given back after.
-        if name == "array_lend_range" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            siteForRuntime()
-            line("call void @sable_array_lend_range(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), i64 \(operands[1]), i64 \(operands[2]))")
-            let lent = fresh()
-            let length = fresh()
-            line("\(lent) = load ptr, ptr \(operands[0])")
-            line("\(length) = sub i64 \(operands[2]), \(operands[1])")
-            names[builtin] = makeSlice(builtin.type as! SliceType, lent, operands[1], length)
-            return true
-        }
-
-        if name == "array_return_range" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let source = builtin.operands[3].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[3], source, 0), slicePart(operands[3], source, 1), slicePart(operands[3], source, 2))
-            siteForRuntime()
-            line("call void @sable_array_return_range(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), i64 \(operands[1]), i64 \(operands[2]), ptr \(buffer), i64 \(start), i64 \(count))")
-            return true
-        }
-
-        // 'f(&slice[1..<3])': the same, of a slice in a place
-        // (sable_slice_lend_range), the lenders before it kept in
-        // the slot at operand 3 for the return.
-        if name == "slice_lend_range" {
-            let sliceType = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-            siteForRuntime()
-            line("call void @sable_slice_lend_range(ptr \(operands[0]), ptr \(arrayMetadataText(ArrayType(sliceType.element))), i64 \(operands[1]), i64 \(operands[2]), ptr \(operands[3]))")
-            let whole = fresh()
-            let start = fresh()
-            let length = fresh()
-            line("\(whole) = load \(LlvmEmitter.type(sliceType)), ptr \(operands[0])")
-            let buffer = slicePart(whole, sliceType, 0)
-            line("\(start) = add i64 \(slicePart(whole, sliceType, 1)), \(operands[1])")
-            line("\(length) = sub i64 \(operands[2]), \(operands[1])")
-            names[builtin] = makeSlice(builtin.type as! SliceType, buffer, start, length)
-            return true
-        }
-
-        if name == "slice_return_range" {
-            let sliceType = (builtin.operands[0].type as! AddressType).pointee as! SliceType
-            let source = builtin.operands[4].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[4], source, 0), slicePart(operands[4], source, 1), slicePart(operands[4], source, 2))
-            siteForRuntime()
-            line("call void @sable_slice_return_range(ptr \(operands[0]), ptr \(arrayMetadataText(ArrayType(sliceType.element))), i64 \(operands[1]), i64 \(operands[2]), i64 \(operands[3]), ptr \(buffer), i64 \(start), i64 \(count))")
-            return true
-        }
-
-        // A headerless array that grows (StackHeaders.findArrays): the
-        // runtime's, given its slot, the array in the frame and its room
-        // there, as an append that grows it is; the slot holds the frame's
-        // array or the heap's it moved to, the same in layout.
-        if name == "array_truncate" || name == "array_reserve" || name == "array_append_all" || name == "array_append_taken" || name == "array_remove_last" || name == "array_clear", let growing = frameArray(builtin.operands[0]), frameArrays.grown.contains(growing) {
-            // Held by a slice or a copy: moved to the heap first, so that
-            // they see no change, and a run appended from one of them is
-            // never the array's own.
-            if frameArrays.held.contains(growing) {
-                unshareFrameArray(growing, operands[0])
-            }
-
-            let element = (growing.type as! ArrayType).element
-            let metadata = arrayMetadataText(ArrayType(element))
-            if name == "array_truncate" {
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                siteForRuntime()
-                line("call void @sable_frame_array_truncate(ptr \(array), ptr \(metadata), i64 \(operands[1]))")
-                return true
-            }
-
+        let element = (growing.type as! ArrayType).element
+        let metadata = arrayMetadataOf(ArrayType(element))
+        match builtin.name {
             // Emptied: cut short to none, its room kept, in the frame or out of it.
-            if name == "array_clear" {
-                let array = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            case "array_truncate", "array_clear" => {
+                let array = bufferAt(slot)
+                let count = builtin.name == "array_clear" ? builder.integer(.i64, 0) : value(builtin.operands[1])
                 siteForRuntime()
-                line("call void @sable_frame_array_truncate(ptr \(array), ptr \(metadata), i64 0)")
-                return true
+                callRuntime("sable_frame_array_truncate", .void, [array, metadata, count])
             }
 
             // Its last element taken out where it is, its count one less;
             // an empty one traps, as the runtime's removeLast does.
-            if name == "array_remove_last" {
-                let array = fresh()
-                let countField = fresh()
-                let count = fresh()
-                let empty = fresh()
-                let lowered = fresh()
-                line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-                line("\(countField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 1")
-                line("\(count) = load i64, ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-                line("\(empty) = icmp slt i64 \(count), 1")
-                trapIf(empty, "removeLast of an empty array")
-                line("\(lowered) = sub nsw i64 \(count), 1")
-                line("store i64 \(lowered), ptr \(countField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                let elements = frameElements(growing, array)
-                let at = fresh()
-                line("\(at) = \(elementAt(element, elements, lowered))")
+            case "array_remove_last" => {
+                let one = builder.integer(.i64, 1)
+                let array = bufferAt(slot)
+                let countField = builder.partAddress(array, RuntimeRecord.arrayHeader, [1])
+                let count = builder.load(.i64, countField, facts: LoadFacts.headerLength)
+                trapIf(builder.compare(.SignedLess, count, one), "removeLast of an empty array")
+                let lowered = builder.binary(.Subtract, count, one, wraps: .NoSigned)
+                builder.store(lowered, countField, facts: LoadFacts.header)
+                let at = elementAddress(element, frameElements(growing, array), lowered)
                 // Held in memory: moved out into a buffer of its own.
                 if LlvmEmitter.held(element) {
-                    let buffer = opaqueBufferText(element)
-                    names[builtin] = buffer
+                    let buffer = opaqueBuffer(element)
+                    define(builtin, buffer)
                     opaqueMove(element, buffer, at)
-                    return true
+                } else {
+                    let type = LlvmEmitter.llvmType(element)
+                    define(builtin, builder.load(type, at, facts: FunctionEmitter.elementFacts(type)))
                 }
-
-                line("\(result()) = load \(LlvmEmitter.type(element)), ptr \(at), !tbaa \(LlvmEmitter.tbaaOf(LlvmEmitter.type(element)))")
-                return true
             }
 
-            let room = frameRoomOf(growing, frameBlockText(growing))
-            if name == "array_reserve" {
-                line("call void @sable_frame_array_reserve(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlockText(growing)), ptr \(room), i64 \(operands[1]))")
-                return true
+            case "array_reserve" => {
+                let room = frameRoomOf(growing, frameBlock(growing))
+                callRuntime("sable_frame_array_reserve", .void, [slot, metadata, frameBlock(growing), room, value(builtin.operands[1])])
             }
 
-            let source = builtin.operands[1].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
-            let append = name == "array_append_taken" ? "sable_frame_array_append_taken" : "sable_frame_array_append_all"
-            line("call void @\(append)(ptr \(operands[0]), ptr \(metadata), ptr \(frameBlockText(growing)), ptr \(room), ptr \(buffer), i64 \(start), i64 \(count))")
-            return true
-        }
-
-        if name == "array_truncate" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            line("call void @sable_array_truncate(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), i64 \(operands[1]))")
-            return true
-        }
-
-        // The element, borrowed, handed over where it is: in a slot
-        // of the frame's own for a value, its buffer for an opaque one.
-        if name == "array_append_all" || name == "array_append_taken" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let source = builtin.operands[1].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[1], source, 0), slicePart(operands[1], source, 1), slicePart(operands[1], source, 2))
-            line("call void @\(name == "array_append_taken" ? "sable_array_append_taken" : "sable_array_append_all")(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), ptr \(buffer), i64 \(start), i64 \(count))")
-            return true
-        }
-
-        if name == "array_append_repeating" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            var value = operands[1]
-            if !LlvmEmitter.held(arrayType.element) {
-                value = fresh()
-                entryAllocas.append("  \(value) = alloca \(LlvmEmitter.type(arrayType.element)), align 16\n")
-                line("store \(LlvmEmitter.type(arrayType.element)) \(operands[1]), ptr \(value)")
+            default => {
+                let room = frameRoomOf(growing, frameBlock(growing))
+                let (buffer, start, count) = partsOf(value(builtin.operands[1]))
+                callRuntime(builtin.name == "array_append_taken" ? "sable_frame_array_append_taken" : "sable_frame_array_append_all", .void, [slot, metadata, frameBlock(growing), room, buffer, start, count])
             }
-
-            siteForRuntime()
-            line("call void @sable_array_append_repeating(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), ptr \(value), i64 \(operands[2]))")
-            return true
         }
-
-        if name == "array_append_holes" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            siteForRuntime()
-            line("call void @sable_array_append_holes(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), i64 \(operands[1]))")
-            return true
-        }
-
-        // Where a trivial element was is left as it is: nothing
-        // destroys one, and no one reads a hole.
-        if name == "array_take" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let element = mutableElement(operands[0], operands[1], arrayType, share: shareAfterSlowPath(builtin.operands[0]))
-            let taken = arrayType.element
-            if LlvmEmitter.held(taken) {
-                let buffer = opaqueBufferText(taken)
-                names[builtin] = buffer
-                opaqueMove(taken, buffer, element)
-                line("call void @llvm.memset.p0.i64(ptr \(element), i8 0, i64 \(opaqueSizeText(taken)), i1 false)")
-                return true
-            }
-
-            line("\(result()) = load \(LlvmEmitter.type(taken)), ptr \(element)")
-            if !taken.isTrivial {
-                line("store \(LlvmEmitter.type(taken)) zeroinitializer, ptr \(element)")
-            }
-
-            return true
-        }
-
-        // One load, and then either a hole where it was or a reference more.
-        if name == "array_take_or_copy" {
-            let taken = ((builtin.operands[0].type as! AddressType).pointee as! ArrayType).element
-            let array = fresh()
-            line("\(array) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-            let element = inlineElement(array, operands[1], taken, check: false)
-            let value = result()
-            let llvmType = LlvmEmitter.type(taken)
-            let take = newLabel("take")
-            let copy = newLabel("copy")
-            let done = newLabel("taken")
-            line("\(value) = load \(llvmType), ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(llvmType))")
-            line("br i1 \(operands[2]), label %\(take), label %\(copy)")
-            continueAt(take)
-            line("store \(llvmType) zeroinitializer, ptr \(element), !tbaa \(LlvmEmitter.tbaaOf(llvmType))")
-            line("br label %\(done)")
-            continueAt(copy)
-            own(true, taken, value)
-            line("br label %\(done)")
-            continueAt(done)
-            return true
-        }
-
-        if name == "array_append_utf8" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            line("call void @sable_array_append_utf8(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), ptr \(operands[1]), i64 \(operands[2]), i64 \(operands[3]))")
-            return true
-        }
-
-        // The room an append has with no check (SilBuiltins): none for an
-        // array in the frame, whose appends are its own.
-        if name == "array_append_room" {
-            if frameArray(builtin.operands[0]) != none {
-                line("\(result()) = add i64 0, 0")
-                return true
-            }
-
-            let loaded = fresh()
-            line("\(loaded) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
-            let array = headed(loaded)
-            let count = countOf(array)
-            let capacityField = fresh()
-            let capacity = fresh()
-            let left = fresh()
-            let strongField = fresh()
-            let strong = fresh()
-            let one = fresh()
-            let flagsField = fresh()
-            let flags = fresh()
-            let bit = fresh()
-            let alone = fresh()
-            let sole = fresh()
-            line("\(capacityField) = getelementptr inbounds %SableArrayHeader, ptr \(array), i32 0, i32 2")
-            line("\(capacity) = load i64, ptr \(capacityField), !tbaa \(LlvmEmitter.tbaaHeader)\(LlvmText.facts(LoadFacts.length))")
-            line("\(left) = sub i64 \(capacity), \(count)")
-            line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
-            line("\(strong) = load atomic i32, ptr \(strongField) unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)")
-            line("\(one) = icmp eq i32 \(strong), 1")
-            line("\(flagsField) = getelementptr inbounds i8, ptr \(strongField), i64 4")
-            line("\(flags) = load atomic i32, ptr \(flagsField) unordered, align 4, !tbaa \(LlvmEmitter.tbaaCount)")
-            line("\(bit) = and i32 \(flags), 512")
-            line("\(alone) = icmp eq i32 \(bit), 0")
-            line("\(sole) = and i1 \(one), \(alone)")
-            line("\(result()) = select i1 \(sole), i64 \(left), i64 0")
-            return true
-        }
-
-        if name == "array_reserve" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            siteForCopy(arrayType.element)
-            line("call void @sable_array_reserve(ptr \(operands[0]), ptr \(arrayMetadataText(arrayType)), i64 \(operands[1]))")
-            return true
-        }
-
-        if name == "array_remove_last" {
-            let arrayType = (builtin.operands[0].type as! AddressType).pointee as! ArrayType
-            let element = lastSlot(operands[0], arrayType, share: shareAfterSlowPath(builtin.operands[0]))
-            let removed = arrayType.element
-            if LlvmEmitter.held(removed) {
-                let buffer = opaqueBufferText(removed)
-                names[builtin] = buffer
-                opaqueMove(removed, buffer, element)
-                return true
-            }
-
-            line("\(result()) = load \(LlvmEmitter.type(arrayType.element)), ptr \(element)")
-            return true
-        }
-
-        return false
     }
 
     /// The references a value held in memory holds, loaded from where it is,
     /// at the paths 'countedReferences' gives.
-    fn referencesAt(_ type: SilType, _ value: String, _ references: Int[>..][>..]) -> String[>..] {
-        let llvmType = LlvmEmitter.type(type)
-        var loaded: String[>..] = []
-        for path in references {
-            var steps: String[>..] = []
-            for index in path {
-                steps.append("i32 \(index)")
-            }
-
-            let at = fresh()
-            let reference = fresh()
-            line("\(at) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, \(steps.joined(separator: ", "))")
-            line("\(reference) = load ptr, ptr \(at)")
-            loaded.append(reference)
-        }
-
-        return loaded
+    fn referencesAt(_ type: SilType, _ value: LlvmValue, _ references: Int[>..][>..]) -> LlvmValue[>..] {
+        let llvmType = LlvmEmitter.llvmType(type)
+        return references.map { self.builder.load(.pointer, self.builder.partAddress(value, llvmType, $0)) }
     }
 
     /// What a value held in memory holds that its destroy reads, moved into
@@ -1414,14 +1014,15 @@ extension FunctionEmitter {
     /// rest left as it is, which the destroy never reads; any other value
     /// whole, and a struct with a deinit, which sees it whole. The buffer,
     /// destroyed, lets go of what the value held.
-    fn moveAside(_ type: SilType, _ value: String) -> String {
-        let buffer = opaqueBufferText(type)
+    fn moveAside(_ type: SilType, _ value: LlvmValue) -> LlvmValue {
+        let builder = self.builder
+        let buffer = opaqueBuffer(type)
         guard let structType = type as? StructType, !structType.isInline, structType.deinitFunction == none else {
             opaqueMove(type, buffer, value)
             return buffer
         }
 
-        let llvmType = LlvmEmitter.type(type)
+        let llvmType = LlvmEmitter.llvmType(type)
         let parts = LlvmEmitter.structParts(structType)
         let slots = LlvmEmitter.layoutOf(structType).slots
         for i in 0..<parts.count {
@@ -1429,16 +1030,12 @@ extension FunctionEmitter {
                 continue
             }
 
-            let from = fresh()
-            let to = fresh()
-            line("\(from) = getelementptr inbounds \(llvmType), ptr \(value), i32 0, i32 \(slots[i])")
-            line("\(to) = getelementptr inbounds \(llvmType), ptr \(buffer), i32 0, i32 \(slots[i])")
+            let from = builder.partAddress(value, llvmType, [slots[i]])
+            let to = builder.partAddress(buffer, llvmType, [slots[i]])
             if SilType.isInMemory(parts[i]) {
                 opaqueMove(parts[i], to, from)
             } else {
-                let part = fresh()
-                line("\(part) = load \(LlvmEmitter.type(parts[i])), ptr \(from)")
-                line("store \(LlvmEmitter.type(parts[i])) \(part), ptr \(to)")
+                builder.store(builder.load(LlvmEmitter.llvmType(parts[i]), from), to)
             }
         }
 
@@ -1471,195 +1068,150 @@ extension FunctionEmitter {
         return stored
     }
 
-    /// The C#'s cases from 'region_create' to 'array_clear': regions, and
-    /// slices made of arrays and arrays of slices.
-    fn builtinSlices(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) -> Bool {
-        let name = builtin.name
-        if name == "region_create" {
-            line("\(result()) = call ptr @sable_region_create()")
-            return true
-        }
+    // ---- Slices and regions ---------------------------------------------
 
-        if name == "region_reset" || name == "region_push" || name == "region_pop" {
-            line("call void @sable_\(name)(ptr \(operands[0]))")
-            return true
-        }
+    /// Regions, and slices made of arrays and arrays of slices.
+    fn builtinSlices(_ builtin: BuiltinInst) -> Bool {
+        let builder = self.builder
+        let given = { (index: Int) in self.value(builtin.operands[index]) }
+        match builtin.name {
+            case "region_create", "region_reset", "region_push", "region_pop" => callRuntime(builtin, "sable_\(builtin.name)", runtimeArguments(builtin))
 
-        // Room in the region for the value, and how to destroy it when the region goes.
-        if name == "region_alloc" {
-            let type = (builtin.type as! AddressType).pointee
-            let size = "ptrtoint (ptr getelementptr (\(LlvmEmitter.type(type)), ptr null, i32 1) to i64)"
-            line("\(result()) = call ptr @sable_region_alloc(ptr \(operands[0]), i64 \(size), ptr \(emitter.elementDestroyer(type)))")
-            return true
-        }
-
-        // The whole of an array, viewed: its buffer retained, or borrowed from
-        // the array, from 0 for its count.
-        if name == "slice_of" || name == "slice_of_borrowed" {
-            let count = count(operands[0])
-            if name == "slice_of" && !viewsFrame(builtin.operands[0]) {
-                retainBuffer(operands[0])
-            } else if name == "slice_of", let viewed = frameViewed(builtin.operands[0]), frameArrays.held.contains(viewed) {
-                holdFrameArray(viewed, operands[0])
+            // Room in the region for the value, and how to destroy it when the region goes.
+            case "region_alloc" => {
+                let type = (builtin.type as! AddressType).pointee
+                let destroyer = emitter.elementDestroyerName(type).map { builder.named($0) } ?? builder.null()
+                callRuntime(builtin, "sable_region_alloc", [given(0), builder.sizeOf(LlvmEmitter.llvmType(type)), destroyer])
             }
 
-            names[builtin] = makeSlice(builtin.type as! SliceType, operands[0], "0", count)
-            return true
-        }
+            // The whole of an array, viewed: its buffer retained, or borrowed from
+            // the array, from 0 for its count.
+            case "slice_of", "slice_of_borrowed" => {
+                let count = self.count(given(0))
+                if builtin.name == "slice_of" {
+                    retainViewed(builtin.operands[0], given(0))
+                }
 
-        // A slice as an array again: its buffer, retained, when it is the
-        // whole of it, else a copy of its run (the runtime decides).
-        if name == "array_of_slice" && builtin.operands[0].type is ArrayType {
-            retainBuffer(operands[0])
-            names[builtin] = operands[0]
-            return true
-        }
-
-        // The array moved into a view of the whole of it: its buffer
-        // neither retained nor released.
-        if name == "slice_of_take" {
-            names[builtin] = makeSlice(builtin.type as! SliceType, operands[0], "0", count(operands[0]))
-            return true
-        }
-
-        // The view moved back: its buffer as it is while it is the
-        // whole of it, which it is unless the call replaced it; else
-        // a copy of its run, and the view let go. A buffer of another
-        // type, which a reinterpreted view may hold, is the runtime's
-        // to tell: the whole of it only where its elements are as large.
-        if name == "array_of_slice_take" {
-            let slice = builtin.operands[0].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[0], slice, 0), slicePart(operands[0], slice, 1), slicePart(operands[0], slice, 2))
-            let fromStart = fresh()
-            let same = fresh()
-            let whole = fresh()
-            line("\(fromStart) = icmp eq i64 \(start), 0")
-            line("\(same) = icmp eq i64 \(count), \(self.count(buffer))")
-            line("\(whole) = and i1 \(fromStart), \(same)")
-            let kept = newLabel("whole")
-            let typed = newLabel("typed")
-            let copied = newLabel("part")
-            let done = newLabel("array")
-            let metadata = arrayMetadataText(ArrayType(slice.element))
-            let check = newLabel("type")
-            line("br i1 \(whole), label %\(typed), label %\(copied)")
-            continueAt(typed)
-            let empty = fresh()
-            line("\(empty) = icmp eq ptr \(buffer), null")
-            line("br i1 \(empty), label %\(kept), label %\(check)")
-            continueAt(check)
-            let kind = fresh()
-            let own = fresh()
-            line("\(kind) = load ptr, ptr \(buffer)")
-            line("\(own) = icmp eq ptr \(kind), \(metadata)")
-            line("br i1 \(own), label %\(kept), label %\(copied)")
-            continueAt(kept)
-            line("br label %\(done)")
-            continueAt(copied)
-            let copy = fresh()
-            line("\(copy) = call ptr @sable_array_of_slice(ptr \(buffer), i64 \(start), i64 \(count), ptr \(metadata))")
-            line("call void @sable.release(ptr \(buffer))")
-            line("br label %\(done)")
-            continueAt(done)
-            line("\(result()) = phi ptr [ \(buffer), %\(kept) ], [ \(copy), %\(copied) ]")
-            return true
-        }
-
-        if name == "array_of_slice" {
-            let slice = builtin.operands[0].type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[0], slice, 0), slicePart(operands[0], slice, 1), slicePart(operands[0], slice, 2))
-            line("\(result()) = call ptr @sable_array_of_slice(ptr \(buffer), i64 \(start), i64 \(count), ptr \(arrayMetadataText(ArrayType(slice.element))))")
-            return true
-        }
-
-        // Elements [from, to) of an array or a slice: a view of the same
-        // buffer, retained (or, borrowed, not), the range checked
-        // against the count. An empty range holds no buffer.
-        if name == "array_slice" || name == "array_slice_borrowed" {
-            let slice = builtin.type as! SliceType
-            var buffer: String
-            var start: String
-            var count: String
-            if builtin.operands[0].type is SliceType {
-                buffer = slicePart(operands[0], slice, 0)
-                start = slicePart(operands[0], slice, 1)
-                count = slicePart(operands[0], slice, 2)
-            } else {
-                buffer = operands[0]
-                start = "0"
-                count = self.count(operands[0])
+                define(builtin, makeSlice(builtin.type as! SliceType, given(0), builder.integer(.i64, 0), count))
             }
 
-            let (from, to) = (operands[1], operands[2])
-            let negative = fresh()
-            let past = fresh()
-            let reversed = fresh()
-            let either = fresh()
-            let outside = fresh()
-            line("\(negative) = icmp slt i64 \(from), 0")
-            line("\(past) = icmp sgt i64 \(to), \(count)")
-            line("\(reversed) = icmp sgt i64 \(from), \(to)")
-            line("\(either) = or i1 \(negative), \(past)")
-            line("\(outside) = or i1 \(either), \(reversed)")
-            trapIf(outside, "array slice out of range")
+            // The array moved into a view of the whole of it: its buffer
+            // neither retained nor released.
+            case "slice_of_take" => define(builtin, makeSlice(builtin.type as! SliceType, given(0), builder.integer(.i64, 0), count(given(0))))
 
-            let length = fresh()
-            let empty = fresh()
-            let held = fresh()
-            let first = fresh()
-            line("\(length) = sub i64 \(to), \(from)")
-            line("\(empty) = icmp eq i64 \(length), 0")
-            line("\(held) = select i1 \(empty), ptr null, ptr \(buffer)")
-            if name == "array_slice" && !viewsFrame(builtin.operands[0]) {
-                retainBuffer(held)
-            } else if name == "array_slice", let viewed = frameViewed(builtin.operands[0]), frameArrays.held.contains(viewed) {
-                holdFrameArray(viewed, held)
+            // A slice as an array again: its buffer, retained, when it is the
+            // whole of it, else a copy of its run (the runtime decides).
+            case "array_of_slice" => {
+                guard let slice = builtin.operands[0].type as? SliceType else {
+                    retainBuffer(given(0))
+                    define(builtin, given(0))
+                    return true
+                }
+
+                let (buffer, start, count) = partsOf(given(0))
+                callRuntime(builtin, "sable_array_of_slice", [buffer, start, count, arrayMetadataOf(ArrayType(slice.element))])
             }
 
-            line("\(first) = add i64 \(start), \(from)")
-            names[builtin] = makeSlice(slice, held, first, length)
-            return true
+            case "array_of_slice_take"                 => define(builtin, arrayOfTakenSlice(given(0), builtin.operands[0].type as! SliceType))
+            case "array_slice", "array_slice_borrowed" => define(builtin, arraySlice(builtin))
+
+            // A slice's bytes as another plain type's slice: the same
+            // buffer, retained, the run's bytes measured in the other
+            // stride — a whole number of it, from a multiple of it, or a trap.
+            case "slice_reinterpret" => {
+                let zero = builder.integer(.i64, 0)
+                let (buffer, start, count) = partsOf(given(0))
+                let firstByte = builder.binary(.Multiply, start, given(1))
+                let byteCount = builder.binary(.Multiply, count, given(1))
+                let startRestName = builder.name()
+                let countRestName = builder.name()
+                let misplacedName = builder.name()
+                let raggedName = builder.name()
+                let countRest = builder.binary(.RemainderUnsigned, byteCount, given(2), as: countRestName)
+                trapIf(builder.compare(.NotEqual, countRest, zero, as: raggedName), "a slice reinterpreted as a type its bytes are not a whole number of")
+                let startRest = builder.binary(.RemainderUnsigned, firstByte, given(2), as: startRestName)
+                trapIf(builder.compare(.NotEqual, startRest, zero, as: misplacedName), "a slice reinterpreted as a type it does not start at a multiple of the stride of")
+                let first = builder.binary(.DivideUnsigned, firstByte, given(2))
+                let length = builder.binary(.DivideUnsigned, byteCount, given(2))
+                retainBuffer(buffer)
+                define(builtin, makeSlice(builtin.type as! SliceType, buffer, first, length))
+            }
+
+            default => return false
         }
 
-        // A slice's bytes as another plain type's slice: the same
-        // buffer, retained, the run's bytes measured in the other
-        // stride — a whole number of it, from a multiple of it, or a trap.
-        if name == "slice_reinterpret" {
-            let from = builtin.operands[0].type as! SliceType
-            let to = builtin.type as! SliceType
-            let (buffer, start, count) = (slicePart(operands[0], from, 0), slicePart(operands[0], from, 1), slicePart(operands[0], from, 2))
-            let (fromStride, toStride) = (operands[1], operands[2])
-            let firstByte = fresh()
-            let byteCount = fresh()
-            let startRest = fresh()
-            let countRest = fresh()
-            let misplaced = fresh()
-            let ragged = fresh()
-            line("\(firstByte) = mul i64 \(start), \(fromStride)")
-            line("\(byteCount) = mul i64 \(count), \(fromStride)")
-            line("\(countRest) = urem i64 \(byteCount), \(toStride)")
-            line("\(ragged) = icmp ne i64 \(countRest), 0")
-            trapIf(ragged, "a slice reinterpreted as a type its bytes are not a whole number of")
-            line("\(startRest) = urem i64 \(firstByte), \(toStride)")
-            line("\(misplaced) = icmp ne i64 \(startRest), 0")
-            trapIf(misplaced, "a slice reinterpreted as a type it does not start at a multiple of the stride of")
-            let first = fresh()
-            let length = fresh()
-            line("\(first) = udiv i64 \(firstByte), \(toStride)")
-            line("\(length) = udiv i64 \(byteCount), \(toStride)")
+        return true
+    }
+
+    /// The buffer that a view of an array, or of a slice, holds, retained: an
+    /// array's in the frame where it counts what holds it.
+    fn retainViewed(_ viewed: SilValue, _ buffer: LlvmValue) {
+        if !viewsFrame(viewed) {
             retainBuffer(buffer)
-            names[builtin] = makeSlice(to, buffer, first, length)
-            return true
+        } else if let literal = frameViewed(viewed), frameArrays.held.contains(literal) {
+            holdFrameArray(literal, buffer)
+        }
+    }
+
+    /// The view moved back: its buffer as it is while it is the
+    /// whole of it, which it is unless the call replaced it; else
+    /// a copy of its run, and the view let go. A buffer of another
+    /// type, which a reinterpreted view may hold, is the runtime's
+    /// to tell: the whole of it only where its elements are as large.
+    fn arrayOfTakenSlice(_ slice: LlvmValue, _ type: SliceType) -> LlvmValue {
+        let builder = self.builder
+        let (buffer, start, count) = partsOf(slice)
+        let fromStart = builder.compare(.Equal, start, builder.integer(.i64, 0))
+        let sameName = builder.name()
+        let wholeName = builder.name()
+        let same = builder.compare(.Equal, count, self.count(buffer), as: sameName)
+        let whole = builder.binary(.And, fromStart, same, as: wholeName)
+        let kept = builder.block("whole")
+        let typed = builder.block("typed")
+        let copied = builder.block("part")
+        let done = builder.block("array")
+        let metadata = arrayMetadataOf(ArrayType(type.element))
+        let check = builder.block("type")
+        builder.branch(if: whole, typed, copied)
+        builder.start(typed)
+        builder.branch(if: builder.compare(.Equal, buffer, builder.null()), kept, check)
+        builder.start(check)
+        let kind = builder.load(.pointer, buffer)
+        builder.branch(if: builder.compare(.Equal, kind, metadata), kept, copied)
+        builder.start(kept)
+        builder.branch(done)
+        builder.start(copied)
+        let copy = callRuntime("sable_array_of_slice", .pointer, [buffer, start, count, metadata])
+        builder.call("sable.release", .void, [buffer])
+        builder.branch(done)
+        builder.start(done)
+        return builder.phi(.pointer, [(value: buffer, from: kept), (value: copy, from: copied)])
+    }
+
+    /// Elements [from, to) of an array or a slice: a view of the same
+    /// buffer, retained (or, borrowed, not), the range checked
+    /// against the count. An empty range holds no buffer.
+    fn arraySlice(_ builtin: BuiltinInst) -> LlvmValue {
+        let builder = self.builder
+        let zero = builder.integer(.i64, 0)
+        let viewed = value(builtin.operands[0])
+        let from = value(builtin.operands[1])
+        let to = value(builtin.operands[2])
+        let (buffer, start, count) = builtin.operands[0].type is SliceType ? partsOf(viewed) : (viewed, zero, self.count(viewed))
+        let negative = builder.compare(.SignedLess, from, zero)
+        let past = builder.compare(.SignedGreater, to, count)
+        let reversed = builder.compare(.SignedGreater, from, to)
+        let either = builder.binary(.Or, negative, past)
+        trapIf(builder.binary(.Or, either, reversed), "array slice out of range")
+
+        let length = builder.binary(.Subtract, to, from)
+        let empty = builder.compare(.Equal, length, zero)
+        let held = builder.select(empty, builder.null(), buffer)
+        let firstName = builder.name()
+        if builtin.name == "array_slice" {
+            retainViewed(builtin.operands[0], held)
         }
 
-        if name == "array_clear" {
-            let old = fresh()
-            line("\(old) = load ptr, ptr \(operands[0])")
-            line("store ptr null, ptr \(operands[0])")
-            line("call void @sable.release(ptr \(old))")
-            return true
-        }
-
-        return false
+        return makeSlice(builtin.type as! SliceType, held, builder.binary(.Add, start, from, as: firstName), length)
     }
 }

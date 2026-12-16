@@ -169,6 +169,29 @@ seconds a benchmark, some 70 a shard) and the times of what the change
 reaches (two to three seconds each): 12–20 minutes, so the run ends about
 when it did.
 
+## Locks
+
+`tools/bench/locks.py` is for how long a thread looks at a held `Mutex`
+before it sleeps (`runtime/locks.c`), which `sable bench` can't settle: the
+best numbers are the processor's, and `pipe` jumps between two times by
+itself (#1023). Its reader and writer either hand over at every write, some
+20,000 reads a turn, or the reader finds several writes at once, some 10,000
+or fewer; a turn of the second takes about twice as long. On the two threads
+of one core they mostly hand over, on two cores seldom, and where they run is
+the scheduler's doing, so that one program measured twice may differ by as
+much. The script gives `pipe` the two threads of one core, then one of each
+of two cores, runs a fixed number of turns of each side in turns, and prints
+each round's ratio to the first side with its quartiles, and how often a lock
+was found held and slept for. `again` is the checkout's side once more: a
+difference no greater than between those two is none. Other work on the same
+processors undoes it: `pipe`'s quartiles were 0.98–1.03 on a quiet pair and
+0.57–1.29 on a busy one.
+
+```bash
+SABLE=$PINNED tools/bench/locks.py --base "$SABLE_0_16_0" --side 14-128-16
+gh workflow run benchmarks.yml --ref <branch> -f only=locks     # on CI's processors
+```
+
 ## Adding one
 
 Make `library/<name>/<name>.sb`, a module with a `@bench` function that takes a

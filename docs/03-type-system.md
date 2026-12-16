@@ -275,6 +275,28 @@ Three optimisations, all required for the standard library to be efficient:
    Tier 2 allocation and participates in ARC. `@indirect` on a case forces it;
    the compiler applies it where needed to break infinite size.
 
+   A case is recursive where its payload holds the union by value, directly
+   (`Not(Expr)`) or through any number of structs, tuples, optionals, inline
+   arrays and other unions: `Negate(Typed)`, where `struct Typed` has a field
+   of the union's type, is boxed, and `Typed` is laid out around it. A generic
+   type is asked as it is given: `More` of an `Either<Chain>` whose `Chain`
+   holds an `Either<Chain>` is boxed, of an `Either<Int>` it is not. Code
+   compiled once for every type holds an `Either<T>` without the box, so a
+   `Chain` whose requirement takes or gives an `Either<Self>` cannot be an
+   existential of that protocol (S7005).
+
+   The declarations alone decide it (`UnionBoxes.sb`), never which type the
+   compiler meets first, so every unit that sees the types agrees. Where
+   unions hold one another, one box on each way round is enough: they are
+   taken in the order of their qualified names, and a case is boxed where it
+   still leads back to its own union through none of the cases boxed so far.
+   Of `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` has the box
+   and `B.A` holds an `A` inline.
+
+   A cycle that no declared union is in has no case to box, and stays an
+   error (S3052): a struct in itself, also through a tuple, an optional, an
+   inline array or a structural union (`Int | Node`).
+
 For a variable-mode union (`union X..`):
 
 ```

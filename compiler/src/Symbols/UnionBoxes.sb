@@ -1,0 +1,226 @@
+module Compiler.Symbols
+
+// Which cases of a declared union are in a box (docs/03 §3.3).
+
+import Sable.Collections
+
+/// The cases of a union whose payload is held in a box, a counted object,
+/// as one that holds the union by value would make it infinitely large:
+/// 'Node(left: Tree, right: Tree)', and 'Negate(Typed)' of a struct 'Typed'
+/// with a field of the union's type, through any number of structs, tuples,
+/// optionals, inline arrays and other unions (#1084). '@indirect' asks for a
+/// box anyway.
+///
+/// It is asked of the declarations, not of what has been laid out so far, so
+/// that every unit says the same whichever type it meets first. Where
+/// several unions hold each other, 'A' a 'B' and 'B' an 'A', one box on the
+/// way round is enough: the first by name has it.
+public struct UnionBoxes {
+    /// The names of the boxed cases of a union, generic or an instance.
+    public static fn of(_ asked: NamedTypeSymbol) -> Set<String> {
+        // Its payloads name a definition as it is made of its own parameters.
+        let type = asked.isGenericDefinition ? asked.construct(asked.typeParameters.map({ $0 as TypeSymbol })) : asked
+        let boxed = UnionBoxes.marked(type)
+        if !type.originalDefinition.members.contains(where: { member in
+            guard let unionCase = member as? UnionCaseSymbol else {
+                return false
+            }
+
+            return UnionBoxes.holds(unionCase, of: type, type, [])
+        }) {
+            return boxed
+        }
+
+        // The unions it holds that hold it, itself among them, by name.
+        var ring = UnionBoxes.unionsHeld(by: type).filter { $0.equals(type) || UnionBoxes.unionsHeld(by: $0).contains(where: { $0.equals(type) }) }
+        ring.sort(by: { UnionBoxes.before($0, $1) })
+        var decided: (type: NamedTypeSymbol, boxed: Set<String>)[>..] = []
+        for member in ring {
+            var cases = UnionBoxes.marked(member)
+            for symbol in member.originalDefinition.members {
+                if let unionCase = symbol as? UnionCaseSymbol, !cases.contains(unionCase.name), UnionBoxes.holds(unionCase, of: member, member, decided) {
+                    cases.insert(unionCase.name)
+                }
+            }
+
+            if member.equals(type) {
+                return cases
+            }
+
+            decided.append((type: member, boxed: cases))
+        }
+
+        return boxed
+    }
+
+    static fn before(_ a: NamedTypeSymbol, _ b: NamedTypeSymbol) -> Bool {
+        let first = UnionBoxes.path(a)
+        let second = UnionBoxes.path(b)
+        return first == second ? a.toPlainString() < b.toPlainString() : first < second
+    }
+
+    /// A type's name with the module and the types it is in.
+    static fn path(_ type: NamedTypeSymbol) -> String {
+        var name = type.originalDefinition.name
+        var at = type.originalDefinition.containingSymbol
+        while let outer = at {
+            name = "\(outer.name).\(name)"
+            at = outer.containingSymbol
+        }
+
+        return name
+    }
+
+    /// The cases marked '@indirect'.
+    static fn marked(_ type: NamedTypeSymbol) -> Set<String> {
+        var names = Set<String>()
+        for member in type.originalDefinition.members {
+            if let unionCase = member as? UnionCaseSymbol, unionCase.hasAttribute("indirect") {
+                names.insert(unionCase.name)
+            }
+        }
+
+        return names
+    }
+
+    /// Whether a case's payload holds a 'target' by value, with the cases
+    /// 'decided' to be in a box holding nothing.
+    static fn holds(_ unionCase: UnionCaseSymbol, of type: NamedTypeSymbol, _ target: NamedTypeSymbol, _ decided: (type: NamedTypeSymbol, boxed: Set<String>)[>..]) -> Bool {
+        var walk = HeldByValue(decided)
+        let substitution = TypeSubstitution.forType(type)
+        for field in unionCase.payload {
+            if walk.reaches(substitution.apply(field.type), target) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The unions a union's value may hold by value, at any depth.
+    static fn unionsHeld(by type: NamedTypeSymbol) -> NamedTypeSymbol[>..] {
+        var walk = HeldByValue([])
+        walk.enterMembers(of: type, none)
+        return walk.met.filter { $0.typeKind == .Union }
+    }
+}
+
+/// A walk of what a value holds in itself, rather than through a reference:
+/// a struct's fields, a tuple's elements, an optional's, an inline array's
+/// and a union's payloads but those in a box.
+struct HeldByValue {
+    /// Every named type met, each once.
+    var met: NamedTypeSymbol[>..] = []
+    var names: Dictionary<String, Int[>..]> = [:]
+    var aliases: RecursiveUnionTypeSymbol[>..] = []
+    let decided: (type: NamedTypeSymbol, boxed: Set<String>)[>..]
+
+    init(_ decided: (type: NamedTypeSymbol, boxed: Set<String>)[>..]) {
+        self.decided = decided
+    }
+
+    /// Whether a value of a type is, or holds, a 'target'; walks all it
+    /// holds where there is none to find.
+    mutating fn reaches(_ type: TypeSymbol, _ target: NamedTypeSymbol?) -> Bool {
+        if let opaque = type as? OpaqueTypeSymbol, opaque.origin != none {
+            let hidden = TypeSubstitution.reveal(opaque)
+            return !(hidden is OpaqueTypeSymbol) && reaches(hidden, target)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return reaches(optional.underlyingType, target)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return any(of: tuple.elementTypes, target)
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.holdsInline && reaches(array.elementType, target)
+        }
+
+        // 'alias Pair = Int | (Pair, Pair)' leads back to itself.
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            if aliases.contains(where: { $0 === recursive }) {
+                return false
+            }
+
+            aliases.append(recursive)
+        }
+
+        if let structural = StructuralUnionTypeSymbol.of(type) {
+            return any(of: structural.cases, target)
+        }
+
+        guard let named = type as? NamedTypeSymbol, named.typeKind == .Struct || named.typeKind == .Union else {
+            return false
+        }
+
+        if let wanted = target, named.equals(wanted) {
+            return true
+        }
+
+        return enter(named) && enterMembers(of: named, target)
+    }
+
+    mutating fn any(of types: TypeSymbol[:], _ target: NamedTypeSymbol?) -> Bool {
+        for type in types {
+            if reaches(type, target) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Notes a type; false where the walk has been to it. One nested in ever
+    /// larger constructions of itself has no end (S7003) and is left there.
+    mutating fn enter(_ type: NamedTypeSymbol) -> Bool {
+        let name = type.toPlainString()
+        for at in names[name] ?? [] {
+            if met[at].equals(type) {
+                return false
+            }
+        }
+
+        var constructions = 0
+        for other in met {
+            if other.originalDefinition === type.originalDefinition {
+                constructions += 1
+            }
+        }
+
+        if constructions >= 32 {
+            return false
+        }
+
+        names[name, default: []].append(met.count)
+        met.append(type)
+        return true
+    }
+
+    @discardable
+    mutating fn enterMembers(of type: NamedTypeSymbol, _ target: NamedTypeSymbol?) -> Bool {
+        let substitution = TypeSubstitution.forType(type)
+        var boxed = Set<String>()
+        if type.typeKind == .Union {
+            boxed = decided.first(where: { $0.type.equals(type) })?.boxed ?? UnionBoxes.marked(type)
+        }
+
+        for member in type.originalDefinition.members {
+            if let field = member as? FieldSymbol {
+                if !field.isStatic && !field.isComputed && field.referenceKind == .Strong && reaches(substitution.apply(field.type), target) {
+                    return true
+                }
+            } else if let unionCase = member as? UnionCaseSymbol, !boxed.contains(unionCase.name) {
+                for payload in unionCase.payload {
+                    if reaches(substitution.apply(payload.type), target) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+}

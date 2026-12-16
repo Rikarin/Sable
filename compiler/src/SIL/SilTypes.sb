@@ -309,6 +309,84 @@ public abstract class SilType: Hashable, Formattable {
         return false
     }
 
+    /// Whether a union in two types, one as unspecialised code holds it, has
+    /// a case in a box in one only: 'More' of an 'Either<Chain>' whose
+    /// 'Chain' holds an 'Either<Chain>', which of an 'Either<T>' no code
+    /// compiled once knows (#1084).
+    public static fn boxesDiffer(_ a: SilType, _ b: SilType) -> Bool {
+        if a == b || !(SilType.mentionsOpaque(a) || SilType.mentionsOpaque(b)) {
+            return false
+        }
+
+        var seen: (SilType, SilType)[>..] = []
+        return SilType.boxesDiffer((a as? AddressType)?.pointee ?? a, (b as? AddressType)?.pointee ?? b, &seen)
+    }
+
+    static fn boxesDiffer(_ a: SilType, _ b: SilType, _ seen: inout (SilType, SilType)[>..]) -> Bool {
+        if a == b || a is OpaqueType || b is OpaqueType {
+            return false
+        }
+
+        if let x = a as? AddressType, let y = b as? AddressType {
+            return SilType.boxesDiffer(x.pointee, y.pointee, &seen)
+        }
+
+        if let x = a as? ArrayType, let y = b as? ArrayType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? SliceType, let y = b as? SliceType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? FixedArrayType, let y = b as? FixedArrayType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? TupleType, let y = b as? TupleType, x.elements.count == y.elements.count {
+            for i in 0..<x.elements.count {
+                if SilType.boxesDiffer(x.elements[i], y.elements[i], &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if seen.contains(where: { $0.0 === a && $0.1 === b }) {
+            return false
+        }
+
+        seen.append((a, b))
+        if let x = a as? EnumType, let y = b as? EnumType, x.cases.count == y.cases.count {
+            for i in 0..<x.cases.count {
+                if let p = x.cases[i].payload, let q = y.cases[i].payload {
+                    if SilType.isBox(p) != SilType.isBox(q) || SilType.boxesDiffer(p, q, &seen) {
+                        return true
+                    }
+                }
+            }
+        } else if let x = a as? StructType, let y = b as? StructType, x.fields.count == y.fields.count {
+            return SilType.fieldsBoxesDiffer(x.fields, y.fields, &seen)
+        } else if let x = a as? ClassType, let y = b as? ClassType, x.fields.count == y.fields.count {
+            return SilType.fieldsBoxesDiffer(x.fields, y.fields, &seen)
+        }
+
+        return false
+    }
+
+    static fn isBox(_ type: SilType) -> Bool => (type as? ClassType)?.boxed != none
+
+    static fn fieldsBoxesDiffer(_ x: (name: String, type: SilType)[>..], _ y: (name: String, type: SilType)[>..], _ seen: inout (SilType, SilType)[>..]) -> Bool {
+        for i in 0..<x.count {
+            if SilType.boxesDiffer(x[i].type, y[i].type, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     static fn sameFields(_ x: (name: String, type: SilType)[>..], _ y: (name: String, type: SilType)[>..], _ opaqueOnly: Bool) -> Bool {
         for i in 0..<x.count {
             if x[i].name != y[i].name || !SilType.sameErasingOpaque(x[i].type, y[i].type, opaqueOnly: opaqueOnly) {

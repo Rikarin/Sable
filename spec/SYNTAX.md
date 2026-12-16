@@ -940,6 +940,26 @@ conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
 keep a field.
 
+A case that holds its union by value is recursive, and boxed, however it gets
+there: through structs, tuples, optionals, inline arrays and other unions.
+
+```sable
+union Node {
+    Leaf(Int)
+    Negate(Typed)       // boxed: a Typed holds a Node
+}
+
+struct Typed {
+    let node: Node
+    let name: String
+}
+```
+
+Nothing is written for it; `@indirect` on a case asks for a box where none is
+needed. Where unions hold one another, the first by qualified name has the box
+(docs/03 §3.3). A struct that holds itself with no union on the way is an error
+(S3052).
+
 A closure a payload carries may be `@Sendable`, as a parameter's may (§19):
 the closure given is checked where the union is made, as one passed to such
 a parameter is, so the union may be Sendable, and a `let` the case's pattern

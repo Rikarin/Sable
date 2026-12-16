@@ -196,8 +196,17 @@ extension SilGen {
         let loweredCount = lowered.count
         let typesCount = silModule.types.count
         loweringTypes.append(type)
-        let result = lowerUncached(type)
+        var result = lowerUncached(type)
         loweringTypes.removeLast()
+        if loweringTypes.isEmpty && !inlineArraysBegun.isEmpty {
+            let arrays = inlineArraysBegun
+            inlineArraysBegun = []
+            for begun in arrays {
+                if result != none && isTooLarge(begun.array, begun.element) {
+                    result = none
+                }
+            }
+        }
 
         if result == none {
             // Take back every type begun inside this one.
@@ -657,17 +666,15 @@ extension SilGen {
             }
 
             // One too large to hold on a stack is refused (S7004).
-            let bounded = array.arrayKind == .Inline
-            let bytes = TypeLayout.inlineBytes(inlineElement, Int(inlineCount), bounded)
-            if bytes > TypeLayout.maximumInlineBytes {
-                if tooLargeArray == none {
-                    tooLargeArray = (array: array, bytes: bytes)
-                }
-
+            // Of a type whose members are being lowered, 'Node[2]' in a
+            // case of Node, once that has its size.
+            if holdsBegun(inlineElement) {
+                inlineArraysBegun.append((array: array, element: inlineElement))
+            } else if isTooLarge(array, inlineElement) {
                 return none
             }
 
-            return FixedArrayType(inlineElement, Int(inlineCount), bounded)
+            return FixedArrayType(inlineElement, Int(inlineCount), array.arrayKind == .Inline)
         }
 
         // The growable kinds and 'T[]' share a counted buffer. A slice is a
@@ -684,6 +691,33 @@ extension SilGen {
         }
 
         return ArrayType(elementType)
+    }
+
+    /// Whether an inline array is larger than one may be, and notes the
+    /// first that is.
+    fn isTooLarge(_ array: ArrayTypeSymbol, _ element: SilType) -> Bool {
+        let bytes = TypeLayout.inlineBytes(element, Int(array.capacity!), array.arrayKind == .Inline)
+        if bytes <= TypeLayout.maximumInlineBytes {
+            return false
+        }
+
+        if tooLargeArray == none {
+            tooLargeArray = (array: array, bytes: bytes)
+        }
+
+        return true
+    }
+
+    /// Whether a type holds by value one that is being lowered, whose size
+    /// is not known yet.
+    fn holdsBegun(_ type: SilType) -> Bool {
+        for outer in loweringTypes {
+            if let begun = types.lookup(outer).silType as? NominalType, SilGen.holds(type, begun) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// A function as a value (SilGen.cs:2633-2667).
@@ -747,7 +781,7 @@ extension SilGen {
             }
 
             let made = StructType(typeName(named))
-            made.isNoncopyable = named.originalDefinition.isNoncopyable
+            made.isNoncopyable = isNoncopyable(named)
             made.isPacked = named.originalDefinition.isPacked
             made.alignment = Int(named.originalDefinition.alignment)
             let structType = begin(named, made)
@@ -880,9 +914,15 @@ extension SilGen {
         return classType
     }
 
+    /// Whether a struct or a union is move-only, said of its declaration: a
+    /// type that holds it and is held by it, in a box, asks before it has its
+    /// members (#1084). In unspecialised code its members say so.
+    fn isNoncopyable(_ named: NamedTypeSymbol) -> Bool =>
+        named.originalDefinition.isNoncopyable || opaque.isEmpty && Copyability.isNoncopyable(named)
+
     fn lowerDeclaredUnion(_ named: NamedTypeSymbol) -> SilType? {
         let made = EnumType(typeName(named))
-        made.isNoncopyable = named.originalDefinition.isNoncopyable
+        made.isNoncopyable = isNoncopyable(named)
         made.isUnion = true
         let enumType = begin(named, made)
         let members = TypeSubstitution.forType(named)
@@ -929,14 +969,16 @@ extension SilGen {
 
         // A case that holds the union by value — 'Node(left: Tree<T>, …)' —
         // would make it infinitely large: its payload goes in a box, a
-        // counted allocation shared on copy (docs/03 §"Indirect cases");
-        // '@indirect' asks for one anyway.
+        // counted allocation shared on copy (docs/03 §"Indirect cases").
+        // The declarations say which (UnionBoxes): what the payload holds
+        // may be being lowered itself, and have no members yet.
+        let boxes = UnionBoxes.of(named)
         for i in 0..<enumType.cases.count {
             guard let payload = enumType.cases[i].payload else {
                 continue
             }
 
-            if SilGen.holds(payload, enumType) || SilGen.isMarkedIndirect(named.originalDefinition, enumType.cases[i].name) {
+            if boxes.contains(enumType.cases[i].name) || SilGen.holds(payload, enumType) {
                 enumType.cases[i] = (name: enumType.cases[i].name, payload: boxType(payload))
                 var boxed = indirect[enumType.name] ?? Set()
                 boxed.insert(i)
@@ -1324,16 +1366,6 @@ extension SilGen {
     /// True when a case's payload is in a box: the box's one field holds it.
     public fn isIndirect(_ type: EnumType, _ index: Int) -> Bool => indirect[type.name]?.contains(index) ?? false
 
-    static fn isMarkedIndirect(_ unionType: NamedTypeSymbol, _ caseName: String) -> Bool {
-        for member in unionType.members {
-            if let unionCase = member as? UnionCaseSymbol, unionCase.name == caseName {
-                return unionCase.hasAttribute("indirect")
-            }
-        }
-
-        return false
-    }
-
     /// True when a value of one type holds a value of another by value —
     /// through no reference.
     static fn holds(_ part: SilType, _ type: NominalType) -> Bool {
@@ -1358,6 +1390,10 @@ extension SilGen {
             }
 
             return false
+        }
+
+        if let array = at as? FixedArrayType {
+            return SilGen.reaches(array.element, type, &seen)
         }
 
         if let tuple = at as? TupleType {

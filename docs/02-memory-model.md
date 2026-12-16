@@ -353,6 +353,12 @@ compiler and displayed by `sable doc`, but not written by hand.
    `static`, or `heap`.
 4. Storing a reference into a region requires every anchor to outlive that
    region.
+   A call may keep what it is given in whatever else it is lent `inout` (the
+   list of `put(&items, n)`, a method's `self`), wherever the types allow it,
+   as what it does is not known where it is called. So a variable lent takes
+   the anchors of the call's other arguments, and memory that is not a
+   variable's (a list the caller lent, an object's field) is held to this
+   rule at the call (#1074).
 5. A function is **specialised per root shape** when that matters for codegen
    (Goose does this; it is monomorphisation on lifetimes rather than on types).
 

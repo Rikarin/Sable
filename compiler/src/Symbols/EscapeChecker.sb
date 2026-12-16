@@ -48,6 +48,59 @@ public struct EscapeChecker {
         return parameter.isCallersStorage
     }
 
+    /// Why what is named like a place has none, as a part of a sentence: a
+    /// property with a getter, a subscript's value, a range of an array,
+    /// what an optional holds, or a part of one of them. None for a place, and for a value nobody
+    /// would take for one, 'f()'.
+    static fn withoutPlace(_ expression: BoundExpression) -> String? {
+        if let access = expression as? BoundFieldAccess {
+            if access.field.isComputed || access.field.isAbstract {
+                return "'\(access.field.name)' is read by its getter"
+            }
+
+            if access.field.isLazy {
+                return "'\(access.field.name)' is lazy, made as it is read"
+            }
+
+            if access.field.referenceKind != .Strong {
+                return "'\(access.field.name)' does not keep its object, and is read as a copy that does"
+            }
+
+            guard let receiver = access.receiver, !access.field.isStatic, !receiver.type.isReferenceType else {
+                return none
+            }
+
+            return EscapeChecker.withoutPlace(receiver)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return EscapeChecker.withoutPlace(element.receiver)
+        }
+
+        if let index = expression as? BoundIndexAccess {
+            if let indexer = index.subscriptFunction, !indexer.refersToValue {
+                return "the subscript's value is read by its getter"
+            }
+
+            // 'xs[1...]' is a slice, not an element where it is.
+            if let array = index.receiver.type as? ArrayTypeSymbol, !index.type.equals(array.elementType) {
+                return "a range of an array is read out as a slice"
+            }
+
+            return index.receiver.type.isReferenceType ? none : EscapeChecker.withoutPlace(index.receiver)
+        }
+
+        if let conversion = expression as? BoundConversion {
+            if conversion.isForceUnwrap {
+                return "what an optional holds is gone when the optional changes, so it is read as a copy"
+            }
+
+            return conversion.conversionKind == .Identity ? EscapeChecker.withoutPlace(conversion.operand) : none
+        }
+
+        return none
+    }
+
     /// A closure, through the conversions that adapt it to the parameter it
     /// is passed to.
     static fn unwrapped(_ expression: BoundExpression) -> BoundExpression {
@@ -77,6 +130,10 @@ final class EscapeWalker {
 
     /// 'let k = g', for a 'g' that does not escape: 'k' does not either.
     var nonEscapingLocals: LocalSymbol[>..] = []
+
+    /// Arguments marked '&' that a call may write: places it is lent, not
+    /// references that are kept.
+    var lent: BoundExpression[>..] = []
 
     var reported: Symbol[>..] = []
 
@@ -139,6 +196,8 @@ final class EscapeWalker {
                     }
                 }
             }
+        } else if let reference = node as? BoundUnaryOperator, reference.operatorKind == .AddressOf {
+            referred(reference)
         } else if let firstRead = node as? BoundFieldAccess, firstRead.field.isLazy, changesSelf(firstRead) {
             // A lazy property's first read stores it.
             selfChanged(firstRead)
@@ -294,11 +353,35 @@ final class EscapeWalker {
         }
     }
 
+    /// '&c.total' of a computed property is to what one call of its getter
+    /// gave: a write through it would be lost, with no word said (#1106).
+    fn referred(_ reference: BoundUnaryOperator) {
+        if let index = lent.firstIndex(where: { $0 === reference }) {
+            lent.remove(at: index)
+            return
+        }
+
+        // What a 'modify' accessor gives may be what another's does.
+        if let accessor = frames[0].owner as? FunctionSymbol, accessor.functionKind == .Accessor, accessor.name == SyntaxFacts.modifyAccessorName {
+            return
+        }
+
+        if let what = EscapeChecker.withoutPlace(reference.operand) {
+            diagnostics.error(
+                .ERR_ReferenceNeedsPlace,
+                reference.syntax.span,
+                "a reference needs something with an address, and \(what): the reference would be to a copy, and what is written through it lost. "
+                + "To fix it: copy the value ('var x = …'), and store it back if it is changed; or refer to what it is stored in"
+            )
+        }
+    }
+
     /// An argument a call may write: 'bump(&n)'.
     fn selfWritten(_ argument: BoundExpression) {
         var place = argument
         if let unary = argument as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
             place = unary.operand
+            lent.append(unary)
         }
 
         if changesSelf(place) {

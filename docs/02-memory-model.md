@@ -460,10 +460,33 @@ run one: the closure's own, one it is passed to, and, where a closure has
 been given to something that keeps it, any call at all (S3062). In the
 closure's own body such a reference is used only where it is made (S3067).
 
-A call is lent such a variable as it is when the call begins: a `T&`
-parameter reads a copy, which nothing the callee runs can change, unless what
-the call gives may refer to its arguments. Then the parameter is the variable,
-read until the call returns (§2.3, "Exclusivity").
+A reference to a field of an object, or to a global, is the field or the
+global itself too, and as any code may reach one, it sees what is written
+there meanwhile:
+
+```sable
+let q = &account.balance
+q = 5                          // account.balance is 5
+account.deposit(1)
+print(q)                       // 6
+```
+
+The object is kept for as long as the function that made the reference
+runs, whatever else lets go of it, so the reference may not be returned
+(S3061), nor, made in a loop, be used once the loop has come to where it was
+made again and keeps another object there. What has no place of its own has no
+reference to keep: `&account.total` of a computed property, of a subscript
+with a getter, a range of an array, a `lazy` or `weak` property, and
+`&value!`, are refused (S3060), since what was written through one would be
+lost. `account.total` may still be passed to a `T&` parameter, which only
+reads.
+
+A call is lent such a variable, field or global as it is when the call
+begins: a `T&` parameter reads a copy, which nothing the callee runs can change, unless what
+the call gives may refer to its arguments. Then the parameter is the place
+itself, read until the call returns (§2.3, "Exclusivity"), but where the result
+may be an element of an array in it, `first(account.entries)`: the array may go
+while the result is in use, so that is of a copy, which keeps it.
 
 The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the

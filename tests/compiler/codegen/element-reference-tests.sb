@@ -558,3 +558,398 @@ fn g(_ z: inout Z) -> Int& {
     return &z.v
 }
 fn main() { lost(); called(); changed(); escaped(); inside() }
+//=== a-reference-to-an-objects-field-or-a-global-is-to-the-place-itself
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+struct Point {
+    var x: Int = 1
+    var name: String = "a name that is kept on the heap"
+}
+
+class C {
+    var n: Int = 1
+    var p: Point = Point()
+    var pair: (Int, String) = (1, "one")
+    deinit {
+        print("gone \(n)")
+    }
+}
+
+final class Derived: C {
+    var more: Int = 7
+}
+
+class Box<T> {
+    var value: T
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+struct Counter {
+    static var count: Int = 1
+    static var last: Point = Point()
+}
+
+var global: Int = 1
+var place: Point = Point()
+
+fn bumpGlobal() {
+    global += 1
+}
+
+@inline(never)
+fn bump(_ c: C) {
+    c.n += 1
+}
+
+fn kept() -> Int {
+    // Nothing but the reference has the object.
+    let q = &C().n
+    q = 5
+    print("still \(q)")
+    return q + 1
+}
+
+fn set<T>(_ box: Box<T>, _ value: T) -> T {
+    let r = &box.value
+    r = value
+    return box.value
+}
+
+extension C {
+    fn change() -> Int {
+        let r = &n
+        r = 30
+        bump(self)
+        return r
+    }
+}
+
+fn show(_ x: Int&) -> Int => x + 1
+fn first(_ p: Point&) -> Int& => &p.x
+
+@main
+fn main() {
+    let c = C()
+    let q = &c.n
+    q = 5
+    print(c.n)
+    // What is written to the field meanwhile is seen.
+    bump(c)
+    c.n *= 2
+    print("\(q) \(show(q)) \(show(c.n))")
+    let g = &global
+    g = 5
+    print(global)
+    bumpGlobal()
+    print("\(g) \(show(global))")
+    let s = &Counter.count
+    s = 5
+    Counter.count += 1
+    print("\(Counter.count) \(s)")
+    let last = &Counter.last.name
+    last = "another name that is kept on the heap"
+    print(Counter.last.name)
+
+    // A field of a struct in an object, a tuple's element, and the whole.
+    let x = &c.p.x
+    x = 8
+    let name = &c.p.name
+    name = "a longer name that is kept on the heap"
+    let one = &c.pair.1
+    one = "two"
+    print("\(c.p) \(c.pair)")
+    let p = &c.p
+    p.x = 9
+    p = Point(x: p.x + 1, name: "new")
+    print("\(x) \(name) \(c.p.x)")
+    let whole = &place.name
+    whole = "changed"
+    print(place.name)
+
+    print(kept())
+    print("\(set(Box(1), 4)) \(set(Box("a"), "b"))")
+    print("\(c.change()) \(c.n)")
+    let d = Derived()
+    let m = &d.more
+    m = 70
+    let base = &d.n
+    base = 20
+    print("\(d.more) \(d.n)")
+
+    // One of two, and another object later.
+    var which = &c.n
+    if d.more == 70 {
+        which = &d.n
+    }
+
+    d.n = 21
+    print("\(which) \(c.n)")
+    for i in 0..<3 {
+        let made = C()
+        which = &made.n
+        made.n = i
+        print(which)
+    }
+
+    let part = first(c.p)
+    c.p.x = 44
+    print("\(part) \(first(c.p))")
+}
+//=== a-reference-to-an-objects-field-or-a-global-is-to-the-place-itself-optimised
+//@ source: a-reference-to-an-objects-field-or-a-global-is-to-the-place-itself
+//@ run: run -O2
+//=== a-reference-to-a-field-of-one-of-two-objects-keeps-the-one-it-is-to
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+class Node { var v: Int
+ init(_ v: Int) { self.v = v }
+ deinit { print("gone \(v)") } }
+class Holder { var node: Node? = none
+ var name: String = "n"
+ var all: Node[>..] = [] }
+@inline(never)
+fn put(_ r: Node?&, _ h: Holder) -> Int => r?.v ?? 0
+fn main() {
+    let a = Holder()
+    let b = Holder()
+    var r = &a.node
+    if a.name == "n" { r = &b.node }
+    b.node = Node(3)
+    print("\(a.node == none) \(b.node!.v)")
+    print(put(r, b))
+    b.node = none
+    print(r == none)
+    var s = &a.name
+    var i = 0
+    while i < 3 {
+        (i % 2 == 0 ? a : b).name = "round \(i) of the loop, on the heap"
+        print("\(a.name) \(b.name) \(s)")
+        s = i % 2 == 0 ? &b.name : &a.name
+        i += 1
+    }
+    let refs = [&a.name, &b.name]
+    a.name = "x"
+    print("\(a.name) \(refs)")
+}
+//=== a-reference-to-a-field-of-one-of-two-objects-keeps-the-one-it-is-to-optimised
+//@ source: a-reference-to-a-field-of-one-of-two-objects-keeps-the-one-it-is-to
+//@ run: run -O2
+//=== a-reference-to-a-field-in-a-deinit-an-actor-a-generic-class-and-a-closure
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+@noncopy struct File {
+    var fd: Int
+    deinit {
+        print("close \(fd)")
+    }
+}
+
+class C {
+    var n: Int = 1
+    var file: File = File(fd: 3)
+    var name: String = "a name that is kept on the heap"
+    init(_ n: Int) {
+        self.n = n
+        let r = &self.n
+        r += 1
+    }
+
+    deinit {
+        let r = &self.n
+        r = 50
+        let s = &name
+        s = "gone, and on the heap \(n)"
+        print(name)
+    }
+}
+
+actor Teller {
+    var total: Int = 0
+    fn add(_ n: Int) -> Int {
+        let t = &total
+        t += n
+        return total
+    }
+}
+
+struct Pair<T> {
+    var a: T
+    var b: T
+}
+
+class Generic<T> {
+    var pair: Pair<T>
+    static var made: Int => 3
+    init(_ a: T, _ b: T) {
+        pair = Pair(a: a, b: b)
+    }
+
+    fn swap() {
+        let a = &pair.a
+        let b = &pair.b
+        let old: T = a
+        a = b
+        b = old
+    }
+}
+
+fn fd(_ f: File&) -> Int => f.fd
+
+struct Wrap {
+    static var shared: Pair<Int> = Pair(a: 1, b: 2)
+}
+
+@main
+fn main() async {
+    let c = C(1)
+    print(c.n)
+    print(fd(c.file))
+    let f = &c.file
+    f.fd = 4
+    print(fd(c.file))
+    let g = Generic("the first of the two, on the heap", "the second of the two, on the heap")
+    g.swap()
+    print("\(g.pair.a) \(g.pair.b)")
+    let o = Generic(1, 2)
+    o.swap()
+    print("\(o.pair.a) \(o.pair.b)")
+    let t = Teller()
+    print(await t.add(4))
+    print(await t.add(5))
+    let s = &Wrap.shared.b
+    s = 9
+    print(Wrap.shared.b)
+    let bump = {
+        let r = &c.n
+        r += 1
+    }
+    bump()
+    bump()
+    print(c.n)
+    var narrowed: C? = C(7)
+    if let it = narrowed {
+        let r = &it.n
+        narrowed = none
+        r += 1
+        print(r)
+    }
+    print("end")
+}
+//=== a-reference-to-a-field-in-a-deinit-an-actor-a-generic-class-and-a-closure-optimised
+//@ source: a-reference-to-a-field-in-a-deinit-an-actor-a-generic-class-and-a-closure
+//@ run: run -O2
+//=== a-reference-to-what-a-getter-gives-is-an-error-and-a-reading-parameter-takes-it
+//@ run: check -q
+module Test
+class C { var n: Int = 1
+ weak var w: C? = none
+ lazy var z: Int = 4
+ var o: Int? = 3
+ var list: Int[>..] = [1]
+ var total: Int { get => n
+  set { n = newValue } } }
+var ready: Int { get => 4 }
+fn peek(_ x: Int&) -> Int => x
+fn bump(_ x: inout Int) { x += 1 }
+fn mk(_ c: C) -> Int& => &c.n
+fn glob() -> Int& => &g
+var g: Int = 3
+fn f<T>(_ x: T) -> Int => 1
+fn main() {
+    let c = C()
+    print("\(peek(c.total)) \(peek(ready)) \(glob())")
+    bump(&c.total)
+    let r = &c.total
+    r = 4
+    let r2 = &ready
+    var d = ["a": 1]
+    let r3 = &d["a"]
+    let r4 = &d["a", default: 0]
+    let r5 = &c.w
+    let r6 = &c.z
+    let r7 = &c.o!
+    let r8 = &c.list[0...]
+    print([&c.total])
+    print(f(&c.total))
+}
+//=== a-reference-to-a-field-used-after-the-loop-kept-another-object-is-an-error
+//@ run: check -q
+module Test
+class C { var n: Int = 1 }
+fn main() {
+    var all: C[>..] = [C(), C()]
+    var old: Int& = &all[0].n
+    var q: Int& = old
+    for c in all {
+        old = q
+        q = &c.n
+        print("\(q) \(old)")
+    }
+}
+//=== references-to-fields-collected-in-a-loop-are-an-error
+//@ run: check -q
+module Test
+class C { var n: Int = 1 }
+fn main() {
+    var all: C[>..] = [C(), C()]
+    var refs: Int&[>..] = []
+    for c in all {
+        let r = &c.n
+        refs.append(r)
+    }
+    all = []
+    print(refs[0])
+}
+//=== a-reference-to-a-field-is-not-returned
+//@ run: check -q
+module Test
+class C { var n: Int = 1 }
+fn mk(_ c: C) -> Int& => &c.n
+fn main() { print(mk(C())) }
+//=== what-a-call-gives-of-an-array-in-an-object-or-a-global-stays
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+class C { var items: String[>..] = ["first, and on the heap", "second"]
+ var one: String = "one" }
+var all: String[>..] = ["g first, and on the heap", "second"]
+struct P { var a: String = "a"
+ var n: Int = 1 }
+var gp: P = P()
+fn first(_ xs: String[>..]&) -> String& => &xs[0]
+fn part(_ p: P&) -> String& => &p.a
+fn main() {
+    let c = C()
+    let w = first(c.items)
+    c.items = []
+    print(w)
+    let v = first(all)
+    all = []
+    print(v)
+    let p = part(gp)
+    gp.a = "changed"
+    print(p)
+}
+//=== a-reference-into-an-array-an-earlier-turn-of-a-loop-referred-to-is-an-error
+//@ run: check -q
+module Test
+class C { var items: String[>..] = ["first, and on the heap", "second"] }
+fn first(_ xs: String[>..]&) -> String& => &xs[0]
+fn main() {
+    let c = C()
+    var local: String[>..] = ["l first, and on the heap"]
+    var q = &local
+    for i in 0..<2 {
+        let e = first(q)
+        c.items = ["again, on the heap \(i)"]
+        print(e)
+        q = &c.items
+    }
+}

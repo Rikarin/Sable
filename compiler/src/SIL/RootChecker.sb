@@ -1063,6 +1063,7 @@ public struct RootChecker {
 
         let resetAnchors = resets ? RootChecker.anchors(function, summaries, localResults, regionCaptures: false, heapStores: stores) : anchors
         RootChecker.checkLiveness(function, anchors, resetAnchors, source, diagnostics)
+        RootChecker.checkKeepers(function, anchors, contents, source, diagnostics)
         RootChecker.checkExclusive(function, anchors, summaries, source, diagnostics)
         return kept
     }
@@ -1341,8 +1342,9 @@ public struct RootChecker {
                 return add(element, [Anchor.Heap])
             }
 
-            // A variable closures share, in its box: rooted where what keeps the box is.
-            if RootChecker.isBuiltin(instruction, "box_address") {
+            // A field of an object, or a variable closures share, in its box:
+            // rooted where what keeps that is.
+            if SilBuiltins.isKeptField(instruction) {
                 return add(instruction, of(instruction.operands[0]))
             }
 
@@ -2378,6 +2380,10 @@ public struct RootChecker {
             return "a temporary value"
         }
 
+        if name == SilBuiltins.keeperName {
+            return "an object, which a reference to a field of it does not keep"
+        }
+
         if slot.elementType == .regionType {
             return "region '\(name)'"
         }
@@ -3295,6 +3301,221 @@ public struct RootChecker {
         }
     }
 
+    /// A reference to an object's field is not used once the slot that keeps
+    /// the object for it has been given another, as where '&c.n' is in a loop
+    /// and is reached again: the object may be gone (#1106).
+    static fn checkKeepers(_ function: SilFunction, _ anchors: Dictionary<SilValue, Set<Anchor>>, _ contents: Dictionary<AllocStackInst, Set<Anchor>>,
+        _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, let keeper = store.address as? AllocStackInst, keeper.variableName == SilBuiltins.keeperName,
+                    RootChecker.reachesItself(block) {
+                    RootChecker.checkKeeper(function, store, keeper, anchors, contents, source, diagnostics)
+                }
+            }
+        }
+    }
+
+    /// Whether a block can be reached from its own end.
+    static fn reachesItself(_ block: SilBlock) -> Bool {
+        var seen = Set<SilBlock>()
+        var pending: SilBlock[>..] = [block]
+        while !pending.isEmpty {
+            for next in pending.removeLast().successors {
+                if next === block {
+                    return true
+                }
+
+                if seen.insert(next) {
+                    pending.append(next)
+                }
+            }
+        }
+
+        return false
+    }
+
+    static fn checkKeeper(_ function: SilFunction, _ kept: StoreInst, _ keeper: AllocStackInst, _ anchors: Dictionary<SilValue, Set<Anchor>>,
+        _ contents: Dictionary<AllocStackInst, Set<Anchor>>, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let root = Anchor.Local(keeper)
+        let blocks = SilVerifier.reversePostorder(function)
+        fn mayHold(_ value: SilValue) -> Bool {
+            if let slot = value as? AllocStackInst {
+                return slot !== keeper && (contents[slot]?.contains(root) ?? false)
+            }
+
+            return anchors[value]?.contains(root) ?? false
+        }
+
+        // What may hold a reference to the object kept now ('held'), and to
+        // one kept before it ('stale'), at each block's end.
+        var exits: Dictionary<SilBlock, (held: Set<SilValue>, stale: Set<SilValue>)> = [:]
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        var reporting = false
+        var changed = true
+        while true {
+            for block in blocks {
+                var held = Set<SilValue>()
+                var stale = Set<SilValue>()
+                for predecessor in predecessors[block] ?? [] {
+                    if let incoming = exits[predecessor] {
+                        held.formUnion(incoming.held)
+                        stale.formUnion(incoming.stale)
+                    }
+                }
+
+                // What a value holds is what those it is made of do.
+                fn define(_ value: SilValue, _ from: SilValue[>..]) {
+                    let isHeld = from.contains(where: { held.contains($0) })
+                    let isStale = from.contains(where: { stale.contains($0) })
+                    if isHeld {
+                        held.insert(value)
+                    } else {
+                        held.remove(value)
+                    }
+
+                    if isStale {
+                        stale.insert(value)
+                    } else {
+                        stale.remove(value)
+                    }
+                }
+
+                fn pass(_ values: SilValue[>..], _ target: SilBlock) {
+                    for i in 0..<target.arguments.count where i < values.count && mayHold(target.arguments[i]) {
+                        define(target.arguments[i], [values[i]])
+                    }
+                }
+
+                for instruction in block.instructions {
+                    let operands = instruction.operands
+                    if reporting && operands.contains(where: { stale.contains($0) }) && RootChecker.looksThrough(instruction, stale) {
+                        let line = kept.location.map({ "line \($0.line)" }) ?? "another turn of the loop"
+                        diagnostics.error(
+                            .ERR_ReferenceOutlivesRoot,
+                            RootChecker.spanOf(instruction, source),
+                            "this reference may be to a field of an object that is gone: the object a reference made at \(line) is to is kept until the loop comes there again. "
+                            + "To fix it: keep the object itself, and refer to its field where it is used"
+                        )
+                        return
+                    }
+
+                    if instruction === kept {
+                        stale.formUnion(held)
+                        held = Set()
+                        continue
+                    }
+
+                    if SilBuiltins.isKeptField(instruction), operands[0] === keeper {
+                        stale.remove(instruction)
+                        held.insert(instruction)
+                        continue
+                    }
+
+                    if let store = instruction as? StoreInst {
+                        if let slot = store.address as? AllocStackInst {
+                            if mayHold(slot) {
+                                define(slot, [store.value])
+                            }
+
+                            continue
+                        }
+                    }
+
+                    if let branch = instruction as? BranchInst {
+                        pass(branch.operands.toArray(), branch.target)
+                        continue
+                    }
+
+                    if let branch = instruction as? CondBranchInst {
+                        pass(branch.trueArguments.toArray(), branch.whenTrue)
+                        pass(branch.falseArguments.toArray(), branch.whenFalse)
+                        continue
+                    }
+
+                    if let switched = instruction as? SwitchEnumInst {
+                        for c in switched.cases {
+                            pass([switched.value], c.target)
+                        }
+
+                        continue
+                    }
+
+                    var from: SilValue[>..] = []
+                    for operand in operands {
+                        from.append(operand)
+                    }
+
+                    if let call = instruction as? TryApplyInst {
+                        for argument in call.normal.arguments where mayHold(argument) {
+                            define(argument, from)
+                        }
+                    } else if mayHold(instruction) {
+                        define(instruction, from)
+                    }
+
+                    // What is put in a variable's array, or in part of one,
+                    // or given to a call with the variable, is kept there
+                    // with what was there.
+                    let holdsNow = from.contains(where: { held.contains($0) })
+                    let holdsStale = from.contains(where: { stale.contains($0) })
+                    if holdsNow || holdsStale {
+                        for operand in operands {
+                            if let slot = RootChecker.rootSlot(operand), operand.type is AddressType, mayHold(slot) {
+                                if holdsNow {
+                                    held.insert(slot)
+                                }
+
+                                if holdsStale {
+                                    stale.insert(slot)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let before = exits[block], before.held == held && before.stale == stale { } else {
+                    exits[block] = (held: held, stale: stale)
+                    changed = true
+                }
+            }
+
+            if reporting {
+                return
+            }
+
+            if !changed {
+                reporting = true
+            }
+
+            changed = false
+        }
+    }
+
+    /// Whether an instruction uses what one of the references refers to,
+    /// rather than keeping the reference, or ending what keeps it.
+    static fn looksThrough(_ instruction: SilInstruction, _ references: Set<SilValue>) -> Bool {
+        if let load = instruction as? LoadInst {
+            return !(load.address is AllocStackInst)
+        }
+
+        if let load = instruction as? LoadBorrowInst {
+            return !(load.address is AllocStackInst)
+        }
+
+        if let store = instruction as? StoreInst {
+            return !(store.address is AllocStackInst) && references.contains(store.address)
+        }
+
+        return instruction is ApplyInst || instruction is TryApplyInst
+    }
+
     /// Whether the instruction is a store of the value, rather than one into it.
     static fn storesValue(_ instruction: SilInstruction, _ operand: SilValue) -> Bool {
         if let store = instruction as? StoreInst {
@@ -3386,6 +3607,10 @@ public struct RootChecker {
             for place in into {
                 for anchor in anchors[place] ?? Set() {
                     roots.insert(anchor)
+                    // The slot keeps the object, not the array in its field.
+                    if case .Local(let slot) = anchor, slot.variableName == SilBuiltins.keeperName {
+                        roots.insert(.Heap)
+                    }
                 }
             }
 

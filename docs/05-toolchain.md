@@ -1799,7 +1799,12 @@ Rules:
 ### Units
 
 The compilation unit is the **module**, not the file. Modules within a package
-form a DAG (cycles are an error); packages form a DAG.
+may import one another in a cycle, and a change in one compiles again those of
+the cycle it reaches. Packages form a DAG: a cycle of dependencies,
+build-dependencies and tools is an error that names the packages, as a package's
+entry in the cache is made of the entries of those it depends on. So is a
+dev-dependency that depends on the package whose tests it is for; the tests of
+two members of a workspace may each use the other member.
 
 ### Query-based incrementality
 

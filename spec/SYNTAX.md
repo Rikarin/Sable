@@ -53,8 +53,9 @@ import Sable.Text.{ * }             // wildcard; discouraged outside prelude
 ```
 
 A module may span many files. There is no file/type name correspondence
-requirement. Circular module dependencies are an error; circular *file*
-dependencies within a module are fine.
+requirement. The modules of one package may import one another, in a cycle too,
+as the files of a module may name one another: they are compiled together.
+Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 

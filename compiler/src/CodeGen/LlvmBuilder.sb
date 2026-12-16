@@ -249,6 +249,10 @@ public enum LlvmLinkage {
     /// One of several units' alike, of which the linker keeps one: hidden too.
     HiddenOnce
     Internal
+
+    /// The module's alone, with no symbol even in its object file: a
+    /// constant's.
+    Private
 }
 
 /// A step a debugger takes from what a variable's slot holds to the
@@ -262,7 +266,7 @@ public union LlvmDebugStep {
 // ---- The module ---------------------------------------------------------
 
 /// The module being built: what its functions share. What files moved onto
-/// the builder need is here: functions declared.
+/// the builder need is here: functions declared, and variables.
 public final class LlvmModule {
     /// The functions declared, by name.
     var declared: Set<String> = Set()
@@ -273,13 +277,21 @@ public final class LlvmModule {
     /// The declarations of the intrinsics called, by their text.
     var intrinsics: SortedSet<String> = SortedSet()
 
+    /// Writes the variables.
+    let initializer: LlvmInitializer = LlvmInitializer()
+
+    /// A number for each constant asked about, by its text
+    /// (LlvmBuilder.identity).
+    var identities: Dictionary<String, Int> = [:]
+
     public init() { }
 
     /// Declares a function that is called here and defined elsewhere
-    /// (LLVMFunctionType, LLVMAddFunction).
-    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[>..], attributes: LlvmAttributes = LlvmAttributes()) {
+    /// (LLVMFunctionType, LLVMAddFunction, LLVMSetVisibility).
+    public fn declare(_ name: String, _ result: LlvmType, _ parameters: LlvmType[>..], attributes: LlvmAttributes = LlvmAttributes(), linkage: LlvmLinkage = .External) {
         declared.insert(name)
         declarations.append("declare ")
+        declarations.append(LlvmText.of(linkage))
         LlvmText.before(declarations, attributes.result)
         declarations.append(result.spelling)
         declarations.append(" @")
@@ -302,6 +314,213 @@ public final class LlvmModule {
     }
 
     public fn declares(_ name: String) -> Bool => declared.contains(name)
+
+    /// Defines a variable that never changes: its name, as C has it, and its
+    /// type, its value to be said to what this gives (LLVMAddGlobal,
+    /// LLVMSetGlobalConstant, LLVMSetLinkage, LLVMSetVisibility). All that
+    /// the value refers to is made before, as one variable is not begun
+    /// within another. 'unnamed': nothing asks for its address but to read
+    /// it, so that equal ones may be one (LLVMSetUnnamedAddress). 'align':
+    /// the bytes it is aligned to, or 0 for the type's own
+    /// (LLVMSetAlignment). 'inComdat' as a function's
+    /// (LlvmBuilder.complete).
+    public fn constant(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, unnamed: Bool = false, align: Int = 0, inComdat: Bool = false) -> LlvmInitializer {
+        initializer.begin(name, type, linkage, unnamed ? "unnamed_addr constant " : "constant ", align, inComdat)
+        return initializer
+    }
+
+    /// The same of one that may change, whose value is what it starts with.
+    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage) -> LlvmInitializer {
+        initializer.begin(name, type, linkage, "global ", 0, false)
+        return initializer
+    }
+}
+
+/// The value of a variable of the module, said part by part: 'open' a struct
+/// or an array, say each of its parts in order, and 'close' it. What type a
+/// part is of, the variable's says, and the variable is complete with its
+/// value (LLVMSetInitializer).
+///
+/// Nothing is made of a part, no value and no string, so a long table costs
+/// what is written of it. Over the C API the parts wait in one array of
+/// LLVMValueRef, whose last each 'close' makes one of.
+public final class LlvmInitializer {
+    var output: TextBuilder = TextBuilder()
+
+    /// The variable being defined, and what is said of it after its value.
+    var type: LlvmType? = none
+    var align: Int = 0
+    var inComdat: Bool = false
+
+    /// The structs and arrays open, each in the one before, and how many
+    /// parts of each there are.
+    var types: LlvmType[>..] = []
+    var counts: Int[>..] = []
+
+    init() { }
+
+    /// The next part is a struct or an array, whose parts follow.
+    public fn open() {
+        let type = next()
+        output.append(match type.kind {
+            case .Array  => "["
+            case .Packed => "<{ "
+            default      => "{ "
+        })
+
+        types.append(type)
+        counts.append(0)
+    }
+
+    /// Its parts are all there (LLVMConstStructInContext,
+    /// LLVMConstNamedStruct, LLVMConstArray2).
+    public fn close() {
+        let type = types.removeLast()
+        let count = counts.removeLast()
+        if count != (type.kind == .Array ? type.count : type.parts.count) {
+            fatalError("\(count) parts of a \(type.spelling)")
+        }
+
+        output.append(match type.kind {
+            case .Array  => "]"
+            case .Packed => " }>"
+            default      => " }"
+        })
+
+        finish()
+    }
+
+    /// LLVMConstInt.
+    public fn integer(_ value: Int) {
+        _ = next()
+        output.append(value)
+        finish()
+    }
+
+    /// All bits zero, and null for a pointer (LLVMConstNull).
+    public fn zero() {
+        output.append(match next().kind {
+            case .Integer => "0"
+            case .Pointer => "null"
+            default       => "zeroinitializer"
+        })
+
+        finish()
+    }
+
+    /// The address of a function or a variable of the module, by the name C
+    /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
+    public fn address(_ name: String) {
+        _ = next()
+        output.append("@")
+        output.append(name)
+        finish()
+    }
+
+    /// The address of a Sable function, by its SIL name
+    /// (LLVMGetNamedFunction): 'address' of LlvmEmitter.global's, with no
+    /// string made of it.
+    public fn function(_ name: String) {
+        _ = next()
+        output.append("@\"sable.")
+        output.append(name)
+        output.append("\"")
+        finish()
+    }
+
+    /// The bytes a value of the type takes, an 'i64' the target settles
+    /// (LLVMSizeOf).
+    public fn sizeOf(_ type: LlvmType) {
+        _ = next()
+        output.append("ptrtoint (ptr getelementptr (")
+        output.append(type.spelling)
+        output.append(", ptr null, i32 1) to i64)")
+        finish()
+    }
+
+    /// The bytes LLVM aligns the type to, an 'i64' (LLVMAlignOf): where it
+    /// is after a byte.
+    public fn alignOf(_ type: LlvmType) {
+        _ = next()
+        output.append("ptrtoint (ptr getelementptr ({ i8, ")
+        output.append(type.spelling)
+        output.append(" }, ptr null, i32 0, i32 1) to i64)")
+        finish()
+    }
+
+    /// The text's bytes in UTF-8, the part an array of them, and a NUL after
+    /// them where it is 'terminated' (LLVMConstStringInContext2).
+    public fn string(_ text: String, terminated: Bool = false) {
+        _ = next()
+        output.append("c\"")
+        LlvmText.escape(output, text)
+        output.append(terminated ? "\\00\"" : "\"")
+        finish()
+    }
+
+    /// A constant that a function's builder made.
+    public fn value(_ constant: LlvmValue, of builder: LlvmBuilder) {
+        _ = next()
+        builder.write(output, constant)
+        finish()
+    }
+
+    /// Begins the variable.
+    fn begin(_ name: String, _ type: LlvmType, _ linkage: LlvmLinkage, _ kind: String, _ align: Int, _ inComdat: Bool) {
+        if self.type != none {
+            fatalError("the variable \(name) is begun within another")
+        }
+
+        self.type = type
+        self.align = align
+        self.inComdat = inComdat
+        output.append("@")
+        output.append(name)
+        output.append(" = ")
+        output.append(LlvmText.of(linkage))
+        output.append(kind)
+        output.append(type.spelling)
+        output.append(" ")
+    }
+
+    /// Begins a part, and gives its type: the variable's, which is written,
+    /// or the next of the struct or the array open.
+    fn next() -> LlvmType {
+        let last = types.count - 1
+        if last < 0 {
+            return type!
+        }
+
+        let at = counts[last]
+        counts[last] = at + 1
+        let part = types[last].part(at)
+        if at > 0 {
+            output.append(", ")
+        }
+
+        output.append(part.spelling)
+        output.append(" ")
+        return part
+    }
+
+    /// Ends a part, and the variable with its value.
+    fn finish() {
+        if !types.isEmpty {
+            return
+        }
+
+        if inComdat {
+            output.append(", comdat")
+        }
+
+        if align != 0 {
+            output.append(", align ")
+            output.append(align)
+        }
+
+        output.append("\n")
+        type = none
+    }
 }
 
 // ---- The builder --------------------------------------------------------
@@ -407,7 +626,7 @@ public final class LlvmBuilder {
                 head.append(", ")
             }
 
-            let value = add(LlvmText(parameters[i].type, .Written, text: "%" + parameters[i].name))
+            let value = add(LlvmText(parameters[i].type, .Local, text: parameters[i].name))
             head.append(parameters[i].type.spelling)
             if i < attributes.parameters.count {
                 LlvmText.after(head, attributes.parameters[i])
@@ -541,7 +760,47 @@ public final class LlvmBuilder {
 
     /// The address of a function or a variable of the module, by the name C
     /// has for it (LLVMGetNamedFunction, LLVMGetNamedGlobal).
-    public fn named(_ name: String) -> LlvmValue => add(LlvmText(.pointer, .Written, text: "@" + name))
+    public fn named(_ name: String) -> LlvmValue => add(LlvmText(.pointer, .Global, text: name))
+
+    /// Whether the value is the address of a function or a variable of the
+    /// module whose name starts so (LLVMIsAGlobalValue, LLVMGetValueName2).
+    public fn isNamed(_ value: LlvmValue, _ stem: String) -> Bool {
+        let known = values[value.handle]
+        return known.kind == .Global ? known.text.hasPrefix(stem) : LlvmBuilder.bridgedName(known, stem)
+    }
+
+    /// An array of constants (LLVMConstArray2).
+    public fn array(_ element: LlvmType, _ elements: LlvmValue[>..]) -> LlvmValue {
+        let text = TextBuilder("[")
+        for i in 0..<elements.count {
+            if i > 0 {
+                text.append(", ")
+            }
+
+            text.append(element.spelling)
+            text.append(" ")
+            write(text, elements[i])
+        }
+
+        text.append("]")
+        return add(LlvmText(.array(elements.count, element), .Written, text: text.build()))
+    }
+
+    /// The number that constants of one type and one value have in common,
+    /// in whichever functions of the module they were made: LLVM has one of
+    /// each (LLVMValueRef itself).
+    public fn identity(_ constant: LlvmValue) -> Int {
+        let known = TextBuilder()
+        writeTyped(known, constant)
+        let text = known.build()
+        if let number = owner.identities[text] {
+            return number
+        }
+
+        let number = owner.identities.count
+        owner.identities[text] = number
+        return number
+    }
 
     /// The integer a value is, where it is a constant one
     /// (LLVMIsAConstantInt, LLVMConstIntGetSExtValue).
@@ -572,6 +831,7 @@ public final class LlvmBuilder {
     /// already: '%t5.debug' for '%t5' (LLVMGetValueName2).
     public fn name(_ value: LlvmValue, _ suffix: String) -> LlvmName => match values[value.handle].kind {
         case .Temporary => .Given("t\(values[value.handle].number)\(suffix)")
+        case .Local     => .Given(values[value.handle].text + suffix)
         default         => .Given(String(values[value.handle].text.dropFirst(1)) + suffix)
     }
 
@@ -1110,19 +1370,17 @@ public final class LlvmBuilder {
     }
 
     /// The same, its values to be given as they are made ('addIncoming').
-    public fn phi(_ type: LlvmType) -> LlvmValue {
+    public fn phi(_ type: LlvmType, as name: LlvmName = .Next) -> LlvmValue {
         let output = self.output
-        let number = temporaries
-        temporaries += 1
-        let made = add(LlvmText(type, .Temporary, number: number))
+        let made = add(named(type, name))
 
         // First in a block placed, it is written with its values when the
         // function is complete; in one started there, what takes its
         // values' place is.
         let inside = opened < 0 || output !== runs[opened].output || !output.isEmpty
         if inside {
-            output.append("  %t")
-            output.append(number)
+            output.append("  ")
+            write(output, made)
             output.append(" = phi ")
             output.append(type.spelling)
             output.append(LlvmText.waiting(phis.count))
@@ -1210,10 +1468,13 @@ public final class LlvmBuilder {
 // ---- The implementation that writes text --------------------------------
 
 /// How a value is written: a temporary, as nearly all are, or an integer by
-/// its number, with no string made of it.
+/// its number, with no string made of it; what has a name, in the function
+/// or in the module, by that, its sign written before it.
 enum LlvmTextKind {
     Temporary
     Integer
+    Local
+    Global
     Written
 }
 
@@ -1383,6 +1644,7 @@ struct LlvmText {
         case .Hidden     => "hidden "
         case .HiddenOnce => "linkonce_odr hidden "
         case .Internal   => "internal "
+        case .Private    => "private "
     }
 
     static fn of(_ attribute: LlvmAttribute) -> String => match attribute {
@@ -1437,6 +1699,33 @@ struct LlvmText {
         }
     }
 
+    /// A text's bytes between the quotes of a constant.
+    static fn escape(_ output: TextBuilder, _ text: String) {
+        if text.utf8.allSatisfy({ LlvmText.isPlain($0) }) {
+            output.append(text)
+            return
+        }
+
+        for byte in text.utf8 {
+            escape(output, byte)
+        }
+    }
+
+    static fn escape(_ output: TextBuilder, _ byte: U8) {
+        if LlvmText.isPlain(byte) {
+            output.append(Char.fromCodePoint(value: Int(byte))!)
+            return
+        }
+
+        output.append('\\')
+        output.append(LlvmText.digit(byte >> 4))
+        output.append(LlvmText.digit(byte & 0xF))
+    }
+
+    static fn isPlain(_ byte: U8) -> Bool => byte >= 0x20 && byte < 0x7F && byte != 0x22 && byte != 0x5C
+
+    static fn digit(_ value: U8) -> Char => Char.fromCodePoint(value: Int(value) + (value < 10 ? 0x30 : 0x37))!
+
     static fn node(_ output: TextBuilder, _ kind: String, _ number: Int) {
         output.append(kind)
         output.append(number)
@@ -1465,6 +1754,18 @@ extension LlvmBuilder {
         return LlvmValue(handle: values.count - 1)
     }
 
+    /// A value of that name, whose line is written later.
+    fn named(_ type: LlvmType, _ name: LlvmName) -> LlvmText {
+        match name {
+            case .Next => {
+                temporaries += 1
+                return LlvmText(type, .Temporary, number: temporaries - 1)
+            }
+            case .Temporary(let taken) => return LlvmText(type, .Temporary, number: taken)
+            case .Given(let given)     => return LlvmText(type, .Local, text: given)
+        }
+    }
+
     /// Begins the line of an instruction that gives a value of the type.
     /// (Pieces are written together where they can be: each one written
     /// costs a call.)
@@ -1477,7 +1778,7 @@ extension LlvmBuilder {
                 output.append("  %")
                 output.append(given)
                 output.append(instruction)
-                return add(LlvmText(type, .Written, text: "%" + given))
+                return add(LlvmText(type, .Local, text: given))
             }
         }
 
@@ -1494,6 +1795,14 @@ extension LlvmBuilder {
                 output.append(values[value.handle].number)
             }
             case .Integer => output.append(values[value.handle].number)
+            case .Local => {
+                output.append("%")
+                output.append(values[value.handle].text)
+            }
+            case .Global => {
+                output.append("@")
+                output.append(values[value.handle].text)
+            }
             case .Written => output.append(values[value.handle].text)
         }
     }
@@ -1617,8 +1926,8 @@ extension LlvmBuilder {
             }
 
             for i in runs[r].phis {
-                text.append("  %t")
-                text.append(values[phis[i].value.handle].number)
+                text.append("  ")
+                write(text, phis[i].value)
                 text.append(" = phi ")
                 text.append(values[phis[i].value.handle].type.spelling)
                 writeWays(text, i)

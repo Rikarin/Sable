@@ -2948,7 +2948,8 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   `DeclarationPrint`: the name it declares, the fingerprint of its own part
   of the interface (its signature, its members, and the bodies other units
   lower — generic, `const`, kept by an attribute — with the positions the
-  file's fingerprint has), and the names that part mentions. A declaration
+  file's fingerprint has; how a body that is left out is written, `=> e` or
+  a block, is left out with it, #1087), and the names that part mentions. A declaration
   that may matter to a unit that never writes its name — an operator, a
   global or constant (whose initial value the entry unit runs), `fn
   Type.method`, anything not recognised — is named `*`;

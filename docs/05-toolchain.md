@@ -3578,8 +3578,9 @@ record.close()                      // and the variable is done
 ```
 
 - The parts are `integer`, `zero` (null for a pointer), `address` of a name C
-  has, `function` by its SIL name, `sizeOf`, `alignOf`, `string`, and `value`,
-  a constant that a function's builder made (`array` makes one of several).
+  has, `function` by its SIL name, `sizeOf`, `alignOf`, `offsetOf`, `string`,
+  `distance`, and `value`, a constant that a function's builder made (`array`
+  makes one of several).
 - Nothing is made of a part, so a table of a thousand entries costs no object
   and no string but its text's. The other way, a value for each part and an
   array of them for each struct, as the C API has it, would keep them all till
@@ -3587,12 +3588,19 @@ record.close()                      // and the variable is done
   a `close` makes one.
 - What a value refers to is made **before** its variable is begun: there is one
   `LlvmInitializer`, and a variable begun within another stops the compiler.
-- `open` and `close` know where in the variable they are, so a reference
-  relative to its own place (`LlvmEmitterMetadata.refOf`) can be one method
-  that is given the target alone.
-- A section (`LLVMSetSection`, for `Debug`) and `appending` (`Metadata` and
-  `Debug`) are not there yet: the one is to be a parameter of `constant`,
-  written before `comdat`, the other a linkage.
+- `open` and `close` know where in the variable they are, so `distance(to:)`,
+  a reference relative to its own place, is given the target alone.
+- `Appending` is a linkage, for `llvm.global_ctors`
+  (`LlvmEmitter.constructors`) and `Debug`'s lists. A section
+  (`LLVMSetSection`, for `Debug`) is not there yet: it is to be a parameter of
+  `constant`, written before `comdat`.
+
+`LlvmModule` also defines a struct by its name (`define(_:)`), declares a
+constant of the runtime's (`declareConstant`) and gives a small module as text
+(`text(_:)`: `LlvmEmitter.describersStart`'s, which the build compiles alone).
+`slotHere(type)` is storage made where it is asked for, anew each time: only
+the value witnesses' builtins have it, as they had, and it belongs at the
+entry once the IR may change.
 
 There is no way in for text. What has no method yet gets one, with its C
 function's name, by the file that first needs it ("The files left", below).
@@ -3615,14 +3623,17 @@ run and one tree):
 | With `LlvmEmitterWitnesses` | 66.6 s | 530 million |
 | Both, built by 0.17.0, on a busier machine still | 54.8 s | 458 million |
 | With `FunctionEmitterBuiltins` | 54.5 s | 456 million |
+| The same, measured again | 65.2 s | 451.0 million |
+| With `LlvmEmitterMetadata` | 64.6 s | 450.9 million |
 
 On a machine others use, the time of one build moves by a fifth from run to
 run, more than a file's move does (the objects do not move at all): the rounds of
-each pair of rows overlap, the last pair's 54.8–66.3 s and 54.5–65.7 s. A program
-of the file's own work, emitted in a second and some twenty times by each
-compiler in turn, says more: 1,500 functions of arrays, slices and numbers
-took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before (medians of 22;
-the best of each, 1.17 s and 1.14 s), and 26.4 million objects against 28.3.
+each pair of rows overlap, the last pair's 65.2–69.5 s and 64.6–69.8 s. A
+program of `FunctionEmitterNumeric`'s own work, emitted in a second and some
+twenty times by each compiler in turn, says more: 1,500 functions of arrays,
+slices and numbers took 1.55 s with `FunctionEmitterNumeric` and 1.60 s before
+(medians of 22; the best of each, 1.17 s and 1.14 s), and 26.4 million objects
+against 28.3.
 `LlvmEmitterCAbi` made 49,000 fewer of `compiler/`'s 517 million, and 1% fewer
 of a program of C functions, whose emitting took as long.
 
@@ -3697,11 +3708,11 @@ way, typed, over text of a file not moved yet: `inlineNext`, `lendHeader`, and
 what hands a builtin on (`builtinMore`, `simd`, `fixedBuiltin`).
 Its third is `LlvmEmitterWitnesses.sb`'s: a moved function that makes a
 variable or a function gives its **name**, without the `@`, and is called
-`trapMessageName`, `classMetadataName` and so on; `trapMessage` and
-`classMetadata` are the bridge's and give it with the `@`, so that the files
+`trapMessageName`, `classMetadataName` and so on; `classMetadata` and
+`stringConstant` are the bridge's and give it with the `@`, so that the files
 on text stay as they are. A moved file writes
-`builder.named(emitter.trapMessageName(message))`, not
-`pointer(emitter.trapMessage(message))`, which compiles too.
+`builder.named(emitter.classMetadataName(type))`, not
+`pointer(emitter.classMetadata(type))`, which compiles too.
 `LlvmModule.print` puts `LlvmEmitterCAbi.sb`'s functions among the
 declarations, where the text has always had them.
 Besides it `LlvmEmitter` still writes `LlvmModule`'s lists into the module
@@ -3751,7 +3762,14 @@ What surprised:
   two that were one text (an object's destroy and visit) are both built, then
   both kept.
 - **Where a variable is printed.** A profile's tables stood among the
-  functions: `LlvmModule.printing(into:)`, the bridge's, puts them there.
+  functions, and so does the list of constructors:
+  `LlvmModule.printing(into:)`, the bridge's, puts them there. The
+  declarations of what metadata calls stand between two lists of text, so they
+  are made of a module of their own (`LlvmModule.text(of:)`, the bridge's).
+- **A name made of the text.** A unit's registration of its describers is
+  named by the checksum of what it registers, and that was its text: the
+  bridge's `checksum(of:)` builds it once more, as text alone. Stage 5 takes
+  the names instead, and the symbols change once.
 - **A function of one block whose slots are among its code** (a C function's
   thunk): `slot` goes where the function starts, before all the rest, so the
   whole of it is built in `atEntry`, where a slot comes in its turn
@@ -3769,7 +3787,6 @@ text there has to be called through `text(_:)` until that file has moved too):
 | File | Lines | Calls | What the builder has not yet, that it needs |
 |---|---:|---|---|
 | `FunctionEmitterBuiltinsMore` | 1,640 | `Numeric` (88, of them `slicePart` 51), `Witnesses`' `arrayMetadata` (8) | none found |
-| `LlvmEmitterMetadata` | 1,580 | none but names | a reference relative to its own place and a field's offset as parts of a variable (21 of them); `appending` linkage (1); `RuntimeRecord.typeMetadata`'s parts |
 | `LlvmEmitterSimd` | 1,160 | `Numeric`'s elements (5), `vectorBytes` (3) | none found |
 | `LlvmEmitterInlineArrays` | 550 | `Numeric`'s `slicePart` and `makeSlice` (15) | none found; its one phi filled in by `replace` is `phi(type)` |
 | `LlvmEmitterVectorised` | 550 | none but names | `tail` calls |
@@ -3788,7 +3805,7 @@ as C does: no `zeroext` is written at a call. `callRuntime(builtin, name,
 arguments)` defines what it gives as the builtin's value too, and
 `callForAddress` the same of an address, an Int to Sable. `BuiltinsMore` has
 many of these. A string's length and bytes are `textLength` and `textBytes`.
-It hands `BuiltinsMore`, `Metadata`, `Simd` and `InlineArrays` their builtins
+It hands `BuiltinsMore`, `Simd` and `InlineArrays` their builtins
 through the bridge (`builtinMore(_:)`, `simd(_:)`, `fixedBuiltin(_:)`): each
 of those goes as its file takes the builtin alone.
 
@@ -3800,12 +3817,23 @@ one value, `CFunctionType`, of which its declaration, its calls and its
 definition are made. `cEntry` gives a name as it did. `runtimeType` is
 `runtimeCallType` typed; only `Builtins` and `LlvmEmitter` ask for the text.
 
+`LlvmEmitterMetadata` has moved (#1056). What makes a record gives its name:
+`typeMetadataName`, `aggregateShapeName`, `protocolDescriptorName`,
+`witnessTableName`, `runtimeCacheName`. The records' types, whose pointers to
+data are addresses on some targets and distances on others, are
+`emitter.records` (`MetadataRecords`), made once for each of the two; a part
+that is such a pointer is `refer(record, name)`, null for no name, and a
+constant that other units may have the like of is begun by
+`sharedConstant(name, type)`. `metadataBuiltin(_:)` takes the builtin alone,
+says whether it is one of its own, and has then defined what it gives; the
+bridge has it with the operands' text too, for `builtinMore`, which is to drop
+them. What is called as the image is loaded is one function of calls,
+`constructor(_:_:)`.
+
 `ownership` is the one helper nearly all share, and is moved: `ownership(builder,
 what, type, value)`. The bridge has it over text, with a builder made for each
-call, for `Metadata` (6); `FunctionEmitter.own` over
-text calls the typed one. `Witnesses` is done; of the other files it calls only
-`Metadata`'s `typeMetadataGlobal`, whose `@` it takes off (`LlvmEmitter.named`):
-when that gives a name, the call loses it.
+call, for one place in `Instructions` (`share`); `FunctionEmitter.own` over
+text calls the typed one.
 
 **Side by side, in three rounds:**
 
@@ -3813,8 +3841,8 @@ when that gives a name, the call loses it.
    least and the rest call them most: 140 calls of the second round would be
    converted twice if `Numeric` came after it.
 2. After `Numeric` and `Instructions`: `BuiltinsMore`, and `Simd`
-   with `InlineArrays`. After `Witnesses`: `Metadata`, and `Vectorised` with
-   `Plugins` and `Hot`. Five at most.
+   with `InlineArrays`. After `Witnesses`: `Vectorised` with `Plugins` and
+   `Hot`.
 3. Stage 5: `LlvmEmitter`, `Debug` and `LlvmLifetimes`, by one.
 
 Two would add the same methods in these places, so each has an owner, and the
@@ -3822,8 +3850,7 @@ other waits for it or takes it from the owner's branch:
 
 | Method | Owner | Also needs it |
 |---|---|---|
-| a field's offset as a constant, a difference (`LLVMConstGEP2`, `LLVMConstPtrToInt`, `LLVMConstSub`) | there: `offsetOf`, `difference` | `Metadata`, as parts of a variable (`LlvmInitializer`) |
-| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | `Witnesses` (done) | `Metadata`, `Plugins`, `Hot`, `Debug` |
+| variables and constants of the module (`LLVMAddGlobal`, `LLVMSetInitializer`), their linkage and COMDAT | there | `Plugins`, `Hot`, `Debug` |
 
 Inline assembly (`LLVMGetInlineAsm`) is there, `callAssembly`, and `tail` calls
 (`LLVMSetTailCall`) `Vectorised`'s, `Plugins`' and `Hot`'s, which go together.
@@ -3911,7 +3938,7 @@ today.
 | 1 | The packaging repository, shim and four libraries (Windows's and Linux x64's are linked and tried, by `tools/llvm/`; Linux arm64's archive is still to be opened, macOS to be built) | Linux arm64's does not link: that host is built | none yet | each host's library loads and compiles a module in CI |
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (`FunctionEmitter`, `Numeric`, `Instructions`, `Builtins` done) | `BuiltinsMore` (1,640 lines left), an issue a file | size | none | as 2 |
-| 4 (`LlvmEmitterWitnesses`, `CAbi` done) | `Metadata`, `Simd`, `Vectorised`, `InlineArrays`, `Hot`, `Plugins` (4,830 left), three issues | size | none | as 2 |
+| 4 (`LlvmEmitterWitnesses`, `Metadata`, `CAbi` done) | `Simd`, `Vectorised`, `InlineArrays`, `Hot`, `Plugins` (3,240 left), two issues | size | none | as 2 |
 | 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |

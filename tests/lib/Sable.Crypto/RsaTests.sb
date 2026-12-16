@@ -6,6 +6,7 @@ module RsaTests
 
 import CryptoSupport
 import Sable.Crypto
+import Sable.Math
 import Sable.Testing
 import Sable.Text
 
@@ -117,6 +118,93 @@ fn aKeyOfAnOddNumberOfLimbsSignsAndDecrypts() {
     expect(made.publicKey.isValid(signature, for: [1, 2, 3], padding: .Pkcs1(.Sha256)))
     let ciphertext = try! made.publicKey.encrypt([4, 5], padding: .Oaep(.Sha256))
     assertEqual(try! made.decrypt(ciphertext, padding: .Oaep(.Sha256)), [4, 5])
+}
+
+/// 2^exponent, more or less an odd number: primes whose limbs are nearly all
+/// ones, or nearly all zeros, where a carry goes furthest.
+struct NearPower {
+    let exponent: Int
+    let offset: Int
+
+    fn number() -> BigInt => BigInt(2).pow(exponent) + BigInt(offset)
+}
+
+/// Two primes and how many bits their product has. The lengths are those
+/// that have a kernel of their own, by AVX-512's products of 52 bits (primes
+/// of 16, 24 and 32 limbs) or eight limbs at a time, and the longest; with
+/// primes of two lengths, either first, and a modulus a bit short.
+struct Primes: Debug {
+    let bits: Int
+    let p: NearPower
+    let q: NearPower
+
+    fn debugDescription() -> String => "\(bits) bits, 2^\(p.exponent) + \(p.offset), 2^\(q.exponent) + \(q.offset)"
+
+    fn key() throws -> RsaPrivateKey {
+        let p = self.p.number()
+        let q = self.q.number()
+        let one = BigInt(1)
+        let e = BigInt(65537)
+        let d = e.modInverse((p - one) * (q - one))!
+        fn bytes(_ number: BigInt) -> U8[>..] => number.toBytes(.Big)
+        return try RsaPrivateKey(
+            modulus: bytes(p * q), exponent: 65537, privateExponent: bytes(d), prime1: bytes(p), prime2: bytes(q), exponent1: bytes(d % (p - one)),
+            exponent2: bytes(d % (q - one)), coefficient: bytes(q.modInverse(p)!)
+        )
+    }
+}
+
+let everyLength: Primes[>..] = [
+    Primes(bits: 1024, p: NearPower(exponent: 512, offset: -569), q: NearPower(exponent: 512, offset: -629)),
+    Primes(bits: 2000, p: NearPower(exponent: 1000, offset: -1245), q: NearPower(exponent: 1000, offset: -2523)),
+    Primes(bits: 2024, p: NearPower(exponent: 1024, offset: -105), q: NearPower(exponent: 1000, offset: -1245)),
+    Primes(bits: 2024, p: NearPower(exponent: 1000, offset: -1245), q: NearPower(exponent: 1024, offset: -105)),
+    Primes(bits: 2048, p: NearPower(exponent: 1023, offset: 1155), q: NearPower(exponent: 1024, offset: -105)),
+    Primes(bits: 2048, p: NearPower(exponent: 1024, offset: -105), q: NearPower(exponent: 1024, offset: -179)),
+    Primes(bits: 3071, p: NearPower(exponent: 1536, offset: -3453), q: NearPower(exponent: 1535, offset: 699)),
+    Primes(bits: 3072, p: NearPower(exponent: 1536, offset: -3453), q: NearPower(exponent: 1536, offset: -4977)),
+    Primes(bits: 4096, p: NearPower(exponent: 2047, offset: 1919), q: NearPower(exponent: 2048, offset: -1557)),
+    Primes(bits: 4096, p: NearPower(exponent: 2048, offset: -1557), q: NearPower(exponent: 2048, offset: -2543)),
+    Primes(bits: 8192, p: NearPower(exponent: 4096, offset: -2549), q: NearPower(exponent: 4096, offset: -8067)),
+]
+
+// Each signature is what BigInt's own power gives, and 0, 1 and the modulus
+// less one, which are their own powers, are worked out and are no message.
+@test(arguments: everyLength, timeout: .minutes(2))
+fn keysOfEveryLengthSignAndDecrypt(_ primes: Primes) throws {
+    let key = try primes.key()
+    assertEqual(key.publicKey.bitCount, primes.bits)
+    let n = primes.p.number() * primes.q.number()
+    let d = BigInt(bytes: key.privateExponent(), endian: .Big, signed: false)
+    let messages: U8[>..][>..] = [[], [1], text("a message")]
+    for data in messages {
+        let signature = key.sign(data, padding: .Pkcs1(.Sha256))
+        let encoded = BigInt(bytes: signature, endian: .Big, signed: false).powMod(BigInt(65537), n)
+        expect(key.publicKey.isValid(signature, for: data, padding: .Pkcs1(.Sha256)))
+        expect(encoded.powMod(d, n) == BigInt(bytes: signature, endian: .Big, signed: false))
+        expect(key.publicKey.isValid(key.sign(data, padding: .Pss(.Sha256)), for: data, padding: .Pss(.Sha256)))
+        expect(try key.decrypt(key.publicKey.encrypt(data, padding: .Oaep(.Sha256)), padding: .Oaep(.Sha256)) == data)
+    }
+
+    var zero = U8[>..](repeating: 0, count: key.publicKey.modulus.count)
+    var last = key.publicKey.modulus
+    last[last.count - 1] = last[last.count - 1] - 1
+    expectThrows(CryptoError.InvalidPadding) { _ = try key.decrypt(zero, padding: .Pkcs1) }
+    expectThrows(CryptoError.InvalidPadding) { _ = try key.decrypt(last, padding: .Pkcs1) }
+    zero[zero.count - 1] = 1
+    expectThrows(CryptoError.InvalidPadding) { _ = try key.decrypt(zero, padding: .Pkcs1) }
+}
+
+// One of the two numbers no prime, so that the power modulo it is wrong and
+// everything else of the key goes together: the half that is wrong is caught
+// by the public exponent, whichever it is.
+@test(arguments: [(2048, true), (2048, false), (3072, true), (3072, false), (4096, true), (4096, false), (1024, true)])
+fn aPowerThatIsWrongModuloOnePrimeIsCaught(_ bits: Int, _ isFirst: Bool) throws {
+    let prime = NearPower(exponent: bits / 2, offset: bits == 1024 ? -569 : bits == 2048 ? -105 : bits == 3072 ? -3453 : -1557)
+    // Odd, with neither a factor in common with the other nor one more than
+    // a multiple of the exponent.
+    let other = NearPower(exponent: bits / 2, offset: -1)
+    expectThrows(saying: "an RSA key whose signatures its public key does not check") { _ = try Primes(bits: bits, p: isFirst ? other : prime, q: isFirst ? prime : other).key() }
 }
 
 // The blinding pair is kept and squared for the next signature, and made

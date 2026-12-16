@@ -3043,7 +3043,9 @@ instructions of `SIMD<U32, 4>`, each architecture's own as it has them
 `sha256ScheduleUpdate0`/`1`) and AArch64's SHA-512 (`sha512HashUpdate1`/`2`,
 `sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`) and SHA3, Keccak's steps
 (`sha3Xor3`, `sha3RotateXor`, `sha3XorRotate(_:by:)`, `sha3BitClearXor`, the
-family `Sha3`); and the CRC instructions of
+family `Sha3`); AVX-512 IFMA's products of 52-bit numbers, half of each added
+to a lane (`multiplyAdd52Low`, `multiplyAdd52High` of `SIMD<U64, 8>`, the
+family `MultiplyAdd52`), which RSA is worked in; and the CRC instructions of
 a `U32` register (`crc32Updated(with:)`, `crc32cUpdated(with:)`, a byte or
 eight). Their builtins are `simd_` ones (`SimdBuiltins.instructionFamily`),
 checked where they are used. `Platform.processorHas(_:)` says whether the
@@ -5501,8 +5503,13 @@ portable loop where they were not done. Each follows `Platform.processorHas`
 and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
 `SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
 `runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
-of carries at once, which LLVM has no intrinsic for), which
-`SABLE_CRYPTO_PORTABLE=1` turns off. AES's by instructions, and the widths
+of carries at once, which LLVM has no intrinsic for), eight limbs at a time
+for numbers of a multiple of 8, which `SABLE_CRYPTO_PORTABLE=1` turns off. An
+RSA key's two powers, modulo primes of 1024, 1536 or 2048 bits, are worked out
+side by side in Sable in digits of 52 bits where the processor has AVX-512
+IFMA (`MontgomeryDigits.sb`, `MontgomeryModulus.powers`), and then not by that
+product; `SABLE_PORTABLE=avx2` turns those off, and `SABLE_PORTABLE=1` with
+`SABLE_CRYPTO_PORTABLE=1` leaves the portable code alone. AES's by instructions, and the widths
 of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
 `Aes512` and no AVX-512). Of the rest,
 MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.

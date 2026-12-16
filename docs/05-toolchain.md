@@ -57,12 +57,12 @@ runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
 Every command also takes, before or after its name: `-q` (no status lines),
-`-v` (also the commands run), `--color auto|always|never` (`auto` honours
-`NO_COLOR`), `--message-format human|json` (json: each diagnostic as one
-object a line on standard output — `severity`, `code`, `message`, `file`,
-`line`, `column`, `rendered` — for editors and CI), `-j <n>` and
-`--offline`; and `sable -V` prints the version. None of them changes what a
-build produces.
+`-v` (also the commands run, and why a build fell back to the whole program),
+`--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
+human|json` (json: each diagnostic as one object a line on standard output —
+`severity`, `code`, `message`, `file`, `line`, `column`, `rendered` — for
+editors and CI), `-j <n>` and `--offline`; and `sable -V` prints the version.
+None of them changes what a build produces.
 
 **A command that is stopped.** What a command writes to the temporary
 directory is all in one directory of its own there, `sable-<command>-…`,
@@ -1879,10 +1879,11 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. A global of the standard library, or of a package other than the
-one holding the entry point, is set up the first time code reaches it, by
-the initialiser its own unit lowers (#755, #769): a dependency's unit taken
-from the cache shows no body to order it by. The unit holding the entry
+whole, which a note says, and `-v` why. A global of the standard library,
+or of a package other than the one holding the entry point, is set up the
+first time code reaches it, by the initialiser its own unit lowers (#755,
+#769): a dependency's unit taken from the cache shows no body to order it
+by. The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as

@@ -900,7 +900,10 @@ public struct RootChecker {
         }
 
         // A variable lent to a call ('inout', '&') may be given any reference the call is given,
-        // and what the heap holds where the callee may put it there.
+        // and what the heap holds where the callee may put it there. A variable whose references
+        // are all in closures is not given the address of a place that holds none: a closure
+        // that captured a reference to a parameter is refused of the callee itself wherever it
+        // would be kept, so 'r.root(&sink)' leaves nothing of 'sink' in 'r' (#1057).
         fn lent(_ call: SilInstruction, _ list: SilValue[>..]) -> Bool {
             var grew = false
             if let known = heapStores {
@@ -942,9 +945,15 @@ public struct RootChecker {
             }
 
             var held: Anchor[>..] = []
+            var places: Anchor[>..] = []
             for argument in list {
-                if !(argument is AllocStackInst) && !parts.contains(where: { $0 === argument })
-                    && (RootChecker.holdsReference(argument.type) || argument.type == .regionType) {
+                if argument is AllocStackInst || parts.contains(where: { $0 === argument }) || !(RootChecker.holdsReference(argument.type) || argument.type == .regionType) {
+                    continue
+                }
+
+                if let address = argument.type as? AddressType, !RootChecker.holdsReference(address.pointee) {
+                    places.append(contentsOf: of(argument))
+                } else {
                     held.append(contentsOf: of(argument))
                 }
             }
@@ -954,7 +963,8 @@ public struct RootChecker {
             }
 
             let more = hold(held, slots)
-            return more || grew
+            let placed = hold(places, slots.filter { RootChecker.holdsReference($0.elementType, closures: false) })
+            return more || placed || grew
         }
 
         // What a call gives back through an address, in the generic convention.

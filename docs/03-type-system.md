@@ -526,6 +526,13 @@ Narrowing is tracked per-binding in a flow lattice over the union's case set,
 and is invalidated on assignment to the binding or on a call that could mutate
 it (for `var` captured by reference).
 
+A condition says the same of a binding wherever it is written: that it held, in the
+body of an `if` or a `while`, after a `guard`, in the first branch of `c ? a : b`,
+after a `where` (of a case, a `catch` or a `for`) and to the right of `&&`; that it did
+not, in an `else`, after an `if` that leaves, in the other branch of `?:` and to the
+right of `||`. `a && b` that held says what both do, and `a || b` that did not, what
+neither being so does.
+
 Narrowing adds what can be done with a binding and never takes anything away. A
 test that says less than is known, as `puppy is Dog` of a `Puppy`, leaves the type
 what it is (and an optional one is what it holds). One that says something else, as

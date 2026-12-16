@@ -225,6 +225,9 @@ stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
 of an array's elements. A class and a closure share theirs, so it is lent out
 of them and never taken. An `any P` may be copied, and what it holds with it,
 so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
+A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
+conforms, and `f` keeps its type where they hold, as there is no `any P` for it
+to be read as; an optional is then what it holds, and a union stays the union.
 
 A generic parameter is given a type that may be copied unless it says
 `~Copyable` (docs/03 §3.4), so any of these, `File[]` and `File | Int` as much

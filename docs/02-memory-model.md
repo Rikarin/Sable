@@ -359,6 +359,9 @@ compiler and displayed by `sable doc`, but not written by hand.
    the anchors of the call's other arguments, and memory that is not a
    variable's (a list the caller lent, an object's field) is held to this
    rule at the call (#1074).
+   What a generic function keeps in an object (a `Deque<Node&>`'s `append`)
+   is likewise said where the program calls it, not inside the function
+   (#1088).
 5. A function is **specialised per root shape** when that matters for codegen
    (Goose does this; it is monomorphisation on lifetimes rather than on types).
 

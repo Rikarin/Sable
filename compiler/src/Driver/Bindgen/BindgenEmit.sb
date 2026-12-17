@@ -665,6 +665,8 @@ extension Bindgen {
                 }
             }
 
+            // A message of a generic class is of what its type parameters stand for.
+            let typeParameters = Bindgen.typeParameters(node, isClass, context, categories)
             for method in Bindgen.messages(node, isClass, context, categories) {
                 let selector = Bindgen.nameOf(method)
                 let instance = ClangJson.bool(method, "instance") == true
@@ -700,16 +702,17 @@ extension Bindgen {
                         break
                     }
 
-                    let mapped = Bindgen.map(ClangJson.get(parameter, "type"), context, unbindable)
+                    let spelled = Bindgen.substituted(Bindgen.spelling(ClangJson.get(parameter, "type")), typeParameters)
+                    let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0)
                     if let type = mapped.sable {
                         types.append(type)
-                        optional.append(objects.contains(type) && (nullable || Bindgen.isNullable(Bindgen.qualType(parameter))))
+                        optional.append(objects.contains(type) && (nullable || Bindgen.isNullable(spelled)))
                     } else {
                         why = "its parameter '\(ClangJson.string(parameter, "name") ?? "")' is \(mapped.reason ?? "")"
                     }
                 }
 
-                let returnedSpelling = ClangJson.get(method, "returnType").map { Bindgen.spelling($0) } ?? "void"
+                let returnedSpelling = Bindgen.substituted(ClangJson.get(method, "returnType").map { Bindgen.spelling($0) } ?? "void", typeParameters)
                 let returned = Bindgen.strip(returnedSpelling)
                 var result: String? = none
                 if why == none && returned == "instancetype" {
@@ -912,6 +915,72 @@ extension Bindgen {
         let selector = Bindgen.nameOf(method)
         let first = Bindgen.identifier(selector.split(separator: ':')[0])
         return chosen.contains((ClangJson.bool(method, "instance") == true ? "-" : "+") + selector) || chosen.contains("." + selector) || chosen.contains("." + first)
+    }
+
+    /// The type parameters of a class, of its superclasses and of their
+    /// categories ('@interface Box<T>', NSArray's 'ObjectType'): what each
+    /// name stands for, its bound ('Thing *') or, of none, 'id'.
+    static fn typeParameters(_ node: ClangNode, _ isClass: Bool, _ context: BindgenContext, _ categories: [String: ClangNode[>..]]) -> [String: String] {
+        var parameters: [String: String] = [:]
+        if !isClass {
+            return parameters
+        }
+
+        var visited = Set<String>()
+        var current: ClangNode? = node
+        while let at = current {
+            var containers: ClangNode[>..] = [at]
+            containers.append(contentsOf: categories[Bindgen.nameOf(at)] ?? [])
+            for container in containers {
+                for parameter in ClangJson.objects(container, "inner") {
+                    if ClangJson.kind(parameter) == "ObjCTypeParamDecl", parameters[Bindgen.nameOf(parameter)] == none {
+                        let bound = Bindgen.qualType(parameter)
+                        parameters[Bindgen.nameOf(parameter)] = bound.isEmpty ? "id" : bound
+                    }
+                }
+            }
+
+            current = none
+            if let superclass = ClangJson.string(ClangJson.get(at, "super"), "name"), visited.insert(superclass) {
+                current = context.objcClasses[superclass]
+            }
+        }
+
+        return parameters
+    }
+
+    /// A type's spelling with each type parameter in it the type it stands
+    /// for: of 'Box<T>', 'T  _Nonnull const *' is 'id  _Nonnull const *'.
+    static fn substituted(_ spelled: String, _ parameters: [String: String]) -> String {
+        if parameters.isEmpty {
+            return spelled
+        }
+
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        var made = ""
+        var start = 0
+        var at = 0
+        while at < n {
+            if !Bindgen.isWord(bytes[at]) {
+                at += 1
+                continue
+            }
+
+            var end = at
+            while end < n && Bindgen.isWord(bytes[end]) {
+                end += 1
+            }
+
+            if let bound = parameters[Lexer.slice(spelled, at, end)] {
+                made += Lexer.slice(spelled, start, at) + bound
+                start = end
+            }
+
+            at = end
+        }
+
+        return made + Lexer.slice(spelled, start, n)
     }
 
     /// Every message an object of the class or protocol takes, the nearest declaration of each.

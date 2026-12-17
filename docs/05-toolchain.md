@@ -506,7 +506,9 @@ one that may not (`_Nonnull`, and every pointer under `NS_ASSUME_NONNULL` or
 `#pragma clang assume_nonnull` that says nothing else) is the object, and so is
 one of no qualifier or `_Null_unspecified`, which Swift unwraps implicitly
 (its `isNull` asks). A pointer that is no bound object (`id`, `const char *`, a
-pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A `#define` is a constant: of an
+pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A
+generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
+for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a

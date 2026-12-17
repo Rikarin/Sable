@@ -2334,11 +2334,23 @@ public final class TypeBinder {
             return resolved(right.node, member, (member as? AliasSymbol)?.aliasedType ?? (member as? TypeSymbol) ?? ErrorTypeSymbol.instance)
         }
 
-        if bare && TypeBinder.isBare(member, right) {
+        // 'Box<Int>.Held' is Held given Box's arguments; 'Box.Held', bare,
+        // the generic definition.
+        let outer = named.isConstructed ? named.typeArguments : none
+        if bare && TypeBinder.isBare(member, right) && !(outer != none && TypeBinder.takesOnlyOuter(member)) {
             return resolved(right.node, member, (member as? NamedTypeSymbol)!)
         }
 
-        return resolved(right.node, member, applyTypeArguments(member, right.typeArgumentList, context, scope, syntax.node.span))
+        return resolved(right.node, member, applyTypeArguments(member, right.typeArgumentList, context, scope, syntax.node.span, outer: outer))
+    }
+
+    /// A type generic only in the parameters of the types it is nested in.
+    static fn takesOnlyOuter(_ member: Symbol) -> Bool {
+        guard let type = member as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.outerParameterCount > 0 && type.outerParameterCount == type.originalDefinition.typeParameters.count
     }
 
     /// A generic type, named without its arguments.
@@ -2362,8 +2374,9 @@ public final class TypeBinder {
 
     /// A generic name already found, 'Deque<Int>' in
     /// 'Sable.Collections.Deque<Int>()', read as the type it names.
-    public fn bindGenericName(_ found: Symbol, _ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
-        return resolved(syntax.node, found, applyTypeArguments(found, syntax.typeArgumentList, context, scope, syntax.node.span))
+    /// 'outer' is what the types it is nested in were given, if any.
+    public fn bindGenericName(_ found: Symbol, _ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?, outer: TypeSymbol[>..]? = none) -> TypeSymbol {
+        return resolved(syntax.node, found, applyTypeArguments(found, syntax.typeArgumentList, context, scope, syntax.node.span, outer: outer))
     }
 
     /// What a generic alias names for type arguments, one for each
@@ -2401,7 +2414,10 @@ public final class TypeBinder {
         return substitution.apply(aliased)
     }
 
-    fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan) -> TypeSymbol {
+    /// 'outer' is what the generic types a nested type is in were given,
+    /// 'Box<Int>' of 'Box<Int>.Held'; none where it is named from inside
+    /// them, which gives it their own parameters.
+    fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, outer: TypeSymbol[>..]? = none) -> TypeSymbol {
         // Only the name a 'some' is written with may give a protocol's
         // associated types; the names inside its arguments may not.
         let primaryWanted = TypeBinder.primaryWanted.value
@@ -2485,7 +2501,24 @@ public final class TypeBinder {
         }
 
         if let named = symbol as? NamedTypeSymbol {
-            let expected = named.typeParameters.count
+            // A type nested in a generic one is given that one's arguments
+            // first, which are not written after its own name (#1135).
+            let outerCount = named.outerParameterCount
+            let expected = named.typeParameters.count - outerCount
+            let written = arguments.count
+            if outerCount > 0 && written == expected {
+                var given: TypeSymbol[>..] = []
+                if let enclosing = outer, enclosing.count == outerCount {
+                    given = enclosing
+                } else {
+                    for k in 0..<outerCount {
+                        given.append(named.typeParameters[k])
+                    }
+                }
+
+                given.append(contentsOf: arguments)
+                arguments = given
+            }
 
             if arguments.isEmpty {
                 if expected == 0 {
@@ -2499,12 +2532,12 @@ public final class TypeBinder {
                 )
             }
 
-            if arguments.count != expected {
+            if arguments.count != expected + outerCount {
                 return error(
                     .ERR_WrongTypeArgumentCount,
                     span,
                     "'\(named.name)' takes \(expected) type argument(s), "
-                    + "but \(arguments.count) were given"
+                    + "but \(written) were given"
                 )
             }
 

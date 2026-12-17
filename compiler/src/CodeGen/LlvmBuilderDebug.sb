@@ -1,0 +1,502 @@
+module Compiler.CodeGen
+
+// What builds a module's debug information (docs/05 §5.8): the nodes a
+// debugger reads, each a call that names the function of LLVM's C API that
+// will make it (LlvmBuilderTests.sb checks that sable-llvm exports them), as
+// LlvmBuilder.sb's do. For now each is written as text, numbered as it is
+// made; DebugInfo (LlvmEmitterDebug.sb) knows nothing of how.
+
+import Sable.Collections
+import Sable.Text
+
+/// How a basic type's bits are read (LLVMDWARFTypeEncoding).
+public enum LlvmDwarfEncoding {
+    Signed
+    Unsigned
+    SignedChar
+    UnsignedChar
+    Boolean
+    Float
+
+    /// A Unicode scalar.
+    Utf
+}
+
+/// What a module flag says where two modules that are linked disagree
+/// (LLVMModuleFlagBehavior).
+public enum LlvmFlagBehavior {
+    /// Warns, and keeps the first's.
+    Warning
+
+    /// Keeps the larger.
+    Most
+}
+
+/// Builds the debug information of a module (LLVMCreateDIBuilder): nodes, of
+/// which each is a word only it can read, as LlvmBuilder's values are. A node
+/// made again with the same parts is the one made first, but for those that
+/// are 'distinct' (a function, a lexical block, a variable of the module), as
+/// LLVM's are. A type that refers to itself is 'reserve'd first, and made as
+/// the reserved one once its parts are.
+public final class LlvmDebugBuilder {
+    /// The nodes' text, by their numbers.
+    var nodes: String[>..] = []
+
+    /// Each node that is not distinct, by its text.
+    var unique: Dictionary<String, Int> = [:]
+
+    /// The variables of the module described, for the compile unit.
+    var globals: LlvmMetadata[>..] = []
+
+    /// The module's flags, in the order they were said.
+    var flags: LlvmMetadata[>..] = []
+
+    /// The compile unit, once it is asked for, and what it says.
+    var unit: LlvmMetadata? = none
+    var unitFile: LlvmMetadata = LlvmMetadata(handle: 0)
+    var producer: String = ""
+    var optimised: Bool = false
+
+    public init() { }
+
+    // ---- The program's places --------------------------------------------
+
+    /// A file of the source, in the directory, and its text where the line
+    /// table carries it (LLVMDIBuilderCreateFile; the text, which the C API
+    /// does not take, the shim's).
+    public fn file(_ name: String, directory: String, source: String? = none) -> LlvmMetadata {
+        let text = TextBuilder("!DIFile(filename: ")
+        LlvmDebugBuilder.quote(text, name)
+        text.append(", directory: ")
+        LlvmDebugBuilder.quote(text, directory)
+        if let given = source {
+            text.append(", source: ")
+            LlvmDebugBuilder.quote(text, given)
+        }
+
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// The compile unit, of the file, which every function and variable
+    /// described names: a C unit, whose variables of the module are those
+    /// described, made complete by 'finalize' (LLVMDIBuilderCreateCompileUnit).
+    public fn compileUnit(_ file: LlvmMetadata, producer: String, optimised: Bool) -> LlvmMetadata {
+        let made = reserve()
+        unit = made
+        unitFile = file
+        self.producer = producer
+        self.optimised = optimised
+        return made
+    }
+
+    /// A function defined here, in the file and the unit (LLVMDIBuilderCreateFunction).
+    /// 'linkageName': the name it is linked by, where a debugger is to show
+    /// another. 'scopeLine': where its code starts. 'target': what it
+    /// forwards to, where it is a trampoline that a debugger steps through
+    /// (the shim's: the C API does not take it).
+    public fn function(_ name: String, linkageName: String? = none, file: LlvmMetadata, line: Int, type: LlvmMetadata, scopeLine: Int, artificial: Bool, unit: LlvmMetadata, target: String? = none) -> LlvmMetadata {
+        let text = TextBuilder("!DISubprogram(name: ")
+        LlvmDebugBuilder.quote(text, name)
+        if let linked = linkageName {
+            text.append(", linkageName: ")
+            LlvmDebugBuilder.quote(text, linked)
+        }
+
+        LlvmDebugBuilder.part(text, ", scope: ", file)
+        LlvmDebugBuilder.part(text, ", file: ", file)
+        text.append(", line: ")
+        text.append(line)
+        LlvmDebugBuilder.part(text, ", type: ", type)
+        text.append(", scopeLine: ")
+        text.append(scopeLine)
+        text.append(artificial ? ", flags: DIFlagArtificial, spFlags: DISPFlagDefinition" : ", spFlags: DISPFlagDefinition")
+        LlvmDebugBuilder.part(text, ", unit: ", unit)
+        if let forwarded = target {
+            text.append(", targetFuncName: ")
+            LlvmDebugBuilder.quote(text, forwarded)
+        }
+
+        text.append(")")
+        return node(text.build(), distinct: true)
+    }
+
+    /// A lexical block, in its scope (LLVMDIBuilderCreateLexicalBlock).
+    public fn lexicalBlock(_ scope: LlvmMetadata, file: LlvmMetadata, line: Int, column: Int) -> LlvmMetadata {
+        let text = TextBuilder()
+        LlvmDebugBuilder.part(text, "!DILexicalBlock(scope: ", scope)
+        LlvmDebugBuilder.part(text, ", file: ", file)
+        text.append(", line: ")
+        text.append(line)
+        text.append(", column: ")
+        text.append(column)
+        text.append(")")
+        return node(text.build(), distinct: true)
+    }
+
+    /// A place in the source, in a scope, and where the code there was
+    /// inlined at, if it was (LLVMDIBuilderCreateDebugLocation).
+    public fn location(line: Int, column: Int, _ scope: LlvmMetadata, inlinedAt: LlvmMetadata? = none) -> LlvmMetadata {
+        let text = TextBuilder("!DILocation(line: ")
+        text.append(line)
+        text.append(", column: ")
+        text.append(column)
+        LlvmDebugBuilder.part(text, ", scope: ", scope)
+        if let at = inlinedAt {
+            LlvmDebugBuilder.part(text, ", inlinedAt: ", at)
+        }
+
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// A variable of the module, defined here, and how it is read: what a
+    /// variable's '!dbg' is (LLVMDIBuilderCreateGlobalVariableExpression).
+    /// 'local': its symbol is the unit's alone.
+    public fn globalVariable(_ name: String, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, local: Bool) -> LlvmMetadata {
+        let text = TextBuilder("!DIGlobalVariable(name: ")
+        LlvmDebugBuilder.quote(text, name)
+        LlvmDebugBuilder.part(text, ", scope: ", scope)
+        LlvmDebugBuilder.part(text, ", file: ", file)
+        text.append(", line: ")
+        text.append(line)
+        LlvmDebugBuilder.part(text, ", type: ", type)
+        text.append(local ? ", isLocal: true, isDefinition: true)" : ", isLocal: false, isDefinition: true)")
+        let variable = node(text.build(), distinct: true)
+        let said = TextBuilder()
+        LlvmDebugBuilder.part(said, "!DIGlobalVariableExpression(var: ", variable)
+        said.append(", expr: !DIExpression())")
+        let expression = node(said.build())
+        globals.append(expression)
+        return expression
+    }
+
+    /// A local variable, or the function's parameter of that number from 1
+    /// where 'argument' is one (LLVMDIBuilderCreateAutoVariable,
+    /// LLVMDIBuilderCreateParameterVariable). 'artificial': the compiler's,
+    /// which a debugger leaves out of what it shows.
+    public fn variable(_ name: String, argument: Int = 0, _ scope: LlvmMetadata, file: LlvmMetadata, line: Int, type: LlvmMetadata, artificial: Bool = false) -> LlvmMetadata {
+        let text = TextBuilder("!DILocalVariable(name: ")
+        LlvmDebugBuilder.quote(text, name)
+        if argument > 0 {
+            text.append(", arg: ")
+            text.append(argument)
+        }
+
+        LlvmDebugBuilder.part(text, ", scope: ", scope)
+        LlvmDebugBuilder.part(text, ", file: ", file)
+        text.append(", line: ")
+        text.append(line)
+        LlvmDebugBuilder.part(text, ", type: ", type)
+        text.append(artificial ? ", flags: DIFlagArtificial)" : ")")
+        return node(text.build())
+    }
+
+    // ---- Types ------------------------------------------------------------
+
+    /// LLVMDIBuilderCreateBasicType.
+    public fn basicType(_ name: String, bits: Int, _ encoding: LlvmDwarfEncoding) -> LlvmMetadata {
+        let text = TextBuilder("!DIBasicType(name: ")
+        LlvmDebugBuilder.quote(text, name)
+        text.append(", size: ")
+        text.append(bits)
+        text.append(", encoding: ")
+        text.append(match encoding {
+            case .Signed       => "DW_ATE_signed"
+            case .Unsigned     => "DW_ATE_unsigned"
+            case .SignedChar   => "DW_ATE_signed_char"
+            case .UnsignedChar => "DW_ATE_unsigned_char"
+            case .Boolean      => "DW_ATE_boolean"
+            case .Float        => "DW_ATE_float"
+            case .Utf          => "DW_ATE_UTF"
+        })
+
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// A pointer of 64 bits to a type, or to nothing described
+    /// (LLVMDIBuilderCreatePointerType).
+    public fn pointerType(to target: LlvmMetadata?) -> LlvmMetadata {
+        let text = TextBuilder()
+        LlvmDebugBuilder.part(text, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: ", target)
+        text.append(", size: 64)")
+        return node(text.build())
+    }
+
+    /// Another name for a type, or for nothing described
+    /// (LLVMDIBuilderCreateTypedef). 'reserved': made as that node.
+    public fn typedef(_ name: String, _ target: LlvmMetadata?, as reserved: LlvmMetadata? = none) -> LlvmMetadata {
+        let text = TextBuilder("!DIDerivedType(tag: DW_TAG_typedef, name: ")
+        LlvmDebugBuilder.quote(text, name)
+        LlvmDebugBuilder.part(text, ", baseType: ", target)
+        text.append(")")
+        return made(text.build(), reserved)
+    }
+
+    /// A member of a struct or a union, its size and where it is in bits
+    /// (LLVMDIBuilderCreateMemberType). 'artificial': the compiler's.
+    public fn member(_ name: String, _ type: LlvmMetadata?, bits: Int, offset: Int, artificial: Bool = false) -> LlvmMetadata {
+        let text = TextBuilder("!DIDerivedType(tag: DW_TAG_member, name: ")
+        LlvmDebugBuilder.quote(text, name)
+        LlvmDebugBuilder.part(text, ", baseType: ", type)
+        text.append(", size: ")
+        text.append(bits)
+        text.append(", offset: ")
+        text.append(offset)
+        text.append(artificial ? ", flags: DIFlagArtificial)" : ")")
+        return node(text.build())
+    }
+
+    /// A struct of its members, or a union of them where they are 'overlapping'
+    /// (LLVMDIBuilderCreateStructType, LLVMDIBuilderCreateUnionType).
+    /// 'reserved': made as that node.
+    public fn structure(_ name: String, bits: Int, _ members: LlvmMetadata[>..], overlapping: Bool = false, as reserved: LlvmMetadata? = none) -> LlvmMetadata {
+        let text = TextBuilder(overlapping ? "!DICompositeType(tag: DW_TAG_union_type, name: " : "!DICompositeType(tag: DW_TAG_structure_type, name: ")
+        LlvmDebugBuilder.quote(text, name)
+        text.append(", size: ")
+        text.append(bits)
+        LlvmDebugBuilder.list(text, ", elements: !{", members)
+        text.append(")")
+        return made(text.build(), reserved)
+    }
+
+    /// A C array of the type's elements, of a size in bits where it has one
+    /// (LLVMDIBuilderCreateArrayType), its count the subrange's.
+    public fn array(of element: LlvmMetadata, bits: Int? = none, _ subrange: LlvmMetadata) -> LlvmMetadata {
+        let text = TextBuilder()
+        LlvmDebugBuilder.part(text, "!DICompositeType(tag: DW_TAG_array_type, baseType: ", element)
+        if let size = bits {
+            text.append(", size: ")
+            text.append(size)
+        }
+
+        LlvmDebugBuilder.part(text, ", elements: !{", subrange)
+        text.append("})")
+        return node(text.build())
+    }
+
+    /// A vector of the processor's, as C's vector types are
+    /// (LLVMDIBuilderCreateVectorType).
+    public fn vector(of element: LlvmMetadata?, bits: Int, _ subrange: LlvmMetadata) -> LlvmMetadata {
+        let text = TextBuilder("!DICompositeType(tag: DW_TAG_array_type, baseType: ")
+        if let known = element {
+            LlvmText.node(text, "!", known.handle)
+        }
+
+        text.append(", size: ")
+        text.append(bits)
+        LlvmDebugBuilder.part(text, ", flags: DIFlagVector, elements: !{", subrange)
+        text.append("})")
+        return node(text.build())
+    }
+
+    /// How many elements an array has, -1 for as many as it may
+    /// (LLVMDIBuilderGetOrCreateSubrange).
+    public fn subrange(count: Int) -> LlvmMetadata {
+        let text = TextBuilder("!DISubrange(count: ")
+        text.append(count)
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// An enumeration of the values named, of the bits of the base type
+    /// (LLVMDIBuilderCreateEnumerationType).
+    public fn enumeration(_ name: String, bits: Int, base: LlvmMetadata, _ enumerators: LlvmMetadata[>..]) -> LlvmMetadata {
+        let text = TextBuilder("!DICompositeType(tag: DW_TAG_enumeration_type, name: ")
+        LlvmDebugBuilder.quote(text, name)
+        text.append(", size: ")
+        text.append(bits)
+        LlvmDebugBuilder.part(text, ", baseType: ", base)
+        LlvmDebugBuilder.list(text, ", elements: !{", enumerators)
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// LLVMDIBuilderCreateEnumerator.
+    public fn enumerator(_ name: String, _ value: Int) -> LlvmMetadata {
+        let text = TextBuilder("!DIEnumerator(name: ")
+        LlvmDebugBuilder.quote(text, name)
+        text.append(", value: ")
+        text.append(value)
+        text.append(")")
+        return node(text.build())
+    }
+
+    /// A function's type: what it gives, then what it takes, none where
+    /// nothing describes it (LLVMDIBuilderCreateSubroutineType).
+    public fn subroutine(_ types: LlvmMetadata?[>..]) -> LlvmMetadata {
+        let text = TextBuilder("!DISubroutineType(types: !{")
+        for i in 0..<types.count {
+            LlvmDebugBuilder.part(text, i == 0 ? "" : ", ", types[i])
+        }
+
+        text.append("})")
+        return node(text.build())
+    }
+
+    /// A node to be made later, which others may refer to before it is
+    /// (LLVMDIBuilderCreateReplaceableCompositeType): a type that refers to
+    /// itself.
+    public fn reserve() -> LlvmMetadata {
+        nodes.append("")
+        return LlvmMetadata(handle: nodes.count - 1)
+    }
+
+    /// Makes a reserved node what another is: its uses use that
+    /// (LLVMMetadataReplaceAllUsesWith). The text has both, the same.
+    public fn replace(_ reserved: LlvmMetadata, with made: LlvmMetadata) {
+        let body = nodes[made.handle]
+        nodes[reserved.handle] = "!\(reserved.handle) = " + body.slice(from: "!\(made.handle) = ".count, to: body.count)
+    }
+
+    // ---- The module -------------------------------------------------------
+
+    /// A flag of the module's, of a number (LLVMAddModuleFlag).
+    public fn flag(_ behavior: LlvmFlagBehavior, _ key: String, _ value: Int) {
+        let text = TextBuilder(match behavior {
+            case .Warning => "!{i32 2, !\""
+            case .Most    => "!{i32 7, !\""
+        })
+
+        text.append(key)
+        text.append("\", i32 ")
+        text.append(value)
+        text.append("}")
+        flags.append(node(text.build()))
+    }
+
+    /// Makes what is said of the module complete: the compile unit, with the
+    /// variables described (LLVMDIBuilderFinalize).
+    public fn finalize() {
+        guard let made = unit else {
+            return
+        }
+
+        let text = TextBuilder("!")
+        text.append(made.handle)
+        LlvmDebugBuilder.part(text, " = distinct !DICompileUnit(language: DW_LANG_C, file: ", unitFile)
+        text.append(", producer: ")
+        LlvmDebugBuilder.quote(text, producer)
+        text.append(optimised ? ", isOptimized: true" : ", isOptimized: false")
+        text.append(", runtimeVersion: 0, emissionKind: FullDebug, globals: ")
+        if globals.isEmpty {
+            text.append("!{}")
+        } else {
+            let list = TextBuilder()
+            LlvmDebugBuilder.list(list, "!{", globals)
+            LlvmText.node(text, "!", node(list.build()).handle)
+        }
+
+        text.append(")")
+        nodes[made.handle] = text.build()
+    }
+
+    /// The module's debug information as text, after its variables: the
+    /// unit, the flags and every node, once it is 'finalize'd.
+    public fn print(_ output: TextBuilder) {
+        output.append("\n!llvm.dbg.cu = !{")
+        if let made = unit {
+            LlvmText.node(output, "!", made.handle)
+        }
+
+        LlvmDebugBuilder.list(output, "}\n!llvm.module.flags = !{", flags)
+        output.append("\n\n")
+        for made in nodes {
+            output.append(made)
+            output.append("\n")
+        }
+    }
+
+    // ---- The text ---------------------------------------------------------
+
+    /// A node of the text; one made again is the first.
+    fn node(_ body: String, distinct: Bool = false) -> LlvmMetadata {
+        if !distinct, let existing = unique[body] {
+            return LlvmMetadata(handle: existing)
+        }
+
+        let number = nodes.count
+        nodes.append(distinct ? "!\(number) = distinct \(body)" : "!\(number) = \(body)")
+        if !distinct {
+            unique[body] = number
+        }
+
+        return LlvmMetadata(handle: number)
+    }
+
+    /// The same, or the reserved node made so.
+    fn made(_ body: String, _ reserved: LlvmMetadata?) -> LlvmMetadata {
+        guard let into = reserved else {
+            return node(body)
+        }
+
+        nodes[into.handle] = "!\(into.handle) = \(body)"
+        return into
+    }
+
+    /// What comes before a node, and the node, 'null' for none.
+    static fn part(_ text: TextBuilder, _ before: String, _ node: LlvmMetadata?) {
+        text.append(before)
+        if let known = node {
+            LlvmText.node(text, "!", known.handle)
+        } else {
+            text.append("null")
+        }
+    }
+
+    /// Nodes, after what comes before them and with a comma between two, and
+    /// the brace that ends them.
+    static fn list(_ text: TextBuilder, _ before: String, _ nodes: LlvmMetadata[>..]) {
+        text.append(before)
+        for i in 0..<nodes.count {
+            LlvmText.node(text, i == 0 ? "!" : ", !", nodes[i].handle)
+        }
+
+        text.append("}")
+    }
+
+    /// A metadata string, with a backslash, a quote and a control character
+    /// escaped as '\XX'.
+    static fn quote(_ output: TextBuilder, _ text: String) {
+        let all = text.utf8Bytes()
+        var plain = true
+        for b in all {
+            if b == 0x5C || b == 0x22 || b < 0x20 || b == 0x7F {
+                plain = false
+                break
+            }
+        }
+
+        output.append("\"")
+        if plain {
+            output.append(text)
+            output.append("\"")
+            return
+        }
+
+        var copied = 0
+        var i = 0
+        while i < all.count {
+            let b = all[i]
+            if b == 0x5C || b == 0x22 || b < 0x20 || b == 0x7F {
+                if copied < i {
+                    output.append(.fromUtf8Lossy(all[copied..<i]))
+                }
+
+                output.append('\\')
+                output.append(LlvmText.digit(b >> 4))
+                output.append(LlvmText.digit(b & 0xF))
+                copied = i + 1
+            }
+
+            i += 1
+        }
+
+        if copied < all.count {
+            output.append(.fromUtf8Lossy(all[copied..<all.count]))
+        }
+
+        output.append("\"")
+    }
+}

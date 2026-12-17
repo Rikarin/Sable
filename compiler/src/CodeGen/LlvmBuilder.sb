@@ -199,11 +199,33 @@ public union LlvmAttribute {
 
     /// Seldom called.
     Cold
+
+    /// Never returns.
+    NoReturn
     NoUnwind
     WillReturn
 
     /// Neither reads nor writes memory.
     NoMemory
+
+    /// Reads memory and writes none.
+    ReadsMemory
+
+    /// Reads only what its arguments point to, and writes nothing.
+    ReadsArguments
+
+    /// Frees no memory.
+    NoFree
+
+    /// Waits for no other thread.
+    NoSync
+
+    /// What it gives is new memory of the size its parameter of that number
+    /// says, from 0.
+    AllocationSize(Int)
+
+    /// The argument is a constant.
+    Immediate
 
     /// A call of a function LLVM knows by its name, left as it is.
     NoBuiltin
@@ -261,9 +283,17 @@ public enum LlvmLinkage {
     /// The program's other units', and nobody's outside it.
     Hidden
 
-    /// One of several units' alike, of which the linker keeps one: hidden too.
+    /// One of several units' alike, of which the linker keeps one.
+    Once
+
+    /// The same, hidden too.
     HiddenOnce
     Internal
+
+    /// The program's, never another library's that it loads: an exported
+    /// global of a program not in units. The C API sets no 'dso_local': the
+    /// shim's (GlobalValue::setDSOLocal, docs/05 §5.8).
+    Local
 
     /// The same of one that the units may leave unused, and is kept.
     HiddenKept
@@ -293,6 +323,9 @@ public final class LlvmModule {
     /// The functions declared, by name.
     var declared: Set<String> = Set()
 
+    /// The COMDATs made, by name.
+    var comdats: Set<String> = Set()
+
     /// The declarations' text, in the order they were made.
     let declarations: TextBuilder = TextBuilder()
 
@@ -305,6 +338,11 @@ public final class LlvmModule {
     /// A number for each constant asked about, by its text
     /// (LlvmBuilder.identity).
     var identities: Dictionary<String, Int> = [:]
+
+    /// The alias scopes' nodes ('aliasScope'), and the number of the next,
+    /// clear of the storage types' and the debug information's.
+    let aliasScopes: TextBuilder = TextBuilder()
+    var nextScope: Int = 9100000
 
     public init() { }
 
@@ -342,6 +380,25 @@ public final class LlvmModule {
 
     public fn declares(_ name: String) -> Bool => declared.contains(name)
 
+    /// The COMDAT of the name, of which the linker keeps one of each name,
+    /// made once (LLVMGetOrInsertComdat, LLVMSetComdatSelectionKind).
+    public fn comdat(_ name: String) {
+        if comdats.insert(name) {
+            declarations.append("$")
+            declarations.append(name)
+            declarations.append(" = comdat any\n")
+        }
+    }
+
+    /// Declares the intrinsics that say where a variable is to a debugger,
+    /// which LLVM declares itself as they are called
+    /// (LLVMGetIntrinsicDeclaration).
+    public fn declareDebugger() {
+        declared.insert("llvm.dbg.declare")
+        declared.insert("llvm.dbg.value")
+        declarations.append("declare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare void @llvm.dbg.value(metadata, metadata, metadata)\n")
+    }
+
     /// Keeps the functions of these names until they are linked, though
     /// nothing in the module seems to use them: their addresses are in
     /// 'llvm.compiler.used'. Said once (LLVMAddGlobal, LLVMSetLinkage,
@@ -377,6 +434,65 @@ public final class LlvmModule {
         initializer.output.append("\n")
     }
 
+    /// A scope of its own, in the one domain of the module's, of storage that
+    /// nothing else in a loop reads, and the list of it that an access's
+    /// '!alias.scope' and '!noalias' name (LLVMMDStringInContext2,
+    /// LLVMMDNodeInContext2).
+    public fn aliasScope() -> LlvmMetadata {
+        let text = aliasScopes
+        if text.isEmpty {
+            LlvmText.node(text, "!", nextScope)
+            LlvmText.node(text, " = distinct !{!", nextScope)
+            text.append(", !\"Sable arrays\"}\n")
+            nextScope += 1
+        }
+
+        let scope = nextScope
+        LlvmText.node(text, "!", scope)
+        LlvmText.node(text, " = distinct !{!", scope)
+        text.append(", !9100000}\n")
+        LlvmText.node(text, "!", scope + 1)
+        LlvmText.node(text, " = !{!", scope)
+        text.append("}\n")
+        nextScope += 2
+        return LlvmMetadata(handle: scope + 1)
+    }
+
+    /// The nodes of what storage an access is of (LlvmStorage, LlvmFact),
+    /// which every module has: an array's header (its count, its buffer) is
+    /// never a value, and an object's count of references and its flags (the
+    /// "reference count" words of its header) are neither, so a store to an
+    /// element or a field, or a retain, leaves them where LLVM last read
+    /// them; and a number is never a reference, so a store of one leaves the
+    /// array or the object a variable holds (docs/04 §3.8). And the empty
+    /// node of '!unpredictable' (LLVMMDNodeInContext2, LLVMMDStringInContext2).
+    public static var storageTypes: String => """
+        !9000011 = !{}
+        !9000000 = !{!"Sable TBAA"}
+        !9000001 = !{!"array header", !9000000, i64 0}
+        !9000002 = !{!"reference count", !9000000, i64 0}
+        !9000003 = !{!"value", !9000000, i64 0}
+        !9000004 = !{!"number", !9000003, i64 0}
+        !9000005 = !{!"reference", !9000003, i64 0}
+        !9000006 = !{!9000001, !9000001, i64 0}
+        !9000007 = !{!9000002, !9000002, i64 0}
+        !9000008 = !{!9000003, !9000003, i64 0}
+        !9000009 = !{!9000004, !9000004, i64 0}
+        !9000010 = !{!9000005, !9000005, i64 0}
+
+        """
+
+    /// Declares a variable that is defined elsewhere (LLVMAddGlobal):
+    /// 'threadLocal', each thread's own (LLVMSetThreadLocal); 'hidden', by
+    /// the program's other units (LLVMSetVisibility).
+    public fn declareVariable(_ name: String, _ type: LlvmType, threadLocal: Bool = false, hidden: Bool = false) {
+        initializer.output.append("@")
+        initializer.output.append(name)
+        initializer.output.append(threadLocal ? " = external thread_local global " : hidden ? " = external hidden global " : " = external global ")
+        initializer.output.append(type.spelling)
+        initializer.output.append("\n")
+    }
+
     /// The module as text: what it declares, the functions given, which are
     /// complete, and its variables (LLVMPrintModuleToString).
     public fn text(_ functions: LlvmBuilder[>..]) -> String {
@@ -403,16 +519,36 @@ public final class LlvmModule {
     /// it, so that equal ones may be one (LLVMSetUnnamedAddress). 'align':
     /// the bytes it is aligned to, or 0 for the type's own
     /// (LLVMSetAlignment). 'inComdat' as a function's
-    /// (LlvmBuilder.complete).
-    public fn constant(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, unnamed: Bool = false, align: Int = 0, inComdat: Bool = false) -> LlvmInitializer {
+    /// (LlvmBuilder.complete). 'section': the object file's section it goes
+    /// in, where it is not the linker's to choose (LLVMSetSection). 'debug':
+    /// what a debugger knows it as (LLVMGlobalSetMetadata).
+    public fn constant(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, unnamed: Bool = false, align: Int = 0, inComdat: Bool = false, section: String? = none, debug: LlvmMetadata? = none) -> LlvmInitializer {
         initializer.begin(name, type, linkage, unnamed ? "unnamed_addr constant " : "constant ", align, inComdat)
+        initializer.section = section
+        initializer.debug = debug
         return initializer
     }
 
     /// The same of one that may change, whose value is what it starts with.
-    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, align: Int = 0, inComdat: Bool = false) -> LlvmInitializer {
+    public fn variable(_ name: String, _ type: LlvmType, linkage: LlvmLinkage, align: Int = 0, inComdat: Bool = false, section: String? = none, debug: LlvmMetadata? = none) -> LlvmInitializer {
         initializer.begin(name, type, linkage, "global ", align, inComdat)
+        initializer.section = section
+        initializer.debug = debug
         return initializer
+    }
+
+    /// Keeps the functions and variables of these names in the object file
+    /// though nothing seems to use them: their addresses are in 'llvm.used'.
+    /// Said once (LLVMAddGlobal, LLVMSetLinkage, LLVMSetSection,
+    /// LLVMConstArray2, LLVMSetInitializer).
+    public fn use(_ names: String[>..]) {
+        let list = variable("llvm.used", .array(names.count, .pointer), linkage: .Appending, section: "llvm.metadata")
+        list.open()
+        for name in names {
+            list.address(name)
+        }
+
+        list.close()
     }
 }
 
@@ -432,6 +568,8 @@ public final class LlvmInitializer {
     var type: LlvmType? = none
     var align: Int = 0
     var inComdat: Bool = false
+    var section: String? = none
+    var debug: LlvmMetadata? = none
 
     /// The structs and arrays open, each in the one before, and how many
     /// parts of each there are.
@@ -486,6 +624,14 @@ public final class LlvmInitializer {
             default       => "zeroinitializer"
         })
 
+        finish()
+    }
+
+    /// All bits zero, as 'zero', which the text spells as an aggregate's
+    /// whatever the type: a global's start (LLVMConstNull).
+    public fn zeroes() {
+        _ = next()
+        output.append("zeroinitializer")
         finish()
     }
 
@@ -620,6 +766,11 @@ public final class LlvmInitializer {
             return
         }
 
+        if let named = section {
+            output.append(", section ")
+            LlvmText.quoted(output, named)
+        }
+
         if inComdat {
             output.append(", comdat")
         }
@@ -629,8 +780,14 @@ public final class LlvmInitializer {
             output.append(align)
         }
 
+        if let node = debug {
+            LlvmText.node(output, ", !dbg !", node.handle)
+        }
+
         output.append("\n")
         type = none
+        section = none
+        debug = none
     }
 }
 
@@ -1807,7 +1964,7 @@ struct LlvmText {
         case .MaximumUnsigned => "umax"
     }
 
-    /// The module has the nodes (LlvmEmitter.tbaaHeader and its like).
+    /// The module has the nodes (LlvmModule.storageTypes).
     static fn of(_ storage: LlvmStorage) -> String => match storage {
         case .ArrayHeader    => ", !tbaa !9000006"
         case .ReferenceCount => ", !tbaa !9000007"
@@ -1820,10 +1977,12 @@ struct LlvmText {
         case .External   => ""
         case .Exported   => "dllexport "
         case .Hidden     => "hidden "
+        case .Once       => "linkonce_odr "
         case .HiddenOnce => "linkonce_odr hidden "
         case .HiddenKept => "weak_odr hidden "
         case .Appending  => "appending "
         case .Internal   => "internal "
+        case .Local      => "dso_local "
         case .Private    => "private "
     }
 
@@ -1831,9 +1990,16 @@ struct LlvmText {
         case .AlwaysInline               => "alwaysinline"
         case .NoInline                   => "noinline"
         case .Cold                       => "cold"
+        case .NoReturn                   => "noreturn"
         case .NoUnwind                   => "nounwind"
         case .WillReturn                 => "willreturn"
         case .NoMemory                   => "memory(none)"
+        case .ReadsMemory                => "memory(read)"
+        case .ReadsArguments             => "memory(argmem: read)"
+        case .NoFree                     => "nofree"
+        case .NoSync                     => "nosync"
+        case .AllocationSize(let index)  => "allocsize(\(index))"
+        case .Immediate                  => "immarg"
         case .NoBuiltin                  => "nobuiltin"
         case .ZeroExtended               => "zeroext"
         case .SignExtended               => "signext"
@@ -2163,8 +2329,13 @@ extension LlvmBuilder {
     /// the function starts, and then those at its end.
     fn writeBody(_ text: TextBuilder) {
         for r in 0..<runs.count {
-            text.append(blocks[runs[r].block.handle].label)
-            text.append(":\n")
+            // An entry of no name has no label (LLVMAppendBasicBlockInContext with "").
+            let label = blocks[runs[r].block.handle].label
+            if !label.isEmpty {
+                text.append(label)
+                text.append(":\n")
+            }
+
             if r == 0 {
                 text.append(entry.build())
             }

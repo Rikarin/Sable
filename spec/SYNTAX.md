@@ -185,7 +185,12 @@ Module-level `let`s and `var`s, and types' static stored properties, are given
 their initial values once, on one thread, before `main` begins (and before a
 library's first function runs): each after the ones its initial value reads,
 itself or through the functions it calls, and otherwise in the order they are
-written. Reading one costs nothing but the read. Two that need each other have
+written. A package's come before those of the packages that import its
+modules, the program's own last, whichever package declares one and whether
+the program is compiled whole or unit by unit, so that one whose initial
+value registers something has done so before `main` (#1143). Reading one
+costs nothing but the read, but for a dependency's compiled apart, which
+checks first that it was set up. Two that need each other have
 no order, which is an error (S3411). A call through a protocol, or of a method
 subclasses override, may go to any of the program's types: what their own
 members read comes first too, where that leaves an order. For a value worked

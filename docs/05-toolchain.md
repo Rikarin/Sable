@@ -1926,10 +1926,14 @@ the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
 whole, which a note says, and `-v` why. A global of the standard library,
-or of a package other than the one holding the entry point, is set up the
-first time code reaches it, by the initialiser its own unit lowers (#755,
-#769): a dependency's unit taken from the cache shows no body to order it
-by. The unit holding the entry
+or of a package other than the one holding the entry point, is set up by
+the initialiser its own unit lowers, which a read runs the first time it
+reaches it (#755, #769): a dependency's unit taken from the cache shows no
+body to order it by. The standard library's wait for that; a package's
+are all reached as the program starts, by the unit holding the entry point,
+a package's after those of the packages whose modules it imports and before
+the program's own, in the order each package declares them, as the whole
+program sets them up (#1143). The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as

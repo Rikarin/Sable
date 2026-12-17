@@ -55,6 +55,10 @@ extension SilGen {
                 // where its code names it.
                 if (!all || setUpOnFirstUse(field)) && !ownsOrWhole(tree) {
                     otherGlobals.insert(field)
+                    if all && !patch && !SilGen.isStandardLibraryMember(field) && ofAnotherPackage(field) {
+                        startedGlobals.append(field)
+                    }
+
                     continue
                 }
 
@@ -296,7 +300,10 @@ extension SilGen {
     /// unit that sets up the program's globals cannot read the bodies their
     /// order would need of it (#769); the program's own units it reads as
     /// written (#522). Every unit decides the same from the declaration and
-    /// the entry point's package, which a dependency's never is.
+    /// the entry point's package, which a dependency's never is. A
+    /// package's is still made as the program starts, as the program's own
+    /// are (#1143): the unit the program starts in reaches each first
+    /// (startedGlobals); only the standard library's wait to be reached.
     fn setUpOnFirstUse(_ field: FieldSymbol) -> Bool {
         if lazyGlobals || evaluation != none || !field.hasInitializer || field.isConstant || field.exportName != none {
             return false
@@ -404,6 +411,7 @@ extension SilGen {
         }
 
         if globalFields.isEmpty {
+            lowerStartedGlobals()
             return
         }
 
@@ -472,6 +480,7 @@ extension SilGen {
         FunctionLowering(self, initFor, initFunction, source, .empty).lower(BoundBlock(syntax, [], statements))
         writingGlobals = false
         initFunction.removeUnreachableBlocks()
+        startGlobals(initFunction)
         var orderedFields: FieldSymbol[>..] = []
         for global in ordered {
             orderedFields.append(global.field)
@@ -495,6 +504,136 @@ extension SilGen {
 
         _ = entryBlock.append(ReturnInst(none))
         _ = silModule.add(deinitFunction)
+    }
+
+    /// The entry point's '$globals.init' and '$globals.deinit' where the
+    /// program has no global of its own to set up but its dependencies
+    /// have (startedGlobals): the one sets theirs up, the other has
+    /// nothing to do, as each is destroyed by the deinit its initialiser
+    /// handed the runtime.
+    fn lowerStartedGlobals() {
+        guard !startedGlobals.isEmpty, entrySymbol != none, !patch else {
+            return
+        }
+
+        let unit = FunctionType([], .unit)
+        let initFunction = SilFunction(SilGen.globalsInit, unit)
+        _ = initFunction.addBlock().append(ReturnInst(none))
+        startGlobals(initFunction)
+        _ = silModule.add(initFunction)
+        let deinitFunction = SilFunction(SilGen.globalsDeinit, unit)
+        _ = deinitFunction.addBlock().append(ReturnInst(none))
+        _ = silModule.add(deinitFunction)
+    }
+
+    /// Sets up, first in '$globals.init', each global of another package
+    /// the program starts with (startedGlobals): a package's after those
+    /// of the packages it imports (packageRank), each package's in the
+    /// order it declares them. Each is set up through its token, by the
+    /// initialiser its own unit lowers, so one that reads another set up
+    /// later sets that one up first, and none is set up twice.
+    fn startGlobals(_ initFunction: SilFunction) {
+        if startedGlobals.isEmpty || initFunction.blocks.isEmpty {
+            return
+        }
+
+        var keyed: (field: FieldSymbol, rank: Int, at: Int)[>..] = []
+        for (i, field) in startedGlobals.enumerated() {
+            var rank = Int.max
+            if let tree = compilation.treeOf(field.declarations[0]) {
+                rank = packageRank(tree)
+            }
+
+            keyed.append((field: field, rank: rank, at: i))
+        }
+
+        keyed.sort(by: { a, b in a.rank != b.rank ? a.rank < b.rank : a.at < b.at })
+        let entry = initFunction.blocks[0]
+        let rest = entry.instructions
+        entry.instructions = []
+        for each in keyed {
+            if let global = globalOf(each.field) {
+                let address = entry.append(GlobalAddrInst(global.name, global.type))
+                _ = entry.append(BuiltinInst(SilBuiltins.globalSetUp, .unit, [address]))
+            }
+        }
+
+        for instruction in rest {
+            _ = entry.append(instruction)
+        }
+    }
+
+    /// Where a file's package comes in the order the program's statics are
+    /// made in as it starts (#1143): the standard library's first (-1, each
+    /// of its globals set up on first use, none as the program starts),
+    /// then every other package after those whose modules its files import
+    /// (0 for one that imports none, else one more than the most of
+    /// theirs), the package of the entry point, and a file of no package,
+    /// last. The same in every unit and in the whole program.
+    fn packageRank(_ tree: SourceFile) -> Int {
+        if CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
+            return -1
+        }
+
+        guard let name = tree.packageName, name != entryPackage else {
+            return .max
+        }
+
+        if packageRanks == none {
+            packageRanks = SilGen.rankPackages(compilation.syntaxTrees)
+        }
+
+        return packageRanks?[name] ?? 0
+    }
+
+    /// Each package's rank (packageRank) of the files given: the packages
+    /// whose modules each package's files import, and the longest chain of
+    /// such imports below each.
+    static fn rankPackages(_ trees: SourceFile[>..]) -> Dictionary<String, Int> {
+        var owners: Dictionary<String, String> = [:]
+        for tree in trees {
+            if let name = tree.packageName, let declared = CoreLibrary.moduleOf(tree), !CoreLibrary.isStandardLibrary(declared) {
+                owners[declared] = name
+            }
+        }
+
+        var imports: Dictionary<String, Set<String>> = [:]
+        var ranks: Dictionary<String, Int> = [:]
+        for tree in trees {
+            guard let name = tree.packageName, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) else {
+                continue
+            }
+
+            ranks[name] = 0
+            for imported in tree.header.imports {
+                if let owner = owners[imported], owner != name {
+                    imports[name, default: Set<String>()].insert(owner)
+                }
+            }
+        }
+
+        // Packages do not import each other round: as many turns as there
+        // are packages settle every rank.
+        for _ in 0..<ranks.count {
+            var changed = false
+            for (name, below) in imports {
+                var rank = 0
+                for other in below {
+                    rank = rank.max(other: (ranks[other] ?? 0) + 1)
+                }
+
+                if rank > (ranks[name] ?? 0) {
+                    ranks[name] = rank
+                    changed = true
+                }
+            }
+
+            if !changed {
+                break
+            }
+        }
+
+        return ranks
     }
 
     /// The body of a function, lowered as a function of the module named

@@ -6581,7 +6581,13 @@ closure runs and a panic in it is reported as not caught.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
   a chunk is a class whose every access is checked, and which is empty once
-  its body returns. `parallelSplit(at:)`, of an array, a chunk, or two of
+  its body returns. `parallelModifyChunks(of:in:)` gives the same chunk of
+  two to four arrays as parameters; of more (a bake's row of fifteen
+  channels, a struct's fields), each array is held by a Sendable
+  `ChunkedArray` the loop lists, and the body asks each for its chunk of the
+  `ChunkRun` its thread was given, since there are no parameter packs: the
+  loop has each array until it returns, so one listed twice, by two loops at
+  once, or not listed stops the program (#1141). `parallelSplit(at:)`, of an array, a chunk, or two of
   each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
   two halves, uneven and decided as the program runs, changed in two tasks
   and split again, for a recursive build (a BVH's) that writes disjoint

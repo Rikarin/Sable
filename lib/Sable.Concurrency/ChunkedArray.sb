@@ -1,0 +1,352 @@
+module Sable.Concurrency
+
+// Any number of arrays changed a chunk at a time, the same places of each:
+// what `parallelModifyChunks(of:in:)` does for two to four arrays, for as
+// many as a loop lists. The language has no parameter packs, so a body
+// cannot be given a chunk of each of a list of arrays of different element
+// types as parameters of its own; it is given the run of places its thread
+// has, and asks each array for its chunk there. An array lent so is held by
+// a Sendable handle, which a loop lends to one loop at a time: a run is of
+// one loop, and a handle lends chunks only for a run of the loop it is lent
+// to, so no two threads have chunks that overlap.
+
+/// What a parallel loop lends its threads a chunk at a time, as
+/// `parallelModifyChunks(of:in:)` lists it: a `ChunkedArray`, whatever its
+/// element.
+///
+/// ```sable
+/// let names = ChunkedArray(["a", "b"])
+/// let sizes = ChunkedArray([0, 0])
+/// let listed: (any ChunkLending)[>..] = [names, sizes]
+/// assert(listed.count == 2 && listed[0].count == 2)
+/// ```
+public protocol ChunkLending: Sendable {
+    /// How many elements it has.
+    var count: Int { get }
+
+    /// Lent to the loop, until `giveBack`: none other may have it meanwhile.
+    /// Only a loop has a loan to give, so only a loop lends.
+    fn lend(to loan: ChunkLoan)
+
+    /// Given back by the loop it was lent to.
+    fn giveBack(from loan: ChunkLoan)
+}
+
+/// A parallel loop's claim on the `ChunkedArray`s it lists, for as long as
+/// it runs: made only by the loop, so no other code lends one. While a loop
+/// has an array, it is not taken.
+///
+/// ```sable
+/// let xs = ChunkedArray([1, 2])
+/// parallelModifyChunks(of: 1, in: [xs]) { run in
+///     xs.chunk(run)[0] += 1
+/// }
+/// assert(xs.take() == [2, 3])
+/// ```
+public struct ChunkLoan: Sendable {
+    // A number no other loop has while this one runs.
+    let number: Int
+
+    init(_ number: Int) {
+        self.number = number
+    }
+}
+
+/// An array whose chunks a parallel loop lends to its threads, for a body
+/// that changes the same run of many arrays — more than the four
+/// `parallelModifyChunks(of:in:)` takes as parameters, or the fields of a
+/// struct of channels: a texture bake writing a row of each of fifteen
+/// channels from the one set of rays. Sendable, so a struct of them crosses
+/// to the threads; a chunk of it is had only through the run a thread was
+/// given (`chunk(_:)`). Nothing is copied, if the array given is this one's
+/// alone; `take()` gives it back.
+///
+/// ```sable
+/// struct Channels {
+///     let red: ChunkedArray<Int>
+///     let lit: ChunkedArray<Bool>
+/// }
+///
+/// let channels = Channels(red: ChunkedArray([1, 2, 3, 4, 5, 6]), lit: ChunkedArray([]))
+/// parallelModifyChunks(of: 3, in: [channels.red, channels.lit]) { run in
+///     let red = channels.red.chunk(run)
+///     red.modifyEach { $0 *= 10 }
+///     assert(channels.lit.chunk(run).count == 0)
+/// }
+/// assert(channels.red.take() == [10, 20, 30, 40, 50, 60])
+/// ```
+@immutable
+public final class ChunkedArray<Element: Sendable>: ChunkLending {
+    // The array, in raw memory of its own; reached only by the one that set
+    // `lender` from 0: a loop's number while it is lent, -1 while `take`
+    // has it.
+    let cell: RawPtr<Element[>..]>
+    let lender: Atomic<Int>
+
+    // Where its elements lie while it is lent, and how many there are.
+    let start: Atomic<Int>
+    let length: Atomic<Int>
+
+    /// A handle holding the array.
+    ///
+    /// ```sable
+    /// let heights = ChunkedArray([1.0, 2.0])
+    /// assert(heights.count == 2)
+    /// ```
+    public init(_ elements: Element[>..]) {
+        lender = Atomic(0)
+        start = Atomic(0)
+        length = Atomic(elements.count)
+        Runtime.share(elements)
+        unsafe {
+            cell = .allocate(count: 1)
+            cell.initialize(to: elements)
+        }
+    }
+
+    deinit {
+        unsafe {
+            cell.deinitialize()
+            cell.deallocate()
+        }
+    }
+
+    /// How many elements it has: 0 for a channel that is not there.
+    public var count: Int => length.load(ordering: .Relaxed)
+
+    /// The array, taken out: the handle is empty after. Not while a loop
+    /// has it.
+    ///
+    /// ```sable
+    /// let ids = ChunkedArray([7, 8])
+    /// assert(ids.take() == [7, 8])
+    /// assert(ids.count == 0 && ids.take().isEmpty)
+    /// ```
+    public fn take() -> Element[>..] {
+        precondition(lender.compareExchange(expected: 0, desired: -1).exchanged, "the array is lent to a loop")
+        defer {
+            lender.store(0)
+        }
+
+        length.store(0)
+        unsafe {
+            let elements = cell.move()
+            cell.initialize(to: [])
+            return elements
+        }
+    }
+
+    /// The array's chunk at the run's places — none if the array is empty,
+    /// a channel not there — for as long as the body the run was given to
+    /// runs, as `parallelModifyChunks(of:)` gives its body one. The array
+    /// must be one the run's loop lists.
+    ///
+    /// ```sable
+    /// let xs = ChunkedArray([1, 2, 3, 4])
+    /// parallelModifyChunks(columnsOf: 2, in: [xs]) { run in
+    ///     let column = xs.chunk(run)
+    ///     column[1] += column[0]
+    /// }
+    /// assert(xs.take() == [1, 2, 4, 6])
+    /// ```
+    public fn chunk(_ run: ChunkRun) -> ArrayChunk<Element> {
+        precondition(run.loan != 0 && lender.load(ordering: .Relaxed) == run.loan, "the array is not one the run's loop lists")
+        let chunk: ArrayChunk<Element>
+        unsafe {
+            chunk = ArrayChunk(RawPtr(address: start.load(ordering: .Relaxed)))
+        }
+
+        chunk.cover(run.layout, run.piece, run.after, length.load(ordering: .Relaxed) > 0)
+        run.lent.append(chunk)
+        return chunk
+    }
+
+    /// Lent to the loop, until it gives it back: what
+    /// `parallelModifyChunks(of:in:)` does with each array it lists.
+    public fn lend(to loan: ChunkLoan) {
+        precondition(lender.compareExchange(expected: 0, desired: loan.number).exchanged, "the array is lent to a loop already")
+        unsafe {
+            var elements = cell.move()
+            start.store(elements.withMutablePointer { $0.address }, ordering: .Relaxed)
+            cell.initialize(to: move elements)
+        }
+    }
+
+    /// Given back by the loop it was lent to, as that loop returns.
+    public fn giveBack(from loan: ChunkLoan) {
+        precondition(lender.load() == loan.number, "the array is not lent to the loop")
+        start.store(0, ordering: .Relaxed)
+        lender.store(0)
+    }
+}
+
+// What a run ends when the body it was given to returns.
+protocol ChunkEnding {
+    fn end()
+}
+
+extension ArrayChunk: ChunkEnding { }
+
+/// The run of places a thread of `parallelModifyChunks(of:in:)` over
+/// `ChunkedArray`s was given: each array's chunk there is `chunk(run)` of
+/// it. Not Sendable, and of no use once the body has returned.
+///
+/// ```sable
+/// let xs = ChunkedArray([0, 0, 0, 0, 0])
+/// parallelModifyChunks(of: 2, in: [xs]) { run in
+///     assert(run.count == 2 || (run.startIndex == 4 && run.count == 1))
+///     assert(run.stride == 1)
+///     xs.chunk(run)[0] = run.startIndex
+/// }
+/// assert(xs.take() == [0, 0, 2, 0, 4])
+/// ```
+public final class ChunkRun {
+    var loan: Int
+    let layout: ChunkLayout
+    var piece: Int = 0
+    var after: Int = 0
+
+    // The chunks lent for the piece, ended as it ends.
+    var lent: (any ChunkEnding)[>..] = []
+
+    init(_ loan: Int, _ layout: ChunkLayout) {
+        self.loan = loan
+        self.layout = layout
+    }
+
+    /// Where the run starts in each array.
+    public var startIndex: Int {
+        get {
+            return layout.width > 0 ? piece : piece * (layout.size == 0 ? 1 : layout.size)
+        }
+    }
+
+    /// How many places it has: each present array's chunk has as many.
+    public var count: Int {
+        get {
+            if layout.width > 0 {
+                return layout.total / layout.width
+            }
+
+            let each = layout.size == 0 ? 1 : layout.size
+            let end = after * each
+            return (end < layout.total ? end : layout.total) - piece * each
+        }
+    }
+
+    /// How far apart in each array its places are: 1 for a run, a row's
+    /// length for a column.
+    public var stride: Int => layout.width > 0 ? layout.width : 1
+
+    fn endPiece() {
+        for chunk in lent {
+            chunk.end()
+        }
+
+        lent.removeAll(keepingCapacity: true)
+    }
+}
+
+/// As `parallelModifyChunks(of:in:)` of two to four arrays, of any number of
+/// them, each held by a `ChunkedArray`: the body is given the run of places
+/// its thread has, and takes each array's chunk there with `chunk(run)` —
+/// the arrays it lists, and no other. A list may hold a struct's fields, a
+/// channel each; an array may be empty where the others are not, for a
+/// channel that is not there, and its chunks are empty. Nothing is copied.
+///
+/// The loop has each array until it returns: one listed twice, or by two
+/// loops at once, stops the program.
+///
+/// ```sable
+/// // Five channels of 2×3 texels, a row at a time.
+/// let r = ChunkedArray([1, 2, 3, 4, 5, 6])
+/// let g = ChunkedArray([0, 0, 0, 0, 0, 0])
+/// let b = ChunkedArray([0, 0, 0, 0, 0, 0])
+/// let a = ChunkedArray<Int>([])
+/// let row = ChunkedArray([0, 0, 0, 0, 0, 0])
+/// parallelModifyChunks(of: 3, in: [r, g, b, a, row]) { run in
+///     let (rc, gc, bc, rows) = (r.chunk(run), g.chunk(run), b.chunk(run), row.chunk(run))
+///     for i in 0..<run.count {
+///         gc[i] = rc[i] * 2
+///         bc[i] = rc[i] * 3
+///         rows[i] = run.startIndex / 3
+///     }
+/// }
+/// assert(g.take() == [2, 4, 6, 8, 10, 12] && b.take() == [3, 6, 9, 12, 15, 18])
+/// assert(row.take() == [0, 0, 0, 1, 1, 1] && a.count == 0)
+/// ```
+public fn parallelModifyChunks<E: Error>(of size: Int, in arrays: (any ChunkLending)[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(commonCount(arrays), size: size), arrays, degree, grain, body)
+}
+
+/// As `parallelModifyChunks(of:in:)` of `ChunkedArray`s, the arrays taken as
+/// rows `width` elements long, and a run for each column, as
+/// `parallelModifyChunks(columnsOf:in:)` takes two to four arrays.
+///
+/// ```sable
+/// let heights = ChunkedArray([1, 2, 3, 4])
+/// let steps = ChunkedArray([0, 0, 0, 0])
+/// parallelModifyChunks(columnsOf: 2, in: [heights, steps]) { run in
+///     let h = heights.chunk(run)
+///     steps.chunk(run)[1] = h[1] - h[0]
+/// }
+/// assert(steps.take() == [0, 0, 2, 2])
+/// ```
+public fn parallelModifyChunks<E: Error>(columnsOf width: Int, in arrays: (any ChunkLending)[:], degree: Int = 0, grain: Int = 1, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
+    try modifyChunks(ChunkLayout(commonCount(arrays), columnsOf: width), arrays, degree, grain, body)
+}
+
+fn commonCount(_ arrays: (any ChunkLending)[:]) -> Int {
+    var counts: Int[>..] = []
+    for array in arrays {
+        counts.append(array.count)
+    }
+
+    return ChunkLayout.common(counts)
+}
+
+fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:], _ degree: Int, _ grain: Int, _ body: @Sendable (ChunkRun) throws(E) -> Void) throws(E) {
+    // The loop's number: the address of a cell of its own, which no other
+    // loop has while this one runs.
+    let cell: RawPtr<Int>
+    unsafe {
+        cell = .allocate(count: 1)
+    }
+
+    let loan = ChunkLoan(cell.address)
+
+    var lent = 0
+    defer {
+        var i = 0
+        while i < lent {
+            arrays[i].giveBack(from: loan)
+            i += 1
+        }
+
+        unsafe {
+            cell.deallocate()
+        }
+    }
+
+    while lent < arrays.count {
+        arrays[lent].lend(to: loan)
+        lent += 1
+    }
+
+    try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken) throws(E) in
+        let run = ChunkRun(loan.number, layout)
+        defer {
+            run.endPiece()
+            run.loan = 0
+        }
+
+        var piece = taken.lowerBound
+        while piece < taken.upperBound {
+            run.piece = piece
+            run.after = layout.next(piece, taken)
+            try body(run)
+            run.endPiece()
+            piece = run.after
+        }
+    }
+}

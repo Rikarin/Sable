@@ -1,0 +1,210 @@
+module UnmanagedTests
+
+// Unmanaged (Sable.Core): a class instance handed to C as a callback's user
+// data, held for it or not, and taken back; C's own sort calling back with it.
+
+import Sable.Diagnostics
+import Sable.Interop
+import Sable.Testing
+
+final class Tally {
+    var calls = 0
+    let gone: Gone
+
+    init(_ gone: Gone) {
+        self.gone = gone
+    }
+
+    deinit {
+        gone.count += 1
+    }
+}
+
+final class Gone {
+    var count = 0
+}
+
+@test
+fn aRetainedObjectLivesUntilItIsReleased() {
+    let gone = Gone()
+    var context = RawPtr<Opaque>.null
+    do {
+        let tally = Tally(gone)
+        context = Unmanaged.passRetained(tally).toOpaque()
+        expect(!context.isNull)
+        // Unretained, the same object at the same address.
+        expect(Unmanaged.passUnretained(tally).toOpaque() == context)
+        expect(Unmanaged<Tally>.fromOpaque(context) == Unmanaged.passUnretained(tally))
+    }
+
+    // The pointer's hold alone keeps it.
+    assertEqual(gone.count, 0)
+    unsafe {
+        let seen = Unmanaged<Tally>.fromOpaque(context).takeUnretainedValue()
+        seen.calls += 1
+    }
+
+    assertEqual(gone.count, 0)
+    unsafe {
+        // A second hold, and both let go.
+        Unmanaged<Tally>.fromOpaque(context).retain()
+        Unmanaged<Tally>.fromOpaque(context).release()
+        assertEqual(gone.count, 0)
+        assertEqual(Unmanaged<Tally>.fromOpaque(context).takeUnretainedValue().calls, 1)
+        Unmanaged<Tally>.fromOpaque(context).release()
+    }
+
+    assertEqual(gone.count, 1)
+}
+
+@test
+fn takingTheRetainedValueMovesTheHold() {
+    let gone = Gone()
+    var context = RawPtr<Opaque>.null
+    do {
+        context = Unmanaged.passRetained(Tally(gone)).toOpaque()
+    }
+
+    assertEqual(gone.count, 0)
+    unsafe {
+        let back = Unmanaged<Tally>.fromOpaque(context).takeRetainedValue()
+        back.calls = 3
+        // The caller's now, as long as it holds it.
+        assertEqual(gone.count, 0)
+    }
+
+    assertEqual(gone.count, 1)
+}
+
+@test
+fn anUnretainedObjectIsHeldByNothingElse() {
+    let gone = Gone()
+    do {
+        let tally = Tally(gone)
+        let context = Unmanaged.passUnretained(tally).toOpaque()
+        unsafe {
+            Unmanaged<Tally>.fromOpaque(context).takeUnretainedValue().calls += 2
+        }
+
+        assertEqual(tally.calls, 2)
+    }
+
+    assertEqual(gone.count, 1)
+}
+
+@test
+fn noObjectIsNotTaken() {
+    expectPanic("an Unmanaged of no object was taken") {
+        unsafe {
+            _ = Unmanaged<Tally>.fromOpaque(RawPtr<Opaque>.null).takeUnretainedValue()
+        }
+    }
+}
+
+// ---- C calling back with the object as its user data -----------------------
+
+// C's sort that passes the caller's pointer to the comparison: qsort_r on
+// Linux (the context last) and macOS (first, and given before the function),
+// qsort_s on Windows (first).
+#if os(linux)
+@extern("c", "qsort_r")
+unsafe fn sortWith(_ base: RawPtr<Opaque>, _ count: CSize, _ size: CSize,
+    _ compare: CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<Opaque>) -> CInt>, _ context: RawPtr<Opaque>)
+
+fn sort(_ base: RawPtr<Opaque>, _ count: Int, _ context: RawPtr<Opaque>) {
+    unsafe {
+        sortWith(base, CSize(count), 4, cFunction { (a: RawPtr<Opaque>, b: RawPtr<Opaque>, user: RawPtr<Opaque>) in compare(user, a, b) }, context)
+    }
+}
+#elseif os(macos)
+@extern("c", "qsort_r")
+unsafe fn sortWith(_ base: RawPtr<Opaque>, _ count: CSize, _ size: CSize, _ context: RawPtr<Opaque>,
+    _ compare: CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<Opaque>) -> CInt>)
+
+fn sort(_ base: RawPtr<Opaque>, _ count: Int, _ context: RawPtr<Opaque>) {
+    unsafe {
+        sortWith(base, CSize(count), 4, context, cFunction(compare))
+    }
+}
+#elseif os(windows)
+@extern("c", "qsort_s")
+unsafe fn sortWith(_ base: RawPtr<Opaque>, _ count: CSize, _ size: CSize,
+    _ compare: CFunction<(RawPtr<Opaque>, RawPtr<Opaque>, RawPtr<Opaque>) -> CInt>, _ context: RawPtr<Opaque>)
+
+fn sort(_ base: RawPtr<Opaque>, _ count: Int, _ context: RawPtr<Opaque>) {
+    unsafe {
+        sortWith(base, CSize(count), 4, cFunction(compare), context)
+    }
+}
+#else
+fn sort(_ base: RawPtr<Opaque>, _ count: Int, _ context: RawPtr<Opaque>) {
+    var i = 1
+    while i < count {
+        var j = i
+        while j > 0 && compare(context, base.cast(to: CInt.self).advanced(by: j - 1).cast(to: Opaque.self), base.cast(to: CInt.self).advanced(by: j).cast(to: Opaque.self)) > 0 {
+            unsafe {
+                let p = base.cast(to: CInt.self)
+                let x = p.load(at: j)
+                p.store(p.load(at: j - 1), at: j)
+                p.store(x, at: j - 1)
+            }
+
+            j -= 1
+        }
+
+        i += 1
+    }
+}
+#endif
+
+// The comparison C calls: the user data is the Tally, counted on each call.
+fn compare(_ user: RawPtr<Opaque>, _ a: RawPtr<Opaque>, _ b: RawPtr<Opaque>) -> CInt {
+    unsafe {
+        Unmanaged<Tally>.fromOpaque(user).takeUnretainedValue().calls += 1
+        return a.cast(to: CInt.self).load() - b.cast(to: CInt.self).load()
+    }
+}
+
+@test
+fn cCallsBackWithTheObjectAsItsUserData() {
+    let gone = Gone()
+    var sorted = false
+    var calls = 0
+    // Nothing made in the watch is left once the hold is let go.
+    let report = Heap.watch {
+        var numbers: CInt[>..] = [5, -2, 9, 0, 7, 3]
+        let context = Unmanaged.passRetained(Tally(gone)).toOpaque()
+        numbers.withMutablePointer { start in
+            sort(start.cast(to: Opaque.self), 6, context)
+        }
+
+        unsafe {
+            let tally = Unmanaged<Tally>.fromOpaque(context).takeRetainedValue()
+            calls = tally.calls
+        }
+
+        sorted = numbers == [-2, 0, 3, 5, 7, 9]
+    }
+
+    expect(report.isEmpty, "\(report.description())")
+    expect(sorted)
+    expect(calls >= 5)
+    assertEqual(gone.count, 1)
+}
+
+@test
+fn aHoldNeverLetGoIsALeak() {
+    let gone = Gone()
+    var context = RawPtr<Opaque>.null
+    let report = Heap.watch {
+        context = Unmanaged.passRetained(Tally(gone)).toOpaque()
+    }
+
+    assertEqual(report.objectCount, 1)
+    expect(report.types[0].name.hasSuffix("Tally"))
+    unsafe {
+        Unmanaged<Tally>.fromOpaque(context).release()
+    }
+
+    assertEqual(gone.count, 1)
+}

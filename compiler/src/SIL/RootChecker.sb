@@ -395,6 +395,70 @@ public struct RootSummaries {
 
         return words.isEmpty ? none : words.joined(separator: " ")
     }
+
+    /// What other units' lowerings said of their functions (SilUnit.promised),
+    /// as summaries of those this module refers to without their bodies, which
+    /// it notes (SilModule.promised): each gives back what its 'gives:' words
+    /// name, and keeps and fills only what its other words do (#1057).
+    static fn promised(_ promises: Dictionary<String, String>, _ silModule: SilModule) -> RootSummaries {
+        var summaries: Dictionary<String, Set<Int>> = [:]
+        var escapes: Dictionary<String, Set<Int>> = [:]
+        var stores: Dictionary<String, Set<Int>> = [:]
+        var named = Set<String>()
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        named.insert(reference.function)
+                    }
+                }
+            }
+        }
+
+        for name in named {
+            guard let text = promises[name] else {
+                continue
+            }
+
+            if let here = silModule.find(name), !here.blocks.isEmpty {
+                continue
+            }
+
+            var gives = Set<Int>()
+            var keeps = Set<Int>()
+            var fills = Set<Int>()
+            for word in text.split(separator: ' ') {
+                let parts = word.split(separator: ':')
+                guard parts.count == 2, let index = try? Int.parse(parts[1]) else {
+                    continue
+                }
+
+                switch parts[0] {
+                    case "gives":
+                        gives.insert(index)
+                    case "keeps":
+                        keeps.insert(index)
+                    case "fills":
+                        fills.insert(index)
+                    default:
+                        break
+                }
+            }
+
+            summaries[name] = gives
+            if !keeps.isEmpty {
+                escapes[name] = keeps
+            }
+
+            if !fills.isEmpty {
+                stores[name] = fills
+            }
+
+            silModule.promised.insert(name)
+        }
+
+        return RootSummaries(summaries: summaries, localResults: [:], escapes: escapes, stores: stores)
+    }
 }
 
 /// What an instance of a generic function puts in an object that may outlive
@@ -1995,6 +2059,21 @@ public struct RootChecker {
         return false
     }
 
+    /// Whether what a callee does is known: its body is in the module, an
+    /// earlier check had it (SilFunction.isSeen), or another unit's lowering
+    /// said what it does (SilModule.promised, #1057).
+    static fn isKnown(_ name: String, _ function: SilFunction) -> Bool {
+        guard let silModule = function.owningModule else {
+            return false
+        }
+
+        if let known = silModule.find(name), known.isSeen {
+            return true
+        }
+
+        return silModule.promised.contains(name)
+    }
+
     /// A closure given as an argument: one, '(() -> Int)?' (which is
     /// always '@escaping'), or a variable of closures given by address.
     static fn isClosureArgument(_ type: SilType) -> Bool {
@@ -2304,7 +2383,7 @@ public struct RootChecker {
             return (keeper: none, arguments: [])
         }
 
-        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), known.isSeen {
+        if let reference = callee as? FunctionRefInst, RootChecker.isKnown(reference.function, function) {
             guard let keeps = escapes[reference.function] else {
                 return (keeper: none, arguments: [])
             }
@@ -2316,7 +2395,7 @@ public struct RootChecker {
                 }
             }
 
-            let keeperName = known.shownName
+            let keeperName = function.owningModule?.find(reference.function)?.shownName ?? SilFunction.shown(reference.function)
             return (keeper: "'\(keeperName)' keeps it past the call", arguments: picked)
         }
 
@@ -2968,15 +3047,16 @@ public struct RootChecker {
         }
 
         var all: (argument: SilValue, callee: String?, parameter: String)[>..] = []
-        if let reference = callee as? FunctionRefInst, let known = function.owningModule?.find(reference.function), known.isSeen {
+        if let reference = callee as? FunctionRefInst, RootChecker.isKnown(reference.function, function) {
             guard let into = stores[reference.function] else {
                 return []
             }
 
+            let known = function.owningModule?.find(reference.function)
             for i in RootChecker.ordered(into) {
                 if i < arguments.count {
-                    let calleeName: String? = known.shownName
-                    all.append((argument: arguments[i], callee: calleeName, parameter: RootChecker.parameterName(known, i)))
+                    let calleeName: String? = known?.shownName ?? SilFunction.shown(reference.function)
+                    all.append((argument: arguments[i], callee: calleeName, parameter: known == none ? "?" : RootChecker.parameterName(known!, i)))
                 }
             }
 

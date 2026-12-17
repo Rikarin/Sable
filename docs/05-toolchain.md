@@ -1935,11 +1935,20 @@ by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
-again when one of them changes, though no interface has (#522). What the
-`.sbi` does not hold yet, of what is planned above: escape
-summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
-and declarations as symbols rather than source — binding them is still the
-front end's work on each build, over the interfaces' shorter text.
+again when one of them changes, though no interface has (#522). The
+units are lowered each after those it depends on, and a unit's checks take
+a call to another's function as the whole program's would (#1057): beside
+its object (`<key>.roots`, a library's in its cache entry) each unit notes
+what root inference said of its functions — which parameters a result is
+rooted in, which closures are kept past the call, which of the caller's
+variables what the heap holds may be put in — and the units lowered after it
+check their calls against that rather than assume the worst of a body they
+do not see. A unit notes what it took of others' (`<key>.relied`); when a
+unit it took them from is compiled again and says otherwise of one, it is
+checked again too, though no interface has changed. What the `.sbi` does
+not hold yet, of what is planned above: declarations as symbols rather than
+source — binding them is still the front end's work on each build, over the
+interfaces' shorter text.
 
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimised nor

@@ -23,6 +23,9 @@ numbers: 14-256-16 looks 14 times, with up to 256 pauses between two, and
 lets others run from 16 pauses on. They are the enum of the processor this
 runs on.
 
+'process-pipe' runs cat: on Windows its processor time is the benchmark's
+alone, elsewhere cat's too.
+
 SABLE names the `sable` that builds the sides (else
 tools/sable_executable.py's). A system without a way to choose processors
 (macOS) has 'pipe' on all of them alone.
@@ -64,6 +67,10 @@ CASES = [
     ("pipe", "PipeBench.measure", "two cores", 30),
     ("pipe", "PipeBench.measure", "all", 30),
     ("channel", "ChannelBench.measure", "all", 20),
+    ("channel-bounded", "ChannelBoundedBench.measure", "all", 20),
+    ("rw-lock", "RwLockBench.measure", "all", 10),
+    ("os-pipe", "OsPipeBench.measure", "all", 5),
+    ("process-pipe", "ProcessPipeBench.measure", "all", 3),
 ]
 
 NUMBERS = re.compile(r"enum \{ LOCK_SPINS = \d+, LOCK_FIRST_PAUSES = (\d+), LOCK_MOST_PAUSES = \d+, LOCK_YIELDS_FROM = \d+ \};")

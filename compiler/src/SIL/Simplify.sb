@@ -499,6 +499,9 @@ public final class Simplify: SilFunctionPass {
                 }
             } else if let switchEnum = block.terminator as? SwitchEnumInst, let made = switchEnum.value as? EnumInst {
                 replacement = Simplify.decided(switchEnum, made) ?? Simplify.lent(function, switchEnum, made)
+            } else if let forward = block.terminator as? BranchInst, let through = Simplify.switchedThrough(function, forward), let direct = Simplify.decided(through.switchEnum, through.made) {
+                SilEdit.remove(block, through.made)
+                replacement = direct
             }
 
             guard let branch = replacement else {
@@ -524,6 +527,33 @@ public final class Simplify: SilFunctionPass {
         }
 
         return changed
+    }
+
+    /// A branch that passes an enum it made, and nothing else uses, to a
+    /// block that only switches on it, taking it — the payload or the
+    /// 'none' an inlined call returned, switched on by the '??' or 'if let'
+    /// the call was in — and that switch: the branch can go to the case
+    /// itself, passing the payload (#1158).
+    static fn switchedThrough(_ function: SilFunction, _ forward: BranchInst) -> (switchEnum: SwitchEnumInst, made: EnumInst)? {
+        let target = forward.target
+        guard forward.operands.count == 1, target.arguments.count == 1, target.instructions.count == 1, let switchEnum = target.terminator as? SwitchEnumInst, switchEnum.takes,
+            switchEnum.value === target.arguments[0], let made = forward.operands[0] as? EnumInst, SilEdit.same(made.block, forward.block) else {
+            return none
+        }
+
+        if switchEnum.cases.contains(where: { c in c.target === target }) || SilEdit.same(switchEnum.defaultTarget, target) {
+            return none
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if instruction !== forward && SilEdit.holds(instruction.operands, made) {
+                    return none
+                }
+            }
+        }
+
+        return (switchEnum: switchEnum, made: made)
     }
 
     /// A switch on an enum the function made, as a branch to its case.

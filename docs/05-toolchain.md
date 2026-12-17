@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 and 3 built, stage 4 begun)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 4 built, stage 5 begun)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -3732,6 +3732,9 @@ Found by running it (LLVM 23), not only by reading its headers:
 | functions, blocks, instructions, flags, atomics, COMDATs, inline and module assembly, operand bundles | yes | calls |
 | attributes; metadata kinds, nodes that name themselves; module flags | yes (`captures(none)` and its like take an integer encoding) | calls |
 | debug information | yes, `DIBuilder`; not tried by the prototype | calls |
+| a file's source text in its `DIFile`, which the line table carries where asked (`DebugInfo`'s `sources`) | `LLVMDIBuilderCreateFile` takes no source | shim (`DIBuilder::createFile`'s `Source`) |
+| a function's `targetFuncName` (a trampoline's: what it hands on to) | `LLVMDIBuilderCreateFunction` takes none | shim (`DISubprogram`'s `TargetFuncName`) |
+| `dso_local`, of an exported global of a program not in units | no setter | shim (`GlobalValue::setDSOLocal`) |
 | remarks of the vectoriser | yes, a diagnostic handler | calls |
 | passes and their order | `LLVMRunPasses` with a pipeline's text: `default<O3>`, `thinlto-pre-link<O3>`, `asan`, `tsan`, `sancov-module`, `pgo-instr-gen` | calls |
 | a profile's path for `pgo-instr-use` | no parameter | shim (not needed: Sable's profiles are its own) |
@@ -3810,6 +3813,11 @@ builder.branch(if: builder.compare(.Equal, held, builder.null()), absent, presen
   thread. `LlvmEmitter.llvmType(_:)` gives a SIL type's. LLVM's own types
   belong to a context: the second implementation keeps a table from these to
   those.
+- **`LlvmDebugBuilder`** (`LlvmBuilderDebug.sb`) is a module's debug
+  information, `LLVMCreateDIBuilder`'s: files, the unit, functions, scopes,
+  places, variables and types, each an `LlvmMetadata`, and the module's flags.
+  A type that refers to itself is `reserve`d first and made `as:` what was
+  reserved.
 - **`LlvmFact`** is an instruction's metadata and **`LlvmAttribute`** a
   function's, a result's or a parameter's promise: enums, not text.
 - **`LlvmName`** is only for the order the text numbers its temporaries in
@@ -4069,6 +4077,16 @@ What surprised:
   thunk): `slot` goes where the function starts, before all the rest, so the
   whole of it is built in `atEntry`, where a slot comes in its turn
   (`LlvmEmitter.inEntry`). Its values have names, all `.Given`.
+- **A reserved type, replaced.** A type that refers to itself is reserved,
+  and the node made of it is copied into the reserved one, as the text did:
+  the text keeps both, the second never named again. LLVM's
+  `LLVMMetadataReplaceAllUsesWith` leaves one, so stage 6 numbers them
+  otherwise.
+- **The runtime's declarations as a table.** They were one string, searched
+  for `@name(` to see whether the runtime declares a C function; they are a
+  module made once a process, whose names are a set. The intrinsics LLVM
+  declares itself (`llvm.dbg.declare`, `llvm.dbg.value`) are
+  `declareDebugger()`.
 - **Spellings LLVM treats alike** but the text does not: a zero is `0`,
   `null` or `zeroinitializer` by its type (`zero(_:)`), a splat's mask is
   `zeroinitializer` and another's a list (`splat`, `shuffle`), and a struct of
@@ -4076,7 +4094,34 @@ What surprised:
 
 ### The files left
 
-Only stage 5's: `LlvmEmitter`, `LlvmEmitterDebug` and `LlvmLifetimes`.
+`LlvmEmitterDebug` has moved (#1166). `DebugInfo` keeps its caches, now of
+`LlvmMetadata`, and asks `LlvmDebugBuilder` for each node; the numbering is
+the text's (in the order made, one node for those alike that are not
+distinct), and the escaping of a name is the builder's. The global that keeps
+the types a debugger is told of, `sable.debug.types`, and gdb's scripts are
+variables of a module, `section:` and `debug:` new to `variable` and
+`constant`; `LlvmModule.use` is `llvm.used`.
+
+Of `LlvmEmitter` (#1166): the runtime's declarations, once 300 lines of text,
+are `declareRuntime` and `declareRuntimeEffects`, `llvm.declare` with the
+attributes the table had (`NoFree`, `NoSync`, `AllocationSize`,
+`ReadsMemory`, `ReadsArguments`, `Immediate`, new) and
+`declareVariable(threadLocal:)`, `declareConstant`; whether the runtime
+declares a function is a set of names (`RuntimeNames`), no longer a search of
+the text. I128's checked multiply, the intrinsics, the calls of the runtime,
+the retain and release the module defines (`buildCounting`), the storage types
+and alias scopes (`LlvmModule.storageTypes`, `aliasScope()`), `main`'s shim, a
+library's start, the globals' registration, the named types
+(`LlvmModule.define`), the globals and their tokens, the objects laid out for
+`@immortal` globals (`StaticObjects`, whose constants are `StaticConstant`s
+written into a variable's value) and the COMDATs (`LlvmModule.comdat`) are the
+builder's. A global's linkage may be `.Local` (`dso_local`), and its zero is
+`zeroes()`, which the text spells `zeroinitializer` whatever the type.
+
+Left of `LlvmEmitter`: putting the module's parts together in their order
+(blank lines between them, `printBlank`, `printComment` and `inOrder`, the
+bridge's), the passes below that read the text, and `LlvmLifetimes`. The
+bridge is left with them.
 
 `FunctionEmitterNumeric` has moved (#1028), and what it is called for is
 typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
@@ -4197,6 +4242,36 @@ since a plugin's thunk promises what the runtime's function does.
 | `FuzzBuild`'s harness | the builder; see below |
 | the build cache's key over the describers' text | the hash of its input |
 
+Stage 5 leaves these on the text, each for a reason of its own:
+
+- **`SymbolNames.mangleIr`** shortens every name once the text is whole, and
+  `hotStubs`, `pluginImports` and `externalDeclarations` before it find names
+  by their `sable.` prefix: it moves with them, in stage 6, to where the
+  builder sets a name (`LLVMSetValueName2`).
+- **`LlvmLifetimes.mark`** finds a function's slots and their uses in its
+  text. The text implementation keeps no instructions to ask, only what it
+  wrote; LLVM's module has them (`LLVMGetFirstUse`), so the pass moves onto
+  the module in stage 6.
+- **`externalDeclarations`** declares what a unit calls and does not define,
+  found by a regular expression. A function the text calls by name needs no
+  declaration until the text is read; LLVM needs one before the call
+  (`LLVMGetNamedFunction`), so in stage 6 the builder declares it as it is
+  called, from the unit's signatures, and the pass goes.
+- **`hotStubs` and `pluginImports`** rename and reroute what is defined and
+  declared in a unit already written; what they add is the builder's. The
+  renaming is `LLVMSetValueName2` and the rerouting `LLVMReplaceAllUsesWith`
+  on the module: stage 6.
+- **`NativeBuild.forTarget`**, **`NativeTarget.probe`**,
+  **`compileAbsent`** and `RuntimeProfiles.absentStubs`, **`NativeSplit`**,
+  **`NativeAssembly`**, **`VectorizationReport`**, **`FuzzBuild`**: what
+  clang is given or gives back. They go when clang does, in stages 6 and 7:
+  the target machine's layout and attributes, LLVM's printer and diagnostic
+  handler, ThinLTO's partitions.
+- **The describers' checksum** names a unit's registration by the checksum of
+  its text (`checksum(of:)`). Taking the names instead changes the symbols,
+  which the byte-for-byte comparison of this stage forbids: stage 6, where
+  the numbers change once anyway.
+
 **`--emit llvm-ir` and `sable dump ir`** print the module through LLVM's
 printer, and nothing reads what they print. Of some 49,800 cases of
 `tests/compiler`, 303 in 49 files show IR. Their IR was read and printed
@@ -4261,7 +4336,7 @@ today.
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
-| 5 | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
+| 5 (begun: `Debug` and most of `LlvmEmitter`; what is left is said in "The files left") | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |

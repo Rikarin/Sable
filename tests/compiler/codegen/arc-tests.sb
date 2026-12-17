@@ -720,8 +720,10 @@ fn main() {
 // are loaded before it: no slot, no copy ('bound', 'branched', 'heavy').
 // The callback writes the element it is given; the fields read after it
 // are as they were bound. 'wholeAfter' hands the element on after the
-// callback, so it keeps a copy, made once, straight into its slot; 'writes'
-// lends it to a function that writes the array, so keeps a copy too.
+// callback, and 'writes' lends it to a function that writes the array:
+// 'readA' and 'restyle' read only fields of bits of it, so each is lent a
+// slot holding those alone, copied before the write, and no copy of the
+// element is made (#1061).
 module Test
 struct Style {
     var a: F32 = 0
@@ -4062,9 +4064,10 @@ fn main() { let t = Tree()
 //=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
 // What #788 left (#1061): an element lent, or an entry of its inline array
 // read, inside an 'if' is read where the array holds it, its borrow ended on
-// each way out; after the call, an entry is the one loaded before it. Only
-// 'lentAfter' and 'lentAfterInABranch' copy the element: an out-of-line
-// function is lent it once the array may have changed.
+// each way out; after the call, an entry is the one loaded before it. Once
+// the array may have changed, 'lentAfter' and 'lentAfterInABranch' lend
+// 'edge' a slot of their own that holds only the entry it reads, copied
+// before the call: not the element whole.
 module Test
 
 // 416 bytes of plain data, as Anbu's LayoutStyle.
@@ -4194,7 +4197,240 @@ fn main() {
 //=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call-in-optimised-sil
 //@ source: a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
 //@ run: dump sil -O --function Test.Pass.covered --function Test.Pass.lentInABranch --function Test.Pass.edgeReadInABranch --function Test.Pass.edgeReadAfter --function Test.Pass.lentAfter --function Test.Pass.lentAfterInABranch --function Test.Pass.unboundInABranch --function Test.Pass.inPlaceInABranch
-//@ view: grep ^sil @|alloc_stack \$Test|array_get|load_borrow|end_borrow
+//@ view: grep ^sil @|alloc_stack .*\$Test|array_get|array_set|load_borrow|end_borrow
+//=== an-element-lent-after-a-call-is-given-only-what-the-callee-reads
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Lent to a function out of line after a call that may change its array, an
+// element is not copied whole where the function reads only parts of bits of
+// it ('edge', 'corner', 'sum', 'deep'): those parts are copied before the
+// call into a slot of their own, which the function is lent (#1061). An
+// entry's index the function works out of its parameters ('k & 3') is worked
+// out before the call too. 'change' leaves the tree, writes the element,
+// replaces the array, empties it, writes entries, or lets go of the tree:
+// what each function reads is what the element held as it was bound.
+// 'wholeAfter' lends it to one that reads its references, 'lentOnward' to one
+// that lends it on, and 'lentInALoop' at an index not known before the call;
+// 'throughOwner' and 'taken' read an array whose changes are not followed:
+// those copy it whole, as before.
+module Test
+
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { gone += 1 }
+}
+
+var gone = 0
+
+struct Inner {
+    var x: Int
+    var pair: (Int, Int)
+    var cells: Int[4]
+}
+
+struct Style {
+    var a: Int
+    var b: Int
+    var edges: Int[12]
+    var inner: Inner
+    var name: String? = none
+    var tag: Tag
+}
+
+fn made(_ n: Int) -> Style => Style(a: n, b: n + 1, edges: [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11],
+    inner: Inner(x: n * 2, pair: (n * 3, n * 4), cells: [n * 5, n * 6, n * 7, n * 8]), name: "n\(n)", tag: Tag(n))
+
+final class Tree {
+    var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 }
+    init() { }
+}
+
+final class Owner {
+    var tree: Tree? = none
+    let held: Tree
+    init(_ tree: Tree) {
+        held = tree
+        self.tree = tree
+    }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k]
+
+@inline(never)
+fn corner(_ style: Style) -> Int => style.edges[0] + style.edges[11] * 10 + style.a * 100
+
+@inline(never)
+fn sum(_ k: Int, _ style: Style, _ j: Int) -> Int => style.edges[k] + style.edges[j] + style.inner.x + style.inner.pair.1 + style.inner.cells[k & 3] + style.b
+
+@inline(never)
+fn deep(_ inner: Inner, _ k: Int) -> Int => inner.cells[k] + inner.pair.0
+
+@inline(never)
+fn named(_ style: Style) -> Int => (style.name?.count ?? 0) + style.tag.n
+
+@inline(never)
+fn onward(_ style: Style, _ k: Int) -> Int => edge(style, k) + 1
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never) fn lentAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + edge(style, k) + corner(style)
+    }
+
+    @inline(never) fn lentTwice(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let before = edge(style, k + 2)
+        let m = tree.change(i)
+        return before + m + sum(k, style, k + 1) + sum(1, style, 0) + edge(style, 2)
+    }
+
+    @inline(never) fn partLent(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + deep(style.inner, k & 3) + style.inner.x
+    }
+
+    @inline(never) fn lentInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        if k > 1 {
+            return m + edge(style, k - 1)
+        }
+
+        return m + corner(style)
+    }
+
+    @inline(never) fn lentInALoop(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var total = 0
+        for j in 0..<3 {
+            total += tree.change(i) + edge(style, (k + j) & 7)
+        }
+
+        return total
+    }
+
+    @inline(never) fn wholeAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + named(style) + edge(style, k)
+    }
+
+    @inline(never) fn lentOnward(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + onward(style, k)
+    }
+}
+
+@inline(never)
+fn throughOwner(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.tree!.styles[i]
+    let m = owner.tree!.change(i)
+    return m + edge(style, k) + corner(style) + sum(k, style, 3)
+}
+
+@inline(never)
+fn taken(_ i: Int, _ k: Int) -> Int {
+    let tree = kept!
+    let style = tree.styles[i]
+    let m = tree.change(i)
+    return m + edge(style, k) + sum(k, style, 3)
+}
+
+var kept: Tree? = none
+
+/// A tree whose 'change' leaves it, writes the element, replaces the array,
+/// empties it, writes one entry, or lets go of the tree.
+fn tree(_ how: Int) -> Owner {
+    let tree = Tree()
+    tree.styles = [made(10), made(20)]
+    let owner = Owner(tree)
+    kept = tree
+    tree.change = [weak tree, weak owner] { i in
+        match how {
+            case 0 => return 1000
+            case 1 => tree?.styles[i] = made(500)
+            case 2 => tree?.styles = [made(600), made(700)]
+            case 3 => tree?.styles.clear()
+            case 4 => {
+                tree?.styles[i].edges[2] = 900
+                tree?.styles[i].inner.cells[1] = 901
+            }
+            default => {
+                owner?.tree = none
+                kept = none
+            }
+        }
+
+        return 2000
+    }
+    return owner
+}
+
+fn main() {
+    let asked: ((Pass, Int, Int) -> Int)[>..] = [
+        { $0.lentAfter($1, $2) },
+        { $0.lentTwice($1, $2) },
+        { $0.partLent($1, $2) },
+        { $0.lentInABranch($1, $2) },
+        { $0.lentInALoop($1, $2) },
+        { $0.wholeAfter($1, $2) },
+        { $0.lentOnward($1, $2) },
+    ]
+    for how in 0...5 {
+        var line = "\(how):"
+        for ask in asked {
+            for k in [0, 2, 5] {
+                let owner = tree(how)
+                line += " \(ask(Pass(tree: owner.held), k % 2, k))"
+            }
+        }
+
+        for k in [0, 5] {
+            line += " \(throughOwner(tree(how), 1, k))"
+            _ = tree(how)
+            line += " \(taken(1, k))"
+        }
+
+        print(line)
+    }
+
+    kept = none
+    print("gone \(gone)")
+}
+//=== an-element-lent-after-a-call-is-given-only-what-the-callee-reads-in-optimised-sil
+//@ source: an-element-lent-after-a-call-is-given-only-what-the-callee-reads
+//@ run: dump sil -O --function Test.Pass.lentAfter --function Test.Pass.lentTwice --function Test.Pass.partLent --function Test.Pass.lentInABranch --function Test.Pass.lentInALoop --function Test.Pass.wholeAfter --function Test.Pass.lentOnward --function Test.throughOwner --function Test.taken
+//@ view: grep ^sil @|alloc_stack|array_set|to \[init\]|destroy_addr
+//=== an-index-outside-an-inline-array-a-function-lent-a-part-reads-stops-in-it
+//@ agree: interpret
+// The entry 'edge' reads is copied before the call, from the first where its
+// index is outside the array: 'edge' stops the program where it reads it.
+module Test
+struct Style { var a: Int
+    var edges: Int[12] = [0,1,2,3,4,5,6,7,8,9,10,11] }
+final class Tree { var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 } }
+@inline(never) fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k + 1]
+@inline(never) fn after(_ tree: Tree, _ i: Int, _ k: Int) -> Int {
+    let style = tree.styles[i]
+    let m = tree.change(i)
+    return m + edge(style, k)
+}
+fn main() { let t = Tree()
+    t.styles.append(Style(a: 1))
+    t.change = { i in print("changed")
+        t.styles[i].edges[11] = 100
+        return i }
+    print(after(t, 0, 10))
+    print(after(t, 0, 11)) }
 //=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array-with-references
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1

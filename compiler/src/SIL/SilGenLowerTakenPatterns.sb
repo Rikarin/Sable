@@ -62,6 +62,10 @@ extension FunctionLowering {
             return canTakeAll(tuple.elements, tupleType)
         }
 
+        if let either = pattern as? BoundOrPattern {
+            return canTake(either.left, type) && canTake(either.right, type)
+        }
+
         guard let enumType = type as? EnumType, let held = caseOf(pattern, enumType), !generator.isIndirect(enumType, held.index) else {
             return false
         }
@@ -123,6 +127,11 @@ extension FunctionLowering {
     /// be, to which the names are lent, and takes it apart where both hold;
     /// elsewhere it is whole, and still its holder's.
     fn takeInPieces(_ pattern: BoundPattern, _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock, guardedBy condition: BoundExpression? = none) {
+        if pattern is BoundOrPattern {
+            takeAlternativesInPieces(pattern, subject, matched, failed, guardedBy: condition)
+            return
+        }
+
         if !pattern.isIrrefutable || condition != none {
             let tested = function.addBlock()
             let outer = patternBinding
@@ -148,6 +157,46 @@ extension FunctionLowering {
         if current != none {
             branch(matched)
         }
+    }
+
+    /// 'takeInPieces' of alternatives, '.A(let f) | .B(let f)': each tested,
+    /// and the 'where' asked, in turn, and the first that holds takes the
+    /// subject apart, as an arm each would (#1099). The 'where' is lowered
+    /// for each, as the names are lent another part of the subject in each.
+    fn takeAlternativesInPieces(_ pattern: BoundPattern, _ subject: SilValue, _ matched: SilBlock, _ failed: SilBlock, guardedBy condition: BoundExpression?) {
+        var alternatives: BoundPattern[>..] = []
+        FunctionLowering.alternatives(pattern, &alternatives)
+        for (i, alternative) in alternatives.enumerated() {
+            let next = i == alternatives.count - 1 ? failed : function.addBlock()
+            let tested = function.addBlock()
+            let outer = patternBinding
+            let lent = chainedLent
+            patternBinding = condition == none ? .Tests : .Lends
+            self.pattern(alternative, subject, tested, next)
+            patternBinding = outer
+            current = tested
+            if let asked = condition {
+                let holds = function.addBlock()
+                if !capturesLent(asked, lent) {
+                    self.condition(asked, holds, next)
+                }
+
+                current = holds
+            }
+
+            chainedLent = lent
+            if current != none {
+                taking(alternative, subject)
+            }
+
+            if current != none {
+                branch(matched)
+            }
+
+            current = next
+        }
+
+        _ = unhold(subject)
     }
 
     /// Reports a 'where' that moves a name it is only lent.

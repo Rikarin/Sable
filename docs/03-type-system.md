@@ -360,6 +360,13 @@ note: '.Poly' was added to 'union Shape' in module Geometry
 help: add a case, or 'default => ...'
 ```
 
+The alternatives of a case, `.A(let n) | .B(let n)` or `case .A(let n), .B(let n)`,
+are checked as an arm each would be: an alternative that the arms or the
+alternatives before it cover is warned of (S6006), and a `where` is asked of
+each alternative that matches, in turn. They bind the same names, each of one
+type and with the same `let` or `var` (S6010; spec/SYNTAX.md, "Alternatives
+that bind").
+
 A case for a type covers each member of a structural union that always is one:
 the type itself, a class derived from it, a type that conforms to the protocol
 (`case let n as any Named`), and, for a narrower union, its own members. One that

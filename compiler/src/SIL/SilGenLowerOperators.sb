@@ -1019,19 +1019,75 @@ extension FunctionLowering {
         }
 
         let taken = takenPayload(arm, moved: moved, subject)
-        let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
-        let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && takesInPieces(arm.patterns[0], subject)
-        let returned = pieces ? (arm.patterns[0] as? BoundBindingPattern)?.local : none
+
+        // The arm's alternatives, 'case .A(let n), .B(let n)' or '.A(let n)
+        // | .B(let n)', each lowered as an arm of its own would be (#1099).
+        var alternatives: BoundPattern[>..] = []
+        if !arm.isDefault {
+            for written in arm.patterns {
+                FunctionLowering.alternatives(written, &alternatives)
+            }
+        }
+
+        // Each takes the whole payload of its case where an arm each would.
+        var takenEach: (binding: BoundBindingPattern, caseIndex: Int)[>..] = []
+        if taken == none && alternatives.count > 1 && arm.guardExpression == none && (moved || SilGen.isMoveOnly(subject.type)) {
+            for alternative in alternatives {
+                guard let one = takenPayload(alternative, subject) else {
+                    takenEach = []
+                    break
+                }
+
+                takenEach.append(one)
+            }
+        }
+
+        // The patterns of an arm with several, as one.
+        var whole = arm.patterns.first
+        if arm.patterns.count > 1 {
+            var either = arm.patterns[0]
+            for i in 1..<arm.patterns.count {
+                either = BoundOrPattern(arm.patterns[i].syntax, arm.patterns[i].inputType, either, arm.patterns[i])
+            }
+
+            whole = either
+        }
+
+        let takesAll = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
+        let pieces = !takesAll && taken == none && takenEach.isEmpty && !arm.isDefault && whole != none && takesInPieces(whole!, subject)
+        let returned = pieces ? (whole as? BoundBindingPattern)?.local : none
+
+        // A 'where' after alternatives is asked of each alternative that
+        // matches, as it is of an arm each: where it does not hold, the next
+        // alternative is tried. Which one matched is the body's argument.
+        var resumes: SilBlock[>..] = []
         if arm.isDefault {
             branch(body)
-        } else if whole || returned != none {
+        } else if takesAll || returned != none {
             // The binding has the subject itself, which is held no more:
             // it cannot be copied (#972).
             pattern(arm.patterns[0], unhold(subject), body, nextArm)
         } else if let binding = taken {
             takePayload(binding, subject, body, nextArm)
+        } else if !takenEach.isEmpty {
+            for (i, one) in takenEach.enumerated() {
+                let nextPattern = i == takenEach.count - 1 ? nextArm : function.addBlock()
+                takePayload(one, subject, body, nextPattern)
+                current = nextPattern
+            }
         } else if pieces {
-            takeInPieces(arm.patterns[0], subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
+            takeInPieces(whole!, subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
+        } else if alternatives.count > 1 && arm.guardExpression != none {
+            _ = body.addArgument(.int)
+            for (i, alternative) in alternatives.enumerated() {
+                let matchedHere = function.addBlock()
+                let nextPattern = i == alternatives.count - 1 ? nextArm : function.addBlock()
+                pattern(alternative, subject, matchedHere, nextPattern)
+                current = matchedHere
+                branch(body, emit(IntegerLiteralInst(.int, i)))
+                resumes.append(nextPattern)
+                current = nextPattern
+            }
         } else {
             for i in 0..<arm.patterns.count {
                 let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
@@ -1043,7 +1099,20 @@ extension FunctionLowering {
         current = body
         if let guardExpression = arm.guardExpression, !pieces || returned != none {
             let guarded = mark(function.addBlock(), decision, index)
-            if returned == none || !movesLent(guardExpression, { $0 === returned }) {
+            if !resumes.isEmpty {
+                // Not held: on to the alternative after the one that matched.
+                let failed = function.addBlock()
+                condition(guardExpression, guarded, failed)
+                current = failed
+                for i in 0..<resumes.count - 1 {
+                    let other = function.addBlock()
+                    let same = emit(BuiltinInst("cmp_eq_Int", .bool, [body.arguments[0], emit(IntegerLiteralInst(.int, i))]))
+                    jump(CondBranchInst(same, resumes[i], [], other, []))
+                    current = other
+                }
+
+                branch(nextArm)
+            } else if returned == none || !movesLent(guardExpression, { $0 === returned }) {
                 condition(guardExpression, guarded, nextArm)
             }
 
@@ -1051,11 +1120,22 @@ extension FunctionLowering {
         }
 
         _ = unhold(subject)
-        if taken == none && !whole && !pieces {
+        if taken == none && takenEach.isEmpty && !takesAll && !pieces {
             destroy(subject)
         }
 
         return returned
+    }
+
+    /// The alternatives of a pattern, '.A(let n) | .B(let n)', in order.
+    static fn alternatives(_ pattern: BoundPattern, _ into: inout BoundPattern[>..]) {
+        if let either = pattern as? BoundOrPattern {
+            FunctionLowering.alternatives(either.left, &into)
+            FunctionLowering.alternatives(either.right, &into)
+            return
+        }
+
+        into.append(pattern)
     }
 
     /// The way past an arm that was not chosen: the value is taken back from

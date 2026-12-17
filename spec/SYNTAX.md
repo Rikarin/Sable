@@ -1742,6 +1742,26 @@ case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
 
+### Alternatives that bind
+
+The alternatives of one case, with `|` anywhere a pattern goes or with `,`
+between a case's patterns, may bind names, as long as every alternative binds
+the same names, each of the same type and with the same `let` or `var`. A name
+is one binding, which has the value of whichever alternative matched; the
+`where` and the body see it as they would in an arm of each alternative's own.
+
+```sable
+match shape {
+    case .Circle(let n) | .Square(let n) => n      // or: case .Circle(let n), .Square(let n)
+    case .Framed(.Circle(let n) | .Square(let n)) => n + 2
+    case .Dot => 0
+}
+```
+
+An alternative that leaves out a name another binds, or binds it as another
+type or the other of `let` and `var`, is an error (S6010): bind the name the
+same way in each, or give the alternatives arms of their own.
+
 ### Names in a case
 
 In a case's pattern (a `match` arm, `if case`, `guard case`, `while case`,

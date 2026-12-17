@@ -676,6 +676,9 @@ The subtyping relation is deliberately small:
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
   S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
+  T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
+                                           a T?? boxes the T? it holds, and a T?
+                                           where an 'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
   A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)

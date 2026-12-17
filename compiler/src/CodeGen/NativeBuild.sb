@@ -2070,6 +2070,24 @@ public struct NativeBuild {
         var featureGroups: Dictionary<String, String> = [:]
         var featureOrder: String[>..] = []
         let featuresStart = "\"target-features\"=\""
+
+        // LLVM's printer (a module built through its API, docs/05 §5.8)
+        // puts a function's features in a group of its own: the group of the
+        // function's and the target's goes after it, and is what holds.
+        var grouped: Dictionary<String, String> = [:]
+        if llvmIr.contains("\nattributes #") {
+            for line in llvmIr.split(separator: '\n') {
+                if line.hasPrefix("attributes #") {
+                    let at = RuntimeProfiles.find(line, featuresStart, 0)
+                    if at >= 0 {
+                        let close = RuntimeProfiles.find(line, "\"", at + featuresStart.utf8Count)
+                        let space = RuntimeProfiles.find(line, " ", 11)
+                        grouped[RuntimeProfiles.piece(line, 11, space)] = RuntimeProfiles.piece(line, at + featuresStart.utf8Count, close)
+                    }
+                }
+            }
+        }
+
         let text = TextBuilder()
         var first = true
         for line in llvmIr.split(separator: '\n') {
@@ -2105,6 +2123,19 @@ public struct NativeBuild {
                 continue
             }
 
+            if !grouped.isEmpty, let (reference, features) = NativeBuild.featureGroup(tail, grouped) {
+                var named = featureGroups[features]
+                if named == none {
+                    named = "#\(9001 + featureOrder.count)"
+                    featureGroups[features] = named
+                    featureOrder.append(features)
+                }
+
+                let after = RuntimeProfiles.find(tail, reference, 0) + reference.utf8Count
+                text.append(head + " " + group + RuntimeProfiles.piece(tail, 0, after) + " " + named! + RuntimeProfiles.piece(tail, after, tail.utf8Count))
+                continue
+            }
+
             text.append(head + " " + group + tail)
         }
 
@@ -2114,6 +2145,28 @@ public struct NativeBuild {
         }
 
         return text.build()
+    }
+
+    /// The first group a function's line names that holds features, and
+    /// them: ' #3' and its features.
+    static fn featureGroup(_ tail: String, _ grouped: Dictionary<String, String>) -> (String, String)? {
+        var at = RuntimeProfiles.find(tail, " #", 0)
+        while at >= 0 {
+            var end = at + 2
+            let bytes = tail.utf8
+            while end < bytes.count && bytes[end] >= 0x30 && bytes[end] <= 0x39 {
+                end += 1
+            }
+
+            let number = RuntimeProfiles.piece(tail, at + 1, end)
+            if let features = grouped[number] {
+                return (" " + number, features)
+            }
+
+            at = RuntimeProfiles.find(tail, " #", end)
+        }
+
+        return none
     }
 
     static fn group(_ name: String, _ more: String, _ attributes: String) -> String {

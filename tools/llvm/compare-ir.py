@@ -26,7 +26,16 @@ compile the same sources, this checkout's, library and runtime too:
             each unit, the standard library's too, and what starts a plugin
 
 '--only compiler,examples' runs some of them; '--keep' leaves the files of
-those that agree too. Exits with 1 where any differs, or where one compiler
+those that agree too.
+
+'--api <library>' compares the module the new compiler builds through LLVM's
+API, with SABLE_LLVM naming that library, with the text the old one writes
+(stage 6, #1171): each is read by the library, simplified ('instsimplify',
+for what LLVM's builder folds as it builds) and printed, and compared by what
+it defines and declares, function by function, the attribute groups and
+nodes it refers to written out in the place of their numbers. Where the
+library reads neither, they are compared byte for byte; where it reads only
+one, that is a difference. The old and the new compiler may be the same. Exits with 1 where any differs, or where one compiler
 writes IR and the other none, having said which and the first line of it.
 A program that neither compiles for a target is counted apart.
 """
@@ -230,20 +239,234 @@ async fn main() {
 """
 
 
+class Library:
+    """LLVM's library, sable-llvm (SABLE_LLVM), which reads IR and prints it
+    as LLVM does, so that two modules differ in what is in them alone."""
+
+    def __init__(self, path):
+        import ctypes
+        self.ctypes = ctypes
+        c = self.c = ctypes.CDLL(path)
+        p = ctypes.c_void_p
+        for name, result, arguments in [
+            ("LLVMContextCreate", p, []), ("LLVMContextDispose", None, [p]),
+            ("LLVMCreateMemoryBufferWithMemoryRangeCopy", p, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]),
+            ("LLVMParseIRInContext", ctypes.c_int, [p, p, ctypes.POINTER(p), ctypes.POINTER(ctypes.c_char_p)]),
+            ("LLVMCreatePassBuilderOptions", p, []), ("LLVMDisposePassBuilderOptions", None, [p]),
+            ("LLVMRunPasses", p, [p, ctypes.c_char_p, p, p]), ("LLVMPrintModuleToString", p, [p]),
+            ("LLVMDisposeMessage", None, [p]), ("LLVMDisposeModule", None, [p]),
+        ]:
+            function = getattr(c, name)
+            function.restype, function.argtypes = result, arguments
+
+    def normalised(self, text, passes=b"function(instsimplify)"):
+        """The module as LLVM prints it, after 'instsimplify' (what LLVM's
+        builder folds as it builds, the text leaves to the optimiser), or none
+        where LLVM does not read it, with why."""
+        c, ctypes = self.c, self.ctypes
+        context = c.LLVMContextCreate()
+        try:
+            buffer = c.LLVMCreateMemoryBufferWithMemoryRangeCopy(text, len(text), b"ir")
+            module, message = ctypes.c_void_p(), ctypes.c_char_p()
+            if c.LLVMParseIRInContext(context, buffer, ctypes.byref(module), ctypes.byref(message)):
+                return None, (message.value or b"").decode("utf8", "replace")
+            options = c.LLVMCreatePassBuilderOptions()
+            c.LLVMRunPasses(module, passes, None, options)
+            c.LLVMDisposePassBuilderOptions(options)
+            printed = c.LLVMPrintModuleToString(module)
+            result = ctypes.string_at(printed)
+            c.LLVMDisposeMessage(printed)
+            c.LLVMDisposeModule(module)
+            return result, ""
+        finally:
+            c.LLVMContextDispose(context)
+
+
+def type_end(line, at):
+    """Where the LLVM type written at 'at' ends."""
+    opening = {"{": "}", "[": "]", "<": ">"}
+    if line[at] in opening:
+        depth, i = 0, at
+        while i < len(line):
+            if line[i] in "{[<":
+                depth += 1
+            elif line[i] in "}]>":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        raise ValueError(line)
+    if line.startswith('%"', at):
+        return line.index('"', at + 2) + 1
+    i = at
+    while i < len(line) and line[i] not in " ,":
+        i += 1
+    return i
+
+
+def type_parts(text):
+    """The types a struct, an array or a vector is made of, by index."""
+    if text.startswith("<{"):
+        inner = text[2:-2]
+    elif text[0] in "[<":
+        element = text[1:-1].split(" x ", 1)[1].strip()
+        return lambda k: element
+    else:
+        inner = text[1:-1]
+    parts, i, inner = [], 0, inner.strip()
+    while i < len(inner):
+        end = type_end(inner, i)
+        parts.append(inner[i:end])
+        i = end + 2
+    return lambda k: parts[k]
+
+
+STEP = re.compile(r"^(\s+)%(\S+) = (extractvalue|insertvalue) (.*)$")
+
+
+def steps(text):
+    """The text's 'extractvalue' and 'insertvalue' of a path of more than one
+    step, an instruction a step, named as the builder over LLVM's API names
+    them (LlvmBuilder.nativePart, nativeSetPart)."""
+    if not re.search(rb"(?:extract|insert)value .*, \d+, \d+", text):
+        return text
+    lines = text.decode("utf8").split("\n")
+    named = {m.group(1): m.group(2) for m in re.finditer(r"^(%\S+) = type (.*)$", "\n".join(lines), re.M)}
+
+    def part(type, k):
+        while type.startswith("%"):
+            type = named[type]
+        return type_parts(type)(k)
+
+    out = []
+    for line in lines:
+        m = STEP.match(line)
+        if not m:
+            out.append(line)
+            continue
+        indent, final, operation, rest = m.groups()
+        try:
+            end = type_end(rest, 0)
+            type, after = rest[:end], rest[end + 1:]
+            whole, after = after.split(", ", 1)
+            value_type = value = None
+            if operation == "insertvalue":
+                end = type_end(after, 0)
+                value_type = after[:end]
+                value, after = after[end + 1:].split(", ", 1)
+            path, tail = [], ""
+            for piece in after.split(", "):
+                if not tail and piece.isdigit():
+                    path.append(int(piece))
+                else:
+                    tail += ", " + piece
+            if len(path) < 2:
+                out.append(line)
+                continue
+
+            def step(kind, depth):
+                return f'%"{final[1:-1]}.{kind}{depth}"' if final.startswith('"') else f"%{final}.{kind}{depth}"
+            types, at = [type], whole
+            for depth in range(1, len(path)):
+                out.append(f"{indent}{step('e', depth)} = extractvalue {types[-1]} {at}, {path[depth - 1]}{tail}")
+                types.append(part(types[-1], path[depth - 1]))
+                at = step("e", depth)
+            if operation == "extractvalue":
+                out.append(f"{indent}%{final} = extractvalue {types[-1]} {at}, {path[-1]}{tail}")
+                continue
+            given_type, given = value_type, value
+            for depth in range(len(path) - 1, 0, -1):
+                out.append(f"{indent}{step('i', depth)} = insertvalue {types[depth]} {step('e', depth)}, {given_type} {given}, {path[depth]}{tail}")
+                given_type, given = types[depth], step("i", depth)
+            out.append(f"{indent}%{final} = insertvalue {type} {whole}, {given_type} {given}, {path[0]}{tail}")
+        except (ValueError, KeyError, IndexError):
+            out.append(line)
+    return "\n".join(out).encode("utf8")
+
+
+ATTRIBUTES = re.compile(rb"^attributes #(\d+) = \{ (.*) \}$", re.M)
+METADATA = re.compile(rb"^!(\d+) = (.*)$", re.M)
+REFERENCE = re.compile(rb"!(\d+)\b")
+GROUP = re.compile(rb"#(\d+)\b")
+
+
+def entities(text, depth=4):
+    """A module as LLVM printed it, by what it defines or declares: each
+    function, variable, alias, named type and named node, its attribute groups
+    and its nodes written out (to 'depth') in the place of their numbers,
+    which differ with the order they were made in."""
+    # What docs/05 §5.8 explains, which the C API cannot leave out: a
+    # pointer's address space and a subrange's lower bound, each 0.
+    text = text.replace(b", dwarfAddressSpace: 0", b"")
+    text = re.sub(rb"(!DISubrange\(count: [^,)]+), lowerBound: 0\)", rb"\1)", text)
+    # A subprogram's empty list of what it keeps is as none.
+    empty = set(re.findall(rb"^!(\d+) = !\{\}$", text, re.M))
+    text = re.sub(rb", retainedNodes: !(\d+)(?=[,)])", lambda m: b"" if m.group(1) in empty else m.group(0), text)
+    groups = {m.group(1): m.group(2) for m in ATTRIBUTES.finditer(text)}
+    nodes = {m.group(1): m.group(2) for m in METADATA.finditer(text)}
+    memo = {}
+
+    def node(number, left, seen):
+        if left == 0 or number in seen or number not in nodes:
+            return b"!_"
+        key = (number, left)
+        if key not in memo:
+            inner = seen | {number}
+            memo[key] = REFERENCE.sub(lambda m: node(m.group(1), left - 1, inner), nodes[number])
+        return memo[key]
+
+    def written(line):
+        line = GROUP.sub(lambda m: b"{" + groups.get(m.group(1), m.group(0)) + b"}", line) if b"#" in line else line
+        return REFERENCE.sub(lambda m: node(m.group(1), depth, frozenset()), line) if b"!" in line else line
+
+    found = {}
+    lines = text.split(b"\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.startswith(b"define "):
+            body = [line]
+            while i < len(lines) and lines[i] != b"}":
+                body.append(lines[i])
+                i += 1
+            i += 1
+            name = re.search(rb"@(\"[^\"]*\"|[^\s(]+)\(", line)
+            found[b"define " + (name.group(1) if name else line)] = b"\n".join(written(l) for l in body)
+        elif line.startswith(b"declare "):
+            name = re.search(rb"@(\"[^\"]*\"|[^\s(]+)\(", line)
+            found[b"declare " + (name.group(1) if name else line)] = written(line)
+        elif line.startswith((b"@", b"%", b"$")):
+            found[line.split(b" = ")[0]] = written(line)
+        elif line.startswith(b"!") and not line[1:2].isdigit():
+            found[line.split(b" = ")[0]] = written(line)
+    return found
+
+
 class Comparison:
-    def __init__(self, old, new, work, keep):
+    def __init__(self, old, new, work, keep, api=None):
         self.compilers = {"old": old, "new": new}
         self.work = work
         self.keep = keep
         self.same = self.bytes = 0
         self.different = []
         self.neither = []
+        # Over LLVM's API: the library, and how many functions, variables and
+        # nodes agree, and which differ, by what they are.
+        self.api = api
+        self.library = Library(api) if api else None
+        self.alike = 0
+        self.combined = 0
+        self.unlike = {}
 
     def sable(self, side, arguments, cwd=None, home=None, **more):
         # A cache of its own: what the other's build kept would leave a unit
         # unwritten.
         environment = dict(os.environ, SABLE_HOME=str(self.work / (home or "home-" + side)),
                            SABLE_LIBRARY_SOURCE=str(pathlib.Path.cwd()), **more)
+        environment.pop("SABLE_LLVM", None)
+        if self.api and side == "new":
+            environment["SABLE_LLVM"] = self.api
         done = subprocess.run([self.compilers[side]] + arguments, cwd=cwd, env=environment,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf8", errors="replace")
         return done.returncode, done.stdout + done.stderr
@@ -261,6 +484,9 @@ class Comparison:
         a, b = old.read_bytes(), new.read_bytes()
         if but:
             a, b = but.sub(b"", a), but.sub(b"", b)
+        if self.library and a != b:
+            self.apart(name, old, new, a, b)
+            return
         if a == b:
             self.same += 1
             self.bytes += len(a)
@@ -273,6 +499,46 @@ class Comparison:
         at = next((i for i, (x, y) in enumerate(zip(left, right)) if x != y), min(len(left), len(right)))
         print(f"  {name}: line {at + 1}")
         for side, lines in (("old", left), ("new", right)):
+            print(f"    {side}: {lines[at][:300].decode('utf8', 'replace') if at < len(lines) else '(no line)'}")
+
+    def apart(self, name, old, new, a, b):
+        """Two modules, one written as text and one built through LLVM's
+        API, compared by what they define and declare."""
+        a, b = steps(a), steps(b)
+        (left, why), (right, said) = self.library.normalised(a), self.library.normalised(b)
+        if left is None or right is None:
+            self.different.append(name)
+            print(f"  {name}: LLVM reads {'neither' if left is None and right is None else 'the old' if right is None else 'the new'}"
+                  f" compiler's alone: {(why or said).splitlines()[0] if (why or said) else ''}")
+            return
+        one, other = entities(left), entities(right)
+        unlike = [key for key in sorted(one.keys() | other.keys()) if one.get(key) != other.get(key)]
+        if any(key.startswith(b"define ") for key in unlike):
+            # A path of more than one step is a step an instruction through
+            # the C API: 'instcombine' makes the steps one again, and what
+            # else it does it does to both.
+            combined = [self.library.normalised(side, b"function(instsimplify,instcombine<no-verify-fixpoint>)")[0] for side in (a, b)]
+            if combined[0] is not None and combined[1] is not None:
+                once, twice = entities(combined[0]), entities(combined[1])
+                folded = [key for key in unlike if key.startswith(b"define ") and once.get(key) == twice.get(key)]
+                self.combined += len(folded)
+                unlike = [key for key in unlike if key not in folded]
+        self.alike += sum(1 for key in one if key not in unlike and key.startswith(b"define "))
+        if not unlike:
+            self.same += 1
+            self.bytes += len(a)
+            if not self.keep:
+                old.unlink()
+                new.unlink()
+            return
+        self.different.append(name)
+        for key in unlike:
+            self.unlike.setdefault(key, []).append(name)
+        print(f"  {name}: {len(unlike)} unlike, as {', '.join(k.decode('utf8', 'replace')[:80] for k in unlike[:4])}")
+        key = unlike[0]
+        x, y = (one.get(key) or b"(none)").split(b"\n"), (other.get(key) or b"(none)").split(b"\n")
+        at = next((i for i, (l, r) in enumerate(zip(x, y)) if l != r), min(len(x), len(y)))
+        for side, lines in (("old", x), ("new", y)):
             print(f"    {side}: {lines[at][:300].decode('utf8', 'replace') if at < len(lines) else '(no line)'}")
 
     def program(self, name, arguments, output_option, but=None, **more):
@@ -371,10 +637,12 @@ def main():
     parser.add_argument("--wide", default=",".join(WIDE))
     parser.add_argument("--module", action="append", help="these library modules alone")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--api", help="LLVM's library: the new compiler builds through its API (SABLE_LLVM)")
     given = parser.parse_args()
     work = pathlib.Path(given.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    comparison = Comparison(str(pathlib.Path(given.old).resolve()), str(pathlib.Path(given.new).resolve()), work, given.keep)
+    comparison = Comparison(str(pathlib.Path(given.old).resolve()), str(pathlib.Path(given.new).resolve()), work, given.keep,
+                            str(pathlib.Path(given.api).resolve()) if given.api else None)
     parts = given.only.split(",")
     if "compiler" in parts:
         comparison.compiler()
@@ -422,6 +690,18 @@ def main():
         print(f"  {name}: neither compiler wrote IR\n    " + why.replace("\n", "\n    "))
     print(f"{comparison.same} alike, {comparison.bytes / 1e6:.0f} MB; {len(comparison.different)} different; "
           f"{len(comparison.neither)} that neither compiles")
+    if comparison.library:
+        # What differs, by its kind: a function's name without what makes it
+        # one of many (a specialisation's types, a closure's number).
+        kinds = {}
+        for key, names in comparison.unlike.items():
+            kind = re.sub(rb"[0-9]+|<[^>]*>", b"", key)[:60]
+            kinds[kind] = kinds.get(kind, 0) + len(names)
+        print(f"{comparison.alike} functions alike in modules that differ elsewhere or not at all, "
+              f"{comparison.combined} of them only once 'instcombine' has run; "
+              f"{sum(len(n) for n in comparison.unlike.values())} definitions or declarations unlike")
+        for kind, count in sorted(kinds.items(), key=lambda kv: -kv[1])[:40]:
+            print(f"  {count:6} {kind.decode('utf8', 'replace')}")
     sys.exit(1 if comparison.different or comparison.same == 0 else 0)
 
 

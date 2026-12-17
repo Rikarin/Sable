@@ -55,6 +55,70 @@ void sable_io_write_error(const SableString *s) {
     fwrite(s->bytes, 1, (size_t)s->length, stderr);
 }
 
+// ---- Standard input ----------------------------------------------------------
+
+// Standard input is read here, by the runtime, not through C's stdio: a
+// read of stdin waiting for input holds stdin's lock there, and glibc's
+// exit() takes every stream's lock to flush it (2.39, Ubuntu 24.04's), so
+// on Linux a thread waiting for input kept Process.exit from ending the
+// process (#1130). A line and bytes are read through this one buffer, so
+// neither loses what the other read ahead; its lock is the runtime's own,
+// which nothing at exit takes.
+static struct {
+    PlatformMutex lock;
+    int64_t at;
+    int64_t end;
+    char bytes[4096];
+} standard_input;
+
+static void standard_input_start(void) {
+    mutex_init(&standard_input.lock);
+}
+
+// The next byte of standard input, or -1 at its end or on a failure; the
+// lock held.
+static int standard_input_byte(void) {
+    if (standard_input.at == standard_input.end) {
+        FileError error;
+        int64_t got = file_read(file_standard(0), standard_input.bytes, (int64_t)sizeof standard_input.bytes, -1, &error);
+        if (got <= 0) {
+            return -1;
+        }
+
+        standard_input.at = 0;
+        standard_input.end = got;
+    }
+
+    return (unsigned char)standard_input.bytes[standard_input.at++];
+}
+
+// 'most' bytes of standard input into 'into', fewer only at its end or on
+// a failure, as fread reads them: how many, or -1 for a failure before any.
+static int64_t standard_input_read(char *into, int64_t most, FileError *error) {
+    mutex_lock(&standard_input.lock);
+    int64_t got = 0;
+    while (got < most) {
+        int64_t n;
+        if (standard_input.at < standard_input.end) {
+            n = standard_input.end - standard_input.at;
+            n = n < most - got ? n : most - got;
+            memcpy(into + got, standard_input.bytes + standard_input.at, (size_t)n);
+            standard_input.at += n;
+        } else {
+            n = file_read(file_standard(0), into + got, most - got, -1, error);
+            if (n <= 0) {
+                mutex_unlock(&standard_input.lock);
+                return n < 0 && got == 0 ? -1 : got;
+            }
+        }
+
+        got += n;
+    }
+
+    mutex_unlock(&standard_input.lock);
+    return got;
+}
+
 // A line of standard input without its line ending; none at the end of input.
 SableString *sable_io_read_line(void) {
     fflush(stdout);
@@ -67,7 +131,8 @@ SableString *sable_io_read_line(void) {
 
     int c;
     bool any = false;
-    while ((c = fgetc(stdin)) != EOF) {
+    mutex_lock(&standard_input.lock);
+    while ((c = standard_input_byte()) >= 0) {
         any = true;
         if (c == '\n') {
             break;
@@ -87,6 +152,7 @@ SableString *sable_io_read_line(void) {
         line[length++] = (char)c;
     }
 
+    mutex_unlock(&standard_input.lock);
     if (length > 0 && line[length - 1] == '\r') {
         length--;
     }
@@ -460,9 +526,9 @@ int64_t sable_file_open(const SableString *path, int64_t flags, int64_t permissi
     return file;
 }
 
-// The standard streams go through C's stdio too (print, Console): what it
-// holds back is written before bytes go to the same stream directly, and
-// standard input is read through it, so neither way loses the other's.
+// Standard output and error go through C's stdio too (print, Console): what
+// it holds back is written before bytes go to the same stream directly.
+// Standard input is the runtime's own (standard_input_read).
 static bool is_standard(PlatformFile file, int which) {
     return file == file_standard(which);
 }
@@ -478,11 +544,7 @@ SableArray *sable_file_read(int64_t file, int64_t most, int64_t offset, const Sa
     char *buffer = buffer_alloc(most);
     int64_t got;
     if (offset < 0 && is_standard(file, 0)) {
-        got = (int64_t)fread(buffer, 1, (size_t)most, stdin);
-        if (got == 0 && ferror(stdin)) {
-            error->kind = FILE_ERROR_OTHER;
-            got = -1;
-        }
+        got = standard_input_read(buffer, most, error);
     } else {
         got = file_read(file, buffer, most, offset, error);
     }
@@ -509,11 +571,7 @@ int64_t sable_file_read_into(int64_t file, char *into, int64_t most, int64_t off
 
     int64_t got;
     if (offset < 0 && is_standard(file, 0)) {
-        got = (int64_t)fread(into, 1, (size_t)most, stdin);
-        if (got == 0 && ferror(stdin)) {
-            error->kind = FILE_ERROR_OTHER;
-            got = -1;
-        }
+        got = standard_input_read(into, most, error);
     } else {
         got = file_read(file, into, most, offset, error);
     }

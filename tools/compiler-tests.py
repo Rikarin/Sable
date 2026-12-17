@@ -777,7 +777,7 @@ def run_steps(case, sable, directory):
                     masked.append(line[at:match.start(key)] + "{" + key + "}")
                     at = match.end(key)
                 out.append(cleaned("".join(masked) + line[at:], directory) + "\n")
-            elif word in ("end", "kill"):
+            elif word in ("end", "ended", "kill"):
                 program, more = named(rest)
                 if more:
                     raise BadTest(f"{case.name}: '{word} <name>' takes nothing more")
@@ -785,10 +785,11 @@ def run_steps(case, sable, directory):
                 if word == "kill":
                     program.kill()
                     continue
-                stdout, stderr, status = program.end(deadline)
+                stdout, stderr, status = program.end(deadline, close=word == "end")
                 out.append(f"//--- {text}\n")
                 if status is None:
-                    return Result(case, failure=f"'{text}': it did not end within {timeout:g}s", actual=said())
+                    still = "" if word == "end" else ", its input open"
+                    return Result(case, failure=f"'{text}': it did not end within {timeout:g}s{still}", actual=said())
                 stdout, stderr = cleaned(stdout, directory), cleaned(stderr, directory)
                 out.append(shown(case, program.view, stdout, stderr_kept(case, stderr), status, (here, directory)) if program.view != "-"
                            else f"//--- exit {status}\n" if status != 0 else "")
@@ -935,13 +936,15 @@ class Background:
             return self.left("stdout") + self.left("stderr")
         return "".join(text for text, taken in self.lines[name] if not taken)
 
-    def end(self, deadline):
-        """Its standard input closed and its end waited for: what it wrote
-        that no 'wait' took, and its exit status (None if it did not end)."""
-        try:
-            self.process.stdin.close()
-        except OSError:
-            pass
+    def end(self, deadline, close=True):
+        """Its standard input closed (unless not to be: 'ended') and its end
+        waited for: what it wrote that no 'wait' took, and its exit status
+        (None if it did not end)."""
+        if close:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
         try:
             status = self.process.wait(timeout=max(deadline - time.monotonic(), 1))
         except subprocess.TimeoutExpired:

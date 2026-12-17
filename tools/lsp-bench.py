@@ -15,7 +15,8 @@ response, so framing, JSON and the pipe are in it.
 '--server <sable>' is another compiler's server, such as one written in
 Sable (tools/selfhost/baseline.py); by default, tools/sable_executable.py's
 Release one, built.
-Exits 0 when the completions' p95 is under 50 ms, 1 otherwise.
+Exits 0 when the completions' p95 is under 50 ms, 1 otherwise, and 2 when
+the run failed: a server that did not answer, or did not exit after 'exit'.
 """
 
 import json
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -441,4 +443,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # Told apart from a p95 over the target (1), which a caller may
+        # take as a measure (tools/selfhost/baseline.py).
+        traceback.print_exc()
+        sys.exit(2)

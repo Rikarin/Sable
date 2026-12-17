@@ -217,9 +217,13 @@ def measure_all(measures, scratch, lsp):
         done = subprocess.run([sys.executable, str(ROOT / "tools" / "lsp-bench.py"), "--files", "60", "--server", measures.sable],
                               cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
         print(done.stdout)
-        # 1 is also a p95 over the target; a failure says why on stderr.
+        # 1 is a p95 over the target, a measure like the rest; anything else
+        # is a failure (2: a server that did not answer, or did not exit),
+        # which says why on stderr and fails the baseline (#1130).
         if done.returncode != 0 and done.stderr.strip():
             print(done.stderr[-4000:], flush=True)
+        if done.returncode not in (0, 1):
+            sys.exit(f"baseline: tools/lsp-bench.py failed with exit code {done.returncode}")
         # Its report's lines: '  <name> n=<count>  p50 <ms> ms  p95 <ms> ms  p99 ...'.
         for name, p50, p95 in re.findall(r"^\s+(\S+)\s+n=\s*\d+\s+p50\s+([0-9.]+) ms\s+p95\s+([0-9.]+) ms", done.stdout, re.MULTILINE):
             measures.results.append((f"lsp-{name}-p50", float(p50), 0.0))

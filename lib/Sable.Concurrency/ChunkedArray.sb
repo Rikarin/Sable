@@ -47,8 +47,13 @@ public struct ChunkLoan: Sendable {
     // A number no other loop has while this one runs.
     let number: Int
 
-    init(_ number: Int) {
+    // Where the array lent is in the loop's list: where a run keeps its
+    // chunk of it.
+    let place: Int
+
+    init(_ number: Int, place: Int) {
         self.number = number
+        self.place = place
     }
 }
 
@@ -87,6 +92,9 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
     let start: Atomic<Int>
     let length: Atomic<Int>
 
+    // Where it is in the list of the loop it is lent to.
+    let place: Atomic<Int>
+
     /// A handle holding the array.
     ///
     /// ```sable
@@ -97,6 +105,7 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
         lender = Atomic(0)
         start = Atomic(0)
         length = Atomic(elements.count)
+        place = Atomic(0)
         Runtime.share(elements)
         unsafe {
             cell = .allocate(count: 1)
@@ -139,7 +148,9 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
     /// The array's chunk at the run's places — none if the array is empty,
     /// a channel not there — for as long as the body the run was given to
     /// runs, as `parallelModifyChunks(of:)` gives its body one. The array
-    /// must be one the run's loop lists.
+    /// must be one the run's loop lists. Nothing is allocated for it but
+    /// the first time a thread's run asks: the run keeps the chunk, empty
+    /// between bodies, and lends it again for the next places it is given.
     ///
     /// ```sable
     /// let xs = ChunkedArray([1, 2, 3, 4])
@@ -151,13 +162,21 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
     /// ```
     public fn chunk(_ run: ChunkRun) -> ArrayChunk<Element> {
         precondition(run.loan != 0 && lender.load(ordering: .Relaxed) == run.loan, "the array is not one the run's loop lists")
+        // The run's chunk of it, at its place in the loop's list: of this
+        // array, so of its element, as the loan is this loop's.
+        let slot = run.kept.advanced(by: place.load(ordering: .Relaxed))
         let chunk: ArrayChunk<Element>
         unsafe {
-            chunk = ArrayChunk(RawPtr(address: start.load(ordering: .Relaxed)))
+            if slot.load() != 0 {
+                chunk = slot.load(as: ArrayChunk<Element>.self)
+            } else {
+                chunk = ArrayChunk(RawPtr(address: start.load(ordering: .Relaxed)))
+                slot.store(Unmanaged.passUnretained(chunk).toOpaque().address)
+                run.lent.append(chunk)
+            }
         }
 
         chunk.cover(run.layout, run.piece, run.after, length.load(ordering: .Relaxed) > 0)
-        run.lent.append(chunk)
         return chunk
     }
 
@@ -165,6 +184,7 @@ public final class ChunkedArray<Element: Sendable>: ChunkLending {
     /// `parallelModifyChunks(of:in:)` does with each array it lists.
     public fn lend(to loan: ChunkLoan) {
         precondition(lender.compareExchange(expected: 0, desired: loan.number).exchanged, "the array is lent to a loop already")
+        place.store(loan.place, ordering: .Relaxed)
         unsafe {
             var elements = cell.move()
             start.store(elements.withMutablePointer { $0.address }, ordering: .Relaxed)
@@ -206,12 +226,27 @@ public final class ChunkRun {
     var piece: Int = 0
     var after: Int = 0
 
-    // The chunks lent for the piece, ended as it ends.
+    // The chunks lent, each made the first time a piece asks for it and
+    // held here, ended as each piece ends and lent again for the next; and
+    // each one's reference, not held (0 for none yet), at its array's place
+    // in the loop's list, read back as the array's own chunk type.
     var lent: (any ChunkEnding)[>..] = []
+    let kept: RawPtr<Int>
 
-    init(_ loan: Int, _ layout: ChunkLayout) {
+    init(_ loan: Int, _ layout: ChunkLayout, arrays: Int) {
         self.loan = loan
         self.layout = layout
+        lent.reserveCapacity(arrays)
+        unsafe {
+            kept = .allocate(count: arrays)
+            kept.initialize(repeating: 0, count: arrays)
+        }
+    }
+
+    deinit {
+        unsafe {
+            kept.deallocate()
+        }
     }
 
     /// Where the run starts in each array.
@@ -242,8 +277,6 @@ public final class ChunkRun {
         for chunk in lent {
             chunk.end()
         }
-
-        lent.removeAll(keepingCapacity: true)
     }
 }
 
@@ -313,7 +346,7 @@ fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:]
         cell = .allocate(count: 1)
     }
 
-    let loan = ChunkLoan(cell.address)
+    let loan = ChunkLoan(cell.address, place: 0)
 
     var lent = 0
     defer {
@@ -329,24 +362,45 @@ fn modifyChunks<E: Error>(_ layout: ChunkLayout, _ arrays: (any ChunkLending)[:]
     }
 
     while lent < arrays.count {
-        arrays[lent].lend(to: loan)
+        arrays[lent].lend(to: ChunkLoan(loan.number, place: lent))
         lent += 1
     }
 
-    try parallelForChunks(0..<layout.pieces, degree: degree, grain: grain) { (taken) throws(E) in
-        let run = ChunkRun(loan.number, layout)
+    // As parallelForChunks, a run a thread for all it claims, so that its
+    // chunks are made once a thread rather than once a body.
+    let count = arrays.count
+    let loop = ParallelLoop(layout.pieces, degree: degree, grain: grain)
+    let failure = OnceCell<E>()
+    loop.run {
+        let run = ChunkRun(loan.number, layout, arrays: count)
         defer {
             run.endPiece()
             run.loan = 0
         }
 
-        var piece = taken.lowerBound
-        while piece < taken.upperBound {
-            run.piece = piece
-            run.after = layout.next(piece, taken)
-            try body(run)
-            run.endPiece()
-            piece = run.after
+        do {
+            while true {
+                let taken = loop.claim()
+                if taken.isEmpty {
+                    return
+                }
+
+                var piece = taken.lowerBound
+                while piece < taken.upperBound {
+                    run.piece = piece
+                    run.after = layout.next(piece, taken)
+                    try body(run)
+                    run.endPiece()
+                    piece = run.after
+                }
+            }
+        } catch {
+            loop.stop()
+            _ = failure.getOrInit { error }
         }
+    }
+
+    if let error = failure.get() {
+        throw error
     }
 }

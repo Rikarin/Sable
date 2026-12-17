@@ -6596,7 +6596,10 @@ closure runs and a panic in it is reported as not caught.
   `ChunkedArray` the loop lists, and the body asks each for its chunk of the
   `ChunkRun` its thread was given, since there are no parameter packs: the
   loop has each array until it returns, so one listed twice, by two loops at
-  once, or not listed stops the program (#1141). `parallelSplit(at:)`, of an array, a chunk, or two of
+  once, or not listed stops the program (#1141). A thread's run keeps the
+  chunk it lends of each array, made the first time it is asked for and
+  lent again for each body after, so a row costs no allocation (#1154).
+  `parallelSplit(at:)`, of an array, a chunk, or two of
   each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
   two halves, uneven and decided as the program runs, changed in two tasks
   and split again, for a recursive build (a BVH's) that writes disjoint

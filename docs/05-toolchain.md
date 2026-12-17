@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 4 built, stage 5 begun)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 5 built)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -4001,26 +4001,28 @@ at and can choose; now a protocol would be a call through a table, for one.
 4. Drop from the bridge what has no caller left, the text forms of helpers
    first: calling one from a moved file is the sign that it was missed.
 
-**The bridge**, `LlvmBuilderBridge.sb`, is all that text and builder share: a
-value as text and back, `value(_:)` and `define(_:_:)` over
-`FunctionEmitter.names`, the builder's output and counters under the names the
-text files know (`output`, `entryAllocas`, `currentLabel`, `dbg`,
-`fresh`, `newLabel`, `line`, `continueAt`), a debugger's node by its text, and
-types, alignments and facts as text. Its second half is
-`FunctionEmitter.sb`'s, `FunctionEmitterNumeric.sb`'s and
-`FunctionEmitterInstructions.sb`'s helpers over text, one line each, that a
-file of stage 5 or the bridge itself still calls.
-Its third is `LlvmEmitterWitnesses.sb`'s: a moved function that makes a
-variable or a function gives its **name**, without the `@`, and is called
-`trapMessageName`, `classMetadataName` and so on; `classMetadata` and
-`stringConstant` are the bridge's and give it with the `@`, so that the files
-on text stay as they are. A moved file writes
-`builder.named(emitter.classMetadataName(type))`, not
-`pointer(emitter.classMetadata(type))`, which compiles too.
-`LlvmModule.print` puts `LlvmEmitterCAbi.sb`'s functions among the
-declarations, where the text has always had them.
-Besides it `LlvmEmitter` still writes `LlvmModule`'s lists into the module.
-**Stage 5 removes it**, and the compiler then says of each use that it is gone.
+**The bridge**, `LlvmBuilderBridge.sb`, was all that text and builder
+shared while files moved: a value as text and back, the builder's output and
+counters under the names the text files knew, helpers over text, and names
+with their `@` (`classMetadata`, `stringConstant`) beside the moved ones
+(`classMetadataName`, `stringConstantName`). Stage 5 took nearly all of it
+out (#1166): `FunctionEmitter.names` holds `LlvmValue`s, and `value`,
+`pointer`, `incoming`, `define` and `own` are typed, in `FunctionEmitter.sb`;
+a moved file writes `builder.named(emitter.classMetadataName(type))`. What is
+left serves the passes that stay on text until stage 6 (below), and says so
+where it is:
+
+- `LlvmBuilder.text(of:)`, a value as the text writes it, and
+  `bridgedInteger`/`bridgedName`: `hotStubs` and `pluginImports` build what
+  they add with the builder over values they read in the text, and one
+  comparison of `FunctionEmitterInstructions` asks whether two values are
+  written alike (LLVM's are one `LLVMValueRef`).
+- `LlvmSignature`: what a function takes and gives, read from its text's
+  declaration, for `hotStubs` and `pluginImports`.
+- `LlvmEmitter.building(_:)`, a builder whose output is the text those two
+  passes write into, and `checksum(of:)`, the describers' checksum.
+- `LlvmEmitter.bridgedType` and `type(_:)`, a SIL type's LLVM type as text:
+  the prototype (`LlvmPrototype.sb`) reads it.
 
 What surprised:
 
@@ -4065,10 +4067,11 @@ What surprised:
   two that were one text (an object's destroy and visit) are both built, then
   both kept.
 - **Where a variable is printed.** A profile's tables stood among the
-  functions, and so does the list of constructors:
-  `LlvmModule.printing(into:)`, the bridge's, puts them there. The
-  declarations of what metadata calls stand between two lists of text, so they
-  are made of a module of their own (`LlvmModule.text(of:)`, the bridge's).
+  functions, and so does the list of constructors; the declarations of what
+  metadata calls stand between two lists of text. The module is printed in
+  **parts** (`LlvmModule.part()`): each a module of its own, sharing the
+  whole's names, whose variables and declarations are printed in turn, so a
+  variable made among the functions is printed there.
 - **A name made of the text.** A unit's registration of its describers is
   named by the checksum of what it registers, and that was its text: the
   bridge's `checksum(of:)` builds it once more, as text alone. Stage 5 takes
@@ -4118,10 +4121,21 @@ written into a variable's value) and the COMDATs (`LlvmModule.comdat`) are the
 builder's. A global's linkage may be `.Local` (`dso_local`), and its zero is
 `zeroes()`, which the text spells `zeroinitializer` whatever the type.
 
-Left of `LlvmEmitter`: putting the module's parts together in their order
-(blank lines between them, `printBlank`, `printComment` and `inOrder`, the
-bridge's), the passes below that read the text, and `LlvmLifetimes`. The
-bridge is left with them.
+The module's parts are put together by the module too (#1166):
+`emitModule` makes them up front in the order they are printed (the header,
+the variables, the runtime's declarations, metadata's, the intrinsics, the
+declarations, the calls of the runtime, retain and release, the functions,
+the alias scopes, the C functions, the helpers, what is called and not
+defined, the COMDATs, the debugger's nodes), and each is built where it was
+written: `LlvmModule(description:)` is the comment the module starts with,
+`printing(variables:declarations:scopes:)` sends what is made to a part,
+`add(_:spaced:)` keeps a complete function, `space()` is a blank line, and
+`print()` the module's text. `printBlank`, `printComment`, `inOrder`,
+`printing(into:)`, `printing(at:)`, `text(of:)` and the bridge's helpers over
+text are gone; the plugin glue, a hot program's stubs and a plugin's imports
+are modules of their own, with parts. LLVM orders a module's globals and
+functions itself, so in stage 6 the parts are one module and their order is
+LLVM's printer's. Left on text are the passes below, and `LlvmLifetimes`.
 
 `FunctionEmitterNumeric` has moved (#1028), and what it is called for is
 typed: a slice's part is `builder.part(slice, [0])`, its buffer, its start 1
@@ -4192,15 +4206,14 @@ they read in it what is defined and declared, rename a function to `$hot` and
 put a loaded value where a runtime variable's name was. What they **add** (the
 loads, slots, names, thunks, stubs, a hot program's table) the builder makes,
 in a module of its own whose variables are printed among its functions
-(`LlvmModule.printing(at:)`, the bridge's). What a function takes and gives is
-read from the text once, into an `LlvmSignature`, the bridge's too: its
-declaration is all they have of it. Stage 5 asks the builder instead, for a
-function's signature and the uses of a name, and these go.
+(a part of it). What a function takes and gives is read from the text once,
+into an `LlvmSignature`, the bridge's: its declaration is all they have of it.
+Stage 6 asks the module instead (`LLVMGlobalGetValueType`, `LLVMGetFirstUse`),
+and these go.
 
 `ownership` is the one helper nearly all share, and is moved: `ownership(builder,
-what, type, value)`. The bridge has it over text, with a builder made for each
-call, for one place in `Instructions` (`share`); `FunctionEmitter.own` over
-text calls the typed one.
+what, type, value)`; `share` and `FunctionEmitter.own` call it with the
+value as SIL's type has it (`retyped`).
 
 **Side by side, in three rounds:**
 
@@ -4336,7 +4349,7 @@ today.
 | 2 (done) | The builder with the text implementation; `LlvmEmitterMath`, `Layout`, `Instructions` on it | the builder's shape, cheap to change here | none | text unchanged by a byte; emit no slower |
 | 3 (done) | `FunctionEmitter`, `Numeric`, `Instructions`, `Builtins`, `BuiltinsMore`, an issue a file | size | none | as 2 |
 | 4 (done) | `LlvmEmitterWitnesses`, `Metadata`, `CAbi`, `Vectorised`, `Plugins`, `Hot`, `Simd`, `InlineArrays` | size | none | as 2 |
-| 5 (begun: `Debug` and most of `LlvmEmitter`; what is left is said in "The files left") | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
+| 5 (built but for the passes over the text, each of which says above why it waits for 6) | `LlvmEmitterDebug` and `LlvmEmitter` (2,900), and the passes over the text of the table above | debug information is the C API's weakest part | part of the 45 s: measure | no code but the builder writes IR |
 | 6 | The builder over LLVM's API, behind `SABLE_LLVM` | a rule of the API broken crashes | emit to 20–40 s (estimate) | every function of `compiler/`, `lib/` and the tests the same as the text's, or the difference explained |
 | 7 | Optimising, objects, ThinLTO and lld in process, behind the same switch | options clang set silently; memory | 30 s of parsing; the link not measured | the tests pass on every platform with the switch; no benchmark worse |
 | 8 | The default; the text implementation, the switch, `NativeSplit` and the prototype deleted; the tests' IR written again | none left to hide | the same LLVM everywhere | nothing in `compiler/` writes IR as text |

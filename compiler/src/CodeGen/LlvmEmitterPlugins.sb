@@ -227,7 +227,12 @@ extension LlvmEmitter {
         }
 
         var defined: String[>..] = []
-        let thunks = TextBuilder()
+
+        // What is added, printed after the text: what every unit of the
+        // plugin has one of, then the thunks.
+        let adding = LlvmModule()
+        let llvm = adding.part()
+        let thunks = adding.part()
         for raw in lines {
             var line = raw
             if LlvmEmitter.externalVariable(line) != none {
@@ -345,8 +350,6 @@ extension LlvmEmitter {
         }
 
         // What every unit of the plugin has one of.
-        let shared = TextBuilder()
-        let llvm = LlvmModule.printing(at: shared)
         LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginLookup, windows)
         for name in variables {
             LlvmEmitter.pluginShared(llvm, LlvmEmitter.pluginSlot(name), windows)
@@ -384,14 +387,13 @@ extension LlvmEmitter {
 
             body.returns()
             body.complete()
-            thunks.append(body.written)
+            thunks.add(body, spaced: false)
             if !isBound {
                 fatalError("a patch's unit has no start")
             }
         }
 
-        output.append(shared.build())
-        output.append(thunks.build())
+        output.append(adding.print())
         return output.build()
     }
 
@@ -400,7 +402,7 @@ extension LlvmEmitter {
     static fn pluginShared(_ llvm: LlvmModule, _ name: String, _ windows: Bool, _ type: LlvmType = .pointer) {
         llvm.variable(name, type, linkage: .HiddenOnce, align: 8, inComdat: windows).zero()
         if windows {
-            llvm.printComdat(name)
+            llvm.comdat(name)
         }
     }
 
@@ -409,7 +411,7 @@ extension LlvmEmitter {
         let symbol = LlvmEmitter.pluginName(name)
         llvm.constant(symbol, .array(name.utf8Count + 1, .i8), linkage: .HiddenOnce, align: 1, inComdat: windows).string(name, terminated: true)
         if windows {
-            llvm.printComdat(symbol)
+            llvm.comdat(symbol)
         }
     }
 
@@ -566,13 +568,12 @@ extension LlvmEmitter {
 
     /// A runtime function as a thunk: its slot, filled from the program on
     /// the first call, and a jump to what it holds.
-    fn thunk(_ name: String, _ signature: LlvmSignature, _ output: TextBuilder) {
+    fn thunk(_ name: String, _ signature: LlvmSignature, _ llvm: LlvmModule) {
         let slot = LlvmEmitter.pluginSlot(name)
         let symbol = "\"\(name)\""
-        let llvm = LlvmModule.printing(at: output)
         LlvmEmitter.pluginShared(llvm, slot, windows)
         if windows {
-            llvm.printComdat(symbol)
+            llvm.comdat(symbol)
         }
 
         let (body, given, entry) = LlvmEmitter.begin(llvm, symbol, signature.result, signature.parameters, attributes: signature.attributes, linkage: .HiddenOnce)
@@ -590,7 +591,7 @@ extension LlvmEmitter {
         let target = body.phi(.pointer, [(value: known, from: entry), (value: looked, from: find)], as: .Given("target"))
         LlvmEmitter.handOn(body, target, signature, given)
         body.complete(inComdat: windows)
-        output.append(body.written)
+        llvm.add(body, spaced: false)
     }
 
     /// Ends a function that is another's stand-in, of the same signature:
@@ -607,11 +608,11 @@ extension LlvmEmitter {
     /// program finds them by name.
     public static fn pluginGlue(_ manifest: String, _ units: String[>..], _ target: NativeTarget) -> String {
         let windows = target.platform == .Windows
-        let text = TextBuilder()
-        let variables = LlvmModule.printing(at: text)
+        let glue = LlvmModule()
+        let variables = glue.part()
         variables.define(RuntimeRecord.metadata)
         variables.define(RuntimeRecord.valueWitnesses)
-        text.append("\n")
+        variables.space()
 
         // The program finds the manifest and the start by their names.
         let linkage = windows ? LlvmLinkage.Exported : .External
@@ -623,8 +624,8 @@ extension LlvmEmitter {
         }
 
         LlvmEmitter.pluginCopies(variables, windows)
-        text.append("\n")
-        let llvm = LlvmModule()
+        variables.space()
+        let llvm = glue.part()
         for unit in units {
             llvm.declare(LlvmEmitter.pluginStartName(unit), .void, [], linkage: .Hidden)
         }
@@ -654,7 +655,8 @@ extension LlvmEmitter {
 
         body.returns()
         body.complete()
-        text.append(llvm.text([body]))
-        return SymbolNames.mangleIr(text.build())
+        llvm.space()
+        llvm.add(body, spaced: false)
+        return SymbolNames.mangleIr(glue.print())
     }
 }

@@ -1770,9 +1770,10 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     return false;
 }
 
-static int64_t serial_queued(PlatformPipe port, bool output) {
+static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
     (void)port;
     (void)output;
+    *cleared = 0;
     ipc_unsupported();
     return -1;
 }

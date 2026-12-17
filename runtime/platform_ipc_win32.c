@@ -681,14 +681,20 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
 }
 
 // What waits to be read is the driver's and what the pipe has read already.
-static int64_t serial_queued(PlatformPipe port, bool output) {
+// ClearCommError, which says it, clears the port's errors too: those are
+// handed back, for the port's events to be told of what their own
+// ClearCommError will not see.
+static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
     HANDLE handle = serial_handle(port);
     DWORD errors = 0;
     COMSTAT status;
+    *cleared = 0;
     if (handle == NULL || !ClearCommError(handle, &errors, &status)) {
         handle == NULL ? 0 : ipc_fail();
         return -1;
     }
+
+    *cleared = errors & (CE_RXOVER | CE_OVERRUN | CE_RXPARITY | CE_FRAME | CE_TXFULL);
 
     if (output) {
         return status.cbOutQue;

@@ -552,7 +552,8 @@ static bool serial_discard(PlatformPipe port, bool input, bool output) {
     return true;
 }
 
-static int64_t serial_queued(PlatformPipe port, bool output) {
+static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared) {
+    *cleared = 0;
     int count = 0;
     if (ioctl((int)port, output ? TIOCOUTQ : FIONREAD, &count) != 0) {
         ipc_fail();

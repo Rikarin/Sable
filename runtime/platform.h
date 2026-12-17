@@ -1102,8 +1102,11 @@ static int serial_lines(PlatformPipe port);
 static bool serial_set_line(PlatformPipe port, int line, bool on);
 static bool serial_break(PlatformPipe port, bool on);
 static bool serial_discard(PlatformPipe port, bool input, bool output);
-// Bytes waiting to be read, or (output) to go; -1 failing.
-static int64_t serial_queued(PlatformPipe port, bool output);
+// Bytes waiting to be read, or (output) to go; -1 failing. 'cleared' is
+// set to the port's errors (SERIAL_ERROR_) the asking cleared, which the
+// port's events are then told of (Windows' ClearCommError says both at once;
+// elsewhere nothing is cleared).
+static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared);
 // The ports there are, '\n' after each, in memory the caller frees (Windows;
 // elsewhere the library lists /dev).
 static char *serial_names(void);

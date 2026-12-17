@@ -861,3 +861,223 @@ fn main() {
     let n = Node(value: 2)
     keep(Keeper(), Wrap(node: n))
 }
+//=== a-closure-is-held-to-the-roots-a-function-is
+//@ run: check
+//@ view: claims
+// A closure's body is checked as a function's is (#1116): one nested in
+// another, a local function that captures, an async one, and one that keeps
+// a reference in a variable it captured.
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+fn closures() {
+    let h: () -> Int& = {
+        var n = 1
+        n += 1
+        return &n  //! S3061 cannot return a reference rooted in local 'n': it dies when the function returns
+    }
+    print(h())
+
+    let g: () -> Note& = {
+        let note = Note("a note that is gone")
+        return note  //! S3061 cannot return a reference rooted in local 'note': it dies when the function returns
+    }
+    print(g().text)
+}
+
+fn nested() -> Int {
+    let outer: () -> Int = {
+        let inner: () -> Int& = {
+            var n = 1
+            n += 1
+            return &n  //! S3061 rooted in local 'n'
+        }
+        return inner()
+    }
+    return outer()
+}
+
+fn local() -> Int {
+    var k = 0
+    fn take() -> Int& {
+        var n = 1
+        n += k
+        return &n  //! S3061 rooted in local 'n'
+    }
+    k += 1
+    return take()
+}
+
+fn later() async -> Int {
+    let h = { () async -> Int& in
+        var n = 1
+        n += 1
+        return &n  //! S3061 rooted in local 'n'
+    }
+    return await h()
+}
+
+fn stores() {
+    var keep: Int&? = none
+    let put = {
+        var n = 1
+        n += 1
+        keep = &n  //! S3061 cannot store a reference rooted in local 'n' into a variable the closure captured
+    }
+    put()
+    if let r = keep {
+        print(r + 0)
+    }
+}
+
+fn main() async {
+    closures()
+    print(nested())
+    print(local())
+    print(await later())
+    stores()
+}
+//=== a-closure-that-gives-back-what-it-captured-is-held-to-it-where-it-is-called
+//@ run: check
+//@ view: claims
+// What a closure gives back rooted in what it captured is rooted there,
+// where it is called, or where what it is given to gives it back (#1116):
+// in a variable it shares, which ends with its function, or in a copy, which
+// ends with the closure's call.
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct View {
+    let note: Note&
+}
+
+fn copied(_ checked: Note[>..]) -> View[>..] {
+    return (0..<checked.count).map { i in View(note: checked[i]) }  //! S3061 cannot return a reference rooted in a temporary value
+}
+
+fn shared() -> Int& {
+    var n = 1
+    let g: () -> Int& = { &n }
+    return g()  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+fn throughMap() -> View[>..] {
+    var holder = Note("a")
+    return (0..<2).map { i in  //! S3061 cannot return a reference rooted in local 'holder'
+        holder = Note("b\(i)")
+        return View(note: holder)
+    }
+}
+
+fn apply<T>(_ f: () -> T) -> T {
+    return f()
+}
+
+fn throughAGenericCall() -> Int& {
+    var n = 1
+    return apply { () -> Int& in &n }  //! S3061 cannot return a reference rooted in local 'n'
+}
+
+// Used while the variable lives, kept, or returned whole, it is fine.
+fn usedHere() -> Int {
+    var n = 1
+    let g: () -> Int& = { &n }
+    let r = g()
+    return r + 1
+}
+
+fn keptHere() -> Int {
+    var holder = Note("a")
+    let all = (0..<2).map { i in
+        holder = Note("b\(i)")
+        return View(note: holder)
+    }
+    return all.count + all[0].note.text.count
+}
+
+fn counter() -> () -> Int {
+    var n = 0
+    return {
+        n += 1
+        return n
+    }
+}
+
+fn sharer() -> () -> Int& {
+    var n = 0
+    n += 1
+    return { &n }
+}
+
+fn main() {
+    let notes: Note[>..] = [Note("a")]
+    print(copied(notes).count)
+    print(shared())
+    print(throughMap().count)
+    print(throughAGenericCall())
+    print(usedHere())
+    print(keptHere())
+    print(counter()())
+    let s = sharer()
+    print(s() + 0)
+}
+//=== a-closure-that-gives-back-a-variable-it-shares-runs-while-it-lives
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+final class Note {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+}
+
+struct View {
+    let note: Note&
+}
+
+fn usedHere() -> Int {
+    var n = 1
+    let g: () -> Int& = { &n }
+    let r = g()
+    return r + 1
+}
+
+fn keptHere() -> String {
+    var holder = Note("a")
+    let all = (0..<2).map { i in
+        holder = Note("b\(i)")
+        return View(note: holder)
+    }
+    return "\(all.count) \(all[1].note.text)"
+}
+
+fn sharer() -> () -> Int& {
+    var n = 41
+    n += 1
+    return { &n }
+}
+
+@main
+fn main() {
+    print(usedHere())
+    print(keptHere())
+    let s = sharer()
+    print(s() + 0)
+}

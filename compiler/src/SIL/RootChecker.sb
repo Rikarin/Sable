@@ -449,6 +449,177 @@ public struct RootChecker {
         return !function.blocks.isEmpty && function.entry.arguments.contains(where: { $0.type == .object })
     }
 
+    /// Puts the anchors in the set a table has for the key, made where it
+    /// has none; true if one was not there.
+    static fn insert<Key: Hashable>(_ more: Anchor[>..], into table: inout Dictionary<Key, Set<Anchor>>, _ key: Key) -> Bool {
+        var grew = false
+        for anchor in more {
+            if table[key, default: Set<Anchor>()].insert(anchor) {
+                grew = true
+            }
+        }
+
+        return grew
+    }
+
+    /// The index of a closure's body's context among its parameters; none for another function.
+    static fn contextIndex(_ function: SilFunction) -> Int? {
+        if function.blocks.isEmpty {
+            return none
+        }
+
+        return function.entry.arguments.lastIndex(where: { $0.type == .object })
+    }
+
+    /// The index of the context among the parameters of the code a closure is made of.
+    static fn contextIndex(_ code: FunctionRefInst) -> Int? {
+        guard let type = code.type as? FunctionType else {
+            return none
+        }
+
+        return type.parameters.lastIndex(where: { $0 == .object })
+    }
+
+    /// Where the variable a box holds is, for a reference into it: the
+    /// variable the box is kept in, or a box made here, an 'inout'
+    /// parameter's copy, which is copied back. None for one reached
+    /// otherwise.
+    static fn boxRoot(_ reference: SilValue) -> Anchor? {
+        var box = reference
+        if let copied = box as? CopyValueInst {
+            box = copied.value
+        }
+
+        if box is AllocRefInst {
+            return .Value(box, "the box a closure here shares the caller's variable in, which is copied back")
+        }
+
+        if let load = box as? LoadInst, let slot = load.address as? AllocStackInst {
+            return .Local(slot)
+        }
+
+        if let load = box as? LoadBorrowInst, let slot = load.address as? AllocStackInst {
+            return .Local(slot)
+        }
+
+        return none
+    }
+
+    /// What a call of each closure made here may give back rooted in what
+    /// it captured, for a closure whose body gives back a reference into its
+    /// context (summarise): where each variable it shares in a box is (#1116).
+    /// The closure's own anchors are what it holds, which outlives those
+    /// variables, as the boxes do: a closure that shares one may be kept or
+    /// returned, but not what a call of it gives back. A closure such a
+    /// closure captures — the one a conversion calls — gives what that one
+    /// does ('nested').
+    static fn capturedResults(_ function: SilFunction, _ summaries: Dictionary<String, Set<Int>>, _ contexts: ContextSet)
+        -> (roots: Dictionary<SilValue, Anchor[>..]>, nested: Dictionary<SilValue, SilValue[>..]>) {
+        var found: Dictionary<SilValue, Anchor[>..]> = [:]
+        var nested: Dictionary<SilValue, SilValue[>..]> = [:]
+        var giving: Dictionary<AllocRefInst, PartialApplyInst> = [:]
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let closure = instruction as? PartialApplyInst, let code = closure.function as? FunctionRefInst, let context = closure.context,
+                    let made = contexts.of(context), let index = RootChecker.contextIndex(code), summaries[code.function]?.contains(index) ?? false {
+                    giving[made] = closure
+                    found[closure] = []
+                }
+            }
+        }
+
+        if giving.isEmpty {
+            return (roots: found, nested: nested)
+        }
+
+        for block in function.blocks {
+            for instruction in block.instructions {
+                guard let store = instruction as? StoreInst, let field = store.address as? RefElementAddrInst, let made = contexts.of(field.reference),
+                    let closure = giving[made] else {
+                    continue
+                }
+
+                if store.value.type is ThickFunctionType {
+                    nested[closure, default: []].append(store.value)
+                    continue
+                }
+
+                if !RootChecker.isBox(store.value.type) {
+                    continue
+                }
+
+                if let root = RootChecker.boxRoot(store.value) {
+                    found[closure, default: []].append(root)
+                    continue
+                }
+
+                // A box this closure's own context shares: what it captured.
+                var box = store.value
+                if let copied = box as? CopyValueInst {
+                    box = copied.value
+                }
+
+                var address: SilValue? = none
+                if let load = box as? LoadInst {
+                    address = load.address
+                } else if let load = box as? LoadBorrowInst {
+                    address = load.address
+                }
+
+                if let element = address as? RefElementAddrInst, RootChecker.isCaptured(element, function) {
+                    found[closure, default: []].append(.Captures)
+                }
+            }
+        }
+
+        return (roots: found, nested: nested)
+    }
+
+    /// What a call of a value may give back rooted in what a closure made
+    /// here captured ('capturedResults'): the closure it is, a copy, or what
+    /// was put in the variable it is read from.
+    static fn closuresMade(_ value: SilValue, _ made: (roots: Dictionary<SilValue, Anchor[>..]>, nested: Dictionary<SilValue, SilValue[>..]>), _ function: SilFunction,
+        _ seen: inout Set<SilValue>) -> Anchor[>..] {
+        if !seen.insert(value) {
+            return []
+        }
+
+        if let anchors = made.roots[value] {
+            var all = anchors
+            for inner in made.nested[value] ?? [] {
+                all.append(contentsOf: RootChecker.closuresMade(inner, made, function, &seen))
+            }
+
+            return all
+        }
+
+        if let copied = value as? CopyValueInst {
+            return RootChecker.closuresMade(copied.value, made, function, &seen)
+        }
+
+        var slot: AllocStackInst? = none
+        if let load = value as? LoadInst {
+            slot = load.address as? AllocStackInst
+        } else if let load = value as? LoadBorrowInst {
+            slot = load.address as? AllocStackInst
+        }
+
+        guard let variable = slot else {
+            return []
+        }
+
+        var all: Anchor[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let store = instruction as? StoreInst, store.address === variable {
+                    all.append(contentsOf: RootChecker.closuresMade(store.value, made, function, &seen))
+                }
+            }
+        }
+
+        return all
+    }
+
     /// Whether a type is a box: the one-field class lowering keeps a captured variable in.
     static fn isBox(_ type: SilType) -> Bool {
         if let classType = type as? ClassType {
@@ -469,24 +640,7 @@ public struct RootChecker {
             return none
         }
 
-        var box = element.reference
-        if let copied = box as? CopyValueInst {
-            box = copied.value
-        }
-
-        if box is AllocRefInst {
-            return .Value(box, "the box a closure here shares the caller's variable in, which is copied back")
-        }
-
-        if let load = box as? LoadInst, let slot = load.address as? AllocStackInst {
-            return .Local(slot)
-        }
-
-        if let load = box as? LoadBorrowInst, let slot = load.address as? AllocStackInst {
-            return .Local(slot)
-        }
-
-        return none
+        return RootChecker.boxRoot(element.reference)
     }
 
     /// What may run a closure that captures one of the variables, and so
@@ -720,10 +874,16 @@ public struct RootChecker {
 
                 turns.worked(i)
                 let anchors = RootChecker.anchors(function, summaries)
+                let context = RootChecker.contextIndex(function)
                 var summary = Set<Int>()
                 for returned in RootChecker.returned(function) {
                     for anchor in anchors[returned.value] ?? Set() {
                         if case .Parameter(let index) = anchor {
+                            summary.insert(index)
+                        } else if anchor.isCaptures, let index = context {
+                            // A closure's body that gives back a reference into
+                            // what it captured: rooted in its context, which
+                            // whoever calls the closure holds (#1116).
                             summary.insert(index)
                         }
                     }
@@ -859,7 +1019,13 @@ public struct RootChecker {
 
         for function in silModule.functions {
             if let summary = summaries[function.name], RootChecker.holdsReference(function.type.result, bare: true) {
-                function.resultRoots = RootChecker.ordered(summary)
+                // A closure's context is no parameter a caller passes.
+                var roots = summary
+                if let context = RootChecker.contextIndex(function) {
+                    roots.remove(context)
+                }
+
+                function.resultRoots = RootChecker.ordered(roots)
             }
         }
 
@@ -1089,15 +1255,11 @@ public struct RootChecker {
         var anchors: Dictionary<SilValue, Set<Anchor>> = [:]
         var stored: Dictionary<AllocStackInst, Set<Anchor>> = [:]
 
+        // The tables are lent to 'insert', not changed in place here: a
+        // reference into one the local functions share may not be kept past
+        // where it is made (S3067).
         fn add(_ value: SilValue, _ more: Anchor[>..]) -> Bool {
-            var grew = false
-            for anchor in more {
-                if anchors[value, default: Set<Anchor>()].insert(anchor) {
-                    grew = true
-                }
-            }
-
-            return grew
+            return RootChecker.insert(more, into: &anchors, value)
         }
 
         fn of(_ value: SilValue) -> Anchor[>..] {
@@ -1127,6 +1289,40 @@ public struct RootChecker {
         }
 
         let contexts = RootChecker.contexts(function)
+        let closureResults = RootChecker.capturedResults(function, summaries, contexts)
+
+        // What a call may give back rooted in what a closure made here
+        // captured: of the closure called, or one given to a function whose
+        // result may be rooted in it.
+        fn capturedResult(_ callee: SilValue, _ arguments: SilValue[>..]) -> Anchor[>..] {
+            if closureResults.roots.isEmpty {
+                return []
+            }
+
+            var closures: SilValue[>..] = []
+            if let reference = callee as? FunctionRefInst {
+                for i in summaries[reference.function] ?? Set() {
+                    if i >= 0 && i < arguments.count && arguments[i].type is ThickFunctionType {
+                        closures.append(arguments[i])
+                    }
+                }
+            } else {
+                closures.append(callee)
+                for argument in arguments {
+                    if argument.type is ThickFunctionType {
+                        closures.append(argument)
+                    }
+                }
+            }
+
+            var all: Anchor[>..] = []
+            for closure in closures {
+                var seen = Set<SilValue>()
+                all.append(contentsOf: RootChecker.closuresMade(closure, closureResults, function, &seen))
+            }
+
+            return all
+        }
 
         fn hold(_ held: Anchor[>..], _ slots: AllocStackInst[>..]) -> Bool {
             var grew = false
@@ -1135,10 +1331,8 @@ public struct RootChecker {
                     stored[slot] = Set()
                 }
 
-                for anchor in held {
-                    if stored[slot, default: Set<Anchor>()].insert(anchor) {
-                        grew = true
-                    }
+                if RootChecker.insert(held, into: &stored, slot) {
+                    grew = true
                 }
             }
 
@@ -1571,6 +1765,10 @@ public struct RootChecker {
                     if add(apply, RootChecker.callResult(apply.callee, apply.arguments, apply.type, summaries, { v in of(v) }, { v in contents(v) })) {
                         grew = true
                     }
+
+                    if add(apply, capturedResult(apply.callee, apply.arguments)) {
+                        grew = true
+                    }
                 }
 
                 if lent(apply, apply.arguments) {
@@ -1643,6 +1841,10 @@ public struct RootChecker {
                 if tryApply.normal.arguments.count == 1 && RootChecker.holdsReference(tryApply.normal.arguments[0].type) {
                     let result = tryApply.normal.arguments[0]
                     if add(result, RootChecker.callResult(tryApply.callee, tryApply.arguments, result.type, summaries, { v in of(v) }, { v in contents(v) })) {
+                        grew = true
+                    }
+
+                    if add(result, capturedResult(tryApply.callee, tryApply.arguments)) {
                         grew = true
                     }
                 }
@@ -2578,9 +2780,11 @@ public struct RootChecker {
                     // A reference the caller gave may be put in what the caller
                     // lent: the caller takes what it lends to a call to hold what it
                     // gives it ('lent', 'placed'), and is told where that may not be.
+                    // What a closure captured, put there, is kept past its call: it
+                    // is checked where the closure is made ('escaping').
                     let lent = RootChecker.isCallersStorage(destination, function)
                     for anchor in anchors[put.value] ?? Set() {
-                        if lent && (anchor.isHeap || anchor.isParameter) {
+                        if lent && (anchor.isHeap || anchor.isParameter || anchor.isCaptures) {
                             continue
                         }
 
@@ -2605,7 +2809,7 @@ public struct RootChecker {
 
                     let lent = RootChecker.isCallersStorage(destination, function)
                     for anchor in RootChecker.givenFor(i, list, { v in (anchors[v] ?? Set()).toArray() }, { s in (contents[s] ?? Set()).toArray() }) {
-                        if anchor.isHeap || lent && anchor.isParameter {
+                        if anchor.isHeap || lent && (anchor.isParameter || anchor.isCaptures) {
                             continue
                         }
 

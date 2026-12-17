@@ -3515,7 +3515,7 @@ the declarations but cannot read, write or run anything.
 - `sable fix` applies the fixes lints carry (`var` to `let`, an unused import
   removed, ...), and `sable fix --check` says what it would change.
 
-## 5.8 LLVM in the compiler (a design, its stages 2 to 5 built)
+## 5.8 LLVM in the compiler (a design, its stages 2 to 5 built, stage 6 begun)
 
 *Issue #926. The compiler still writes LLVM IR as text and runs the
 machine's clang on it. What exists is the builder that the emitter's files
@@ -4337,6 +4337,50 @@ release would be 20–35 MB. **Recommended:** the release carries its host's,
 and `sable target add <triple>` brings another's with the sysroot it brings
 already. macOS's, iOS's and Android's were not measured: no SDK here.
 Bitcode is tied to LLVM's version, and is made by the release that pins it.
+
+### Stage 6: the switch and the library
+
+`SABLE_LLVM` asks for the module to be built through LLVM's library
+(`CodeGen/LlvmLibrary.sb`, #1171). Unset, empty or `0`: text, as always, and
+nothing is loaded. `1`: the library beside the running `sable`
+(`sable-llvm.dll`, `libsable-llvm.so`, `libsable-llvm.dylib`). Anything else:
+the library at that path, a relative one from the current directory, never
+where the system looks for libraries. It is opened once a process, the first
+time a module is emitted (`DynamicLibrary.open`), never linked into `sable`.
+What cannot be used stops the build with the reason and status 1:
+
+- `there is no LLVM library at '<path>'`, and what it is and where it comes
+  from;
+- `'<path>' could not be loaded: <the system's reason>`;
+- `'<path>' is not sable-llvm: it has no '<symbol>'`: a library without the
+  C API, or LLVM's own `LLVM-C` without the shim
+  (`SableLlvmTargetMachine`);
+- `'<path>' is LLVM <version>, not 23`: another major, whose C API may
+  differ (`LLVMGetVersion`).
+
+`compiler/tests/CodeGen/LlvmBuilderTests.sb` and
+`tests/compiler/cli/llvm-library-tests.sb` check these with no library at
+hand, and that every function of the C API the builder's files name is one
+sable-llvm exports (`tools/llvm/exports.txt`).
+
+**Not built yet:** the builder's second implementation. With a library
+loaded the module is still written as text. What is decided for it:
+
+- Only the emitter's module is built through the API; its parts are one
+  module. A hot program's stubs, a plugin's imports and glue, and a patch,
+  which are passes over text until their own move, stay text.
+- Names are mangled as they are set (`"sable." + SymbolNames.mangle`), so
+  `mangleIr` does not run; what is called before it is declared is a global
+  of the call's type, replaced (`LLVMReplaceAllUsesWith`) where it is
+  declared or defined, and what is never defined is declared from the
+  unit's signatures, which takes `externalDeclarations`' place.
+- Types are made once each, a named struct by `LLVMStructCreateNamed`; a
+  slot goes after the entry block's last; a path of more than one step is
+  one `extractvalue` or `insertvalue` a step.
+- What the C API lacks (above) is a difference to explain, not to hide: a
+  `DIFile`'s source, `targetFuncName`, `dso_local`. The comparison prints
+  both modules through LLVM (`llvm-as`, `llvm-dis`) and compares them
+  function by function.
 
 ### Stages
 

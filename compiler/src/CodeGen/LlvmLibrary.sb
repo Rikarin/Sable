@@ -1,0 +1,132 @@
+module Compiler.CodeGen
+
+// The library of LLVM that the builder's second implementation calls
+// (docs/05 §5.8, stage 6): 'sable-llvm' of github.com/SableLang/LLVM, LLVM's
+// C API and a shim, loaded beside 'sable' when SABLE_LLVM asks for it and
+// never linked into it. Without SABLE_LLVM nothing here is loaded, and the
+// builder writes text as it always has.
+
+import Sable.Collections
+import Sable.Interop
+import Sable.IO
+import Sable.Process
+import Sable.Text
+
+/// Where the library is, whether it loads, and what it is.
+public struct LlvmLibrary {
+    /// LLVM's version that the library is to be: the C API's functions are
+    /// called as this one has them.
+    public static var major: Int => 23
+
+    /// The library's file, as each system names a shared library.
+    public static var fileName: String {
+        get {
+            #if os(windows)
+            return "sable-llvm.dll"
+            #elseif os(macos)
+            return "libsable-llvm.dylib"
+            #else
+            return "libsable-llvm.so"
+            #endif
+        }
+    }
+
+    /// Where the library is looked for, by what SABLE_LLVM says: none, when
+    /// it is not set, is empty or is '0' (text, as always); beside the
+    /// running compiler, when it is '1'; else the file it names.
+    public static fn path(_ setting: String?, beside executable: String) -> String? {
+        guard let said = setting, !said.isEmpty, said != "0" else {
+            return none
+        }
+
+        if said == "1" {
+            let directory = executable.isEmpty ? "." : Path.directory(executable)
+            return Path.join(directory, LlvmLibrary.fileName)
+        }
+
+        return said
+    }
+
+    /// What SABLE_LLVM asks for in this process.
+    public static var asked: String? => LlvmLibrary.path(Environment.variable("SABLE_LLVM"), beside: Runtime.executablePath())
+
+    /// The library SABLE_LLVM asks for, loaded once a process, and what was
+    /// wrong where it is not there or not the one it should be.
+    static let loaded: (api: LlvmApi?, problem: String?) = LlvmLibrary.load(LlvmLibrary.asked)
+
+    /// Loads the library at the path, or says why it cannot be used.
+    public static fn check(_ path: String) -> String? => LlvmLibrary.load(path).problem
+
+    static fn load(_ path: String?) -> (api: LlvmApi?, problem: String?) {
+        guard let file = path else {
+            return (api: none, problem: none)
+        }
+
+        if !File.exists(file) {
+            return (api: none, problem: "SABLE_LLVM: there is no LLVM library at '\(file)'; it is \(LlvmLibrary.fileName) of github.com/SableLang/LLVM, for LLVM \(LlvmLibrary.major)")
+        }
+
+        do {
+            // Loaded by its path, not looked for where the system looks for libraries.
+            let api = try LlvmApi(Path.isAbsolute(file) ? file : Path.join(Runtime.currentDirectory(), file))
+            let version = api.version()
+            if version.major != LlvmLibrary.major {
+                return (api: none, problem: "SABLE_LLVM: '\(file)' is LLVM \(version.major).\(version.minor).\(version.patch), not \(LlvmLibrary.major)")
+            }
+
+            return (api: api, problem: none)
+        } catch .NotLoaded(_, let reason) {
+            return (api: none, problem: "SABLE_LLVM: '\(file)' could not be loaded: \(reason)")
+        } catch .NoSymbol(let name, _) {
+            return (api: none, problem: "SABLE_LLVM: '\(file)' is not sable-llvm: it has no '\(name)'")
+        }
+    }
+
+    /// The library to build through, or none for text; where SABLE_LLVM asks
+    /// for one that cannot be used, the compiler says why and stops, as it
+    /// cannot build what was asked.
+    static fn chosen() -> LlvmApi? {
+        let (api, problem) = LlvmLibrary.loaded
+        if let said = problem {
+            var errors = StandardError()
+            errors.write("error: \(said)\n")
+            Process.exit(1)
+        }
+
+        return api
+    }
+}
+
+/// The functions of LLVM's C API that the builder calls, looked up in the
+/// library once: so far what tells which LLVM it is.
+final class LlvmApi {
+    // Kept open for as long as its functions are called.
+    @allow(unused_internal)
+    let library: DynamicLibrary
+
+    let getVersion: (RawPtr<CUnsignedInt>, RawPtr<CUnsignedInt>, RawPtr<CUnsignedInt>) -> ()
+
+    init(_ path: String) throws(LibraryError) {
+        unsafe {
+            let opened = try DynamicLibrary.open(path)
+            library = opened
+            getVersion = try opened.function("LLVMGetVersion")
+        }
+
+        // LLVM's own C library has the C API, and only sable-llvm the shim.
+        if !library.contains("SableLlvmTargetMachine") {
+            throw .NoSymbol(name: "SableLlvmTargetMachine", library: path)
+        }
+    }
+
+    /// LLVM's version, as the library says it.
+    fn version() -> (major: Int, minor: Int, patch: Int) {
+        unsafe {
+            let numbers = RawPtr<CUnsignedInt>.allocate(count: 3)
+            getVersion(numbers, numbers + 1, numbers + 2)
+            let found = (major: Int(numbers.load(at: 0)), minor: Int(numbers.load(at: 1)), patch: Int(numbers.load(at: 2)))
+            numbers.deallocate()
+            return found
+        }
+    }
+}

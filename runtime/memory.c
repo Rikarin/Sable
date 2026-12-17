@@ -995,8 +995,8 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
 #if SABLE_ASAN
     // Nothing after the room, which ASan would take for part of it.
-    void *start = NULL;
-    if (posix_memalign(&start, (size_t)alignment, (size_t)(alignment + size)) != 0) {
+    void *start = alloc_aligned((size_t)alignment, (size_t)(alignment + size));
+    if (start == NULL) {
         sable_trap("out of memory");
     }
 
@@ -1023,6 +1023,10 @@ void *sable_raw_alloc(int64_t size, int64_t alignment) {
 
 void sable_raw_free(void *room) {
     if (room != NULL) {
+#if SABLE_ASAN
+        free_aligned(((void **)room)[-1]);
+#else
         free(((void **)room)[-1]);
+#endif
     }
 }

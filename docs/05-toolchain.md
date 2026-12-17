@@ -387,7 +387,19 @@ freed rather than 256, and a report shows 8 frames of where a block was made
 and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
-sanitizers — is what runs there.
+sanitizers — is what runs there. On Windows LLVM's clang has libFuzzer and
+ASan too (#909): the build is `fuzzer.exe` (or `replay.exe`), linked with the
+static C runtime, which LLVM's libFuzzer and UBSan for Windows are built for
+(a Sable program otherwise links the DLL), and ASan's runtime,
+`clang_rt.asan_dynamic-<arch>.dll`, is copied beside it from clang's, where
+Windows finds it first. The fuzzer is started directly there, not by a
+shell (there is no `getrusage` peak to inherit). A trap there calls the
+handler of SIGABRT libFuzzer installed, as the abort a trap is on POSIX
+reaches it, so that the input is kept. Under ASan the runtime takes aligned
+blocks through the platform's `alloc_aligned` (`_aligned_malloc` on Windows,
+which has no `posix_memalign`), and its vectored exception handler, which
+runs before ASan's own, is not instrumented, so that ASan's faults on the
+shadow memory it maps as it goes pass through it.
 
 *What is kept.* `sable fuzz --status [target]` reads `target/fuzz/` and says
 what is there, building and running nothing, so it does so on every system: a

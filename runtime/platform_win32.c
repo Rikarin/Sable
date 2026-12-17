@@ -15,6 +15,7 @@
 #include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
+#include <signal.h>
 #include <shellapi.h>
 #include <psapi.h>
 #include <winsvc.h>
@@ -331,9 +332,17 @@ static void each_thread_frames(void (*told)(void **frames, int count)) {
 }
 
 // abort() would end the program with status 3, after offering it to
-// Windows Error Reporting; a trap ends it as POSIX reports an abort.
+// Windows Error Reporting; a trap ends it as POSIX reports an abort. But a
+// handler of SIGABRT, as libFuzzer's is ('sable fuzz', #909), hears of it
+// first, as of the abort a trap is on POSIX: it keeps the input that
+// trapped, and ends the program itself.
 _Noreturn static void stop_trapped(void) {
     fflush(stderr);
+    void (*handler)(int) = signal(SIGABRT, SIG_DFL);
+    if (handler != SIG_DFL && handler != SIG_IGN && handler != SIG_ERR) {
+        handler(SIGABRT);
+    }
+
     _exit(134);
 }
 
@@ -361,7 +370,14 @@ static void expect_trap(void) {
 // EXCEPTION_STACK_OVERFLOW on that thread, with only the stack Windows
 // keeps back for handling it: each thread asks for enough of that to write
 // the message, and a vectored handler, which runs before any other, writes
-// it and ends the program as a trap does.
+// it and ends the program as a trap does. Not instrumented by
+// AddressSanitizer ('sable fuzz'), whose own faults, as it maps its shadow
+// memory on first touch, come here first: an instrumented check of the
+// exception's record could touch shadow not mapped yet, and fault again
+// inside the handler, before ASan's handler had mapped it.
+#if defined(__clang__)
+__attribute__((no_sanitize("address")))
+#endif
 static LONG CALLBACK on_exception(EXCEPTION_POINTERS *exception) {
     if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -422,6 +438,14 @@ static void *map_slab(size_t size) {
 static void unmap_slab(void *slab, size_t size) {
     (void)size;
     VirtualFree(slab, 0, MEM_RELEASE);
+}
+
+static inline void *alloc_aligned(size_t alignment, size_t size) {
+    return _aligned_malloc(size == 0 ? 1 : size, alignment);
+}
+
+static inline void free_aligned(void *block) {
+    _aligned_free(block);
 }
 
 // Kernel32's own name for it, which needs no psapi library to link.

@@ -1187,14 +1187,15 @@ def cxx_problem():
 @functools.cache
 def libfuzzer_problem():
     """Why the C compiler (CC or clang) cannot link a libFuzzer target here,
-    or None: its first error."""
+    or None: its first error. With ASan, as `sable fuzz` links it: on
+    Windows libFuzzer does not link without it."""
     compiler = os.environ.get("CC") or "clang"
     with tempfile.TemporaryDirectory(prefix="sable-libfuzzer-probe-") as directory:
         source = os.path.join(directory, "probe.c")
         with open(source, "w", encoding="utf-8", newline="\n") as f:
             f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n")
         try:
-            done = subprocess.run([compiler, "-fsanitize=fuzzer", source, "-o", os.path.join(directory, "probe")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, "-fsanitize=fuzzer,address", source, "-o", os.path.join(directory, "probe.exe")], capture_output=True, text=True, errors="replace", timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:
@@ -1206,7 +1207,8 @@ def libfuzzer_problem():
 @functools.cache
 def sanitizers_problem():
     """Why a program the C compiler (CC or clang) links with ASan and UBSan
-    does not run here, or None."""
+    does not run here, or None. On Windows ASan's runtime is a DLL of
+    clang's, which `sable fuzz` puts beside what it builds: so here too."""
     compiler = os.environ.get("CC") or "clang"
     with tempfile.TemporaryDirectory(prefix="sable-sanitizers-probe-") as directory:
         source, probe = os.path.join(directory, "probe.c"), os.path.join(directory, "probe.exe")
@@ -1214,6 +1216,14 @@ def sanitizers_problem():
             f.write("int main(void) { return 0; }\n")
         try:
             done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120)
+            if done.returncode == 0 and sys.platform == "win32":
+                import platform
+                machine = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+                name = f"clang_rt.asan_dynamic-{machine}.dll"
+                found = subprocess.run([compiler, f"--print-file-name={name}"], capture_output=True, text=True, errors="replace", timeout=120).stdout.strip()
+                if not os.path.isfile(found):
+                    return f"'{compiler}' has no {name}, ASan's runtime"
+                shutil.copy(found, directory)
             if done.returncode == 0:
                 done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:

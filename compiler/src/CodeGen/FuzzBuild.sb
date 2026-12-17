@@ -32,6 +32,7 @@ public struct FuzzBuild {
     /// once, saying which before it does. FuzzBuild.Shim.
     public static let shim: String = """
         /* Written by the Sable compiler for 'sable fuzz'. */
+        #define _CRT_SECURE_NO_WARNINGS /* Windows' C library: getenv and fopen are fine */
         #include <stddef.h>
         #include <stdint.h>
         #include <stdio.h>
@@ -145,30 +146,58 @@ public struct FuzzBuild {
     /// the shim, built for this machine into 'output', with what the
     /// package's build scripts add to the link. FuzzBuild.Arguments.
     public static fn arguments(_ ir: String, _ runtime: String, _ shim: String, _ output: String, _ engine: FuzzEngine, _ host: NativeTarget, link: String[>..] = [], mutates: Bool = false) -> String[>..] {
-        var arguments = host.clangFlags
+        var arguments = FuzzBuild.targetFlags(host)
         arguments.append(contentsOf: FuzzBuild.flags(engine, mutates: mutates))
         arguments.append(contentsOf: [ir, runtime, shim, "-o", output])
         arguments.append(contentsOf: NativeBuild.platformLinkFlags(host.platform))
+
+        // compiler-rt's builtins, which Microsoft's C runtime has not and a
+        // program may call (128-bit division, F16), as a build's link takes
+        // them ('crossLinkFlags').
+        if host.platform == .Windows, let builtins = NativeBuild.windowsBuiltins(host, none) {
+            arguments.append(builtins)
+        }
+
         arguments.append(contentsOf: link)
         return arguments
     }
 
+    /// The target's own flags for clang, but for Windows' C runtime, which a
+    /// fuzz build links statically there: LLVM's libFuzzer and UBSan for
+    /// Windows are built for it (their objects ask for libcmt, and refuse
+    /// any other), and the program's C, compiled for the DLL, would find no
+    /// import library for what it calls. ASan's own runtime is a DLL either
+    /// way, reached through its thunk for the static C runtime.
+    public static fn targetFlags(_ host: NativeTarget) -> String[>..] {
+        return host.clangFlags.map { $0 == "-fms-runtime-lib=dll" ? "-fms-runtime-lib=static" : $0 }
+    }
+
     static fn engineName(_ engine: FuzzEngine) -> String => engine == .LibFuzzer ? "LibFuzzer" : "Replay"
+
+    /// What a fuzz build is named on this system: 'name', and on Windows
+    /// 'name.exe', which is what clang writes there and what starts there.
+    public static fn executable(_ name: String) -> String {
+        #if os(windows)
+        return name + ".exe"
+        #else
+        return name
+        #endif
+    }
 
     /// Builds the harness's IR into 'output', unless what is there was built
     /// from the same IR the same way: a key of all that goes into it is
     /// kept beside it ('.key'). FuzzBuild.Build.
     public static fn build(_ llvmIr: String, _ output: String, _ engine: FuzzEngine, link: String[>..] = []) -> NativeBuildResult {
         let host = NativeTarget.host
-        if host.platform != .Linux && host.platform != .MacOS {
-            return NativeBuildResult(false, "sable fuzz runs on Linux and macOS, not on \(host.triple)")
+        if host.platform != .Linux && host.platform != .MacOS && host.platform != .Windows {
+            return NativeBuildResult(false, "sable fuzz runs on Linux, macOS and Windows, not on \(host.triple)")
         }
 
         let keyFile = output + ".key"
         let keyText = "sable-fuzz-2\n\(NativeObjects.compilerIdentity)\n\(FuzzBuild.engineName(engine))\n\(link.joined(separator: " "))\n\(FuzzBuild.shim)\n\(NativeBuild.runtimeSource)\n\(llvmIr)"
         let key = "\(HashAlgorithm.Sha256.digest(of: keyText.utf8Bytes()))"
         if File.exists(output) && File.exists(keyFile), let kept = try? File.read(keyFile), kept == key {
-            return NativeBuildResult(true, "")
+            return FuzzBuild.placeSanitizerRuntime(output, host)
         }
 
         guard let directory = try? Scratch.directory(startingWith: "sable-fuzz-") else {
@@ -196,11 +225,40 @@ public struct FuzzBuild {
             return NativeBuildResult(false, "could not start \(NativeBuild.compilerPath)")
         }
 
-        if exitCode == 0 {
-            _ = try? File.write(keyFile, key)
+        if exitCode != 0 {
+            return NativeBuildResult(false, text)
         }
 
-        return NativeBuildResult(exitCode == 0, text)
+        _ = try? File.write(keyFile, key)
+        return FuzzBuild.placeSanitizerRuntime(output, host)
+    }
+
+    /// On Windows, AddressSanitizer's runtime is a DLL of clang's
+    /// (clang_rt.asan_dynamic-<arch>.dll), which Windows looks for beside
+    /// the program before it looks on PATH: a copy is put beside the build,
+    /// unless one is there. Nothing elsewhere, where it is linked into the
+    /// program.
+    static fn placeSanitizerRuntime(_ output: String, _ host: NativeTarget) -> NativeBuildResult {
+        if host.platform != .Windows {
+            return NativeBuildResult(true, "")
+        }
+
+        let name = "clang_rt.asan_dynamic-\(host.arch == "arm64" ? "aarch64" : host.arch).dll"
+        let placed = Path.join(Path.directory(NativeBuild.fullPath(output)), name)
+        if File.exists(placed) {
+            return NativeBuildResult(true, "")
+        }
+
+        guard let (exitCode, text) = NativeBuild.run(NativeBuild.compilerPath, ["--print-file-name=\(name)"]), exitCode == 0, File.exists(text.trimmed()) else {
+            return NativeBuildResult(false, "'\(NativeBuild.compilerPath)' has no \(name), AddressSanitizer's runtime, which the fuzz build needs to run")
+        }
+
+        do {
+            try File.copy(from: text.trimmed(), to: placed)
+            return NativeBuildResult(true, "")
+        } catch {
+            return NativeBuildResult(false, "cannot put \(name) beside the fuzz build: \(error)")
+        }
     }
 
     /// The probes' answers, asked once by whichever thread asks first (the
@@ -209,11 +267,13 @@ public struct FuzzBuild {
     static let sanitizerProbe: OnceCell<Bool> = OnceCell()
 
     /// Whether this machine's clang links '-fsanitize=fuzzer': whether it
-    /// has libFuzzer's runtime. Asked once per process.
+    /// has libFuzzer's runtime. With AddressSanitizer, as the build has it:
+    /// on Windows libFuzzer alone does not link, its sanitizer support being
+    /// ASan's. Asked once per process.
     public static var hasLibFuzzer: Bool {
         get {
             return FuzzBuild.libFuzzerProbe.getOrInit({
-                FuzzBuild.links("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n", "-fsanitize=fuzzer")
+                FuzzBuild.links("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n", "-fsanitize=fuzzer,address")
             })
         }
     }
@@ -237,7 +297,10 @@ public struct FuzzBuild {
             return false
         }
 
-        guard let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, [flag, probe, "-o", Path.join(root, "probe")]) else {
+        // The host's flags, as the build's (targetFlags).
+        var arguments = FuzzBuild.targetFlags(.host)
+        arguments.append(contentsOf: [flag, probe, "-o", Path.join(root, FuzzBuild.executable("probe"))])
+        guard let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, arguments) else {
             return false
         }
 

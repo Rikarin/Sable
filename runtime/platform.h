@@ -151,6 +151,14 @@ static void each_thread_frames(void (*told)(void **frames, int count));
 static void *map_slab(size_t size);
 static void unmap_slab(void *slab, size_t size);
 
+// 'size' bytes from the C library's heap, starting at a multiple of
+// 'alignment' (a power of two, a multiple of a pointer's size); NULL when
+// there is none. free_aligned gives it back: Windows' C library has no
+// posix_memalign, and a block of its _aligned_malloc is not free's. Inline,
+// as only a build with AddressSanitizer calls them (sable_raw_alloc).
+static inline void *alloc_aligned(size_t alignment, size_t size);
+static inline void free_aligned(void *block);
+
 // The most memory the process has held at once, in bytes, as the system
 // counts it (its peak resident set); 0 where the system does not say.
 static int64_t peak_memory(void);

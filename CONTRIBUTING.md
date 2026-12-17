@@ -363,6 +363,7 @@ short:
 
 ```bash
 export CC=$(brew --prefix llvm)/bin/clang                     # macOS: a clang with libFuzzer
+# Windows: LLVM's clang (winget install LLVM.LLVM) has libFuzzer and ASan
 sable fuzz tools/fuzz/targets --list
 sable fuzz tools/fuzz/targets FuzzText.utf8 --runs 10000      # one process, to the first failure
 sable fuzz tools/fuzz/targets FuzzText.utf8 --duration 5m

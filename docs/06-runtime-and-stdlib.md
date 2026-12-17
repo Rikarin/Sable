@@ -1521,7 +1521,9 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     Glob, FileMatcher (include and exclude globs; .NET's
                     FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests and of what a program embeds, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
+                    for tests and of what a program embeds, CompositeFileSystem of layers;
+                    watch(filter), a CancellationToken cancelled as what the
+                    filter matches changes: .NET's IFileProvider.Watch), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical

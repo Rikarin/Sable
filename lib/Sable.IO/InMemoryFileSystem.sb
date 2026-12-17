@@ -28,6 +28,9 @@ public final class InMemoryFileSystem: FileSystem {
     let entries: Mutex<[String: MemoryEntry]>
     let now: () -> UtcDateTime
 
+    // What is watched, until it changes.
+    let watches: Mutex<MemoryWatch[>..]> = Mutex([])
+
     /// One holding the files given, by path, each with its directories.
     public init(_ files: [String: String] = [:], now: @escaping () -> UtcDateTime = { UtcDateTime.unixEpoch }) {
         self.now = now
@@ -179,6 +182,8 @@ public final class InMemoryFileSystem: FileSystem {
 
             all[key] = MemoryEntry(directory: false, bytes: made, modified: time)
         }
+
+        changed([key])
     }
 
     public fn metadata(_ path: some PathLike) throws(IoError) -> FileMetadata {
@@ -199,6 +204,12 @@ public final class InMemoryFileSystem: FileSystem {
     public fn createDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
         let key = InMemoryFileSystem.key(path.filePath)
         let time = now()
+        // Those made before a failure are made all the same.
+        var made: String[>..] = []
+        defer {
+            changed(made)
+        }
+
         try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             if !recursive {
                 if all[key] != none {
@@ -207,18 +218,20 @@ public final class InMemoryFileSystem: FileSystem {
 
                 try InMemoryFileSystem.checkParent(all, key)
                 all[key] = MemoryEntry(directory: true, bytes: [], modified: time)
+                made.append(key)
                 return
             }
 
-            var made = ""
+            var at = ""
             for name in key.split(separator: '/') {
-                made = made.isEmpty ? name : made + "/" + name
-                if let entry = all[made] {
+                at = at.isEmpty ? name : at + "/" + name
+                if let entry = all[at] {
                     if !entry.directory {
-                        throw .NotADirectory(path: InMemoryFileSystem.shown(made))
+                        throw .NotADirectory(path: InMemoryFileSystem.shown(at))
                     }
                 } else {
-                    all[made] = MemoryEntry(directory: true, bytes: [], modified: time)
+                    all[at] = MemoryEntry(directory: true, bytes: [], modified: time)
+                    made.append(at)
                 }
             }
         }
@@ -259,11 +272,13 @@ public final class InMemoryFileSystem: FileSystem {
 
             all[key] = none
         }
+
+        changed([key])
     }
 
     public fn removeDirectory(_ path: some PathLike, recursive: Bool) throws(IoError) {
         let key = InMemoryFileSystem.key(path.filePath)
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        let removed = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             if key.isEmpty {
                 throw .InvalidInput(path: "/")
             }
@@ -286,7 +301,12 @@ public final class InMemoryFileSystem: FileSystem {
             }
 
             all[key] = none
+            var removed = inside
+            removed.append(key)
+            return removed
         }
+
+        changed(removed)
     }
 
     // The keys of what is in the directory, at any depth.
@@ -308,7 +328,7 @@ public final class InMemoryFileSystem: FileSystem {
             return
         }
 
-        try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
+        let moved = try entries.withLock { (all: inout [String: MemoryEntry]) throws(IoError) in
             guard let entry = all[from] else {
                 throw .NotFound(path: InMemoryFileSystem.shown(from))
             }
@@ -335,12 +355,20 @@ public final class InMemoryFileSystem: FileSystem {
             let inside = InMemoryFileSystem.within(all, from)
             all[from] = none
             all[to] = entry
+            var moved: String[>..] = [from, to]
             for other in inside {
-                let moved = all[other]!
+                let held = all[other]!
+                let now = to + other.slice(from: from.count, to: other.count)
                 all[other] = none
-                all[to + other.slice(from: from.count, to: other.count)] = moved
+                all[now] = held
+                moved.append(other)
+                moved.append(now)
             }
+
+            return moved
         }
+
+        changed(moved)
     }
 
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
@@ -373,6 +401,80 @@ public final class InMemoryFileSystem: FileSystem {
 
             all[to] = MemoryEntry(directory: false, bytes: entry.bytes, modified: time)
         }
+
+        changed([to])
+    }
+
+    /// A token cancelled the first time something the filter matches is
+    /// made, written, removed or renamed here, as the write that does it
+    /// returns. The directory the filter's first parts name need not be
+    /// there.
+    ///
+    /// ```sable
+    /// let files = InMemoryFileSystem(["www/index.html": "<p>"])
+    /// let changed = try! files.watch("www/**")
+    /// try! files.createDirectory("www/css")
+    /// assert(changed.isCancellationRequested)
+    /// ```
+    public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        let wanted = try WatchFilter(filter)
+        let source = CancellationTokenSource()
+        let watch = MemoryWatch { filter: wanted, directory: InMemoryFileSystem.key(FilePath(wanted.directory)), source: source }
+        watches.withLock { $0.append(watch) }
+        return source.token
+    }
+
+    // The tokens of what is watched at any of the keys cancelled, and
+    // watched no more.
+    fn changed(_ keys: String[>..]) {
+        if keys.isEmpty {
+            return
+        }
+
+        let fired = watches.withLock { (all: inout MemoryWatch[>..]) in
+            var fired: MemoryWatch[>..] = []
+            var kept: MemoryWatch[>..] = []
+            for watch in all {
+                if keys.contains(where: { watch.covers($0) }) {
+                    fired.append(watch)
+                } else {
+                    kept.append(watch)
+                }
+            }
+
+            if !fired.isEmpty {
+                all = kept
+            }
+
+            return fired
+        }
+
+        for watch in fired {
+            watch.source.cancel()
+        }
+    }
+}
+
+// A filter an InMemoryFileSystem is watched by, and the source of the token
+// it gave for it.
+struct MemoryWatch: Sendable {
+    let filter: WatchFilter
+
+    // The directory's key.
+    let directory: String
+    let source: CancellationTokenSource
+
+    // Whether a change at the key is one the filter matches.
+    fn covers(_ key: String) -> Bool {
+        if directory.isEmpty {
+            return filter.matches(below: key)
+        }
+
+        if !key.hasPrefix(directory + "/") {
+            return false
+        }
+
+        return filter.matches(below: key.slice(from: directory.count + 1, to: key.count))
     }
 }
 

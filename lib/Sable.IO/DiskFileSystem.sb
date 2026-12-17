@@ -1,5 +1,7 @@
 module Sable.IO
 
+import Sable.Concurrency
+
 /// The machine's file system, as a `FileSystem`: each member is `File`'s or
 /// `Directory`'s.
 ///
@@ -50,5 +52,39 @@ public struct DiskFileSystem: FileSystem {
 
     public fn copy<Source: PathLike, Target: PathLike>(from source: Source, to target: Target, overwrite: Bool) throws(IoError) {
         try File.copy(from: source, to: target, overwrite: overwrite)
+    }
+
+    /// A token cancelled the first time something the filter matches
+    /// changes, as a `FileWatcher` of the directory the filter's first
+    /// parts name (the working directory, for none) hears of it: watched
+    /// from now on until then, and `.Unsupported` where nothing can be.
+    ///
+    /// ```sable
+    /// let temp = try! Temp.directory()
+    /// let root = temp.path.string!.replacing("\\", with: "/")
+    /// let changed = try! DiskFileSystem().watch(root + "/*.txt")
+    /// try! File.write(temp.path.appending("a.txt"), "a")
+    /// _ = await changed.cancellationRequested()
+    /// ```
+    public fn watch(_ filter: String) throws(IoError) -> CancellationToken {
+        let wanted = try WatchFilter(filter)
+        let directory = FilePath(wanted.directory)
+        let watcher = try FileWatcher.watch(directory, recursive: wanted.deep)
+        let source = CancellationTokenSource()
+        _ = Task.detached {
+            for await event in watcher {
+                if event.kind == .Rescan || DiskFileSystem.matches(wanted, event.path, directory) || event.oldPath != none && DiskFileSystem.matches(wanted, event.oldPath!, directory) {
+                    source.cancel()
+                    return
+                }
+            }
+        }
+
+        return source.token
+    }
+
+    static fn matches(_ wanted: WatchFilter, _ path: FilePath, _ directory: FilePath) -> Bool {
+        // A path the watcher gives is inside the directory.
+        return wanted.matches(below: path.relative(to: directory) ?? path)
     }
 }

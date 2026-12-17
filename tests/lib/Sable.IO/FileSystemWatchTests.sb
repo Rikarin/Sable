@@ -1,0 +1,159 @@
+module FileSystemWatchTests
+
+// FileSystem.watch (Sable.IO): what each file system says has changed, as
+// a CancellationToken cancelled the first time.
+
+import IoSupport
+import Sable.Concurrency
+import Sable.IO
+import Sable.Testing
+import Sable.Text
+import Sable.Time
+
+// What each kind of change does to a token watching "config/*.toml": the
+// change, and whether the token is cancelled by it.
+fn changes() -> (String, (InMemoryFileSystem) throws -> Void, Bool)[>..] {
+    return [
+        ("a write", { try $0.write("config/app.toml", "port = 81") }, true),
+        ("an append", { try $0.append("config/app.toml", "\n") }, true),
+        ("a new file", { try $0.write("config/new.toml", "") }, true),
+        ("a removal", { try $0.removeFile("config/app.toml") }, true),
+        ("a rename away", { try $0.rename(from: "config/app.toml", to: "app.toml") }, true),
+        ("a rename to", { try $0.rename(from: "other.toml", to: "config/other.toml") }, true),
+        ("a copy to", { try $0.copy(from: "other.toml", to: "config/copy.toml") }, true),
+        ("the directory removed", { try $0.removeDirectory("config", recursive: true) }, true),
+        ("the directory renamed", { try $0.rename(from: "config", to: "settings") }, true),
+        ("a directory of the name made", { try $0.createDirectory("config/dir.toml") }, true),
+        ("another kind of file", { try $0.write("config/app.json", "{}") }, false),
+        ("a file deeper", { try $0.write("config/deep/app.toml", "") }, false),
+        ("a file elsewhere", { try $0.write("other.toml", "x") }, false),
+        ("a read", { _ = try $0.read("config/app.toml") }, false),
+        ("a write that fails", { try? $0.write("missing/app.toml", "") }, false),
+    ]
+}
+
+@test(arguments: changes())
+fn aChangeTheFilterMatchesCancelsTheToken(_ name: String, _ change: (InMemoryFileSystem) throws -> Void, _ cancels: Bool) throws {
+    let files = InMemoryFileSystem(["config/app.toml": "port = 80", "config/deep/x": "", "other.toml": ""])
+    let token = try files.watch("config/*.toml")
+    expect(token.canBeCancelled && !token.isCancellationRequested)
+    try change(files)
+    expect(token.isCancellationRequested == cancels, "\(name)")
+}
+
+@test(arguments: [
+    ("config/app.toml", "config/app.toml", true),
+    ("config/app.toml", "config/app.json", false),
+    ("/config/app.toml", "config/app.toml", true),
+    ("*.toml", "app.toml", true),
+    ("*.toml", "config/app.toml", false),
+    ("**/*.toml", "config/deep/app.toml", true),
+    ("config/**", "config/deep/app.toml", true),
+    ("config/{a,b}.toml", "config/b.toml", true),
+    ("config/{a,b}.toml", "config/c.toml", false),
+    ("con?ig/app.toml", "config/app.toml", true),
+    ("missing/*.toml", "missing/app.toml", true),
+])
+fn aFilterIsAPathOrAPattern(_ filter: String, _ written: String, _ matched: Bool) throws {
+    let files = InMemoryFileSystem(["config/deep/x": "", "missing/.keep": ""])
+    let token = try files.watch(filter)
+    try files.write(written, "")
+    expect(token.isCancellationRequested == matched)
+}
+
+@test(arguments: ["", "config/", "config/[ab"])
+fn aFilterThatIsNoneIsAnError(_ filter: String) {
+    expectThrows(IoError.self) { _ = try InMemoryFileSystem().watch(filter) }
+}
+
+@test
+fn aTokenIsCancelledOnceAndTheNextChangeIsWatchedAgain() throws {
+    let files = InMemoryFileSystem(["a.txt": "a"])
+    let first = try files.watch("a.txt")
+    var heard = 0
+    let counter = Mutex(0)
+    _ = first.register { counter.withLock { $0 += 1 } }
+    try files.write("a.txt", "b")
+    let second = try files.watch("a.txt")
+    try files.write("a.txt", "c")
+    heard = counter.withLock { $0 }
+    expect(heard == 1 && first.isCancellationRequested && second.isCancellationRequested)
+    let third = try files.watch("a.txt")
+    expect(!third.isCancellationRequested && third != second)
+}
+
+@test
+fn embeddedFilesChangeOnlyByWhatIsWrittenToThem() throws {
+    let site = InMemoryFileSystem(embedded: [(path: "css/site.css", bytes: "body { }".utf8Bytes())], under: "wwwroot")
+    let token = try site.watch("wwwroot/**/*.css")
+    _ = try site.read("wwwroot/css/site.css")
+    _ = try site.list("wwwroot/css")
+    expect(!token.isCancellationRequested)
+    try site.write("wwwroot/css/site.css", "p { }")
+    expect(token.isCancellationRequested)
+}
+
+@test
+fn aCompositeIsChangedByAnyLayer() throws {
+    let site = InMemoryFileSystem(["www/index.html": "mine"])
+    let theme = InMemoryFileSystem(["www/site.css": "body {}"])
+    let files: any FileSystem = CompositeFileSystem([site, theme])
+    let byTheme = try files.watch("www/*.css")
+    let bySite = try files.watch("www/*.html")
+    let byNeither = try files.watch("www/*.js")
+    try theme.write("www/site.css", "p {}")
+    expect(byTheme.isCancellationRequested && !bySite.isCancellationRequested)
+    try files.write("www/index.html", "new")
+    expect(bySite.isCancellationRequested && !byNeither.isCancellationRequested)
+    expectThrows(IoError.self) { _ = try files.watch("") }
+}
+
+// The token's cancellation, waited for ten seconds at most.
+fn cancelled(_ token: CancellationToken) async -> Bool {
+    let heard = try? await withTimeout(.seconds(10)) {
+        return await token.cancellationRequested()
+    }
+
+    return heard ?? false
+}
+
+// The directory as a filter writes it: '/' between its parts.
+fn written(_ path: FilePath) -> String {
+    return path.string!.replacing("\\", with: "/")
+}
+
+@test
+fn theDiskIsWatchedUntilWhatTheFilterMatchesChanges(temp: TemporaryFiles) async throws {
+    let disk = DiskFileSystem()
+    let root = written(temp.path)
+    try disk.createDirectory(temp.path.appending("config"))
+    let toml = try disk.watch(root + "/config/*.toml")
+    let deep = try disk.watch(root + "/**/*.json")
+    let one = try disk.watch(root + "/config/one.txt")
+    try disk.write(temp.path.appending("config/app.md"), "no")
+    try disk.write(temp.path.appending("config/app.toml"), "port = 80")
+    expect(await cancelled(toml))
+    try disk.createDirectory(temp.path.appending("config/deeper"))
+    try disk.write(temp.path.appending("config/deeper/app.json"), "{}")
+    expect(await cancelled(deep))
+    try disk.write(temp.path.appending("config/one.txt"), "1")
+    expect(await cancelled(one))
+}
+
+@test
+fn aRenameOnDiskIsAChangeOfBothNames(temp: TemporaryFiles) async throws {
+    let disk = DiskFileSystem()
+    let root = written(temp.path)
+    try disk.write(temp.path.appending("old.txt"), "a")
+    let old = try disk.watch(root + "/old.txt")
+    try disk.rename(from: temp.path.appending("old.txt"), to: temp.path.appending("new.bin"))
+    expect(await cancelled(old))
+    let new = try disk.watch(root + "/*.txt")
+    try disk.rename(from: temp.path.appending("new.bin"), to: temp.path.appending("back.txt"))
+    expect(await cancelled(new))
+}
+
+@test
+fn aDirectoryThatIsNotThereIsNotWatched(temp: TemporaryFiles) {
+    expectThrows(IoError.self) { _ = try DiskFileSystem().watch(written(temp.path) + "/missing/*.txt") }
+}

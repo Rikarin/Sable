@@ -1154,8 +1154,41 @@ extension FunctionLowering {
 
     /// 'a == b' through an operator the program declares: a call to it.
     /// '!=' is the negation of '=='; '>' is '<' with the operands swapped,
-    /// '<=' its negation, '>=' the negation of '<'.
+    /// '<=' its negation, '>=' the negation of '<'. The operands are
+    /// evaluated left first all the same (#1122).
     fn userBinary(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
+        guard binary.operatorKind == .GreaterThan || binary.operatorKind == .LessThanOrEqual else {
+            return userBinaryCall(binary, method)
+        }
+
+        var heldNodes: BoundExpression[>..] = []
+        if !evaluateFirst(binary.left, before: binary.right, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        return endEvaluated(heldNodes, userBinaryCall(binary, method))
+    }
+
+    /// An operand passed after another, which is evaluated after it, as
+    /// '>' passes its left operand to '<' second: evaluated now and held,
+    /// so that the operands are evaluated in the order they are written
+    /// (#1122). Nothing is held where neither does more than read, nor
+    /// where a value cannot be: one passed by reference, which is where it
+    /// is, or a @noncopy one, which a use would copy. False when what was
+    /// evaluated failed.
+    fn evaluateFirst(_ first: BoundExpression, before second: BoundExpression, _ heldNodes: inout BoundExpression[>..]) -> Bool {
+        if evaluated[first] != none || FunctionLowering.leavesAlone(first) || FunctionLowering.isRead(first, second) && FunctionLowering.isRead(second, first) {
+            return true
+        }
+
+        guard let type = lowerType(sub(first.type)), !SilType.isIndirect(type), !(type is AddressType), !SilGen.isMoveOnly(type) else {
+            return true
+        }
+
+        return evaluateOnce(first, &heldNodes)
+    }
+
+    fn userBinaryCall(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
         guard let callee = operatorWitness(method, binary.left.type) else {
             // An enum that says it is Equatable and writes no '==' of its
             // own is compared by case, as one that says nothing is.
@@ -1178,6 +1211,28 @@ extension FunctionLowering {
             }
 
             return missing(binary, "'\(method.name)' for '\(sub(binary.left.type).toDisplayString())'")
+        }
+
+        // 'x + 2' on an 'any P': through the existential's table, where an
+        // operator is a static entry whose first operand is the value the
+        // existential holds, as a method's receiver is (#1123).
+        if let declaring = SilGen.ownerOf(method), declaring.typeKind == .Protocol, sub(binary.left.type) is ExistentialTypeSymbol {
+            // One that gives a Self: on the value opened, its result erased
+            // again, as a method's is.
+            if FunctionLowering.opensForResult(method, method.returnType, method.thrownType) {
+                let right = binary.right
+                return openedExistential(binary.left, method, false, binary, { selfExpression, opened in
+                    let opening = FunctionLowering.opening(.empty, opened)
+                    return BoundBinaryOperator(binary.syntax, opening.apply(method.returnType), .UserDefined, selfExpression, right, method: method)
+                }, binary.type)
+            }
+
+            guard let result = existentialCall(binary.left, "static$" + SilGen.slotName(method), [binary.right], binary, method) else {
+                return none
+            }
+
+            let negates = binary.operatorKind == .NotEqual || binary.operatorKind == .GreaterThanOrEqual
+            return negates ? emit(BuiltinInst("not_Bool", .bool, [result])) : result
         }
 
         var first = binary.left

@@ -1521,7 +1521,9 @@ Sable.IO            Reader Writer Seekable (and async ones), FileHandle and
                     Glob, FileMatcher (include and exclude globs; .NET's
                     FileSystemGlobbing), Temp (files and directories removed as they are
                     let go), FileSystem (DiskFileSystem, InMemoryFileSystem
-                    for tests and of what a program embeds, CompositeFileSystem of layers), FileWatcher (below; renames, filters),
+                    for tests and of what a program embeds, CompositeFileSystem of layers;
+                    watch(filter), a CancellationToken cancelled as what the
+                    filter matches changes: .NET's IFileProvider.Watch), FileWatcher (below; renames, filters),
                     PathLike (a String or a
                     FilePath), FilePath (platform bytes, POSIX and Windows rules:
                     drives, UNC, verbatim; components, lexical
@@ -4547,11 +4549,15 @@ provider.withScope { scope in
   generic type is registered for every type it is asked for as. Nothing is
   called through reflection.
 - **Parameters.** `T`, `Lazy<T>`, `() -> T`, `T[]` and `T[>..]` (every
-  registration), `T?`, `@keyed("k")`, and a default value for what is not
+  registration), `T?`, `@keyed(key)`, and a default value for what is not
   registered. Anything else is an error where the parameter is (S3232).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
-  functions marked `@singleton`, `@scoped` or `@transient`. Written beside it
+  functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
+  with no manifest are no package: there it has the types of the files in
+  its own file's directory and under it, so that directories checked or
+  tested together (`sable check tests/lib`) find what each alone does
+  (#1150). Written beside it
   are a provider and a scope, `AppServicesProvider` and `AppServicesScope`, in
   which each service is a function that calls initialisers and functions by
   name. Each is a `Provides<Service>` for what it gives — the provider, what
@@ -4584,16 +4590,23 @@ provider.withScope { scope in
   all that is wrong; `buildAsync` also makes what is waited for. A closure's
   own dependencies are known only `from:` what it says, else as it runs, so
   `resolve` throws a `ServiceError` here.
-- **Keys.** A service is known by its `Type` and, for a keyed one, a string.
-  It is kept as an `any Any` and given as the type asked for, so one that only
-  the running program knows is a service like any other: `resolve(type)`.
-  Keys of any `Equatable` type, and .NET's `KeyedService.AnyKey` (one
-  registration answering every key), are not done (#608): Sable has no
-  literal protocols, so a key of a type of its own would make every
-  `key: "hot"` written today a `key: AnyKey("hot")`, and an enum's key is
-  its `rawValue` or its description, a string all the same; a registration
-  for any key would need the key asked for given to its closure, which the
-  provider's entries, made once per key, do not have.
+- **Keys.** A service is known by its `Type` and, for a keyed one, a key:
+  any Hashable, Sendable value, kept as an `(any Hashable & Sendable)?`, so
+  `key: "hot"`, `key: 8080` and `key: Region.West` are three keys, a literal
+  converting to the existential as any value does. Two keys are the same
+  where they are of one type and equal: the existential is opened (§6.2) and
+  the other cast to its type. A key is not itself an optional: a `String?`
+  converts to the existential as the optional, which is no string, and a
+  `ServiceKey` of one traps. `AnyKey()` is .NET's `KeyedService.AnyKey`: a
+  registration with it answers every key nothing is registered with, the
+  provider making an entry of it for each key the first time it is asked
+  for (so a singleton is one for each key), and its closure reads the key
+  it is made for in `scope.serviceKey`. `@injectable` and `@container` write
+  a key as the attribute writes it (`@keyed(Region.West)`), and a container
+  compares keys by that text: a key is written as it is named where the
+  container is. A service is kept as an `any Any` and given as the type
+  asked for, so one that only the running program knows is a service like
+  any other: `resolve(type)`.
 - **Open generics.** `addScoped(open: Repository.self, SqlRepository.self)`
   takes two `GenericType`s (§6.2). Asked for `any Repository<Order>`, the
   provider reads the type arguments from its metadata, makes
@@ -4624,7 +4637,7 @@ the collection's, as it runs. From Autofac's idioms:
 | `EnableInterfaceInterceptors()`, `InterceptedBy(…)` | `@interceptable` on the protocol writes `Intercepted<Name>`; `services.intercept((any Repo).self, by: InterceptedRepo.self, with: [Timing()])`. An `Interceptor` is given an `Invocation` (`method`, `arguments`, `proceed()`), the first outermost; a call that waits goes through `interceptAsync`. Nothing is made as the program runs |
 | `Owned<T>` | `scope.owned(T.self)`: an `Owned<T>`, made in a scope of its own that `dispose()` ends |
 | `Func<X, T>` | `services.addFactory(T.self, taking: X.self) { scope, x in … }`; `scope.factory(T.self, taking: X.self)`, or a parameter of type `Factory<X, T>`, gives it, and `make(x)` calls it |
-| `IIndex<K, T>` | `scope.keyed(T.self)`: `keys`, `resolve(key)`, `find(key)` |
+| `IIndex<K, T>` | `scope.keyed(T.self, by: K.self)`: `keys`, `resolve(key)`, `find(key)` |
 | `Meta<Lazy<T>, M>`, `WithMetadata` | `ServiceDescriptor.of(…).with(metadata: m)`; `scope.withMetadata(T.self, M.self)` has each registration's `metadata`, and its `value`, made when it is read |
 | `Lazy<T>`, `Func<T>`, `IEnumerable<T>` | `Lazy<T>`, `() -> T`, `T[>..]`, as above |
 | `Named`, `Keyed` | `key:` |
@@ -6581,7 +6594,16 @@ closure runs and a panic in it is reported as not caught.
   `array.parallelModify`, `parallelModifyChunks(of:)` and `parallelSort` change
   the elements where they are, with no copy of an array that is no one else's;
   a chunk is a class whose every access is checked, and which is empty once
-  its body returns. `parallelSplit(at:)`, of an array, a chunk, or two of
+  its body returns. `parallelModifyChunks(of:in:)` gives the same chunk of
+  two to four arrays as parameters; of more (a bake's row of fifteen
+  channels, a struct's fields), each array is held by a Sendable
+  `ChunkedArray` the loop lists, and the body asks each for its chunk of the
+  `ChunkRun` its thread was given, since there are no parameter packs: the
+  loop has each array until it returns, so one listed twice, by two loops at
+  once, or not listed stops the program (#1141). A thread's run keeps the
+  chunk it lends of each array, made the first time it is asked for and
+  lent again for each body after, so a row costs no allocation (#1154).
+  `parallelSplit(at:)`, of an array, a chunk, or two of
   each at their own places, is Rust's `split_at_mut` and `rayon::join`: the
   two halves, uneven and decided as the program runs, changed in two tasks
   and split again, for a recursive build (a BVH's) that writes disjoint

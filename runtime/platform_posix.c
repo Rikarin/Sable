@@ -874,6 +874,15 @@ static void unmap_slab(void *slab, size_t size) {
     munmap(slab, size);
 }
 
+static inline void *alloc_aligned(size_t alignment, size_t size) {
+    void *block = NULL;
+    return posix_memalign(&block, alignment, size) == 0 ? block : NULL;
+}
+
+static inline void free_aligned(void *block) {
+    free(block);
+}
+
 // The most this program's memory has held. On Linux, getrusage's ru_maxrss
 // is the wrong measure: it survives execve, and exec sets it from the memory
 // the process had before — after a fork that is the parent's resident set,

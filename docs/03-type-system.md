@@ -250,6 +250,35 @@ dynamically dispatched through the witness table. This is Swift's model and it
 is a known source of confusion, so the compiler warns when an extension member
 shadows a requirement-like name in a way that will surprise.
 
+### Operators that follow from others
+
+`!=` follows from `==`, and `>`, `<=` and `>=` from `<`. A type that declares
+`==` (or a type parameter whose constraints require it) has `a != b` as
+`!(a == b)`; one that declares `<` has `a > b` as `b < a`, `a <= b` as
+`!(b < a)` and `a >= b` as `!(a < b)`. The operands are still evaluated left
+first, as every operator's are: in `f() > g()`, `f` is called before `g`,
+though `g`'s value is the one passed first. Nothing else follows: `+=` and
+the other compound assignments follow from their binary operator (SYNTAX.md
+§13), not from each other.
+
+Only an `==` or a `<` that gives a `Bool` gives the others. One that gives
+anything else, a query builder's `==` giving an expression, gives no `!=`:
+`a != b` is not defined (S3009), and the message says to declare `!=` itself.
+An operator the type declares, or a protocol it conforms to requires, is the
+one used, not derived; `Comparable`'s extension gives the three in terms of
+`<` for any conformer.
+
+An operator a protocol requires is used wherever a member of the protocol
+is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
+an `any P` where the same requirement written as a method could be called
+on it: `Self` is the first operand's type, which the existential is opened
+for as a method's receiver is, and the other operand's type mentions
+neither `Self` nor an associated type. A result of `Self` is erased again,
+as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
+`any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
+b: Self) -> Self`, an `any P` could not say that both are of one type, and
+the message says so (S3009).
+
 ---
 
 ## 3.3 Unions
@@ -272,7 +301,8 @@ Three optimisations, all required for the standard library to be efficient:
    empty cases uses the payload's extra inhabitants for the empty cases.
    `Outcome<T, Never>` is exactly `T`.
 3. **Indirect cases.** A recursive case is boxed automatically; the box is a
-   Tier 2 allocation and participates in ARC. `@indirect` on a case forces it;
+   Tier 2 allocation and participates in ARC. `@indirect` on a case forces it,
+   and on a union every case that holds something;
    the compiler applies it where needed to break infinite size.
 
    A case is recursive where its payload holds the union by value, directly
@@ -295,7 +325,10 @@ Three optimisations, all required for the standard library to be efficient:
 
    A cycle that no declared union is in has no case to box, and stays an
    error (S3052): a struct in itself, also through a tuple, an optional, an
-   inline array or a structural union (`Int | Node`).
+   inline array or a structural union (`Int | Node`), and an alias of a
+   structural union in itself through a tuple or an inline array
+   (`alias J = Int | (J, J)`); one through an array or a dictionary
+   (`alias J = Int | J[]`) holds it elsewhere and is fine.
 
 For a variable-mode union (`union X..`):
 
@@ -326,6 +359,13 @@ error[S6003]: match is not exhaustive
 note: '.Poly' was added to 'union Shape' in module Geometry
 help: add a case, or 'default => ...'
 ```
+
+The alternatives of a case, `.A(let n) | .B(let n)` or `case .A(let n), .B(let n)`,
+are checked as an arm each would be: an alternative that the arms or the
+alternatives before it cover is warned of (S6006), and a `where` is asked of
+each alternative that matches, in turn. They bind the same names, each of one
+type and with the same `let` or `var` (S6010; spec/SYNTAX.md, "Alternatives
+that bind").
 
 A case for a type covers each member of a structural union that always is one:
 the type itself, a class derived from it, a type that conforms to the protocol
@@ -387,9 +427,10 @@ Mitigations, in the order they should be implemented:
 
 A generic parameter constrained to an integer type, `N: Int`, is a value
 parameter: it stands for a number rather than a type, is given one as
-`Buf<Int, 4>` (or inferred from such a type), reads as that number in the
-body, and sizes an array as `T[N]`. Each instance is a type of its own. A
-type's `where` predicates over its value parameters — whole numbers,
+`Buf<Int, 4>` (or inferred from such a type, or from an inline array's size:
+`fn first<N: Int>(_ xs: Int[N])` called with an `Int[3]` is given 3), reads as
+that number in the body, and sizes an array as `T[N]`. Each instance is a
+type of its own. A type's `where` predicates over its value parameters — whole numbers,
 `true`, `false` and operators — are evaluated for the numbers each
 instance written with them is given, and a false one is S3421.
 
@@ -412,6 +453,18 @@ and is above zero. Anything else is S3422, never a quiet change of kind to
 ```sable
 struct Box<T: ~Copyable> { private var value: T }
 ```
+
+`~Copyable` lifts the requirement; it does not ask for its opposite. A
+function, type or extension whose parameter says it takes copyable types as
+well: `extension<Element: ~Copyable> Element[>..]` gives its members to an
+`Int[>..]` as to a `File[>..]`. An extension of a named type says it of the
+type's own parameter, `extension Box where T: ~Copyable`, which the type must
+already let be move-only (S3203). Of two members alike, one in an extension
+that says `~Copyable` and one in an extension that says nothing of it
+(`extension<Element> Element[>..]` beside the first, or `extension Box`
+beside `extension Box where T: ~Copyable`), a call on a copyable element
+takes the second, which asks more of it, and a call on a move-only one the
+first, written for it.
 
 ### Types as values
 
@@ -636,9 +689,12 @@ The subtyping relation is deliberately small:
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
   S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
+  T?           <: (any P)?     when T: P  (mapped: none stays none, a value is boxed;
+                                           a T?? boxes the T? it holds, and a T?
+                                           where an 'any P' is wanted is boxed whole)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
-  A | B        <: any Any                 (what the union holds, boxed: §3.1)
+  A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)
@@ -689,9 +745,16 @@ members, not conformances — SYNTAX.md §11):
   `count(of:)` are the runtime's vectorised byte search. Generic code over
   `T[:]` calls the generic member.
 - **`T[k]` and `T[..k]` hold their elements where they are** (docs/02 §2.5,
-  "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k; `T[..k]`
+  "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k or
+  from one value repeated, `Int[196](repeating: 0)` (`.init(repeating: 0)`
+  where the type is known), the one way to make a `T[N]` in code generic over
+  N. The value is evaluated once and copied into each element, so an element
+  that cannot be copied is not repeated (S3058); one that is only its bits is
+  stored, a byte's pattern as one memset. `T[..k]`
   grows within its bound with `append`, `removeLast` and `clear`, and
-  `append` past the bound traps. Every member of `T[:]` is theirs, the array
+  `append` past the bound traps; it starts empty, `[]`, with nothing stored,
+  so a stack always pushed before it is popped is one and needs no value to
+  begin from. Every member of `T[:]` is theirs, the array
   lent to it where it is. An inline array is a value of its element's
   conformances as every array is, and its size is part of its type:
   `Int[4]` and `Int[5]` are different types, and generic code that holds

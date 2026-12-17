@@ -387,7 +387,19 @@ freed rather than 256, and a report shows 8 frames of where a block was made
 and freed rather than 30. libFuzzer's runtime comes with LLVM's clang; Apple's
 has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
-sanitizers — is what runs there.
+sanitizers — is what runs there. On Windows LLVM's clang has libFuzzer and
+ASan too (#909): the build is `fuzzer.exe` (or `replay.exe`), linked with the
+static C runtime, which LLVM's libFuzzer and UBSan for Windows are built for
+(a Sable program otherwise links the DLL), and ASan's runtime,
+`clang_rt.asan_dynamic-<arch>.dll`, is copied beside it from clang's, where
+Windows finds it first. The fuzzer is started directly there, not by a
+shell (there is no `getrusage` peak to inherit). A trap there calls the
+handler of SIGABRT libFuzzer installed, as the abort a trap is on POSIX
+reaches it, so that the input is kept. Under ASan the runtime takes aligned
+blocks through the platform's `alloc_aligned` (`_aligned_malloc` on Windows,
+which has no `posix_memalign`), and its vectored exception handler, which
+runs before ASan's own, is not instrumented, so that ASan's faults on the
+shadow memory it maps as it goes pass through it.
 
 *What is kept.* `sable fuzz --status [target]` reads `target/fuzz/` and says
 what is there, building and running nothing, so it does so on every system: a
@@ -493,7 +505,10 @@ categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
 through `objc_msgSend` of the message's C type (`objc_msgSend_stret`
 on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
 finds it in libobjc opened as the program runs: nothing is linked with it, so
-a program that sends nothing builds and runs where there is none. With
+a program that sends nothing builds and runs where there is none. The
+runtime is loaded, each selector registered and each message's typed
+`objc_msgSend` made once, as the program starts, so a message is a call
+through it, as through a sender kept by hand. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
@@ -506,13 +521,18 @@ one that may not (`_Nonnull`, and every pointer under `NS_ASSUME_NONNULL` or
 `#pragma clang assume_nonnull` that says nothing else) is the object, and so is
 one of no qualifier or `_Null_unspecified`, which Swift unwraps implicitly
 (its `isNull` asks). A pointer that is no bound object (`id`, `const char *`, a
-pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A `#define` is a constant: of an
+pointer to one, `NSError **`) is a `RawPtr`, null or not whatever it says. A
+generic class's type parameter (`NSArray`'s `ObjectType`) is what it stands
+for: `id` where it has no bound, its bound's class where it has one. A `#define` is a constant: of an
 integer literal, of a string, of another constant's name, or of what clang
 works out of an expression (`SDL_UINT64_C(0x20)`, `(1 << 4)`); a cast is of
 the type cast to (`EGL_CAST(EGLDisplay, 0)` a null `RawPtr<Opaque>`), a
 limit of a type Sable's own (`UINT32_MAX` is `U32.max`, `SIZE_MAX`
 `CSize.max`, `NAN` `CFloat.nan`), and a `static const` value that is no flag
-a constant of its type. A struct or union declared in a field
+a constant of its type. A constant at a limit of a type whose width each
+platform gives is that limit, not the value it has where bindgen runs
+(`ULONG_MAX` as an `unsigned long` is `CUnsignedLong.max`, `LONG_MAX` as one
+`CUnsignedLong.max >> 1`), so the binding holds for every target. A struct or union declared in a field
 (`union { ... } data`) is a type of its own, `<Struct>_<field>`.
 `--bind-from <dir>` binds too what the headers include from a directory, so
 that an umbrella of nothing but includes (SDL's `SDL.h`) binds its library;
@@ -1918,20 +1938,37 @@ the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
 whole, which a note says, and `-v` why. A global of the standard library,
-or of a package other than the one holding the entry point, is set up the
-first time code reaches it, by the initialiser its own unit lowers (#755,
-#769): a dependency's unit taken from the cache shows no body to order it
-by. The unit holding the entry
+or of a package other than the one holding the entry point, is set up by
+the initialiser its own unit lowers, which a read runs the first time it
+reaches it (#755, #769): a dependency's unit taken from the cache shows no
+body to order it by. The standard library's wait for that; a package's
+are all reached as the program starts, by the unit holding the entry point,
+a package's after those of the packages whose modules it imports and before
+the program's own, in the order each package declares them, as the whole
+program sets them up (#1143). A library C links has no entry point: the
+unit of its own package does the same in the constructor that starts the
+library as it is loaded, before C first calls in (#1149), as C++'s static
+initialisers run; a static library's runs as the program that links it
+starts, a shared one's as it is loaded. The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
 written, bound as the declarations the interfaces gave, and notes the files
 it read beside its object (`<key>.reads`, each with its hash); it is compiled
-again when one of them changes, though no interface has (#522). What the
-`.sbi` does not hold yet, of what is planned above: escape
-summaries (a unit assumes the worst of another's functions, docs/02 §2.2),
-and declarations as symbols rather than source — binding them is still the
-front end's work on each build, over the interfaces' shorter text.
+again when one of them changes, though no interface has (#522). The
+units are lowered each after those it depends on, and a unit's checks take
+a call to another's function as the whole program's would (#1057): beside
+its object (`<key>.roots`, a library's in its cache entry) each unit notes
+what root inference said of its functions — which parameters a result is
+rooted in, which closures are kept past the call, which of the caller's
+variables what the heap holds may be put in — and the units lowered after it
+check their calls against that rather than assume the worst of a body they
+do not see. A unit notes what it took of others' (`<key>.relied`); when a
+unit it took them from is compiled again and says otherwise of one, it is
+checked again too, though no interface has changed. What the `.sbi` does
+not hold yet, of what is planned above: declarations as symbols rather than
+source — binding them is still the front end's work on each build, over the
+interfaces' shorter text.
 
 **What a rebuild lowers** (#921). The unit of reuse is the unit's object:
 a unit whose key is unchanged is neither checked, lowered, optimised nor

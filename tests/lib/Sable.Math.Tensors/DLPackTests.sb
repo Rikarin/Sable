@@ -174,6 +174,71 @@ fn aViewTakenBackSharesTheElements(_ versioned: Bool) {
     }
 }
 
+/// A DLManagedTensorVersioned of F32s, read-only, as a C producer makes
+/// one: the struct, then the count its deleter adds to, then the shape and
+/// strides.
+unsafe fn madeReadOnly(_ data: RawPtr<F32>, shape: Int[:], strides: Int[:]) -> RawPtr<U8> {
+    let block = RawPtr<U8>.allocate(count: 88 + 16 * shape.count)
+    let lengths = block.advanced(by: 88).cast(to: Int.self)
+    let steps = lengths.advanced(by: shape.count)
+    for i in 0..<shape.count {
+        lengths.initialize(to: shape[i], at: i)
+        steps.initialize(to: strides[i], at: i)
+    }
+
+    block.storeBytes(of: U32(1), byteOffset: 0)
+    block.storeBytes(of: U32(1), byteOffset: 4)
+    block.storeBytes(of: 0, byteOffset: 8)
+    block.storeBytes(of: cFunction(countedVersioned).pointer.address, byteOffset: 16)
+    block.storeBytes(of: U64(1), byteOffset: 24)
+    block.storeBytes(of: data.address, byteOffset: 32)
+    block.storeBytes(of: I32(1), byteOffset: 40)
+    block.storeBytes(of: I32(0), byteOffset: 44)
+    block.storeBytes(of: I32(shape.count), byteOffset: 48)
+    block.storeBytes(of: U8(2), byteOffset: 52)
+    block.storeBytes(of: U8(32), byteOffset: 53)
+    block.storeBytes(of: U16(1), byteOffset: 54)
+    block.storeBytes(of: lengths.address, byteOffset: 56)
+    block.storeBytes(of: steps.address, byteOffset: 64)
+    block.storeBytes(of: U64(0), byteOffset: 72)
+    block.storeBytes(of: 0, byteOffset: 80)
+    return block
+}
+
+fn countedVersioned(_ managed: RawPtr<Opaque>) {
+    unsafe {
+        // The count is the Int after the struct's 80 bytes (see 'madeReadOnly').
+        let count = managed.cast(to: U8.self).advanced(by: 80).cast(to: Int.self)
+        count.store(count.load() + 1)
+    }
+}
+
+/// #1079: a view of a read-only struct's elements gives them as a slice,
+/// nothing copied, and the struct is deleted once the slice has gone too.
+@test
+fn aReadOnlyStructsElementsAreASliceOfItsMemory() {
+    unsafe {
+        let data = floats(6)
+        let managed = madeReadOnly(data, shape: [2, 3], strides: [3, 1])
+        let count = managed.advanced(by: 80).cast(to: Int.self)
+        do {
+            var elements: F32[:] = []
+            do {
+                let view = TensorView<F32>.fromDLPack(managed.cast(to: Opaque.self))
+                elements = view.contiguousElements!
+                expect(view.transposed().contiguousElements == none)
+            }
+
+            expect(count.load() == 0)
+            expect(elements == [0, 1, 2, 3, 4, 5] && elements.withPointer { $0.address } == data.address)
+        }
+
+        expect(count.load() == 1)
+        managed.deallocate()
+        data.deallocate()
+    }
+}
+
 fn roundTrip<T: DLPackElement & Equatable>(_ elements: T[:]) -> Bool {
     let t = Tensor(shape: [elements.count], elements: elements)
     unsafe {

@@ -243,7 +243,7 @@ extension Binder {
             let throughType = receiverType.equals(core.type)
                 ? "; a 'Type' is known only at run time, so it reaches no static member of the type it holds: pass a 'T.Type' to reach them"
                 : ""
-            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)\(Binder.namedFunctionHint([receiver]))")
+            error(.ERR_NameNotFound, syntax.name.node.span, "'\(receiverType.toDisplayString())' has no member named '\(name)'\(throughType)\(otherArrayKindHint(receiverType, name))\(Binder.namedFunctionHint([receiver]))")
             return BoundError(node, [receiver])
         }
 
@@ -333,6 +333,30 @@ extension Binder {
         return member
     }
 
+    /// Where an array has no member of the name and a growable array of
+    /// its element has, which: an array's kind is its type's, and an array
+    /// literal is a 'T[]' unless where it goes asks for another, so
+    /// 'var a = [8, 9]' has no 'removeLast' (#1164).
+    fn otherArrayKindHint(_ type: TypeSymbol, _ name: String) -> String {
+        guard let array = type as? ArrayTypeSymbol, array.arrayKind != .Slice else {
+            return ""
+        }
+
+        for kind in [ArrayKind.Grow, ArrayKind.GrowShrink] where kind != array.arrayKind {
+            let other = ArrayTypeSymbol(array.elementType, kind)
+            if let found = compilation.lookupArrayMember(other, name, conversions.equivalence, seen: { self.reaches($0) }), found.owner != none {
+                let shown = other.toDisplayString()
+                if array.arrayKind == .Fixed {
+                    return "; '\(shown)' has it, and '\(array.toDisplayString())' is an array of fixed size: an array literal is one unless where it goes asks for another kind, as 'var xs: \(shown) = [...]' does"
+                }
+
+                return "; '\(shown)' has it, and '\(array.toDisplayString())' is another kind of array"
+            }
+        }
+
+        return ""
+    }
+
     /// '[String: Int].make()', '(Int, String).make()' and 'Int[].make()':
     /// a type the parser read as a value, as it is written as one would
     /// be, where every part of it names a type (SYNTAX.md "Metatypes").
@@ -347,6 +371,55 @@ extension Binder {
         let result = BoundTypeExpression(node, sub(type))
         record(node, result)
         return result
+    }
+
+    /// 'Int[196]' and 'T[N]' called, 'Int[196](repeating: 0)': an inline
+    /// array's type, where what is before the brackets names a type with no
+    /// static subscript and the one index is a size a type is written with
+    /// (docs/03 §3.4: a literal, a constant or a value parameter). None
+    /// otherwise, to be bound as the value it is: 'handlers[2](event)'.
+    fn inlineArrayWrittenAsValue(_ expression: ExpressionSyntax) -> BoundExpression? {
+        guard let type = inlineArrayNamedBy(expression) else {
+            return none
+        }
+
+        let result: BoundExpression = type.isError ? BoundError(expression.node) : BoundTypeExpression(expression.node, sub(type))
+        record(expression.node, result)
+        return result
+    }
+
+    /// The inline array type 'T[k]' written as a value names, 'Int[4][2]'
+    /// among them; none where it names none, and an error where its size is
+    /// a number but none above zero, which is reported as the type's is.
+    fn inlineArrayNamedBy(_ expression: ExpressionSyntax) -> TypeSymbol? {
+        guard let element = ElementAccessExpressionSyntax.cast(expression.node), element.questionToken == none,
+            element.argumentList.openToken.kind == SableKind.OpenBracketToken.raw, element.argumentList.arguments.count == 1,
+            element.argumentList.arguments[0].nameToken == none,
+            let elementType = inlineArrayNamedBy(element.expression) ?? typeNamedBy(element.expression), !elementType.isError else {
+            return none
+        }
+
+        if let onType = lookupMemberOfKind(elementType, "subscript", instance: false), onType.members.contains(where: { Binder.isStaticMember($0) }) {
+            return none
+        }
+
+        let size = element.argumentList.arguments[0].expression
+        let types = compilation.typeBinder
+        if let parameter = types.capacityParameterOf(size, containingSymbol, scope) {
+            return ArrayTypeSymbol(elementType, .Fixed, capacityParameter: parameter)
+        }
+
+        var visiting = Set<Symbol>()
+        if types.evaluateConstantExpression(size, containingSymbol, scope, &visiting) == none {
+            return none
+        }
+
+        // A number, but none above zero: said as the type would say it.
+        guard let count = types.capacityOf(size, containingSymbol, scope) else {
+            return ErrorTypeSymbol.instance
+        }
+
+        return ArrayTypeSymbol(elementType, .Fixed, capacity: count)
     }
 
     /// The type a part of a type written as a value names, none where it

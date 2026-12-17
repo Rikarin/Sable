@@ -337,11 +337,219 @@ int64_t sable_ipc_serial_discard(int64_t handle, bool input, bool output) {
     SERIAL_CALL(handle, serial_discard((PlatformPipe)at, input, output) ? 0 : -1);
 }
 
+static void serial_errors_keep(int64_t port, int64_t errors);
+
+// Errors the next serial_queued is taken to have cleared, as Windows' may:
+// for Sable.IO.Ports' tests, which find it by its name and set it where no
+// machine has a port whose errors can be made.
+static int64_t serial_cleared_for_tests;
+
 int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
-    SERIAL_CALL(handle, serial_queued((PlatformPipe)at, output));
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, NULL);
+    if (source == NULL) {
+        net_closed();
+        return -1;
+    }
+
+    int64_t cleared = 0;
+    int64_t result = serial_queued((PlatformPipe)at, output, &cleared);
+    io_end(source);
+    if (result >= 0) {
+        cleared |= __atomic_exchange_n(&serial_cleared_for_tests, 0, __ATOMIC_SEQ_CST);
+    }
+
+    if (cleared != 0) {
+        serial_errors_keep(handle, cleared);
+    }
+
+    return result;
+}
+
+void sable_ipc_serial_clear_for_tests(int64_t errors) {
+    __atomic_store_n(&serial_cleared_for_tests, errors, __ATOMIC_SEQ_CST);
 }
 
 #undef SERIAL_CALL
+
+// ---- Serial ports' events ------------------------------------------------------------
+
+// A port's events: what a thread of their own has waited for and no task
+// has taken, said to the event a task waits on. The thread and the handle
+// each hold it; the last to let go frees it. While the handle is held it is
+// listed with its port's, so that errors another call clears (Windows'
+// ClearCommError, which bytesToRead's asking calls) are kept for it.
+typedef struct SerialWatch {
+    SpinLock lock;
+    int64_t pending; // what happened, not yet taken (platform.h's SERIAL_PIN_, SERIAL_ERROR_)
+    bool ended;      // the port can be waited on no more
+    bool stopping;   // the handle is let go
+    int holders;
+    int64_t source;
+    void *state;
+    int64_t port; // the port's handle, as the library has it
+    struct SerialWatch *next;
+} SerialWatch;
+
+// The events held, each port's among them.
+static SpinLock serial_watches_lock;
+static SerialWatch *serial_watches;
+
+// What happened, kept for a task to take and told to the event it waits on;
+// with the watch's lock held. Not told once the handle is let go, or the
+// program ends.
+static void serial_watch_tell(SerialWatch *watch, int64_t happened) {
+    watch->pending |= happened;
+    if (!watch->stopping) {
+        spin_lock(&watches_lock);
+        if (!watches_stopped) {
+            io_event(watch->source);
+        }
+        spin_unlock(&watches_lock);
+    }
+}
+
+// Errors (SERIAL_ERROR_) cleared on the port by a call other than its
+// events' own, kept for each of its events held.
+static void serial_errors_keep(int64_t port, int64_t errors) {
+    spin_lock(&serial_watches_lock);
+    for (SerialWatch *watch = serial_watches; watch != NULL; watch = watch->next) {
+        if (watch->port == port) {
+            spin_lock(&watch->lock);
+            serial_watch_tell(watch, errors << SERIAL_ERRORS_SHIFT);
+            spin_unlock(&watch->lock);
+        }
+    }
+
+    spin_unlock(&serial_watches_lock);
+}
+
+static void serial_watch_let_go(SerialWatch *watch) {
+    spin_lock(&watch->lock);
+    bool last = --watch->holders == 0;
+    spin_unlock(&watch->lock);
+    if (last) {
+        serial_events_close(watch->state);
+        free(watch);
+    }
+}
+
+static void serial_watch_run(void *argument) {
+    SerialWatch *watch = argument;
+    for (;;) {
+        spin_lock(&watch->lock);
+        bool stopping = watch->stopping;
+        spin_unlock(&watch->lock);
+        if (stopping) {
+            break;
+        }
+
+        int64_t got = serial_events_wait(watch->state);
+        if (got == 0) {
+            continue;
+        }
+
+        // Told under the lock, so that the event is not closed meanwhile.
+        spin_lock(&watch->lock);
+        if (got < 0) {
+            watch->ended = true;
+        }
+
+        serial_watch_tell(watch, got < 0 ? 0 : got);
+        spin_unlock(&watch->lock);
+        if (got < 0) {
+            break;
+        }
+    }
+
+    serial_watch_let_go(watch);
+}
+
+// The port's events waited for from now on: a handle, or 0 failing.
+int64_t sable_ipc_serial_events_open(int64_t handle) {
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, NULL);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    void *state = serial_events_open((PlatformPipe)at);
+    io_end(source);
+    if (state == NULL) {
+        return 0;
+    }
+
+    SerialWatch *watch = calloc(1, sizeof *watch);
+    if (watch == NULL) {
+        sable_trap("out of memory");
+    }
+
+    watch->state = state;
+    watch->holders = 2;
+    watch->port = handle;
+    // Waiting for an event keeps no program going once its main has returned.
+    watch->source = io_event_open(true);
+    if (watch->source == 0 || !thread_start_sized(serial_watch_run, watch, 256 * 1024)) {
+        if (watch->source != 0) {
+            io_source_close(watch->source);
+        }
+
+        serial_events_close(state);
+        free(watch);
+        socket_fail_as(NET_ERROR_UNSUPPORTED);
+        return 0;
+    }
+
+    spin_lock(&serial_watches_lock);
+    watch->next = serial_watches;
+    serial_watches = watch;
+    spin_unlock(&serial_watches_lock);
+    return (int64_t)(intptr_t)watch;
+}
+
+// What to wait for, for more to be taken.
+int64_t sable_ipc_serial_events_source(int64_t handle) {
+    return ((SerialWatch *)(intptr_t)handle)->source;
+}
+
+// What happened since last taken: SERIAL_PIN_ bits, SERIAL_ERROR_ bits
+// shifted by SERIAL_ERRORS_SHIFT; 0 for nothing yet, to be waited for; -1
+// once nothing more will.
+int64_t sable_ipc_serial_events_take(int64_t handle) {
+    SerialWatch *watch = (SerialWatch *)(intptr_t)handle;
+    spin_lock(&watch->lock);
+    int64_t taken = watch->pending;
+    watch->pending = 0;
+    if (taken == 0 && watch->ended) {
+        taken = -1;
+    } else if (taken == 0) {
+        // Told again after this, whatever comes after it.
+        io_event_reset(watch->source);
+    }
+
+    spin_unlock(&watch->lock);
+    return taken;
+}
+
+// No longer waited for: a task waiting wakes, and the thread stops.
+void sable_ipc_serial_events_close(int64_t handle) {
+    SerialWatch *watch = (SerialWatch *)(intptr_t)handle;
+    spin_lock(&serial_watches_lock);
+    SerialWatch **at = &serial_watches;
+    while (*at != watch) {
+        at = &(*at)->next;
+    }
+
+    *at = watch->next;
+    spin_unlock(&serial_watches_lock);
+    spin_lock(&watch->lock);
+    watch->stopping = true;
+    serial_events_stop(watch->state);
+    spin_unlock(&watch->lock);
+    io_source_close(watch->source);
+    serial_watch_let_go(watch);
+}
 
 // The system's serial ports, '\n' after each, written into 'into' if it has
 // room: their length; 0 where the library lists them itself.

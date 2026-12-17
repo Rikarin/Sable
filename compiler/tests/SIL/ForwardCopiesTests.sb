@@ -1,0 +1,87 @@
+module Compiler.SIL
+
+// What forward-copies does with a function of many lines, each a block or
+// two with a copy to forward, all of them using a few values the function
+// makes once: the uses it keeps are found again for the blocks a rewrite
+// touched alone, and for the values whose uses there changed, so its work
+// for each of two hundred lines is no more than for each of fifty (#1109).
+// The work is counted (KeptUses.work), not timed.
+
+import Sable.Testing
+
+/// A function, 'f', of 'n' lines: each puts a copy of a string it makes in
+/// an object, lets the string go, passes the object to a call that every
+/// line shares, and goes on to the next line or to a check that fails.
+fn lines(_ n: Int) -> SilModule {
+    var text = """
+        sil_class Holder { text: $String }
+
+        sil @use : $(Holder, Int) -> Int {
+        bb0(%0 : $Holder, %1 : $Int):
+          return %1
+        }
+
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = function_ref @use : $(Holder, Int) -> Int
+          %2 = integer_literal $Int, 0
+          br bb2
+        bb1:
+          unreachable
+
+        """
+    var value = 3
+    for i in 0..<n {
+        let v = value
+        text += """
+            bb\(i + 2):
+              %\(v) = string_literal "line"
+              %\(v + 1) = alloc_ref $Holder
+              %\(v + 2) = ref_element_addr %\(v + 1), #text
+              %\(v + 3) = copy_value %\(v)
+              store %\(v + 3) to [init] %\(v + 2)
+              destroy_value %\(v)
+              %\(v + 4) = apply %1(%\(v + 1), %0) : $Int
+              destroy_value %\(v + 1)
+              %\(v + 5) = builtin "cmp_eq_Int"(%\(v + 4), %2) : $Bool
+              cond_br %\(v + 5), bb1, bb\(i + 3)
+
+            """
+        value += 6
+    }
+
+    return passInput(text + "bb\(n + 2):\n  return %0\n}\n")
+}
+
+@test
+fn theCopiesOfManyLinesAreForwardedInWorkThatGrowsWithThem() {
+    var work: Int[>..] = []
+    for n in [50, 200] {
+        let silModule = lines(n)
+        let function = require(silModule.find("f"))
+        let uses = ForwardCopies.forward(function)
+        work.append(uses.work)
+        expect(count(function, { $0 is CopyValueInst }) == 0, SilPrinter.print(silModule))
+        expect(count(function, { $0 is DestroyValueInst }) == n)
+
+        // The uses kept are those the function has, each in the order they appear.
+        let counted = Uses(function)
+        var wrong = 0
+        for instruction in instructions(function) {
+            var values = instruction.operands
+            values.append(instruction)
+            for value in values {
+                let kept = uses.of(value)
+                let found = counted.of(value)
+                if kept.count != found.count || (0..<found.count).contains(where: { kept[$0] !== found[$0] }) {
+                    wrong += 1
+                }
+            }
+        }
+
+        expect(wrong == 0)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}

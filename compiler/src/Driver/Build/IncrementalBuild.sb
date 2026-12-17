@@ -134,6 +134,12 @@ struct BuildSettings {
     /// A profile's 'arc-checks'.
     var arcChecks: Bool = false
 
+    /// Every unit's metadata carries field descriptors, the libraries' too
+    /// (SilModule.fieldDescriptors): the program may read a type's fields
+    /// from its metadata (IncrementalBuild.readsFields, #1145). Not a
+    /// setting of the profile's, but what the program's code says.
+    var fieldDescriptors: Bool = false
+
     var debugAssertionsGiven: Bool? = none
     var optimisedProgramGiven: Bool? = none
 
@@ -224,6 +230,10 @@ struct BuildSettings {
 
             if verificationAsked {
                 options.append("verified=True")
+            }
+
+            if fieldDescriptors {
+                options.append("fields=True")
             }
 
             return options
@@ -561,6 +571,16 @@ final class BuildUnit {
     /// hash then (#522).
     var readsPath: String => Path.withoutExtension(objectPath) + ".reads"
 
+    /// What root inference said of the unit's functions (SilUnitInfo.roots),
+    /// a line each, name and words parted by a tab: what the units lowered
+    /// after it take of them (#1057).
+    var rootsPath: String => library?.rootsPath ?? Path.withoutExtension(objectPath) + ".roots"
+
+    /// For a unit of the program's own, beside its object: what its checks
+    /// took of other units' functions (SilUnitInfo.relied), in the same
+    /// lines. It is compiled again when one of them says otherwise.
+    var reliedPath: String => Path.withoutExtension(objectPath) + ".relied"
+
     /// For a unit of the program's own, beside its object: the warnings
     /// about its files, as a JSON array.
     var warningsPath: String => Path.withoutExtension(objectPath) + ".warnings"
@@ -582,9 +602,17 @@ struct LoweredUnit {
     /// The other units' files whose bodies ordering the globals read.
     var readForOrder: Set<SourceFile> = Set()
 
+    /// Whether its code reads a type's fields from its metadata
+    /// (SilModule.readsFields).
+    var readsFields: Bool = false
+
     /// A library unit's SIL other units may copy, as lowering made it,
     /// before the passes: what its interface keeps.
     var sil: String? = none
+
+    /// A library unit's functions other units copy (SilGen.isCopied), with
+    /// their closures, as lowering made them: what its symbols keep.
+    var copies: String = ""
 
     /// What lowering said of the unit: among it, a library's generic code
     /// compiled once.
@@ -921,9 +949,10 @@ struct IncrementalBuild {
     // =========================================================================
 
     static fn separately(
-        _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ embeds: String[>..][>..], _ library: SourceFile[>..], _ settings: BuildSettings,
+        _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ embeds: String[>..][>..], _ library: SourceFile[>..], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?
     ) -> BuildOutcome {
+        var settings = given
         let objects = Path.join(cacheDirectory, "objects")
         _ = try? Directory.create(objects, recursive: true)
 
@@ -1037,6 +1066,12 @@ struct IncrementalBuild {
 
         timings?.count("interfaces read", by: read)
         BuildTimings.end(timings, "interface", started)
+
+        // A program that may read a type's fields from its metadata has
+        // every unit's metadata carry them, as it would compiled whole: the
+        // libraries', kept for every program, in an entry of their own
+        // (#1145).
+        settings.fieldDescriptors = IncrementalBuild.readsFields(faces)
 
         // ---- Each unit's key ---------------------------------------------------
         // Its files, and the interfaces of the units it depends on — not the
@@ -1158,7 +1193,10 @@ struct IncrementalBuild {
 
         let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
         let conformances = IncrementalBuild.conformances(extending, types)
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)")
+        // Whether the metadata a unit writes carries field descriptors: in
+        // the libraries' entries by their options (codeOptions).
+        let fields = settings.fieldDescriptors ? "\nfields" : ""
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)\(fields)")
         let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, conformances)
         standard.entry = standardEntry
 
@@ -1256,7 +1294,7 @@ struct IncrementalBuild {
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1274,6 +1312,7 @@ struct IncrementalBuild {
                 unit.abiPath = Path.withoutExtension(unit.objectPath) + ".abi"
                 // Its warnings too, which a build that reuses it says again.
                 unit.cached = File.exists(unit.objectPath) && File.exists(unit.abiPath) && File.exists(unit.warningsPath) && File.exists(unit.asksPath)
+                    && File.exists(unit.rootsPath) && File.exists(unit.reliedPath)
             }
         }
 
@@ -1445,6 +1484,7 @@ struct IncrementalBuild {
             // that an optimised unit after can copy in their inlinable
             // generic code.
             var compiled: (unit: BuildUnit, face: LibraryInterface)[>..] = []
+            var promised: Dictionary<String, String> = [:]
 
             var ordered: BuildUnit[>..] = []
             var k = stale.count - 1
@@ -1456,16 +1496,31 @@ struct IncrementalBuild {
                 k -= 1
             }
 
-            // The unit the program starts in last: what it makes for the
-            // others is what they ask.
-            for unit in stale {
-                if !unit.isLibrary && unit !== own[0] {
-                    ordered.append(unit)
+            // Then the program's other units, each after those it depends
+            // on, which come after it, so that it is checked against what
+            // root inference said of their functions (#1057). The unit the
+            // program starts in last: what it makes for the others is what
+            // they ask.
+            k = stale.count - 1
+            while k >= 0 {
+                if !stale[k].isLibrary && stale[k] !== own[0] {
+                    ordered.append(stale[k])
                 }
+
+                k -= 1
             }
 
             if !own[0].isLibrary && !own[0].cached {
                 ordered.append(own[0])
+            }
+
+            // What root inference said of the functions of the units kept,
+            // and of each unit as it is lowered, for those lowered after it
+            // to check their calls against (#1057).
+            for unit in units {
+                if unit.cached {
+                    IncrementalBuild.readRoots(unit.rootsPath, into: &promised)
+                }
             }
 
             // Each unit's clang starts as the unit is emitted, and runs
@@ -1495,9 +1550,14 @@ struct IncrementalBuild {
                     sees: entry && !unit.isLibrary ? none : IncrementalBuild.filesSeen(unit, own, plans, standard), asked: IncrementalBuild.asksOf(unit, own, plans, standard),
                     named: entry && !unit.isLibrary ? IncrementalBuild.namedByOthers(own, plans, standard) : [], written: entry ? sources : none,
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
-                    hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary
+                    hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised
                 )
-                if lowered.alone || !lowered.errors.isEmpty {
+                // A unit that reads a type's fields where the program's files
+                // name no member that does (readsFields): the libraries kept
+                // were not keyed to carry them, so the program is compiled
+                // whole, which has them.
+                let unforeseen = lowered.readsFields && !settings.fieldDescriptors && unit !== standard
+                if lowered.alone || !lowered.errors.isEmpty || unforeseen {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
                     // the cache with its '.abi' and no object.
@@ -1508,6 +1568,10 @@ struct IncrementalBuild {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
                     return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings)
+                }
+
+                if unforeseen {
+                    return IncrementalBuild.fallBack("unit '\(unit.name)' reads a type's fields the libraries were not built to carry", "", sources, settings, executable, cache, timings)
                 }
 
                 if !lowered.errors.isEmpty {
@@ -1556,6 +1620,11 @@ struct IncrementalBuild {
                 }
 
                 unit.lines = lowered.asks
+                let roots = IncrementalBuild.rootLines(lowered.unit?.roots)
+                for (function, said) in lowered.unit?.roots ?? SortedDictionary() {
+                    promised[function] = said
+                }
+
                 let ir = lowered.ir!
                 let name = unit.name
                 if let kept = unit.library {
@@ -1564,11 +1633,13 @@ struct IncrementalBuild {
                     let asks = lowered.asks
                     let files = IncrementalBuild.interfaceFiles(built, unit === standard ? library : none, program[0].options, lowered: compilation, dependency: unit === standard ? none : (compilation, unit.trees))
                     clangs.start(name, library: true, waitsForTasks: true) {
-                        kept.write(abi, asks, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
+                        kept.write(abi, asks, roots, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: name) }, target, files)
                     }
                 } else {
                     _ = try? File.write(unit.abiPath, lowered.abi)
                     _ = try? File.write(unit.asksPath, lowered.asks.map({ $0 + "\n" }).joined())
+                    _ = try? File.write(unit.rootsPath, roots)
+                    _ = try? File.write(unit.reliedPath, IncrementalBuild.rootLines(lowered.unit?.relied))
                     if entry {
                         _ = try? File.write(unit.askedPath, IncrementalBuild.asksBetween(own, plans, standard))
                     } else if unit.triesEach {
@@ -1583,6 +1654,28 @@ struct IncrementalBuild {
 
             if let failed = clangs.finish() {
                 return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+            }
+
+            // A unit kept was checked against what another's functions said
+            // then (#1057): where one of them says otherwise now, the unit is
+            // compiled again, the rest as they now are.
+            var misled = false
+            for unit in own {
+                if !unit.isLibrary && unit.cached && !IncrementalBuild.stillPromised(unit.reliedPath, promised) {
+                    _ = try? File.remove(unit.reliedPath)
+                    misled = true
+                }
+            }
+
+            if misled {
+                let again = IncrementalBuild.separately(sources, known, fileHashes, embeds, library, settings, settingsKey, executable, cacheDirectory, cache, timings, warned)
+                if !again.succeeded || again.kind != "incremental" {
+                    return again
+                }
+
+                var outcome = BuildOutcome(true, [], again.kind, again.compiled + stale.count, again.reused - stale.count)
+                outcome.warnings = again.warnings
+                return outcome
             }
 
             // A unit compiled now asks for what it did not before, of types
@@ -1755,6 +1848,47 @@ struct IncrementalBuild {
         var outcome = BuildOutcome(true, [], "incremental", stale.count, units.count - stale.count)
         outcome.warnings = warnings
         return outcome
+    }
+
+    /// The lines of a unit's '.roots' or '.relied' (BuildUnit.rootsPath):
+    /// a function's name and what root inference said of it, parted by a tab.
+    static fn rootLines(_ roots: SortedDictionary<String, String>?) -> String {
+        let text = TextBuilder()
+        for (function, said) in roots ?? SortedDictionary() {
+            text.append("\(function)\t\(said)\n")
+        }
+
+        return text.build()
+    }
+
+    /// What a unit's '.roots' says, added to 'promised'; nothing of a file
+    /// that is not there, whose functions are then taken to do anything.
+    static fn readRoots(_ path: String, into promised: inout Dictionary<String, String>) {
+        guard let lines = try? File.readLines(path) else {
+            return
+        }
+
+        for line in lines {
+            if let pair = IncrementalBuild.splitAtTab(line, last: true) {
+                promised[pair.0] = pair.1
+            }
+        }
+    }
+
+    /// Whether every function a kept unit's checks took the word of
+    /// (its '.relied') says the same now.
+    static fn stillPromised(_ path: String, _ promised: Dictionary<String, String>) -> Bool {
+        guard let lines = try? File.readLines(path) else {
+            return false
+        }
+
+        for line in lines {
+            if let pair = IncrementalBuild.splitAtTab(line, last: true), promised[pair.0] != pair.1 {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// The program compiled whole instead, saying why: in the log, with
@@ -2302,7 +2436,8 @@ struct IncrementalBuild {
         _ compilation: Compilation, _ index: SilProgram, _ trees: SourceFile[>..], _ library: Bool, _ settings: BuildSettings,
         _ embedded: Dictionary<String, String>, _ timings: BuildTimings?, sees: ((SourceFile) -> Bool)? = none, asked: UnitAsks[>..] = [], named: NamedInstances[>..] = [],
         written: ProgramSources? = none,
-        leads: Bool = false, libraries: LibraryInterface[>..] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false
+        leads: Bool = false, libraries: LibraryInterface[>..] = [], pluginUnit: String? = none, hot: String? = none, patch: Bool = false,
+        promised: Dictionary<String, String> = [:]
     ) -> LoweredUnit {
         var owned = Set<SourceFile>()
         for tree in trees {
@@ -2315,23 +2450,38 @@ struct IncrementalBuild {
         unit.sees = sees
         unit.asked = asked
         unit.named = named
+        unit.promised = promised
 
         if let sources = written {
             unit.source = { tree in sources.writtenOf(tree) }
         }
 
         let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
+        let readsFields = silModule.readsFields
+        if settings.fieldDescriptors {
+            silModule.fieldDescriptors = true
+        }
+
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
         // A library's interface keeps the SIL other units may copy.
         let sil = library && lowering.isEmpty ? LibraryInterface.inlinableSil(silModule, silModule.unit!) : none
+        let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : ""
 
         // An optimised build copies in the libraries' inlinable generic code
         // it calls, for the specialisation pass to make its copies of.
         if settings.silLevel != "0" && lowering.isEmpty && Specialise.enabled {
             for face in libraries {
                 face.linkInlinable(silModule)
+            }
+        }
+
+        // And the functions it calls that a kept library's symbols keep the
+        // SIL of, to copy (SilGen.isCopied, #1108): its file is not read.
+        if settings.silLevel != "0" && lowering.isEmpty {
+            for text in compilation.libraryCopies {
+                LibraryInterface.linkCopies(silModule, text)
             }
         }
 
@@ -2393,6 +2543,10 @@ struct IncrementalBuild {
             : LlvmEmitter.emit(silModule, target: target)
         BuildTimings.end(timings, "emit", started)
         timings?.count("IR emitted (KB)", by: ir.utf8Count / 1024)
+        // Every type's metadata with its fields, not only a class's (#1145).
+        if silModule.fieldDescriptors {
+            timings?.count("units whose metadata carries fields")
+        }
 
         var abi: String[>..] = []
         if let info = silModule.unit {
@@ -2411,11 +2565,39 @@ struct IncrementalBuild {
         }
 
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
+        lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
         lowered.sil = sil
+        lowered.copies = copies
         lowered.unit = silModule.unit
         return lowered
     }
+
+    /// Whether the program may read a type's fields from its metadata
+    /// ('Type.fieldCount', 'fieldName(at:)', 'fieldOffset(at:)',
+    /// 'fieldType(at:)'): a file of its own or of a dependency writes one of
+    /// those names. Known before any unit is lowered, so that the libraries,
+    /// lowered first and kept for every program, are keyed by it (#1145); a
+    /// unit that reads fields through code that writes none of them is
+    /// caught where it is lowered (LoweredUnit.readsFields), and the program
+    /// compiled whole.
+    static fn readsFields(_ faces: FileInterface[>..][>..]) -> Bool {
+        for unitFaces in faces {
+            for face in unitFaces {
+                for name in IncrementalBuild.fieldReaders {
+                    if face.uses.contains(name) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The members of 'Type' that read a type's fields from its metadata
+    /// (the 'metadata_field_*' builtins).
+    static let fieldReaders = ["fieldCount", "fieldName", "fieldOffset", "fieldType"]
 
     /// The fingerprint of what of the program's extensions reaches a unit
     /// that depends on none of them (ConformingExtensions); "none" for a
@@ -2505,7 +2687,7 @@ struct IncrementalBuild {
         let ir = lowered.ir!
         let native = settings.forLibrary.native
         let face = IncrementalBuild.interfaceFiles(IncrementalBuild.interfaceOf(compilation, "std", trees, lowered, settings, program.options), trees, program.options, lowered: compilation)
-        let written = unit.write(lowered.abi, lowered.asks, { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
+        let written = unit.write(lowered.abi, lowered.asks, IncrementalBuild.rootLines(lowered.unit?.roots), { temporary in NativeObjects.compileIr(ir, temporary, native, unit: "std") }, target, face)
         if !written.succeeded {
             return .failed(["internal error: compiling the standard library failed:\n\(written.output)"])
         }
@@ -2538,6 +2720,8 @@ struct IncrementalBuild {
             _ = try? File.remove(stem + ".asks")
             _ = try? File.remove(stem + ".asked")
             _ = try? File.remove(stem + ".tried")
+            _ = try? File.remove(stem + ".roots")
+            _ = try? File.remove(stem + ".relied")
             _ = try? File.remove(marker)
         })
 
@@ -2751,11 +2935,18 @@ struct IncrementalBuild {
         }
 
         let constants = SilGen.constantValues(lowered)
-        var symbols: U8[>..]? = none
+        var kept: LibrarySymbols? = none
         if let trees = library {
-            symbols = LibrarySymbols.of(trees, options, constants: constants)?.write()
+            kept = LibrarySymbols.of(trees, options, constants: constants)
         } else if let (compilation, trees) = dependency {
-            symbols = LibrarySymbols.of(compilation, trees, constants: constants)?.write()
+            kept = LibrarySymbols.of(compilation, trees, constants: constants)
+        }
+
+        // With the SIL of what other units copy, for a unit that does not read the library's files.
+        var symbols: U8[>..]? = none
+        if let held = kept {
+            held.copies = made.copies
+            symbols = held.write()
         }
 
         return LibraryUnitFiles(face: made.write(), symbols: symbols)
@@ -2775,7 +2966,9 @@ struct IncrementalBuild {
             owned.insert(tree)
         }
 
-        return .of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
+        let face = LibraryInterface.of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
+        face.copies = lowered.copies
+        return face
     }
 
     /// The errors of the files being compiled, and of every file's

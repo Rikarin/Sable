@@ -127,6 +127,81 @@ fn writesReachTheFileOrStayPrivate() throws {
     try File.remove(path)
 }
 
+@test(arguments: [0, 1, 4095, 4096, 65535, 65536, 70001, 199000, 200000])
+fn aRangeIsMappedFromAnyOffset(offset: Int) throws {
+    let path = "sable-test-mapped-range-\(offset).bin"
+    let bytes = pattern(200000)
+    try File.writeBytes(path, bytes)
+    let count = 200000 - offset < 1000 ? 200000 - offset : 1000
+    let view = try MappedFile.open(path, offset: offset, count: count)
+    assertEqual(view.offset, offset)
+    assertEqual(view.count, count)
+    expect(view.bytes == bytes[offset..<offset + count].toArray())
+    // Advice is given for the pages the view is on, from the start of the first.
+    view.advise(.WillNeed)
+    view.advise(.DontNeed)
+    expect(view.bytes == bytes[offset..<offset + count].toArray())
+    let kept = view.bytes
+    view.close()
+    expect(kept == bytes[offset..<offset + count].toArray())
+
+    // To the end of the file where no count is given.
+    let tail = try MappedFile.open(FilePath(path), offset: offset)
+    assertEqual(tail.count, 200000 - offset)
+    expect(tail.bytes == bytes[offset...].toArray())
+    tail.close()
+    try File.remove(path)
+}
+
+@test
+fn aRangeIsWrittenWhereItLies() throws {
+    let path = "sable-test-mapped-range-write.bin"
+    let bytes = pattern(140000)
+    try File.writeBytes(path, bytes)
+    let view = try MappedFile.open(path, mode: .ReadWrite, offset: 66000, count: 10)
+    try view.write([1, 2, 3], at: 8 - 1)
+    try view.flush()
+    try view.flush(at: 7, count: 3)
+    expectIoError("InvalidInput", "a view's write went past its end") {
+        try view.write([1, 2], at: 9)
+    }
+    expectIoError("InvalidInput", "a view was resized") {
+        try view.resize(to: 20)
+    }
+    view.close()
+    var expected = bytes
+    expected[66007] = 1
+    expected[66008] = 2
+    expected[66009] = 3
+    expect(try File.readBytes(path) == expected)
+
+    // A private copy's writes stay its own.
+    let copied = try MappedFile.open(path, mode: .CopyOnWrite, offset: 70000, count: 4)
+    try copied.write([9, 9], at: 0)
+    expect(copied.bytes == [9, 9, expected[70002], expected[70003]])
+    copied.close()
+    expect(try File.readBytes(path) == expected)
+
+    // An empty range maps nothing, and is no error.
+    let empty = try MappedFile.open(path, offset: 140000, count: 0)
+    expect(empty.bytes.isEmpty)
+    empty.close()
+    expectIoError("InvalidInput", "a range past the end was mapped") {
+        _ = try MappedFile.open(path, offset: 140001)
+    }
+    try File.remove(path)
+}
+
+@test(arguments: [(-1, 1), (0, -1), (11, 0), (5, 6), (10, 1)])
+fn aRangeOutsideTheFileIsAnError(offset: Int, count: Int) throws {
+    let path = "sable-test-mapped-range-bad-\(offset)-\(count).bin"
+    try File.writeBytes(path, pattern(10))
+    expectIoError("InvalidInput", "\(offset), \(count) was mapped") {
+        _ = try MappedFile.open(path, offset: offset, count: count)
+    }
+    try File.remove(path)
+}
+
 @test
 fn anEmptyOrMissingFileMapsAsItShould() throws {
     let path = "sable-test-mapped-empty.bin"

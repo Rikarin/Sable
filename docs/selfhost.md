@@ -2404,6 +2404,45 @@ tests whole: what it found of the functions is not written down.
 
 Not measured: Linux and macOS; a quiet machine.
 
+**The lints beside the check (17 Dec 2026).** Five warm checks of
+`compiler/` each (`target/check` removed before each, `-j 4`, Windows, the
+machine shared with other agents' builds and tests, its load sampled
+between 5 and 100%), release builds of the batch's tip before and after,
+interleaved; wall seconds of the phases, the check's the sum of its phases
+from `library source` to `lints`, its processor time likewise:
+
+| | before | after |
+|---|---:|---:|
+| bind: bodies | 10.0 (6.7–16.3) | 7.1 (6.1–16.9) |
+| sil checks | 32.7 (19.0–81.8) | 23.6 (15.8–30.7) |
+| lints (waited for) | 16.8 (11.1–172.8) | 0.0 |
+| aside: lints (on their thread) | | 18.3 (11.5–20.5) |
+| **the check** (wall) | 81.5 (43.0–211.0) | 43.7 (27.4–45.4) |
+| the check (processor) | 59.1 (49.4–65.1) | 69.3 (51.8–73.1) |
+| peak memory (MB) | 4233 (3303–4241) | 5230 (5134–5251) |
+| **the process** (wall) | 107.7 (50.9–231.6) | 76.8 (42.8–85.5) |
+
+The lints were the longest phase left on the check's one thread, and ran
+after binding and lowering. They need the bodies bound, not lowered, so a
+second compilation of the same files, on a thread of its own, binds the
+program's bodies in its order and lints them while the check's binds and
+lowers (`LintsAside`, PipelineCheck.sb). The two share only the parsed
+files, which neither changes, as the language server's lowering beside its
+analysis does; a check that finds an error stops them. It costs that
+compilation: about 1 GB more at the peak and 10 s more processor time,
+the program's bodies bound twice. `-j 1` lints after the check, as before,
+and says the same bytes (`tools/check-jobs.py compiler`; the cases
+`lints-on-*` of `tests/compiler/packages/check-jobs-tests.sb`).
+
+What is left on one thread is binding (7–10 s) and lowering (about 15 s of
+`sil checks`, the roots and the constants aside), so the check of
+`compiler/` cannot go below about 25–30 s wall without them. A second
+compilation makes the lints safe to move because nothing is shared;
+binding and lowering share their tables by design, and the plan for them
+is #861's.
+
+Not measured: Linux and macOS; a quiet machine.
+
 ## What the C# compiler uses from .NET
 
 From reading `src/` (bin/ and obj/ left out), not from running it; counts

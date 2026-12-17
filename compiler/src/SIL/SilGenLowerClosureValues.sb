@@ -66,6 +66,20 @@ extension FunctionLowering {
             return errorAsExistential(conversion, layout)
         }
 
+        if isMoveOnly(conversion.operand) {
+            // Its copies share the box, and a cast or a generic call copies
+            // what is in it, which would run its deinit for each (#989): a
+            // union holding one as well, the value it holds boxed (#1004).
+            let existential = conversion.type.toDisplayString()
+            generator.report(
+                .ERR_CopyOfNoncopyable,
+                conversion.operand.syntax.span,
+                "a value of @noncopy type '\(sub(conversion.operand.type).toDisplayString())' cannot be '\(existential)': copies of one share what it holds, and a cast or a generic call copies it out; "
+                + "take it as '\(existential.replacing("any ", with: "some "))', or hold it in a class that conforms"
+            )
+            return none
+        }
+
         if isOpaqueHere(conversion.operand.type) {
             return opaqueAsExistential(conversion)
         }
@@ -87,19 +101,6 @@ extension FunctionLowering {
         // requirements; one with some needs a type with witness tables.
         // An optional's witnesses are met as code that knows it meets them: by its Optional extensions' members.
         let concrete = sub(conversion.operand.type)
-        if isMoveOnly(conversion.operand) {
-            // Its copies share the box, and a cast or a generic call copies
-            // what is in it, which would run its deinit for each (#989).
-            let existential = conversion.type.toDisplayString()
-            generator.report(
-                .ERR_CopyOfNoncopyable,
-                conversion.operand.syntax.span,
-                "a value of @noncopy type '\(concrete.toDisplayString())' cannot be '\(existential)': copies of one share what it holds, and a cast or a generic call copies it out; "
-                + "take it as '\(existential.replacing("any ", with: "some "))', or hold it in a class that conforms"
-            )
-            return none
-        }
-
         if !(concrete is NamedTypeSymbol || concrete is ArrayTypeSymbol || concrete is OptionalTypeSymbol) && !generator.layoutProtocolsOf(layout).isEmpty {
             return missing(conversion, "the conversion to '\(conversion.type.toDisplayString())'")
         }
@@ -269,10 +270,10 @@ extension FunctionLowering {
 
         // In unspecialised code, one over a type parameter's values is compiled with it (#297).
         if !genericMetadata.isEmpty && generator.unspecialised[function.name]?.symbol != none && mentionsOpaqueHere(closureExpression) {
-            return genericClosure(closureExpression, thick, generator.capturesOf(closureExpression), generator.closureName(function.name))
+            return genericClosure(closureExpression, thick, generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) }), generator.closureName(function.name))
         }
 
-        return closureOf(closureExpression, closureExpression.symbol, closureExpression.body, thick, generator.capturesOf(closureExpression), generator.closureName(function.name))
+        return closureOf(closureExpression, closureExpression.symbol, closureExpression.body, thick, generator.capturesOf(closureExpression, selfLowered: { self.lowerType($0) }), generator.closureName(function.name))
     }
 
     /// Code and a context: a closure's, or a local function's that
@@ -318,8 +319,10 @@ extension FunctionLowering {
         _ = generator.silModule.add(code)
 
         // A closure's body is checked as a function's is: what it does with
-        // a move-only value it captures, or makes, is held to the same rules.
+        // a move-only value it captures, or makes, is held to the same rules,
+        // and so is what its references are rooted in (RootChecker, #1116).
         generator.checkMoves(code, source)
+        generator.sources[code] = source
 
         // The context. An '@autoclosure''s is made by the call, and stays
         // at the call's place: the call that follows is there, as a

@@ -2,20 +2,33 @@ module Sable.IO.Archives
 
 import Sable.IO
 
-/// What an archive is read from, at any offset: a file, or memory.
+/// What an archive is read from, at any offset: a file, read at the offset
+/// (`FileHandle.read(at:into:)`); memory; or any other reader that can
+/// seek, sought to each offset before it is read.
 final class ArchiveSource {
     let file: FileHandle?
+    let stream: (any ArchiveStream)?
     let bytes: U8[>..]
     let size: Int
 
-    init(_ file: FileHandle) throws(IoError) {
-        self.file = file
+    init<Stream: Reader & Seekable>(_ reader: Stream) throws(IoError) {
         bytes = []
-        size = try file.metadata().size
+        if let handle = reader as? FileHandle {
+            file = handle
+            stream = none
+            size = try handle.metadata().size
+            return
+        }
+
+        let seeking = SeekingStream(reader)
+        file = none
+        stream = seeking
+        size = try seeking.end()
     }
 
     init(_ bytes: U8[>..]) {
         file = none
+        stream = none
         self.bytes = bytes
         size = bytes.count
     }
@@ -31,6 +44,13 @@ final class ArchiveSource {
             return try handle.read(at: offset, upTo: most)
         }
 
+        if let seeking = stream {
+            var read = U8[>..](repeating: 0, count: most)
+            let got = try seeking.read(at: offset, into: &read[0...])
+            read.removeLast(most - got)
+            return read
+        }
+
         return bytes[offset..<offset + most].toArray()
     }
 
@@ -44,6 +64,10 @@ final class ArchiveSource {
         let most = into.count < size - offset ? into.count : size - offset
         if let handle = file {
             return try handle.read(at: offset, into: &into[0..<most])
+        }
+
+        if let seeking = stream {
+            return try seeking.read(at: offset, into: &into[0..<most])
         }
 
         into[0..<most] = bytes[offset..<offset + most]
@@ -67,5 +91,31 @@ final class ArchiveSource {
         }
 
         return all
+    }
+}
+
+/// A stream read at any offset: what `ArchiveSource` reads other than a
+/// file or memory.
+protocol ArchiveStream {
+    /// Up to as many bytes as the slice has, read from the offset on.
+    fn read(at offset: Int, into bytes: inout U8[:]) throws(IoError) -> Int
+}
+
+/// A reader that can seek, sought to each offset before it is read.
+final class SeekingStream<Stream: Reader & Seekable>: ArchiveStream {
+    var reader: Stream
+
+    init(_ reader: Stream) {
+        self.reader = reader
+    }
+
+    /// How many bytes it has: where its end is.
+    fn end() throws(IoError) -> Int {
+        return try reader.seek(0, from: .End)
+    }
+
+    fn read(at offset: Int, into bytes: inout U8[:]) throws(IoError) -> Int {
+        try reader.seek(offset, from: .Start)
+        return try reader.read(into: &bytes)
     }
 }

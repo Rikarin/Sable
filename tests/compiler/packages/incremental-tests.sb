@@ -425,9 +425,10 @@ public fn survey(_ shapes: Shape[>..]) -> String {
     let top = largest(areas) ?? -1
     return "areas \(areas.count), largest \(top)"
 }
-//=== what-a-unit-cannot-check-alone-the-whole-program-decides
-// Alone, the app's unit cannot see what 'first' returns a reference into,
-// and must assume either argument; the whole program knows it is 'a'.
+//=== a-unit-takes-what-another-said-its-function-returns
+// The app's unit does not see the body of 'first', but refs' unit, lowered
+// before it, said what it returns a reference into: 'a' alone, as the whole
+// program knows (#1057).
 //--- package.sb
 import Sable.Build
 
@@ -2510,10 +2511,11 @@ public enum Other {
 //@ steps
 //@ env: SABLE_HOME={case}/home
 //@ timeout: 1200
-// The case above built in steps. The statics are path dependencies', set
-// up when code first reaches them (#769): the program's unit orders no
+// The case above built in steps. The statics are path dependencies', each
+// set up through its token by whichever code reaches it first (#769), the
+// program's start reaching them all (#1143): the program's unit orders no
 // global of theirs, reads none of their bodies, and is not compiled again
-// when one changes (it was, #522, while it set them up). Each value is
+// when one changes (it was, #522, while it ordered them). Each value is
 // still the one its dependencies' code gives.
 sable build --timings | grep Built app|whole
 $ target/dev/app
@@ -5472,6 +5474,7 @@ public fn draw<S: DrawingSink>(_ text: String, into sink: inout S) {
 //@ requires: clang
 //@ env: SABLE_HOME={case}/home
 //@ timeout: 900
+// A unit that reports an error is compiled whole, which says it again.
 sable build | grep note:|S3061
 sable clean
 sable build -v | grep note:|S3061
@@ -5505,7 +5508,149 @@ let manifest = Package { name: "refs", version: "0.1.0" }
 module Refs
 
 public fn first(a: String&, b: String&) -> String& {
+    return b
+}
+//=== a-unit-is-checked-against-what-the-units-it-calls-say
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// #1057: the app's unit does not see the bodies of 'first' and 'twice', but
+// mini's unit, lowered before it, said what they do: 'first' gives back a
+// reference into 'a' alone, and 'twice' keeps nothing. The program is built
+// unit by unit, as the whole program would accept it ('whole' matches
+// nothing).
+cd app
+sable build --timings | grep Built app|whole
+$ target/dev/app
+// A body that says less: mini's unit alone.
+copy edits/twice-times-two.sb mini/src/mini.sb
+sable build --timings | grep Built app|whole
+$ target/dev/app
+// 'twice' keeps its closure now, declared where it was: the app's unit,
+// kept, was checked against what mini's said before, and is checked again.
+copy edits/twice-keeps.sb mini/src/mini.sb
+sable build | grep note:|S3061|error:
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("mini", "../mini")],
+}
+//--- app/src/main.sb
+module App
+
+import Mini
+
+fn choose(_ a: String&) -> String& {
+    let local = "local"
+    return first(a, local)
+}
+
+fn count() -> Int {
+    let n = 3
+    let seen = &n
+    return twice { seen + 1 }
+}
+
+fn main() {
+    let s = "kept"
+    print(choose(s))
+    print(count())
+}
+//--- mini/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mini", version: "0.1.0" }
+//--- mini/src/mini.sb
+module Mini
+
+public fn first(_ a: String&, _ b: String&) -> String& {
     return a
+}
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() + f()
+}
+//--- edits/twice-times-two.sb
+module Mini
+
+public fn first(_ a: String&, _ b: String&) -> String& {
+    return a
+}
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    return f() * 2
+}
+//--- edits/twice-keeps.sb
+module Mini
+
+public fn first(_ a: String&, _ b: String&) -> String& {
+    return a
+}
+
+public fn twice(_ f: @escaping () -> Int) -> Int {
+    kept = f; return f() * 2
+}
+
+var kept: (() -> Int)? = none
+//=== a-closure-another-unit-gives-back-is-held-to-what-it-captured
+//@ steps
+//@ requires: clang
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// #1156: mini's unit says that a call of the closure 'sharer' gives back is
+// rooted in what holds the closure. The app's unit, which does not see the
+// body, uses it where it is called and is built unit by unit ('whole'
+// matches nothing); a call that gives back what it captured is refused.
+cd app
+sable build --timings | grep Built app|whole
+$ target/dev/app
+copy edits/leak.sb app/src/main.sb
+sable build | grep note:|S3061|error:
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("mini", "../mini")],
+}
+//--- app/src/main.sb
+module App
+
+import Mini
+
+fn main() {
+    let s = sharer()
+    let r = s()
+    print(r + sharer()())
+}
+//--- mini/package.sb
+import Sable.Build
+
+let manifest = Package { name: "mini", version: "0.1.0" }
+//--- mini/src/mini.sb
+module Mini
+
+public fn sharer() -> () -> Int& {
+    var n = 20
+    n += 1
+    return { &n }
+}
+//--- edits/leak.sb
+module App
+
+import Mini
+
+fn leak() -> Int& {
+    return sharer()()
+}
+
+fn main() {
+    print(leak())
 }
 //=== a-reference-another-package-keeps-in-a-list-follows-the-list
 //@ steps
@@ -5720,3 +5865,49 @@ public struct Box {
 }
 
 public fn kept() -> some Equatable => "a"
+//=== a-change-to-a-function-that-takes-an-autoclosure-compiles-its-callers-again
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 900
+// #1108: a unit lowers a copy of another's function that takes an
+// '@autoclosure', so that the argument is made only where it is asked
+// for: its body is what the unit that calls it sees, and a change to it
+// compiles that unit again.
+sable build --timings | grep units (compiled|reused)
+$ target/dev/app
+copy edits/said.sb words/src/lib.sb
+sable build --timings | grep units (compiled|reused)
+$ target/dev/app
+//--- package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "app",
+    version: "0.1.0",
+    dependencies: [.path("words", "words")],
+}
+//--- src/main.sb
+module App
+
+import Words
+
+@main
+fn main() {
+    say("hello")
+}
+//--- words/package.sb
+import Sable.Build
+
+let manifest = Package { name: "words", version: "0.1.0" }
+//--- words/src/lib.sb
+module Words
+
+public fn say(_ message: @autoclosure () -> String) {
+    print("said: \(message())")
+}
+//--- edits/said.sb
+module Words
+
+public fn say(_ message: @autoclosure () -> String) {
+    print("told: \(message())")
+}

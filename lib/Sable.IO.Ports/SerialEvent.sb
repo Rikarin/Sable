@@ -1,0 +1,129 @@
+module Sable.IO.Ports
+
+/// What happened on a serial port, as its events (`SerialPort.events()`)
+/// tell of it: .NET's `PinChanged` and `ErrorReceived`.
+///
+/// ```sable
+/// let event = SerialEvent.PinChanged(pins: .clearToSend)
+/// if case .PinChanged(let pins) = event {
+///     assert(pins.contains(.clearToSend))
+/// }
+/// assert(event != .ErrorReceived(errors: .frame))
+/// ```
+@derive(Equatable, Hashable, Debug)
+public union SerialEvent {
+    /// Lines the other end sets changed, the ring indicator rang, or a
+    /// break came.
+    PinChanged(pins: SerialPinChange)
+
+    /// What came was damaged, or lost.
+    ErrorReceived(errors: SerialError)
+}
+
+/// A serial port's events as they come, gone through with `for await`,
+/// without end, until the task going through it is cancelled, or the port
+/// can be waited on no more. A thread of their own waits for them while
+/// they are held: WaitCommEvent on Windows; on Linux the counts of each
+/// change, break and error (TIOCGICOUNT), looked at every 10 ms so that
+/// none is missed between looks; where there are no counts (macOS, a
+/// driver without them) the lines (TIOCMGET), looked at as often, when a
+/// change that comes and goes between two looks, a break and an error are
+/// not seen. Not TIOCMIWAIT, which nothing but a change ends, so that a
+/// thread in it could not be stopped when the events are let go. A
+/// pseudo-terminal has no lines: its events end at once on Linux.
+/// Windows' `bytesToRead()` and `bytesToWrite()` clear the port's errors
+/// as they ask (ClearCommError says both): what they clear is kept for
+/// each of the port's events held, not lost to them.
+///
+/// What comes is enough to keep up with the lines, and not a log: changes
+/// close together come as one event, which says each line that changed.
+/// The events hold a handle of their own to the port: a port closed while
+/// they are held stays open to the system until they go.
+///
+/// ```sable
+/// fn watchCarrier(_ port: SerialPort) async throws {
+///     for await event in try port.events() {
+///         if case .PinChanged(let pins) = event, pins.contains(.carrierDetect) {
+///             print("carrier: \(try port.lines().carrierDetect)")
+///         }
+///     }
+/// }
+/// ```
+@immutable
+public final class SerialEvents: AsyncSequence {
+    public alias Element = SerialEvent
+    public alias Iter = SerialEventsIterator
+
+    let handle: Int
+
+    init(handle: Int) {
+        self.handle = handle
+    }
+
+    deinit {
+        serialEventsClose(handle)
+    }
+
+    /// What goes through the events: those not yet taken first.
+    public fn makeAsyncIterator() -> SerialEventsIterator {
+        return SerialEventsIterator(events: self)
+    }
+
+    // The events a word of the runtime's says: the pins' bits (Windows'
+    // EV_), and the errors' (CE_) above them; none for 0.
+    static fn decode(_ word: Int) -> SerialEvent[>..] {
+        let pins = SerialPinChange(bits: word)
+        let errors = SerialError(bits: word >> 16)
+        let both: SerialEvent?[>..] = [pins.isEmpty ? none : .PinChanged(pins: pins), errors.isEmpty ? none : .ErrorReceived(errors: errors)]
+        return both.compactMap { $0 }
+    }
+}
+
+/// Goes through a serial port's events.
+public struct SerialEventsIterator: AsyncIterator {
+    public alias Element = SerialEvent
+
+    let events: SerialEvents
+    var queued: SerialEvent[>..]
+
+    init(events: SerialEvents) {
+        self.events = events
+        queued = []
+    }
+
+    /// The next event, waiting for it; none once the task is cancelled, or
+    /// the port can be waited on no more.
+    public mutating fn next() async -> SerialEvent? {
+        while true {
+            if !queued.isEmpty {
+                return queued.remove(at: 0)
+            }
+
+            // -1 once nothing more will come.
+            let taken = serialEventsTake(events.handle)
+            queued = SerialEvents.decode(taken < 0 ? 0 : taken)
+            if !queued.isEmpty {
+                continue
+            }
+
+            if taken < 0 || Task.isCancelled {
+                return none
+            }
+
+            await Runtime.waitForSocket(serialEventsSource(events.handle), writable: false)
+        }
+    }
+}
+
+// The runtime's (runtime/ipc.c): a port's events, waited for by a thread.
+@builtin("ipc_serial_events_open")
+fn serialEventsOpen(_ port: Int) -> Int
+
+@builtin("ipc_serial_events_source")
+fn serialEventsSource(_ events: Int) -> Int
+
+@builtin("ipc_serial_events_take")
+fn serialEventsTake(_ events: Int) -> Int
+
+@builtin("ipc_serial_events_close")
+fn serialEventsClose(_ events: Int)

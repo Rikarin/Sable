@@ -1,0 +1,120 @@
+module Sable.Core
+
+/// A class instance as an address that ARC does not count: what C is given
+/// as a callback's user data (`void *`) and hands back. Swift's
+/// `Unmanaged`, .NET's `GCHandle.ToIntPtr`.
+///
+/// `passRetained` holds the object for the pointer, which keeps it alive
+/// until `release` (or `takeRetainedValue`) lets that go: for C that calls
+/// back later, after the Sable code that gave it the pointer has let go of
+/// the object. `passUnretained` holds nothing, for C that calls back only
+/// while the object is held elsewhere (within a call). Taking the object
+/// back is unsafe: the pointer must be one an `Unmanaged` of the same class
+/// gave, its object still alive, and each `passRetained` (or `retain`)
+/// matched by one `release` or `takeRetainedValue`, or the object leaks
+/// (`SABLE_CHECK_LEAKS` says so) or is freed while C still has it.
+///
+/// ```sable
+/// final class Totals {
+///     var sum = 0
+/// }
+/// let totals = Totals()
+/// // Given to C as a callback's context, kept by it for later:
+/// let context = Unmanaged.passRetained(totals).toOpaque()
+/// // In the callback C calls with the context:
+/// unsafe {
+///     Unmanaged<Totals>.fromOpaque(context).takeUnretainedValue().sum += 5
+/// }
+/// // When C is done with it, the hold it had let go:
+/// unsafe {
+///     Unmanaged<Totals>.fromOpaque(context).release()
+/// }
+/// assert(totals.sum == 5)
+/// ```
+public struct Unmanaged<Instance: AnyObject> {
+    // The object's reference, as its bits.
+    let address: Int
+
+    init(address: Int) {
+        self.address = address
+    }
+
+    /// The object, held for the pointer: it lives at least until the hold
+    /// is let go by `release` or `takeRetainedValue`.
+    public static fn passRetained(_ value: Instance) -> Unmanaged<Instance> {
+        unsafe {
+            let cell = RawPtr<Instance>.allocate(count: 1)
+            // A copy of the reference put in the cell, and the cell freed
+            // without it being destroyed: the copy's hold is the pointer's.
+            RawMemory.initialize(cell.address, value)
+            let address: Int = RawMemory.load(cell.address)
+            cell.deallocate()
+            return Unmanaged(address: address)
+        }
+    }
+
+    /// The object, not held: the pointer is good only while something else
+    /// keeps it alive.
+    public static fn passUnretained(_ value: Instance) -> Unmanaged<Instance> {
+        return Unmanaged(address: RawMemory.objectAddress(value))
+    }
+
+    /// The one a pointer from `toOpaque` stands for. Nothing is read or
+    /// held: what is done with it is.
+    public static fn fromOpaque(_ pointer: RawPtr<Opaque>) -> Unmanaged<Instance> {
+        return Unmanaged(address: pointer.address)
+    }
+
+    /// The object's address, as C's `void *`.
+    public fn toOpaque() -> RawPtr<Opaque> {
+        return RawPtr(address: address)
+    }
+
+    /// The object, held by the caller as any reference is; the pointer's
+    /// own hold, if it has one, is kept.
+    public unsafe fn takeUnretainedValue() -> Instance {
+        precondition(address != 0, "an Unmanaged of no object was taken")
+        unsafe {
+            let cell = RawPtr<Int>.allocate(count: 1)
+            cell.initialize(to: address)
+            let value: Instance = RawMemory.load(cell.address)
+            cell.deallocate()
+            return value
+        }
+    }
+
+    /// The object, the pointer's hold moved to the caller: the pointer is
+    /// not to be used again, unless another hold was taken for it.
+    public unsafe fn takeRetainedValue() -> Instance {
+        precondition(address != 0, "an Unmanaged of no object was taken")
+        unsafe {
+            let cell = RawPtr<Int>.allocate(count: 1)
+            cell.initialize(to: address)
+            let value: Instance = RawMemory.take(cell.address)
+            cell.deallocate()
+            return value
+        }
+    }
+
+    /// One more hold for the pointer, which one more `release` lets go.
+    @discardable
+    public unsafe fn retain() -> Unmanaged<Instance> {
+        unsafe {
+            return .passRetained(takeUnretainedValue())
+        }
+    }
+
+    /// A hold the pointer had let go: the object freed if it was the last.
+    public unsafe fn release() {
+        unsafe {
+            _ = takeRetainedValue()
+        }
+    }
+}
+
+extension Unmanaged: Equatable {
+    /// Whether they are of the one object.
+    public operator == (lhs: Unmanaged<Instance>, rhs: Unmanaged<Instance>) -> Bool {
+        return lhs.address == rhs.address
+    }
+}

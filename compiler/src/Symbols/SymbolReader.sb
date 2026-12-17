@@ -283,7 +283,53 @@ public final class SymbolReader {
             }
         }
 
+        for symbol in table {
+            if let type = symbol as? NamedTypeSymbol {
+                SymbolReader.takeOuterParameters(type)
+            }
+        }
+
         return modules
+    }
+
+    /// A type nested in a generic one is generic in its parameters too,
+    /// first, as declaring it made it (Compilation.enclosingTypeParameters).
+    static fn takeOuterParameters(_ type: NamedTypeSymbol) {
+        guard type.outerParameterCount == 0, let container = type.containingSymbol else {
+            return
+        }
+
+        if let outerType = container as? NamedTypeSymbol {
+            SymbolReader.takeOuterParameters(outerType)
+        } else if let ext = container as? ExtensionSymbol {
+            SymbolReader.takeOuterParameters(ext.extendedType)
+        }
+
+        var outer = Compilation.enclosingTypeParameters(container)
+        if !outer.isEmpty {
+            outer.append(contentsOf: type.typeParameters)
+            type.typeParameters = outer
+        }
+    }
+
+    /// Whether a type is one these symbols declare, not another library's:
+    /// the modules written come first in the table.
+    fn isRead(_ type: NamedTypeSymbol) -> Bool {
+        guard let home = type.containingModule else {
+            return false
+        }
+
+        for symbol in table {
+            guard let unit = symbol as? ModuleSymbol else {
+                return false
+            }
+
+            if unit === home {
+                return true
+            }
+        }
+
+        return false
     }
 
     fn ownedOf(_ owner: Symbol) -> Symbol[>..] {
@@ -457,6 +503,7 @@ public final class SymbolReader {
             field.isAbstract = SymbolReader.has(flags, 9)
             field.hasInitializer = SymbolReader.has(flags, 10)
             field.isOpen = SymbolReader.has(flags, 12)
+            field.isSendable = SymbolReader.has(flags, 13)
             field.setterAccessibility = setter == 255 ? none : U8(setter) as Accessibility
             field.referenceKind = try caseByte(ReferenceKind.UnownedUnsafe as U8, "kind of reference") as ReferenceKind
             field.exportName = try optionalString()
@@ -647,6 +694,26 @@ public final class SymbolReader {
             let (same, conformance) = try readRequirements()
             ext.sameTypeRequirements = same
             ext.conformanceRequirements = conformance
+            ext.liftedParameters = try readTypes().compactMap { $0 as? TypeParameterSymbol }
+
+            // What it conforms another library's type to is that type's
+            // base type here, as binding the extension makes it
+            // (Compilation.attachExtensions): the type's own symbols, read
+            // apart, hold only its library's (#1120). A type of these
+            // symbols has them among those its body lists.
+            let extended = ext.extendedType.originalDefinition
+            if !ext.conformances.isEmpty && !isRead(extended) {
+                var given = extended.writtenBaseTypes
+                let before = given.count
+                for conformed in ext.conformances where !given.contains(where: { $0 === conformed || $0.equals(conformed) }) {
+                    given.append(conformed)
+                }
+
+                if given.count != before {
+                    extended.writtenBaseTypes = given
+                }
+            }
+
             var aliases: AliasSymbol[>..] = []
             for owned in ownedOf(ext) {
                 if let aliasDeclared = owned as? AliasSymbol {

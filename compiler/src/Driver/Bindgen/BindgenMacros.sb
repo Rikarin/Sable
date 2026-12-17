@@ -247,14 +247,53 @@ extension Bindgen {
     /// An enum constant's value as a CInt keeps it: an unsigned int's past CInt's is its bits.
     static fn asCInt(_ value: Int) -> Int => value > 2147483647 && value <= 4294967295 ? ((value unchecked as I32) as Int) : value
 
-    /// An enum constant's value as a literal of the enum's integer: one past
-    /// Int's, kept as its bits, is of an unsigned integer of 64 bits.
-    static fn enumValue(_ value: Int, _ integer: String) -> String {
+    /// An enum constant's value as a literal of the enum's integer (whose
+    /// scalar, through its typedefs, is 'scalar'): one past Int's, kept as
+    /// its bits, is of an unsigned integer of 64 bits.
+    static fn enumValue(_ value: Int, _ integer: String, _ scalar: String) -> String {
         if integer == "CInt" {
             return "\(Bindgen.asCInt(value))"
         }
 
-        return value < 0 && (integer.hasPrefix("CUnsigned") || integer.hasPrefix("U") || integer == "CSize") ? "\(value unchecked as U64)" : "\(value)"
+        let unsigned = scalar.hasPrefix("CUnsigned") || scalar.hasPrefix("U") || scalar == "CSize"
+        return Bindgen.integerValue(value unchecked as U64, unsigned: unsigned, integer, scalar)
+    }
+
+    /// An integer constant of a type (whose scalar is 'scalar'), of the bits
+    /// clang works out where bindgen runs, written so that it holds on every
+    /// target: a value at a limit of a type whose width each platform gives
+    /// ('CUnsignedLong', of 32 bits on Windows and 64 elsewhere) is the
+    /// type's limit there. 'ULONG_MAX', 'NSUIntegerMax' and 'NSIntegerMax'
+    /// as an 'NSUInteger' are 'max', 'max' and 'max >> 1'.
+    static fn integerValue(_ bits: U64, unsigned: Bool, _ integer: String, _ scalar: String) -> String {
+        let value = bits unchecked as Int
+        let written = unsigned ? "\(bits)" : "\(value)"
+        var width = 64
+        if scalar == "CLong" || scalar == "CUnsignedLong" {
+            width = NativeTarget.host.platform == .Windows ? 32 : 64
+        } else if scalar != "CSize" && scalar != "CSignedSize" && scalar != "Int" && scalar != "UInt" {
+            return written
+        }
+
+        let max = U64.max >> (64 - width as U64)
+        let half = max >> 1
+        if unsigned && bits == max {
+            return "\(integer).max"
+        }
+
+        if unsigned && bits == half {
+            return "\(integer).max >> 1"
+        }
+
+        if !unsigned && value == (half unchecked as Int) {
+            return "\(integer).max"
+        }
+
+        if !unsigned && value == 0 &- (half unchecked as Int) &- 1 {
+            return "\(integer).min"
+        }
+
+        return written
     }
 
     static fn isHex(_ b: U8) -> Bool => (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
@@ -751,7 +790,7 @@ extension Bindgen {
         }
 
         if Bindgen.isInteger(scalar) {
-            return ((type, number), none)
+            return ((type, Bindgen.integerValue(bits, unsigned: !signed, type, scalar)), none)
         }
 
         if context.kinds[type] == .Enum {
@@ -839,8 +878,9 @@ extension Bindgen {
         // Of a cast to a type the header names ('EGL_CAST(EGLint, -1)'): of that type.
         let number = signed ? "\(bits unchecked as Int)" : "\(bits)"
         if named != spelled, let typed = Bindgen.mapSpelling(named, context, unbindable, 0).sable {
-            if Bindgen.isInteger(Bindgen.scalar(typed, context)) {
-                return ((typed, number), none)
+            let scalar = Bindgen.scalar(typed, context)
+            if Bindgen.isInteger(scalar) {
+                return ((typed, Bindgen.integerValue(bits, unsigned: !signed, typed, scalar)), none)
             }
 
             if context.kinds[typed] == .Enum {
@@ -856,7 +896,7 @@ extension Bindgen {
 
         let unsigned = ["unsigned char": "CUnsignedChar", "unsigned short": "CUnsignedShort", "unsigned int": "CUnsignedInt", "unsigned long": "CUnsignedLong", "unsigned long long": "CUnsignedLongLong"]
         if let type = unsigned[spelled] {
-            return ((type, "\(bits)"), none)
+            return ((type, Bindgen.integerValue(bits, unsigned: true, type, type)), none)
         }
 
         if bits <= (Int.max as U64) {

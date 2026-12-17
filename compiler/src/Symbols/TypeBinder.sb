@@ -497,13 +497,14 @@ public final class TypeBinder {
         }
     }
 
-    /// The constraints of an operator that has type parameters of its own, or
-    /// a 'where' clause: bound before its signature, as a function's are.
-    fn bindOperatorConstraints(_ function: FunctionSymbol, _ declaration: OperatorDeclarationSyntax) {
+    /// The constraints of an operator or a subscript that has type parameters
+    /// of its own, or a 'where' clause: bound before its signature, as a
+    /// function's are.
+    fn bindOwnConstraints(_ function: FunctionSymbol, _ whereClause: WhereClauseSyntax?) {
         let scope = compilation.currentScope
         self.`defer`(about: function, {
             self.bindTypeParameterConstraints(function.typeParameters, function, scope)
-            self.bindWhereClause(declaration.whereClause, function, scope)
+            self.bindWhereClause(whereClause, function, scope)
             _ = function.returnType
             for parameter in function.parameters {
                 _ = parameter.type
@@ -1099,11 +1100,50 @@ public final class TypeBinder {
                 )
             }
 
+            // Itself in a tuple or an inline array of a case is held by value
+            // too, and a structural union has no case to box (docs/03 §3.3):
+            // 'Int | (J, J)' has no size either (#1115). A struct between is
+            // the struct's cycle, which LayoutChecker reports.
+            if let inline = structural.cases.first(where: { TypeBinder.holdsByValue($0, recursive) }) {
+                return self.error(
+                    .ERR_InfiniteSize,
+                    target.node.span,
+                    "'\(aliasSymbol.name)' holds itself by value in its case '\(inline.toDisplayString())', so it would have no finite size; "
+                    + "a union can mention itself only where something holds it elsewhere, as in an array or a dictionary of it"
+                )
+            }
+
             recursive.structural = structural
             return recursive
         }
 
         self.`defer`(about: aliasSymbol, { _ = aliasSymbol.type })
+    }
+
+    /// Whether a value of 'type' holds a 'recursive' inline: it, or a tuple,
+    /// optional, inline array or structural union of what does.
+    static fn holdsByValue(_ type: TypeSymbol, _ recursive: RecursiveUnionTypeSymbol) -> Bool {
+        if type === recursive {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return TypeBinder.holdsByValue(optional.underlyingType, recursive)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { TypeBinder.holdsByValue($0, recursive) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.holdsInline && TypeBinder.holdsByValue(array.elementType, recursive)
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol {
+            return structural.cases.contains(where: { TypeBinder.holdsByValue($0, recursive) })
+        }
+
+        return false
     }
 
     public fn bindTypeDeclaration(_ type: NamedTypeSymbol, _ declaration: SyntaxNode) {
@@ -1484,6 +1524,19 @@ public final class TypeBinder {
         return TypeBinder.containsSuppression(composition.left) || TypeBinder.containsSuppression(composition.right)
     }
 
+    /// Whether a constraint says '~Copyable' among its parts.
+    static fn liftsCopyable(_ type: TypeSyntax) -> Bool {
+        if let suppressed = SuppressedTypeSyntax.cast(type.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
+            return simple.identifier.text == "Copyable" && simple.typeArgumentList == none
+        }
+
+        guard let composition = CompositionTypeSyntax.cast(type.node) else {
+            return false
+        }
+
+        return TypeBinder.liftsCopyable(composition.left) || TypeBinder.liftsCopyable(composition.right)
+    }
+
     /// Applies a 'where' clause to the parameters it names.
     ///
     /// 'fn f<T>(x: T) where T: Named' and 'fn f<T: Named>(x: T)' say the same
@@ -1543,7 +1596,24 @@ public final class TypeBinder {
             // 'where T: ~Copyable' says what 'T: ~Copyable' does.
             if let lifted = left as? TypeParameterSymbol, constraint.operatorToken.kind != SableKind.EqualsEqualsToken.raw
                 && (SuppressedTypeSyntax.cast(constraint.right.node) != none || CompositionTypeSyntax.cast(constraint.right.node) != none) {
+                // An extension's is the type's parameter, which only the
+                // type can let be move-only: the extension says it is for
+                // such instances too (ExtensionSymbol.liftedParameters).
+                let before = lifted.allowsNoncopyable
                 let parts = TypeBinder.constraints(constraint.right, lifted)
+                if let ext = context as? ExtensionSymbol, TypeBinder.liftsCopyable(constraint.right) {
+                    lifted.allowsNoncopyable = before
+                    if before {
+                        ext.liftedParameters.append(lifted)
+                    } else {
+                        diagnosticBag.error(
+                            .ERR_MisplacedSuppression,
+                            constraint.right.node.span,
+                            "'\(lifted.name)' of '\(ext.extendedType.name)' is Copyable, and an extension cannot lift what its type asks: declare it '\(lifted.name): ~Copyable' where the type is"
+                        )
+                    }
+                }
+
                 if parts.count != 1 || parts[0].node != constraint.right.node {
                     var all = lifted.constraints
                     for part in parts {
@@ -2334,11 +2404,23 @@ public final class TypeBinder {
             return resolved(right.node, member, (member as? AliasSymbol)?.aliasedType ?? (member as? TypeSymbol) ?? ErrorTypeSymbol.instance)
         }
 
-        if bare && TypeBinder.isBare(member, right) {
+        // 'Box<Int>.Held' is Held given Box's arguments; 'Box.Held', bare,
+        // the generic definition.
+        let outer = named.isConstructed ? named.typeArguments : none
+        if bare && TypeBinder.isBare(member, right) && !(outer != none && TypeBinder.takesOnlyOuter(member)) {
             return resolved(right.node, member, (member as? NamedTypeSymbol)!)
         }
 
-        return resolved(right.node, member, applyTypeArguments(member, right.typeArgumentList, context, scope, syntax.node.span))
+        return resolved(right.node, member, applyTypeArguments(member, right.typeArgumentList, context, scope, syntax.node.span, outer: outer))
+    }
+
+    /// A type generic only in the parameters of the types it is nested in.
+    static fn takesOnlyOuter(_ member: Symbol) -> Bool {
+        guard let type = member as? NamedTypeSymbol else {
+            return false
+        }
+
+        return type.outerParameterCount > 0 && type.outerParameterCount == type.originalDefinition.typeParameters.count
     }
 
     /// A generic type, named without its arguments.
@@ -2362,8 +2444,9 @@ public final class TypeBinder {
 
     /// A generic name already found, 'Deque<Int>' in
     /// 'Sable.Collections.Deque<Int>()', read as the type it names.
-    public fn bindGenericName(_ found: Symbol, _ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?) -> TypeSymbol {
-        return resolved(syntax.node, found, applyTypeArguments(found, syntax.typeArgumentList, context, scope, syntax.node.span))
+    /// 'outer' is what the types it is nested in were given, if any.
+    public fn bindGenericName(_ found: Symbol, _ syntax: GenericNameSyntax, _ context: Symbol, _ scope: FileScope?, outer: TypeSymbol[>..]? = none) -> TypeSymbol {
+        return resolved(syntax.node, found, applyTypeArguments(found, syntax.typeArgumentList, context, scope, syntax.node.span, outer: outer))
     }
 
     /// What a generic alias names for type arguments, one for each
@@ -2401,7 +2484,10 @@ public final class TypeBinder {
         return substitution.apply(aliased)
     }
 
-    fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan) -> TypeSymbol {
+    /// 'outer' is what the generic types a nested type is in were given,
+    /// 'Box<Int>' of 'Box<Int>.Held'; none where it is named from inside
+    /// them, which gives it their own parameters.
+    fn applyTypeArguments(_ symbol: Symbol, _ argumentList: TypeArgumentListSyntax?, _ context: Symbol, _ scope: FileScope?, _ span: TextSpan, outer: TypeSymbol[>..]? = none) -> TypeSymbol {
         // Only the name a 'some' is written with may give a protocol's
         // associated types; the names inside its arguments may not.
         let primaryWanted = TypeBinder.primaryWanted.value
@@ -2485,7 +2571,24 @@ public final class TypeBinder {
         }
 
         if let named = symbol as? NamedTypeSymbol {
-            let expected = named.typeParameters.count
+            // A type nested in a generic one is given that one's arguments
+            // first, which are not written after its own name (#1135).
+            let outerCount = named.outerParameterCount
+            let expected = named.typeParameters.count - outerCount
+            let written = arguments.count
+            if outerCount > 0 && written == expected {
+                var given: TypeSymbol[>..] = []
+                if let enclosing = outer, enclosing.count == outerCount {
+                    given = enclosing
+                } else {
+                    for k in 0..<outerCount {
+                        given.append(named.typeParameters[k])
+                    }
+                }
+
+                given.append(contentsOf: arguments)
+                arguments = given
+            }
 
             if arguments.isEmpty {
                 if expected == 0 {
@@ -2499,12 +2602,12 @@ public final class TypeBinder {
                 )
             }
 
-            if arguments.count != expected {
+            if arguments.count != expected + outerCount {
                 return error(
                     .ERR_WrongTypeArgumentCount,
                     span,
                     "'\(named.name)' takes \(expected) type argument(s), "
-                    + "but \(arguments.count) were given"
+                    + "but \(written) were given"
                 )
             }
 

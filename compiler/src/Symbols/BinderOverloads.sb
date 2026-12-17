@@ -52,8 +52,9 @@ extension Binder {
     /// Of two methods that fit a call equally well, the one declared closer
     /// to the type: on the type (or the array) itself rather than in a
     /// protocol's extension, or in a protocol refining the other's. None
-    /// when neither is.
-    static fn moreSpecific(_ first: FunctionSymbol, _ second: FunctionSymbol) -> FunctionSymbol? {
+    /// when neither is. 'outer' says what the extensions' parameters are
+    /// for the call, where it is a member's.
+    static fn moreSpecific(_ first: FunctionSymbol, _ second: FunctionSymbol, _ outer: TypeSubstitution? = none) -> FunctionSymbol? {
         guard let a = Binder.declaringTypeOf(first), let b = Binder.declaringTypeOf(second) else {
             return none
         }
@@ -66,7 +67,15 @@ extension Binder {
             let aPins = (first.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
             let bPins = (second.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
             if aPins == bPins {
-                return none
+                let aLifts = (first.containingSymbol as? ExtensionSymbol)?.liftedParameters ?? []
+                let bLifts = (second.containingSymbol as? ExtensionSymbol)?.liftedParameters ?? []
+                if aLifts.isEmpty == bLifts.isEmpty {
+                    return none
+                }
+
+                let lifting = aLifts.isEmpty ? second : first
+                let copying = aLifts.isEmpty ? first : second
+                return Binder.anyNoncopyable(aLifts.isEmpty ? bLifts : aLifts, outer) ? lifting : copying
             }
 
             return aPins ? first : second
@@ -93,7 +102,17 @@ extension Binder {
                 let aImplies = Binder.implies(elementA, elementB)
                 let bImplies = Binder.implies(elementB, elementA)
                 if aImplies == bImplies {
-                    return none
+                    // And of two that ask the same, the one for a copyable
+                    // element over the '~Copyable' one, which asks less of
+                    // it, where the element is copyable; where it is not,
+                    // the one written for it (docs/03 §3.4).
+                    if !aImplies || elementA.allowsNoncopyable == elementB.allowsNoncopyable {
+                        return none
+                    }
+
+                    let lifting = elementA.allowsNoncopyable ? first : second
+                    let copying = elementA.allowsNoncopyable ? second : first
+                    return Binder.anyNoncopyable([elementA.allowsNoncopyable ? elementA : elementB], outer) ? lifting : copying
                 }
 
                 return aImplies ? first : second
@@ -119,6 +138,18 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Whether a call gives any of these '~Copyable' parameters a move-only
+    /// type: false where nothing says what they are.
+    static fn anyNoncopyable(_ lifted: TypeParameterSymbol[>..], _ outer: TypeSubstitution?) -> Bool {
+        guard let given = outer else {
+            return false
+        }
+
+        return lifted.contains(where: { parameter in
+            given.lookup(parameter).map { Copyability.isNoncopyable($0) } ?? false
+        })
     }
 
     static fn refines(_ proto: NamedTypeSymbol, _ other: NamedTypeSymbol) -> Bool {
@@ -823,6 +854,12 @@ extension Binder {
                 wanted = Binder.referredTo(wanted, arguments[i])
             }
 
+            // An array literal for a 'T[N]' is of as many elements as it has.
+            if let arrayType = wanted as? ArrayTypeSymbol, arrayType.arrayKind == .Fixed, let count = arrayType.capacityParameter,
+                inferrable.contains(where: { $0 === count }), map[count] == none, let elements = Binder.literalCount(arguments[i]) {
+                map[count] = ValueTypeArgumentSymbol(I64(elements))
+            }
+
             if isNumericLiteral(arguments[i]) {
                 literalWanted.append(wanted)
                 literalArguments.append(arguments[i])
@@ -838,6 +875,17 @@ extension Binder {
                 for element in written {
                     literalWanted.append(arrayType.elementType)
                     literalArguments.append(element)
+                }
+
+                continue
+            }
+
+            // An array literal some of whose elements wait for the type it
+            // is of, '[Length.of(1), .of(2)]': the others say what that is,
+            // as they would alone (#1128).
+            if let arrayType = wanted as? ArrayTypeSymbol, let ownTypes = typedElements(arguments[i]) {
+                for own in ownTypes {
+                    _ = Binder.unifyWrapping(arrayType.elementType, said(own, inferrable), inferrable, &map)
                 }
 
                 continue
@@ -948,6 +996,31 @@ extension Binder {
         return TypeSubstitution(map)
     }
 
+    /// The types of the elements that have one of their own, of an array
+    /// literal waiting for its type because others do not: none for any
+    /// other argument.
+    fn typedElements(_ argument: BoundExpression) -> TypeSymbol[>..]? {
+        guard argument is BoundUnboundClosure || TypeSubstitution.containsError(argument.type), let written = ExpressionSyntax.cast(argument.syntax),
+            let array = ArrayExpressionSyntax.cast(Binder.unparenthesised(written).node), !array.elements.isEmpty else {
+            return none
+        }
+
+        var types: TypeSymbol[>..] = []
+        for k in 0..<array.elements.count {
+            let element = array.elements[k]
+            if isTypedByContext(element) {
+                continue
+            }
+
+            let type = (bound[element.node] as? BoundExpression)?.type ?? speculate(element, none).type
+            if !TypeSubstitution.containsError(type) {
+                types.append(type)
+            }
+        }
+
+        return types
+    }
+
     /// Whether each numeric literal of a call, alone or in an array literal,
     /// converts to its parameter's type under 'substitution': '1.0' to an
     /// R a closure's result made F32, '2.5' to no R a '{ 1 }' made Int.
@@ -1032,6 +1105,16 @@ extension Binder {
         }
 
         return expression.type.equals(core.int) || expression.type.equals(core.f64)
+    }
+
+    /// How many elements an argument written as an array literal has; none
+    /// for any other, or an empty one.
+    static fn literalCount(_ argument: BoundExpression) -> Int? {
+        guard let written = ExpressionSyntax.cast(argument.syntax), let array = ArrayExpressionSyntax.cast(Binder.unparenthesised(written).node), !array.elements.isEmpty else {
+            return none
+        }
+
+        return array.elements.count
     }
 
     /// An argument's type as inference should see it.
@@ -1236,7 +1319,7 @@ extension Binder {
     /// What the type the context wants back says of the parameters the
     /// arguments left open — kept only where it meets their constraints,
     /// since a context that converts, as an optional does, may ask for a
-    /// type the parameter could never be.
+    /// type the parameter could never be; then what the optional wraps.
     fn inferFromContext(
         _ returnType: TypeSymbol,
         _ expectedType: TypeSymbol,
@@ -1244,16 +1327,27 @@ extension Binder {
         _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>
     ) {
         var fromContext = map
-        if !TypeSubstitution.unify(returnType, expectedType, inferrable, &fromContext) {
-            return
+        if TypeSubstitution.unify(returnType, expectedType, inferrable, &fromContext) {
+            for (parameter, type) in fromContext {
+                if map[parameter] != none || type.isError || !satisfiesAll(type, parameter.constraints) {
+                    continue
+                }
+
+                map[parameter] = type
+            }
         }
 
-        for (parameter, type) in fromContext {
-            if map[parameter] != none || type.isError || !satisfiesAll(type, parameter.constraints) {
-                continue
+        // A result the optional wanted wraps: 'T' where a 'T?' is wanted, of 'fn make<T: P>() -> T'
+        // returned from a function of 'S?', is S where the optional cannot be a T.
+        if let optional = expectedType as? OptionalTypeSymbol, !(returnType is OptionalTypeSymbol), Binder.anyUnsettled(inferrable, map) {
+            var wrapped = map
+            if TypeSubstitution.unify(returnType, optional.underlyingType, inferrable, &wrapped) {
+                for (parameter, type) in wrapped {
+                    if map[parameter] == none && !type.isError && satisfiesAll(type, parameter.constraints) {
+                        map[parameter] = type
+                    }
+                }
             }
-
-            map[parameter] = type
         }
     }
 
@@ -1480,6 +1574,9 @@ extension Binder {
                 return none
             }
 
+            // As far from the array as its farthest element: of 'T[:]' and
+            // 'T?[:]', '[Length.of(1), .of(2)]' is the first's, as
+            // '[Length.of(1), Length.of(2)]' is (#1128).
             var kind: ConversionKind = .Identity
             for k in 0..<array.elements.count {
                 guard let each = classifyPart(array.elements[k], arrayType.elementType) else {
@@ -1487,7 +1584,7 @@ extension Binder {
                 }
 
                 if each != .Identity {
-                    kind = .LiteralTyping
+                    kind = Binder.costlier(kind == .Identity ? .LiteralTyping : kind, each)
                 }
             }
 
@@ -1516,6 +1613,11 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Of two conversions, the one that costs more.
+    static fn costlier(_ first: ConversionKind, _ second: ConversionKind) -> ConversionKind {
+        return Conversions.cost(second) > Conversions.cost(first) ? second : first
     }
 
     /// Said where no overload fits and there is another by an extension this
@@ -1646,7 +1748,7 @@ extension Binder {
             // The type's own method beats what a protocol's extension gives
             // every conformer, and a more refined protocol's beats the one
             // it refines: an array's 'contains(element:)' is the one for it.
-            if let specific = Binder.moreSpecific(current, candidate) {
+            if let specific = Binder.moreSpecific(current, candidate, outer) {
                 if specific === candidate {
                     bestCost = cost
                     bestViews = views

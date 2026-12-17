@@ -599,12 +599,16 @@ extension Bindgen {
     /// static. Each sends the message through 'objc_msgSend' of the
     /// method's C type, as C must call it ('objc_msgSend_stret' on x86-64
     /// for a struct returned in memory), as ObjCRuntime finds it in libobjc
-    /// opened as the program runs; its selector registered once, as the
-    /// program starts.
+    /// opened as the program runs. The runtime is loaded once, and the
+    /// selector registered and that C function made once, as the program
+    /// starts, so a message costs what a call through the function kept
+    /// by hand does (#1132).
     static fn objc(_ body: TextBuilder, _ categories: [String: ClangNode[>..]], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
         var senders: [String: String] = [:]
         var selectors: [String: String] = [:]
         let declarations = TextBuilder()
+        let senderConstants = TextBuilder()
+        var anyStret = false
         var sorted = context.objcBoundOrder
         sorted.sort()
         var objects = Set<String>()
@@ -665,6 +669,8 @@ extension Bindgen {
                 }
             }
 
+            // A message of a generic class is of what its type parameters stand for.
+            let typeParameters = Bindgen.typeParameters(node, isClass, context, categories)
             for method in Bindgen.messages(node, isClass, context, categories) {
                 let selector = Bindgen.nameOf(method)
                 let instance = ClangJson.bool(method, "instance") == true
@@ -700,16 +706,17 @@ extension Bindgen {
                         break
                     }
 
-                    let mapped = Bindgen.map(ClangJson.get(parameter, "type"), context, unbindable)
+                    let spelled = Bindgen.substituted(Bindgen.spelling(ClangJson.get(parameter, "type")), typeParameters)
+                    let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0)
                     if let type = mapped.sable {
                         types.append(type)
-                        optional.append(objects.contains(type) && (nullable || Bindgen.isNullable(Bindgen.qualType(parameter))))
+                        optional.append(objects.contains(type) && (nullable || Bindgen.isNullable(spelled)))
                     } else {
                         why = "its parameter '\(ClangJson.string(parameter, "name") ?? "")' is \(mapped.reason ?? "")"
                     }
                 }
 
-                let returnedSpelling = ClangJson.get(method, "returnType").map { Bindgen.spelling($0) } ?? "void"
+                let returnedSpelling = Bindgen.substituted(ClangJson.get(method, "returnType").map { Bindgen.spelling($0) } ?? "void", typeParameters)
                 let returned = Bindgen.strip(returnedSpelling)
                 var result: String? = none
                 if why == none && returned == "instancetype" {
@@ -750,6 +757,7 @@ extension Bindgen {
                 let signature = "(\(signatureTypes.joined(separator: ", "))) -> \(result ?? "()")\(stret ? " stret" : "")"
                 var sender = senders[signature] ?? ""
                 if senders[signature] == none {
+                    let kept = "objcSender\(senders.count)"
                     sender = "objcSend\(senders.count)"
                     senders[signature] = sender
                     var declaredParameters: String[>..] = ["_ receiver: RawPtr<Opaque>", "_ selector: RawPtr<Opaque>"]
@@ -762,8 +770,15 @@ extension Bindgen {
                         sent.append("p\(i)")
                     }
 
+                    // Its C function, made once, as the program starts, and immortal, so that a message
+                    // counts no reference to it; where there is no runtime, none, and a message sent
+                    // traps, saying why.
+                    let function = "(\(signatureTypes.joined(separator: ", "))) -> \(result ?? "Void")"
+                    let made = stret ? "StructureMessageSender" : "MessageSender"
+                    anyStret = anyStret || stret
+                    senderConstants.append("@immortal\nstatic let \(kept): (\(function))? = objc\(made)()\n")
                     declarations.append("\nunsafe fn \(sender)(\(declaredParameters.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
-                    declarations.append("    unsafe {\n        let send: (\(signatureTypes.joined(separator: ", "))) -> \(result ?? "Void") = objcRuntime().\(stret ? "structureMessageSender" : "messageSender")()\n")
+                    declarations.append("    unsafe {\n        let send = \(kept) ?? objcRuntime().\(stret ? "structureMessageSender" : "messageSender")()\n")
                     declarations.append("        \(result == none ? "" : "return ")send(\(sent.joined(separator: ", ")))\n    }\n}\n")
                 }
 
@@ -808,24 +823,56 @@ extension Bindgen {
 
             // Objective-C's runtime, which the messages are sent through: Sable.Interop's ObjCRuntime,
             // libobjc opened as the program runs, so nothing is linked with it and a program that sends
-            // nothing builds and runs where there is none. A selector is null there.
-            fn objcRuntime() -> ObjCRuntime {
+            // nothing builds and runs where there is none. It is loaded once, as the program starts, and
+            // so are the selectors and each message's C function: none where there is no runtime, and a
+            // selector null.
+            @immortal
+            static let objcLoaded: ObjCRuntime? = objcLoad()
+
+            fn objcLoad() -> ObjCRuntime? {
                 unsafe {
-                    return try! ObjCRuntime.load()
+                    return try? ObjCRuntime.load()
+                }
+            }
+
+            // The runtime, where a message is sent: where there is none, a trap that says why.
+            fn objcRuntime() -> ObjCRuntime {
+                if let loaded = objcLoaded {
+                    return loaded
+                }
+
+                unsafe {
+                    return try! .load()
                 }
             }
 
             fn objcSelector(_ name: String) -> RawPtr<Opaque> {
-                unsafe {
-                    return (try? ObjCRuntime.load())?.selector(name).raw ?? RawPtr<Opaque>.null
-                }
+                return objcLoaded?.selector(name).raw ?? .null
             }
 
             fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
-                return objcRuntime().classNamed(name)?.raw ?? RawPtr<Opaque>.null
+                return objcRuntime().classNamed(name)?.raw ?? .null
+            }
+
+            fn objcMessageSender<F: CSignature>() -> F? {
+                unsafe {
+                    return objcLoaded?.messageSender()
+                }
             }
 
             """)
+        if anyStret {
+            body.append("""
+
+                fn objcStructureMessageSender<F: CSignature>() -> F? {
+                    unsafe {
+                        return objcLoaded?.structureMessageSender()
+                    }
+                }
+
+                """)
+        }
+
         var selectorKeys: String[>..] = []
         for (selector, _) in selectors {
             selectorKeys.append(selector)
@@ -836,6 +883,7 @@ extension Bindgen {
             body.append("let \(selectors[selector]!): RawPtr<Opaque> = objcSelector(\"\(selector)\")\n")
         }
 
+        body.append(senderConstants.build())
         body.append(declarations.build())
     }
 
@@ -912,6 +960,72 @@ extension Bindgen {
         let selector = Bindgen.nameOf(method)
         let first = Bindgen.identifier(selector.split(separator: ':')[0])
         return chosen.contains((ClangJson.bool(method, "instance") == true ? "-" : "+") + selector) || chosen.contains("." + selector) || chosen.contains("." + first)
+    }
+
+    /// The type parameters of a class, of its superclasses and of their
+    /// categories ('@interface Box<T>', NSArray's 'ObjectType'): what each
+    /// name stands for, its bound ('Thing *') or, of none, 'id'.
+    static fn typeParameters(_ node: ClangNode, _ isClass: Bool, _ context: BindgenContext, _ categories: [String: ClangNode[>..]]) -> [String: String] {
+        var parameters: [String: String] = [:]
+        if !isClass {
+            return parameters
+        }
+
+        var visited = Set<String>()
+        var current: ClangNode? = node
+        while let at = current {
+            var containers: ClangNode[>..] = [at]
+            containers.append(contentsOf: categories[Bindgen.nameOf(at)] ?? [])
+            for container in containers {
+                for parameter in ClangJson.objects(container, "inner") {
+                    if ClangJson.kind(parameter) == "ObjCTypeParamDecl", parameters[Bindgen.nameOf(parameter)] == none {
+                        let bound = Bindgen.qualType(parameter)
+                        parameters[Bindgen.nameOf(parameter)] = bound.isEmpty ? "id" : bound
+                    }
+                }
+            }
+
+            current = none
+            if let superclass = ClangJson.string(ClangJson.get(at, "super"), "name"), visited.insert(superclass) {
+                current = context.objcClasses[superclass]
+            }
+        }
+
+        return parameters
+    }
+
+    /// A type's spelling with each type parameter in it the type it stands
+    /// for: of 'Box<T>', 'T  _Nonnull const *' is 'id  _Nonnull const *'.
+    static fn substituted(_ spelled: String, _ parameters: [String: String]) -> String {
+        if parameters.isEmpty {
+            return spelled
+        }
+
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        var made = ""
+        var start = 0
+        var at = 0
+        while at < n {
+            if !Bindgen.isWord(bytes[at]) {
+                at += 1
+                continue
+            }
+
+            var end = at
+            while end < n && Bindgen.isWord(bytes[end]) {
+                end += 1
+            }
+
+            if let bound = parameters[Lexer.slice(spelled, at, end)] {
+                made += Lexer.slice(spelled, start, at) + bound
+                start = end
+            }
+
+            at = end
+        }
+
+        return made + Lexer.slice(spelled, start, n)
     }
 
     /// Every message an object of the class or protocol takes, the nearest declaration of each.

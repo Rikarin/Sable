@@ -321,8 +321,9 @@ static char *file_canonical(const char *name, FileError *error) {
 #if defined(__wasi__)
 
 // WASI has no mmap: mapping fails, and MappedFile says so.
-static void *file_map(PlatformFile file, int64_t length, int mode, FileError *error) {
+static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mode, FileError *error) {
     (void)file;
+    (void)offset;
     (void)length;
     (void)mode;
     error->kind = FILE_ERROR_OTHER;
@@ -333,6 +334,10 @@ static void *file_map(PlatformFile file, int64_t length, int mode, FileError *er
 static void file_unmap(void *base, int64_t length) {
     (void)base;
     (void)length;
+}
+
+static int64_t file_map_granularity(void) {
+    return page_size();
 }
 
 static bool file_map_flush(void *base, int64_t at, int64_t length, FileError *error) {
@@ -351,10 +356,10 @@ static void file_map_advise(void *base, int64_t length, int advice) {
 
 #else
 
-static void *file_map(PlatformFile file, int64_t length, int mode, FileError *error) {
+static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mode, FileError *error) {
     int protection = mode == FILE_MAP_READ_ONLY ? PROT_READ : PROT_READ | PROT_WRITE;
     int sharing = mode == FILE_MAP_READ_WRITE || mode == FILE_MAP_SHARED ? MAP_SHARED : MAP_PRIVATE;
-    void *mapped = mmap(NULL, (size_t)length, protection, sharing, (int)file, 0);
+    void *mapped = mmap(NULL, (size_t)length, protection, sharing, (int)file, (off_t)offset);
     if (mapped == MAP_FAILED) {
         file_failed(error);
         return NULL;
@@ -365,6 +370,10 @@ static void *file_map(PlatformFile file, int64_t length, int mode, FileError *er
 
 static void file_unmap(void *base, int64_t length) {
     munmap(base, (size_t)length);
+}
+
+static int64_t file_map_granularity(void) {
+    return page_size();
 }
 
 static bool file_map_flush(void *base, int64_t at, int64_t length, FileError *error) {

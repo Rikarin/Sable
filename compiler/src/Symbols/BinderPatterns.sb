@@ -105,8 +105,7 @@ extension Binder {
 
             let local = LocalSymbol(binding.identifier.text, containingSymbol, node, mutable)
             local.typeResolver = { inputType }
-            declare(local.name, local)
-            return BoundBindingPattern(node, inputType, local)
+            return BoundBindingPattern(node, inputType, declarePatternName(local, inputType, binding.identifier.span))
         }
 
         if let literal = LiteralPatternSyntax.cast(node) {
@@ -144,13 +143,13 @@ extension Binder {
             let tested = sub(compilation.typeBinder.bindValueType(test.type, containingSymbol, scope))
             let local = LocalSymbol(test.identifier.text, containingSymbol, node, test.letOrVarKeyword.kind == SableKind.VarKeyword.raw)
             local.typeResolver = { tested }
-            declare(local.name, local)
-            return Binder.typeTestPattern(node, inputType, tested, local)
+            return Binder.typeTestPattern(node, inputType, tested, declarePatternName(local, tested, test.identifier.span))
         }
 
         if let either = OrPatternSyntax.cast(node) {
-            let left = bindPattern(either.left, inputType)
-            let right = bindPattern(either.right, inputType)
+            let sides = bindAlternatives([either.left, either.right], { self.bindPattern($0, inputType) })
+            let left = sides[0]
+            let right = sides[1]
 
             // A name either side binds is one value, of whichever matched:
             // Sendable only if every side's is, which is not followed here.
@@ -474,8 +473,7 @@ extension Binder {
             // '{ name }' binds the field to a local of the same name.
             let local = LocalSymbol(name, containingSymbol, field.node, declaringMutable)
             local.typeResolver = { matched.type }
-            declare(name, local)
-            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, matched.type, local)))
+            fields.append(BoundRecordPatternField(matched, BoundBindingPattern(field.node, matched.type, declarePatternName(local, matched.type, field.nameToken.span))))
         }
 
         // Naming the input's own type, or none, tests nothing; naming a
@@ -509,8 +507,7 @@ extension Binder {
                     let restType = ArrayTypeSymbol(elementType, .Slice)
                     let local = LocalSymbol(identifier.text, containingSymbol, rest.node, false)
                     local.typeResolver = { restType }
-                    declare(local.name, local)
-                    elements.append(BoundBindingPattern(rest.node, restType, local))
+                    elements.append(BoundBindingPattern(rest.node, restType, declarePatternName(local, restType, identifier.span)))
                     continue
                 }
 
@@ -568,9 +565,7 @@ extension Binder {
             var guardExpression: BoundExpression? = none
 
             if let arm = MatchArmSyntax.cast(armSyntax) {
-                for pattern in arm.patterns {
-                    patterns.append(bindArmPattern(pattern, subject.type, remaining))
-                }
+                patterns = bindAlternatives(arm.patterns.toArray(), { self.bindArmPattern($0, subject.type, remaining) })
 
                 if let clause = arm.whereClause {
                     guardExpression = bindWhere(clause.condition)
@@ -612,9 +607,7 @@ extension Binder {
 
                 arms.append(BoundMatchArm(arm.node, patterns, guardExpression, body))
             } else if let caseBlock = MatchCaseBlockSyntax.cast(armSyntax) {
-                for pattern in caseBlock.patterns {
-                    patterns.append(bindArmPattern(pattern, subject.type, remaining))
-                }
+                patterns = bindAlternatives(caseBlock.patterns.toArray(), { self.bindArmPattern($0, subject.type, remaining) })
 
                 if let clause = caseBlock.whereClause {
                     guardExpression = bindWhere(clause.condition)
@@ -683,6 +676,105 @@ extension Binder {
 
         checkExhaustive(bound)
         return sawValue ? finishGiven(bound, given) : bound
+    }
+
+    /// Alternatives of one case, '.A(let n) | .B(let n)' or 'case .A(let
+    /// n), .B(let n)': each binds the same names, of the same types and with
+    /// the same 'let' or 'var', and a name is one local, which has the value
+    /// of whichever alternative matched (#1099).
+    fn bindAlternatives(_ alternatives: PatternSyntax[>..], _ bindOne: (PatternSyntax) -> BoundPattern) -> BoundPattern[>..] {
+        if alternatives.count < 2 {
+            return alternatives.map { bindOne($0) }
+        }
+
+        let outerNames = alternativeNames
+        let outerEarlier = earlierAlternatives
+        var bound: BoundPattern[>..] = []
+        var first: LocalSymbol[>..] = []
+        for (i, alternative) in alternatives.enumerated() {
+            alternativeNames = []
+            bound.append(bindOne(alternative))
+            let names = alternativeNames ?? []
+            if i == 0 {
+                first = names
+                for local in names {
+                    earlierAlternatives[local.name] = local
+                }
+
+                continue
+            }
+
+            for local in first where !names.contains(where: { $0 === local }) {
+                var diagnostic = SableDiagnostic.error(
+                    .ERR_AlternativeBindingsDiffer,
+                    alternative.node.span,
+                    "'\(alternative.node.text.trimmed())' does not bind '\(local.name)', which the first alternative of this case binds: every alternative binds the same names"
+                )
+                if let related = local.declaredHere("bound here") {
+                    diagnostic.related.append(related)
+                }
+
+                diagnosticBag.add(diagnostic)
+            }
+
+            for local in names where !first.contains(where: { $0 === local }) {
+                error(
+                    .ERR_AlternativeBindingsDiffer,
+                    local.location ?? alternative.node.span,
+                    "'\(local.name)' is bound by '\(alternative.node.text.trimmed())' but not by the first alternative of this case: every alternative binds the same names"
+                )
+            }
+        }
+
+        earlierAlternatives = outerEarlier
+        if var outer = outerNames {
+            outer.append(contentsOf: first)
+            alternativeNames = outer
+        } else {
+            alternativeNames = none
+        }
+
+        return bound
+    }
+
+    /// Declares a name a pattern binds; or, where an earlier alternative of
+    /// the case binds it, is that alternative's local, which must be of the
+    /// same type and as mutable.
+    fn declarePatternName(_ local: LocalSymbol, _ type: TypeSymbol, _ name: TextSpan) -> LocalSymbol {
+        var result = local
+        if let earlier = earlierAlternatives[local.name], !(alternativeNames?.contains(where: { $0 === earlier }) ?? true) {
+            let earlierType = earlier.type
+            var problem: String? = none
+            if !earlierType.equals(type) && !earlierType.isError && !type.isError {
+                problem = "'\(local.name)' is of type '\(type.toDisplayString())' here but of type '\(earlierType.toDisplayString())' in an earlier alternative of this case: every alternative binds a name as the same type"
+            } else if earlier.isMutable != local.isMutable {
+                problem = "'\(local.name)' is bound with '\(local.isMutable ? "var" : "let")' here but with '\(earlier.isMutable ? "var" : "let")' in an earlier alternative of this case: every alternative binds a name the same way"
+            }
+
+            if let message = problem {
+                var diagnostic = SableDiagnostic.error(.ERR_AlternativeBindingsDiffer, name, message)
+                if let related = earlier.declaredHere("bound first here") {
+                    diagnostic.related.append(related)
+                }
+
+                diagnosticBag.add(diagnostic)
+            }
+
+            if let declaration = local.declarations.first {
+                earlier.declaringSyntaxKnown.append(declaration)
+            }
+
+            result = earlier
+        } else {
+            declare(local.name, local)
+        }
+
+        // A name bound twice in one alternative is S2000, and one name still.
+        if !(alternativeNames?.contains(where: { $0.name == result.name }) ?? true) {
+            alternativeNames?.append(result)
+        }
+
+        return result
     }
 
     /// One of an arm's patterns. A bare 'let v', after arms that took some
@@ -798,6 +890,8 @@ extension Binder {
 
             if !useful && !checker.gaveUp {
                 reportCovered(arm)
+            } else if !arm.isDefault {
+                reportCoveredAlternatives(arm, checker, rows, subject)
             }
 
             if arm.guardExpression == none {
@@ -853,6 +947,32 @@ extension Binder {
         }
 
         diagnosticBag.add(fixed(.error(.ERR_MatchNotExhaustive, matched.syntax.span, "match is not exhaustive: \(witness) not covered")))
+    }
+
+    /// An alternative of an arm that the arms before it, or the
+    /// alternatives before it, already cover: as an arm each would be, it is
+    /// one that can never run (#1099).
+    fn reportCoveredAlternatives(_ arm: BoundMatchArm, _ checker: Exhaustiveness, _ rows: LoweredPattern[>..], _ subject: TypeSymbol) {
+        var alternatives: BoundPattern[>..] = []
+        for pattern in arm.patterns {
+            Binder.alternatives(pattern, &alternatives)
+        }
+
+        if alternatives.count < 2 {
+            return
+        }
+
+        var before = rows
+        for alternative in alternatives {
+            let lowered = checker.lower(alternative)
+            if !checker.isUseful(before, lowered, subject) && !checker.gaveUp {
+                diagnosticBag.add(.warning(.WRN_PatternAlreadyCovered, alternative.syntax.span, "earlier arms or alternatives already cover this alternative, so it never matches"))
+            }
+
+            if arm.guardExpression == none {
+                before.append(lowered)
+            }
+        }
     }
 
     fn reportCovered(_ arm: BoundMatchArm) {

@@ -67,7 +67,7 @@ public final class ServiceScope {
     }
 
     /// The service of this type, and this key.
-    public fn resolve<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T {
+    public fn resolve<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T {
         if key == none {
             let at = linked(type)
             if at >= 0 {
@@ -88,7 +88,7 @@ public final class ServiceScope {
     }
 
     /// The service of this type and this key; none when it is not registered.
-    public fn find<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T? {
+    public fn find<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T? {
         if key == none {
             let at = linked(type)
             if at >= 0 {
@@ -105,13 +105,13 @@ public final class ServiceScope {
 
     /// The service of this type and this key; what the closure gives when it
     /// is not registered.
-    public fn resolve<T>(_ type: T.Type, key: String? = none, otherwise fallback: () -> T) throws(ServiceError) -> T {
+    public fn resolve<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none, otherwise fallback: () -> T) throws(ServiceError) -> T {
         return try find(type, key: key) ?? fallback()
     }
 
     /// Every registration of the type and the key, in the order they were
     /// added; none, if there are none.
-    public fn resolveAll<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> T[>..] {
+    public fn resolveAll<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> T[>..] {
         var all: T[>..] = []
         for entry in try provider.entries(ServiceKey(type, key: key)) {
             all.append(try give(type, entry))
@@ -155,7 +155,7 @@ public final class ServiceScope {
     ///     assert(try! scope.resolve(wanted) as? Int == 7)
     /// }
     /// ```
-    public fn resolve(_ type: Type, key: String? = none) throws(ServiceError) -> any Any {
+    public fn resolve(_ type: Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> any Any {
         let wanted = ServiceKey(type, key: key)
         guard let entry = try provider.entry(wanted) else {
             throw missing(wanted)
@@ -212,7 +212,7 @@ public final class ServiceScope {
     ///     assert(!owned.value.isOpen)
     /// }
     /// ```
-    public fn owned<T>(_ type: T.Type, key: String? = none) throws(ServiceError) -> Owned<T> {
+    public fn owned<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> Owned<T> {
         let own = ServiceScope(provider, isRoot: false, parent: isRoot ? none : self)
         do {
             return Owned(try own.resolve(type, key: key), own)
@@ -222,20 +222,46 @@ public final class ServiceScope {
         }
     }
 
-    /// The type's keyed registrations, each made when its key is asked for:
-    /// Autofac's `IIndex<K, T>`.
+    /// The type's registrations keyed by `K`s, each made when its key is
+    /// asked for: Autofac's `IIndex<K, T>`.
     ///
     /// ```sable
     /// var services = ServiceCollection()
     /// services.addSingleton(Int.self, key: "http", value: 80)
     /// services.addSingleton(Int.self, key: "https", value: 443)
     /// (try! services.build()).withScope { scope in
-    ///     let ports = scope.keyed(Int.self)
+    ///     let ports = scope.keyed(Int.self, by: String.self)
     ///     assert(try! ports.resolve("https") == 443 && ports.keys.count == 2)
     /// }
     /// ```
-    public fn keyed<T>(_ type: T.Type) -> KeyedServices<T> {
-        return KeyedServices(self, type)
+    public fn keyed<K: Hashable & Sendable, T>(_ type: T.Type, by key: K.Type) -> KeyedServices<K, T> {
+        return KeyedServices(self, type, key)
+    }
+
+    /// The key of the keyed service being made, as it was asked for: what a
+    /// registration with AnyKey makes its service of (.NET's `[ServiceKey]`).
+    /// None, where nothing keyed is being made.
+    ///
+    /// ```sable
+    /// struct Port {
+    ///     let number: Int
+    /// }
+    ///
+    /// var services = ServiceCollection()
+    /// services.addTransient(Port.self, key: AnyKey()) { scope in Port { number: scope.serviceKey as? Int ?? 0 } }
+    /// (try! services.build()).withScope { scope in
+    ///     assert((try! scope.resolve(Port.self, key: 8080)).number == 8080)
+    ///     assert(scope.serviceKey == none)
+    /// }
+    /// ```
+    public var serviceKey: (any Hashable & Sendable)? {
+        get {
+            if making.isEmpty {
+                return none
+            }
+
+            return making[making.count - 1].entry.key.key
+        }
     }
 
     /// Every registration of the type and the key whose metadata is an `M`,
@@ -256,7 +282,7 @@ public final class ServiceScope {
     ///     assert(heavy.count == 1 && heavy[0].value == "brick")
     /// }
     /// ```
-    public fn withMetadata<T, M>(_ type: T.Type, _ metadata: M.Type, key: String? = none) throws(ServiceError) -> Meta<T, M>[>..] {
+    public fn withMetadata<T, M>(_ type: T.Type, _ metadata: M.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> Meta<T, M>[>..] {
         var all: Meta<T, M>[>..] = []
         for entry in try provider.entries(ServiceKey(type, key: key)) {
             if let said = entry.metadata as? M {
@@ -285,7 +311,7 @@ public final class ServiceScope {
     ///     assert((try! greetings.make("Ada")).text == "hello, Ada")
     /// }
     /// ```
-    public fn factory<A, T>(_ type: T.Type, taking arguments: A.Type, key: String? = none) throws(ServiceError) -> Factory<A, T> {
+    public fn factory<A, T>(_ type: T.Type, taking arguments: A.Type, key: (any Hashable & Sendable)? = none) throws(ServiceError) -> Factory<A, T> {
         return try resolve(Factory<A, T>.self, key: key)
     }
 
@@ -340,7 +366,7 @@ public final class ServiceScope {
 
     /// A closure that gives the service each time it is called, which traps
     /// where `resolve` throws: what a parameter of type `() -> T` is given.
-    public fn factory<T>(_ type: T.Type, key: String? = none) -> () -> T {
+    public fn factory<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> () -> T {
         if !isRoot {
             // Until the scope ends, when it lets go of what holds this.
             return { self.demand(type, key) }
@@ -359,11 +385,11 @@ public final class ServiceScope {
 
     /// The service, made when the Lazy's value is first read: what a
     /// parameter of type `Lazy<T>` is given.
-    public fn lazily<T>(_ type: T.Type, key: String? = none) -> Lazy<T> {
+    public fn lazily<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) -> Lazy<T> {
         return Lazy(factory(type, key: key))
     }
 
-    fn demand<T>(_ type: T.Type, _ key: String?) -> T {
+    fn demand<T>(_ type: T.Type, _ key: (any Hashable & Sendable)?) -> T {
         do {
             return try resolve(type, key: key)
         } catch {

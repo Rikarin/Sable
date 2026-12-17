@@ -449,3 +449,49 @@ fn eachMethodIsReadIntoABufferOfAnySize(_ golden: (String, String)) throws {
         }
     }
 }
+
+@test(arguments: [1, 7, 4096, 1_000_000])
+fn anArchiveIsReadFromAnySeekableReader(_ most: Int) throws {
+    // Each method's, its packed streams read off the stream by a reader of
+    // its own, and its header too where it is coded as a folder (all but
+    // the stored one's).
+    for (method, golden) in goldens {
+        let stream = Trickle(hex(golden), most: most)
+        let archive = try SevenZipArchive(stream)
+        for (name, contents) in goldenFiles() {
+            expect((try archive.read(archive.entry(named: name)!)) == contents, "\(method) \(most): \(name)")
+            var reader = try archive.reader(for: archive.entry(named: name)!)
+            expect((try readInto(&reader, 5)) == contents, "\(method) \(most): \(name)")
+        }
+
+        // Each part read is sought to first.
+        expect(stream.seeks.count > 3, method)
+    }
+}
+
+@test
+fn aMemoryStreamOrAFileIsReadAsAnyStream(temp: TemporaryFiles) throws {
+    let golden = hex(goldenLzma2)
+    var memory = MemoryStream(golden)
+    try memory.seek(9, from: .Start)
+    let fromMemory = try SevenZipArchive(memory)
+    expect((try fromMemory.read(fromMemory.entry(named: "a.txt")!)) == goldenFiles()["a.txt"]!)
+
+    let path = temp.path.appending("a.7z")
+    try File.writeBytes(path, golden)
+    let file = try File.open(path)
+    let fromFile = try SevenZipArchive(file)
+    let temp = try Temp.directory()
+    try fromFile.extract(to: temp.path)
+    for (name, contents) in goldenFiles() {
+        expect((try File.readBytes(temp.path.appending(name))) == contents, name)
+    }
+
+    file.close()
+    // What is no archive, or is cut short, is refused from a stream as from memory.
+    expectThrows(saying: "this is not a 7z archive") { _ = try SevenZipArchive(Trickle("PK not 7z, not at all, no, not it".utf8Bytes(), most: 3)) }
+    expectThrows(saying: "the archive ends before what it says it has") { _ = try SevenZipArchive(MemoryStream()) }
+    expectThrows(saying: "the 7z archive is damaged: it ends before its header") {
+        _ = try SevenZipArchive(Trickle(golden[..<(golden.count - 10)].toArray(), most: 64))
+    }
+}

@@ -151,6 +151,14 @@ static void each_thread_frames(void (*told)(void **frames, int count));
 static void *map_slab(size_t size);
 static void unmap_slab(void *slab, size_t size);
 
+// 'size' bytes from the C library's heap, starting at a multiple of
+// 'alignment' (a power of two, a multiple of a pointer's size); NULL when
+// there is none. free_aligned gives it back: Windows' C library has no
+// posix_memalign, and a block of its _aligned_malloc is not free's. Inline,
+// as only a build with AddressSanitizer calls them (sable_raw_alloc).
+static inline void *alloc_aligned(size_t alignment, size_t size);
+static inline void free_aligned(void *block);
+
 // The most memory the process has held at once, in bytes, as the system
 // counts it (its peak resident set); 0 where the system does not say.
 static int64_t peak_memory(void);
@@ -852,10 +860,13 @@ enum { FILE_MAP_READ_ONLY = 0, FILE_MAP_READ_WRITE = 1, FILE_MAP_COPY_ON_WRITE =
 // let go (madvise): as usual, in order, anywhere, soon, not again soon.
 enum { FILE_ADVISE_NORMAL = 0, FILE_ADVISE_SEQUENTIAL = 1, FILE_ADVISE_RANDOM = 2, FILE_ADVISE_WILL_NEED = 3, FILE_ADVISE_DONT_NEED = 4 };
 
-// The file's first 'length' bytes (more than zero) mapped as the mode says;
-// NULL, with why, when they cannot be. The mapping outlives the file's
-// handle.
-static void *file_map(PlatformFile file, int64_t length, int mode, FileError *error);
+// The file's 'length' bytes (more than zero) from 'offset' on, a multiple
+// of file_map_granularity, mapped as the mode says; NULL, with why, when
+// they cannot be. The mapping outlives the file's handle.
+static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mode, FileError *error);
+// What a mapping's offset in its file is a multiple of: the page size
+// (mmap), Windows' allocation granularity (MapViewOfFile).
+static int64_t file_map_granularity(void);
 static void file_unmap(void *base, int64_t length);
 // What was written to the bytes from 'at' on, written to the file now.
 static bool file_map_flush(void *base, int64_t at, int64_t length, FileError *error);
@@ -1091,11 +1102,43 @@ static int serial_lines(PlatformPipe port);
 static bool serial_set_line(PlatformPipe port, int line, bool on);
 static bool serial_break(PlatformPipe port, bool on);
 static bool serial_discard(PlatformPipe port, bool input, bool output);
-// Bytes waiting to be read, or (output) to go; -1 failing.
-static int64_t serial_queued(PlatformPipe port, bool output);
+// Bytes waiting to be read, or (output) to go; -1 failing. 'cleared' is
+// set to the port's errors (SERIAL_ERROR_) the asking cleared, which the
+// port's events are then told of (Windows' ClearCommError says both at once;
+// elsewhere nothing is cleared).
+static int64_t serial_queued(PlatformPipe port, bool output, int64_t *cleared);
 // The ports there are, '\n' after each, in memory the caller frees (Windows;
 // elsewhere the library lists /dev).
 static char *serial_names(void);
+
+// What happens on a serial port, as Sable.IO.Ports' SerialPinChange and
+// SerialError number it (Windows' EV_ and CE_ bits, .NET's numbers): the
+// lines the other end sets changing, a ring, a break; and errors in what
+// came, those shifted by SERIAL_ERRORS_SHIFT in one word with the others.
+enum {
+    SERIAL_PIN_CTS = 0x8,
+    SERIAL_PIN_DSR = 0x10,
+    SERIAL_PIN_CARRIER = 0x20,
+    SERIAL_PIN_BREAK = 0x40,
+    SERIAL_PIN_RING = 0x100,
+    SERIAL_ERROR_RX_OVER = 0x1,
+    SERIAL_ERROR_OVERRUN = 0x2,
+    SERIAL_ERROR_PARITY = 0x4,
+    SERIAL_ERROR_FRAME = 0x8,
+    SERIAL_ERROR_TX_FULL = 0x100,
+    SERIAL_ERRORS_SHIFT = 16
+};
+// The port's events waited for by a thread of their own (ipc.c): the
+// platform's state, over a handle of its own to the port, or NULL failing.
+static void *serial_events_open(PlatformPipe port);
+// Waits for events: what happened (SERIAL_PIN_ | SERIAL_ERROR_ << shift),
+// 0 for nothing (a while passed, or serial_events_stop was called), -1 once
+// the port can be waited on no more.
+static int64_t serial_events_wait(void *state);
+// The wait under way, on another thread, ended at once, and any after it.
+static void serial_events_stop(void *state);
+// Freed, once no thread waits.
+static void serial_events_close(void *state);
 
 // ---- Ping, raw sockets, changes and statistics (net.c) -----------------------
 

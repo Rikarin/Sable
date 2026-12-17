@@ -4909,3 +4909,501 @@ fn main() {
     print(kept.count)
     print("not reached")
 }
+
+//=== a-noncopy-global-is-read-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a field of a @noncopy global, a method of it and a 'for' over an
+// array of them read it where it is: the global stays whole.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    fn describe() -> String => "file \(n)"
+
+    deinit { print("closed \(n)") }
+}
+
+@noncopy
+struct Pair {
+    var file: File
+    var k: Int
+}
+
+var single = File(n: 1)
+var pair = Pair(file: File(n: 2), k: 3)
+let fixed = File(n: 4)
+var files: File[>..] = []
+
+fn main() {
+    print(single.n)
+    print(single.describe())
+    print(pair.file.n + pair.k)
+    print(pair.file.describe())
+    print(fixed.n)
+    single = File(n: 5)
+    print(single.n)
+    files.append(File(n: 6))
+    files.append(File(n: 7))
+    for file in files {
+        print(file.describe())
+    }
+
+    match files {
+        case [let a, let b] => print(a.n + b.n)
+        default => print("other")
+    }
+
+    print(files.count)
+}
+
+//=== an-inline-layout-struct-is-not-noncopy-and-holds-nothing-that-is
+//@ run: check
+//@ view: claims
+// #1113: an @inline_layout struct is its bytes, which 'Bytes.of' and
+// 'fromBytes' copy as they are; it was 'not lowered yet' where it was made.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+@inline_layout
+struct Holder {
+    let k: Int
+    var file: File   //! S3058 'Holder' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so its field 'file' cannot be of @noncopy type 'File'
+}
+
+@inline_layout   //! S3058 'Token' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so it cannot be @noncopy
+@noncopy
+struct Token {
+    let k: Int
+}
+
+fn main() {
+    print(Token(k: 1).k)
+}
+
+//=== a-closure-that-does-not-escape-reads-a-mutating-members-noncopy-self
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a precondition's message, an autoclosure, reads 'self' of a
+// mutating member of an array of @noncopy values, lent to it in the box
+// self is shared in for the call; and of a @noncopy struct, a member called
+// on it with no receiver written lent it too.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+extension File[>..] {
+    mutating fn cut(_ n: Int) {
+        precondition(n <= count, "only \(count)")
+        for _ in 0..<n {
+            _ = removeLast()
+        }
+    }
+}
+
+@noncopy
+struct Stack {
+    var files: File[>..]
+
+    fn size() -> Int => files.count
+
+    mutating fn drop() {
+        precondition(size() > 0, "empty, \(size()) left")
+        _ = files.removeLast()
+    }
+
+    mutating fn top() -> Int {
+        var total = 0
+        for k in [1, 2].map({ k in k * files.count }) {
+            total += k
+        }
+
+        return total
+    }
+}
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    fs.append(File(n: 2))
+    fs.append(File(n: 3))
+    fs.cut(2)
+    print(fs.count)
+    var stack = Stack(files: move fs)
+    stack.files.append(File(n: 4))
+    print(stack.top())
+    stack.drop()
+    print(stack.files.count)
+}
+
+//=== a-closure-that-does-not-escape-reads-a-generic-mutating-members-noncopy-self
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1148: as above, of a generic type, whose self lowers only through its
+// type arguments: a precondition's message and an argument to 'map' read
+// self, shared in its box for the call, of a generic @noncopy struct and of
+// an array of @noncopy values extended generically.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+extension<Element: ~Copyable> Element[>..] {
+    mutating fn cut(_ n: Int) {
+        precondition(n <= count, "only \(count)")
+        for _ in 0..<n {
+            _ = removeLast()
+        }
+    }
+}
+
+@noncopy
+struct Stack<T: ~Copyable> {
+    var items: T[>..]
+    let tag: Int
+
+    deinit { print("stack \(tag) gone") }
+
+    fn size() -> Int => items.count
+
+    mutating fn drop() {
+        precondition(size() > 0, "empty, \(size()) left of \(items.count)")
+        _ = items.removeLast()
+    }
+
+    mutating fn top() -> Int {
+        var total = 0
+        for k in [1, 2].map({ k in k * items.count + tag }) {
+            total += k
+        }
+
+        return total
+    }
+}
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    fs.append(File(n: 2))
+    fs.append(File(n: 3))
+    fs.cut(2)
+    print(fs.count)
+    var stack = Stack<File>(items: move fs, tag: 10)
+    stack.items.append(File(n: 4))
+    print(stack.top())
+    stack.drop()
+    print(stack.items.count)
+    var numbers = Stack<Int>(items: [5, 6, 7], tag: 20)
+    numbers.drop()
+    print(numbers.top())
+}
+
+//=== an-array-pattern-binds-noncopy-elements-where-they-are
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a 'match' that asks an array of @noncopy values by array patterns
+// alone tests it where it is, each name bound to an element reading it in
+// the array; the array stays whole, and one the match is given goes as the
+// match ends.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    fn describe() -> String => "file \(n)"
+
+    deinit { print("closed \(n)") }
+}
+
+fn made(_ count: Int) -> File[>..] {
+    var files: File[>..] = []
+    for n in 0..<count {
+        files.append(File(n: 10 + n))
+    }
+
+    return files
+}
+
+fn sum(_ files: File[>..]) -> Int => match files {
+    case [let x, let y] => x.n + y.n
+    case [let x] => x.n
+    default => 0
+}
+
+fn change(_ files: inout File[>..]) {
+    match files {
+        case [let first, ...] where first.n > 1 => print("first \(first.n)")
+        case [..., let last] => print("last \(last.describe())")
+        default => print("none")
+    }
+
+    files.append(File(n: 9))
+}
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    fs.append(File(n: 2))
+    match fs {
+        case [let x, let y] where x.n > y.n => print("down \(x.n + y.n)")
+        case [let x, let y] => print("up \(x.n + y.n)")
+        default => print("other")
+    }
+
+    match fs {
+        case [_], [] => print("short")
+        case [let first, ...let rest] => print("\(first.describe()) and \(rest.count) more")
+    }
+
+    print(sum(fs))
+    change(&fs)
+    print(fs.count)
+    match made(3) {
+        case [_, let middle, _] => print("middle \(middle.n)")
+        default => print("other")
+    }
+
+    print("after")
+    for k in 1...2 {
+        match made(k) {
+            case [let only] => print("only \(only.describe())")
+            default => print("more")
+        }
+    }
+
+    print("end")
+}
+
+//=== an-array-pattern-cannot-move-a-noncopy-element-out
+//@ run: check
+//@ view: claims
+// #1113: the element stays the array's.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+fn eat(_ file: consuming File) -> Int => file.n
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    match fs {
+        case [let x] => print(eat(move x))   //! S3059 cannot be moved out of a field or an element
+        default => print("other")
+    }
+
+    match fs {
+        case [let x] => print({ x.n }())   //! S3058 'x' is @noncopy and only lent to this 'match' by the array
+        default => print("other")
+    }
+}
+
+//=== a-union-holding-a-noncopy-value-is-not-an-existential
+//@ run: check
+//@ view: claims
+// #1004: a union holding a @noncopy value is @noncopy as the value is, and
+// is not put in an existential either, given or lent: in one, 'is' and
+// 'as?' copied what it held, and its deinit ran twice.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+fn given(_ u: consuming File | Int) -> any Any => u   //! S3058 a value of @noncopy type 'File | Int' cannot be 'any Any'
+fn lent(_ u: File | Int) -> any Any => u   //! S3058 a value of @noncopy type 'File | Int' cannot be 'any Any'
+fn optional(_ u: File?) -> any Any => u   //! S3058 a value of @noncopy type 'File?' cannot be 'any Any'
+fn pair(_ u: (File, Int)) -> any Any => u   //! S3058 a value of @noncopy type '(File, Int)' cannot be 'any Any'
+
+fn main() {
+    let f = given(File(n: 1))
+    print(f is File)
+    if let g = f as? Int {
+        print(g)
+    }
+
+    print(lent(2) is Int)
+}
+//=== alternatives-of-a-case-take-a-noncopy-payload-once
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1099: '.Read(let f) | .Write(let f)' of a moved subject takes the File of
+// whichever matched, as an arm each would; a 'where' is lent it, of each
+// alternative in turn; what none takes is closed once.
+module Test
+@noncopy
+struct File {
+    var n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+
+    deinit {
+        print("close \(n)")
+    }
+}
+
+union Held {
+    Read(File)
+    Write(File)
+    Pair(File, Int)
+    Nothing
+}
+
+fn make(_ k: Int, _ n: Int) -> Held {
+    return match k {
+        case 0 => .Read(File(n))
+        case 1 => .Write(File(n))
+        case 2 => .Pair(File(n), n)
+        default => .Nothing
+    }
+}
+
+fn keep(_ f: consuming File) -> Int {
+    return f.n
+}
+
+fn taken(_ h: consuming Held) -> Int {
+    return match move h {
+        case .Read(let f) | .Write(let f) => keep(move f)
+        case .Pair(let f, _) => keep(move f)
+        case .Nothing => -1
+    }
+}
+
+fn commas(_ h: consuming Held) -> Int {
+    match move h {
+        case .Read(let f), .Pair(let f, _):
+            return keep(move f) * 10
+        default:
+            return 0
+    }
+}
+
+fn guarded(_ h: consuming Held) -> Int {
+    return match move h {
+        case .Read(let f) | .Write(let f) where f.n > 5 => keep(move f) * 100
+        case .Pair(let f, let k) where k > 100 => keep(move f) + k
+        default => 0
+    }
+}
+
+@main
+fn main() {
+    print(taken(make(0, 1)))
+    print(taken(make(1, 2)))
+    print(commas(make(2, 3)))
+    print(commas(make(1, 4)))
+    print(guarded(make(1, 6)))
+    print(guarded(make(0, 2)))
+    if case .Read(let f) | .Write(let f) = make(1, 7) {
+        print(f.n)
+    }
+}
+
+//=== a-lifted-extension-and-generic-take-copyable-types-too
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1164: '~Copyable' lifts the requirement, it does not ask for its
+// opposite: an array extension, a generic type's extension and a generic
+// function that say it take copyable types too, which they copy and
+// destroy as such, and of two members alike, a copyable element takes the
+// one that does not say it, a move-only one the one that does.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+extension<Element: ~Copyable> Element[>..] {
+    mutating fn cut(_ n: Int) {
+        for _ in 0..<n {
+            _ = removeLast()
+        }
+    }
+
+    fn which() -> String => "any"
+}
+
+extension<Element> Element[>..] {
+    fn which() -> String => "copyable"
+}
+
+struct Box<T: ~Copyable> {
+    var value: T
+}
+
+extension Box where T: ~Copyable {
+    fn beside(_ other: consuming T) -> T[>..] {
+        var held: T[>..] = []
+        held.append(move other)
+        return held
+    }
+
+    fn which() -> String => "any"
+}
+
+extension Box {
+    fn which() -> String => "copyable"
+}
+
+fn keep<T: ~Copyable>(_ x: consuming T) -> T[>..] {
+    var held: T[>..] = []
+    held.append(move x)
+    return held
+}
+
+fn main() {
+    var a: Int[>..] = [8, 9]
+    a.cut(1)
+    print(a.count)
+    var words: String[>..] = ["a", "b\("c")", "d\(1)"]
+    words.cut(2)
+    print(words)
+    print(words.which())
+    var files: File[>..] = []
+    files.append(File(n: 1))
+    files.append(File(n: 2))
+    files.cut(1)
+    print(files.which())
+    let box = Box<String>(value: "x\(1)")
+    let more = box.beside("y\(2)")
+    print("\(more) \(box.value) \(box.which())")
+    let fileBox = Box<File>(value: File(n: 3))
+    let moreFiles = fileBox.beside(File(n: 4))
+    print("\(moreFiles[0].n) \(fileBox.value.n) \(fileBox.which())")
+    let kept = keep("k\(5)")
+    print(kept)
+    let keptFiles = keep(File(n: 6))
+    print(keptFiles.count)
+}

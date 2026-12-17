@@ -85,6 +85,7 @@ extension Binder {
 
         let converted = convert(value, stored, syntax.right.node)
         checkStoredReference(target, converted, syntax.right.node)
+        checkSendableStore(target, converted)
         return BoundAssignment(node, target, converted)
     }
 
@@ -325,6 +326,7 @@ extension Binder {
         let stored = Binder.storedType(target, core.optional)
         let converted = convert(BoundLocalAccess(node, local), stored, node)
         checkStoredReference(target, converted, node)
+        checkSendableStore(target, converted)
         failed = failed || converted.hasError || target.hasError
         stores.append(BoundExpressionStatement(node, BoundAssignment(node, target, converted)))
         return BoundBindingPattern(node, type, local)
@@ -1052,6 +1054,10 @@ extension Binder {
         Binder.removeAll(&inoutSpine, passed)
         if operatorKind != SableKind.AmpersandToken.raw && operatorKind != SableKind.MoveKeyword.raw {
             operand = Binder.implicitlyUnwrapped(Binder.dereferenced(operand))
+        } else if operatorKind == SableKind.AmpersandToken.raw {
+            // '&r' of a reference is '&' of what it refers to, so the same
+            // reference: an 'Int&', never an 'Int&&' (#994).
+            operand = Binder.dereferenced(operand)
         }
 
         var kind: UnaryOperatorKind = .Plus
@@ -1650,6 +1656,12 @@ extension Binder {
             if let basisSymbol = derivedFrom, let basis = findUserOperator(basisSymbol, left.type, right.type, swapped: swapped) {
                 reportRivalOperators(syntax)
                 let (passedLeft, passedRight) = userOperands(basis, left, right)
+                let gives = Binder.userResultType(basis.method, swapped ? passedRight.type : passedLeft.type, basis.owner)
+                if !gives.equals(core.bool) {
+                    reportUnderivable(syntax, symbol, basisSymbol, gives, left.type, right.type)
+                    return BoundError(syntax, [left, right])
+                }
+
                 return BoundBinaryOperator(syntax, core.bool, kind, passedLeft, passedRight, method: basis.method)
             }
 
@@ -1727,8 +1739,29 @@ extension Binder {
             return BoundError(syntax, [left, right])
         }
 
-        error(.ERR_OperatorNotDefined, syntax.span, "'\(symbol)' is not defined for '\(left.type.toDisplayString())' and '\(right.type.toDisplayString())'\(Binder.namedFunctionHint([left, right]))\(genericOperatorHint(symbol, [left, right], .Infix))")
+        error(.ERR_OperatorNotDefined, syntax.span, "'\(symbol)' is not defined for '\(left.type.toDisplayString())' and '\(right.type.toDisplayString())'\(Binder.namedFunctionHint([left, right]))\(genericOperatorHint(symbol, [left, right], .Infix))\(existentialOperatorHint(symbol, left.type, right.type))")
         return BoundError(syntax, [left, right])
+    }
+
+    /// '!=' of an '==', or '>', '<=' or '>=' of a '<', that gives something
+    /// other than a Bool: not defined, as nothing follows from it (#1121).
+    fn reportUnderivable(_ syntax: SyntaxNode, _ symbol: String, _ basis: String, _ gives: TypeSymbol, _ left: TypeSymbol, _ right: TypeSymbol) {
+        if gives.isError {
+            return
+        }
+
+        error(
+            .ERR_OperatorNotDefined,
+            syntax.span,
+            "'\(symbol)' is not defined for '\(left.toDisplayString())' and '\(right.toDisplayString())': it follows from '\(basis)' only where that gives 'Bool', and this '\(basis)' gives '\(gives.toDisplayString())'; declare '\(symbol)' itself"
+        )
+    }
+
+    /// A type whose operators are the ones its constraints require: a type
+    /// parameter, an associated type read through one, and a 'some P',
+    /// which a parameter's is one of and a result's hides one (#1123).
+    static fn takesRequiredOperators(_ type: TypeSymbol) -> Bool {
+        return AssociatedTypes.isAbstract(type) || type is OpaqueTypeSymbol
     }
 
     /// '>', '<=' and '>=': what follows from '<'.
@@ -1959,7 +1992,7 @@ extension Binder {
         // '-x' on an x: T where T: SignedNumeric: the protocol's
         // requirement, met by whatever T turns out to be, as a binary
         // operator's is.
-        if AssociatedTypes.isAbstract(operand) {
+        if Binder.takesRequiredOperators(operand) {
             for proto in constraintProtocols(operand) {
                 for member in proto.members {
                     if let function = member as? FunctionSymbol, function.functionKind == .Operator, function.parameters.count == 1, function.fixity == fixity, function.name == symbol, !function.isGenericOperator, reaches(function) {
@@ -2150,7 +2183,7 @@ extension Binder {
         // 'a < b' on two T: Comparable: the protocol's requirement, met by
         // whatever T turns out to be. 'C.Item' with 'associatedtype Item:
         // Comparable' is the same: its constraints are as good as T's.
-        if AssociatedTypes.isAbstract(left) && left.equals(right) {
+        if Binder.takesRequiredOperators(left) && left.equals(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
                     if let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) {
@@ -2165,7 +2198,7 @@ extension Binder {
         // 'v * 0.5' on a V: Scalable whose requirement is 'operator * (lhs:
         // Self, rhs: F32) -> Self': the requirement, Self the left operand's
         // type, the other operand converted to what it says.
-        if !swapped && AssociatedTypes.isAbstract(left) && !AssociatedTypes.isAbstract(right) {
+        if !swapped && Binder.takesRequiredOperators(left) && !Binder.takesRequiredOperators(right) {
             for proto in constraintProtocols(left) {
                 for member in proto.members {
                     guard let requirement = member as? FunctionSymbol, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator, reaches(requirement) else {
@@ -2186,6 +2219,18 @@ extension Binder {
                     if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
                         return UserOperator(requirement, none, second)
                     }
+                }
+            }
+        }
+
+        // 'x + 2' on an 'any P' whose requirement is 'operator + (a: Self,
+        // b: Int) -> Int': the existential opened, as a method's receiver
+        // is (#1123).
+        if !swapped {
+            for requirement in existentialOperators(symbol, left) where Binder.opensAsReceiver(requirement) {
+                let second = requirement.parameters[1].type
+                if conversions.hasImplicitConversion(right, second, sourceIsLiteral: rightLiteral) {
+                    return UserOperator(requirement, none, second)
                 }
             }
         }
@@ -2304,6 +2349,80 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// The infix operators of the name that the protocols of an 'any P'
+    /// operand require; none for any other type.
+    fn existentialOperators(_ symbol: String, _ operand: TypeSymbol) -> FunctionSymbol[>..] {
+        guard let existential = conversions.equivalence.canonical(operand) as? ExistentialTypeSymbol else {
+            return []
+        }
+
+        var start: NamedTypeSymbol[>..] = []
+        for part in CompositionTypeSymbol.partsOf(existential.constraint) {
+            if let proto = part as? NamedTypeSymbol, proto.typeKind == .Protocol {
+                start.append(proto)
+            }
+        }
+
+        var found: FunctionSymbol[>..] = []
+        for proto in Binder.refinedClosure(start) {
+            for member in proto.members {
+                if let requirement = member as? FunctionSymbol, requirement.isAbstract, Binder.isInfixOperator(requirement), requirement.name == symbol, !requirement.isGenericOperator,
+                    reaches(requirement) {
+                    found.append(requirement)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A protocol's operator that an 'any P' opens as a method's receiver:
+    /// its first operand is Self, and no other is Self or an associated
+    /// type, as none could be the type the existential holds. A result of
+    /// Self is erased again, as a method's is (SE-0352); one that is made
+    /// of Self otherwise is not.
+    static fn opensAsReceiver(_ requirement: FunctionSymbol) -> Bool {
+        guard let proto = requirement.containingSymbol as? NamedTypeSymbol, let own = proto.selfTypeParameter else {
+            return false
+        }
+
+        var ownTypes = AssociatedTypes.all(proto)
+        ownTypes.append(own)
+        guard let first = requirement.parameters[0].type as? TypeParameterSymbol, first === own, !requirement.parameters[0].isByReference,
+            requirement.parameters[0].modifier == .None else {
+            return false
+        }
+
+        var resultIsSelf = false
+        if let result = requirement.returnType as? TypeParameterSymbol {
+            resultIsSelf = result === own
+        }
+
+        return !Binder.mentionsOwn(requirement.parameters[1].type, ownTypes) && (resultIsSelf || !Binder.mentionsOwn(requirement.returnType, ownTypes))
+            && !(requirement.thrownType.map({ Binder.mentionsOwn($0, ownTypes) }) ?? false) && !requirement.isAsync
+    }
+
+    /// Why no operator a protocol requires is used on an 'any P' operand,
+    /// for the error that none is defined: '; '*(a: Self, b: Self)' of
+    /// 'Adds' takes 'Self' ...'. Empty where no protocol of an operand
+    /// requires one.
+    fn existentialOperatorHint(_ symbol: String, _ left: TypeSymbol, _ right: TypeSymbol) -> String {
+        for (operand, isLeft) in [(left, true), (right, false)] {
+            guard let requirement = existentialOperators(symbol, operand).first, let proto = requirement.containingSymbol as? NamedTypeSymbol else {
+                continue
+            }
+
+            let name = proto.toDisplayString()
+            if isLeft && Binder.opensAsReceiver(requirement) {
+                return "; '\(Binder.signature(requirement))' of '\(name)' does not take '\(right.toDisplayString())' as its second operand"
+            }
+
+            return "; '\(Binder.signature(requirement))' of '\(name)' takes 'Self' or an associated type of '\(name)' other than as its first operand, or gives one other than 'Self', which '\(operand.toDisplayString())' does not know; reach it through a generic parameter 'T: \(name)' instead"
+        }
+
+        return ""
     }
 
     /// An infix 'operator' of two parameters.

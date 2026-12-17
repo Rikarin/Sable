@@ -1,0 +1,325 @@
+module Compiler.SIL
+
+import Sable.Collections
+
+/// A reference chosen between 'let' fields — 'part == 99 ? other : whole',
+/// 'maybe(part) ?? whole', 'extra ?? whole', 'if let' — and then only read is lent,
+/// as each field alone is (BorrowHeld), not retained and released (#1158).
+///
+/// Inlined, the choice is a block argument, given on each way into its
+/// block a copy of a field: 'load [copy]' of the field, or 'copy_value' of
+/// the payload of an optional field switched on — passed itself, or
+/// stored to the binding's slot and taken out of it again, as 'if let
+/// found = extra { return found }' does. Where every way gives
+/// one, and the argument is only borrowed and destroyed, the block is
+/// given the field's address instead — of the payload, for an optional —
+/// and borrows what is there: 'load_borrow' at its top, 'end_borrow' for
+/// each destroy. The copies go. Shared by many threads, the object chosen
+/// was written by each on every call.
+///
+/// A way may give a copy of something read out of a borrow of the field,
+/// as the inlined getter of a dictionary does — 'parts[part] ?? whole',
+/// 'if let found = parts[part]' (#1165): the value of an entry, an element
+/// of the array of them. It lends where that is: each read made an address
+/// ('struct_element_addr', and 'array_element_ref' for an element, the
+/// buffer left as it is, shared or not), from the field's own.
+///
+/// A 'let' field is written once, by the initialiser, before anything can
+/// read it: so it is enough that the object it is in lives from each copy
+/// to every destroy, as BorrowHeld has it for a copy of its own, and that
+/// nothing on the way writes the field or takes it. Where the choice is
+/// handed on — returned, stored, consumed — it is left as it is.
+///
+/// Run last but for the pairing of releases with allocations, after the
+/// passes that reshape blocks — Simplify sends a '??' of an inlined call's
+/// optional straight to the payload's block, once the switch takes it — so
+/// that an address is a block's argument nowhere else.
+public final class LendChoices: SilFunctionPass {
+    public init() { }
+
+    public var name: String => "lend-choices"
+
+    public fn run(_ function: SilFunction) {
+        if function.type.isAsync || function.blocks.count < 3 {
+            return
+        }
+
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in function.blocks {
+            for successor in SilEdit.distinct(block.successors) {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        var uses: Uses? = none
+        var switches: BlockSwitches? = none
+        for block in function.blocks {
+            if block === function.entry || block.arguments.isEmpty {
+                continue
+            }
+
+            guard let from = predecessors[block], !from.isEmpty, from.allSatisfy({ p in p.terminator is BranchInst }) else {
+                continue
+            }
+
+            for k in 0..<block.arguments.count {
+                let argument = block.arguments[k]
+                if argument.isGuaranteed || argument.type.isTrivial || SilType.isIndirect(argument.type) {
+                    continue
+                }
+
+                // The cheap look first: every way in passes a copy made in its block.
+                if !from.allSatisfy({ p in LendChoices.copyPassed(p, k) != none }) {
+                    continue
+                }
+
+                let found = uses ?? Uses(function)
+                uses = found
+                let known = switches ?? BlockSwitches(function)
+                switches = known
+                if let arms = LendChoices.arms(argument, k, from, function, found, known) {
+                    LendChoices.lend(argument, k, arms, found)
+                    uses = none
+                }
+            }
+        }
+    }
+
+    /// The copy a block passes as the argument, made in the block: none for any other value.
+    static fn copyPassed(_ block: SilBlock, _ k: Int) -> SilInstruction? {
+        guard let branch = block.terminator as? BranchInst, k < branch.operands.count, let made = branch.operands[k] as? SilInstruction, made.block === block else {
+            return none
+        }
+
+        if let load = made as? LoadInst {
+            return load.kind == .Copy || (load.kind == .Take && load.address is AllocStackInst) ? load : none
+        }
+
+        return made is CopyValueInst ? made : none
+    }
+
+    /// A copy of an optional's payload, stored to a slot only to be taken
+    /// out again for the branch — 'if let found = extra { return found }',
+    /// inlined — and the store: none for any other value taken from a slot.
+    /// The slot is otherwise only destroyed and let go, where it holds
+    /// nothing: without the store and the take it holds nothing here too.
+    static fn stored(_ take: LoadInst, _ block: SilBlock, _ uses: Uses) -> (copy: CopyValueInst, store: StoreInst)? {
+        let slot = take.address
+        var store: StoreInst? = none
+        for user in uses.of(slot) {
+            if let found = user as? StoreInst, found.address === slot, store == none {
+                store = found
+            } else if !(user === take || user is DestroyAddrInst || user is DeallocStackInst) {
+                return none
+            }
+        }
+
+        guard let into = store, into.block === block, let copy = into.value as? CopyValueInst, copy.block === block, uses.of(copy).count == 1 else {
+            return none
+        }
+
+        // Nothing else has the slot between.
+        let from = SilEdit.indexOf(block.instructions, into)
+        let to = SilEdit.indexOf(block.instructions, take)
+        if from > to || uses.of(slot).contains(where: { u in u.block === block && u !== into && u !== take && SilEdit.indexOf(block.instructions, u) > from && SilEdit.indexOf(block.instructions, u) < to }) {
+            return none
+        }
+
+        return (copy: copy, store: into)
+    }
+
+    /// What each way in lends instead of its copy — the field's address,
+    /// and where it is of an optional's payload, which case — when the
+    /// argument may borrow from all of them: none when it may not.
+    static fn arms(_ argument: SilArgument, _ k: Int, _ from: SilBlock[>..], _ function: SilFunction, _ uses: Uses, _ switches: BlockSwitches) -> LentArm[>..]? {
+        // Only borrowed, and destroyed.
+        var destroys = Set<SilInstruction>()
+        for user in uses.of(argument) {
+            if user is DestroyValueInst {
+                _ = destroys.insert(user)
+            } else if Uses.consumes(user, argument) {
+                return none
+            }
+        }
+
+        if destroys.isEmpty {
+            return none
+        }
+
+        var arms: LentArm[>..] = []
+        for block in from {
+            guard let passed = LendChoices.copyPassed(block, k), uses.of(passed).count == 1 else {
+                return none
+            }
+
+            let branch = block.terminator as! BranchInst
+            if branch.operands.count(where: { $0 === passed }) != 1 {
+                return none
+            }
+
+            var copy = passed
+            var gone: SilInstruction[>..] = [passed]
+            if let take = passed as? LoadInst, take.kind == .Take {
+                guard let found = LendChoices.stored(take, block, uses) else {
+                    return none
+                }
+
+                copy = found.copy
+                gone = [found.copy, found.store, take]
+            }
+
+            var address: SilValue
+            var payloadCase: Int? = none
+            var parts: SilInstruction[>..] = []
+            if let load = copy as? LoadInst {
+                address = load.address
+            } else if let part = LendChoices.partOf((copy as! CopyValueInst).value) {
+                // A part of a borrowed field: a dictionary's value, 'd[k]' inlined.
+                address = part.root.address
+                parts = part.parts
+            } else {
+                // A payload of an optional field, switched on borrowed.
+                guard let payload = (copy as! CopyValueInst).value as? SilArgument, payload.block === block, payload.isGuaranteed, block.arguments.count == 1,
+                    let switched = switches.of(block), !switched.takes, !SilEdit.same(switched.defaultTarget, block), let borrow = switched.value as? LoadBorrowInst else {
+                    return none
+                }
+
+                let cases = switched.cases.filter({ c in c.target === block })
+                if cases.count != 1 {
+                    return none
+                }
+
+                address = borrow.address
+                payloadCase = cases[0].caseIndex
+            }
+
+            guard let field = BorrowHeld.letField(address) else {
+                return none
+            }
+
+            // The object lives, and nothing writes or takes the field, from the copy to every destroy.
+            var fields: RefElementAddrInst[>..] = [field]
+            guard let keepers = BorrowHeld.keepers(field.reference, function, switches, throughLets: true, &fields),
+                BorrowHeld.lives(copy, SilEdit.indexOf(block.instructions, copy), fields, destroys, keepers) else {
+                return none
+            }
+
+            arms.append(LentArm(block: block, gone: gone, address: address, payloadCase: payloadCase, parts: parts))
+        }
+
+        return arms
+    }
+
+    /// For a value read out of a borrow — a field of a struct, an element
+    /// of an array, as an inlined 'd[k]' reads a dictionary's value out of
+    /// its entries (#1165) — the borrow and the reads from it, the first
+    /// first: none for any other value.
+    static fn partOf(_ value: SilValue) -> (root: LoadBorrowInst, parts: SilInstruction[>..])? {
+        var parts: SilInstruction[>..] = []
+        var current = value
+        while parts.count < 16 {
+            if let borrow = current as? LoadBorrowInst {
+                parts.reverse()
+                return (root: borrow, parts: parts)
+            }
+
+            if let extract = current as? StructExtractInst {
+                parts.append(extract)
+                current = extract.value
+            } else if let extract = current as? TupleExtractInst {
+                parts.append(extract)
+                current = extract.value
+            } else if let element = current as? BuiltinInst, element.name == "array_get_borrowed", element.operands.count == 2, element.operands[0].type is ArrayType {
+                parts.append(element)
+                current = element.operands[0]
+            } else {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// Where a part read out of a borrow is, from where the borrow's value is, made before the block's branch.
+    static fn addressOf(_ part: SilInstruction, _ address: SilValue, _ block: SilBlock) -> SilValue {
+        var made: SilInstruction
+        if let extract = part as? StructExtractInst {
+            made = StructElementAddrInst(address, extract.fieldIndex)
+        } else if let extract = part as? TupleExtractInst {
+            made = TupleElementAddrInst(address, extract.element)
+        } else {
+            // Read where it is, as '&items[i]' lent is: the buffer left as it is, shared or not.
+            let element = part as! BuiltinInst
+            let reference = BuiltinInst("array_element_ref", .address(element.type), [address, element.operands[1]])
+            reference.inBounds = element.inBounds
+            made = reference
+        }
+
+        block.instructions.insert(SilEdit.placed(made, block, block.terminator!.location), at: block.instructions.count - 1)
+        return made
+    }
+
+    /// The argument becomes the address each way passes, borrowed at the top of its block.
+    static fn lend(_ argument: SilArgument, _ k: Int, _ arms: LentArm[>..], _ uses: Uses) {
+        let block = argument.block
+        let lent = SilArgument(block, .address(argument.type))
+        block.arguments[k] = lent
+        for arm in arms {
+            let branch = arm.block.terminator as! BranchInst
+            var address = arm.address
+            if let payloadCase = arm.payloadCase {
+                let payload = SilEdit.placed(EnumPayloadAddrInst(arm.address, payloadCase), arm.block, branch.location)
+                arm.block.instructions.insert(payload, at: arm.block.instructions.count - 1)
+                address = payload
+            }
+
+            for part in arm.parts {
+                address = LendChoices.addressOf(part, address, arm.block)
+            }
+
+            branch.setOperand(k, address)
+            for instruction in arm.gone {
+                SilEdit.remove(arm.block, instruction)
+            }
+
+            // The reads the copy was of, used by nothing else, go with it: the last first.
+            var gone = Set<SilInstruction>()
+            for instruction in arm.gone {
+                gone.insert(instruction)
+            }
+
+            var p = arm.parts.count - 1
+            while p >= 0 {
+                let part = arm.parts[p]
+                if uses.of(part).contains(where: { u in !gone.contains(u) }) {
+                    break
+                }
+
+                gone.insert(part)
+                SilEdit.remove(part.block!, part)
+                p -= 1
+            }
+        }
+
+        let location = arms[0].block.terminator!.location
+        let borrow = SilEdit.placed(LoadBorrowInst(lent), block, location)
+        block.instructions.insert(borrow, at: 0)
+        let users = uses.of(argument)
+        uses.redirect(argument, borrow)
+        for user in users {
+            if let destroy = user as? DestroyValueInst {
+                let destroyBlock = destroy.block!
+                destroyBlock.instructions[SilEdit.indexOf(destroyBlock.instructions, destroy)] = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+            }
+        }
+    }
+}
+
+/// A way into the block, what made the copy it passed, and what it lends instead.
+struct LentArm {
+    let block: SilBlock
+    let gone: SilInstruction[>..]
+    let address: SilValue
+    let payloadCase: Int?
+    let parts: SilInstruction[>..]
+}

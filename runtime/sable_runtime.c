@@ -232,6 +232,7 @@ void sable_runtime_start(void) {
 
     started = true;
     platform_start();
+    standard_input_start();
     leaks_start();
     sable_counting = getenv("SABLE_STATS") != NULL;
     observing = tracking || sable_counting;

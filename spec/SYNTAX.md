@@ -185,7 +185,16 @@ Module-level `let`s and `var`s, and types' static stored properties, are given
 their initial values once, on one thread, before `main` begins (and before a
 library's first function runs): each after the ones its initial value reads,
 itself or through the functions it calls, and otherwise in the order they are
-written. Reading one costs nothing but the read. Two that need each other have
+written. A package's come before those of the packages that import its
+modules, the program's own last, whichever package declares one and whether
+the program is compiled whole or unit by unit, so that one whose initial
+value registers something has done so before `main` (#1143). A library built
+for C has no `main`: its constructor gives them their values as it is loaded,
+a static library's as the program that links it starts, a shared one's as it
+is loaded, before C first calls into it, in the same order, the library's own
+package last (#1149). Reading one
+costs nothing but the read, but for a dependency's compiled apart, which
+checks first that it was set up. Two that need each other have
 no order, which is an error (S3411). A call through a protocol, or of a method
 subclasses override, may go to any of the program's types: what their own
 members read comes first too, where that leaves an order. For a value worked
@@ -241,7 +250,8 @@ T&<u32>             // relative reference, 4-byte offset from the field
 T&<u16 in pool>     // relative reference from a named pool base
 T&?                 // optional reference
 T[]                 // fixed-at-construction array
-T[8]                // fixed size, its elements inline where the array is
+T[8]                // fixed size, its elements inline where the array is;
+                    // made from a literal of 8 or one value repeated, T[8](repeating: v)
 T[..]  T[..64]      // inline capacity, resizable within it, its elements inline
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[>..]              // grow-only array
@@ -403,6 +413,12 @@ edit(v: &v)                         // may be written: '&'
 print(area(bounds))                 // read in place: plain
 let first = &bag.items[0]           // an 'Item&'
 ```
+
+A reference is read as what it refers to: a member of an `Item&` is the
+item's, and a reference to an optional, `Int?&` or `T?&`, unwraps as the
+optional does — `value!`, `if let`, `guard let`, `while let`, `value?.count`,
+`switch`, `match` and `if case let v?`. `&value!` is refused (S3060), as
+`&x!` of an optional is: what the optional holds is read out as a copy.
 
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
@@ -711,6 +727,17 @@ enum cases.
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
 - `@noncopy struct` makes the type move-only and may declare `deinit`.
+- A stored property's closure may be `@Sendable`, as a parameter's may
+  (§19): what is stored in it, by an initialiser, an assignment or its
+  initial value, is checked as an argument to such a parameter is, so the
+  struct may be Sendable, and what is read from it may be captured by a task
+  or passed on as `@Sendable`. A class's `let` may be one too.
+
+```sable
+struct Work: Sendable {
+    let run: @Sendable (Int) -> Int
+}
+```
 
 ```sable
 @noncopy struct Lock {
@@ -1724,6 +1751,26 @@ case "a" | "b" | "c"           // string alternatives
 case crc32Kind                 // a value in scope, compared with '=='
 case (crc32Kind, let rest)     // ... anywhere a pattern goes
 ```
+
+### Alternatives that bind
+
+The alternatives of one case, with `|` anywhere a pattern goes or with `,`
+between a case's patterns, may bind names, as long as every alternative binds
+the same names, each of the same type and with the same `let` or `var`. A name
+is one binding, which has the value of whichever alternative matched; the
+`where` and the body see it as they would in an arm of each alternative's own.
+
+```sable
+match shape {
+    case .Circle(let n) | .Square(let n) => n      // or: case .Circle(let n), .Square(let n)
+    case .Framed(.Circle(let n) | .Square(let n)) => n + 2
+    case .Dot => 0
+}
+```
+
+An alternative that leaves out a name another binds, or binds it as another
+type or the other of `let` and `var`, is an error (S6010): bind the name the
+same way in each, or give the alternatives arms of their own.
 
 ### Names in a case
 
@@ -2772,7 +2819,7 @@ awaited as the scope ends.
   what it captures must be Sendable, and a `var` is captured only by value
   (S3236). A closure parameter run as a task is declared `@Sendable`, and
   takes a closure written there, a named function, or another `@Sendable`
-  parameter. In an `unsafe` block the programmer vouches for what is shared.
+  parameter, payload or stored property. In an `unsafe` block the programmer vouches for what is shared.
   A thread's closure (`Thread.spawn`) and a parallel loop's are the same; one
   spawned on a `Thread.scope`'s scope may name a `var` of the function around
   it, if it is that thread's alone for the length of the scope. An `inout`
@@ -2916,7 +2963,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type, or of a union case's closure payload | Closure runs as a task: its captures are Sendable (§9, §19) |
+| `@Sendable` | type of a param of function type, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |

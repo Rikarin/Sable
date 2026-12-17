@@ -1,0 +1,419 @@
+module ChunkedArrayTests
+
+// Any number of arrays changed a chunk at a time (Sable.Concurrency): the
+// arrays held by ChunkedArrays, the body asking each for its chunk of the
+// run its thread was given. Each is the same, bit for bit, at every degree
+// and grain, and nothing is copied.
+
+import Sable.Concurrency
+import Sable.Testing
+import ConcurrencySupport
+
+// Where an array's elements lie, which a change that copied it would move.
+fn address<T>(_ xs: inout T[>..]) -> Int {
+    return xs.withMutablePointer { $0.address }
+}
+
+fn filled<T>(_ value: T, _ count: Int) -> T[>..] {
+    var xs: T[>..] = []
+    xs.append(repeating: value, count: count)
+    return xs
+}
+
+// A texel's value from its place, for every channel a different one.
+fn texel(_ i: Int, _ channel: Int) -> F64 {
+    return F64(i &* 31 &+ channel) * 0.37 + F64(channel)
+}
+
+// A bake's row of fifteen channels, each perhaps not there (empty).
+struct Channels {
+    let normals: ChunkedArray<F64>
+    let displacement: ChunkedArray<F32>
+    let occlusion: ChunkedArray<F64>
+    let bentNormals: ChunkedArray<F64>
+    let curvature: ChunkedArray<F64>
+    let thickness: ChunkedArray<F32>
+    let position: ChunkedArray<F64>
+    let worldNormals: ChunkedArray<F64>
+    let colour: ChunkedArray<U32>
+    let opacity: ChunkedArray<U8>
+    let edges: ChunkedArray<Bool>
+    let islands: ChunkedArray<I32>
+    let density: ChunkedArray<F64>
+    let ids: ChunkedArray<Int>
+    let tangentNormals: ChunkedArray<String>
+
+    // Every channel, or those whose number's bit is set in `present`.
+    init(_ count: Int, present: Int) {
+        fn size(_ channel: Int) -> Int {
+            return ((present >> channel) & 1) == 1 ? count : 0
+        }
+
+        normals = ChunkedArray(filled(0.0, size(0)))
+        displacement = ChunkedArray(filled(F32(0), size(1)))
+        occlusion = ChunkedArray(filled(0.0, size(2)))
+        bentNormals = ChunkedArray(filled(0.0, size(3)))
+        curvature = ChunkedArray(filled(0.0, size(4)))
+        thickness = ChunkedArray(filled(F32(0), size(5)))
+        position = ChunkedArray(filled(0.0, size(6)))
+        worldNormals = ChunkedArray(filled(0.0, size(7)))
+        colour = ChunkedArray(filled(U32(0), size(8)))
+        opacity = ChunkedArray(filled(U8(0), size(9)))
+        edges = ChunkedArray(filled(false, size(10)))
+        islands = ChunkedArray(filled(I32(-1), size(11)))
+        density = ChunkedArray(filled(0.0, size(12)))
+        ids = ChunkedArray(filled(-1, size(13)))
+        tangentNormals = ChunkedArray(filled("", size(14)))
+    }
+
+    var all: (any ChunkLending)[>..] {
+        get {
+            return [normals, displacement, occlusion, bentNormals, curvature, thickness, position, worldNormals, colour, opacity, edges, islands, density, ids, tangentNormals]
+        }
+    }
+}
+
+// Every texel of a row from the one set of rays: each channel there written
+// from it.
+fn bake(_ channels: Channels, _ run: ChunkRun, _ width: Int) {
+    let normals = channels.normals.chunk(run)
+    let displacement = channels.displacement.chunk(run)
+    let occlusion = channels.occlusion.chunk(run)
+    let bentNormals = channels.bentNormals.chunk(run)
+    let curvature = channels.curvature.chunk(run)
+    let thickness = channels.thickness.chunk(run)
+    let position = channels.position.chunk(run)
+    let worldNormals = channels.worldNormals.chunk(run)
+    let colour = channels.colour.chunk(run)
+    let opacity = channels.opacity.chunk(run)
+    let edges = channels.edges.chunk(run)
+    let islands = channels.islands.chunk(run)
+    let density = channels.density.chunk(run)
+    let ids = channels.ids.chunk(run)
+    let tangentNormals = channels.tangentNormals.chunk(run)
+    for x in 0..<run.count {
+        let i = run.startIndex + x
+        let ray = texel(i, 0)
+        if normals.count > 0 { normals[x] = ray }
+        if displacement.count > 0 { displacement[x] = F32(i % 100) }
+        if occlusion.count > 0 { occlusion[x] = ray * 2 }
+        if bentNormals.count > 0 { bentNormals[x] = texel(i, 3) }
+        if curvature.count > 0 { curvature[x] = texel(i, 4) * ray }
+        if thickness.count > 0 { thickness[x] = F32(i % 7) }
+        if position.count > 0 { position[x] = F64(i) }
+        if worldNormals.count > 0 { worldNormals[x] = texel(i, 7) }
+        if colour.count > 0 { colour[x] = U32(i & 0xFF) }
+        if opacity.count > 0 { opacity[x] = U8(i % 256) }
+        if edges.count > 0 { edges[x] = i % 3 == 0 }
+        if islands.count > 0 { islands[x] = I32(i / width) }
+        if density.count > 0 { density[x] = ray + 1 }
+        if ids.count > 0 { ids[x] = i }
+        if tangentNormals.count > 0 { tangentNormals[x] = "\(i)" }
+    }
+}
+
+@test(arguments: [0, 1, 2, 3, 8], [1, 3, 64])
+fn fifteenChannelsOfARowAreTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    let width = 37
+    let height = 23
+    let count = width * height
+    // Every channel, then some not there.
+    for present in [0x7FFF, 0x5A5A, 0x0001] {
+        var ids = filled(-1, ((present >> 13) & 1) == 1 ? count : 0)
+        let at = address(&ids)
+        let held = ChunkedArray(ids)
+        ids = []
+        let all = Channels(count, present: present)
+        var listed = all.all
+        listed.append(held)
+        parallelModifyChunks(of: width, in: listed, degree: degree, grain: grain) { run in
+            expect(run.count == width && run.stride == 1 && run.startIndex % width == 0)
+            bake(all, run, width)
+            let chunk = held.chunk(run)
+            for x in 0..<chunk.count {
+                chunk[x] = run.startIndex + x
+            }
+        }
+
+        var again = held.take()
+        let after = again.isEmpty ? at : address(&again)
+        expect(after == at, "the array was copied")
+        expect(again.isEmpty == (((present >> 13) & 1) == 0))
+        let normals = all.normals.take()
+        let displacement = all.displacement.take()
+        let curvature = all.curvature.take()
+        let edges = all.edges.take()
+        let islands = all.islands.take()
+        let tangentNormals = all.tangentNormals.take()
+        let bakedIds = all.ids.take()
+        expect(normals.count == ((present & 1) == 1 ? count : 0))
+        for i in 0..<count {
+            if !again.isEmpty {
+                expect(again[i] == i)
+            }
+
+            if !normals.isEmpty {
+                expect(normals[i].bits == texel(i, 0).bits)
+            }
+
+            if !displacement.isEmpty {
+                expect(displacement[i] == F32(i % 100))
+            }
+
+            if !curvature.isEmpty {
+                expect(curvature[i].bits == (texel(i, 4) * texel(i, 0)).bits)
+            }
+
+            if !edges.isEmpty {
+                expect(edges[i] == (i % 3 == 0))
+            }
+
+            if !islands.isEmpty {
+                expect(islands[i] == I32(i / width))
+            }
+
+            if !tangentNormals.isEmpty {
+                expect(tangentNormals[i] == "\(i)")
+            }
+
+            if !bakedIds.isEmpty {
+                expect(bakedIds[i] == i)
+            }
+        }
+    }
+}
+
+@test(arguments: [0, 1, 2, 5])
+fn runsOfWhatEachThreadTakesCoverEachPlaceOnce(_ degree: Int) {
+    let xs = ChunkedArray(filled(0, 100))
+    let ys = ChunkedArray((0..<100).map { "\($0)" })
+    parallelModifyChunks(of: 0, in: [xs, ys], degree: degree, grain: 7) { run in
+        expect(run.count >= 7 || run.startIndex + run.count == 100)
+        let x = xs.chunk(run)
+        let y = ys.chunk(run)
+        expect(x.count == run.count && y.startIndex == run.startIndex)
+        x.modifyEach { $0 += 1 }
+        y.modifyEach { $0 += "!" }
+    }
+
+    expect(xs.take() == filled(1, 100))
+    expect(ys.take() == (0..<100).map { "\($0)!" })
+}
+
+@test(arguments: [0, 1, 2, 3, 8], [1, 2, 16])
+fn columnsOfManyArraysAreTheSameAtEveryDegree(_ degree: Int, _ grain: Int) {
+    let width = 29
+    let height = 41
+    let image = ChunkedArray((0..<width * height).map { F64($0 % 13) * 0.1 })
+    let sums = ChunkedArray(filled(0.0, width * height))
+    let marks = ChunkedArray(filled(-1, width * height))
+    let absent = ChunkedArray<Bool>([])
+    let steps = ChunkedArray(filled(0, width * height))
+    parallelModifyChunks(columnsOf: width, in: [image, sums, marks, absent, steps], degree: degree, grain: grain) { run in
+        expect(run.stride == width && run.count == height && run.startIndex < width)
+        let from = image.chunk(run)
+        let to = sums.chunk(run)
+        let mark = marks.chunk(run)
+        let step = steps.chunk(run)
+        expect(absent.chunk(run).count == 0 && from.stride == width)
+        var total = 0.0
+        for i in 0..<from.count {
+            total += from[i]
+            to[i] = total
+            mark[i] = run.startIndex
+            step[i] = i
+        }
+    }
+
+    let summed = sums.take()
+    let marked = marks.take()
+    let stepped = steps.take()
+    for x in 0..<width {
+        var sum = 0.0
+        for y in 0..<height {
+            let i = y * width + x
+            sum += F64(i % 13) * 0.1
+            expect(summed[i].bits == sum.bits)
+            expect(marked[i] == x && stepped[i] == y)
+        }
+    }
+}
+
+@test
+fn aChunkAskedTwiceIsOfTheSamePlaces() {
+    let xs = ChunkedArray([1, 2, 3, 4])
+    parallelModifyChunks(of: 2, in: [xs]) { run in
+        let a = xs.chunk(run)
+        let b = xs.chunk(run)
+        a[0] += 10
+        expect(b[0] == a[0] && b.startIndex == a.startIndex)
+    }
+
+    expect(xs.take() == [11, 2, 13, 4])
+}
+
+@test
+fn noArraysOrEmptyOnesHaveNoRuns() {
+    let calls = Atomic(0)
+    parallelModifyChunks(of: 4, in: []) { _ in calls.add(1) }
+    let a = ChunkedArray<Int>([])
+    parallelModifyChunks(of: 4, in: [a]) { _ in calls.add(1) }
+    parallelModifyChunks(columnsOf: 3, in: [a]) { _ in calls.add(1) }
+    expect(calls.load() == 0)
+}
+
+@test
+fn anErrorIsThrownAndTheArraysGivenBack() {
+    let a = ChunkedArray((0..<1000).toArray())
+    let b = ChunkedArray((0..<1000).toArray())
+    expectThrows(Bad(10)) {
+        try parallelModifyChunks(of: 10, in: [a, b]) { (run) throws in
+            if run.startIndex == 100 {
+                throw Bad(10)
+            }
+
+            b.chunk(run)[0] = a.chunk(run)[0]
+        }
+    }
+
+    expectThrows(Bad(3)) {
+        try parallelModifyChunks(columnsOf: 10, in: [a, b]) { (_) throws in
+            throw Bad(3)
+        }
+    }
+
+    // Given back: another loop may have them, and they may be taken.
+    parallelModifyChunks(of: 500, in: [a, b]) { run in
+        a.chunk(run)[0] = -1
+    }
+
+    let taken = a.take()
+    expect(taken.count == 1000 && taken[0] == -1 && taken[500] == -1)
+    expect(b.take().count == 1000)
+}
+
+@test
+fn aChunkKeptAfterTheBodyIsEmpty() {
+    let xs = ChunkedArray([1, 2, 3, 4])
+    let kept = Mutex<ArrayChunk<Int>[>..]>([])
+    parallelModifyChunks(of: 2, in: [xs], degree: 1) { run in
+        let chunk = xs.chunk(run)
+        unsafe {
+            kept.withLock { $0.append(chunk) }
+        }
+    }
+
+    for chunk in kept.withLock({ $0 }) {
+        expect(chunk.count == 0)
+    }
+
+    expect(xs.take() == [1, 2, 3, 4])
+}
+
+@test(arguments: [1, 4])
+fn aThreadsChunkIsLentAgainNotMadeAgain(_ degree: Int) {
+    // A thread's run keeps the chunk it made of each array, empty between
+    // bodies, and lends it again: as many chunks of an array as threads,
+    // however many rows.
+    let xs = ChunkedArray(filled(0, 400))
+    let ys = ChunkedArray(filled(0, 400))
+    let seen = Mutex<ArrayChunk<Int>[>..]>([])
+    parallelModifyChunks(of: 4, in: [xs, ys], degree: degree) { run in
+        let x = xs.chunk(run)
+        unsafe {
+            seen.withLock { all in
+                // Each before it of this thread was ended as its body returned.
+                for chunk in all where chunk === x {
+                    expect(chunk.count == 4)
+                }
+
+                if !all.contains(where: { $0 === x }) {
+                    all.append(x)
+                }
+            }
+        }
+
+        x[0] = run.startIndex
+        ys.chunk(run)[3] = run.startIndex
+    }
+
+    let made = seen.withLock { $0 }
+    expect(made.count >= 1 && made.count <= degree, "\(made.count) chunks")
+    for chunk in made {
+        expect(chunk.count == 0)
+    }
+
+    let x = xs.take()
+    let y = ys.take()
+    for row in 0..<100 {
+        expect(x[row * 4] == row * 4 && y[row * 4 + 3] == row * 4)
+    }
+}
+
+@test
+fn aChunkKeptFromAnEarlierBodyIsEmptyUntilAskedForAgain() {
+    let xs = ChunkedArray([1, 2, 3, 4, 5, 6])
+    let kept = Mutex<ArrayChunk<Int>[>..]>([])
+    parallelModifyChunks(of: 2, in: [xs], degree: 1) { run in
+        unsafe {
+            kept.withLock { all in
+                for chunk in all {
+                    expect(chunk.count == 0)
+                }
+            }
+        }
+
+        let chunk = xs.chunk(run)
+        chunk[1] = run.startIndex
+        unsafe {
+            kept.withLock { $0.append(chunk) }
+        }
+    }
+
+    expect(xs.take() == [1, 0, 3, 2, 5, 4])
+}
+
+@test
+fn anArrayListedTwiceStopsTheProgram() {
+    expectPanic("lent to a loop already") {
+        let xs = ChunkedArray([1, 2])
+        parallelModifyChunks(of: 1, in: [xs, xs]) { _ in }
+    }
+}
+
+@test
+fn anArrayNotListedHasNoChunk() {
+    expectPanic("not one the run's loop lists") {
+        let xs = ChunkedArray([1, 2])
+        let ys = ChunkedArray([3, 4])
+        parallelModifyChunks(of: 1, in: [xs]) { run in
+            _ = ys.chunk(run)
+        }
+    }
+}
+
+@test
+fn anArrayIsLentToOneLoopAtATime() {
+    expectPanic("lent to a loop already") {
+        let xs = ChunkedArray([1, 2])
+        parallelModifyChunks(of: 1, in: [xs]) { _ in
+            parallelModifyChunks(of: 1, in: [xs]) { _ in }
+        }
+    }
+
+    expectPanic("lent to a loop") {
+        let xs = ChunkedArray([1, 2])
+        parallelModifyChunks(of: 1, in: [xs]) { _ in
+            _ = xs.take()
+        }
+    }
+}
+
+@test
+fn arraysOfDifferentCountsStopTheProgram() {
+    expectPanic("arrays of 2 and 3 elements") {
+        let xs = ChunkedArray([1, 2, 3])
+        let ys = ChunkedArray([1, 2])
+        parallelModifyChunks(of: 1, in: [xs, ys]) { _ in }
+    }
+}

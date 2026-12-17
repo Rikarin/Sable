@@ -1,0 +1,181 @@
+module KeyTests
+
+import Sable.DependencyInjection
+import Sable.Testing
+
+@derive(Equatable, Hashable, Debug)
+enum Region: Sendable {
+    West
+    East
+    North
+}
+
+@immutable
+final class Store {
+    let name: String
+    init(_ name: String) { self.name = name }
+}
+
+@test(arguments: [
+    (ServiceKey(Int.self, key: Region.West), ServiceKey(Int.self, key: Region.West), true),
+    (ServiceKey(Int.self, key: Region.West), ServiceKey(Int.self, key: Region.East), false),
+    (ServiceKey(Int.self, key: 1), ServiceKey(Int.self, key: "1"), false),
+    (ServiceKey(Int.self, key: 1), ServiceKey(Int.self, key: 1), true),
+    (ServiceKey(Int.self, key: "a"), ServiceKey(String.self, key: "a"), false),
+    (ServiceKey(Int.self), ServiceKey(Int.self, key: "a"), false),
+    (ServiceKey(Int.self, key: "a"), ServiceKey(Int.self), false),
+    (ServiceKey(Int.self), ServiceKey(Int.self), true),
+    (ServiceKey(Int.self, key: AnyKey()), ServiceKey(Int.self, key: AnyKey()), true)
+])
+fn keysAreTheSameOfOneTypeAndEqual(_ left: ServiceKey, _ right: ServiceKey, _ same: Bool) {
+    expect((left == right) == same)
+    if same {
+        expect(left.hashValue == right.hashValue)
+    }
+}
+
+@test
+fn aKeyIsSaidAsItIs() {
+    assertEqual(ServiceKey(Int.self, key: "en").description(), "Int (\"en\")")
+    assertEqual(ServiceKey(Int.self, key: 7).description(), "Int (7)")
+    assertEqual(ServiceKey(Int.self, key: AnyKey()).description(), "Int (AnyKey)")
+    assertEqual(ServiceKey(Int.self).debugDescription(), "Int")
+    assertEqual("[\(ServiceKey(Int.self, key: 7):<9)]", "[Int (7)  ]")
+}
+
+@test
+fn anOptionalKeyIsWhatItHolds() {
+    let name: String? = "en"
+    expect(ServiceKey(Int.self, key: name) == ServiceKey(Int.self, key: "en"))
+    let nothing: String? = none
+    expect(ServiceKey(Int.self, key: nothing) == ServiceKey(Int.self))
+    expect(ServiceKey(Int.self, key: nothing).key == none)
+}
+
+@test
+fn anyHashableValueIsAKey() {
+    var services = ServiceCollection()
+    services.addSingleton(Store.self, key: Region.West) { _scope in Store("west") }
+    services.addSingleton(Store.self, key: Region.East) { _scope in Store("east") }
+    services.addSingleton(Store.self, key: 1) { _scope in Store("one") }
+    services.addSingleton(Store.self, key: "1") { _scope in Store("\"one\"") }
+    services.addTransient(Store.self) { _scope in Store("plain") }
+    let provider = try! services.build()
+    assertEqual((try! provider.resolve(Store.self, key: Region.West)).name, "west")
+    assertEqual((try! provider.resolve(Store.self, key: Region.East)).name, "east")
+    assertEqual((try! provider.resolve(Store.self, key: 1)).name, "one")
+    assertEqual((try! provider.resolve(Store.self, key: "1")).name, "\"one\"")
+    assertEqual((try! provider.resolve(Store.self)).name, "plain")
+    expect(try! provider.resolve(Store.self, key: Region.West) === (try! provider.resolve(Store.self, key: Region.West)))
+    expect((try! provider.find(Store.self, key: Region.North)) == none)
+    expect(provider.contains(Store.self, key: Region.East))
+    expect(!provider.contains(Store.self, key: 2))
+    expectThrows(saying: "nothing provides KeyTests.Store (North)") { _ = try provider.resolve(Store.self, key: Region.North) }
+
+    provider.withScope { scope in
+        let stores = scope.keyed(Store.self, by: Region.self)
+        assertEqual(stores.keys, [Region.West, Region.East])
+        assertEqual((try! stores.resolve(.East)).name, "east")
+        assertEqual(scope.keyed(Store.self, by: Int.self).keys, [1])
+        assertEqual(scope.keyed(Store.self, by: String.self).keys, ["1"])
+    }
+}
+
+@test
+fn registrationsOfAKeyAreRemovedReplacedAndDecoratedByIt() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, key: Region.West, value: "west")
+    services.addSingleton(String.self, key: Region.East, value: "east")
+    services.addTransient(Int.self, key: 1) { _scope in 1 }
+    services.addTransient(Int.self, key: 2) { _scope in 2 }
+    services.decorate(String.self, key: Region.East) { inner, _scope in inner + "!" }
+    services.replaceTransient(Int.self, key: 2) { _scope in 22 }
+    services.remove(Int.self, key: 1)
+    expect(services.contains(String.self, key: Region.West))
+    expect(!services.contains(Int.self, key: 1))
+    let provider = try! services.build()
+    assertEqual(try! provider.resolve(String.self, key: Region.West), "west")
+    assertEqual(try! provider.resolve(String.self, key: Region.East), "east!")
+    assertEqual(try! provider.resolveAll(Int.self, key: 2), [22])
+    expect(try! provider.find(Int.self, key: 1) == none)
+}
+
+@test
+fn anyKeyAnswersEveryKeyWithTheKeyItWasAskedFor() {
+    var services = ServiceCollection()
+    services.addSingleton(Store.self, key: AnyKey()) { scope in Store("any \(scope.serviceKey!)") }
+    services.addSingleton(Store.self, key: "main") { _scope in Store("main") }
+    services.addScoped(Int.self, key: AnyKey()) { scope in scope.serviceKey as? Int ?? -1 }
+    let provider = try! services.build()
+
+    // The key's own registration first; each key's singleton once.
+    assertEqual((try! provider.resolve(Store.self, key: "main")).name, "main")
+    let west = try! provider.resolve(Store.self, key: Region.West)
+    assertEqual(west.name, "any West")
+    expect(west === (try! provider.resolve(Store.self, key: Region.West)))
+    expect(west !== (try! provider.resolve(Store.self, key: Region.East)))
+    assertEqual((try! provider.resolve(Store.self, key: 3)).name, "any 3")
+    assertEqual((try! provider.resolveAll(Store.self, key: "other")).map { $0.name }, ["any other"])
+
+    // Not what is asked for without a key, and not one of the keys there are.
+    expect(try! provider.find(Store.self) == none)
+    expect(!provider.contains(Store.self))
+
+    provider.withScope { scope in
+        expect(scope.serviceKey == none)
+        assertEqual(try! scope.resolve(Int.self, key: 40), 40)
+        assertEqual(try! scope.resolve(Int.self, key: "x"), -1)
+        assertEqual(scope.keyed(Store.self, by: String.self).keys, ["main"])
+        expect(scope.keyed(Store.self, by: AnyKey.self).keys.isEmpty)
+        assertEqual((try! scope.keyed(Store.self, by: Region.self).resolve(.North)).name, "any North")
+    }
+
+    // A scope's own registrations ask the provider's AnyKey for the rest.
+    try! provider.withScope(adding: { $0.addSingleton(Store.self, key: "own") { _scope in Store("own") } }) { scope in
+        assertEqual((try! scope.resolve(Store.self, key: "own")).name, "own")
+        assertEqual((try! scope.resolve(Store.self, key: "else")).name, "any else")
+    }
+
+    try! provider.withScope(adding: { $0.addTransient(Store.self, key: AnyKey()) { scope in Store("inner \(scope.serviceKey!)") } }) { scope in
+        assertEqual((try! scope.resolve(Store.self, key: 5)).name, "inner 5")
+        assertEqual((try! scope.resolve(Store.self, key: "main")).name, "main")
+    }
+}
+
+@test
+fn aDependencyOfAKeyAnyKeyAnswersIsThere() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, key: AnyKey()) { scope in "\(scope.serviceKey!)" }
+    services.add(.of(Int.self, .Singleton, from: [ServiceDependency(String.self, key: Region.East)]) { scope in
+        (try scope.resolve(String.self, key: Region.East)).count
+    })
+
+    let provider = try! services.build()
+    assertEqual(try! provider.resolve(Int.self), 4)
+
+    var missing = ServiceCollection()
+    missing.add(.of(Int.self, .Singleton, from: [ServiceDependency(String.self, key: Region.East)]) { _scope in 0 })
+    expectThrows(saying: "the services cannot be provided: nothing provides String (East): Int -> String (East)") { _ = try missing.build() }
+}
+
+// ---- Keys @injectable writes --------------------------------------------------
+
+@injectable
+struct Regional {
+    @keyed(Region.West)
+    let west: String
+
+    @keyed(7)
+    let seven: String?
+}
+
+@test
+fn anInjectableTypeAsksForKeysOfAnyType() {
+    var services = ServiceCollection()
+    services.addSingleton(String.self, key: Region.West, value: "west")
+    services.addTransient(Regional.self)
+    let provider = try! services.build()
+    let regional = try! provider.resolve(Regional.self)
+    expect(regional.west == "west" && regional.seven == none)
+    assertEqual(Regional.dependencies().map { "\($0.key)" }.joined(separator: ", "), "String (West), String (7)")
+}

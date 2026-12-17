@@ -1,0 +1,151 @@
+# Sable.Net.Quic in the QUIC interop runner
+# (github.com/quic-interop/quic-interop-runner, at RUNNER_COMMIT below)
+# against other implementations (#225): the endpoint's image
+# (tools/conformance/quic, README.md there) built from this checkout, added
+# to the runner's implementations, then run both ways, Sable's server with
+# each peer's client and each peer's server with Sable's client, for the
+# cases asked for (by default those #225 must pass, against quiche and
+# quinn). The runner's logs, qlogs, pcaps and results are uploaded; the
+# summary is a table of them (tools/conformance/quic/results.py), and a case
+# asked for that did not pass for a pair, unsupported (127) included, fails
+# the run. On request only (gh workflow run quic-interop.yml --ref <branch>,
+# `-f cases=handshake,retry -f peers=quinn` to narrow it): it runs others'
+# images from Docker Hub, and their latest, so it is neither a pull
+# request's check nor a nightly one.
+name: QUIC interop
+
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: The runner's test cases, comma-separated; each must pass both ways with each peer
+        required: false
+        default: handshake,transfer,retry,resumption,zerortt,chacha20,multiplexing,connectionmigration
+      peers:
+        description: The implementations of the runner's implementations_quic.json Sable is run against, comma-separated
+        required: false
+        default: quiche,quinn
+
+concurrency:
+  group: quic-interop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The runner's master when it was pinned (2026-12-12); moved by hand.
+  RUNNER_COMMIT: 1458e18e271c55dae8acc972ee54714296b60c8f
+  CASES: ${{ inputs.cases || 'handshake,transfer,retry,resumption,zerortt,chacha20,multiplexing,connectionmigration' }}
+  PEERS: ${{ inputs.peers || 'quiche,quinn' }}
+
+jobs:
+  interop:
+    name: Sable against ${{ inputs.peers || 'quiche,quinn' }}
+    # Ubuntu 26.04, as the runner's own CI: its compose file needs Docker
+    # Engine 28.1 or later (interface_name), which 24.04's image does not
+    # have, and its checks Wireshark 4.4 or later, where 24.04 has 4.2.
+    runs-on: ubuntu-26.04
+    # The image's build (the release's compiler, the endpoint's) takes a
+    # quarter of an hour; each pair's cases, a few minutes.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner's own CI runs it on Python 3.12.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The simulator's networks have IPv6 addresses.
+      - name: Enable IPv6 in Docker's networks
+        run: sudo modprobe ip6table_filter
+
+      # tshark reads the simulator's pcaps for the runner's checks.
+      - name: Install tshark
+        run: |
+          bash tools/ci/apt-update.sh
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tshark
+          tshark --version | head -n 1
+          version=$(tshark --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+          if dpkg --compare-versions "$version" lt 4.4; then
+            echo "::error::tshark $version: the runner's checks need Wireshark 4.4 or later"
+            exit 1
+          fi
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker compose version
+
+      # The pinned release (tools/bootstrap/release.txt) builds the endpoint
+      # from this checkout's lib/ and runtime/, as the Dockerfile says.
+      - name: Build the endpoint's image
+        run: |
+          version=$(awk '$1 == "version" { print $2 }' tools/bootstrap/release.txt)
+          docker build --build-arg "VERSION=$version" -f tools/conformance/quic/Dockerfile -t sable-quic-interop .
+
+      - name: Set up the runner
+        env:
+          RUNNER: ${{ runner.temp }}/quic-interop-runner
+        run: |
+          git init -q "$RUNNER"
+          git -C "$RUNNER" fetch -q --depth 1 https://github.com/quic-interop/quic-interop-runner "$RUNNER_COMMIT"
+          git -C "$RUNNER" checkout -q FETCH_HEAD
+          python -m pip install -q -U pip
+          python -m pip install -q -r "$RUNNER/requirements.txt"
+          # The endpoint's image, local: the runner takes its name as it is.
+          jq '. + { "sable": { "image": "sable-quic-interop", "url": "https://github.com/Rikarin/Sable", "role": "both" } }' \
+            "$RUNNER/implementations_quic.json" > "$RUNNER_TEMP/implementations_quic.json"
+          mv "$RUNNER_TEMP/implementations_quic.json" "$RUNNER/implementations_quic.json"
+          # The simulator's image and the peers', pulled before the first
+          # case rather than inside its time.
+          docker pull -q martenseemann/quic-network-simulator
+          for peer in ${PEERS//,/ }; do
+            image=$(jq -r --arg peer "$peer" '.[$peer].image // empty' "$RUNNER/implementations_quic.json")
+            if [ -z "$image" ]; then
+              echo "::error::$peer is not in the runner's implementations_quic.json"
+              exit 1
+            fi
+            docker pull -q "$image"
+          done
+
+      # Each way its own log directory and results; the runner's exit status
+      # (the number of failed cases) is not the verdict, the results are:
+      # a pair it skipped has none. -n: no case of a peer that failed with
+      # every other is marked unsupported in its place.
+      - name: Sable's server, the peers' clients
+        working-directory: ${{ runner.temp }}/quic-interop-runner
+        run: |
+          python run.py -d -s sable -c "$PEERS" -t "$CASES" -n "sable,$PEERS" \
+            -l logs/sable-server -j sable-server.json 2>&1 | tee sable-server.txt || true
+
+      - name: The peers' servers, Sable's client
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/quic-interop-runner
+        run: |
+          python run.py -d -s "$PEERS" -c sable -t "$CASES" -n "sable,$PEERS" \
+            -l logs/sable-client -j sable-client.json 2>&1 | tee sable-client.txt || true
+
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: quic-interop-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/quic-interop-runner/logs/
+            ${{ runner.temp }}/quic-interop-runner/sable-*.json
+            ${{ runner.temp }}/quic-interop-runner/sable-*.txt
+
+      - name: Summarise
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER: ${{ runner.temp }}/quic-interop-runner
+        run: |
+          {
+            echo "### Sable against $PEERS (quic-interop-runner ${RUNNER_COMMIT:0:12})"
+            echo
+            python3 -I tools/conformance/quic/results.py --cases "$CASES" --peers "$PEERS" \
+              "$RUNNER/sable-server.json" "$RUNNER/sable-client.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

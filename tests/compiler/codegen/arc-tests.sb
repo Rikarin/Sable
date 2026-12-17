@@ -214,6 +214,8 @@ fn main() {
 //=== an-element-bound-by-reference-and-only-read-is-read
 // 'p' is a read: held unmanaged, the element read in place, no element
 // address and no modify access, but in 'written', which writes through it.
+// A closure binds one into an array of its own: into one it captured, or an
+// object's, it is used only where it is made (S3067).
 module Test
 struct Heavy {
     var a: Int = 1
@@ -234,10 +236,11 @@ fn captured() -> Int {
     s.items.append(Heavy())
     s.items.append(Heavy(a: 2, l0: [1, 2, 3], l1: []))
     return run {
+        let items = s.items
         var sum = 0
         var i = 0
-        while i < s.items.count {
-            let p = &s.items[i]
+        while i < items.count {
+            let p = &items[i]
             sum += p.a
             i += 1
         }
@@ -717,8 +720,10 @@ fn main() {
 // are loaded before it: no slot, no copy ('bound', 'branched', 'heavy').
 // The callback writes the element it is given; the fields read after it
 // are as they were bound. 'wholeAfter' hands the element on after the
-// callback, so it keeps a copy, made once, straight into its slot; 'writes'
-// lends it to a function that writes the array, so keeps a copy too.
+// callback, and 'writes' lends it to a function that writes the array:
+// 'readA' and 'restyle' read only fields of bits of it, so each is lent a
+// slot holding those alone, copied before the write, and no copy of the
+// element is made (#1061).
 module Test
 struct Style {
     var a: F32 = 0
@@ -2708,7 +2713,9 @@ fn main() {
 //=== forcing-an-owned-optional-takes-its-payload-in-optimised-sil
 //@ source: forcing-an-owned-optional-takes-its-payload
 //@ run: dump sil -O --function Test.main
-//@ view: grep switch_enum
+//@ view: grep switch_enum|= enum|cond_fail
+// The optional is never made: each way out of the inlined 'find' goes
+// straight to the force's case, the payload to its read, none to the trap.
 //=== forcing-an-owned-optional-takes-its-payload-counted
 //@ source: forcing-an-owned-optional-takes-its-payload
 //@ run: run
@@ -3635,6 +3642,177 @@ fn main() {
         print("is \(ask(owner))")
     }
 }
+//=== an-optional-in-an-objects-field-is-asked-in-place
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1136: whether an optional in an object's field holds a value is asked
+// where it is, and a method that writes nothing is called on what it holds
+// there: neither copies the struct out, which retained every reference in
+// it. 'box.laid == none' and the rest retain nothing.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Laid {
+    var a: Item[>..]
+    var b: Item[>..]
+    var c: String
+    var n: Int
+
+    @inline(never)
+    fn first() -> Int => a[0].name + b.count + n
+}
+
+final class Box {
+    var laid: Laid? = none
+    init() { }
+
+    @inline(never) fn isNone() -> Bool => laid == none
+    @inline(never) fn isSome() -> Bool => laid != none
+
+    @inline(never) fn ifLet() -> Int {
+        if let _ = laid {
+            return 1
+        }
+
+        return 0
+    }
+
+    @inline(never) fn bang() -> Int => laid!.first()
+    @inline(never) fn chain() -> Int => laid?.first() ?? 0
+
+    @inline(never) fn guardLet() -> Int {
+        guard let laid = laid else {
+            return 0
+        }
+
+        return laid.first()
+    }
+}
+
+@main
+fn main() {
+    let box = Box()
+    var a: Item[>..] = []
+    a.append(Item(1))
+    var b: Item[>..] = []
+    b.append(Item(2))
+    var total = box.isNone() ? 1 : 0
+    total += box.chain() + box.guardLet() + box.ifLet()
+    box.laid = Laid(a: a, b: b, c: "laid \(a.count)", n: 10)
+    for _ in 0..<100 {
+        total += box.isNone() ? 1 : 0
+        total += box.isSome() ? 1 : 0
+        total += box.ifLet()
+        total += box.bang()
+        total += box.chain()
+        total += box.guardLet()
+    }
+
+    print(total)
+    box.laid = none
+    print(box.isSome())
+}
+//=== an-optional-in-an-objects-field-is-asked-in-place-counted
+//@ source: an-optional-in-an-objects-field-is-asked-in-place
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-optional-in-an-objects-field-is-asked-in-place-in-optimised-sil
+//@ source: an-optional-in-an-objects-field-is-asked-in-place
+//@ run: dump sil -O --function Test.Box.isNone --function Test.Box.isSome --function Test.Box.ifLet --function Test.Box.bang --function Test.Box.chain --function Test.Box.guardLet
+//@ view: grep ^sil @|load \[copy|load_borrow|copy_value|destroy_value|end_borrow
+//=== an-optional-in-an-objects-field-outlives-what-changes-the-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The borrow lasts only where nothing on the way writes the field: each of
+// these lets go of what the field held while what it holds is used, which
+// the copy keeps alive until it is read.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+var current: Box? = none
+
+struct Laid {
+    var a: Item[>..]
+    var b: Item[>..]
+    var n: Int
+
+    @inline(never)
+    fn first() -> Int {
+        current!.laid = none
+        let read = a[0].name + b[0].name + n
+        print("read \(read)")
+        return read
+    }
+}
+
+final class Box {
+    var laid: Laid? = none
+    init() { }
+
+    @inline(never) fn clear() -> Int {
+        laid = none
+        return 0
+    }
+
+    @inline(never) fn bang() -> Int => laid!.first()
+    @inline(never) fn chain() -> Int => laid?.first() ?? 0
+
+    @inline(never) fn guardLet() -> Int {
+        guard let laid = laid else {
+            return 0
+        }
+
+        return laid.first()
+    }
+
+    @inline(never) fn ifLetCleared() -> Int {
+        if let laid = laid {
+            let gone = clear()
+            let read = laid.a[0].name + laid.n + gone
+            print("read \(read)")
+            return read
+        }
+
+        return 0
+    }
+}
+
+fn fill(_ box: Box, _ k: Int) {
+    var a: Item[>..] = []
+    a.append(Item(10 * k + 1))
+    var b: Item[>..] = []
+    b.append(Item(10 * k + 2))
+    box.laid = Laid(a: a, b: b, n: 100 * k)
+}
+
+@main
+fn main() {
+    let box = Box()
+    current = box
+    let asked: ((Box) -> Int)[>..] = [
+        { $0.bang() },
+        { $0.chain() },
+        { $0.guardLet() },
+        { $0.ifLetCleared() },
+    ]
+    for (i, ask) in asked.enumerated() {
+        fill(box, i + 1)
+        print("is \(ask(box)), now \(box.laid == none ? "none" : "some")")
+    }
+
+    current = none
+}
 //=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -3888,9 +4066,10 @@ fn main() { let t = Tree()
 //=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
 // What #788 left (#1061): an element lent, or an entry of its inline array
 // read, inside an 'if' is read where the array holds it, its borrow ended on
-// each way out; after the call, an entry is the one loaded before it. Only
-// 'lentAfter' and 'lentAfterInABranch' copy the element: an out-of-line
-// function is lent it once the array may have changed.
+// each way out; after the call, an entry is the one loaded before it. Once
+// the array may have changed, 'lentAfter' and 'lentAfterInABranch' lend
+// 'edge' a slot of their own that holds only the entry it reads, copied
+// before the call: not the element whole.
 module Test
 
 // 416 bytes of plain data, as Anbu's LayoutStyle.
@@ -4020,7 +4199,240 @@ fn main() {
 //=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call-in-optimised-sil
 //@ source: a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
 //@ run: dump sil -O --function Test.Pass.covered --function Test.Pass.lentInABranch --function Test.Pass.edgeReadInABranch --function Test.Pass.edgeReadAfter --function Test.Pass.lentAfter --function Test.Pass.lentAfterInABranch --function Test.Pass.unboundInABranch --function Test.Pass.inPlaceInABranch
-//@ view: grep ^sil @|alloc_stack \$Test|array_get|load_borrow|end_borrow
+//@ view: grep ^sil @|alloc_stack .*\$Test|array_get|array_set|load_borrow|end_borrow
+//=== an-element-lent-after-a-call-is-given-only-what-the-callee-reads
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// Lent to a function out of line after a call that may change its array, an
+// element is not copied whole where the function reads only parts of bits of
+// it ('edge', 'corner', 'sum', 'deep'): those parts are copied before the
+// call into a slot of their own, which the function is lent (#1061). An
+// entry's index the function works out of its parameters ('k & 3') is worked
+// out before the call too. 'change' leaves the tree, writes the element,
+// replaces the array, empties it, writes entries, or lets go of the tree:
+// what each function reads is what the element held as it was bound.
+// 'wholeAfter' lends it to one that reads its references, 'lentOnward' to one
+// that lends it on, and 'lentInALoop' at an index not known before the call;
+// 'throughOwner' and 'taken' read an array whose changes are not followed:
+// those copy it whole, as before.
+module Test
+
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { gone += 1 }
+}
+
+var gone = 0
+
+struct Inner {
+    var x: Int
+    var pair: (Int, Int)
+    var cells: Int[4]
+}
+
+struct Style {
+    var a: Int
+    var b: Int
+    var edges: Int[12]
+    var inner: Inner
+    var name: String? = none
+    var tag: Tag
+}
+
+fn made(_ n: Int) -> Style => Style(a: n, b: n + 1, edges: [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11],
+    inner: Inner(x: n * 2, pair: (n * 3, n * 4), cells: [n * 5, n * 6, n * 7, n * 8]), name: "n\(n)", tag: Tag(n))
+
+final class Tree {
+    var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 }
+    init() { }
+}
+
+final class Owner {
+    var tree: Tree? = none
+    let held: Tree
+    init(_ tree: Tree) {
+        held = tree
+        self.tree = tree
+    }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k]
+
+@inline(never)
+fn corner(_ style: Style) -> Int => style.edges[0] + style.edges[11] * 10 + style.a * 100
+
+@inline(never)
+fn sum(_ k: Int, _ style: Style, _ j: Int) -> Int => style.edges[k] + style.edges[j] + style.inner.x + style.inner.pair.1 + style.inner.cells[k & 3] + style.b
+
+@inline(never)
+fn deep(_ inner: Inner, _ k: Int) -> Int => inner.cells[k] + inner.pair.0
+
+@inline(never)
+fn named(_ style: Style) -> Int => (style.name?.count ?? 0) + style.tag.n
+
+@inline(never)
+fn onward(_ style: Style, _ k: Int) -> Int => edge(style, k) + 1
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never) fn lentAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + edge(style, k) + corner(style)
+    }
+
+    @inline(never) fn lentTwice(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let before = edge(style, k + 2)
+        let m = tree.change(i)
+        return before + m + sum(k, style, k + 1) + sum(1, style, 0) + edge(style, 2)
+    }
+
+    @inline(never) fn partLent(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + deep(style.inner, k & 3) + style.inner.x
+    }
+
+    @inline(never) fn lentInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        if k > 1 {
+            return m + edge(style, k - 1)
+        }
+
+        return m + corner(style)
+    }
+
+    @inline(never) fn lentInALoop(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var total = 0
+        for j in 0..<3 {
+            total += tree.change(i) + edge(style, (k + j) & 7)
+        }
+
+        return total
+    }
+
+    @inline(never) fn wholeAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + named(style) + edge(style, k)
+    }
+
+    @inline(never) fn lentOnward(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + onward(style, k)
+    }
+}
+
+@inline(never)
+fn throughOwner(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.tree!.styles[i]
+    let m = owner.tree!.change(i)
+    return m + edge(style, k) + corner(style) + sum(k, style, 3)
+}
+
+@inline(never)
+fn taken(_ i: Int, _ k: Int) -> Int {
+    let tree = kept!
+    let style = tree.styles[i]
+    let m = tree.change(i)
+    return m + edge(style, k) + sum(k, style, 3)
+}
+
+var kept: Tree? = none
+
+/// A tree whose 'change' leaves it, writes the element, replaces the array,
+/// empties it, writes one entry, or lets go of the tree.
+fn tree(_ how: Int) -> Owner {
+    let tree = Tree()
+    tree.styles = [made(10), made(20)]
+    let owner = Owner(tree)
+    kept = tree
+    tree.change = [weak tree, weak owner] { i in
+        match how {
+            case 0 => return 1000
+            case 1 => tree?.styles[i] = made(500)
+            case 2 => tree?.styles = [made(600), made(700)]
+            case 3 => tree?.styles.clear()
+            case 4 => {
+                tree?.styles[i].edges[2] = 900
+                tree?.styles[i].inner.cells[1] = 901
+            }
+            default => {
+                owner?.tree = none
+                kept = none
+            }
+        }
+
+        return 2000
+    }
+    return owner
+}
+
+fn main() {
+    let asked: ((Pass, Int, Int) -> Int)[>..] = [
+        { $0.lentAfter($1, $2) },
+        { $0.lentTwice($1, $2) },
+        { $0.partLent($1, $2) },
+        { $0.lentInABranch($1, $2) },
+        { $0.lentInALoop($1, $2) },
+        { $0.wholeAfter($1, $2) },
+        { $0.lentOnward($1, $2) },
+    ]
+    for how in 0...5 {
+        var line = "\(how):"
+        for ask in asked {
+            for k in [0, 2, 5] {
+                let owner = tree(how)
+                line += " \(ask(Pass(tree: owner.held), k % 2, k))"
+            }
+        }
+
+        for k in [0, 5] {
+            line += " \(throughOwner(tree(how), 1, k))"
+            _ = tree(how)
+            line += " \(taken(1, k))"
+        }
+
+        print(line)
+    }
+
+    kept = none
+    print("gone \(gone)")
+}
+//=== an-element-lent-after-a-call-is-given-only-what-the-callee-reads-in-optimised-sil
+//@ source: an-element-lent-after-a-call-is-given-only-what-the-callee-reads
+//@ run: dump sil -O --function Test.Pass.lentAfter --function Test.Pass.lentTwice --function Test.Pass.partLent --function Test.Pass.lentInABranch --function Test.Pass.lentInALoop --function Test.Pass.wholeAfter --function Test.Pass.lentOnward --function Test.throughOwner --function Test.taken
+//@ view: grep ^sil @|alloc_stack|array_set|to \[init\]|destroy_addr
+//=== an-index-outside-an-inline-array-a-function-lent-a-part-reads-stops-in-it
+//@ agree: interpret
+// The entry 'edge' reads is copied before the call, from the first where its
+// index is outside the array: 'edge' stops the program where it reads it.
+module Test
+struct Style { var a: Int
+    var edges: Int[12] = [0,1,2,3,4,5,6,7,8,9,10,11] }
+final class Tree { var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 } }
+@inline(never) fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k + 1]
+@inline(never) fn after(_ tree: Tree, _ i: Int, _ k: Int) -> Int {
+    let style = tree.styles[i]
+    let m = tree.change(i)
+    return m + edge(style, k)
+}
+fn main() { let t = Tree()
+    t.styles.append(Style(a: 1))
+    t.change = { i in print("changed")
+        t.styles[i].edges[11] = 100
+        return i }
+    print(after(t, 0, 10))
+    print(after(t, 0, 11)) }
 //=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array-with-references
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -4837,3 +5249,374 @@ fn main() {
 //@ run: run
 //@ env: SABLE_STATS=1
 //@ view: grep allocations
+//=== a-reference-chosen-between-let-fields-and-only-read-is-lent
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A reference chosen between an immutable object's 'let' fields and then
+// only read is lent, as each field alone is (#1158): 'c ? a : b', '??' of
+// an optional an inlined call returned, '??' of an optional field, and
+// 'if let … return'. A shared object chosen on every call of a parallel
+// loop was written by every thread.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+    let cells: Int[>..]
+
+    init(_ name: String, _ cells: Int[>..]) {
+        self.name = name
+        self.cells = cells
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+
+    fn look(_ i: Int) -> Int {
+        var sum = 0
+        for k in 0..<4 {
+            sum += cells[(i + k) & 3]
+        }
+
+        return sum
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let other: Table
+    let extra: Table?
+
+    init(_ whole: Table, _ extra: Table?) {
+        self.whole = whole
+        other = Table("other", [10, 20, 30, 40])
+        self.extra = extra
+    }
+
+    fn chosen(_ part: Int) -> Table => part == 7 ? other : whole
+    fn maybe(_ part: Int) -> Table? => part == 7 ? other : none
+    fn optional(_ part: Int) -> Table => maybe(part) ?? whole
+    fn field() -> Table => extra ?? whole
+    fn bound() -> Table {
+        if let found = extra {
+            return found
+        }
+
+        return whole
+    }
+}
+
+@inline(never)
+fn chosen(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.chosen(i & 7).look(i)
+    }
+
+    return sum
+}
+
+@inline(never)
+fn optional(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.optional(i & 7).look(i)
+    }
+
+    return sum
+}
+
+@inline(never)
+fn field(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.field().look(i)
+    }
+
+    return sum
+}
+
+@inline(never)
+fn bound(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.bound().look(i)
+    }
+
+    return sum
+}
+
+fn main() {
+    let tables = Tables(Table("whole", [1, 2, 3, 4]), none)
+    print("\(chosen(tables)) \(optional(tables)) \(field(tables)) \(bound(tables))")
+    let more = Tables(Table("all", [1, 1, 1, 1]), Table("extra", [2, 2, 2, 2]))
+    print("\(field(more)) \(bound(more))")
+}
+//=== a-reference-chosen-between-let-fields-and-only-read-is-lent-optimised
+//@ source: a-reference-chosen-between-let-fields-and-only-read-is-lent
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-reference-chosen-between-let-fields-and-only-read-is-lent-counted
+//@ source: a-reference-chosen-between-let-fields-and-only-read-is-lent
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+// Was 6000 retains: one a call, in each of the six loops.
+//=== a-reference-chosen-between-let-fields-and-only-read-is-lent-in-optimised-sil
+//@ source: a-reference-chosen-between-let-fields-and-only-read-is-lent
+//@ run: dump sil -O --function Test.chosen --function Test.optional --function Test.field --function Test.bound
+//@ view: grep ^sil @|^bb|load \[copy|load \[take|load_borrow|copy_value|destroy_value|end_borrow|enum_payload_addr|store
+//=== a-reference-chosen-between-let-fields-and-kept-is-retained
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A reference chosen between 'let' fields that is kept — appended to an
+// array, returned — or read after the object it was chosen from is let
+// go, is retained: it outlives that object.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let extra: Table?
+
+    init(_ whole: Table, _ extra: Table?) {
+        self.whole = whole
+        self.extra = extra
+    }
+
+    fn chosen(_ part: Int) -> Table => part == 1 ? whole : extra ?? whole
+}
+
+@inline(never)
+fn keep(_ tables: Tables, _ kept: inout Table[>..]) {
+    for i in 0..<3 {
+        let table = tables.chosen(i)
+        print(table.name)
+        kept.append(table)
+    }
+}
+
+@inline(never)
+fn make(_ i: Int) -> Table {
+    let tables = Tables(Table("whole \(i)"), i == 0 ? none : Table("extra \(i)"))
+    return tables.chosen(i)
+}
+
+@inline(never)
+fn late(_ i: Int) -> Int {
+    var tables: Tables? = Tables(Table("late whole"), Table("late extra"))
+    let table = tables!.chosen(i)
+    tables = none
+    print("let go")
+    return table.name.count
+}
+
+fn main() {
+    var kept: Table[>..] = []
+    keep(Tables(Table("a"), Table("b")), &kept)
+    print("kept \(kept.count)")
+    let made = make(0)
+    let other = make(2)
+    print("\(made.name) \(other.name)")
+    print(late(0) + late(1))
+    kept = []
+    print("done")
+}
+//=== a-reference-chosen-between-let-fields-and-kept-is-retained-optimised
+//@ source: a-reference-chosen-between-let-fields-and-kept-is-retained
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-dictionary-value-only-read-is-lent
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A value read out of a dictionary an immutable object holds, and then
+// only read, is lent where it is, as a 'let' field is (#1165):
+// 'parts[part] ?? whole' and 'if let found = parts[part] { return found }'.
+// Each retained it on every call, which every thread of a parallel loop
+// sharing the object wrote.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+    let cells: Int[>..]
+
+    init(_ name: String, _ cells: Int[>..]) {
+        self.name = name
+        self.cells = cells
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+
+    fn look(_ i: Int) -> Int {
+        var sum = 0
+        for k in 0..<4 {
+            sum += cells[(i + k) & 3]
+        }
+
+        return sum
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let parts: [Int: Table]
+
+    init(_ whole: Table, _ parts: [Int: Table]) {
+        self.whole = whole
+        self.parts = parts
+    }
+
+    fn table(for part: Int) -> Table => parts[part] ?? whole
+    fn bound(_ part: Int) -> Table {
+        if let found = parts[part] {
+            return found
+        }
+
+        return whole
+    }
+}
+
+@inline(never)
+fn defaulted(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.table(for: i & 7).look(i)
+    }
+
+    return sum
+}
+
+@inline(never)
+fn bound(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.bound(i & 7).look(i)
+    }
+
+    return sum
+}
+
+fn main() {
+    let tables = Tables(Table("whole", [1, 2, 3, 4]), [3: Table("three", [5, 5, 5, 5]), 6: Table("six", [0, 1, 0, 1])])
+    print("\(defaulted(tables)) \(bound(tables))")
+    let empty = Tables(Table("alone", [1, 1, 1, 1]), [:])
+    print("\(defaulted(empty)) \(bound(empty))")
+}
+//=== a-dictionary-value-only-read-is-lent-optimised
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-dictionary-value-only-read-is-lent-counted
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+// Was 4008 retains: one a call, in each of the four loops.
+//=== a-dictionary-value-only-read-is-lent-in-optimised-sil
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: dump sil -O --function Test.defaulted --function Test.bound
+//@ view: grep ^sil @|^bb|load \[copy|load \[take|load_borrow|copy_value|destroy_value|end_borrow|array_element_ref|struct_element_addr|store
+//=== a-dictionary-value-kept-is-retained
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A value read out of a dictionary an immutable object holds that is kept
+// — appended to an array, returned — or read after the object is let go,
+// is retained: it outlives the dictionary it was read from.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let parts: [Int: Table]
+
+    init(_ whole: Table, _ parts: [Int: Table]) {
+        self.whole = whole
+        self.parts = parts
+    }
+
+    fn chosen(_ part: Int) -> Table => parts[part] ?? whole
+    fn bound(_ part: Int) -> Table {
+        if let found = parts[part] {
+            return found
+        }
+
+        return whole
+    }
+}
+
+@inline(never)
+fn keep(_ tables: Tables, _ kept: inout Table[>..]) {
+    for i in 0..<3 {
+        let table = tables.chosen(i)
+        print(table.name)
+        kept.append(table)
+        kept.append(tables.bound(i))
+    }
+}
+
+@inline(never)
+fn make(_ i: Int) -> Table {
+    let tables = Tables(Table("whole \(i)"), [1: Table("one \(i)")])
+    return tables.chosen(i)
+}
+
+@inline(never)
+fn late(_ i: Int) -> Int {
+    var tables: Tables? = Tables(Table("late whole"), [1: Table("late one")])
+    let table = tables!.bound(i)
+    tables = none
+    print("let go")
+    return table.name.count
+}
+
+fn main() {
+    var kept: Table[>..] = []
+    keep(Tables(Table("a"), [1: Table("b")]), &kept)
+    print("kept \(kept.count)")
+    let made = make(0)
+    let other = make(1)
+    print("\(made.name) \(other.name)")
+    print(late(0) + late(1))
+    kept = []
+    print("done")
+}
+//=== a-dictionary-value-kept-is-retained-optimised
+//@ source: a-dictionary-value-kept-is-retained
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1

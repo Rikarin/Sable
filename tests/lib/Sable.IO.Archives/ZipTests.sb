@@ -615,3 +615,52 @@ fn entriesAreReadIntoABufferOfAnySize(_ size: Int) throws {
         expect((try readInto(&empty, size)).isEmpty, "\(method)")
     }
 }
+
+@test(arguments: [1, 7, 4096, 1_000_000])
+fn anArchiveIsReadFromAnySeekableReader(_ most: Int) throws {
+    var prefixed = bytes(300)
+    prefixed.append(contentsOf: archive { writer throws(IoError) in
+        try writer.add("a.txt", "hello".utf8Bytes())
+        var options = ZipOptions()
+        options.method = .Deflate
+        try writer.add("b.bin", bytes(70_000), options: options)
+    })
+
+    let stream = Trickle(prefixed, most: most)
+    let read = try ZipArchive(stream)
+    expect(read.entries.count == 2)
+    expect((try read.read(read.entry(named: "a.txt")!)) == "hello".utf8Bytes())
+    expect((try read.read(read.entry(named: "b.bin")!)) == bytes(70_000))
+    var entry = try read.reader(for: read.entry(named: "b.bin")!)
+    expect((try entry.readToEnd()) == bytes(70_000))
+    // Each part read is sought to first.
+    expect(stream.seeks.count > 3)
+}
+
+@test
+fn aMemoryStreamOrAFileIsReadAsAnyStream(temp: TemporaryFiles) throws {
+    let zipped = archive { writer throws(IoError) in try writer.add("a", [1, 2, 3]) }
+    var memory = MemoryStream(zipped)
+    try memory.seek(5, from: .Start)
+    let fromMemory = try ZipArchive(memory)
+    expect((try fromMemory.read(fromMemory.entries[0])) == [1, 2, 3])
+
+    // A file is read at each offset: its position is left where it was,
+    // but on Windows, which moves it.
+    let path = temp.path.appending("a.zip")
+    try File.writeBytes(path, zipped)
+    let file = try File.open(path)
+    try file.seek(2, from: .Start)
+    let fromFile = try ZipArchive(file)
+    expect((try fromFile.read(fromFile.entries[0])) == [1, 2, 3])
+    expect(Platform.operatingSystem == .Windows || (try file.position()) == 2)
+    file.close()
+
+    // What is not an archive is refused from a stream as from memory.
+    expectThrows(saying: "the zip archive is corrupt: it has no end record") {
+        _ = try ZipArchive(Trickle(bytes(100), most: 3))
+    }
+    expectThrows(saying: "the zip archive is corrupt: it has no end record") {
+        _ = try ZipArchive(MemoryStream())
+    }
+}

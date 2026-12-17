@@ -8,7 +8,9 @@
 # README.md beside it says how the runner is pointed at the image.
 FROM ubuntu:24.04 AS build
 
-ARG VERSION=0.14.0
+# The pin's version; .github/workflows/quic-interop.yml passes it from
+# tools/bootstrap/release.txt.
+ARG VERSION=0.18.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang lld libc6-dev ca-certificates curl \
@@ -26,7 +28,8 @@ COPY lib/ lib/
 COPY runtime/ runtime/
 COPY tools/conformance/quic/endpoint.sb endpoint.sb
 # The checkout's lib/ and runtime/, not the copies the release embeds.
-RUN SABLE_LIBRARY_SOURCE=/src sable build --release endpoint.sb -o /endpoint
+# A file is built optimised (-O2) by default; --release is a package's.
+RUN SABLE_LIBRARY_SOURCE=/src sable build endpoint.sb -o /endpoint
 
 FROM martenseemann/quic-network-simulator-endpoint:latest
 

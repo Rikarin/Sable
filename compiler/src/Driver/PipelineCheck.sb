@@ -9,6 +9,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Diagnostics
 import Sable.IO
 
@@ -79,6 +80,9 @@ extension Pipeline {
     /// 'asking': some of the program's files each, programs too: what a
     /// check of one alone would say is in 'parts', where it is all said
     /// here. Pipeline.CheckAndLint.
+    ///
+    /// The lints may be worked out beside the check, on a thread of their
+    /// own (LintsAside.start says where), and say the same.
     static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, asking parts: SourceFile[>..][>..] = [], timings: BuildTimings? = none)
         -> ProgramCheck {
         let given = whole.files
@@ -98,6 +102,7 @@ extension Pipeline {
         started = BuildTimings.start(timings)
         SourceFile.parseAll(files)
         BuildTimings.end(timings, "parse", started)
+        let aside = LintsAside.start(whole, files, program, configuration, timed: timings != none)
         started = BuildTimings.start(timings)
         let compilation = Compilation(files, program[0].options)
         BuildTimings.end(timings, "bind: declare", started)
@@ -107,6 +112,10 @@ extension Pipeline {
             started = BuildTimings.start(timings)
             errors = Pipeline.constantErrors(compilation, program)
             BuildTimings.end(timings, "constants", started)
+        }
+
+        if !errors.isEmpty {
+            aside?.stop()
         }
 
         var warnings = warned
@@ -149,6 +158,20 @@ extension Pipeline {
             checked = CheckedProgram(program, library: standard, warnings: placed, functions: functions)
         }
 
+        // Worked out beside: what is left is to wait for it.
+        if let running = aside {
+            started = BuildTimings.start(timings)
+            let done = running.finish()
+            BuildTimings.end(timings, "lints", started)
+            if let owner = timings {
+                for (phase, wall, processor) in done.phases {
+                    owner.add(phase, nanoseconds: wall, processor: processor)
+                }
+            }
+
+            return ProgramCheck { errors: errors, warnings: warnings, lints: (errors: done.errors, warnings: done.warnings), checked: checked, parts: alone }
+        }
+
         // Each lint is timed too, its time a part of 'lints'.
         if let owner = timings {
             compilation.phaseSink = { phase, wall, processor in
@@ -160,6 +183,12 @@ extension Pipeline {
         let linting = whole.lints(compilation, configuration)
         BuildTimings.end(timings, "lints", started)
         compilation.phaseSink = none
+        let lints = Pipeline.formattedLints(linting)
+        return ProgramCheck { errors: errors, warnings: warnings, lints: lints, checked: checked, parts: alone }
+    }
+
+    /// What the lints report, formatted, those at the error level apart.
+    static fn formattedLints(_ linting: (diagnostic: SableDiagnostic, tree: SourceFile)[>..]) -> (errors: String[>..], warnings: String[>..]) {
         var lints: (errors: String[>..], warnings: String[>..]) = (errors: [], warnings: [])
         for (diagnostic, tree) in linting {
             if diagnostic.severity == .Error {
@@ -169,7 +198,7 @@ extension Pipeline {
             }
         }
 
-        return ProgramCheck { errors: errors, warnings: warnings, lints: lints, checked: checked, parts: alone }
+        return lints
     }
 
     /// The type errors; and for a program without any, what the checks
@@ -349,4 +378,107 @@ extension Pipeline {
 
         return found.map { $0.warning }
     }
+}
+
+/// What the lints worked out beside a check said, formatted, and the times
+/// of its phases, to be added to the check's (BuildTimings.add).
+struct LintsDone: Sendable {
+    var errors: String[>..] = []
+    var warnings: String[>..] = []
+    var phases: (phase: String, wall: Int, processor: Int)[>..] = []
+}
+
+/// The lints of a large program, worked out beside its check (#861): over
+/// a compilation of the same files of its own, made, bound and linted on a
+/// thread of its own while the check's compilation binds and lowers. The
+/// two share only the files, parsed already, which neither changes, as the
+/// language server's lowering beside its analysis does (InlayHints.sb).
+/// The lints are of the same files, bound the same, so what they say is
+/// the same, in the same order, as when they are run after the check, on
+/// its compilation. A check that finds an error stops them: a program
+/// that does not type-check is not linted.
+final class LintsAside {
+    let stopped: Atomic<Bool>
+    let thread: JoinHandle<LintsDone, Never>
+
+    init(_ stopped: Atomic<Bool>, _ thread: JoinHandle<LintsDone, Never>) {
+        self.stopped = stopped
+        self.thread = thread
+    }
+
+    /// The fewest bytes of linted text worth linting beside by default:
+    /// what the second compilation costs again — declaring the program and
+    /// binding its signatures — is about what linting a megabyte takes.
+    static var smallest: Int => 1_000_000
+
+    /// Starts linting 'whole' beside its check, whose compilation is of
+    /// 'files', the program's ('program') first: with '-j n' for n above 1,
+    /// as asked, and with no '-j' where the program is large enough to pay
+    /// for it (smallest). None otherwise, and with '-j 1': it is linted
+    /// after, on the check's compilation.
+    static fn start(_ whole: LintProgram, _ files: SourceFile[>..], _ program: SourceFile[>..], _ configuration: LintConfiguration, timed: Bool) -> LintsAside? {
+        let jobs = GlobalOptions.current.jobs
+        if jobs == 1 || whole.linted.isEmpty {
+            return none
+        }
+
+        var size = 0
+        for tree in whole.linted {
+            size += tree.length
+        }
+
+        if jobs == none && size < LintsAside.smallest {
+            return none
+        }
+
+        let stopped = Atomic(false)
+        let options = program[0].options
+        let own = program
+        // The target's pointer width, which a layout asks of its own thread.
+        let width = TypeLayout.pointerBytes
+        let thread = Thread.spawn(name: "sable-lints", stackSize: 64 * 1024 * 1024, {
+            TypeLayout.pointerBytes = width
+            var done = LintsDone()
+            let compilation = Compilation(files, options)
+            if timed {
+                compilation.phaseSink = { phase, wall, processor in
+                    done.phases.append((phase: phase.hasPrefix("lint: ") ? phase : "aside: " + phase, wall: wall, processor: processor))
+                }
+            }
+
+            // The program's bodies bound first, in its order, as the
+            // check's are, then linted.
+            let bound = compilation.phaseStart()
+            for tree in own {
+                if stopped.load() {
+                    return done
+                }
+
+                if compilation.hasFileScope(tree) {
+                    _ = compilation.getSemanticModel(tree).getDiagnostics()
+                }
+            }
+
+            compilation.phaseEnd("bind: bodies", bound)
+            let linted = compilation.phaseStart()
+            let found = Pipeline.formattedLints(whole.lints(compilation, configuration, stop: { stopped.load() }))
+            compilation.phaseEnd("lints", linted)
+            compilation.phaseSink = none
+            done.errors = found.errors
+            done.warnings = found.warnings
+            return done
+        })
+
+        return LintsAside(stopped, thread)
+    }
+
+    /// Stops the lints, and waits for them to stop: the check found an
+    /// error.
+    fn stop() {
+        stopped.store(true)
+        thread.join()
+    }
+
+    /// Waits for the lints, and what they said.
+    fn finish() -> LintsDone => thread.join()
 }

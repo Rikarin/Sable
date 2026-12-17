@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What waiting for a lock costs, in ways that repeat (#1023).
 
-    tools/bench/locks.py [--base SABLE] [--side LOOKS-PAUSES-YIELDS ...] [--rounds N]
-                         [--markdown FILE]
+    tools/bench/locks.py [--base SABLE] [--side LOOKS-PAUSES-YIELDS ...] [--runtime REF ...]
+                         [--rounds N] [--markdown FILE]
 
 How long a thread looks at a held Mutex before it sleeps is a few numbers in
 runtime/locks.c, and the best ones are the processor's. 'sable bench' can't
@@ -22,6 +22,16 @@ than between those two is none. Each --side is the checkout's with other
 numbers: 14-256-16 looks 14 times, with up to 256 pauses between two, and
 lets others run from 16 pauses on. They are the enum of the processor this
 runs on.
+
+Each --runtime is the checkout's library and runtime/ with the lock of a git
+ref, as v0.16.0 (its runtime/locks.c), built by the checkout's 'sable': where
+it takes the time of --base's, and the checkout's does not, the lock is what
+differs, and where it takes the checkout's, the compiler, the library or the
+rest of the runtime. Only the lock is the ref's: the library calls what the
+checkout's runtime defines, which an older runtime/ may not.
+
+'process-pipe' runs cat: on Windows its processor time is the benchmark's
+alone, elsewhere cat's too.
 
 SABLE names the `sable` that builds the sides (else
 tools/sable_executable.py's). A system without a way to choose processors
@@ -64,6 +74,10 @@ CASES = [
     ("pipe", "PipeBench.measure", "two cores", 30),
     ("pipe", "PipeBench.measure", "all", 30),
     ("channel", "ChannelBench.measure", "all", 20),
+    ("channel-bounded", "ChannelBoundedBench.measure", "all", 20),
+    ("rw-lock", "RwLockBench.measure", "all", 10),
+    ("os-pipe", "OsPipeBench.measure", "all", 5),
+    ("process-pipe", "ProcessPipeBench.measure", "all", 3),
 ]
 
 NUMBERS = re.compile(r"enum \{ LOCK_SPINS = \d+, LOCK_FIRST_PAUSES = (\d+), LOCK_MOST_PAUSES = \d+, LOCK_YIELDS_FROM = \d+ \};")
@@ -84,6 +98,19 @@ def variant(numbers, into):
     line = found[0 if ARM else 1]
     changed = f"enum {{ LOCK_SPINS = {looks}, LOCK_FIRST_PAUSES = {line[1]}, LOCK_MOST_PAUSES = {pauses}, LOCK_YIELDS_FROM = {yields} }};"
     path.write_text(text[: line.start()] + changed + text[line.end() :], encoding="utf-8", newline="\n")
+    return into
+
+
+def runtime_of(ref, into):
+    """A copy of lib/ and runtime/, with the runtime/locks.c that 'ref' has."""
+    for part in ("lib", "runtime"):
+        shutil.copytree(ROOT / part, into / part)
+
+    lock = subprocess.run(["git", "-C", str(ROOT), "show", f"{ref}:runtime/locks.c"], capture_output=True, check=False)
+    if lock.returncode != 0:
+        sys.exit(f"locks.py: git has no runtime/locks.c of '{ref}':\n{lock.stderr.decode(errors='replace')}")
+
+    (into / "runtime" / "locks.c").write_bytes(lock.stdout)
     return into
 
 
@@ -213,6 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base")
     parser.add_argument("--side", action="append", default=[])
+    parser.add_argument("--runtime", action="append", default=[])
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--markdown")
     options = parser.parse_args()
@@ -233,6 +261,11 @@ def main():
         for side in options.side:
             build(sable, variant(side.split("-"), work / f"source-{side}"), work / side)
             programs[side] = work / side
+
+        for number, ref in enumerate(options.runtime):
+            into = work / f"runtime-{number}"
+            build(sable, runtime_of(ref, work / f"source-runtime-{number}"), into)
+            programs[f"lock of {ref}"] = into
 
         unit = "Mcycles" if WINDOWS else "ms"
         lines = [

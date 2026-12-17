@@ -188,7 +188,8 @@ public final class SilGen {
     /// ('lowerByFile'); none for none.
     var onDemand: ((SourceFile) -> Bool)? = none
 
-    /// The functions of 'onDemand''s files not reached yet, by name.
+    /// The functions of 'onDemand''s files not reached yet, by name; and
+    /// in a unit, those of other units it copies where reached ('copied').
     var deferred: Dictionary<String, (source: FunctionSource, type: FunctionType)> = [:]
 
     /// How many of the module's functions have had what they reach lowered
@@ -223,6 +224,25 @@ public final class SilGen {
     /// use ('setUpOnFirstUse'), which 'globalFields' leaves out: it lowers
     /// their initialisers.
     var firstUseGlobals: (field: FieldSymbol, name: String, model: SemanticModel)[>..] = []
+
+    /// The globals of other packages that the unit the program starts in
+    /// sets up as it starts, through their tokens, though each is set up on
+    /// first use ('setUpOnFirstUse'): a dependency's statics are made as
+    /// the program starts, as the program's own are (#1143). The unit that
+    /// leads a library C links has its own package's among them, all made
+    /// by the library's constructor as it loads (#1149).
+    var startedGlobals: FieldSymbol[>..] = []
+
+    /// The rank of each package in the order its statics are made in
+    /// ('packageRank'), worked out when first asked for.
+    var packageRanks: Dictionary<String, Int>? = none
+
+    /// The package of a library C links, which comes last in that order as
+    /// the entry point's does in a program's ('packageRank', #1149).
+    var libraryPackage: String? = none
+
+    /// Whether the entry point calls '$globals.init' and '$globals.deinit'.
+    var startsGlobals: Bool => !globalFields.isEmpty || !startedGlobals.isEmpty
 
     var globalsByField: Dictionary<FieldSymbol, (name: String, type: SilType)> = [:]
     var entrySymbol: FunctionSymbol? = none
@@ -1201,6 +1221,28 @@ public final class SilGen {
         return model.getMemberModel(found)
     }
 
+    /// Whether a unit lowers a copy of another unit's function where it
+    /// reaches it, rather than calling the other's: one that takes an
+    /// '@autoclosure' (#1108). Called, its argument's closure is made, with a
+    /// copy of what it captures, before the call, even where the callee
+    /// never asks for it — 'precondition(i < count, "\(self.name) …")' in a
+    /// mutating method copied the whole of 'self' on every call that
+    /// passed. Copied, the call is inlined, and the argument made only
+    /// where it is asked for (InlineClosures), as in a program lowered
+    /// whole. Not a generic one, whose instances every unit makes already,
+    /// nor one dispatched, exported or async. Its body is interface
+    /// (InterfaceFingerprint.body), so that the copy is never stale. A
+    /// library's declared from its symbols is not lowered from its file but
+    /// taken from the SIL they keep (LibraryInterface.linkCopies), so that
+    /// a build with the library kept reads none of it.
+    static fn isCopied(_ symbol: FunctionSymbol) -> Bool {
+        guard symbol.functionKind == .Ordinary || symbol.functionKind == .Operator, !symbol.isAsync, symbol.exportName == none else {
+            return false
+        }
+
+        return symbol.parameters.contains(where: { $0.isAutoclosure })
+    }
+
     /// A method of a class whose vtable has slots — one with a superclass,
     /// or one something inherits from (isInherited) — or of an actor, or of
     /// an extension of one: the vtable is built from the methods lowered by
@@ -1291,7 +1333,19 @@ public final class SilGen {
 
             for name in reached {
                 if let function = deferred.remove(name) {
+                    let before = silModule.functions.count
                     lowerBody(function.source.symbol, function.source.syntax, function.source.model, name, function.type, .empty)
+                    // Another unit's function copied: the copy, and its
+                    // closures, are this unit's alone, under the names the
+                    // other unit defines them by.
+                    if let info = silModule.unit {
+                        for i in before..<silModule.functions.count {
+                            let made = silModule.functions[i].name
+                            if made == name || made.hasPrefix(name + "$") && !made.hasSuffix("$thunk") {
+                                info.copied.insert(made)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1773,8 +1827,17 @@ public final class SilGen {
                 continue
             }
 
+            // Another unit's: declared, or one it copies (isCopied) lowered
+            // here where reached. A library's declared from its interface
+            // gives its SIL instead, which needs no file read
+            // (LibraryInterface.linkCopies).
             if let owner = unit, !owner.owns(model.tree) {
                 declareExternal(source, name)
+                if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && !compilation.isFromInterface(model.tree),
+                    let type = signatureOf(symbol, source.syntaxOr(compilation.syntaxTrees[0].root), .empty) {
+                    deferred[name] = (source: source, type: type)
+                }
+
                 continue
             }
 
@@ -1827,6 +1890,10 @@ public final class SilGen {
                     info.declared.insert(name)
                     info.declared.insert(SilGen.initializerName(name))
                 }
+
+                if SilGen.isCopied(symbol) && !dispatchesFrom(symbol) && silModule.find(name) != none {
+                    info.copyable.insert(name)
+                }
             }
         }
 
@@ -1863,7 +1930,14 @@ public final class SilGen {
         buildVTables()
         SharedStorage.insertChecks(silModule)
         var started = compilation.phaseStart()
-        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries)
+        // What the units lowered before this one said of their functions,
+        // for those it calls (#1057).
+        var promised: RootSummaries? = none
+        if let given = unit?.promised, !given.isEmpty {
+            promised = .promised(given, silModule)
+        }
+
+        let summaries = RootChecker.summarise(silModule, before: checkedBefore?.summaries ?? promised)
         self.summaries = summaries
         compilation.phaseEnd("sil: root summaries", started)
         started = compilation.phaseStart()
@@ -1879,6 +1953,8 @@ public final class SilGen {
             for name in unitInfo.declared {
                 unitInfo.promises[name] = summaries.promises(name)
             }
+
+            recordRoots(unitInfo, summaries)
 
             recordGenerics(unitInfo)
             declareReferenced(unitInfo)
@@ -2089,6 +2165,23 @@ public final class SilGen {
         for name in referenced {
             if silModule.find(name) == none, let type = external(name) {
                 info.external[name] = type
+            }
+        }
+    }
+
+    /// What root inference said of the unit's own functions, for the units
+    /// lowered after it; and what it took of the others' it calls, for a
+    /// later build to see whether they still say it (#1057).
+    fn recordRoots(_ info: SilUnitInfo, _ summaries: RootSummaries) {
+        for name in info.owned {
+            if let function = silModule.find(name), !function.blocks.isEmpty {
+                info.roots[name] = summaries.promises(name) ?? ""
+            }
+        }
+
+        for name in silModule.promised {
+            if let text = unit?.promised[name] {
+                info.relied[name] = text
             }
         }
     }

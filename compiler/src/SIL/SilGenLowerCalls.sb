@@ -34,6 +34,12 @@ extension FunctionLowering {
             return endEvaluated(heldNodes, none)
         }
 
+        // 'a > b' by a generic '<', called with 'b' first: 'a' evaluated
+        // before it all the same (#1122).
+        if given.swapsOperands && given.arguments.count == 2 && !evaluateFirst(given.arguments[1], before: given.arguments[0], &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
         if heldNodes.isEmpty {
             return callHere(given)
         }
@@ -510,12 +516,14 @@ extension FunctionLowering {
                     }
                 }
             } else {
-                // A self nothing here can change is lent to the call, not copied.
+                // A self nothing here can change is lent to the call, not
+                // copied; so is a @noncopy one, which cannot be (#1113).
                 let lends = selfIsUnchanging && !type.isOwned(0)
                 if let value = selfValue {
                     selfArgument = value
                 } else if let address = selfAddress {
-                    selfArgument = lends ? lendSelf(address) : hold(emit(LoadInst(address)))
+                    let moveOnly = (address.type as? AddressType).map({ SilGen.isMoveOnly($0.pointee) }) ?? false
+                    selfArgument = lends || moveOnly && !type.isOwned(0) ? lendSelf(address) : hold(emit(LoadInst(address)))
                 }
 
                 if selfArgument == none, let captured = capturedSelf() {
@@ -749,11 +757,12 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = borrow(call.arguments[i]) else {
+            guard let borrowed = borrow(call.arguments[i]) else {
                 return none
             }
 
             // A parameter of Self, met for an array by a slice's extension: the array viewed as one.
+            let value = keptForResult(call.arguments[i], borrowed, type.result)
             borrows.append(value)
             arguments.append(arguments.count < type.parameters.count ? asSliceReceiver(value, type.parameters[arguments.count], &borrows) : value)
         }
@@ -1556,6 +1565,29 @@ extension FunctionLowering {
         return made
     }
 
+    /// A closure made for a call, or given back by another call, that the
+    /// call calls or is given, where what the call gives back holds a
+    /// reference: that may refer into what the closure's context holds
+    /// (#1155, #1156), so the closure is moved into a slot of its own, which
+    /// keeps it as long as a variable would, not let go as the call returns,
+    /// and is lent from there. Root inference holds the reference to that
+    /// slot. Anything else, a closure a variable holds above all, as it is.
+    fn keptForResult(_ expression: BoundExpression, _ value: SilValue, _ result: SilType) -> SilValue {
+        var made = expression
+        while let conversion = made as? BoundConversion {
+            made = conversion.operand
+        }
+
+        guard made is BoundClosure || made is BoundCall || made is BoundIndirectCall, let thick = value.type as? ThickFunctionType, isOwned(value),
+            RootChecker.holdsReference(result, closures: false) else {
+            return value
+        }
+
+        let keeper = newSlot(thick, none)
+        store(unhold(value), keeper)
+        return hold(emit(LoadBorrowInst(keeper)))
+    }
+
     /// Of these argument indices, the closures: what a call's
     /// 'ApplyInst.lent' names. The C#'s 'Lent' ('lent' is a field).
     static fn lentOf(_ arguments: SilValue[>..], _ indices: Int[>..]) -> Int[>..] {
@@ -1581,9 +1613,11 @@ extension FunctionLowering {
     /// borrowed for the call.
     fn indirectCall(_ call: BoundIndirectCall) -> SilValue? {
         locate(call.syntax)
-        guard let callee = borrow(call.callee), let thick = callee.type as? ThickFunctionType else {
+        guard var callee = borrow(call.callee), let thick = callee.type as? ThickFunctionType else {
             return missing(call, "this call through a value")
         }
+
+        callee = keptForResult(call.callee, callee, thick.signature.result)
 
         var arguments: SilValue[>..] = []
         var borrows: SilValue[>..] = [callee]

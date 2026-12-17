@@ -1550,3 +1550,152 @@ fn main() {
 //@ source: ranges-that-do-not-overlap-are-not-copied
 //@ run: dump sil -O2 --function Test.main
 //@ view: grep fixed_lend_mut|"fixed_lend_slice"|"array_slice"|load \[copy\]
+//=== a-value-parameter-is-inferred-from-an-inline-array
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'fn first<N: Int>(_ items: Int[N])' called with an 'Int[3]' is given N = 3,
+// as a 'Box<N>' parameter is by a 'Box<3>': by value, inout, from a literal,
+// of arrays of arrays, and in a function generic over N, its own N (#1159).
+module Test
+fn first<N: Int>(_ items: Int[N]) -> Int => items[0]
+
+fn size<T, N: Int>(_ items: T[N]) -> Int => N
+
+fn bump<N: Int>(_ items: inout Int[N]) {
+    for i in 0..<N {
+        items[i] += 1
+    }
+}
+
+fn bumped<N: Int>(_ items: Int[N]) -> Int {
+    var copy = items
+    bump(&copy)
+    return first(copy) * 100 + size(copy)
+}
+
+fn rows<N: Int, M: Int>(_ grid: Int[N][M]) -> Int => N * 10 + M
+
+@main
+fn main() {
+    let items: Int[3] = [7, 8, 9]
+    print(first(items))
+    print(size(items))
+    let names: String[2] = ["a", "b"]
+    print(size(names))
+    var m = items
+    bump(&m)
+    print(m[2])
+    print(bumped(items))
+    print(first([4, 5]))
+    let grid: Int[4][2] = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    print(rows(grid))
+}
+//=== a-value-parameter-is-inferred-once-from-inline-arrays
+//@ run: check
+//@ view: claims
+module Test
+fn pair<N: Int>(_ a: Int[N], _ b: Int[N]) -> Int => N
+
+@main
+fn main() {
+    let a: Int[3] = [1, 2, 3]
+    let b: Int[4] = [1, 2, 3, 4]
+    print(pair(a, a))
+    print(pair(a, b))   //! S3007
+}
+//=== an-inline-array-of-one-value-repeated
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'T[k](repeating: v)', and '.init(repeating: v)' where the type is known:
+// k copies of one value, evaluated once, of a literal size, a constant's, a
+// value parameter's in generic code; of numbers, strings and objects, each
+// copy counted (#1160).
+module Test
+const depth = 6
+
+final class Cell {
+    let n: Int
+
+    init(_ n: Int) {
+        self.n = n
+    }
+}
+
+var made = 0
+
+fn next() -> Int {
+    made += 1
+    return made
+}
+
+fn filled<T, N: Int>(_ value: T) -> T[N] => T[N](repeating: value)
+
+struct Stack<N: Int> {
+    var items: Int[N] = .init(repeating: -1)
+    var top = 0
+}
+
+@main
+fn main() {
+    let zeros = Int[196](repeating: 0)
+    print("\(zeros.count) \(zeros[0]) \(zeros[195])")
+    let bytes: U8[depth] = .init(repeating: 0xAB)
+    print("\(bytes.count) \(bytes[5])")
+    var floats = F32[4](repeating: 1.5)
+    floats[1] = 2
+    print(floats)
+    let once = Int[5](repeating: next())
+    print("\(once[4]) \(made)")
+    var names = String[3](repeating: "ab")
+    names[0] += "c"
+    print(names)
+    let cell = Cell(7)
+    let cells = Cell[4](repeating: cell)
+    print(cells[3].n + cells[0].n)
+    let three: Int[3] = filled(4)
+    print(three)
+    let words: String[2] = filled("w")
+    print(words)
+    let s = Stack<8>()
+    print("\(s.items[7]) \(s.items.count) \(s.top)")
+    let grid = Int[3][2](repeating: Int[3](repeating: 5))
+    print(grid)
+    var flags: Bool[2] = .init(repeating: true)
+    flags[1] = false
+    print(flags)
+}
+//=== a-repeated-value-of-bits-is-one-memset
+//@ run: dump ir -O2 --after-llvm --function Test.zeros --function Test.bytes
+//@ view: grep -o memset[^(]*\(|i8 -?[0-9]+, i64 [0-9]+, i1 false
+// Elements that are only their bits, each a byte's pattern, are one memset
+// once optimised, not a copy of a constant (#1160).
+module Test
+@inline(never)
+fn zeros() -> Int[196] => Int[196](repeating: 0)
+
+@inline(never)
+fn bytes() -> U8[64] => U8[64](repeating: 0xAB)
+
+@main
+fn main() {
+    let z = zeros()
+    let b = bytes()
+    print(z[5] + Int(b[7]))
+}
+//=== a-repeated-value-is-one-that-copies
+//@ run: check
+//@ view: claims
+module Test
+@noncopy
+struct Token {
+    var n: Int
+}
+
+@main
+fn main() {
+    let tokens = Token[2](repeating: Token(n: 1))   //! S3058
+    let xs = Int[2](count: 1)   //! S3007
+    let ys = Int[0](repeating: 1)   //! S3422
+}

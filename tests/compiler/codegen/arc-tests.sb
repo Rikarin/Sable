@@ -3635,6 +3635,177 @@ fn main() {
         print("is \(ask(owner))")
     }
 }
+//=== an-optional-in-an-objects-field-is-asked-in-place
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1136: whether an optional in an object's field holds a value is asked
+// where it is, and a method that writes nothing is called on what it holds
+// there: neither copies the struct out, which retained every reference in
+// it. 'box.laid == none' and the rest retain nothing.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Laid {
+    var a: Item[>..]
+    var b: Item[>..]
+    var c: String
+    var n: Int
+
+    @inline(never)
+    fn first() -> Int => a[0].name + b.count + n
+}
+
+final class Box {
+    var laid: Laid? = none
+    init() { }
+
+    @inline(never) fn isNone() -> Bool => laid == none
+    @inline(never) fn isSome() -> Bool => laid != none
+
+    @inline(never) fn ifLet() -> Int {
+        if let _ = laid {
+            return 1
+        }
+
+        return 0
+    }
+
+    @inline(never) fn bang() -> Int => laid!.first()
+    @inline(never) fn chain() -> Int => laid?.first() ?? 0
+
+    @inline(never) fn guardLet() -> Int {
+        guard let laid = laid else {
+            return 0
+        }
+
+        return laid.first()
+    }
+}
+
+@main
+fn main() {
+    let box = Box()
+    var a: Item[>..] = []
+    a.append(Item(1))
+    var b: Item[>..] = []
+    b.append(Item(2))
+    var total = box.isNone() ? 1 : 0
+    total += box.chain() + box.guardLet() + box.ifLet()
+    box.laid = Laid(a: a, b: b, c: "laid \(a.count)", n: 10)
+    for _ in 0..<100 {
+        total += box.isNone() ? 1 : 0
+        total += box.isSome() ? 1 : 0
+        total += box.ifLet()
+        total += box.bang()
+        total += box.chain()
+        total += box.guardLet()
+    }
+
+    print(total)
+    box.laid = none
+    print(box.isSome())
+}
+//=== an-optional-in-an-objects-field-is-asked-in-place-counted
+//@ source: an-optional-in-an-objects-field-is-asked-in-place
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-optional-in-an-objects-field-is-asked-in-place-in-optimised-sil
+//@ source: an-optional-in-an-objects-field-is-asked-in-place
+//@ run: dump sil -O --function Test.Box.isNone --function Test.Box.isSome --function Test.Box.ifLet --function Test.Box.bang --function Test.Box.chain --function Test.Box.guardLet
+//@ view: grep ^sil @|load \[copy|load_borrow|copy_value|destroy_value|end_borrow
+//=== an-optional-in-an-objects-field-outlives-what-changes-the-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The borrow lasts only where nothing on the way writes the field: each of
+// these lets go of what the field held while what it holds is used, which
+// the copy keeps alive until it is read.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+var current: Box? = none
+
+struct Laid {
+    var a: Item[>..]
+    var b: Item[>..]
+    var n: Int
+
+    @inline(never)
+    fn first() -> Int {
+        current!.laid = none
+        let read = a[0].name + b[0].name + n
+        print("read \(read)")
+        return read
+    }
+}
+
+final class Box {
+    var laid: Laid? = none
+    init() { }
+
+    @inline(never) fn clear() -> Int {
+        laid = none
+        return 0
+    }
+
+    @inline(never) fn bang() -> Int => laid!.first()
+    @inline(never) fn chain() -> Int => laid?.first() ?? 0
+
+    @inline(never) fn guardLet() -> Int {
+        guard let laid = laid else {
+            return 0
+        }
+
+        return laid.first()
+    }
+
+    @inline(never) fn ifLetCleared() -> Int {
+        if let laid = laid {
+            let gone = clear()
+            let read = laid.a[0].name + laid.n + gone
+            print("read \(read)")
+            return read
+        }
+
+        return 0
+    }
+}
+
+fn fill(_ box: Box, _ k: Int) {
+    var a: Item[>..] = []
+    a.append(Item(10 * k + 1))
+    var b: Item[>..] = []
+    b.append(Item(10 * k + 2))
+    box.laid = Laid(a: a, b: b, n: 100 * k)
+}
+
+@main
+fn main() {
+    let box = Box()
+    current = box
+    let asked: ((Box) -> Int)[>..] = [
+        { $0.bang() },
+        { $0.chain() },
+        { $0.guardLet() },
+        { $0.ifLetCleared() },
+    ]
+    for (i, ask) in asked.enumerated() {
+        fill(box, i + 1)
+        print("is \(ask(box)), now \(box.laid == none ? "none" : "some")")
+    }
+
+    current = none
+}
 //=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1

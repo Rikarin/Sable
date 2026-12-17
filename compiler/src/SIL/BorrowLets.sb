@@ -196,7 +196,11 @@ public final class BorrowLets: SilFunctionPass {
                 // FilePath's instance (#807, #835) — is borrowed as one
                 // reference is: the parameter outlives the call, whatever it
                 // holds.
-                if let copy = copied as? CopyValueInst, SilVerifier.ownershipOf(copy.value) == .Guaranteed && ForwardCopies.isParameterBorrow(copy.value, lent: true) {
+                // So is one copied from storage that stays as it is while the
+                // binding holds it: what an optional in an object's field
+                // holds, 'guard let laid = box.laid' (#1136).
+                if let copy = copied as? CopyValueInst,
+                    SilVerifier.ownershipOf(copy.value) == .Guaranteed && (ForwardCopies.isParameterBorrow(copy.value, lent: true) || BorrowLets.readOf(copy.value) != none) {
                     if BorrowLets.borrow(copied, stored, 0, stored, slot, emptied, function, uses) {
                         current.forget()
                     }
@@ -1216,10 +1220,13 @@ public final class BorrowLets: SilFunctionPass {
         }
 
         // A copy of what is borrowed from storage that stays as it is, or of
-        // a field of it — 'peek()' inlined borrows all of 'self' — the
-        // borrow, lasting to the store at least (#477).
-        if let copy = copied as? CopyValueInst, let lent = BorrowLets.borrowOf(copy.value), lent.block! === store.block!,
-            BorrowLets.steady(lent.address, lent, store, slot, emptied, function) {
+        // a field of it — 'peek()' inlined borrows all of 'self' — or of what
+        // it holds, the case switched to of an optional in an object's field
+        // ('guard let laid = box.laid', '?.', #1136): the borrow, lasting to
+        // the store at least (#477).
+        if let copy = copied as? CopyValueInst, let read = BorrowLets.readOf(copy.value), BorrowLets.lentInto(read, store.block!),
+            let address = (read as? LoadBorrowInst)?.address ?? (read as? LoadInst)?.address, BorrowLets.steady(address, read, store, slot, emptied, function),
+            let lent = read as? LoadBorrowInst ?? BorrowLets.borrowRead(copy, store, slot, uses) {
             BorrowLets.unmanage(slot, uses)
             user.setOperand(operand, copy.value)
             let body = store.block!
@@ -1283,20 +1290,109 @@ public final class BorrowLets: SilFunctionPass {
     }
 
     /// The borrow of storage a value is, or is a field of.
-    static fn borrowOf(_ value: SilValue) -> LoadBorrowInst? {
+    static fn borrowOf(_ value: SilValue) -> LoadBorrowInst? => BorrowLets.readOf(value) as? LoadBorrowInst
+
+    /// The read of storage a value is, or is a field of, or what the case
+    /// switched to holds: a borrow, or a copy ('load [copy]').
+    static fn readOf(_ value: SilValue) -> SilInstruction? {
         if let lent = value as? LoadBorrowInst {
             return lent
         }
 
+        if let load = value as? LoadInst, load.kind == .Copy {
+            return load
+        }
+
         if let extract = value as? StructExtractInst {
-            return BorrowLets.borrowOf(extract.value)
+            return BorrowLets.readOf(extract.value)
         }
 
         if let extract = value as? TupleExtractInst {
-            return BorrowLets.borrowOf(extract.value)
+            return BorrowLets.readOf(extract.value)
+        }
+
+        if let payload = value as? SilArgument, let switched = BorrowLets.payloadOf(payload) {
+            return BorrowLets.readOf(switched.value)
         }
 
         return none
+    }
+
+    /// A copy of what a copy read out of storage holds, switched to in the
+    /// block after the read ('if let laid = box.laid' of a struct with a
+    /// deinit somewhere in it, #1136), where the read is destroyed at the top
+    /// of each case: held unretained, the slot's store releases nothing, and
+    /// the read is a borrow, which the copy borrows from in turn.
+    static fn borrowRead(_ copy: CopyValueInst, _ store: StoreInst, _ slot: AllocStackInst, _ uses: Uses) -> LoadBorrowInst? {
+        guard let read = BorrowLets.readOf(copy.value) as? LoadInst, let readBlock = read.block, !(readBlock === store.block!), BorrowLets.lentInto(read, store.block!) else {
+            return none
+        }
+
+        var predecessors: Dictionary<SilBlock, SilBlock[>..]> = [:]
+        for block in readBlock.function.blocks {
+            for successor in block.successors {
+                predecessors[successor, default: []].append(block)
+            }
+        }
+
+        let wasUnmanaged = slot.unmanaged
+        slot.unmanaged = true
+        let at = SilEdit.indexOf(readBlock.instructions, read)
+        guard let ends = BorrowLoads.destroyersAcrossBranch(read, readBlock, at, uses, predecessors) else {
+            slot.unmanaged = wasUnmanaged
+            return none
+        }
+
+        let borrow = SilEdit.placed(LoadBorrowInst(read.address), readBlock, read.location)
+        readBlock.instructions[at] = borrow
+        uses.move(read, borrow)
+        for destroy in ends {
+            let destroyBlock = destroy.block!
+            let end = SilEdit.placed(EndBorrowInst(borrow), destroyBlock, destroy.location)
+            destroyBlock.instructions[SilEdit.indexOf(destroyBlock.instructions, destroy)] = end
+            uses.forget(destroy, borrow)
+            uses.add(end, borrow)
+        }
+
+        return borrow
+    }
+
+    /// The switch a case's payload is borrowed from: the block's one way in,
+    /// which does not take what it switches on.
+    static fn payloadOf(_ payload: SilArgument) -> SwitchEnumInst? {
+        let target = payload.block
+        guard payload.isGuaranteed, target.arguments.count == 1 else {
+            return none
+        }
+
+        var found: SwitchEnumInst? = none
+        for block in target.function.blocks {
+            if block.successors.contains(where: { $0 === target }) {
+                guard found == none, let switchEnum = block.terminator as? SwitchEnumInst, !switchEnum.takes else {
+                    return none
+                }
+
+                found = switchEnum
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a borrow is made where a copy stored in the block is: in the
+    /// block, or in the one before it, which switches on the borrow — what it
+    /// holds goes on into the case — after nothing but the borrow.
+    static fn lentInto(_ lent: SilInstruction, _ block: SilBlock) -> Bool {
+        let lentBlock = lent.block!
+        if lentBlock === block {
+            return true
+        }
+
+        guard let switchEnum = lentBlock.terminator as? SwitchEnumInst, switchEnum.value === lent, lentBlock.successors.contains(where: { $0 === block }) else {
+            return false
+        }
+
+        return lentBlock.instructions.last! === switchEnum && SilEdit.indexOf(lentBlock.instructions, lent) == lentBlock.instructions.count - 2
     }
 
     /// The one field of a struct that holds a reference, when it is a copy
@@ -1413,8 +1509,18 @@ public final class BorrowLets: SilFunctionPass {
     /// The storage is a stack slot, an inout parameter, or a field of an
     /// object a parameter lends.
     static fn steady(_ address: SilValue, _ load: SilInstruction, _ store: StoreInst, _ slot: AllocStackInst, _ emptied: StoreInst[>..], _ function: SilFunction) -> Bool {
-        guard let changes = BorrowLets.changesOf(address, slot, function) else {
+        guard let changesStorage = BorrowLets.changesOf(address, slot, function) else {
             return false
+        }
+
+        // A copy read, destroyed once what the slot holds is taken out of
+        // it, is the borrow's end (borrowRead).
+        fn changes(_ instruction: SilInstruction) -> Bool {
+            if let destroy = instruction as? DestroyValueInst, destroy.value === load {
+                return false
+            }
+
+            return changesStorage(instruction)
         }
 
         let block = store.block!

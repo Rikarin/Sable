@@ -647,6 +647,10 @@ public final class BorrowLoads: SilFunctionPass {
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
+                if let copy = block.instructions[i] as? CopyValueInst, BorrowLoads.lastsForCopy(copy, block, i, uses) {
+                    continue
+                }
+
                 guard let load = block.instructions[i] as? LoadInst, load.kind == .Copy, !lent.reaches(load.address, block, i) else {
                     i += 1
                     continue
@@ -686,6 +690,46 @@ public final class BorrowLoads: SilFunctionPass {
                 i += 1
             }
         }
+    }
+
+    /// A copy of what a borrow of storage holds — the payload of an optional
+    /// in an object's field, 'box.laid!.first()' (#1136) — only looked at in
+    /// its block and destroyed there, where the borrow ends before the
+    /// destroy: the borrow lasts to the destroy instead, and the copy goes,
+    /// where nothing on the way from the borrow's end may write the storage
+    /// or free it. Its retains were of every reference the value holds.
+    static fn lastsForCopy(_ copy: CopyValueInst, _ block: SilBlock, _ index: Int, _ uses: Uses) -> Bool {
+        guard let lent = BorrowLets.borrowOf(copy.value), BorrowLets.lentInto(lent, block), let destroy = ForwardCopies.onlyLookedAt(block, copy, uses) else {
+            return false
+        }
+
+        let end = SilEdit.indexOf(block.instructions, destroy)
+        let slot = BorrowLoads.exclusiveOf(lent.address)
+        let owner = BorrowLoads.owner(lent.address)
+        var ended: EndBorrowInst? = none
+        var k = index + 1
+        while k < end {
+            let instruction = block.instructions[k]
+            if ended == none, let found = instruction as? EndBorrowInst, found.borrowed === lent {
+                ended = found
+            } else if ended != none && BorrowLoads.mayWrite(instruction, slot, owner, lent, uses) {
+                return false
+            }
+
+            k += 1
+        }
+
+        guard let moved = ended else {
+            return false
+        }
+
+        uses.forget(copy, copy.value)
+        uses.move(copy, copy.value)
+        SilEdit.remove(block, copy)
+        SilEdit.remove(block, moved)
+        moved.location = destroy.location
+        block.instructions[SilEdit.indexOf(block.instructions, destroy)] = moved
+        return true
     }
 
     /// Whether a value is used only for copies of its elements, made there,
@@ -867,6 +911,12 @@ public final class BorrowLoads: SilFunctionPass {
         var destroy: DestroyValueInst? = none
         var elsewhere: SilInstruction[>..] = []
         for user in uses.of(load) {
+            // Switched on for its case alone, the block's own way out: 'x ==
+            // none', 'if let _ = x' (#1136).
+            if let switchEnum = user as? SwitchEnumInst, switchEnum.block! === block, BorrowLoads.asksCaseOnly(switchEnum, load, uses) {
+                continue
+            }
+
             if user.isTerminator || (!(user is DestroyValueInst) && Uses.consumes(user, load)) {
                 return none
             }
@@ -1012,6 +1062,18 @@ public final class BorrowLoads: SilFunctionPass {
 
         lasting.sink(to: joinDestroy)
         return joinDestroy
+    }
+
+    /// Whether a switch on the value asks only which case it holds: it does
+    /// not take it, and no case's payload is used.
+    static fn asksCaseOnly(_ switchEnum: SwitchEnumInst, _ value: SilValue, _ uses: Uses) -> Bool {
+        if switchEnum.takes || !(switchEnum.value === value) {
+            return false
+        }
+
+        return switchEnum.block!.successors.allSatisfy({ target in
+            target.arguments.allSatisfy({ uses.of($0).isEmpty })
+        })
     }
 
     /// The blocks the value, or anything made from it, is used in; every

@@ -12,6 +12,7 @@
 #include <linux/errqueue.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/serial.h>
 #elif !SABLE_IOS
 #include <net/route.h>
 #include <netinet/ip.h>
@@ -563,6 +564,115 @@ static int64_t serial_queued(PlatformPipe port, bool output) {
 
 static char *serial_names(void) {
     return NULL;
+}
+
+// A port's events: a descriptor of its own to the port, a pipe that ends a
+// wait, and what was seen last, to tell what changed. Linux counts each
+// change of a line, each break and each error (TIOCGICOUNT), so that none
+// is missed between two looks; where it does not (macOS, a driver without
+// counts) the lines are looked at (TIOCMGET), and a change that comes and
+// goes between two looks, a break and an error are not seen. TIOCMIWAIT,
+// which waits for a line to change, is not used: nothing but the change
+// ends it, so a thread in it could not be stopped when the port's events
+// are let go.
+typedef struct SerialEvents {
+    int port;
+    int stop[2];
+    bool counted;
+    int lines;
+#if defined(__linux__) && defined(TIOCGICOUNT)
+    struct serial_icounter_struct counts;
+#endif
+} SerialEvents;
+
+// How long a look waits before the next, in milliseconds.
+enum { SERIAL_EVENTS_LOOK = 10 };
+
+static void *serial_events_open(PlatformPipe port) {
+    SerialEvents *events = calloc(1, sizeof *events);
+    if (events == NULL) {
+        sable_trap("out of memory");
+    }
+
+    events->port = fcntl((int)port, F_DUPFD_CLOEXEC, 0);
+    if (events->port < 0 || !make_pipe(events->stop)) {
+        ipc_fail();
+        if (events->port >= 0) {
+            close(events->port);
+        }
+
+        free(events);
+        return NULL;
+    }
+
+#if defined(__linux__) && defined(TIOCGICOUNT)
+    events->counted = ioctl(events->port, TIOCGICOUNT, &events->counts) == 0;
+#endif
+    if (!events->counted && ioctl(events->port, TIOCMGET, &events->lines) != 0) {
+        // Neither counts nor lines: a pseudo-terminal. Nothing will happen.
+        events->lines = -1;
+    }
+
+    return events;
+}
+
+static int64_t serial_events_wait(void *state) {
+    SerialEvents *events = state;
+    if (!events->counted && events->lines < 0) {
+        return -1;
+    }
+
+    struct pollfd stop = { events->stop[0], POLLIN, 0 };
+    int ready = poll(&stop, 1, SERIAL_EVENTS_LOOK);
+    if (ready != 0) {
+        return 0;
+    }
+
+#if defined(__linux__) && defined(TIOCGICOUNT)
+    if (events->counted) {
+        struct serial_icounter_struct now;
+        if (ioctl(events->port, TIOCGICOUNT, &now) != 0) {
+            return -1;
+        }
+
+        struct serial_icounter_struct *was = &events->counts;
+        int64_t pins = (now.cts != was->cts ? SERIAL_PIN_CTS : 0) | (now.dsr != was->dsr ? SERIAL_PIN_DSR : 0)
+                       | (now.dcd != was->dcd ? SERIAL_PIN_CARRIER : 0) | (now.rng != was->rng ? SERIAL_PIN_RING : 0)
+                       | (now.brk != was->brk ? SERIAL_PIN_BREAK : 0);
+        int64_t errors = (now.frame != was->frame ? SERIAL_ERROR_FRAME : 0) | (now.overrun != was->overrun ? SERIAL_ERROR_OVERRUN : 0)
+                         | (now.parity != was->parity ? SERIAL_ERROR_PARITY : 0) | (now.buf_overrun != was->buf_overrun ? SERIAL_ERROR_RX_OVER : 0);
+        *was = now;
+        return pins | errors << SERIAL_ERRORS_SHIFT;
+    }
+#endif
+
+    int lines = 0;
+    if (ioctl(events->port, TIOCMGET, &lines) != 0) {
+        return -1;
+    }
+
+    int changed = lines ^ events->lines;
+    events->lines = lines;
+    // The ring indicator rang when it goes off again, as Windows says it.
+    return (changed & TIOCM_CTS ? SERIAL_PIN_CTS : 0) | (changed & TIOCM_DSR ? SERIAL_PIN_DSR : 0) | (changed & TIOCM_CD ? SERIAL_PIN_CARRIER : 0)
+           | (changed & TIOCM_RI && !(lines & TIOCM_RI) ? SERIAL_PIN_RING : 0);
+}
+
+static void serial_events_stop(void *state) {
+    SerialEvents *events = state;
+    char byte = 0;
+    ssize_t written;
+    do {
+        written = write(events->stop[1], &byte, 1);
+    } while (written < 0 && errno == EINTR);
+}
+
+static void serial_events_close(void *state) {
+    SerialEvents *events = state;
+    close(events->port);
+    close(events->stop[0]);
+    close(events->stop[1]);
+    free(events);
 }
 
 // ---- Ping and raw sockets ---------------------------------------------------------

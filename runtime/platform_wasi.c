@@ -1772,6 +1772,25 @@ static char *serial_names(void) {
     return NULL;
 }
 
+static void *serial_events_open(PlatformPipe port) {
+    (void)port;
+    ipc_unsupported();
+    return NULL;
+}
+
+static int64_t serial_events_wait(void *state) {
+    (void)state;
+    return -1;
+}
+
+static void serial_events_stop(void *state) {
+    (void)state;
+}
+
+static void serial_events_close(void *state) {
+    (void)state;
+}
+
 // ---- Ping, raw sockets, changes and statistics ------------------------------------
 
 static PlatformSocket socket_raw(int family, int protocol, bool raw) {

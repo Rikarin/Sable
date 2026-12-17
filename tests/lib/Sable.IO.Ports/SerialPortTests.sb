@@ -39,6 +39,54 @@ fn theMachinesPortsAreListedSorted() {
     expect(ports == ports.sorted())
 }
 
+@test
+fn pinChangesAreNamedByDotNetsNumbers() {
+    // The numbers the runtime gives, Windows' EV_ bits, as .NET's SerialPinChange has them.
+    let all = SerialPinChange(bits: 0x8 | 0x10 | 0x20 | 0x40 | 0x100)
+    for (pin, bits) in [(SerialPinChange.clearToSend, 0x8), (.dataSetReady, 0x10), (.carrierDetect, 0x20), (.breakReceived, 0x40), (.ring, 0x100)] {
+        assertEqual(pin.bits, bits)
+        expect(all.contains(pin) && !pin.isEmpty)
+    }
+
+    assertEqual("\(all:?)", "SerialPinChange(clearToSend, dataSetReady, carrierDetect, breakReceived, ring)")
+    let odd = SerialPinChange(bits: 0x10002)
+    assertEqual(odd.bits, 2)
+    assertEqual("\(odd:?)", "SerialPinChange(0x2)")
+    expect(SerialPinChange(bits: 0).isEmpty)
+    expect(!SerialPinChange.ring.contains(SerialPinChange.ring | .clearToSend))
+    expect((SerialPinChange.ring | SerialPinChange.ring) == SerialPinChange.ring)
+    assertEqual(SerialPinChange.ring.hashValue, SerialPinChange(bits: 0x100).hashValue)
+}
+
+@test
+fn errorsAreNamedByDotNetsNumbers() {
+    // Windows' CE_ bits, as .NET's SerialError has them.
+    let all = SerialError(bits: 0x1 | 0x2 | 0x4 | 0x8 | 0x100)
+    for (error, bits) in [(SerialError.receiveOverflow, 0x1), (.overrun, 0x2), (.parity, 0x4), (.frame, 0x8), (.transmitFull, 0x100)] {
+        assertEqual(error.bits, bits)
+        expect(all.contains(error) && !error.isEmpty)
+    }
+
+    assertEqual("\(all:?)", "SerialError(receiveOverflow, overrun, parity, frame, transmitFull)")
+    assertEqual("\(SerialError(bits: 0x10):?)", "SerialError(0x10)")
+    expect(SerialError(bits: 0x10000).isEmpty)
+    expect((SerialError.frame | SerialError.parity) != SerialError.frame)
+}
+
+@test
+fn anEventSaysWhatHappened() {
+    let changed = SerialEvent.PinChanged(pins: SerialPinChange.carrierDetect | .ring)
+    if case .PinChanged(let pins) = changed {
+        expect(pins.contains(.ring) && !pins.contains(.dataSetReady))
+    } else {
+        fail("\(changed:?)")
+    }
+
+    let damaged = SerialEvent.ErrorReceived(errors: .overrun)
+    expect(changed != damaged && damaged == .ErrorReceived(errors: .overrun))
+    expect("\(damaged:?)".contains("ErrorReceived"))
+}
+
 #if !os(windows)
 
 @extern("c", "posix_openpt")
@@ -238,6 +286,60 @@ fn aPseudoTerminalHasNoControlLines(terminal: PseudoTerminal) async throws {
     port.close()
     expectThrows(saying: IoError.Disconnected.description()) {
         _ = try port.bytesToRead()
+    }
+}
+
+@test
+fn aTaskWaitingForEventsIsCancelled(terminal: PseudoTerminal) async throws {
+    try skip(if: !terminal.isThere, "there is no pseudo-terminal")
+    let port = try SerialPort.open(terminal.name)
+    let events = try port.events()
+    // A pseudo-terminal's lines never change: nothing comes, and the wait
+    // ends with the task (or, where the system will not say its lines,
+    // with the events, at once).
+    let waiting = Task.spawn {
+        var seen = 0
+        for await _ in events {
+            seen += 1
+        }
+
+        return seen
+    }
+
+    waiting.cancel()
+    assertEqual(await waiting.value, 0)
+    port.close()
+}
+
+#if os(linux)
+@test
+fn aPseudoTerminalsEventsEndAtOnceOnLinux(terminal: PseudoTerminal) async throws {
+    try skip(if: !terminal.isThere, "there is no pseudo-terminal")
+    let port = try SerialPort.open(terminal.name)
+    // Linux says neither the counts nor the lines of a pseudo-terminal.
+    var seen = 0
+    for await _ in try port.events() {
+        seen += 1
+    }
+
+    assertEqual(seen, 0)
+    port.close()
+}
+#endif
+
+@test
+fn aClosedPortHasNoEvents(terminal: PseudoTerminal) async throws {
+    try skip(if: !terminal.isThere, "there is no pseudo-terminal")
+    let port = try SerialPort.open(terminal.name)
+    // Let go of while their thread waits.
+    do {
+        let events = try port.events()
+        _ = events.makeAsyncIterator()
+    }
+
+    port.close()
+    expectThrows(saying: IoError.Disconnected.description()) {
+        _ = try port.events()
     }
 }
 

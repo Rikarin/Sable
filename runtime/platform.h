@@ -1100,6 +1100,35 @@ static int64_t serial_queued(PlatformPipe port, bool output);
 // elsewhere the library lists /dev).
 static char *serial_names(void);
 
+// What happens on a serial port, as Sable.IO.Ports' SerialPinChange and
+// SerialError number it (Windows' EV_ and CE_ bits, .NET's numbers): the
+// lines the other end sets changing, a ring, a break; and errors in what
+// came, those shifted by SERIAL_ERRORS_SHIFT in one word with the others.
+enum {
+    SERIAL_PIN_CTS = 0x8,
+    SERIAL_PIN_DSR = 0x10,
+    SERIAL_PIN_CARRIER = 0x20,
+    SERIAL_PIN_BREAK = 0x40,
+    SERIAL_PIN_RING = 0x100,
+    SERIAL_ERROR_RX_OVER = 0x1,
+    SERIAL_ERROR_OVERRUN = 0x2,
+    SERIAL_ERROR_PARITY = 0x4,
+    SERIAL_ERROR_FRAME = 0x8,
+    SERIAL_ERROR_TX_FULL = 0x100,
+    SERIAL_ERRORS_SHIFT = 16
+};
+// The port's events waited for by a thread of their own (ipc.c): the
+// platform's state, over a handle of its own to the port, or NULL failing.
+static void *serial_events_open(PlatformPipe port);
+// Waits for events: what happened (SERIAL_PIN_ | SERIAL_ERROR_ << shift),
+// 0 for nothing (a while passed, or serial_events_stop was called), -1 once
+// the port can be waited on no more.
+static int64_t serial_events_wait(void *state);
+// The wait under way, on another thread, ended at once, and any after it.
+static void serial_events_stop(void *state);
+// Freed, once no thread waits.
+static void serial_events_close(void *state);
+
 // ---- Ping, raw sockets, changes and statistics (net.c) -----------------------
 
 // A socket of datagrams (an unprivileged ICMP one) or raw, of the protocol.

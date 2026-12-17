@@ -343,6 +343,145 @@ int64_t sable_ipc_serial_queued(int64_t handle, bool output) {
 
 #undef SERIAL_CALL
 
+// ---- Serial ports' events ------------------------------------------------------------
+
+// A port's events: what a thread of their own has waited for and no task
+// has taken, said to the event a task waits on. The thread and the handle
+// each hold it; the last to let go frees it.
+typedef struct SerialWatch {
+    SpinLock lock;
+    int64_t pending; // what happened, not yet taken (platform.h's SERIAL_PIN_, SERIAL_ERROR_)
+    bool ended;      // the port can be waited on no more
+    bool stopping;   // the handle is let go
+    int holders;
+    int64_t source;
+    void *state;
+} SerialWatch;
+
+static void serial_watch_let_go(SerialWatch *watch) {
+    spin_lock(&watch->lock);
+    bool last = --watch->holders == 0;
+    spin_unlock(&watch->lock);
+    if (last) {
+        serial_events_close(watch->state);
+        free(watch);
+    }
+}
+
+static void serial_watch_run(void *argument) {
+    SerialWatch *watch = argument;
+    for (;;) {
+        spin_lock(&watch->lock);
+        bool stopping = watch->stopping;
+        spin_unlock(&watch->lock);
+        if (stopping) {
+            break;
+        }
+
+        int64_t got = serial_events_wait(watch->state);
+        if (got == 0) {
+            continue;
+        }
+
+        spin_lock(&watch->lock);
+        if (got < 0) {
+            watch->ended = true;
+        } else {
+            watch->pending |= got;
+        }
+
+        // Told under the lock, so that the event is not closed meanwhile;
+        // not once the program ends.
+        if (!watch->stopping) {
+            spin_lock(&watches_lock);
+            if (!watches_stopped) {
+                io_event(watch->source);
+            }
+            spin_unlock(&watches_lock);
+        }
+
+        spin_unlock(&watch->lock);
+        if (got < 0) {
+            break;
+        }
+    }
+
+    serial_watch_let_go(watch);
+}
+
+// The port's events waited for from now on: a handle, or 0 failing.
+int64_t sable_ipc_serial_events_open(int64_t handle) {
+    PlatformSocket at;
+    IoSource *source = io_begin(handle, &at, 0, NULL);
+    if (source == NULL) {
+        net_closed();
+        return 0;
+    }
+
+    void *state = serial_events_open((PlatformPipe)at);
+    io_end(source);
+    if (state == NULL) {
+        return 0;
+    }
+
+    SerialWatch *watch = calloc(1, sizeof *watch);
+    if (watch == NULL) {
+        sable_trap("out of memory");
+    }
+
+    watch->state = state;
+    watch->holders = 2;
+    // Waiting for an event keeps no program going once its main has returned.
+    watch->source = io_event_open(true);
+    if (watch->source == 0 || !thread_start_sized(serial_watch_run, watch, 256 * 1024)) {
+        if (watch->source != 0) {
+            io_source_close(watch->source);
+        }
+
+        serial_events_close(state);
+        free(watch);
+        socket_fail_as(NET_ERROR_UNSUPPORTED);
+        return 0;
+    }
+
+    return (int64_t)(intptr_t)watch;
+}
+
+// What to wait for, for more to be taken.
+int64_t sable_ipc_serial_events_source(int64_t handle) {
+    return ((SerialWatch *)(intptr_t)handle)->source;
+}
+
+// What happened since last taken: SERIAL_PIN_ bits, SERIAL_ERROR_ bits
+// shifted by SERIAL_ERRORS_SHIFT; 0 for nothing yet, to be waited for; -1
+// once nothing more will.
+int64_t sable_ipc_serial_events_take(int64_t handle) {
+    SerialWatch *watch = (SerialWatch *)(intptr_t)handle;
+    spin_lock(&watch->lock);
+    int64_t taken = watch->pending;
+    watch->pending = 0;
+    if (taken == 0 && watch->ended) {
+        taken = -1;
+    } else if (taken == 0) {
+        // Told again after this, whatever comes after it.
+        io_event_reset(watch->source);
+    }
+
+    spin_unlock(&watch->lock);
+    return taken;
+}
+
+// No longer waited for: a task waiting wakes, and the thread stops.
+void sable_ipc_serial_events_close(int64_t handle) {
+    SerialWatch *watch = (SerialWatch *)(intptr_t)handle;
+    spin_lock(&watch->lock);
+    watch->stopping = true;
+    serial_events_stop(watch->state);
+    spin_unlock(&watch->lock);
+    io_source_close(watch->source);
+    serial_watch_let_go(watch);
+}
+
 // The system's serial ports, '\n' after each, written into 'into' if it has
 // room: their length; 0 where the library lists them itself.
 int64_t sable_ipc_serial_names(uint8_t *into, int64_t room) {

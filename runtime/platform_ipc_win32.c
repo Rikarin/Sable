@@ -701,6 +701,101 @@ static int64_t serial_queued(PlatformPipe port, bool output) {
     return status.cbInQue + buffered;
 }
 
+// A port's events: WaitCommEvent on a handle of its own to the port, begun
+// and waited for with the event that ends a wait; the errors an EV_ERR or
+// a break says of, ClearCommError's.
+typedef struct SerialEvents {
+    HANDLE port;
+    HANDLE stop;
+    OVERLAPPED operation;
+} SerialEvents;
+
+static void *serial_events_open(PlatformPipe port) {
+    HANDLE handle = serial_handle(port);
+    if (handle == NULL) {
+        return NULL;
+    }
+
+    SerialEvents *events = calloc(1, sizeof *events);
+    if (events == NULL) {
+        sable_trap("out of memory");
+    }
+
+    // The mask is the port's, as any handle to it has it: what a wait wakes for.
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &events->port, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        ipc_fail();
+        free(events);
+        return NULL;
+    }
+
+    events->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    events->operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (events->stop == NULL || events->operation.hEvent == NULL
+        || !SetCommMask(events->port, EV_CTS | EV_DSR | EV_RLSD | EV_RING | EV_BREAK | EV_ERR)) {
+        ipc_fail();
+        CloseHandle(events->port);
+        if (events->stop != NULL) {
+            CloseHandle(events->stop);
+        }
+
+        if (events->operation.hEvent != NULL) {
+            CloseHandle(events->operation.hEvent);
+        }
+
+        free(events);
+        return NULL;
+    }
+
+    return events;
+}
+
+static int64_t serial_events_wait(void *state) {
+    SerialEvents *events = state;
+    DWORD mask = 0;
+    DWORD got = 0;
+    ResetEvent(events->operation.hEvent);
+    if (!WaitCommEvent(events->port, &mask, &events->operation)) {
+        if (GetLastError() != ERROR_IO_PENDING) {
+            return -1;
+        }
+
+        HANDLE both[2] = { events->operation.hEvent, events->stop };
+        DWORD woke = WaitForMultipleObjects(2, both, FALSE, INFINITE);
+        if (woke != WAIT_OBJECT_0) {
+            CancelIoEx(events->port, &events->operation);
+            GetOverlappedResult(events->port, &events->operation, &got, TRUE);
+            return 0;
+        }
+
+        if (!GetOverlappedResult(events->port, &events->operation, &got, FALSE)) {
+            return -1;
+        }
+    }
+
+    int64_t pins = mask & (EV_CTS | EV_DSR | EV_RLSD | EV_RING | EV_BREAK);
+    int64_t errors = 0;
+    if (mask & (EV_ERR | EV_BREAK)) {
+        DWORD flags = 0;
+        if (ClearCommError(events->port, &flags, NULL)) {
+            errors = flags & (CE_RXOVER | CE_OVERRUN | CE_RXPARITY | CE_FRAME | CE_TXFULL);
+        }
+    }
+
+    return pins | errors << SERIAL_ERRORS_SHIFT;
+}
+
+static void serial_events_stop(void *state) {
+    SetEvent(((SerialEvents *)state)->stop);
+}
+
+static void serial_events_close(void *state) {
+    SerialEvents *events = state;
+    CloseHandle(events->port);
+    CloseHandle(events->stop);
+    CloseHandle(events->operation.hEvent);
+    free(events);
+}
+
 // The ports' names, as the system's registry has them: COM1, COM3.
 static char *serial_names(void) {
     Buffer names = { 0 };

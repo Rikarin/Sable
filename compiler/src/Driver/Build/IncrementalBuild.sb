@@ -134,6 +134,12 @@ struct BuildSettings {
     /// A profile's 'arc-checks'.
     var arcChecks: Bool = false
 
+    /// Every unit's metadata carries field descriptors, the libraries' too
+    /// (SilModule.fieldDescriptors): the program may read a type's fields
+    /// from its metadata (IncrementalBuild.readsFields, #1145). Not a
+    /// setting of the profile's, but what the program's code says.
+    var fieldDescriptors: Bool = false
+
     var debugAssertionsGiven: Bool? = none
     var optimisedProgramGiven: Bool? = none
 
@@ -224,6 +230,10 @@ struct BuildSettings {
 
             if verificationAsked {
                 options.append("verified=True")
+            }
+
+            if fieldDescriptors {
+                options.append("fields=True")
             }
 
             return options
@@ -592,6 +602,10 @@ struct LoweredUnit {
     /// The other units' files whose bodies ordering the globals read.
     var readForOrder: Set<SourceFile> = Set()
 
+    /// Whether its code reads a type's fields from its metadata
+    /// (SilModule.readsFields).
+    var readsFields: Bool = false
+
     /// A library unit's SIL other units may copy, as lowering made it,
     /// before the passes: what its interface keeps.
     var sil: String? = none
@@ -935,9 +949,10 @@ struct IncrementalBuild {
     // =========================================================================
 
     static fn separately(
-        _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ embeds: String[>..][>..], _ library: SourceFile[>..], _ settings: BuildSettings,
+        _ sources: ProgramSources, _ known: InterfaceFile?[>..], _ fileHashes: String[>..][>..], _ embeds: String[>..][>..], _ library: SourceFile[>..], _ given: BuildSettings,
         _ settingsKey: String, _ executable: String, _ cacheDirectory: String, _ cache: BuildCache, _ timings: BuildTimings?, _ warned: BuildWarnings?
     ) -> BuildOutcome {
+        var settings = given
         let objects = Path.join(cacheDirectory, "objects")
         _ = try? Directory.create(objects, recursive: true)
 
@@ -1051,6 +1066,12 @@ struct IncrementalBuild {
 
         timings?.count("interfaces read", by: read)
         BuildTimings.end(timings, "interface", started)
+
+        // A program that may read a type's fields from its metadata has
+        // every unit's metadata carry them, as it would compiled whole: the
+        // libraries', kept for every program, in an entry of their own
+        // (#1145).
+        settings.fieldDescriptors = IncrementalBuild.readsFields(faces)
 
         // ---- Each unit's key ---------------------------------------------------
         // Its files, and the interfaces of the units it depends on — not the
@@ -1172,7 +1193,10 @@ struct IncrementalBuild {
 
         let extensions = IncrementalBuild.hash(allExtensions.joined(separator: "\n"))
         let conformances = IncrementalBuild.conformances(extending, types)
-        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)")
+        // Whether the metadata a unit writes carries field descriptors: in
+        // the libraries' entries by their options (codeOptions).
+        let fields = settings.fieldDescriptors ? "\nfields" : ""
+        standard.key = IncrementalBuild.hash("\(settingsKey)\nunit \(standard.name)\n\(standard.contentHash)\n\(conformances)\(fields)")
         let standardEntry = IncrementalBuild.standardLibraryKey(cache, settings.forLibrary, standard.trees, conformances)
         standard.entry = standardEntry
 
@@ -1270,7 +1294,7 @@ struct IncrementalBuild {
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances)\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
         }
 
         timings?.count("declarations keyed by name", by: used)
@@ -1528,7 +1552,12 @@ struct IncrementalBuild {
                     leads: leads, libraries: before, pluginUnit: settings.plugin && !(settings.hotPatch && unit.isLibrary) ? unit.name : none,
                     hot: unit.isLibrary ? none : settings.hotManifest, patch: settings.hotPatch && !unit.isLibrary, promised: promised
                 )
-                if lowered.alone || !lowered.errors.isEmpty {
+                // A unit that reads a type's fields where the program's files
+                // name no member that does (readsFields): the libraries kept
+                // were not keyed to carry them, so the program is compiled
+                // whole, which has them.
+                let unforeseen = lowered.readsFields && !settings.fieldDescriptors && unit !== standard
+                if lowered.alone || !lowered.errors.isEmpty || unforeseen {
                     // The units before it are compiled all the same, as the
                     // C# waits for theirs before it returns: none is left in
                     // the cache with its '.abi' and no object.
@@ -1539,6 +1568,10 @@ struct IncrementalBuild {
                     // A unit sees less than the whole program: what it reports,
                     // the whole program's compilation says authoritatively.
                     return IncrementalBuild.fallBack("unit '\(unit.name)' could not be lowered on its own", lowered.errors.joined(separator: "\n"), sources, settings, executable, cache, timings)
+                }
+
+                if unforeseen {
+                    return IncrementalBuild.fallBack("unit '\(unit.name)' reads a type's fields the libraries were not built to carry", "", sources, settings, executable, cache, timings)
                 }
 
                 if !lowered.errors.isEmpty {
@@ -2424,6 +2457,11 @@ struct IncrementalBuild {
         }
 
         let (silModule, lowering) = SilGen.lowerUnitByFile(compilation, unit, program: index, denyReflection: settings.denyReflection, library: leads, patch: patch)
+        let readsFields = silModule.readsFields
+        if settings.fieldDescriptors {
+            silModule.fieldDescriptors = true
+        }
+
         silModule.pluginUnit = pluginUnit
         silModule.hotManifest = hot
         silModule.hotPatch = patch
@@ -2505,6 +2543,10 @@ struct IncrementalBuild {
             : LlvmEmitter.emit(silModule, target: target)
         BuildTimings.end(timings, "emit", started)
         timings?.count("IR emitted (KB)", by: ir.utf8Count / 1024)
+        // Every type's metadata with its fields, not only a class's (#1145).
+        if silModule.fieldDescriptors {
+            timings?.count("units whose metadata carries fields")
+        }
 
         var abi: String[>..] = []
         if let info = silModule.unit {
@@ -2523,12 +2565,39 @@ struct IncrementalBuild {
         }
 
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
+        lowered.readsFields = readsFields
         lowered.readForOrder = unit.readForOrder
         lowered.sil = sil
         lowered.copies = copies
         lowered.unit = silModule.unit
         return lowered
     }
+
+    /// Whether the program may read a type's fields from its metadata
+    /// ('Type.fieldCount', 'fieldName(at:)', 'fieldOffset(at:)',
+    /// 'fieldType(at:)'): a file of its own or of a dependency writes one of
+    /// those names. Known before any unit is lowered, so that the libraries,
+    /// lowered first and kept for every program, are keyed by it (#1145); a
+    /// unit that reads fields through code that writes none of them is
+    /// caught where it is lowered (LoweredUnit.readsFields), and the program
+    /// compiled whole.
+    static fn readsFields(_ faces: FileInterface[>..][>..]) -> Bool {
+        for unitFaces in faces {
+            for face in unitFaces {
+                for name in IncrementalBuild.fieldReaders {
+                    if face.uses.contains(name) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// The members of 'Type' that read a type's fields from its metadata
+    /// (the 'metadata_field_*' builtins).
+    static let fieldReaders = ["fieldCount", "fieldName", "fieldOffset", "fieldType"]
 
     /// The fingerprint of what of the program's extensions reaches a unit
     /// that depends on none of them (ConformingExtensions); "none" for a

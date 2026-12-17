@@ -250,7 +250,8 @@ T&<u32>             // relative reference, 4-byte offset from the field
 T&<u16 in pool>     // relative reference from a named pool base
 T&?                 // optional reference
 T[]                 // fixed-at-construction array
-T[8]                // fixed size, its elements inline where the array is
+T[8]                // fixed size, its elements inline where the array is;
+                    // made from a literal of 8 or one value repeated, T[8](repeating: v)
 T[..]  T[..64]      // inline capacity, resizable within it, its elements inline
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[>..]              // grow-only array

@@ -733,9 +733,16 @@ members, not conformances — SYNTAX.md §11):
   `count(of:)` are the runtime's vectorised byte search. Generic code over
   `T[:]` calls the generic member.
 - **`T[k]` and `T[..k]` hold their elements where they are** (docs/02 §2.5,
-  "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k; `T[..k]`
+  "Inline arrays"): `T[k]` has exactly k (a number known while types are read, §3.4: S3422), made from a literal of k or
+  from one value repeated, `Int[196](repeating: 0)` (`.init(repeating: 0)`
+  where the type is known), the one way to make a `T[N]` in code generic over
+  N. The value is evaluated once and copied into each element, so an element
+  that cannot be copied is not repeated (S3058); one that is only its bits is
+  stored, a byte's pattern as one memset. `T[..k]`
   grows within its bound with `append`, `removeLast` and `clear`, and
-  `append` past the bound traps. Every member of `T[:]` is theirs, the array
+  `append` past the bound traps; it starts empty, `[]`, with nothing stored,
+  so a stack always pushed before it is popped is one and needs no value to
+  begin from. Every member of `T[:]` is theirs, the array
   lent to it where it is. An inline array is a value of its element's
   conformances as every array is, and its size is part of its type:
   `Int[4]` and `Int[5]` are different types, and generic code that holds

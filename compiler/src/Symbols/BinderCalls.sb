@@ -432,6 +432,11 @@ extension Binder {
         }
 
         if let typeExpression = callee as? BoundTypeExpression {
+            // 'Int[196](repeating: 0)': an inline array of one value repeated.
+            if let array = typeExpression.referencedType as? ArrayTypeSymbol, array.arrayKind == .Fixed, array.holdsInline {
+                return bindRepeatedArray(syntax, array, arguments, labels, syntaxes)
+            }
+
             // 'T(seed: 4)' for T: Makeable: the protocol's initialiser
             // requirement. 'Int[>..]()' is RangeReplaceableCollection's 'init()'.
             if AssociatedTypes.isAbstract(typeExpression.referencedType) || typeExpression.referencedType is ArrayTypeSymbol {
@@ -624,12 +629,55 @@ extension Binder {
     /// callee that needs to see that type.
     fn bindCallee(_ syntax: ExpressionSyntax, _ expectedType: TypeSymbol?) -> BoundExpression {
         if let implicitMember = ImplicitMemberAccessExpressionSyntax.cast(syntax.node) {
+            // '.init(repeating: 0)' where an array is wanted: the array's
+            // initialiser, as 'Int[196](repeating: 0)' would call it.
+            if Binder.writtenName(implicitMember.name.node, raw: false) == "init", let array = Binder.expand(expectedType) as? ArrayTypeSymbol {
+                let result = BoundTypeExpression(syntax.node, array)
+                record(syntax.node, result)
+                return result
+            }
+
             let result = bindImplicitMemberAccess(implicitMember, expectedType)
             record(syntax.node, result)
             return result
         }
 
+        if let sized = inlineArrayWrittenAsValue(syntax) {
+            return sized
+        }
+
         return bindExpression(syntax)
+    }
+
+    /// 'Int[196](repeating: 0)' and 'T[N](repeating: v)': an inline array
+    /// each of whose elements is a copy of the one value, which is
+    /// evaluated once. An element that cannot be copied cannot be repeated.
+    fn bindRepeatedArray(_ syntax: InvocationExpressionSyntax, _ type: ArrayTypeSymbol, _ given: BoundExpression[>..], _ labels: String?[>..], _ syntaxes: ExpressionSyntax[>..]) -> BoundExpression {
+        let node = syntax.node
+        guard given.count == 1, labels[0] == "repeating" else {
+            error(
+                .ERR_NoMatchingOverload,
+                node.span,
+                "'\(type.toDisplayString())' is made of a literal of its elements or of one value repeated, '\(type.toDisplayString())(repeating: value)'"
+            )
+            return BoundError(node, bindUnbound(given))
+        }
+
+        var argument = given[0]
+        if argument is BoundUnboundClosure || removeSpeculated(syntaxes[0]) {
+            argument = bindExpression(syntaxes[0], expectedType: type.elementType)
+        }
+
+        if Copyability.isNoncopyable(type.elementType) {
+            error(
+                .ERR_CopyOfNoncopyable,
+                node.span,
+                "'repeating:' copies its value into each element, and '\(type.elementType.toDisplayString())' cannot be copied: write a literal of the elements"
+            )
+            return BoundError(node, [argument])
+        }
+
+        return BoundRepeatedArray(node, type, convert(argument, type.elementType, argument.syntax))
     }
 
     /// Calls a value of function type, which has no overloads to pick

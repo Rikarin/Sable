@@ -195,31 +195,13 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// assert(groups["odd"]! == [1, 3] && groups["even"] == none)
     /// ```
     public subscript(key: Key) -> Value? {
+        // Inlined, so that a value only read is lent from where it is
+        // (#1165): 'd[k] ?? x' and 'if let v = d[k]' of a dictionary held
+        // by an immutable object retain nothing.
+        @inline(always)
         get {
-            // `entry`'s probe, the value read where the key is compared, so
-            // that its position is checked against the entries once.
-            if tally == 0 {
-                return none
-            }
-
-            let hash = Dictionary.hashOf(key)
-            let mask = slotCount &- 1
-            let indexMask = mask >> 1
-            let tagMask = -1 ^ indexMask
-            let tag = Dictionary.tagOf(hash) & tagMask
-            var at = hash & mask
-            while true {
-                let slot = Int(table.element(inBounds: at))
-                if slot == -1 {
-                    return none
-                }
-
-                if (slot & tagMask) == tag && entries[slot & indexMask].key == key {
-                    return entries[slot & indexMask].value
-                }
-
-                at = (at &+ 1) & mask
-            }
+            let at = entry(key)
+            return at >= 0 ? entries.element(inBounds: at).value : none
         }
         set {
             if let value = newValue {
@@ -299,7 +281,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
 
     /// Whether the key has a value.
     public fn contains(_ key: Key) -> Bool {
-        return entry(key, Dictionary.hashOf(key)) >= 0
+        return entry(key) >= 0
     }
 
     /// Sets the key's value, adding the key if it is new; gives the value it
@@ -461,7 +443,7 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     /// ```
     @discardable
     public mutating fn modify(_ key: Key, _ change: (inout Value) -> Void) -> Bool {
-        let index = entry(key, Dictionary.hashOf(key))
+        let index = entry(key)
         if index < 0 {
             return false
         }
@@ -711,12 +693,14 @@ public struct Dictionary<Key: Hashable, Value>: Sequence {
     }
 
     /// The position of the key's entry, or -1 when it has none: `find`,
-    /// for what reads the entry and not its slot.
-    fn entry(_ key: Key, _ hash: Int) -> Int {
+    /// for what reads the entry and not its slot. An empty dictionary's key
+    /// is not hashed.
+    fn entry(_ key: Key) -> Int {
         if tally == 0 {
             return -1
         }
 
+        let hash = Dictionary.hashOf(key)
         let mask = slotCount &- 1
         let indexMask = mask >> 1
         let tagMask = -1 ^ indexMask

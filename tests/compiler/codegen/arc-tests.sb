@@ -2713,7 +2713,9 @@ fn main() {
 //=== forcing-an-owned-optional-takes-its-payload-in-optimised-sil
 //@ source: forcing-an-owned-optional-takes-its-payload
 //@ run: dump sil -O --function Test.main
-//@ view: grep switch_enum
+//@ view: grep switch_enum|= enum|cond_fail
+// The optional is never made: each way out of the inlined 'find' goes
+// straight to the force's case, the payload to its read, none to the trap.
 //=== forcing-an-owned-optional-takes-its-payload-counted
 //@ source: forcing-an-owned-optional-takes-its-payload
 //@ run: run
@@ -5438,6 +5440,183 @@ fn main() {
 }
 //=== a-reference-chosen-between-let-fields-and-kept-is-retained-optimised
 //@ source: a-reference-chosen-between-let-fields-and-kept-is-retained
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-dictionary-value-only-read-is-lent
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A value read out of a dictionary an immutable object holds, and then
+// only read, is lent where it is, as a 'let' field is (#1165):
+// 'parts[part] ?? whole' and 'if let found = parts[part] { return found }'.
+// Each retained it on every call, which every thread of a parallel loop
+// sharing the object wrote.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+    let cells: Int[>..]
+
+    init(_ name: String, _ cells: Int[>..]) {
+        self.name = name
+        self.cells = cells
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+
+    fn look(_ i: Int) -> Int {
+        var sum = 0
+        for k in 0..<4 {
+            sum += cells[(i + k) & 3]
+        }
+
+        return sum
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let parts: [Int: Table]
+
+    init(_ whole: Table, _ parts: [Int: Table]) {
+        self.whole = whole
+        self.parts = parts
+    }
+
+    fn table(for part: Int) -> Table => parts[part] ?? whole
+    fn bound(_ part: Int) -> Table {
+        if let found = parts[part] {
+            return found
+        }
+
+        return whole
+    }
+}
+
+@inline(never)
+fn defaulted(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.table(for: i & 7).look(i)
+    }
+
+    return sum
+}
+
+@inline(never)
+fn bound(_ tables: Tables) -> Int {
+    var sum = 0
+    for i in 0..<1000 {
+        sum += tables.bound(i & 7).look(i)
+    }
+
+    return sum
+}
+
+fn main() {
+    let tables = Tables(Table("whole", [1, 2, 3, 4]), [3: Table("three", [5, 5, 5, 5]), 6: Table("six", [0, 1, 0, 1])])
+    print("\(defaulted(tables)) \(bound(tables))")
+    let empty = Tables(Table("alone", [1, 1, 1, 1]), [:])
+    print("\(defaulted(empty)) \(bound(empty))")
+}
+//=== a-dictionary-value-only-read-is-lent-optimised
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-dictionary-value-only-read-is-lent-counted
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+// Was 4008 retains: one a call, in each of the four loops.
+//=== a-dictionary-value-only-read-is-lent-in-optimised-sil
+//@ source: a-dictionary-value-only-read-is-lent
+//@ run: dump sil -O --function Test.defaulted --function Test.bound
+//@ view: grep ^sil @|^bb|load \[copy|load \[take|load_borrow|copy_value|destroy_value|end_borrow|array_element_ref|struct_element_addr|store
+//=== a-dictionary-value-kept-is-retained
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A value read out of a dictionary an immutable object holds that is kept
+// — appended to an array, returned — or read after the object is let go,
+// is retained: it outlives the dictionary it was read from.
+module Test
+
+@immutable
+final class Table {
+    let name: String
+
+    init(_ name: String) {
+        self.name = name
+    }
+
+    deinit {
+        print("bye \(name)")
+    }
+}
+
+@immutable
+final class Tables {
+    let whole: Table
+    let parts: [Int: Table]
+
+    init(_ whole: Table, _ parts: [Int: Table]) {
+        self.whole = whole
+        self.parts = parts
+    }
+
+    fn chosen(_ part: Int) -> Table => parts[part] ?? whole
+    fn bound(_ part: Int) -> Table {
+        if let found = parts[part] {
+            return found
+        }
+
+        return whole
+    }
+}
+
+@inline(never)
+fn keep(_ tables: Tables, _ kept: inout Table[>..]) {
+    for i in 0..<3 {
+        let table = tables.chosen(i)
+        print(table.name)
+        kept.append(table)
+        kept.append(tables.bound(i))
+    }
+}
+
+@inline(never)
+fn make(_ i: Int) -> Table {
+    let tables = Tables(Table("whole \(i)"), [1: Table("one \(i)")])
+    return tables.chosen(i)
+}
+
+@inline(never)
+fn late(_ i: Int) -> Int {
+    var tables: Tables? = Tables(Table("late whole"), [1: Table("late one")])
+    let table = tables!.bound(i)
+    tables = none
+    print("let go")
+    return table.name.count
+}
+
+fn main() {
+    var kept: Table[>..] = []
+    keep(Tables(Table("a"), [1: Table("b")]), &kept)
+    print("kept \(kept.count)")
+    let made = make(0)
+    let other = make(1)
+    print("\(made.name) \(other.name)")
+    print(late(0) + late(1))
+    kept = []
+    print("done")
+}
+//=== a-dictionary-value-kept-is-retained-optimised
+//@ source: a-dictionary-value-kept-is-retained
 //@ run: run -O2
 //@ agree: interpret -O2
 //@ env: SABLE_CHECK_LEAKS=1

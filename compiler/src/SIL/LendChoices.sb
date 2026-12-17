@@ -17,6 +17,13 @@ import Sable.Collections
 /// each destroy. The copies go. Shared by many threads, the object chosen
 /// was written by each on every call.
 ///
+/// A way may give a copy of something read out of a borrow of the field,
+/// as the inlined getter of a dictionary does — 'parts[part] ?? whole',
+/// 'if let found = parts[part]' (#1165): the value of an entry, an element
+/// of the array of them. It lends where that is: each read made an address
+/// ('struct_element_addr', and 'array_element_ref' for an element, the
+/// buffer left as it is, shared or not), from the field's own.
+///
 /// A 'let' field is written once, by the initialiser, before anything can
 /// read it: so it is enough that the object it is in lives from each copy
 /// to every destroy, as BorrowHeld has it for a copy of its own, and that
@@ -163,8 +170,13 @@ public final class LendChoices: SilFunctionPass {
 
             var address: SilValue
             var payloadCase: Int? = none
+            var parts: SilInstruction[>..] = []
             if let load = copy as? LoadInst {
                 address = load.address
+            } else if let part = LendChoices.partOf((copy as! CopyValueInst).value) {
+                // A part of a borrowed field: a dictionary's value, 'd[k]' inlined.
+                address = part.root.address
+                parts = part.parts
             } else {
                 // A payload of an optional field, switched on borrowed.
                 guard let payload = (copy as! CopyValueInst).value as? SilArgument, payload.block === block, payload.isGuaranteed, block.arguments.count == 1,
@@ -192,10 +204,59 @@ public final class LendChoices: SilFunctionPass {
                 return none
             }
 
-            arms.append(LentArm(block: block, gone: gone, address: address, payloadCase: payloadCase))
+            arms.append(LentArm(block: block, gone: gone, address: address, payloadCase: payloadCase, parts: parts))
         }
 
         return arms
+    }
+
+    /// For a value read out of a borrow — a field of a struct, an element
+    /// of an array, as an inlined 'd[k]' reads a dictionary's value out of
+    /// its entries (#1165) — the borrow and the reads from it, the first
+    /// first: none for any other value.
+    static fn partOf(_ value: SilValue) -> (root: LoadBorrowInst, parts: SilInstruction[>..])? {
+        var parts: SilInstruction[>..] = []
+        var current = value
+        while parts.count < 16 {
+            if let borrow = current as? LoadBorrowInst {
+                parts.reverse()
+                return (root: borrow, parts: parts)
+            }
+
+            if let extract = current as? StructExtractInst {
+                parts.append(extract)
+                current = extract.value
+            } else if let extract = current as? TupleExtractInst {
+                parts.append(extract)
+                current = extract.value
+            } else if let element = current as? BuiltinInst, element.name == "array_get_borrowed", element.operands.count == 2, element.operands[0].type is ArrayType {
+                parts.append(element)
+                current = element.operands[0]
+            } else {
+                return none
+            }
+        }
+
+        return none
+    }
+
+    /// Where a part read out of a borrow is, from where the borrow's value is, made before the block's branch.
+    static fn addressOf(_ part: SilInstruction, _ address: SilValue, _ block: SilBlock) -> SilValue {
+        var made: SilInstruction
+        if let extract = part as? StructExtractInst {
+            made = StructElementAddrInst(address, extract.fieldIndex)
+        } else if let extract = part as? TupleExtractInst {
+            made = TupleElementAddrInst(address, extract.element)
+        } else {
+            // Read where it is, as '&items[i]' lent is: the buffer left as it is, shared or not.
+            let element = part as! BuiltinInst
+            let reference = BuiltinInst("array_element_ref", .address(element.type), [address, element.operands[1]])
+            reference.inBounds = element.inBounds
+            made = reference
+        }
+
+        block.instructions.insert(SilEdit.placed(made, block, block.terminator!.location), at: block.instructions.count - 1)
+        return made
     }
 
     /// The argument becomes the address each way passes, borrowed at the top of its block.
@@ -212,9 +273,31 @@ public final class LendChoices: SilFunctionPass {
                 address = payload
             }
 
+            for part in arm.parts {
+                address = LendChoices.addressOf(part, address, arm.block)
+            }
+
             branch.setOperand(k, address)
             for instruction in arm.gone {
                 SilEdit.remove(arm.block, instruction)
+            }
+
+            // The reads the copy was of, used by nothing else, go with it: the last first.
+            var gone = Set<SilInstruction>()
+            for instruction in arm.gone {
+                gone.insert(instruction)
+            }
+
+            var p = arm.parts.count - 1
+            while p >= 0 {
+                let part = arm.parts[p]
+                if uses.of(part).contains(where: { u in !gone.contains(u) }) {
+                    break
+                }
+
+                gone.insert(part)
+                SilEdit.remove(part.block!, part)
+                p -= 1
             }
         }
 
@@ -238,4 +321,5 @@ struct LentArm {
     let gone: SilInstruction[>..]
     let address: SilValue
     let payloadCase: Int?
+    let parts: SilInstruction[>..]
 }

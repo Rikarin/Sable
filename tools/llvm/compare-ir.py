@@ -18,6 +18,9 @@ compile the same sources, this checkout's, library and runtime too:
   c         a program made here of C's calling conventions ('c_program'), as
             a program and as a library, for every target and those that
             differ from one of them by little else (EVERY)
+  debug     with debug information: each example for every target, in
+            DWARF, in CodeView for Windows and with gdb's scripts for Linux,
+            and each library module's tests for the host
   plugins   a program made here (PLUGIN) as a plugin, as a program built for
             hot reload and as a patch of it, for every target but WebAssembly:
             each unit, the standard library's too, and what starts a plugin
@@ -272,7 +275,7 @@ class Comparison:
         for side, lines in (("old", left), ("new", right)):
             print(f"    {side}: {lines[at][:300].decode('utf8', 'replace') if at < len(lines) else '(no line)'}")
 
-    def program(self, name, arguments, output_option, **more):
+    def program(self, name, arguments, output_option, but=None, **more):
         def write(side):
             written = self.work / side / (name.replace("/", "_") + ".ll")
             written.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +288,7 @@ class Comparison:
 
         with concurrent.futures.ThreadPoolExecutor(2) as both:
             (old, old_why), (new, new_why) = both.map(write, ["old", "new"])
-        self.files(name, old, new, old_why or new_why)
+        self.files(name, old, new, old_why or new_why, but=but)
 
     def stand_in(self):
         """A program to give as clang, which keeps the IR it is handed."""
@@ -364,7 +367,7 @@ def main():
     parser.add_argument("old")
     parser.add_argument("new")
     parser.add_argument("--work", default="target/compare-ir")
-    parser.add_argument("--only", default="compiler,modules,examples,targets,c,plugins")
+    parser.add_argument("--only", default="compiler,modules,examples,targets,debug,c,plugins")
     parser.add_argument("--wide", default=",".join(WIDE))
     parser.add_argument("--module", action="append", help="these library modules alone")
     parser.add_argument("--keep", action="store_true")
@@ -389,6 +392,15 @@ def main():
             if tested.name in given.wide.split(","):
                 for target in TARGETS:
                     comparison.program(f"{tested.name}-{target}", ["test", tested.as_posix(), "--target", target], "--harness-out")
+    if "debug" in parts:
+        # Where each compiler unpacked the library, which CodeView names.
+        home = re.compile(rb"home-(old|new)")
+        for example in sorted(pathlib.Path("examples").glob("*.sb")):
+            for target in TARGETS:
+                comparison.program(f"{example.stem}-g-{target}", ["build", example.as_posix(), "--target", target, "-g"], "-o", but=home)
+        for tested in tests:
+            if not given.module or tested.name in given.module:
+                comparison.program(tested.name + "-g", ["test", tested.as_posix(), "-g"], "--harness-out", but=home)
     if "c" in parts:
         stand_in = comparison.stand_in()
         standard = work / "standard"

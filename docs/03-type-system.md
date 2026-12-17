@@ -454,6 +454,18 @@ and is above zero. Anything else is S3422, never a quiet change of kind to
 struct Box<T: ~Copyable> { private var value: T }
 ```
 
+`~Copyable` lifts the requirement; it does not ask for its opposite. A
+function, type or extension whose parameter says it takes copyable types as
+well: `extension<Element: ~Copyable> Element[>..]` gives its members to an
+`Int[>..]` as to a `File[>..]`. An extension of a named type says it of the
+type's own parameter, `extension Box where T: ~Copyable`, which the type must
+already let be move-only (S3203). Of two members alike, one in an extension
+that says `~Copyable` and one in an extension that says nothing of it
+(`extension<Element> Element[>..]` beside the first, or `extension Box`
+beside `extension Box where T: ~Copyable`), a call on a copyable element
+takes the second, which asks more of it, and a call on a move-only one the
+first, written for it.
+
 ### Types as values
 
 `T.self` is the type `T` as a value, of the metatype `T.Type`, whose one

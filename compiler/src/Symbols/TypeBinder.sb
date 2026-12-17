@@ -1524,6 +1524,19 @@ public final class TypeBinder {
         return TypeBinder.containsSuppression(composition.left) || TypeBinder.containsSuppression(composition.right)
     }
 
+    /// Whether a constraint says '~Copyable' among its parts.
+    static fn liftsCopyable(_ type: TypeSyntax) -> Bool {
+        if let suppressed = SuppressedTypeSyntax.cast(type.node), let simple = SimpleNameTypeSyntax.cast(suppressed.constraintType.node) {
+            return simple.identifier.text == "Copyable" && simple.typeArgumentList == none
+        }
+
+        guard let composition = CompositionTypeSyntax.cast(type.node) else {
+            return false
+        }
+
+        return TypeBinder.liftsCopyable(composition.left) || TypeBinder.liftsCopyable(composition.right)
+    }
+
     /// Applies a 'where' clause to the parameters it names.
     ///
     /// 'fn f<T>(x: T) where T: Named' and 'fn f<T: Named>(x: T)' say the same
@@ -1583,7 +1596,24 @@ public final class TypeBinder {
             // 'where T: ~Copyable' says what 'T: ~Copyable' does.
             if let lifted = left as? TypeParameterSymbol, constraint.operatorToken.kind != SableKind.EqualsEqualsToken.raw
                 && (SuppressedTypeSyntax.cast(constraint.right.node) != none || CompositionTypeSyntax.cast(constraint.right.node) != none) {
+                // An extension's is the type's parameter, which only the
+                // type can let be move-only: the extension says it is for
+                // such instances too (ExtensionSymbol.liftedParameters).
+                let before = lifted.allowsNoncopyable
                 let parts = TypeBinder.constraints(constraint.right, lifted)
+                if let ext = context as? ExtensionSymbol, TypeBinder.liftsCopyable(constraint.right) {
+                    lifted.allowsNoncopyable = before
+                    if before {
+                        ext.liftedParameters.append(lifted)
+                    } else {
+                        diagnosticBag.error(
+                            .ERR_MisplacedSuppression,
+                            constraint.right.node.span,
+                            "'\(lifted.name)' of '\(ext.extendedType.name)' is Copyable, and an extension cannot lift what its type asks: declare it '\(lifted.name): ~Copyable' where the type is"
+                        )
+                    }
+                }
+
                 if parts.count != 1 || parts[0].node != constraint.right.node {
                     var all = lifted.constraints
                     for part in parts {

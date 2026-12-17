@@ -52,8 +52,9 @@ extension Binder {
     /// Of two methods that fit a call equally well, the one declared closer
     /// to the type: on the type (or the array) itself rather than in a
     /// protocol's extension, or in a protocol refining the other's. None
-    /// when neither is.
-    static fn moreSpecific(_ first: FunctionSymbol, _ second: FunctionSymbol) -> FunctionSymbol? {
+    /// when neither is. 'outer' says what the extensions' parameters are
+    /// for the call, where it is a member's.
+    static fn moreSpecific(_ first: FunctionSymbol, _ second: FunctionSymbol, _ outer: TypeSubstitution? = none) -> FunctionSymbol? {
         guard let a = Binder.declaringTypeOf(first), let b = Binder.declaringTypeOf(second) else {
             return none
         }
@@ -66,7 +67,15 @@ extension Binder {
             let aPins = (first.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
             let bPins = (second.containingSymbol as? ExtensionSymbol).map { !$0.sameTypeRequirements.isEmpty } ?? false
             if aPins == bPins {
-                return none
+                let aLifts = (first.containingSymbol as? ExtensionSymbol)?.liftedParameters ?? []
+                let bLifts = (second.containingSymbol as? ExtensionSymbol)?.liftedParameters ?? []
+                if aLifts.isEmpty == bLifts.isEmpty {
+                    return none
+                }
+
+                let lifting = aLifts.isEmpty ? second : first
+                let copying = aLifts.isEmpty ? first : second
+                return Binder.anyNoncopyable(aLifts.isEmpty ? bLifts : aLifts, outer) ? lifting : copying
             }
 
             return aPins ? first : second
@@ -93,7 +102,17 @@ extension Binder {
                 let aImplies = Binder.implies(elementA, elementB)
                 let bImplies = Binder.implies(elementB, elementA)
                 if aImplies == bImplies {
-                    return none
+                    // And of two that ask the same, the one for a copyable
+                    // element over the '~Copyable' one, which asks less of
+                    // it, where the element is copyable; where it is not,
+                    // the one written for it (docs/03 §3.4).
+                    if !aImplies || elementA.allowsNoncopyable == elementB.allowsNoncopyable {
+                        return none
+                    }
+
+                    let lifting = elementA.allowsNoncopyable ? first : second
+                    let copying = elementA.allowsNoncopyable ? second : first
+                    return Binder.anyNoncopyable([elementA.allowsNoncopyable ? elementA : elementB], outer) ? lifting : copying
                 }
 
                 return aImplies ? first : second
@@ -119,6 +138,18 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Whether a call gives any of these '~Copyable' parameters a move-only
+    /// type: false where nothing says what they are.
+    static fn anyNoncopyable(_ lifted: TypeParameterSymbol[>..], _ outer: TypeSubstitution?) -> Bool {
+        guard let given = outer else {
+            return false
+        }
+
+        return lifted.contains(where: { parameter in
+            given.lookup(parameter).map { Copyability.isNoncopyable($0) } ?? false
+        })
     }
 
     static fn refines(_ proto: NamedTypeSymbol, _ other: NamedTypeSymbol) -> Bool {
@@ -1717,7 +1748,7 @@ extension Binder {
             // The type's own method beats what a protocol's extension gives
             // every conformer, and a more refined protocol's beats the one
             // it refines: an array's 'contains(element:)' is the one for it.
-            if let specific = Binder.moreSpecific(current, candidate) {
+            if let specific = Binder.moreSpecific(current, candidate, outer) {
                 if specific === candidate {
                     bestCost = cost
                     bestViews = views

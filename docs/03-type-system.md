@@ -255,7 +255,9 @@ shadows a requirement-like name in a way that will surprise.
 `!=` follows from `==`, and `>`, `<=` and `>=` from `<`. A type that declares
 `==` (or a type parameter whose constraints require it) has `a != b` as
 `!(a == b)`; one that declares `<` has `a > b` as `b < a`, `a <= b` as
-`!(b < a)` and `a >= b` as `!(a < b)`. Nothing else follows: `+=` and
+`!(b < a)` and `a >= b` as `!(a < b)`. The operands are still evaluated left
+first, as every operator's are: in `f() > g()`, `f` is called before `g`,
+though `g`'s value is the one passed first. Nothing else follows: `+=` and
 the other compound assignments follow from their binary operator (SYNTAX.md
 §13), not from each other.
 

@@ -1154,8 +1154,41 @@ extension FunctionLowering {
 
     /// 'a == b' through an operator the program declares: a call to it.
     /// '!=' is the negation of '=='; '>' is '<' with the operands swapped,
-    /// '<=' its negation, '>=' the negation of '<'.
+    /// '<=' its negation, '>=' the negation of '<'. The operands are
+    /// evaluated left first all the same (#1122).
     fn userBinary(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
+        guard binary.operatorKind == .GreaterThan || binary.operatorKind == .LessThanOrEqual else {
+            return userBinaryCall(binary, method)
+        }
+
+        var heldNodes: BoundExpression[>..] = []
+        if !evaluateFirst(binary.left, before: binary.right, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        return endEvaluated(heldNodes, userBinaryCall(binary, method))
+    }
+
+    /// An operand passed after another, which is evaluated after it, as
+    /// '>' passes its left operand to '<' second: evaluated now and held,
+    /// so that the operands are evaluated in the order they are written
+    /// (#1122). Nothing is held where neither does more than read, nor
+    /// where a value cannot be: one passed by reference, which is where it
+    /// is, or a @noncopy one, which a use would copy. False when what was
+    /// evaluated failed.
+    fn evaluateFirst(_ first: BoundExpression, before second: BoundExpression, _ heldNodes: inout BoundExpression[>..]) -> Bool {
+        if evaluated[first] != none || FunctionLowering.leavesAlone(first) || FunctionLowering.isRead(first, second) && FunctionLowering.isRead(second, first) {
+            return true
+        }
+
+        guard let type = lowerType(sub(first.type)), !SilType.isIndirect(type), !(type is AddressType), !SilGen.isMoveOnly(type) else {
+            return true
+        }
+
+        return evaluateOnce(first, &heldNodes)
+    }
+
+    fn userBinaryCall(_ binary: BoundBinaryOperator, _ method: FunctionSymbol) -> SilValue? {
         guard let callee = operatorWitness(method, binary.left.type) else {
             // An enum that says it is Equatable and writes no '==' of its
             // own is compared by case, as one that says nothing is.

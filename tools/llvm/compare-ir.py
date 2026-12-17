@@ -512,6 +512,14 @@ class Comparison:
         """Two modules, one written as text and one built through LLVM's
         API, compared by what they define and declare."""
         a, b = steps(a), steps(b)
+        # The module built through the API carries the target's layout and
+        # triple; the text has them only once clang is to read it. Without
+        # them LLVM would read the text by its default layout.
+        for header in (b"target datalayout = ", b"target triple = "):
+            if header not in a:
+                line = next((l for l in b.split(b"\n") if l.startswith(header)), None)
+                if line is not None:
+                    a = line + b"\n" + a
         (left, why), (right, said) = self.library.normalised(a), self.library.normalised(b)
         if left is None or right is None:
             self.different.append(name)

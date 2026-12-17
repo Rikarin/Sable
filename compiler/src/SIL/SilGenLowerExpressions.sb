@@ -1764,7 +1764,61 @@ extension FunctionLowering {
             return held
         }
 
+        // A value this closure captured by copy, or a stored part of it:
+        // where its context holds it, which the closure keeps as long as it
+        // lives and nothing changes, not a copy that dies with the call
+        // (#1155). A call of the closure is held to what holds it
+        // (RootChecker.capturedResults).
+        if let held = capturedCopy(bound), (held.type as? AddressType)?.pointee == lowerType(bound.type) {
+            return held
+        }
+
         return copied(bound)
+    }
+
+    /// In a closure's code, where a value it captured by copy is in its
+    /// context, or a stored part of one in a struct or tuple; none for
+    /// anything else, a variable it shares in a box, a value captured weak
+    /// or unowned, or one copied out where the code starts (ClosureInfo.indirect).
+    fn capturedCopy(_ bound: BoundExpression) -> SilValue? {
+        guard let info = closure, let own = context, let contextClass = info.context else {
+            return none
+        }
+
+        if let access = bound as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic,
+            sub(receiver.type).typeKind == .Struct, !isInlineType(receiver.type) {
+            guard let holder = capturedCopy(receiver), let structType = (holder.type as? AddressType)?.pointee as? StructType else {
+                return none
+            }
+
+            let index = structType.fieldIndex(access.field.name)
+            return index < 0 ? none : emit(StructElementAddrInst(holder, index))
+        }
+
+        if let element = bound as? BoundTupleElementAccess {
+            guard let holder = capturedCopy(element.receiver), (holder.type as? AddressType)?.pointee is TupleType else {
+                return none
+            }
+
+            return emit(TupleElementAddrInst(holder, element.index))
+        }
+
+        var key: CaptureKey? = none
+        if let local = bound as? BoundLocalAccess {
+            key = .Of(local.local)
+        } else if let parameter = bound as? BoundParameterAccess {
+            key = .Of(parameter.parameter)
+        } else if bound is BoundSelfAccess {
+            key = .SelfKey
+        }
+
+        guard let found = key, let captured = info.captures[found], !captured.boxed, captured.kind == .Default || captured.kind == .ByValue,
+            !info.indirect.contains(where: { $0.capture === captured }), captured.field < contextClass.fields.count,
+            let fieldType = lowerType(captured.type), contextClass.fields[captured.field].type == fieldType else {
+            return none
+        }
+
+        return emit(RefElementAddrInst(own, captured.field))
     }
 
     /// Whether a place is where code that is not given it may reach it too:

@@ -301,7 +301,8 @@ Three optimisations, all required for the standard library to be efficient:
    empty cases uses the payload's extra inhabitants for the empty cases.
    `Outcome<T, Never>` is exactly `T`.
 3. **Indirect cases.** A recursive case is boxed automatically; the box is a
-   Tier 2 allocation and participates in ARC. `@indirect` on a case forces it;
+   Tier 2 allocation and participates in ARC. `@indirect` on a case forces it,
+   and on a union every case that holds something;
    the compiler applies it where needed to break infinite size.
 
    A case is recursive where its payload holds the union by value, directly
@@ -324,7 +325,10 @@ Three optimisations, all required for the standard library to be efficient:
 
    A cycle that no declared union is in has no case to box, and stays an
    error (S3052): a struct in itself, also through a tuple, an optional, an
-   inline array or a structural union (`Int | Node`).
+   inline array or a structural union (`Int | Node`), and an alias of a
+   structural union in itself through a tuple or an inline array
+   (`alias J = Int | (J, J)`); one through an array or a dictionary
+   (`alias J = Int | J[]`) holds it elsewhere and is fine.
 
 For a variable-mode union (`union X..`):
 

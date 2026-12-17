@@ -1100,11 +1100,50 @@ public final class TypeBinder {
                 )
             }
 
+            // Itself in a tuple or an inline array of a case is held by value
+            // too, and a structural union has no case to box (docs/03 §3.3):
+            // 'Int | (J, J)' has no size either (#1115). A struct between is
+            // the struct's cycle, which LayoutChecker reports.
+            if let inline = structural.cases.first(where: { TypeBinder.holdsByValue($0, recursive) }) {
+                return self.error(
+                    .ERR_InfiniteSize,
+                    target.node.span,
+                    "'\(aliasSymbol.name)' holds itself by value in its case '\(inline.toDisplayString())', so it would have no finite size; "
+                    + "a union can mention itself only where something holds it elsewhere, as in an array or a dictionary of it"
+                )
+            }
+
             recursive.structural = structural
             return recursive
         }
 
         self.`defer`(about: aliasSymbol, { _ = aliasSymbol.type })
+    }
+
+    /// Whether a value of 'type' holds a 'recursive' inline: it, or a tuple,
+    /// optional, inline array or structural union of what does.
+    static fn holdsByValue(_ type: TypeSymbol, _ recursive: RecursiveUnionTypeSymbol) -> Bool {
+        if type === recursive {
+            return true
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return TypeBinder.holdsByValue(optional.underlyingType, recursive)
+        }
+
+        if let tuple = type as? TupleTypeSymbol {
+            return tuple.elementTypes.contains(where: { TypeBinder.holdsByValue($0, recursive) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.holdsInline && TypeBinder.holdsByValue(array.elementType, recursive)
+        }
+
+        if let structural = type as? StructuralUnionTypeSymbol {
+            return structural.cases.contains(where: { TypeBinder.holdsByValue($0, recursive) })
+        }
+
+        return false
     }
 
     public fn bindTypeDeclaration(_ type: NamedTypeSymbol, _ declaration: SyntaxNode) {

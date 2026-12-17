@@ -146,8 +146,12 @@ ARC leaks cycles. Sable does three things about it:
    marked `@sideways`, and is no step of a way round. Where the objects do
    form a cycle and code breaks it, the reference that code empties is marked
    `@allow(reference_cycle)`, and only the ways round through it are allowed.
-3. **`sable check --leaks`** — a debug-build heap walker that reports
-   unreachable-but-retained subgraphs at exit. No background collector ships in
+3. **The leak check** — run with `SABLE_CHECK_LEAKS=1` set (or a profile's
+   `leak-check`, under which `sable run` sets it), a program keeps every live
+   object in a set, and one that ends with objects alive lists them by type
+   with the reference cycles among them (docs/06 §6.2); `Heap.watch { … }`
+   reports the same of what a block made. There is no `sable check --leaks`:
+   the check is of a run, not of the source. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
    for programs that genuinely need it.
 

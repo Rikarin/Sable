@@ -54,13 +54,16 @@ public final class LlvmNative {
     let double: LlvmRef
     let nullPointer: LlvmRef
 
-    /// The functions and variables, by the name the emitter gives them (as
-    /// the text spells it after '@'); which of them a call declared, and
+    /// The functions and variables, by their symbols; which of them a call declared, and
     /// which stand in for what is not made yet, in the order they were.
     var globals: Dictionary<String, LlvmRef> = [:]
     var implicit: Set<String> = Set()
     var forward: Set<String> = Set()
     var unresolved: String[>..] = []
+
+    /// The symbol each name is (LlvmNative.symbol): two spellings of one
+    /// symbol, quoted and bare, are one function or variable.
+    var keys: Dictionary<String, String> = [:]
 
     /// The metadata nodes, by their LlvmMetadata handles; the first is none.
     var nodes: LlvmRef[>..] = [.null]
@@ -324,16 +327,28 @@ public final class LlvmNative {
 
     static fn hex(_ digit: U8) -> U8 => digit >= 0x61 ? digit - 0x57 : digit >= 0x41 ? digit - 0x37 : digit - 0x30
 
-    /// The function a call names, declared by the call where nothing has
-    /// declared it yet (LLVMGetNamedFunction, LLVMAddFunction).
-    fn callee(_ given: String, _ type: LlvmRef) -> LlvmRef {
-        if let known = globals[given] {
+    /// The symbol a name is, made once.
+    fn key(_ given: String) -> String {
+        if let known = keys[given] {
             return known
         }
 
-        let made = LlvmNative.symbol(given).withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
-        globals[given] = made
-        implicit.insert(given)
+        let made = LlvmNative.symbol(given)
+        keys[given] = made
+        return made
+    }
+
+    /// The function a call names, declared by the call where nothing has
+    /// declared it yet (LLVMGetNamedFunction, LLVMAddFunction).
+    fn callee(_ given: String, _ type: LlvmRef) -> LlvmRef {
+        let key = self.key(given)
+        if let known = globals[key] {
+            return known
+        }
+
+        let made = key.withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
+        globals[key] = made
+        implicit.insert(key)
         unresolved.append(given)
         return made
     }
@@ -341,13 +356,14 @@ public final class LlvmNative {
     /// The address a name has, or what stands in for it until it is made
     /// (LLVMGetNamedGlobal, LLVMAddGlobal).
     fn global(_ given: String) -> LlvmRef {
-        if let known = globals[given] {
+        let key = self.key(given)
+        if let known = globals[key] {
             return known
         }
 
         let stand = c.addGlobal(llvmModule, i8, unnamed)
-        globals[given] = stand
-        forward.insert(given)
+        globals[key] = stand
+        forward.insert(key)
         unresolved.append(given)
         return stand
     }
@@ -357,29 +373,29 @@ public final class LlvmNative {
     /// what stood for it (LLVMAddFunction, LLVMReplaceAllUsesWith,
     /// LLVMDeleteFunction, LLVMDeleteGlobal, LLVMSetValueName2).
     fn function(_ given: String, _ type: LlvmRef) -> LlvmRef {
-        guard let known = globals[given] else {
-            let made = LlvmNative.symbol(given).withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
-            globals[given] = made
+        let key = self.key(given)
+        guard let known = globals[key] else {
+            let made = key.withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
+            globals[key] = made
             return made
         }
 
-        if implicit.contains(given) {
-            implicit.remove(given)
+        if implicit.contains(key) {
+            implicit.remove(key)
             if c.globalGetValueType(known).address == type.address {
                 return known
             }
 
-            let symbol = LlvmNative.symbol(given)
-            let made = symbol.withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
+            let made = key.withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
             c.replaceAllUsesWith(known, made)
             c.deleteFunction(known)
-            symbol.withCString { self.c.setValueName2(made, $0.pointer, U64(symbol.utf8Count)) }
-            globals[given] = made
+            key.withCString { self.c.setValueName2(made, $0.pointer, U64(key.utf8Count)) }
+            globals[key] = made
             return made
         }
 
-        if forward.contains(given) {
-            let made = LlvmNative.symbol(given).withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
+        if forward.contains(key) {
+            let made = key.withCString { self.c.addFunction(self.llvmModule, $0.pointer, type) }
             adopt(given, known, made, function: false)
             return made
         }
@@ -390,11 +406,12 @@ public final class LlvmNative {
     /// A variable the module declares or defines, of its type, in the place
     /// of what stood for it (LLVMAddGlobal).
     fn variable(_ given: String, _ type: LlvmRef) -> LlvmRef {
-        let made = LlvmNative.symbol(given).withCString { self.c.addGlobal(self.llvmModule, type, $0.pointer) }
-        if let known = globals[given] {
-            adopt(given, known, made, function: implicit.contains(given))
+        let key = self.key(given)
+        let made = key.withCString { self.c.addGlobal(self.llvmModule, type, $0.pointer) }
+        if let known = globals[key] {
+            adopt(given, known, made, function: implicit.contains(key))
         } else {
-            globals[given] = made
+            globals[key] = made
         }
 
         return made
@@ -402,18 +419,18 @@ public final class LlvmNative {
 
     /// Replaces what stood for a name with what it is.
     fn adopt(_ given: String, _ stand: LlvmRef, _ made: LlvmRef, function: Bool) {
+        let key = self.key(given)
         c.replaceAllUsesWith(stand, made)
         if function {
             c.deleteFunction(stand)
-            implicit.remove(given)
-            let symbol = LlvmNative.symbol(given)
-            symbol.withCString { self.c.setValueName2(made, $0.pointer, U64(symbol.utf8Count)) }
+            implicit.remove(key)
+            key.withCString { self.c.setValueName2(made, $0.pointer, U64(key.utf8Count)) }
         } else {
             c.deleteGlobal(stand)
-            forward.remove(given)
+            forward.remove(key)
         }
 
-        globals[given] = made
+        globals[key] = made
     }
 
     /// The names called or named and never declared or defined, in the order
@@ -421,7 +438,8 @@ public final class LlvmNative {
     fn undeclared() -> String[>..] {
         var found: String[>..] = []
         for given in unresolved {
-            if implicit.contains(given) || forward.contains(given) {
+            let key = self.key(given)
+            if implicit.contains(key) || forward.contains(key) {
                 found.append(given)
             }
         }
@@ -696,7 +714,7 @@ public final class LlvmNative {
             debugBuilder = .null
         }
 
-        let missing = undeclared().filter { self.forward.contains($0) }
+        let missing = undeclared().filter { self.forward.contains(self.key($0)) }
         if !missing.isEmpty {
             fatalError("the module built through LLVM's API names what it never declares: \(missing.joined(separator: ", "))")
         }
@@ -1563,7 +1581,7 @@ extension LlvmDebugBuilder {
         case .Float        => 0x04
         case .Signed       => 0x05
         case .SignedChar   => 0x06
-        case .Unsigned     => 0x08
+        case .Unsigned     => 0x07
         case .UnsignedChar => 0x08
         case .Utf          => 0x10
     }

@@ -415,9 +415,16 @@ def entities(text, depth=4):
             memo[key] = REFERENCE.sub(lambda m: node(m.group(1), left - 1, inner), nodes[number])
         return memo[key]
 
-    def written(line):
+    def outside(line):
         line = GROUP.sub(lambda m: b"{" + groups.get(m.group(1), m.group(0)) + b"}", line) if b"#" in line else line
         return REFERENCE.sub(lambda m: node(m.group(1), depth, frozenset()), line) if b"!" in line else line
+
+    def written(line):
+        # Not inside a string: c"...", or a name in quotes.
+        if b'"' not in line:
+            return outside(line)
+        pieces = line.split(b'"')
+        return b'"'.join(outside(p) if i % 2 == 0 else p for i, p in enumerate(pieces))
 
     found = {}
     lines = text.split(b"\n")

@@ -250,6 +250,22 @@ dynamically dispatched through the witness table. This is Swift's model and it
 is a known source of confusion, so the compiler warns when an extension member
 shadows a requirement-like name in a way that will surprise.
 
+### Operators that follow from others
+
+`!=` follows from `==`, and `>`, `<=` and `>=` from `<`. A type that declares
+`==` (or a type parameter whose constraints require it) has `a != b` as
+`!(a == b)`; one that declares `<` has `a > b` as `b < a`, `a <= b` as
+`!(b < a)` and `a >= b` as `!(a < b)`. Nothing else follows: `+=` and
+the other compound assignments follow from their binary operator (SYNTAX.md
+§13), not from each other.
+
+Only an `==` or a `<` that gives a `Bool` gives the others. One that gives
+anything else, a query builder's `==` giving an expression, gives no `!=`:
+`a != b` is not defined (S3009), and the message says to declare `!=` itself.
+An operator the type declares, or a protocol it conforms to requires, is the
+one used, not derived; `Comparable`'s extension gives the three in terms of
+`<` for any conformer.
+
 ---
 
 ## 3.3 Unions

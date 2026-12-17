@@ -543,7 +543,9 @@ Consequences, all of them inherited from Goose:
 - **In-place construction.** Values are built at their final destination;
   there is no "construct then copy".
 - **Position independence.** No absolute pointers means the block can be
-  `memcpy`'d, written to disk, or sent over a socket as-is.
+  `memcpy`'d, written to disk, or sent over a socket as-is. For the same
+  reason it is never `@noncopy`, nor holds a `@noncopy` value (S3058): its
+  bytes copied would be a second one.
 
 ### Relative references
 

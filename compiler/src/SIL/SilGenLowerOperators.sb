@@ -811,8 +811,33 @@ extension FunctionLowering {
     /// The binder has checked it is exhaustive, so failing every arm cannot
     /// happen. The subject lives until an arm is chosen.
     fn matchValue(_ matched: BoundMatch, discarded: Bool = false) -> SilValue? {
-        guard var subject = expression(matched.subject) else {
-            return none
+        // An array of @noncopy values asked only by array patterns: tested
+        // where it is, each element a name binds read there (#1113).
+        var lent: (place: SilValue, kept: AllocStackInst?, ends: Bool)? = none
+        if asksElementsInPlace(matched) {
+            if let place = moveOnlyPlace(matched.subject) as SilValue? ?? lentPlace(matched.subject) {
+                lent = (place: place, kept: none, ends: false)
+            } else if let given = borrow(matched.subject) {
+                if isOwned(given) {
+                    // One the match is given, kept in a slot of its own until it is done.
+                    let kept = newSlot(given.type)
+                    _ = emit(StoreInst(unhold(given), kept, .Assign))
+                    lent = (place: kept, kept: kept, ends: false)
+                } else {
+                    lent = (place: given, kept: none, ends: !isParameter(given))
+                }
+            } else {
+                return none
+            }
+        }
+
+        var subject: SilValue = UnitValue.instance
+        if lent == none {
+            guard let evaluated = expression(matched.subject) else {
+                return none
+            }
+
+            subject = evaluated
         }
 
         let resultType = lowerType(matched.type)
@@ -864,7 +889,13 @@ extension FunctionLowering {
             // the arm, not with the block around the match (#841).
             scopes.append([])
             let moved = (matched.subject as? BoundUnaryOperator)?.operatorKind == .Move
-            let returned = enterArm(arm, moved: moved, subject, body, nextArm, decision, index)
+            var returned: LocalSymbol? = none
+            if let array = lent {
+                enterLendingArm(arm, array.place, body, nextArm, decision, index)
+            } else {
+                returned = enterArm(arm, moved: moved, subject, body, nextArm, decision, index)
+            }
+
             if let statement = arm.body as? BoundStatement {
                 self.statement(statement)
                 if current != none {
@@ -901,6 +932,14 @@ extension FunctionLowering {
 
         jump(UnreachableInst())
         current = after
+        if let array = lent {
+            if let kept = array.kept, let keptType = kept.elementType as? ArrayType {
+                // Let go of as the match ends, not with the function.
+                _ = emit(StoreInst(emit(BuiltinInst("array_empty", keptType)), kept, .Assign))
+            } else if array.ends {
+                end(array.place)
+            }
+        }
 
         // Every arm left: nothing comes here.
         if matched.type.equals(core.never) {
@@ -912,6 +951,56 @@ extension FunctionLowering {
         }
 
         return UnitValue.instance
+    }
+
+    /// Whether a 'match' tests an array of @noncopy values by array patterns
+    /// alone, which can look at its elements where they are: it is not
+    /// taken, and a name bound to an element reads it in the array.
+    fn asksElementsInPlace(_ matched: BoundMatch) -> Bool {
+        guard let type = lowerType(matched.subject.type), type is ArrayType, SilGen.isMoveOnly(type) else {
+            return false
+        }
+
+        return matched.arms.allSatisfy({ arm in
+            arm.isDefault || !arm.patterns.isEmpty && arm.patterns.allSatisfy({ $0 is BoundArrayPattern || $0 is BoundWildcardPattern })
+        })
+    }
+
+    /// An arm of a match that 'asksElementsInPlace': each pattern tested
+    /// against the array where it is, borrowed for the test, and the 'where'
+    /// asked.
+    fn enterLendingArm(_ arm: BoundMatchArm, _ place: SilValue, _ body: SilBlock, _ nextArm: SilBlock, _ decision: SilDecision?, _ index: Int) {
+        if arm.isDefault {
+            branch(body)
+        } else {
+            for i in 0..<arm.patterns.count {
+                let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
+                let array = place.type is AddressType ? emit(LoadBorrowInst(place)) : place
+                let found = function.addBlock()
+                let missed = function.addBlock()
+                let outer = lendsElements
+                lendsElements = true
+                pattern(arm.patterns[i], array, found, missed)
+                lendsElements = outer
+                for (block, next) in [(found, body), (missed, nextPattern)] {
+                    current = block
+                    if place.type is AddressType {
+                        _ = emit(EndBorrowInst(array))
+                    }
+
+                    branch(next)
+                }
+
+                current = nextPattern
+            }
+        }
+
+        current = body
+        if let guardExpression = arm.guardExpression {
+            let guarded = mark(function.addBlock(), decision, index)
+            condition(guardExpression, guarded, nextArm)
+            current = guarded
+        }
     }
 
     /// Tests a value, which it owns, against an arm of a 'match' or a catch

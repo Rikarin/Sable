@@ -4909,3 +4909,249 @@ fn main() {
     print(kept.count)
     print("not reached")
 }
+
+//=== a-noncopy-global-is-read-where-it-is
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a field of a @noncopy global, a method of it and a 'for' over an
+// array of them read it where it is: the global stays whole.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    fn describe() -> String => "file \(n)"
+
+    deinit { print("closed \(n)") }
+}
+
+@noncopy
+struct Pair {
+    var file: File
+    var k: Int
+}
+
+var single = File(n: 1)
+var pair = Pair(file: File(n: 2), k: 3)
+let fixed = File(n: 4)
+var files: File[>..] = []
+
+fn main() {
+    print(single.n)
+    print(single.describe())
+    print(pair.file.n + pair.k)
+    print(pair.file.describe())
+    print(fixed.n)
+    single = File(n: 5)
+    print(single.n)
+    files.append(File(n: 6))
+    files.append(File(n: 7))
+    for file in files {
+        print(file.describe())
+    }
+
+    match files {
+        case [let a, let b] => print(a.n + b.n)
+        default => print("other")
+    }
+
+    print(files.count)
+}
+
+//=== an-inline-layout-struct-is-not-noncopy-and-holds-nothing-that-is
+//@ run: check
+//@ view: claims
+// #1113: an @inline_layout struct is its bytes, which 'Bytes.of' and
+// 'fromBytes' copy as they are; it was 'not lowered yet' where it was made.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+@inline_layout
+struct Holder {
+    let k: Int
+    var file: File   //! S3058 'Holder' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so its field 'file' cannot be of @noncopy type 'File'
+}
+
+@inline_layout   //! S3058 'Token' is @inline_layout, bytes that 'Bytes.of' and 'fromBytes' copy as they are, so it cannot be @noncopy
+@noncopy
+struct Token {
+    let k: Int
+}
+
+fn main() {
+    print(Token(k: 1).k)
+}
+
+//=== a-closure-that-does-not-escape-reads-a-mutating-members-noncopy-self
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a precondition's message, an autoclosure, reads 'self' of a
+// mutating member of an array of @noncopy values, lent to it in the box
+// self is shared in for the call; and of a @noncopy struct, a member called
+// on it with no receiver written lent it too.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+extension File[>..] {
+    mutating fn cut(_ n: Int) {
+        precondition(n <= count, "only \(count)")
+        for _ in 0..<n {
+            _ = removeLast()
+        }
+    }
+}
+
+@noncopy
+struct Stack {
+    var files: File[>..]
+
+    fn size() -> Int => files.count
+
+    mutating fn drop() {
+        precondition(size() > 0, "empty, \(size()) left")
+        _ = files.removeLast()
+    }
+
+    mutating fn top() -> Int {
+        var total = 0
+        for k in [1, 2].map({ k in k * files.count }) {
+            total += k
+        }
+
+        return total
+    }
+}
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    fs.append(File(n: 2))
+    fs.append(File(n: 3))
+    fs.cut(2)
+    print(fs.count)
+    var stack = Stack(files: move fs)
+    stack.files.append(File(n: 4))
+    print(stack.top())
+    stack.drop()
+    print(stack.files.count)
+}
+
+//=== an-array-pattern-binds-noncopy-elements-where-they-are
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1113: a 'match' that asks an array of @noncopy values by array patterns
+// alone tests it where it is, each name bound to an element reading it in
+// the array; the array stays whole, and one the match is given goes as the
+// match ends.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    fn describe() -> String => "file \(n)"
+
+    deinit { print("closed \(n)") }
+}
+
+fn made(_ count: Int) -> File[>..] {
+    var files: File[>..] = []
+    for n in 0..<count {
+        files.append(File(n: 10 + n))
+    }
+
+    return files
+}
+
+fn sum(_ files: File[>..]) -> Int => match files {
+    case [let x, let y] => x.n + y.n
+    case [let x] => x.n
+    default => 0
+}
+
+fn change(_ files: inout File[>..]) {
+    match files {
+        case [let first, ...] where first.n > 1 => print("first \(first.n)")
+        case [..., let last] => print("last \(last.describe())")
+        default => print("none")
+    }
+
+    files.append(File(n: 9))
+}
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    fs.append(File(n: 2))
+    match fs {
+        case [let x, let y] where x.n > y.n => print("down \(x.n + y.n)")
+        case [let x, let y] => print("up \(x.n + y.n)")
+        default => print("other")
+    }
+
+    match fs {
+        case [_], [] => print("short")
+        case [let first, ...let rest] => print("\(first.describe()) and \(rest.count) more")
+    }
+
+    print(sum(fs))
+    change(&fs)
+    print(fs.count)
+    match made(3) {
+        case [_, let middle, _] => print("middle \(middle.n)")
+        default => print("other")
+    }
+
+    print("after")
+    for k in 1...2 {
+        match made(k) {
+            case [let only] => print("only \(only.describe())")
+            default => print("more")
+        }
+    }
+
+    print("end")
+}
+
+//=== an-array-pattern-cannot-move-a-noncopy-element-out
+//@ run: check
+//@ view: claims
+// #1113: the element stays the array's.
+module Test
+
+@noncopy
+struct File {
+    let n: Int
+
+    deinit { print("closed \(n)") }
+}
+
+fn eat(_ file: consuming File) -> Int => file.n
+
+fn main() {
+    var fs: File[>..] = []
+    fs.append(File(n: 1))
+    match fs {
+        case [let x] => print(eat(move x))   //! S3059 cannot be moved out of a field or an element
+        default => print("other")
+    }
+
+    match fs {
+        case [let x] => print({ x.n }())   //! S3058 'x' is @noncopy and only lent to this 'match' by the array
+        default => print("other")
+    }
+}
+

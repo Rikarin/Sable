@@ -1,8 +1,9 @@
 module TensorPrimitivesBench
 
 // Sable.Math's vector kernels against .NET's TensorPrimitives
-// (System.Numerics.Tensors): sum, dot, cosine similarity, add, multiply
-// and softmax over 4096 F32s — a size that stays in the first-level cache,
+// (System.Numerics.Tensors): sum, dot, cosine similarity, add (of F32s and
+// of I32s), multiply, multiply by a number, the IEEE maximum, clamp and
+// softmax over 4096 elements — a size that stays in the first-level cache,
 // so that the arithmetic is what is measured — twenty thousand times each
 // (softmax, which is an exponential an element, two thousand). One
 // element changes each round, so that no round's work is the last's. The
@@ -10,6 +11,71 @@ module TensorPrimitivesBench
 // whatever order each side adds them in; what is not exact is rounded:
 // the cosine to three places, and the softmax, whose exponential each
 // side computes its own way, to four.
+//
+// Every family of TensorPrimitives' operations has one or more measured
+// here, in tensor-operations (ops) or in tensor-functions (fns), each
+// against .NET's; F32 unless said:
+//
+// family                     operations                             measured
+// arithmetic of two arrays   add subtract multiply divide min max   add (F32, I32), multiply
+//                            increment decrement
+// with a number              add ... max, bitwiseAnd/Or, xor        multiply by a number
+//                            of an array and a number
+// of one operand             abs negate                             abs (fns)
+// multiply-add, lerp         multiplyAdd multiplyAddEstimate        multiplyAdd (fns)
+//                            addMultiply fusedMultiplyAdd lerp
+// minimum, maximum, clamp    minimum maximum minimumMagnitude       maximum, clamp
+//                            maximumMagnitude minMagnitude
+//                            maxMagnitude clamp, of two arrays
+// rounding                   floor ceiling truncate round           round, floor (ops)
+// roots and reciprocals      squareRoot cbrt rootN hypot            squareRoot (ops)
+//                            reciprocal(Estimate)
+//                            reciprocalSquareRoot(Estimate)
+// signs and a float's bits   copySign signum nextUp nextDown        copySign (ops)
+//                            scale exponent
+// remainders                 remainder truncatingRemainder divRem   truncatingRemainder,
+//                                                                   divRem (I32) (ops)
+// exponentials, logarithms   exp exp2 exp10 expm1 exp2m1 exp10m1    exp, log (fns);
+//                            log log2 log10 log1p log2p1 log10p1    exp2, log2 (ops)
+//                            log(base:) pow
+// trigonometric              sin cos tan sinCos sinPi cosPi         sin (ops)
+//                            sinCosPi tanPi asin acos atan asinPi
+//                            acosPi atanPi atan2 atan2Pi
+//                            degreesToRadians radiansToDegrees
+// hyperbolic                 sinh cosh tanh asinh acosh atanh       tanh (fns)
+// activation                 sigmoid softmax                        softmax; sigmoid (fns)
+// sums and products          sum product dot sumOfSquares           sum, dot
+//                            sumOfMagnitudes productOfSums
+//                            productOfDifferences mean
+//                            standardDeviation
+// norms and distances        norm distance cosineSimilarity         cosineSimilarity; distance,
+//                            hammingBitDistance hammingDistance     hammingBitDistance (U8) (fns)
+// least, greatest, where     min max minimum maximum                max (I32) (ops), argmax (fns)
+//                            minimumMagnitude maximumMagnitude
+//                            minMagnitude maxMagnitude of an
+//                            array; argmax argmin argmaxMagnitude
+//                            argminMagnitude
+// tests of each element      isNaN isFinite isInfinite              isNaN, anyInfinite (ops)
+//                            isPositiveInfinity isNegativeInfinity
+//                            isZero isRealNumber isCanonical
+//                            isComplexNumber isImaginaryNumber
+//                            isInteger isEvenInteger isOddInteger
+//                            isNormal isSubnormal isSignMinus
+//                            isSignPlus isPowerOfTwo, each also as
+//                            all... and any...
+// bitwise                    bitwiseAnd bitwiseOr xor               bitwiseAnd (I32) (ops)
+//                            onesComplement
+// shifts and rotations       shiftLeft shiftRightArithmetic         shiftLeft (I32) (ops)
+//                            shiftRightLogical rotateLeft
+//                            rotateRight
+// bits counted               popCount leadingZeroCount              popCount (I32) (ops)
+//                            trailingZeroCount
+// float conversions          convert F32 to and from F16 and BF16   all four (fns)
+// number conversions         convert convertClamping                convertClamping I32 to
+//                            convertChecked                         I16 (fns)
+//
+// .NET has no BF16 of its own in TensorPrimitives; its port converts to
+// and from System.Numerics.BFloat16 with ConvertTruncating.
 
 import Sable.Math
 import Sable.Testing
@@ -18,16 +84,30 @@ fn run() -> String {
     let n = 4096
     var x: F32[>..] = []
     var y: F32[>..] = []
+    var ints: I32[>..] = []
+    var steps: I32[>..] = []
+    x.reserveCapacity(n)
+    y.reserveCapacity(n)
+    ints.reserveCapacity(n)
+    steps.reserveCapacity(n)
     for i in 0..<n {
         x.append(F32(i % 7 - 3))
         y.append(F32(i % 5 - 2))
+        ints.append(I32(i * 37 % 1000))
+        steps.append(I32(i % 11 - 5))
     }
-    var sums: F32[>..] = y
-    var products: F32[>..] = y
-    var probabilities: F32[>..] = y
+
+    var sums = y
+    var products = y
+    var scaled = y
+    var greatest = y
+    var clamped = y
+    var probabilities = y
+    var intSums = I32[>..](repeating: 0, count: n)
 
     var total = 0.0
     var cosine = 0.0
+    var integers = 0
     var round = 0
     while round < 20000 {
         x[round % n] = F32(round % 7 - 3)
@@ -36,6 +116,13 @@ fn run() -> String {
         TensorPrimitives.add(x, y, into: &sums)
         TensorPrimitives.multiply(sums, y, into: &products)
         total = total + F64(products[round % n])
+        TensorPrimitives.multiply(x, 0.5, into: &scaled)
+        TensorPrimitives.maximum(scaled, y, into: &greatest)
+        TensorPrimitives.clamp(greatest, -1, 1, into: &clamped)
+        total = total + F64(clamped[round % n])
+        ints[round % n] = I32(round % 1000)
+        TensorPrimitives.add(ints, steps, into: &intSums)
+        integers = integers + Int(intSums[round % n])
         round = round + 1
     }
 
@@ -48,7 +135,7 @@ fn run() -> String {
         round = round + 1
     }
 
-    return "\(total:.1f) \(cosine:.3f) \(F64(TensorPrimitives.sum(products)):.1f) \(spread:.4f)"
+    return "\(total:.1f) \(cosine:.3f) \(F64(TensorPrimitives.sum(products)):.1f) \(spread:.4f) \(integers)"
 }
 
 @bench

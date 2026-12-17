@@ -404,6 +404,12 @@ print(area(bounds))                 // read in place: plain
 let first = &bag.items[0]           // an 'Item&'
 ```
 
+A reference is read as what it refers to: a member of an `Item&` is the
+item's, and a reference to an optional, `Int?&` or `T?&`, unwraps as the
+optional does — `value!`, `if let`, `guard let`, `while let`, `value?.count`,
+`switch`, `match` and `if case let v?`. `&value!` is refused (S3060), as
+`&x!` of an optional is: what the optional holds is read out as a copy.
+
 What an `&` argument names must be a place an assignment could write — a
 `var`, a field or an element of one, a property or a subscript with a setter
 — and an element is one only where its array is: `&xs[0]` and `xs[0] = 1`

@@ -711,6 +711,17 @@ enum cases.
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
 - `@noncopy struct` makes the type move-only and may declare `deinit`.
+- A stored property's closure may be `@Sendable`, as a parameter's may
+  (§19): what is stored in it, by an initialiser, an assignment or its
+  initial value, is checked as an argument to such a parameter is, so the
+  struct may be Sendable, and what is read from it may be captured by a task
+  or passed on as `@Sendable`. A class's `let` may be one too.
+
+```sable
+struct Work: Sendable {
+    let run: @Sendable (Int) -> Int
+}
+```
 
 ```sable
 @noncopy struct Lock {
@@ -2772,7 +2783,7 @@ awaited as the scope ends.
   what it captures must be Sendable, and a `var` is captured only by value
   (S3236). A closure parameter run as a task is declared `@Sendable`, and
   takes a closure written there, a named function, or another `@Sendable`
-  parameter. In an `unsafe` block the programmer vouches for what is shared.
+  parameter, payload or stored property. In an `unsafe` block the programmer vouches for what is shared.
   A thread's closure (`Thread.spawn`) and a parallel loop's are the same; one
   spawned on a `Thread.scope`'s scope may name a `var` of the function around
   it, if it is that thread's alone for the length of the scope. An `inout`
@@ -2916,7 +2927,7 @@ left out when its value is an `#embed`, as for any literal.
 | `@flags` | enum | Bitset semantics |
 | `@escaping` | type of a param of function type, or of a function type's parameter | Closure may outlive the call (§17): part of the function type. Written on the type, `f: @escaping () -> Int`; before the parameter it is S1014 |
 | `@autoclosure` | type of a param of type `() -> T` | The argument, written as a `T`, is the body of a closure the callee calls when it wants the value (§5, S3515) |
-| `@Sendable` | type of a param of function type, or of a union case's closure payload | Closure runs as a task: its captures are Sendable (§9, §19) |
+| `@Sendable` | type of a param of function type, of a union case's closure payload, or of a stored closure property | Closure runs as a task: its captures are Sendable (§6, §9, §19) |
 | `@polymorphic` | generic fn | Single boxed instantiation |
 | `@deprecated("use X")` | any | Warning at use site |
 | `@available(macos, linux)`, `@available(macos: "14", *)` | any | Platform and version gate: a use in a build for another platform is S3096, and one from code built for an older version, unchecked by `#available`, S3668 (§22.1) |

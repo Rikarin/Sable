@@ -146,3 +146,53 @@ fn trusts(_ counter: Counter, _ limit: Int) async {
 
     _ = (b, d, await task.value)
 }
+
+// #1111: a '@Sendable' stored property holds a closure a task may run: what
+// is stored in it is checked as an argument to a '@Sendable' parameter is,
+// and what is read from it may be captured, or passed on as '@Sendable'.
+struct Work {
+    let run: @Sendable (Int) -> Bool
+    var then: @Sendable ((Int) -> Bool)? = none
+}
+
+struct Stamped {
+    var check: @Sendable (Int) -> Bool = { $0 > 0 }
+}
+
+final class Job {
+    let run: @Sendable (Int) -> Bool
+
+    init(_ run: @escaping @Sendable (Int) -> Bool) {
+        self.run = run
+    }
+
+    init(loose run: @escaping (Int) -> Bool) {
+        self.run = run                                       //! S3236 must be written here
+    }
+
+    init(counter: Counter) {
+        self.run = { $0 > counter.count }                     //! S3236 'counter' is captured by the task 'run' makes
+    }
+}
+
+struct Holder {
+    let counter: Counter
+    var check: @Sendable (Int) -> Bool = { _ in true }
+    var size: @Sendable () -> Int { get { return { 1 } } }  //! S3093 '@Sendable' applies to a stored property, and 'size' is computed
+    let count: @Sendable Int = 0                            //! S3093 '@Sendable' applies to a closure, and the property 'count' is of type 'Int'
+    let kept: @escaping () -> Int = { 1 }                   //! S3093 '@escaping' applies to a closure parameter, not to a property
+}
+
+fn works(_ counter: Counter, _ limit: Int) async {
+    let a = Work(run: { $0 > limit })                       // a parameter's value: Sendable
+    let b = Work(run: { $0 > counter.count })               //! S3236 'counter' is captured by the task 'init' makes
+    let body = { (n: Int) -> Bool in n > 0 }
+    var c = Work(run: isPositive)                           // a named function captures nothing
+    c.then = body                                           //! S3236 must be written here
+    c.then = { $0 > limit }
+    c.then = none
+    let d = Work { run: { $0 > counter.count } }            //! S3236 'counter' is captured by the task 'run' makes
+    _ = runCheck(a.run)                                     // a '@Sendable' property
+    _ = await Task.spawn { a.run(2) }.value                 // and a task may capture what holds it
+    _ = (b, c, d, Stamped())
+}

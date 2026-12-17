@@ -41,6 +41,9 @@ struct AttributeTargets {
     /// A union case's payload, written on its type: 'Validated(@Sendable (Int) -> Bool)'.
     static let casePayload: Int = 1 << 23
 
+    /// A stored property, written on its type: 'let run: @Sendable (Int) -> Int'.
+    static let storedProperty: Int = 1 << 24
+
     static let type: Int = structure | classType | actorType | proto | unionType | enumeration
     static let callable: Int = function | initializer | deinitializer | subscripts | operatorDeclaration | accessor
     static let anything: Int = ~nothing
@@ -53,7 +56,7 @@ extension Compilation {
     /// Every attribute there is, with where it may go and how that place is
     /// described (the C#'s KnownAttributes).
     static fn knownAttribute(_ name: String) -> (Int, String)? {
-        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local & ~AttributeTargets.casePayload
+        let declarations = AttributeTargets.anything & ~AttributeTargets.unit & ~AttributeTargets.local & ~AttributeTargets.casePayload & ~AttributeTargets.storedProperty
         return match name {
             case "inline"        => (AttributeTargets.callable, "a function")
             case "inlinable"     => (AttributeTargets.callable, "a function")
@@ -66,7 +69,7 @@ extension Compilation {
             case "immortal"      => (AttributeTargets.field, "a 'static let'")
             case "flags"         => (AttributeTargets.enumeration, "an enum")
             case "escaping"      => (AttributeTargets.parameter, "a closure parameter")
-            case "Sendable"      => (AttributeTargets.parameter | AttributeTargets.casePayload, "a closure parameter or a union case's closure payload")
+            case "Sendable"      => (AttributeTargets.parameter | AttributeTargets.casePayload | AttributeTargets.storedProperty, "a closure parameter, a union case's closure payload or a stored closure property")
             case "autoclosure"   => (AttributeTargets.parameter, "a parameter")
             case "polymorphic"   => (AttributeTargets.callable, "a generic function")
             case "deprecated"    => (declarations, "a declaration")
@@ -234,6 +237,12 @@ extension Compilation {
                 // 'Validated(@Sendable (Int) -> Bool)': a union case's payload.
                 if UnionCaseFieldSyntax.cast(parent) != none {
                     return (AttributeTargets.casePayload, "a union case's payload")
+                }
+
+                // 'let run: @Sendable (Int) -> Int': a property's.
+                if TypeAnnotationSyntax.cast(parent) != none, let declarator = Compilation.syntaxParent(parent),
+                    let field = Compilation.syntaxParent(declarator), FieldDeclarationSyntax.cast(field) != none {
+                    return (AttributeTargets.storedProperty, "a property")
                 }
             }
 
@@ -480,6 +489,10 @@ extension Compilation {
                 typeBinder.deferLate(about: none, [unowned self] { self.checkSendablePayload(attribute) })
             }
 
+            if name == "Sendable" && target == AttributeTargets.storedProperty {
+                typeBinder.deferLate(about: none, [unowned self] { self.checkSendableProperty(attribute) })
+            }
+
             if name == "main", let written = parent, let mainFunction = FunctionDeclarationSyntax.cast(written) {
                 typeBinder.deferLate(about: none, [unowned self] { self.checkMain(mainFunction, attribute) })
             }
@@ -610,6 +623,48 @@ extension Compilation {
                 return
             }
         }
+    }
+
+    /// '@Sendable' on a stored property says the closure it holds may run in
+    /// a task (SYNTAX.md §19), so that the type holding it may be Sendable;
+    /// what is stored in it is checked as an argument to a '@Sendable'
+    /// parameter is. A computed property stores nothing, and a property of
+    /// any other type holds no closure.
+    fn checkSendableProperty(_ attribute: AttributeSyntax) {
+        guard let written = Compilation.syntaxParent(attribute.node), let annotation = Compilation.syntaxParent(written),
+            let declarator = Compilation.syntaxParent(annotation), let declaration = Compilation.syntaxParent(declarator),
+            let field = getDeclaredSymbol(declaration) as? FieldSymbol else {
+            return
+        }
+
+        if field.isComputed {
+            reportDeclaration(
+                .ERR_AttributeDoesNotApply,
+                attribute.node.span,
+                "'@Sendable' applies to a stored property, and '\(field.name)' is computed: it holds no closure"
+            )
+            return
+        }
+
+        let type = field.type
+        let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+        if !type.isError && !(held is FunctionTypeSymbol) {
+            reportDeclaration(
+                .ERR_AttributeDoesNotApply,
+                attribute.node.span,
+                "'@Sendable' applies to a closure, and the property '\(field.name)' is of type '\(type.toDisplayString())'"
+            )
+        }
+    }
+
+    /// Whether a type is written '@Sendable (Int) -> Bool': of a union case's
+    /// payload or a stored property, a closure checked where it is stored.
+    static fn isWrittenSendable(_ type: TypeSyntax?) -> Bool {
+        guard let written = type, let attributed = AttributedTypeSyntax.cast(written.node) else {
+            return false
+        }
+
+        return attributed.attributes.contains(where: { Compilation.attributeName($0) == "Sendable" })
     }
 
     /// The names a function with an '@autoclosure' parameter is called by:

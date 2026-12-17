@@ -671,7 +671,7 @@ The subtyping relation is deliberately small:
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)
-  A | B        <: any Any                 (what the union holds, boxed: §3.1)
+  A | B        <: any Any                 (what the union holds, boxed: §3.1; not a @noncopy one)
   Never        <: T                       (bottom)
   (A) -> B     <: (A') -> B'   when A' <: A and B <: B'   (function variance)
   (A, B)       <: (a: A, b: B) and back    (tuple labels added or taken away, never changed)

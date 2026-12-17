@@ -4553,7 +4553,11 @@ provider.withScope { scope in
   registered. Anything else is an error where the parameter is (S3232).
 - **`@container`** (the same) is a Sendable struct or class. It has the
   package's `@injectable` types, the fragments it includes, and its own
-  functions marked `@singleton`, `@scoped` or `@transient`. Written beside it
+  functions marked `@singleton`, `@scoped` or `@transient`. Files compiled
+  with no manifest are no package: there it has the types of the files in
+  its own file's directory and under it, so that directories checked or
+  tested together (`sable check tests/lib`) find what each alone does
+  (#1150). Written beside it
   are a provider and a scope, `AppServicesProvider` and `AppServicesScope`, in
   which each service is a function that calls initialisers and functions by
   name. Each is a `Provides<Service>` for what it gives — the provider, what

@@ -599,12 +599,16 @@ extension Bindgen {
     /// static. Each sends the message through 'objc_msgSend' of the
     /// method's C type, as C must call it ('objc_msgSend_stret' on x86-64
     /// for a struct returned in memory), as ObjCRuntime finds it in libobjc
-    /// opened as the program runs; its selector registered once, as the
-    /// program starts.
+    /// opened as the program runs. The runtime is loaded once, and the
+    /// selector registered and that C function made once, as the program
+    /// starts, so a message costs what a call through the function kept
+    /// by hand does (#1132).
     static fn objc(_ body: TextBuilder, _ categories: [String: ClangNode[>..]], _ context: BindgenContext, _ unbindable: [String: String], _ skipped: inout String[>..]) {
         var senders: [String: String] = [:]
         var selectors: [String: String] = [:]
         let declarations = TextBuilder()
+        let senderConstants = TextBuilder()
+        var anyStret = false
         var sorted = context.objcBoundOrder
         sorted.sort()
         var objects = Set<String>()
@@ -753,6 +757,7 @@ extension Bindgen {
                 let signature = "(\(signatureTypes.joined(separator: ", "))) -> \(result ?? "()")\(stret ? " stret" : "")"
                 var sender = senders[signature] ?? ""
                 if senders[signature] == none {
+                    let kept = "objcSender\(senders.count)"
                     sender = "objcSend\(senders.count)"
                     senders[signature] = sender
                     var declaredParameters: String[>..] = ["_ receiver: RawPtr<Opaque>", "_ selector: RawPtr<Opaque>"]
@@ -765,8 +770,15 @@ extension Bindgen {
                         sent.append("p\(i)")
                     }
 
+                    // Its C function, made once, as the program starts, and immortal, so that a message
+                    // counts no reference to it; where there is no runtime, none, and a message sent
+                    // traps, saying why.
+                    let function = "(\(signatureTypes.joined(separator: ", "))) -> \(result ?? "Void")"
+                    let made = stret ? "StructureMessageSender" : "MessageSender"
+                    anyStret = anyStret || stret
+                    senderConstants.append("@immortal\nstatic let \(kept): (\(function))? = objc\(made)()\n")
                     declarations.append("\nunsafe fn \(sender)(\(declaredParameters.joined(separator: ", ")))\(result.map { " -> \($0)" } ?? "") {\n")
-                    declarations.append("    unsafe {\n        let send: (\(signatureTypes.joined(separator: ", "))) -> \(result ?? "Void") = objcRuntime().\(stret ? "structureMessageSender" : "messageSender")()\n")
+                    declarations.append("    unsafe {\n        let send = \(kept) ?? objcRuntime().\(stret ? "structureMessageSender" : "messageSender")()\n")
                     declarations.append("        \(result == none ? "" : "return ")send(\(sent.joined(separator: ", ")))\n    }\n}\n")
                 }
 
@@ -811,24 +823,56 @@ extension Bindgen {
 
             // Objective-C's runtime, which the messages are sent through: Sable.Interop's ObjCRuntime,
             // libobjc opened as the program runs, so nothing is linked with it and a program that sends
-            // nothing builds and runs where there is none. A selector is null there.
-            fn objcRuntime() -> ObjCRuntime {
+            // nothing builds and runs where there is none. It is loaded once, as the program starts, and
+            // so are the selectors and each message's C function: none where there is no runtime, and a
+            // selector null.
+            @immortal
+            static let objcLoaded: ObjCRuntime? = objcLoad()
+
+            fn objcLoad() -> ObjCRuntime? {
                 unsafe {
-                    return try! ObjCRuntime.load()
+                    return try? ObjCRuntime.load()
+                }
+            }
+
+            // The runtime, where a message is sent: where there is none, a trap that says why.
+            fn objcRuntime() -> ObjCRuntime {
+                if let loaded = objcLoaded {
+                    return loaded
+                }
+
+                unsafe {
+                    return try! .load()
                 }
             }
 
             fn objcSelector(_ name: String) -> RawPtr<Opaque> {
-                unsafe {
-                    return (try? ObjCRuntime.load())?.selector(name).raw ?? RawPtr<Opaque>.null
-                }
+                return objcLoaded?.selector(name).raw ?? .null
             }
 
             fn objcClassNamed(_ name: String) -> RawPtr<Opaque> {
-                return objcRuntime().classNamed(name)?.raw ?? RawPtr<Opaque>.null
+                return objcRuntime().classNamed(name)?.raw ?? .null
+            }
+
+            fn objcMessageSender<F: CSignature>() -> F? {
+                unsafe {
+                    return objcLoaded?.messageSender()
+                }
             }
 
             """)
+        if anyStret {
+            body.append("""
+
+                fn objcStructureMessageSender<F: CSignature>() -> F? {
+                    unsafe {
+                        return objcLoaded?.structureMessageSender()
+                    }
+                }
+
+                """)
+        }
+
         var selectorKeys: String[>..] = []
         for (selector, _) in selectors {
             selectorKeys.append(selector)
@@ -839,6 +883,7 @@ extension Bindgen {
             body.append("let \(selectors[selector]!): RawPtr<Opaque> = objcSelector(\"\(selector)\")\n")
         }
 
+        body.append(senderConstants.build())
         body.append(declarations.build())
     }
 

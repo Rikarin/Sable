@@ -493,7 +493,10 @@ categories' too, labelled by the selector (`add:to:` is `add(_:to:)`) and sent
 through `objc_msgSend` of the message's C type (`objc_msgSend_stret`
 on x86-64 for a struct returned in memory), as Sable.Interop's `ObjCRuntime`
 finds it in libobjc opened as the program runs: nothing is linked with it, so
-a program that sends nothing builds and runs where there is none. With
+a program that sends nothing builds and runs where there is none. The
+runtime is loaded, each selector registered and each message's typed
+`objc_msgSend` made once, as the program starts, so a message is a call
+through it, as through a sender kept by hand. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),

@@ -599,19 +599,26 @@ static char *resize_elements(SableArray *array, int64_t old, int64_t size) {
 // unmaps them. It is never the only reference to its buffer, whatever its
 // count says — the mapping is not the array's to grow or free — so a
 // change to it is made to a copy, as a change to a shared array is: its
-// bytes are written through the runtime's calls alone.
+// bytes are written through the runtime's calls alone. Its elements start
+// 'lead' bytes into the mapping, which begins at a multiple of
+// file_map_granularity in the file while the array begins where asked.
+typedef struct MappedArray {
+    SableArray array;
+    int64_t lead;
+} MappedArray;
+
 static void mapped_array_destroy(void *pointer) {
-    SableArray *array = pointer;
-    file_unmap(array->elements, array->capacity);
+    MappedArray *mapped = pointer;
+    file_unmap(mapped->array.elements - mapped->lead, mapped->array.capacity + mapped->lead);
 }
 
 static const SableMetadata mapped_metadata = {
-    mapped_array_destroy, "[U8]", 1, NULL, NULL, sizeof(SableArray), _Alignof(SableArray), NULL, NULL,
+    mapped_array_destroy, "[U8]", 1, NULL, NULL, sizeof(MappedArray), _Alignof(MappedArray), NULL, NULL,
 };
 // One mapped to be written: its bytes may be changed in place by
 // sable_file_map_store.
 static const SableMetadata mapped_writable_metadata = {
-    mapped_array_destroy, "[U8]", 1, NULL, NULL, sizeof(SableArray), _Alignof(SableArray), NULL, NULL,
+    mapped_array_destroy, "[U8]", 1, NULL, NULL, sizeof(MappedArray), _Alignof(MappedArray), NULL, NULL,
 };
 
 static bool is_mapped(const SableArray *array) {

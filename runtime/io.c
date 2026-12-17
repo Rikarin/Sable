@@ -796,27 +796,53 @@ void sable_file_flush_standard(int64_t which) {
 
 // ---- Mapped files ----------------------------------------------------------
 
-// The file's first 'length' bytes mapped as the mode says (platform.h's
-// FILE_MAP_): an array whose elements are the mapping, unmapped at its
-// last release. None for a length of zero, sable_file_error then zero; none
-// with an error when the system will not map it.
-SableArray *sable_file_map(int64_t file, int64_t length, int64_t mode) {
+// The file's 'length' bytes from 'offset' on mapped as the mode says
+// (platform.h's FILE_MAP_): an array whose elements are the mapping,
+// unmapped at its last release. The system maps from a multiple of its
+// granularity, the bytes before the offset too; the array starts at the
+// offset. None for a length of zero, sable_file_error then zero; none with
+// an error when the system will not map it.
+static SableArray *file_map_array(int64_t file, int64_t offset, int64_t length, int64_t mode) {
     FileError *error = file_error_cleared();
     if (length <= 0) {
         return NULL;
     }
 
-    void *base = file_map((PlatformFile)file, length, (int)mode, error);
+    if (offset < 0 || length > INT64_MAX - offset) {
+        error->kind = FILE_ERROR_INVALID;
+        return NULL;
+    }
+
+    int64_t granularity = file_map_granularity();
+    int64_t lead = offset % granularity;
+    char *base = file_map((PlatformFile)file, offset - lead, length + lead, (int)mode, error);
     if (base == NULL) {
         return NULL;
     }
 
     const SableMetadata *type = mode == FILE_MAP_READ_ONLY ? &mapped_metadata : &mapped_writable_metadata;
-    SableArray *array = sable_alloc(type, (int64_t)sizeof(SableArray));
-    array->elements = base;
-    array->count = length;
-    array->capacity = length;
-    return array;
+    MappedArray *mapped = sable_alloc(type, (int64_t)sizeof(MappedArray));
+    mapped->array.elements = base + lead;
+    mapped->array.count = length;
+    mapped->array.capacity = length;
+    mapped->lead = lead;
+    return &mapped->array;
+}
+
+// The file's first 'length' bytes mapped: file_map_array's from the start.
+SableArray *sable_file_map(int64_t file, int64_t length, int64_t mode) {
+    return file_map_array(file, 0, length, mode);
+}
+
+// The file's 'length' bytes from 'offset' on mapped (Sable.IO's MappedFile),
+// the array written to '*cell' (an uninitialised slot of a [U8], which the
+// library takes it from): false when the system will not map them,
+// sable_file_error saying why, the cell then empty.
+// (The addresses are integers, as the library passes them.)
+bool sable_file_map_range(int64_t at, int64_t file, int64_t offset, int64_t length, int64_t mode) {
+    SableArray *array = file_map_array(file, offset, length, mode);
+    *(SableArray **)(intptr_t)at = array;
+    return array != NULL || (length == 0 && offset >= 0);
 }
 
 // The slice's bytes written into a mapping made to be written, from 'at'
@@ -848,7 +874,9 @@ bool sable_file_map_flush(SableArray *mapped, int64_t at, int64_t count) {
 // How the mapping will be read, for the system to read ahead or let go.
 void sable_file_map_advise(SableArray *mapped, int64_t advice) {
     if (mapped != NULL && is_mapped(mapped)) {
-        file_map_advise(mapped->elements, mapped->capacity, (int)advice);
+        // madvise takes the start of a page: the mapping's own.
+        int64_t lead = ((MappedArray *)mapped)->lead;
+        file_map_advise(mapped->elements - lead, mapped->capacity + lead, (int)advice);
     }
 }
 

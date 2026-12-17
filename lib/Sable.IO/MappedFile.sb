@@ -15,6 +15,11 @@ module Sable.IO
 /// Windows cuts no file that is mapped, so there a `resize` to a smaller
 /// length throws while such an array is held.
 ///
+/// A range of the file may be mapped rather than the whole: .NET's
+/// `CreateViewAccessor(offset, size)`. The system maps from a multiple of
+/// its granularity (the page size; Windows' allocation granularity, 64 KiB),
+/// but `bytes` starts at the offset asked for, which may be any.
+///
 /// ```sable
 /// let path = "sable-mapped-example.bin"
 /// try! File.writeBytes(path, [1, 2, 3, 4])
@@ -31,22 +36,67 @@ public final class MappedFile {
 
     /// How the file is mapped.
     public let mode: MapMode
+
+    /// Where in the file the mapping starts: 0 for a mapping of the whole.
+    public let offset: Int
+
+    // Whether a range was asked for, which `resize` does not change.
+    let ranged: Bool
     var mapped: U8[>..]
 
-    init(file: FileHandle, mode: MapMode) {
+    init(file: FileHandle, mode: MapMode, offset: Int, ranged: Bool) {
         self.file = file
         self.mode = mode
+        self.offset = offset
+        self.ranged = ranged
         self.mapped = []
     }
 
     /// The file at the path mapped whole, as the mode says. A mapping made
     /// to be written needs the file opened to write it.
     public static fn open(_ path: some PathLike, mode: MapMode = .ReadOnly) throws(IoError) -> MappedFile {
-        var options = OpenOptions.reading
-        options.write = mode == .ReadWrite
-        let mapping = MappedFile(file: try File.open(path, options: options), mode: mode)
+        let mapping = MappedFile(file: try MappedFile.openFile(path, mode), mode: mode, offset: 0, ranged: false)
         try mapping.map(try mapping.file.metadata().size)
         return mapping
+    }
+
+    /// The `count` bytes of the file at the path from `offset` on mapped as
+    /// the mode says, or all from `offset` to the end for none: a view of a
+    /// range, whose `bytes[0]` is the file's byte at `offset`. An error
+    /// (`.InvalidInput`) for a range that does not lie within the file.
+    ///
+    /// ```sable
+    /// let path = "sable-mapped-range-example.bin"
+    /// try! File.writeBytes(path, [0, 1, 2, 3, 4, 5, 6, 7])
+    /// let view = try! MappedFile.open(path, mode: .ReadWrite, offset: 5, count: 2)
+    /// assert(view.offset == 5 && view.bytes == [5, 6])
+    /// try! view.write([60], at: 1)
+    /// try! view.flush()
+    /// view.close()
+    /// assert(try! File.readBytes(path) == [0, 1, 2, 3, 4, 5, 60, 7])
+    /// let tail = try! MappedFile.open(path, offset: 6)
+    /// assert(tail.bytes == [60, 7])
+    /// tail.close()
+    /// try! File.remove(path)
+    /// ```
+    public static fn open(_ path: some PathLike, mode: MapMode = .ReadOnly, offset: Int, count: Int? = none) throws(IoError) -> MappedFile {
+        let file = try MappedFile.openFile(path, mode)
+        let size = try file.metadata().size
+        let length = count ?? size - offset
+        if offset < 0 || length < 0 || offset > size || length > size - offset {
+            file.close()
+            throw .InvalidInput(path: file.path)
+        }
+
+        let mapping = MappedFile(file: file, mode: mode, offset: offset, ranged: true)
+        try mapping.map(length)
+        return mapping
+    }
+
+    static fn openFile(_ path: some PathLike, _ mode: MapMode) throws(IoError) -> FileHandle {
+        var options = OpenOptions.reading
+        options.write = mode == .ReadWrite
+        return try File.open(path, options: options)
     }
 
     fn map(_ length: Int) throws(IoError) {
@@ -56,8 +106,29 @@ public final class MappedFile {
             case .CopyOnWrite => 2
         }
 
-        let bytes = Runtime.fileMap(try file.live(), length, code)
-        if bytes.isEmpty && length > 0 {
+        let handle = try file.live()
+        // From the start, by Runtime.fileMap, which the SIL interpreter has too.
+        if offset == 0 {
+            let whole = Runtime.fileMap(handle, length, code)
+            if whole.isEmpty && length > 0 {
+                throw .lastFileError(file.path)
+            }
+
+            mapped = whole
+            return
+        }
+
+        var bytes: U8[>..] = []
+        var done = false
+        unsafe {
+            let cell = RawPtr<U8[>..]>.allocate(count: 1)
+            done = mapRange(cell.address, handle, offset, length, code)
+            // The mapping, or the empty array where there is none.
+            bytes = cell.move()
+            cell.deallocate()
+        }
+
+        if !done {
             throw .lastFileError(file.path)
         }
 
@@ -128,7 +199,9 @@ public final class MappedFile {
 
     /// The file made the length, grown with zeros or cut, and mapped
     /// again: `bytes` is then the new mapping. Arrays taken from the old one
-    /// keep it. Only a `.ReadWrite` mapping changes its file.
+    /// keep it. Only a `.ReadWrite` mapping of the whole file changes its
+    /// file: a view of a range is an error (`.InvalidInput`), as the bytes
+    /// after it are not its own to cut.
     ///
     /// Let such arrays go before cutting the file. Windows cuts no file any
     /// mapping of which is left, in this program or another: `resize`
@@ -136,7 +209,7 @@ public final class MappedFile {
     /// was. Other systems cut it, and what an old array had past the new
     /// end is no longer there to be read: the system stops the program.
     public fn resize(to length: Int) throws(IoError) {
-        if mode != .ReadWrite || length < 0 || !file.isOpen {
+        if mode != .ReadWrite || ranged || length < 0 || !file.isOpen {
             throw .InvalidInput(path: file.path)
         }
 
@@ -161,3 +234,9 @@ public final class MappedFile {
         file.close()
     }
 }
+
+// The runtime's sable_file_map_range (runtime/io.c): the file's bytes from
+// the offset mapped into the cell, an uninitialised [U8]; false where the
+// system would not map them.
+@builtin("file_map_range")
+unsafe fn mapRange(_ cell: Int, _ file: Int, _ offset: Int, _ length: Int, _ mode: Int) -> Bool

@@ -852,10 +852,13 @@ enum { FILE_MAP_READ_ONLY = 0, FILE_MAP_READ_WRITE = 1, FILE_MAP_COPY_ON_WRITE =
 // let go (madvise): as usual, in order, anywhere, soon, not again soon.
 enum { FILE_ADVISE_NORMAL = 0, FILE_ADVISE_SEQUENTIAL = 1, FILE_ADVISE_RANDOM = 2, FILE_ADVISE_WILL_NEED = 3, FILE_ADVISE_DONT_NEED = 4 };
 
-// The file's first 'length' bytes (more than zero) mapped as the mode says;
-// NULL, with why, when they cannot be. The mapping outlives the file's
-// handle.
-static void *file_map(PlatformFile file, int64_t length, int mode, FileError *error);
+// The file's 'length' bytes (more than zero) from 'offset' on, a multiple
+// of file_map_granularity, mapped as the mode says; NULL, with why, when
+// they cannot be. The mapping outlives the file's handle.
+static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mode, FileError *error);
+// What a mapping's offset in its file is a multiple of: the page size
+// (mmap), Windows' allocation granularity (MapViewOfFile).
+static int64_t file_map_granularity(void);
 static void file_unmap(void *base, int64_t length);
 // What was written to the bytes from 'at' on, written to the file now.
 static bool file_map_flush(void *base, int64_t at, int64_t length, FileError *error);

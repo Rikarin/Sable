@@ -2432,10 +2432,12 @@ static char *file_canonical(const char *name, FileError *error) {
 
 // ---- Mapped files ----------------------------------------------------------
 
-static void *file_map(PlatformFile file, int64_t length, int mode, FileError *error) {
+static void *file_map(PlatformFile file, int64_t offset, int64_t length, int mode, FileError *error) {
+    DWORD high = (DWORD)((uint64_t)offset >> 32);
+    DWORD low = (DWORD)((uint64_t)offset & 0xFFFFFFFF);
     // Shared memory's handle is a mapping already (shared_open), and stays open.
     if (mode == FILE_MAP_SHARED) {
-        void *shared = MapViewOfFile((HANDLE)(intptr_t)file, FILE_MAP_WRITE, 0, 0, (SIZE_T)length);
+        void *shared = MapViewOfFile((HANDLE)(intptr_t)file, FILE_MAP_WRITE, high, low, (SIZE_T)length);
         if (shared == NULL) {
             file_failed(error);
         }
@@ -2445,14 +2447,15 @@ static void *file_map(PlatformFile file, int64_t length, int mode, FileError *er
 
     DWORD protection = mode == FILE_MAP_READ_WRITE ? PAGE_READWRITE : mode == FILE_MAP_COPY_ON_WRITE ? PAGE_WRITECOPY : PAGE_READONLY;
     DWORD access = mode == FILE_MAP_READ_WRITE ? FILE_MAP_WRITE : mode == FILE_MAP_COPY_ON_WRITE ? FILE_MAP_COPY : FILE_MAP_READ;
-    HANDLE mapping = CreateFileMappingW(handle_of(file), NULL, protection, (DWORD)((uint64_t)length >> 32),
-                                        (DWORD)((uint64_t)length & 0xFFFFFFFF), NULL);
+    // The mapping reaches the view's end, the view only what was asked.
+    uint64_t end = (uint64_t)offset + (uint64_t)length;
+    HANDLE mapping = CreateFileMappingW(handle_of(file), NULL, protection, (DWORD)(end >> 32), (DWORD)(end & 0xFFFFFFFF), NULL);
     if (mapping == NULL) {
         file_failed(error);
         return NULL;
     }
 
-    void *view = MapViewOfFile(mapping, access, 0, 0, (SIZE_T)length);
+    void *view = MapViewOfFile(mapping, access, high, low, (SIZE_T)length);
     if (view == NULL) {
         file_failed(error);
     }
@@ -2465,6 +2468,12 @@ static void *file_map(PlatformFile file, int64_t length, int mode, FileError *er
 static void file_unmap(void *base, int64_t length) {
     (void)length;
     UnmapViewOfFile(base);
+}
+
+static int64_t file_map_granularity(void) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwAllocationGranularity;
 }
 
 static bool file_map_flush(void *base, int64_t at, int64_t length, FileError *error) {

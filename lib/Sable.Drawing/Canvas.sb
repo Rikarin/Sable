@@ -73,8 +73,9 @@ public struct Canvas {
     /// ```
     public var antialias: Bool = true
 
-    /// What may be drawn on, and the pixels it can be: none while nothing
-    /// is clipped.
+    /// The pixels that may be drawn on, none while nothing is clipped, and
+    /// how much each may be: of `clipBounds` alone, none where every pixel
+    /// of it may be wholly (a clip of rectangles on whole pixels).
     var clipMask: Mask? = none
     var clipBounds: Rect? = none
 
@@ -106,7 +107,26 @@ public struct Canvas {
     public var premultipliedImage: Image<Rgba8> => surface
 
     /// The clip's coverage of each pixel: none while nothing is clipped.
-    public var clip: Mask? => clipMask
+    public var clip: Mask? {
+        get {
+            guard let bounds = clipBounds else { return none }
+            var whole = Mask(width: surface.width, height: surface.height)
+            for y in 0..<bounds.height {
+                let start = (bounds.y + y) * surface.width + bounds.x
+                for x in 0..<bounds.width {
+                    whole.values[start + x] = 255
+                }
+
+                if let mask = clipMask {
+                    for x in 0..<bounds.width {
+                        whole.values[start + x] = mask.values[y * bounds.width + x]
+                    }
+                }
+            }
+
+            return whole
+        }
+    }
 
     /// Every pixel the colour, whatever was drawn; the clip and the blend
     /// mode do not apply.
@@ -166,8 +186,8 @@ public struct Canvas {
     @inline(always)
     mutating fn paintCoverage(_ window: Rect, _ y: Int, _ shader: Shader) {
         let deviceY = window.y + y
-        if let mask = clipMask {
-            let start = deviceY * mask.width + window.x
+        if let mask = clipMask, let bounds = clipBounds {
+            let start = (deviceY - bounds.y) * mask.width + window.x - bounds.x
             for x in 0..<window.width {
                 let c = Int(rowCoverage[x])
                 if c != 0 {
@@ -187,7 +207,9 @@ public struct Canvas {
     /// Limits what is drawn from now on to the inside of the path, moved by
     /// `transform`, as the rule says: the clip so far, each pixel's coverage
     /// multiplied by the path's, so that its edges are anti-aliased (or not,
-    /// as `antialias` says).
+    /// as `antialias` says). It costs what the path's bounds do, not the
+    /// canvas's: a rectangle on whole pixels, moved, costs nothing more than
+    /// its bounds, and leaves fills as fast as with no clip.
     ///
     /// ```sable
     /// var canvas = Canvas(width: 4, height: 1)
@@ -196,22 +218,67 @@ public struct Canvas {
     /// assert(canvas.premultipliedImage.pixels.map { $0.a } == [0, 255, 128, 0])
     /// ```
     public mutating fn clip(_ path: Path2D, rule: FillRule = .NonZero) {
-        var mask = Mask(filling: path, width: surface.width, height: surface.height, rule: rule, transform: transform, tolerance: tolerance, antialias: antialias)
-        if let old = clipMask {
-            mask.formIntersection(old)
+        guard var window = deviceWindow(path, transform, surface.width, surface.height) else {
+            clipNothing()
+            return
         }
 
-        clipMask = mask
-        var bounds = Rect.zero
-        if let w = deviceWindow(path, transform, surface.width, surface.height) {
-            if let old = clipBounds {
-                bounds = w.intersection(old) ?? Rect.zero
+        let bounds = clipBounds ?? window
+        if clipBounds != none {
+            guard let inside = window.intersection(bounds) else {
+                clipNothing()
+                return
+            }
+
+            window = inside
+        }
+
+        if isPixelRectangle(path, transform) {
+            // Each pixel of the window wholly inside the path: the clip so
+            // far, cut to the window.
+            if let old = clipMask {
+                clipMask = window == bounds ? old : cut(old, bounds, window)
+            }
+        } else {
+            clipMask = clipCoverage(path, rule, window, clipMask, bounds)
+        }
+
+        clipBounds = window
+    }
+
+    /// No pixel may be drawn on.
+    mutating fn clipNothing() {
+        clipMask = none
+        clipBounds = .zero
+    }
+
+    /// The path's coverage of each pixel of the window, multiplied by the
+    /// clip so far's (of `bounds`, which holds the window) where there is one.
+    mutating fn clipCoverage(_ path: Path2D, _ rule: FillRule, _ window: Rect, _ old: Mask?, _ bounds: Rect) -> Mask {
+        var mask = Mask(width: window.width, height: window.height)
+        raster.reset(window)
+        raster.aliased = !antialias
+        raster.add(path, transform, tolerance)
+        if rowCoverage.count < window.width {
+            rowCoverage.append(contentsOf: U8[>..](repeating: 0, count: window.width - rowCoverage.count))
+        }
+
+        for y in 0..<window.height {
+            raster.sweep(y, rule, &rowCoverage)
+            let start = y * window.width
+            if let m = old {
+                let from = (window.y - bounds.y + y) * m.width + window.x - bounds.x
+                for x in 0..<window.width {
+                    mask.values[start + x] = U8(div255(Int(rowCoverage[x]) * Int(m.values[from + x])))
+                }
             } else {
-                bounds = w
+                for x in 0..<window.width {
+                    mask.values[start + x] = rowCoverage[x]
+                }
             }
         }
 
-        clipBounds = bounds
+        return mask
     }
 
     /// Keeps the transform, the clip, the blend mode and `antialias`, for
@@ -281,31 +348,37 @@ public struct Canvas {
         let scale = layer.opacity < 0 ? 0 : (layer.opacity > 1 ? 1 : layer.opacity)
         let alpha = Int(scale * 255 + 0.5)
         let separate = layer.blend != .SourceOver
-        for i in 0..<top.pixels.count {
-            var c = 255
-            if let mask = clipMask {
-                c = Int(mask.values[i])
-                if c == 0 {
-                    continue
+        // Only the clip's pixels: none outside it may be drawn on.
+        let bounds = clipBounds ?? Rect(x: 0, y: 0, width: top.width, height: top.height)
+        for y in 0..<bounds.height {
+            let row = (bounds.y + y) * top.width + bounds.x
+            for x in 0..<bounds.width {
+                let i = row + x
+                var c = 255
+                if let mask = clipMask {
+                    c = Int(mask.values[y * bounds.width + x])
+                    if c == 0 {
+                        continue
+                    }
                 }
-            }
 
-            if let mask = layer.mask {
-                c = div255(c * Int(mask.values[i]))
-                if c == 0 {
-                    continue
+                if let mask = layer.mask {
+                    c = div255(c * Int(mask.values[i]))
+                    if c == 0 {
+                        continue
+                    }
                 }
-            }
 
-            var src = top.pixels[i]
-            if alpha < 255 {
-                src = Rgba8(r: U8(div255(Int(src.r) * alpha)), g: U8(div255(Int(src.g) * alpha)), b: U8(div255(Int(src.b) * alpha)), a: U8(div255(Int(src.a) * alpha)))
-            }
+                var src = top.pixels[i]
+                if alpha < 255 {
+                    src = Rgba8(r: U8(div255(Int(src.r) * alpha)), g: U8(div255(Int(src.g) * alpha)), b: U8(div255(Int(src.b) * alpha)), a: U8(div255(Int(src.a) * alpha)))
+                }
 
-            if separate {
-                surface.pixels[i] = composite(src, surface.pixels[i], c, layer.blend)
-            } else if src.a != 0 {
-                surface.pixels[i] = sourceOver(src, surface.pixels[i], c)
+                if separate {
+                    surface.pixels[i] = composite(src, surface.pixels[i], c, layer.blend)
+                } else if src.a != 0 {
+                    surface.pixels[i] = sourceOver(src, surface.pixels[i], c)
+                }
             }
         }
     }
@@ -349,6 +422,63 @@ struct CanvasLayer {
     /// it, the mask's kind.
     var mask: Mask?
     var maskKind: MaskKind?
+}
+
+/// Whether the path, moved by the transform, is one rectangle whose sides
+/// are on whole pixels: it covers each pixel within it wholly and none
+/// outside, under either rule, anti-aliased or not, so a clip of it needs
+/// no mask.
+fn isPixelRectangle(_ path: Path2D, _ transform: Matrix3x2) -> Bool {
+    var n = path.verbs.count
+    if n > 0 && path.verbs[n - 1] == .Close {
+        n -= 1
+    }
+
+    if (n != 4 && n != 5) || path.points.count != n || path.verbs[0] != .MoveTo {
+        return false
+    }
+
+    for i in 1..<n {
+        if path.verbs[i] != .LineTo {
+            return false
+        }
+    }
+
+    let shift = isTranslation(transform)
+    var corners: PointF[>..] = []
+    for p in path.points {
+        let q = moved(p, transform, shift)
+        // Whole, and finite: infinity less itself is not 0.
+        if q.x - q.x != 0 || q.y - q.y != 0 || q.x != q.x.floor() || q.y != q.y.floor() {
+            return false
+        }
+
+        corners.append(q)
+    }
+
+    if n == 5 && corners[4] != corners[0] {
+        return false
+    }
+
+    let a = corners[0]
+    let b = corners[1]
+    let c = corners[2]
+    let d = corners[3]
+    return (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y) || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+}
+
+/// The mask of `bounds`, cut to the window within it.
+fn cut(_ mask: Mask, _ bounds: Rect, _ window: Rect) -> Mask {
+    var result = Mask(width: window.width, height: window.height)
+    for y in 0..<window.height {
+        let from = (window.y - bounds.y + y) * mask.width + window.x - bounds.x
+        let to = y * window.width
+        for x in 0..<window.width {
+            result.values[to + x] = mask.values[from + x]
+        }
+    }
+
+    return result
 }
 
 /// The source, premultiplied, over the destination through the coverage,

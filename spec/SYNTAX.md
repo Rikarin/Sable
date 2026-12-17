@@ -188,7 +188,11 @@ itself or through the functions it calls, and otherwise in the order they are
 written. A package's come before those of the packages that import its
 modules, the program's own last, whichever package declares one and whether
 the program is compiled whole or unit by unit, so that one whose initial
-value registers something has done so before `main` (#1143). Reading one
+value registers something has done so before `main` (#1143). A library built
+for C has no `main`: its constructor gives them their values as it is loaded,
+a static library's as the program that links it starts, a shared one's as it
+is loaded, before C first calls into it, in the same order, the library's own
+package last (#1149). Reading one
 costs nothing but the read, but for a dependency's compiled apart, which
 checks first that it was set up. Two that need each other have
 no order, which is an error (S3411). A call through a protocol, or of a method

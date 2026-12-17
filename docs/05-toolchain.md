@@ -1945,7 +1945,11 @@ body to order it by. The standard library's wait for that; a package's
 are all reached as the program starts, by the unit holding the entry point,
 a package's after those of the packages whose modules it imports and before
 the program's own, in the order each package declares them, as the whole
-program sets them up (#1143). The unit holding the entry
+program sets them up (#1143). A library C links has no entry point: the
+unit of its own package does the same in the constructor that starts the
+library as it is loaded, before C first calls in (#1149), as C++'s static
+initialisers run; a static library's runs as the program that links it
+starts, a shared one's as it is loaded. The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as

@@ -74,6 +74,14 @@ extension SilGen {
                     if silModule.lazyGlobals.contains(name) {
                         if !patch {
                             firstUseGlobals.append((field: field, name: name, model: bodyModel(model, field.declarations[0])))
+                            // A library C links starts with its own unit
+                            // (#1149), whose package's globals are set up on
+                            // first use too, as no other unit can tell it
+                            // from a dependency's: it reaches them first as
+                            // it loads, after its dependencies'.
+                            if library && !SilGen.isStandardLibraryMember(field) {
+                                startedGlobals.append(field)
+                            }
                         }
                     } else {
                         // A library's constant whose value is written needs
@@ -510,9 +518,10 @@ extension SilGen {
     /// program has no global of its own to set up but its dependencies
     /// have (startedGlobals): the one sets theirs up, the other has
     /// nothing to do, as each is destroyed by the deinit its initialiser
-    /// handed the runtime.
+    /// handed the runtime. A library C links has them too, which its
+    /// constructor calls as it loads (LlvmEmitter.libraryLifetime, #1149).
     fn lowerStartedGlobals() {
-        guard !startedGlobals.isEmpty, entrySymbol != none, !patch else {
+        guard !startedGlobals.isEmpty, entrySymbol != none || library, !patch else {
             return
         }
 
@@ -581,9 +590,31 @@ extension SilGen {
 
         if packageRanks == none {
             packageRanks = SilGen.rankPackages(compilation.syntaxTrees)
+            if library {
+                libraryPackage = ownPackage()
+            }
+        }
+
+        // A library C links has no entry point: its own package comes
+        // last, as a program's does (#1149).
+        if name == libraryPackage {
+            return .max
         }
 
         return packageRanks?[name] ?? 0
+    }
+
+    /// The package of a library C links: of the first file this lowering
+    /// owns, the unit that leads it, or, lowered whole, the program's, whose
+    /// files the build gives first (PackageUnits.libraryUnits).
+    fn ownPackage() -> String? {
+        for tree in compilation.syntaxTrees {
+            if ownsOrWhole(tree), let name = tree.packageName, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)) {
+                return name
+            }
+        }
+
+        return none
     }
 
     /// Each package's rank (packageRank) of the files given: the packages

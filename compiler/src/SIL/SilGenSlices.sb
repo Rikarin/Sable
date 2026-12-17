@@ -189,6 +189,48 @@ extension FunctionLowering {
         return view.type == wanted || !(wanted is AddressType) ? view : emit(BuiltinInst("opaque_cast", wanted, [view]))
     }
 
+    /// Refuses what would change the elements of a slice of @noncopy ones
+    /// that is kept: it shares its buffer with the array it is of, and a
+    /// write would copy the elements first, for both to destroy (#1046). One
+    /// lent for a call — an 'inout' parameter, 'self' of a mutating member,
+    /// a range of an array as a place — is changed where the array has it.
+    /// (What this cannot see to be shared traps as it is written:
+    /// 'sable_array_refuse_copy'.)
+    fn checkKeptSlice(_ place: BoundExpression) {
+        var at = place
+        while true {
+            if let conversion = at as? BoundConversion, conversion.conversionKind == .Identity, !isArrayView(conversion) {
+                at = conversion.operand
+            } else if let unary = at as? BoundUnaryOperator, unary.operatorKind == .AddressOf {
+                at = unary.operand
+            } else {
+                break
+            }
+        }
+
+        guard let array = sub(at.type) as? ArrayTypeSymbol, array.arrayKind == .Slice, !(at is BoundConversion), !(at is BoundSelfAccess), let type = lowerType(array.elementType), SilGen.isMoveOnly(type) else {
+            return
+        }
+
+        if let parameter = at as? BoundParameterAccess, FunctionLowering.isByAddress(parameter.parameter) {
+            return
+        }
+
+        if let range = at as? BoundIndexAccess, slicingRange(range) != none {
+            return
+        }
+
+        if let path = function.sourceFile, SilGen.isStandardLibrary(path), generator.refusedByLibrary(type) {
+            return
+        }
+
+        generator.report(
+            .ERR_CopyOfNoncopyable,
+            place.syntax.span,
+            "'\(textOf(at.syntax))' is a slice that shares its elements with an array, so changing them through it would copy them, and '\(array.elementType.toDisplayString())' is @noncopy and cannot be copied; change them in the array"
+        )
+    }
+
     /// Where an inout argument is, its access begun among the call's: its
     /// own place, or, for an array where a slice of it is wanted, the array
     /// viewed whole.
@@ -390,9 +432,9 @@ extension FunctionLowering {
     /// The positions a range names in the array or slice at 'place'.
     fn placeBounds(_ place: SilValue, _ rangeIndex: BoundExpression) -> (from: SilValue, to: SilValue)? {
         return rangeBounds(rangeIndex, {
-            let array = emit(LoadInst(place))
+            let array = emit(LoadBorrowInst(place))
             let count = emit(BuiltinInst("array_count", .int, [array]))
-            destroy(array)
+            _ = emit(EndBorrowInst(array))
             return count
         })
     }
@@ -427,6 +469,7 @@ extension FunctionLowering {
         // and lent, first.
         let asCallBegins = lendAsCallBegins
         lendAsCallBegins = false
+        checkKeptSlice(sliced.receiver)
         guard let place = address(sliced.receiver, &borrows), let placeAddress = place.type as? AddressType else {
             return none
         }
@@ -453,9 +496,9 @@ extension FunctionLowering {
             return missing(view, "'\(FunctionLowering.describe(view.syntax))' as a place")
         }
 
-        let array = emit(LoadInst(place))
+        let array = emit(LoadBorrowInst(place))
         let count = emit(BuiltinInst("array_count", .int, [array]))
-        destroy(array)
+        _ = emit(EndBorrowInst(array))
         return sliceForWriteBack(place, element, emit(IntegerLiteralInst(.int, 0)), count, &borrows)
     }
 

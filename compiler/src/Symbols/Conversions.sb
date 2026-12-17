@@ -30,14 +30,14 @@ public struct Conversions {
     }
 
     /// The conversion from source to target, or none when there is none.
-    public fn classify(_ source: TypeSymbol, _ target: TypeSymbol, _ sourceIsLiteral: Bool) -> ConversionKind? {
+    public fn classify(_ given: TypeSymbol, _ wanted: TypeSymbol, _ sourceIsLiteral: Bool) -> ConversionKind? {
         // An error on either side converts, so one mistake stays one mistake.
-        if source.isError || target.isError {
+        if given.isError || wanted.isError {
             return .Identity
         }
 
-        let source = equivalence.canonical(source)
-        let target = equivalence.canonical(target)
+        let source = equivalence.canonical(given)
+        let target = equivalence.canonical(wanted)
 
         if source.equals(target) {
             return .Identity
@@ -158,6 +158,11 @@ public struct Conversions {
                 return .Upcast
             }
 
+            // A 'T?' where a 'Base?' is wanted, T constrained to be one.
+            if let wrapped = source as? OptionalTypeSymbol, isBoundedBy(wrapped.underlyingType, optional.underlyingType) {
+                return .Upcast
+            }
+
             // A 'Node?' where an 'AnyObject?' is wanted.
             if let wrapped = source as? OptionalTypeSymbol, ClassBound.isAnyObjectProtocol(optional.underlyingType), !(wrapped.underlyingType is OptionalTypeSymbol),
                 !wrapped.underlyingType.equals(optional.underlyingType), ClassBound.isClass(wrapped.underlyingType, equivalence) {
@@ -223,6 +228,11 @@ public struct Conversions {
             return .Upcast
         }
 
+        // A 'T: Sub' is a Sub, and what Sub derives from (#1015).
+        if isBoundedBy(source, target) {
+            return .Upcast
+        }
+
         // A class instance is an 'AnyObject': the same reference (#938).
         if ClassBound.isAnyObjectProtocol(target) && !(source is OptionalTypeSymbol) && ClassBound.isClass(source, equivalence) {
             return .Upcast
@@ -239,6 +249,22 @@ public struct Conversions {
         }
 
         return none
+    }
+
+    /// Whether a type parameter or an associated type is constrained to a
+    /// class that is 'target' or derives from it.
+    fn isBoundedBy(_ source: TypeSymbol, _ target: TypeSymbol) -> Bool {
+        guard source is TypeParameterSymbol || source is DependentMemberTypeSymbol, let wanted = target as? NamedTypeSymbol, wanted.typeKind == .Class || wanted.typeKind == .Actor else {
+            return false
+        }
+
+        for constraint in AssociatedTypes.constraintsOf(source, equivalence) {
+            if constraint.typeKind == .Class || constraint.typeKind == .Actor, constraint.equals(target) || Conversions.isDerivedFrom(constraint, target) {
+                return true
+            }
+        }
+
+        return false
     }
 
     /// Whether two tuples differ only where one names an element the other
@@ -302,6 +328,43 @@ public struct Conversions {
 
     public fn hasImplicitConversion(_ source: TypeSymbol, _ target: TypeSymbol, sourceIsLiteral: Bool = false) -> Bool {
         return classify(source, target, sourceIsLiteral) != none
+    }
+
+    /// Whether every value of a type is one of the type tested for: the same
+    /// type, a class derived from it (#949), a type that conforms to the
+    /// protocol, an object of 'AnyObject', one of a union's own types (#986).
+    /// True only where the test, which is made as the program runs, holds of
+    /// each value there.
+    public static fn isAlways(_ type: TypeSymbol, _ tested: TypeSymbol, _ equivalence: TypeEquivalence) -> Bool {
+        if type.equals(tested) {
+            return true
+        }
+
+        // 'none' is one of any optional's, and what another holds is asked (#1043).
+        if let optional = tested as? OptionalTypeSymbol {
+            if let held = (type as? OptionalTypeSymbol)?.underlyingType {
+                return Conversions.isAlways(held, tested, equivalence)
+            }
+
+            return Conversions.isAlways(type, optional.underlyingType, equivalence)
+        }
+
+        if let wanted = StructuralUnionTypeSymbol.of(tested) {
+            return (StructuralUnionTypeSymbol.of(type)?.cases ?? [type]).allSatisfy { each in
+                wanted.cases.contains(where: { Conversions.isAlways(each, $0, equivalence) })
+            }
+        }
+
+        // What an optional or an existential holds is asked as the program
+        // runs, and so is a type parameter's value, which may be either: but
+        // not one that is an object whatever it stands for, a 'T: Base'.
+        let isOwn = type is NamedTypeSymbol && type.typeKind != .Protocol || type is ArrayTypeSymbol || type is TupleTypeSymbol || type is FunctionTypeSymbol
+        if !isOwn && !ClassBound.isClass(type, equivalence) {
+            return false
+        }
+
+        let asked = (tested as? ExistentialTypeSymbol)?.constraint ?? tested
+        return (asked.typeKind == .Protocol || asked.typeKind == .Class) && Conversions.satisfies(type, asked, equivalence)
     }
 
     /// How much a conversion costs, for choosing between overloads.
@@ -536,7 +599,7 @@ public struct Conversions {
     public static fn optionalConformance(_ optional: OptionalTypeSymbol, _ proto: NamedTypeSymbol, _ context: TypeEquivalence? = none) -> (ext: ExtensionSymbol, substitution: TypeSubstitution)? {
         for ext in proto.originalDefinition.optionalConformances {
             let substitution = TypeSubstitution.forType(ext.extendedType.construct([optional.underlyingType]))
-            if ext.unmet(substitution, context) == none && Conversions.gives(ext.conformances, proto, of: optional, context) {
+            if ext.unmet(substitution, context) == none && Conversions.gives(ext.conformances, proto, of: optional, substitution, context) {
                 return (ext: ext, substitution: substitution)
             }
         }
@@ -640,8 +703,10 @@ public struct Conversions {
     }
 
     /// Whether what an extension of every array or optional conforms them to
-    /// is the protocol, or leads to it with every condition on the way met.
-    public static fn gives(_ conformances: TypeSymbol[>..], _ proto: NamedTypeSymbol, of conformer: TypeSymbol, _ context: TypeEquivalence?) -> Bool {
+    /// is the protocol, or leads to it with every condition on the way met:
+    /// of 'extension<E> E[]: P<E>' and 'extension P: Q where T: R', where
+    /// the element, which 'substitution' says, is an R.
+    public static fn gives(_ conformances: TypeSymbol[>..], _ proto: NamedTypeSymbol, of conformer: TypeSymbol, _ substitution: TypeSubstitution, _ context: TypeEquivalence?) -> Bool {
         let definition = proto.originalDefinition
         var parts: NamedTypeSymbol[>..] = []
         for conformance in conformances {
@@ -651,7 +716,7 @@ public struct Conversions {
                         return true
                     }
 
-                    parts.append(named)
+                    parts.append(substitution.apply(named) as? NamedTypeSymbol ?? named)
                 }
             }
         }

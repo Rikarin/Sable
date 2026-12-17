@@ -67,9 +67,8 @@ extension Pipeline {
     }
 
     /// 'sable check' with the lint set (docs/05 §5.7): the errors, the
-    /// compiler's warnings, and what the lints report over 'linted', a
-    /// lint at the error level among the errors. The lints run only on a
-    /// program that type-checks. With 'timings', each phase is timed
+    /// compiler's warnings, and what the lints report over the program's
+    /// linted files. The lints run only on a program that type-checks. With 'timings', each phase is timed
     /// ('sable check --timings').
     ///
     /// 'before': a program checked already whose files this one has, with
@@ -77,16 +76,18 @@ extension Pipeline {
     /// others cannot change it. 'checked' is this program as the next such
     /// 'before', when it is clean.
     ///
-    /// 'asking': some of the program's files, a program too: what a check
-    /// of them alone would say is 'part', where it is all said here.
-    /// Pipeline.CheckAndLint.
-    static fn checkAndLint(_ given: SourceFile[>..], _ configuration: LintConfiguration, _ linted: SourceFile[>..], before: CheckedProgram? = none, asking part: SourceFile[>..] = [], timings: BuildTimings? = none)
+    /// 'asking': some of the program's files each, programs too: what a
+    /// check of one alone would say is in 'parts', where it is all said
+    /// here. Pipeline.CheckAndLint.
+    static fn checkAndLint(_ whole: LintProgram, _ configuration: LintConfiguration, before: CheckedProgram? = none, asking parts: SourceFile[>..][>..] = [], timings: BuildTimings? = none)
         -> ProgramCheck {
+        let given = whole.files
+        let unanswered: CheckedProgram?[>..] = parts.map { _ in none }
         var started = BuildTimings.start(timings)
         let (program, reported, warned) = LibraryGenerators.expand(given)
         BuildTimings.end(timings, "library generators", started)
         if !reported.isEmpty {
-            return ProgramCheck { errors: reported, warnings: warned }
+            return ProgramCheck { errors: reported, warnings: warned, parts: unanswered }
         }
 
         started = BuildTimings.start(timings)
@@ -117,20 +118,29 @@ extension Pipeline {
 
         BuildTimings.end(timings, "warnings", started)
         if !errors.isEmpty {
-            return ProgramCheck { errors: errors, warnings: warnings }
+            return ProgramCheck { errors: errors, warnings: warnings, parts: unanswered }
         }
 
         var checked: CheckedProgram? = none
-        var alone: CheckedProgram? = none
+        var alone = unanswered
         if let functions = found.functions {
             // A library generator's files or warnings would be the part's by
             // what it alone asks of the generator.
-            if !part.isEmpty && warned.isEmpty && program.count == given.count {
+            if warned.isEmpty && program.count == given.count {
                 started = BuildTimings.start(timings)
-                let needed = Library.forProgram(part, part[0].options)
-                if compilation.standAlone(part, library: needed) {
+                for (i, part) in parts.enumerated() {
+                    if part.isEmpty {
+                        continue
+                    }
+
+                    let needed = Library.forProgram(part, part[0].options)
                     let paths = Set(part.map { $0.path })
-                    alone = CheckedProgram(part, library: needed, warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) })
+                    let cycles = placed.contains(where: { paths.contains($0.path) && $0.text.contains("[S3460]") })
+                    if !compilation.standAlone(part, library: needed, cycles: cycles) {
+                        continue
+                    }
+
+                    alone[i] = CheckedProgram(part, library: needed, warnings: placed.filter { paths.contains($0.path) }, functions: functions, others: program.filter { !paths.contains($0.path) })
                 }
 
                 BuildTimings.end(timings, "checked together", started)
@@ -147,18 +157,19 @@ extension Pipeline {
         }
 
         started = BuildTimings.start(timings)
-        let linting = Lints.runByFile(compilation, configuration, linted)
+        let linting = whole.lints(compilation, configuration)
         BuildTimings.end(timings, "lints", started)
         compilation.phaseSink = none
+        var lints: (errors: String[>..], warnings: String[>..]) = (errors: [], warnings: [])
         for (diagnostic, tree) in linting {
             if diagnostic.severity == .Error {
-                errors.append(LibraryGenerators.format(diagnostic, tree))
+                lints.errors.append(LibraryGenerators.format(diagnostic, tree))
             } else {
-                warnings.append(LibraryGenerators.format(diagnostic, tree))
+                lints.warnings.append(LibraryGenerators.format(diagnostic, tree))
             }
         }
 
-        return ProgramCheck { errors: errors, warnings: warnings, checked: checked, part: alone }
+        return ProgramCheck { errors: errors, warnings: warnings, lints: lints, checked: checked, parts: alone }
     }
 
     /// The type errors; and for a program without any, what the checks

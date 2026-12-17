@@ -360,6 +360,7 @@ typedef struct {
     const char *name;
     void *address; // the slot's, or the global's or function's own
     int64_t slot;
+    const char *promises; // a slot's: what its callers were checked to bear of its body
 } SableHotEntry;
 
 enum { HOT_TABLES = 64 };
@@ -410,6 +411,27 @@ void *sable_hot_lookup(const char *name) {
     return entry->slot != 0 ? __atomic_load_n((void **)entry->address, __ATOMIC_ACQUIRE) : entry->address;
 }
 
+// Whether each word of 'its', parted by spaces, is one of 'mine'.
+static bool hot_promised(const char *its, const char *mine) {
+    while (*its != 0) {
+        size_t length = strcspn(its, " ");
+        bool found = false;
+        for (const char *at = mine; *at != 0 && !found;) {
+            size_t each = strcspn(at, " ");
+            found = each == length && memcmp(at, its, length) == 0;
+            at += each + (at[each] == ' ');
+        }
+
+        if (!found) {
+            return false;
+        }
+
+        its += length + (its[length] == ' ');
+    }
+
+    return true;
+}
+
 // Applies the patch at a path: how many of the program's functions it gave
 // new bodies, or one of the PLUGIN_ failures below 0, with why in
 // sable_plugin_error. Called at a point the program chooses, where nothing
@@ -445,11 +467,25 @@ int64_t sable_hot_apply(const char *path) {
         return PLUGIN_INCOMPATIBLE;
     }
 
-    ((void (*)(void *(*)(const char *)))start)(sable_hot_lookup);
     const struct {
         const char *name;
         void *address;
+        const char *promises;
     } *given = functions;
+    // The program's code was checked against the bodies it was compiled with:
+    // one that keeps or gives back more than they did is not safe for it to
+    // call. A patch's own functions call one another, not through the slots,
+    // so what an earlier patch said of one does not count.
+    for (int64_t i = 0; i < *(const int64_t *)count; i++) {
+        const SableHotEntry *entry = hot_entry(given[i].name);
+        if (entry != NULL && entry->slot != 0 && !hot_promised(given[i].promises, entry->promises)) {
+            plugin_failed("'%s' changes what '%s' may keep of its arguments, or refer into in its result, which its callers were checked against: restart the program to see it%s", path, given[i].name + strlen("sable."), "");
+            library_close(library);
+            return PLUGIN_INCOMPATIBLE;
+        }
+    }
+
+    ((void (*)(void *(*)(const char *)))start)(sable_hot_lookup);
     int64_t replaced = 0;
     for (int64_t i = 0; i < *(const int64_t *)count; i++) {
         const SableHotEntry *entry = hot_entry(given[i].name);

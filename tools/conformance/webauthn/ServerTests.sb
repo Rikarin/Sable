@@ -285,18 +285,20 @@ fn aCredentialIsRegisteredOnceForAChallengeGiven() async {
     let made = registration(credential, challenge(options), .None)
     _ = await served.ok("/attestation/result", made)
     // The challenge was taken.
-    assertEqual(await served.failure("/attestation/result", made), "the challenge is not one this server gave for a registration, or it was taken")
+    assertEqual(await served.failure("/attestation/result", made), "the challenge was used")
     // It is excluded from the user's next registration.
     let next = await served.ok("/attestation/options", creationRequest("alice"))
     let excluded = itemsOf(field(next, "excludeCredentials")!)
     expect(excluded.count == 1 && asText(field(excluded[0], "id")!) == b64(credential.id))
     // And is registered once.
     assertEqual(await served.failure("/attestation/result", registration(credential, challenge(next), .None)), "the passkey is registered already")
-    // A challenge is taken even by a result that fails.
+    // Another credential's result of a challenge taken is refused as well; a
+    // result that fails takes none.
+    assertEqual(await served.failure("/attestation/result", registration(Credential(), challenge(options), .None)), "the challenge was used")
     let other = Credential()
     let third = await served.ok("/attestation/options", creationRequest("alice"))
     assertEqual(await served.failure("/attestation/result", registration(other, challenge(third), .None, origin: "http://localhost:4000")), "the origin http://localhost:4000 is not the relying party's")
-    expect((await served.failure("/attestation/result", registration(other, challenge(third), .None))).hasPrefix("the challenge is not one"))
+    _ = await served.ok("/attestation/result", registration(other, challenge(third), .None))
     await served.stop()
 }
 
@@ -380,7 +382,7 @@ fn aRegisteredCredentialSignsIn() async {
     // user handle is none.
     let made = assertion(credential, challenge(options))
     _ = await served.ok("/assertion/result", made)
-    assertEqual(await served.failure("/assertion/result", made), "the challenge is not one this server gave for a sign-in, or it was taken")
+    assertEqual(await served.failure("/assertion/result", made), "the challenge was used")
     let again = await served.ok("/assertion/options", "{\"username\":\"dave\"}")
     _ = await served.ok("/assertion/result", assertion(credential, challenge(again), count: 5, userHandle: handle))
     // Then it must go up.
@@ -525,10 +527,13 @@ fn metadataIsLoadedFromFilesAndBlobsBelieved() async {
     assertEqual(revocationListUrls(signer), ["http://mds.test/root.crl"])
     assertEqual(revocationListUrls(root.certificate), [])
     let entry = "{\"aaguid\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"metadataStatement\":{\"description\":\"From the BLOB\",\"aaguid\":\"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"attestationTypes\":[\"basic_surrogate\"]},\"statusReports\":[]}"
-    let good = blob("{\"no\":1,\"entries\":[\(entry)]}", signerKey, signer)
-    let forged = blob("{\"no\":1,\"entries\":[\(entry)]}", EcdsaPrivateKey<P256>.generate(), signer)
+    let good = blob("{\"no\":1,\"nextUpdate\":\"2000-01-01\",\"entries\":[\(entry)]}", signerKey, signer)
+    // Another service's: of the same number, and not refused for it.
+    let other = blob("{\"no\":1,\"nextUpdate\":\"9999-12-31\",\"entries\":[]}", signerKey, signer)
+    let forged = blob("{\"no\":1,\"nextUpdate\":\"9999-12-31\",\"entries\":[\(entry)]}", EcdsaPrivateKey<P256>.generate(), signer)
     let fetcher = MemoryFetcher([
         ("http://mds.test/good", good),
+        ("http://mds.test/other", other),
         ("http://mds.test/forged", forged),
         ("http://mds.test/root.crl", revocationList(root)),
         ("http://mds.test/text", "not a JWS".utf8Bytes()),
@@ -539,7 +544,7 @@ fn metadataIsLoadedFromFilesAndBlobsBelieved() async {
     try! File.write(temp.path.appending("notes.txt"), "not a statement")
 
     let log = Mutex<String[>..]>([])
-    let metadata = await loadMetadata(files: ["\(temp.path)"], blobs: ["http://mds.test/good", "http://mds.test/forged", "http://mds.test/text", "http://mds.test/gone"], root: TrustStore([root.certificate]), fetcher: fetcher, at: start, log: { line in
+    let metadata = await loadMetadata(files: ["\(temp.path)"], blobs: ["http://mds.test/good", "http://mds.test/other", "http://mds.test/forged", "http://mds.test/text", "http://mds.test/gone"], root: TrustStore([root.certificate]), fetcher: fetcher, at: start, log: { line in
         log.withLock { (all: inout String[>..]) in all.append(line) }
     })
 
@@ -549,7 +554,10 @@ fn metadataIsLoadedFromFilesAndBlobsBelieved() async {
     expect(metadata.statement(aaguid: U8[>..](repeating: 0xBB, count: 16))?.description == "From the BLOB")
     let said = lines.joined(separator: "\n")
     expect(said.contains("broken.json refused: the metadata statement's AAGUID 'x' is not one"), said)
-    expect(said.contains("metadata: 1 entries of the BLOB http://mds.test/good"), said)
+    expect(said.contains("metadata: 1 entries of the BLOB http://mds.test/good, number 1"), said)
+    expect(said.contains("the BLOB http://mds.test/good is stale: the next was due by 2000-01-01"), said)
+    expect(said.contains("metadata: 0 entries of the BLOB http://mds.test/other, number 1"), said)
+    expect(!said.contains("http://mds.test/other is stale"), said)
     expect(said.contains("the BLOB http://mds.test/forged refused: the BLOB's signature is not its certificate's"), said)
     expect(said.contains("the BLOB http://mds.test/text refused: the BLOB is not a JWS"), said)
     expect(said.contains("the BLOB http://mds.test/gone refused: http://mds.test/gone answered 404"), said)

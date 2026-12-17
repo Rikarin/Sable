@@ -1796,7 +1796,12 @@ static char *dynamic_error(void) {
 }
 
 static void *library_open(const char *path, int flags, char **message) {
-    void *library = dlopen(path, RTLD_NOW | ((flags & LIBRARY_GLOBAL) != 0 ? RTLD_GLOBAL : RTLD_LOCAL));
+    int mode = RTLD_NOW | ((flags & LIBRARY_GLOBAL) != 0 ? RTLD_GLOBAL : RTLD_LOCAL);
+    if ((flags & LIBRARY_STAYS) != 0) {
+        mode |= RTLD_NODELETE;
+    }
+
+    void *library = dlopen(path, mode);
     if (library == NULL) {
         *message = dynamic_error();
     }

@@ -58,6 +58,10 @@ struct TestOptions {
     var reports: TestReport[>..] = []
     var target: NativeTarget? = none
 
+    /// The fuzz target whose whole corpus alone is run, for 'sable fuzz
+    /// --status --coverage' (FuzzStatus.sb).
+    var replayed: String? = none
+
     /// A run of every member of a workspace, when this is one.
     var workspace: TestWorkspaceRun? = none
 
@@ -296,8 +300,8 @@ struct TestCommand {
     /// What '--cover' names, as the prefix of the names the library's files
     /// are carried with: 'lib/Sable.Collections/' for the module, or one
     /// file's whole name. TestCommand.LibraryFiles.
-    static fn libraryFiles(_ named: String) -> String? {
-        var path = named.replacing("\\", with: "/")
+    static fn libraryFiles(_ given: String) -> String? {
+        var path = given.replacing("\\", with: "/")
         while path.hasSuffix("/") {
             path = String(path.dropLast(1))
         }
@@ -471,12 +475,12 @@ struct TestCommand {
         if options.emitsIr || !TestCommand.reuseHarness(kept, executable) {
             var result = TestHarness.compile(trees, docExamples: options.docExamples, coverage: coverage, documented: { own.contains($0) }, checkExclusivity: options.exclusivity ?? (options.debug || !options.optimise), debugDirectory: options.debug ? directory : none, target: options.target)
 
-            for warning in result.warnings {
+            for warning in PackageBuilder.unsaid(result.warnings) {
                 Lines.writeError("\(warning)\(Platform.newline)\(Platform.newline)")
             }
 
             if !result.succeeded {
-                for error in result.errors {
+                for error in PackageBuilder.unsaid(result.errors) {
                     Lines.writeError("\(error)\(Platform.newline)\(Platform.newline)")
                 }
 
@@ -558,7 +562,7 @@ struct TestCommand {
 
         // What 'sable fuzz' kept is run once each, as tests of its targets'
         // names (FuzzCommand.sb).
-        let replays = FuzzReplays.list(directory, targetDirectory)
+        let replays = FuzzReplays.list(directory, targetDirectory, whole: options.replayed)
         defer {
             if let lists = replays {
                 _ = try? Directory.remove(lists, recursive: true)
@@ -567,6 +571,9 @@ struct TestCommand {
 
         if let lists = replays {
             environment.append((FuzzReplays.variable, lists))
+            if options.replayed != none {
+                environment.append((FuzzReplays.wholeVariable, "1"))
+            }
         }
 
         guard let counters = measuring else {
@@ -574,10 +581,16 @@ struct TestCommand {
         }
 
         // Each test process appends its counts to one file, which is then read.
-        let counts = Path.join("\(Environment.temporaryDirectory)", "sable-coverage-\("\(UUID.random())".replacing("-", with: "")).txt")
-        defer {
-            _ = try? File.remove(counts)
+        guard let place = try? Scratch.directory(startingWith: "sable-coverage-") else {
+            BuildCommand.fail("sable: cannot make a temporary directory in '\(Environment.temporaryDirectory)'")
+            return 1
         }
+
+        defer {
+            _ = try? place.remove()
+        }
+
+        let counts = Path.join("\(place.path)", "counts.txt")
 
         environment.append(("SABLE_COVERAGE", counts))
         let code = TestCommand.execute(executable, options, environment)

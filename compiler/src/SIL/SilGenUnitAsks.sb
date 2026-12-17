@@ -23,11 +23,17 @@ module Compiler.SIL
 //     describe<TAB>class                          a box that holds one written out (describeBoxed)
 //     erase<TAB>                                  'as? any Error' on a box (heldErrorCast)
 //     each<TAB>protocol                           code that tries each conforming type in turn
+//     instance<TAB>type<TAB>protocol              a generic type's conformance with no template:
+//                                                 each unit makes the tables of the instances it names
+//     named<TAB>type<TAB>bytes                    an instance of a generic type the unit names, for where no
+//                                                 template serves a conformance of it and the unit is not
+//                                                 told: the one the program starts in makes the table then
 
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
 import Sable.Syntax
+import Sable.Text
 
 /// What units asked about (SilUnitInfo.asks), and the files whose types
 /// the unit given it answers for.
@@ -38,6 +44,19 @@ public struct UnitAsks {
     public init(_ lines: String[>..], _ answers: @escaping (SourceFile) -> Bool) {
         self.lines = lines
         self.answers = answers
+    }
+}
+
+/// The instances of generic types a unit names (its 'named' lines), and
+/// what it was told no template serves (its 'instance' lines), whose tables
+/// it made itself.
+public struct NamedInstances {
+    public let lines: String[>..]
+    public let told: Set<String>
+
+    public init(_ lines: String[>..], told: Set<String>) {
+        self.lines = lines
+        self.told = told
     }
 }
 
@@ -72,8 +91,25 @@ extension SilGen {
 
     /// Records what this unit asked about types it does not see.
     fn recordAsks(_ info: SilUnitInfo) {
-        guard unit?.sees != none else {
+        // The unit the program starts in asks nothing of another, but what
+        // it makes for them goes by what it found no template for.
+        for key in untemplated {
+            info.asks.insert("instance\t\(key.replacing("\u{0}", with: "\t"))")
+        }
+
+        guard let owner = unit, owner.sees != none else {
             return
+        }
+
+        // The standard library, given nothing, names instances of its own
+        // types, by the hundred, that no program's code is handed as one.
+        if !owner.asked.isEmpty {
+            for entry in loweredTypesInOrder() {
+                if let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind != .Protocol, let nominal = entry.silType as? NominalType,
+                    !SilType.mentionsOpaque(nominal) {
+                    info.asks.insert("named\t\(SilGen.qualifiedName(instance))\t\(SilGen.hex(SymbolWriter.typeBytes(instance)))")
+                }
+            }
         }
 
         for opened in openedProtocols {
@@ -101,6 +137,79 @@ extension SilGen {
         }
     }
 
+    /// Bytes as two digits each, and those read back.
+    static fn hex(_ bytes: U8[>..]) -> String {
+        let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+        let text = TextBuilder()
+        for byte in bytes {
+            text.append(digits[Int(byte) >> 4])
+            text.append(digits[Int(byte) & 15])
+        }
+
+        return text.build()
+    }
+
+    static fn bytes(hex text: String) -> U8[>..] {
+        var made: U8[>..] = []
+        var high: Int? = none
+        for digit in text.utf8 {
+            let value = Int(digit) < 58 ? Int(digit) - 48 : Int(digit) - 87
+            if let before = high {
+                made.append(U8(before * 16 + value))
+                high = none
+            } else {
+                high = value
+            }
+        }
+
+        return made
+    }
+
+    /// In the unit the program starts in, the tables of the instances the
+    /// others name for the conformances no template serves, where the unit
+    /// that names one was not told so: found out here, or by a unit it does
+    /// not depend on (#1031). True when it made one.
+    fn tabledForOthers() -> Bool {
+        guard let owner = unit, !owner.named.isEmpty, untemplated.count != untemplatedServed else {
+            return false
+        }
+
+        untemplatedServed = untemplated.count
+        var protocols: Dictionary<String, SortedSet<String>> = [:]
+        for key in untemplated {
+            let parts = key.split(separator: '\u{0}')
+            var of = protocols[parts[0]] ?? SortedSet()
+            of.insert(parts[1])
+            protocols[parts[0]] = of
+        }
+
+        var made = false
+        for other in owner.named {
+            for line in other.lines {
+                let parts = line.split(separator: '\t')
+                guard let unserved = protocols[parts[1]] else {
+                    continue
+                }
+
+                let names = unserved.filter({ !other.told.contains("instance\t\(parts[1])\t\($0)") })
+                guard !names.isEmpty, let instance = SymbolReader.type(SilGen.bytes(hex: parts[2]), compilation.modules) as? NamedTypeSymbol,
+                    let nominal = lower(instance) as? NominalType, !instance.originalDefinition.declarations.isEmpty else {
+                    continue
+                }
+
+                for name in names {
+                    if let protocolType = typeNamed(name), SilGen.isTabledProtocol(protocolType), templated.insert(SilGen.templateKey("instance \(nominal.description)", name)),
+                        Conversions.satisfies(instance, protocolType) {
+                        made = true
+                        _ = witnessTable(instance, nominal, protocolType, instance.originalDefinition.declarations[0])
+                    }
+                }
+            }
+        }
+
+        return made
+    }
+
     /// Makes what other units asked about, for the types this one answers
     /// for.
     fn answerUnits() {
@@ -115,6 +224,11 @@ extension SilGen {
     }
 
     fn answer(_ asks: UnitAsks) {
+        for line in asks.lines where line.hasPrefix("instance\t") {
+            let parts = line.split(separator: '\t')
+            untemplated.insert(SilGen.templateKey(String(parts[1]), String(parts[2])))
+        }
+
         var concrete: NamedTypeSymbol[>..] = []
         var generic: NamedTypeSymbol[>..] = []
 
@@ -153,6 +267,10 @@ extension SilGen {
             let parts = line.split(separator: '\t')
             let kind = parts[0]
             let name = parts[parts.count - 1]
+            if kind == "instance" || kind == "named" {
+                continue
+            }
+
             if kind == "each" {
                 refuseTried(name, concrete)
                 refuseTried(name, generic)

@@ -1,0 +1,120 @@
+module Compiler.Symbols
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+extension Compilation {
+    /// What an extension writes for the arguments of the type it extends
+    /// (spec/SYNTAX.md §11). 'extension Box<Int>' is of the boxes of one
+    /// type, 'where T == Int'. The parameter's own name, and a name that is
+    /// no type in scope, stand for the parameter: 'extension Box<Item>' is
+    /// of every Box, and calls what it holds an Item.
+    ///
+    /// The name may be an alias, 'alias Names = Box<String>', which says what
+    /// the arguments are, or 'alias Result<T> = Outcome<T, AppError>', whose
+    /// parameters are some of the type's.
+    fn bindExtendedArguments(_ ext: ExtensionSymbol, _ declaration: ExtensionDeclarationSyntax, _ name: AliasSymbol?, _ container: Symbol, _ scope: FileScope?) {
+        let syntax = unparenthesised(declaration.type)
+        let written = SimpleNameTypeSyntax.cast(syntax.node) ?? QualifiedNameSyntax.cast(syntax.node)?.right
+        let type = ext.extendedType
+        var parameters = type.typeParameters
+
+        // Each of an alias's parameters is the type's it is given as, and
+        // what it gives the others, they are.
+        if let aliased = name, let given = (aliased.aliasedType as? NamedTypeSymbol)?.typeArguments, !given.isEmpty {
+            var places: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+            for (i, argument) in given.enumerated() {
+                if let parameter = argument as? TypeParameterSymbol, places[parameter] == none {
+                    places[parameter] = type.typeParameters[i]
+                }
+            }
+
+            parameters = []
+            for parameter in aliased.typeParameters {
+                guard let place = places[parameter] as? TypeParameterSymbol else {
+                    reportDeclaration(
+                        .ERR_CannotExtend,
+                        declaration.type.node.span,
+                        "'\(aliased.name)' does not say which '\(type.name)' its '\(parameter.name)' is an argument of: extend '\(type.name)' itself"
+                    )
+                    return
+                }
+
+                parameters.append(place)
+            }
+
+            let substitution = TypeSubstitution(places)
+            for (i, argument) in given.enumerated() {
+                let said = substitution.apply(argument)
+                if !said.equals(type.typeParameters[i]) {
+                    ext.saysArguments = true
+                    ext.sameTypeRequirements.append(SameTypeRequirement(type.typeParameters[i], said))
+                }
+            }
+        }
+
+        guard let list = written?.typeArgumentList else {
+            return
+        }
+
+        var arguments: TypeSyntax[>..] = []
+        for argument in list.arguments {
+            arguments.append(argument)
+        }
+
+        if arguments.count != parameters.count {
+            reportDeclaration(
+                .ERR_WrongTypeArgumentCount,
+                list.node.span,
+                "'\(name?.name ?? type.name)' takes \(parameters.count) type argument(s), but \(arguments.count) were given"
+                + (parameters.isEmpty && type.typeKind == .Protocol ? "; what an associated type is, a 'where' clause says: 'where Element == Int'" : "")
+            )
+            return
+        }
+
+        var aliases: AliasSymbol[>..] = []
+        for (i, argument) in arguments.enumerated() {
+            let own = name.flatMap({ $0.typeParameters.isEmpty ? none : $0.typeParameters[i].name }) ?? parameters[i].name
+            if let given = standsForParameter(argument, own, container, scope), !aliases.contains(where: { $0.name == given }) {
+                let target = parameters[i]
+                let aliasSymbol = AliasSymbol(given, ext, argument.node, .Private)
+                aliasSymbol.typeResolver = { target }
+                aliases.append(aliasSymbol)
+            } else {
+                ext.saysArguments = true
+                typeBinder.bindExtensionArgument(ext, parameters[i], argument, scope)
+            }
+        }
+
+        ext.typeParameterAliases = aliases
+    }
+
+    /// The name an argument gives the parameter in its place, whose own name
+    /// is 'own'; none where it says what the parameter is.
+    fn standsForParameter(_ argument: TypeSyntax, _ own: String, _ container: Symbol, _ scope: FileScope?) -> String? {
+        guard let simple = SimpleNameTypeSyntax.cast(argument.node), simple.typeArgumentList == none else {
+            return none
+        }
+
+        let name = simple.identifier.text
+        if name == own {
+            return name
+        }
+
+        if let found = typeBinder.lookup(name, container, scope, simple.node.span, report: false), Visibility.isVisible(found, scope, self) {
+            return none
+        }
+
+        return typeBinder.constantNamed(argument, container, scope) == none ? name : none
+    }
+
+    /// Whether a dotted name gives one of its types arguments.
+    static fn writesArguments(_ name: TypeSyntax) -> Bool {
+        if let qualified = QualifiedNameSyntax.cast(name.node) {
+            return qualified.right.typeArgumentList != none || Compilation.writesArguments(qualified.left)
+        }
+
+        return SimpleNameTypeSyntax.cast(name.node).map({ $0.typeArgumentList != none }) ?? false
+    }
+}

@@ -306,6 +306,105 @@ fn four(_ blocks: SIMD<U8, 16>[], _ keys: SIMD<U8, 16>[]) -> Bool {
     )
     return all.aesEncryptRound(key: key) == rounds && SIMD<U64, 8>.reinterpreting(all).carrylessMultiplyLow(SIMD<U64, 8>.reinterpreting(key)) == low
 }
+//=== products-of-52-bits-are-added-by-halves
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+module Test
+
+import Sable.Text
+
+let digit: U64 = 0xF_FFFF_FFFF_FFFF
+
+/// Each lane more by half of the product of two lanes' low 52 bits.
+fn added(_ sums: SIMD<U64, 8>, _ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>, _ shift: U128) -> SIMD<U64, 8> {
+    var made = sums
+    for i in 0..<8 {
+        made[i] = sums[i] &+ (U64.truncating(U128(a[i] & digit) * U128(b[i] & digit) >> shift) & digit)
+    }
+
+    return made
+}
+
+@inline(never)
+fn byInstruction(_ sums: SIMD<U64, 8>, _ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>) -> (SIMD<U64, 8>, SIMD<U64, 8>) => (sums.multiplyAdd52Low(a, b), sums.multiplyAdd52High(a, b))
+
+@main
+fn main() {
+    var word: U64 = 0x9E37_79B9_7F4A_7C15
+    fn lanes() -> SIMD<U64, 8> {
+        var made = SIMD<U64, 8>()
+        for i in 0..<8 {
+            word = word &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            made[i] = word ^ word >> 29
+        }
+
+        return made
+    }
+
+    var same = true
+    for _ in 0..<50 {
+        let (sums, a, b) = (lanes(), lanes(), lanes())
+        if Platform.processorHas(.MultiplyAdd52) {
+            let (low, high) = byInstruction(sums, a, b)
+            same = same && low == added(sums, a, b, 0) && high == added(sums, a, b, 52)
+        }
+    }
+
+    print(same)
+    // All ones, with bits over the 52 that are not looked at, and a sum that
+    // wraps.
+    let ones = SIMD<U64, 8>(repeating: U64.max)
+    let (low, high) = Platform.processorHas(.MultiplyAdd52) ? byInstruction(ones, ones, ones) : (added(ones, ones, ones, 0), added(ones, ones, ones, 52))
+    print("\(low[0]) \(high[7])")
+}
+//=== the-interpreter-computes-products-of-52-bits
+//@ run: interpret
+module Test
+
+import Sable.Text
+
+let digit: U64 = 0xF_FFFF_FFFF_FFFF
+
+/// Each lane more by half of the product of two lanes' low 52 bits.
+fn added(_ sums: SIMD<U64, 8>, _ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>, _ shift: U128) -> SIMD<U64, 8> {
+    var made = sums
+    for i in 0..<8 {
+        made[i] = sums[i] &+ (U64.truncating(U128(a[i] & digit) * U128(b[i] & digit) >> shift) & digit)
+    }
+
+    return made
+}
+
+@inline(never)
+fn byInstruction(_ sums: SIMD<U64, 8>, _ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>) -> (SIMD<U64, 8>, SIMD<U64, 8>) => (sums.multiplyAdd52Low(a, b), sums.multiplyAdd52High(a, b))
+
+@main
+fn main() {
+    var word: U64 = 0x9E37_79B9_7F4A_7C15
+    fn lanes() -> SIMD<U64, 8> {
+        var made = SIMD<U64, 8>()
+        for i in 0..<8 {
+            word = word &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            made[i] = word ^ word >> 29
+        }
+
+        return made
+    }
+
+    var same = true
+    for _ in 0..<50 {
+        let (sums, a, b) = (lanes(), lanes(), lanes())
+        let (low, high) = byInstruction(sums, a, b)
+        same = same && low == added(sums, a, b, 0) && high == added(sums, a, b, 52)
+    }
+
+    print(same)
+    // All ones, with bits over the 52 that are not looked at, and a sum that
+    // wraps.
+    let ones = SIMD<U64, 8>(repeating: U64.max)
+    let (low, high) = byInstruction(ones, ones, ones)
+    print("\(low[0]) \(high[7])")
+}
 //=== crc-instructions-give-the-catalogues-check-values
 //@ agree: interpret
 //@ env: SABLE_CHECK_LEAKS=1
@@ -1415,7 +1514,7 @@ import Sable.Text
 
 @main
 fn main() {
-    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3]
+    let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3, .MultiplyAdd52]
     for family in families {
         print("\(family) \(Platform.processorHas(family))")
     }
@@ -1457,6 +1556,23 @@ fn rounds(_ a: SIMD<U8, 32>) -> SIMD<U8, 32> {
     let x = SIMD<U64, 4>.reinterpreting(a.aesEncryptRound(key: a))
     return SIMD<U8, 32>.reinterpreting(x.carrylessMultiplyLow(x))
 }
+//=== a-function-of-products-of-52-bits-is-compiled-for-ifma
+//@ run: build --emit llvm-ir --target x86_64-unknown-linux-gnu
+//@ view: grep -o llvm\.x86\.avx512\.vpmadd52[lh]\.uq\.512\([^)]*\)|"target-features"="[^"]*"
+module Test
+
+import Sable.Text
+
+@main
+fn main() {
+    let a = SIMD<U64, 8>(repeating: 7)
+    if Platform.processorHas(.MultiplyAdd52) {
+        print(products(a)[0])
+    }
+}
+
+@inline(never)
+fn products(_ a: SIMD<U64, 8>) -> SIMD<U64, 8> => a.multiplyAdd52Low(a, a).multiplyAdd52High(a, a)
 //=== a-function-using-them-is-compiled-for-them-2
 //@ run: build --emit llvm-ir --target aarch64-unknown-linux-gnu
 //@ view: grep -o llvm\.aarch64\.neon\.pmull64\([^)]*\)|"target-features"="[^"]*"

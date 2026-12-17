@@ -215,11 +215,18 @@ extension SilGen {
         }
 
         for parameter in requirement.parameters {
-            if parameter.isVariadic || parameter.isByReference {
+            if parameter.isVariadic {
                 return none
             }
 
             guard let type = slot(parameter.type) else {
+                return none
+            }
+
+            // A 'T&' one is the address it is, of a type no one compiling
+            // the call once would have to know (#1072): not of Self, nor a
+            // view of inline bytes.
+            if parameter.isByReference && !(type is AddressType) {
                 return none
             }
 
@@ -404,7 +411,7 @@ extension SilGen {
 
     /// An entry that is never called by code that could be specialised
     /// instead ('genericTable'), and traps should it be.
-    fn trapWitness(_ table: SilWitnessTable, _ key: String, _ type: FunctionType) -> String {
+    fn trapWitness(_ table: SilWitnessTable, _ key: String, _ requirement: FunctionSymbol, _ type: FunctionType) -> String {
         let name = "$generic$witness$trap$\(SilGen.sanitise(table.conformer.description))$\(SilGen.sanitise(table.protocolName))$\(SilGen.sanitise(key))"
         if silModule.find(name) == none {
             let function = SilFunction(name, type)
@@ -413,7 +420,7 @@ extension SilGen {
                 _ = block.addArgument(parameter)
             }
 
-            let message = "'\(key)' of '\(TypeMetadata.displayName(table.conformer))' is copied for each type, not compiled once"
+            let message = "'\(requirement.name)' of '\(TypeMetadata.displayName(table.conformer))' is copied for each type, not compiled once"
             _ = block.append(CondFailInst(block.append(IntegerLiteralInst(.bool, 1)), message))
             _ = block.append(UnreachableInst())
             _ = silModule.add(function)
@@ -704,7 +711,7 @@ extension SilGen {
         // An operator is applied as an operator: what code that knows the
         // type does with it — an enum's '==' compares cases — and no call of
         // a function the type may not have.
-        if requirement.functionKind == .Operator && requirement.parameters.count == 2, let operatorKind = SilGen.operatorKindOf(requirement.name) {
+        if requirement.functionKind == .Operator && requirement.parameters.count == 2 && requirement.typeParameters.isEmpty, let operatorKind = SilGen.operatorKindOf(requirement.name) {
             let left = requirement.parameters[0]
             let right = requirement.parameters[1]
             var kind = operatorKind
@@ -811,7 +818,6 @@ extension SilGen {
         }
 
         function.removeUnreachableBlocks()
-        templateRecipes(function, concrete, template, definition)
         var generic = ownShapeFound
         if generic == none && !SilGen.ownParameters(requirement).isEmpty {
             generic = templateShape
@@ -821,17 +827,25 @@ extension SilGen {
             associatedRecipes(function, requirement, shape)
         }
 
+        if !templateRecipes(function, concrete, template, definition) {
+            return none
+        }
+
         SilGen.asTrampoline(function)
         _ = silModule.add(function)
         return name
     }
 
     /// How a template's witness, compiled once for the generic type, finds
-    /// the metadata of what it reads through its type parameters.
-    fn templateRecipes(_ function: SilFunction, _ concrete: TypeSymbol, _ template: (name: String, shape: GenericShape)?, _ definition: NamedTypeSymbol?) {
-        if let compiledOnce = template {
-            associatedRecipes(function, definition ?? (concrete as! NamedTypeSymbol).originalDefinition, compiledOnce.shape)
+    /// the metadata of what it reads through its type parameters. False for
+    /// one that cannot find all of it: no template serves its conformance,
+    /// and each instance has a witness of its own.
+    fn templateRecipes(_ function: SilFunction, _ concrete: TypeSymbol, _ template: (name: String, shape: GenericShape)?, _ definition: NamedTypeSymbol?) -> Bool {
+        guard let compiledOnce = template else {
+            return true
         }
+
+        return associatedRecipes(function, definition ?? (concrete as! NamedTypeSymbol).originalDefinition, compiledOnce.shape)
     }
 
     /// The binary operator a requirement's name writes, as the binder knows
@@ -924,7 +938,10 @@ extension SilGen {
         }
 
         function.removeUnreachableBlocks()
-        templateRecipes(function, concrete, template, definition)
+        if !templateRecipes(function, concrete, template, definition) {
+            return none
+        }
+
         SilGen.asTrampoline(function)
         _ = silModule.add(function)
         return name

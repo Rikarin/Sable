@@ -153,14 +153,154 @@ async fn aUserOfASecondFactorSignsInWithACodeOfTheirAuthenticator() throws {
     let pending = challenge(first)
     assertEqual(try await users.twoFactorUser(challenge: pending)?.id, ada.id)
     // The code that enabled it was taken: the next period's is wanted.
-    assertEqual(try await users.signIn(challenge: pending, code: totp.code(at: start)), .Failed)
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.signIn(challenge: pending, code: totp.code(at: start)) }
     await clock.advance(by: .seconds(30))
     let code = totp.code(at: users.now)
     let result = try await users.signIn(challenge: pending, code: code)
     expect(result.succeeded)
     assertEqual(result.principal?.first(.subject)?.value, ada.id)
-    // Not twice.
-    assertEqual(try await users.signIn(challenge: pending, code: code), .Failed)
+    // Neither the challenge nor the code is good twice: not with another
+    // of the other, each in its time.
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(challenge: pending, code: code) }
+    let again = challenge(try await users.signIn("ada", password: "correct horse"))
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.signIn(challenge: again, code: code) }
+    await clock.advance(by: .seconds(30))
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.signIn(challenge: again, code: code) }
+    let next = totp.code(at: users.now)
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(challenge: pending, code: next) }
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.twoFactorUser(challenge: pending) }
+    // The code was not taken by a challenge that was used.
+    expect(try await users.signIn(challenge: again, code: next).succeeded)
+}
+
+@test
+async fn anAuthenticatorsCodeIsTakenOnceByTheUsersStore() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let (ada, totp, _) = try await enrolled(users)
+    await clock.advance(by: .seconds(30))
+    let earlier = totp.code(at: start)
+    let code = totp.code(at: users.now)
+    let taken = try await users.verifyAuthenticatorCode(ada, code)!
+    // Of a copy of the user read before it was, as another server's request
+    // at once has it, and of the user since.
+    await expectThrows(IdentityError.ConcurrencyFailure) { _ = try await users.verifyAuthenticatorCode(ada, code) }
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.verifyAuthenticatorCode(taken, code) }
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.verifyAuthenticatorCode(taken, earlier) }
+    assertEqual(try await users.verifyAuthenticatorCode(taken, "nonsense"), none)
+}
+
+@test
+async fn aCodeUsedCountsToALockoutAsAWrongOneDoes() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock, options: IdentityOptions(lockout: .after(2, for: .minutes(10)), signInThrottle: MemorySignInThrottle(maximumFailures: 3)))
+    let (ada, totp, _) = try await enrolled(users)
+    let used = totp.code(at: start)
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.signIn(challenge: pending, code: used, from: "a") }
+    assertEqual(try await users.findById(ada.id)!.accessFailedCount, 1)
+    assertEqual(try await users.signIn(challenge: pending, code: used, from: "a"), .LockedOut(until: start.adding(.minutes(10))))
+    // And a challenge used, to the client's failures.
+    await clock.advance(by: .minutes(10))
+    let next = challenge(try await users.signIn("ada", password: "correct horse"))
+    expect(try await users.signIn(challenge: next, code: totp.code(at: users.now), from: "b").succeeded)
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(challenge: next, code: used, from: "a") }
+    expect(!(try await users.signIn(challenge: next, code: used, from: "a").succeeded))
+}
+
+@test
+async fn twoChallengesOfOneMomentAreEachGoodOnce() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let (_, _, codes) = try await enrolled(users)
+    let one = challenge(try await users.signIn("ada", password: "correct horse"))
+    let other = challenge(try await users.signIn("ada", password: "correct horse"))
+    expect(one != other)
+    expect(try await users.signIn(challenge: one, code: codes[0], method: .RecoveryCode).succeeded)
+    // To the last second it would be good, and with another code.
+    await clock.advance(by: .minutes(5))
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(challenge: one, code: codes[1], method: .RecoveryCode) }
+    expect(try await users.signIn(challenge: other, code: codes[1], method: .RecoveryCode).succeeded)
+    await clock.advance(by: .minutes(1))
+    assertEqual(try await users.twoFactorUser(challenge: one), none)
+}
+
+@test(arguments: [TwoFactorMethod.Email, .Phone])
+async fn aCodeSentIsGoodOnceAndForItsChallengeAlone(_ method: TwoFactorMethod) throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    var (ada, _, _) = try await enrolled(users)
+    ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    let code = users.twoFactorCode(for: ada, challenge: pending, method: method)
+    let other = challenge(try await users.signIn("ada", password: "correct horse"))
+    expect(users.twoFactorCode(for: ada, challenge: other, method: method) != code)
+    assertEqual(try await users.signIn(challenge: other, code: code, method: method), .Failed)
+    expect(try await users.signIn(challenge: pending, code: code, method: method).succeeded)
+    await clock.advance(by: .minutes(1))
+    await expectThrows(IdentityError.ChallengeUsed) { _ = try await users.signIn(challenge: pending, code: code, method: method) }
+    assertEqual(try await users.signIn(challenge: other, code: code, method: method), .Failed)
+    // One asked for at once after it is another, and good.
+    expect(try await users.signIn(challenge: other, code: users.twoFactorCode(for: ada, challenge: other, method: method), method: method).succeeded)
+}
+
+/// A store that answers whether a key is taken only once two have asked:
+/// both requests of a race then find it is not, and take it at once.
+@immutable
+final class RacedSingleUses: SingleUseStore {
+    let uses: MemorySingleUseStore
+    let asked: Atomic<Int>
+    let gate: Channel<Int>
+
+    init() {
+        uses = MemorySingleUseStore()
+        asked = Atomic(0)
+        gate = Channel()
+    }
+
+    async fn take(_ key: String, of userId: String, until end: UtcDateTime, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        return try await uses.take(key, of: userId, until: end, at: now)
+    }
+
+    async fn isTaken(_ key: String, at now: UtcDateTime) throws(IdentityError) -> Bool {
+        let taken = try await uses.isTaken(key, at: now)
+        if asked.add(1) == 1 {
+            gate.close()
+        }
+
+        _ = await gate.receive()
+        return taken
+    }
+}
+
+@test
+async fn ofTwoSignInsByAChallengeAtOnceOneSucceeds() throws {
+    var options = IdentityOptions()
+    options.singleUses = RacedSingleUses()
+    let users = manager(TestClock(at: start), options: options)
+    var (ada, _, _) = try await enrolled(users)
+    ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
+    let pending = challenge(try await users.signIn("ada", password: "correct horse"))
+    let code = users.twoFactorCode(for: ada, challenge: pending, method: .Email)
+    var ended: String[>..] = []
+    await withTaskGroup(of: String.self) { group in
+        for _ in 0..<2 {
+            group.spawn {
+                do {
+                    return try await users.signIn(challenge: pending, code: code, method: .Email).succeeded ? "signed in" : "failed"
+                } catch {
+                    return error.description()
+                }
+            }
+        }
+
+        for await one in group {
+            ended.append(one)
+        }
+    }
+
+    assertEqual(ended.sorted(), ["signed in", "the challenge was used"])
 }
 
 @test
@@ -175,11 +315,14 @@ async fn aChallengeExpiresAndIsOfTheUserOnly() throws {
     // Nor is a challenge made up, or of another user, any good.
     let (bob, _, _) = try await enrolled(users, "bob")
     let parts = pending.split('.')
-    let forged = Base64.encode(bob.id.utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1]
+    let forged = Base64.encode(bob.id.utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1] + "." + parts[2]
     assertEqual(try await users.twoFactorUser(challenge: forged), none)
     assertEqual(try await users.twoFactorUser(challenge: "nonsense"), none)
     assertEqual(try await users.twoFactorUser(challenge: "!!!.x"), none)
-    assertEqual(try await users.twoFactorUser(challenge: Base64.encode("nobody".utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1]), none)
+    assertEqual(try await users.twoFactorUser(challenge: Base64.encode("nobody".utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + parts[1] + "." + parts[2]), none)
+    // Nor one of another nonce.
+    let fresh = challenge(try await users.signIn("ada", password: "correct horse")).split('.')
+    assertEqual(try await users.twoFactorUser(challenge: fresh[0] + "." + parts[1] + "." + fresh[2]), none)
 }
 
 @test
@@ -249,19 +392,19 @@ async fn aCodeSentToAConfirmedAddressOrPhoneSignsIn() throws {
     let pending = challenge(try await users.signIn("ada", password: "correct horse"))
     let user = try await users.twoFactorUser(challenge: pending)!
     // The address is not confirmed yet: a code sent to it does not do.
-    let emailed = users.twoFactorCode(for: user, method: .Email)
+    let emailed = users.twoFactorCode(for: user, challenge: pending, method: .Email)
     assertEqual(try await users.signIn(challenge: pending, code: emailed, method: .Email), .Failed)
     ada = try await users.findById(ada.id)!
     ada = try await users.confirmEmail(ada, token: users.emailConfirmationToken(for: ada))
     let again = challenge(try await users.signIn("ada", password: "correct horse"))
-    let code = users.twoFactorCode(for: try await users.twoFactorUser(challenge: again)!, method: .Email)
+    let code = users.twoFactorCode(for: try await users.twoFactorUser(challenge: again)!, challenge: again, method: .Email)
     assertEqual(try await users.signIn(challenge: again, code: code, method: .Phone), .Failed)
     expect(try await users.signIn(challenge: again, code: code, method: .Email).succeeded)
     // By phone, once the number is confirmed.
     ada = try await users.findById(ada.id)!
     ada = try await users.changePhoneNumber(ada, to: "+15555550100", code: users.changePhoneNumberCode(for: ada, to: "+15555550100"))
     let third = challenge(try await users.signIn("ada", password: "correct horse"))
-    let texted = users.twoFactorCode(for: try await users.twoFactorUser(challenge: third)!, method: .Phone)
+    let texted = users.twoFactorCode(for: try await users.twoFactorUser(challenge: third)!, challenge: third, method: .Phone)
     expect(try await users.signIn(challenge: third, code: texted, method: .Phone).succeeded)
 }
 
@@ -271,14 +414,34 @@ async fn aOneTimeCodeIsGoodForAboutNineMinutes() throws {
     let users = manager(clock)
     let ada = try await users.create(userName: "ada")
     let code = users.oneTimeCode(for: ada, purpose: "Confirm")
-    await clock.advance(by: .minutes(6))
-    expect(users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
-    await clock.advance(by: .minutes(3))
-    expect(!users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
+    let late = users.oneTimeCode(for: ada, purpose: "Late")
+    await clock.advance(by: .seconds(8 * 60 + 59))
+    expect(try await users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
+    await clock.advance(by: .seconds(1))
+    expect(!(try await users.verifyOneTimeCode(late, for: ada, purpose: "Late")))
     // Nor after the stamp changes.
     let fresh = users.oneTimeCode(for: ada, purpose: "Confirm")
     let stamped = try await users.updateSecurityStamp(ada)
-    expect(!users.verifyOneTimeCode(fresh, for: stamped, purpose: "Confirm"))
+    expect(!(try await users.verifyOneTimeCode(fresh, for: stamped, purpose: "Confirm")))
+}
+
+@test
+async fn aOneTimeCodeIsGoodOnce() throws {
+    let clock = TestClock(at: start)
+    let users = manager(clock)
+    let ada = try await users.create(userName: "ada")
+    let bob = try await users.create(userName: "bob")
+    let code = users.oneTimeCode(for: ada, purpose: "Pay:1")
+    expect(try await users.verifyOneTimeCode(code, for: ada, purpose: "Pay:1"))
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.verifyOneTimeCode(code, for: ada, purpose: "Pay:1") }
+    // To the last second it would be good, however it is typed.
+    await clock.advance(by: .seconds(8 * 60 + 59))
+    await expectThrows(IdentityError.CodeUsed) { _ = try await users.verifyOneTimeCode(" \(code) ", for: ada, purpose: "Pay:1") }
+    // Another step's, purpose's or user's is another.
+    expect(try await users.verifyOneTimeCode(users.oneTimeCode(for: ada, purpose: "Pay:1"), for: ada, purpose: "Pay:1"))
+    expect(try await users.verifyOneTimeCode(users.oneTimeCode(for: ada, purpose: "Pay:2"), for: ada, purpose: "Pay:2"))
+    expect(try await users.verifyOneTimeCode(users.oneTimeCode(for: bob, purpose: "Pay:1"), for: bob, purpose: "Pay:1"))
+    assertEqual(IdentityError.CodeUsed.description(), "the code was used")
 }
 
 @test

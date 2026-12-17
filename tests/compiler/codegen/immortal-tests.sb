@@ -301,3 +301,353 @@ fn main() {
     let here = Locale.invariant
     print("\(here.tag) \(Locale.invariant.language) \(here == Locale.of("und")!) \(1234.5.format(.decimal, locale: .invariant))")
 }
+//=== a-copy-of-an-immortal-array-is-its-own-once-changed
+// #1026: a change of a copy changed the constant, for the whole program.
+module Test
+union Fact { One
+ Two(Int) }
+struct Known {
+    @immortal
+    static let scalar: Fact[>..] = [Fact.One]
+}
+fn main() {
+    var known = Known.scalar
+    known.append(Fact.One)
+    print("\(known.count) \(Known.scalar.count)")
+    var u = Known.scalar
+    u[0] = Fact.Two(5)
+    print("\(Known.scalar[0])")
+}
+//=== a-copy-of-an-immortal-array-is-its-own-once-changed-optimised
+//@ source: a-copy-of-an-immortal-array-is-its-own-once-changed
+//@ run: run -O3
+//=== no-change-of-a-copy-reaches-an-immortal-global
+// #1026: an immortal object is never found uniquely held, so each way to
+// change a copy of what an '@immortal' global holds — an array of any
+// element, a dictionary, a set, an existential's box, an inline block —
+// copies it first. A line of "changed a constant" is the bug.
+module Test
+import Sable.Collections
+import Sable.Text
+
+union Fact { One
+ Two(Int)
+ Named(String)
+ Many(Int[>..]) }
+
+enum Colour { Red
+ Green
+ Blue }
+
+struct Point: Comparable {
+    var x: Int
+    var name: String
+
+    operator == (a: Point, b: Point) -> Bool => a.x == b.x
+    operator < (a: Point, b: Point) -> Bool => a.x < b.x
+}
+
+final class Node {
+    var items: Int[>..]
+
+    init(_ items: Int[>..]) { self.items = items }
+}
+
+struct Watch {
+    weak var node: Node? = none
+}
+
+protocol Growing {
+    var size: Int { get }
+    mutating fn grow()
+}
+
+struct Big: Growing {
+    var a: Int
+    var b: Int
+    var c: Int
+    var d: Int
+    var size: Int => a
+    mutating fn grow() { a += 1 }
+}
+
+@inline_layout
+struct Record {
+    var id: U64
+    var marks: U8[..8]
+    var rows: U32[>..]
+}
+
+struct Table {
+    var rows: Int[>..]
+    var names: Dictionary<String, Int>
+}
+
+// Made as the program runs: no literal of constants, which is laid out immortal from the start.
+fn counted(_ n: Int) -> Int[>..] {
+    var made: Int[>..] = []
+    for i in 0..<n { made.append(n - i) }
+    return made
+}
+
+fn newRecord() -> Record {
+    var made = Record { id: 7, marks: [], rows: [] }
+    made.rows.append(1)
+    return made
+}
+
+struct Known {
+    @immortal
+    static let facts: Fact[>..] = [Fact.Two(3), Fact.One, Fact.Named("n"), Fact.Many([1, 2])]
+    @immortal
+    static let optionals: Int?[>..] = [1, none, 3]
+    @immortal
+    static let texts: String?[>..] = ["a", none]
+    @immortal
+    static let tuples: (Int, String)[>..] = [(1, "a"), (2, "b")]
+    @immortal
+    static let colours: Colour[>..] = [Colour.Red, Colour.Blue]
+    @immortal
+    static let nested: Int[>..][>..] = [[1, 2], [3]]
+    @immortal
+    static let points: Point[>..] = [Point(x: 3, name: "c"), Point(x: 1, name: "a"), Point(x: 2, name: "b")]
+    @immortal
+    static let numbers: Int[>..] = counted(9)
+    @immortal
+    static let bytes: U8[>..] = "some bytes to change".utf8Bytes()
+    @immortal
+    static let words: Dictionary<String, Int> = ["one": 1, "two": 2]
+    @immortal
+    static let lists: Dictionary<String, Int[>..]> = ["one": [1], "two": [2, 2]]
+    @immortal
+    static let members: Set<Int> = Set([1, 2, 3])
+    @immortal
+    static let table = Table(rows: counted(3), names: ["a": 1])
+    @immortal
+    static let node = Node(counted(2))
+    @immortal
+    static let growing: any Growing = Big(a: 1, b: 2, c: 3, d: 4)
+    @immortal
+    static let record: Record = newRecord()
+    @immortal
+    static let payload: Fact = Fact.Many(counted(2))
+}
+
+fn state() -> String {
+    var text = "\(Known.facts) \(Known.optionals) \(Known.texts) \(Known.tuples) \(Known.colours) \(Known.nested)"
+    for p in Known.points { text += " \(p.x)\(p.name)" }
+    text += " \(Known.numbers) \(Known.bytes)"
+    text += " \(Known.words["one"] ?? 0) \(Known.words["two"] ?? 0) \(Known.words.count)"
+    text += " \(Known.lists["one"] ?? []) \(Known.lists["two"] ?? []) \(Known.lists.count)"
+    text += " \(Known.members.count) \(Known.members.contains(1))"
+    text += " \(Known.table.rows) \(Known.table.names["a"] ?? 0) \(Known.table.names.count)"
+    text += " \(Known.node.items) \(Known.growing.size) \(Known.record.id) \(Known.record.marks.count) \(Known.record.rows.count) \(Known.record.rows[0]) \(Known.payload)"
+    return text
+}
+
+struct Check {
+    var before: String
+    var done: Int = 0
+
+    mutating fn after(_ what: String) {
+        done += 1
+        let now = state()
+        if now != before {
+            print("\(what) changed a constant")
+            print("  \(before)")
+            print("  \(now)")
+            before = now
+        }
+    }
+}
+
+fn growFact(_ facts: inout Fact[>..]) {
+    facts.append(Fact.One)
+    facts[0] = Fact.One
+}
+
+fn fill(_ numbers: inout Int[:]) {
+    for i in 0..<numbers.count { numbers[i] = 0 }
+}
+
+fn scale(_ numbers: inout Int[>..]) {
+    for i in 0..<numbers.count { numbers[i] = numbers[i] * 2 }
+}
+
+fn bump(_ n: inout Int) { n += 100 }
+
+fn main() {
+    var check = Check(before: state())
+    print(check.before)
+
+    var facts = Known.facts
+    facts.append(Fact.One)
+    check.after("append")
+    facts = Known.facts
+    facts[0] = Fact.Two(5)
+    check.after("a subscript")
+    facts = Known.facts
+    facts.insert(Fact.One, at: 0)
+    check.after("insert")
+    facts = Known.facts
+    let last = facts.removeLast()
+    check.after("removeLast")
+    facts = Known.facts
+    facts.remove(at: 1)
+    check.after("remove")
+    facts = Known.facts
+    facts.removeAll(keepingCapacity: true)
+    check.after("removeAll")
+    facts = Known.facts
+    facts.clear()
+    check.after("clear")
+    facts = Known.facts
+    facts.append(contentsOf: Known.facts)
+    check.after("append(contentsOf:)")
+    facts = Known.facts
+    facts.append(repeating: Fact.One, count: 3)
+    check.after("append(repeating:)")
+    facts = Known.facts
+    facts.reserveCapacity(100)
+    facts.append(Fact.One)
+    check.after("reserveCapacity")
+    facts = Known.facts
+    facts.swapAt(0, 1)
+    check.after("swapAt")
+    facts = Known.facts
+    growFact(&facts)
+    check.after("inout")
+    print("\(facts) \(last)")
+
+    var optionals = Known.optionals
+    optionals[1] = 2
+    optionals.append(none)
+    check.after("an optional")
+    var texts = Known.texts
+    texts[0] = none
+    texts.removeLast()
+    check.after("an optional string")
+    var tuples = Known.tuples
+    tuples[0].1 = "z"
+    tuples.insert((0, "0"), at: 0)
+    check.after("a tuple")
+    var colours = Known.colours
+    colours[0] = Colour.Green
+    colours.append(Colour.Red)
+    check.after("an enum")
+    var nested = Known.nested
+    nested[0][0] = 9
+    nested[1].append(4)
+    check.after("a nested array")
+    var inner = Known.nested[0]
+    inner.append(5)
+    inner[0] = 8
+    check.after("an array out of a nested one")
+    for held in Known.nested {
+        var row = held
+        row[0] = 7
+    }
+    check.after("a loop's array")
+    print("\(optionals) \(texts) \(tuples) \(colours) \(nested) \(inner)")
+
+    var points = Known.points
+    points.sort()
+    check.after("sort")
+    points = Known.points
+    points.sort(by: { a, b in a.x > b.x })
+    check.after("sort(by:)")
+    points = Known.points
+    points.reverse()
+    check.after("reverse")
+    points = Known.points
+    points[0].x = 50
+    points[1].name = "changed"
+    check.after("a field of an element")
+    print("\(points[0].x) \(points[1].name)")
+
+    var numbers = Known.numbers
+    scale(&numbers)
+    check.after("a loop's writes")
+    numbers = Known.numbers
+    fill(&numbers[2..<5])
+    check.after("a slice lent")
+    numbers = Known.numbers
+    var view: Int[:] = numbers[0..<3]
+    view[0] = 77
+    check.after("a slice")
+    numbers = Known.numbers
+    bump(&numbers[3])
+    check.after("an element lent")
+    numbers = Known.numbers
+    numbers.sort()
+    check.after("a sort of integers")
+    for i in 0..<40 { numbers.append(i) }
+    var more = Known.numbers
+    for i in 0..<40 { more.append(i) }
+    check.after("appends in a loop")
+    var bytes = Known.bytes
+    for i in 0..<bytes.count { bytes[i] = bytes[i] &+ 1 }
+    check.after("bytes in a loop")
+    print("\(numbers.count) \(more.count) \(view[0]) \(bytes[0])")
+
+    var words = Known.words
+    words["three"] = 3
+    check.after("a dictionary's insert")
+    words = Known.words
+    words["one"] = 10
+    check.after("a dictionary's change")
+    words = Known.words
+    words["one"] = none
+    check.after("a dictionary's removal")
+    words = Known.words
+    words.removeAll()
+    check.after("a dictionary's removeAll")
+    var lists = Known.lists
+    lists["one", default: []].append(9)
+    check.after("a dictionary's value")
+    var list = Known.lists["two"] ?? []
+    list[0] = 4
+    check.after("an array out of a dictionary")
+    var members = Known.members
+    members.insert(4)
+    members.remove(1)
+    check.after("a set")
+    print("\(words.count) \(lists["one"] ?? []) \(list) \(members.count)")
+
+    var table = Known.table
+    table.rows[0] = 100
+    table.names["a"] = 5
+    check.after("a struct's fields")
+    var items = Known.node.items
+    items[0] = 100
+    check.after("an instance's array")
+    var growing = Known.growing
+    growing.grow()
+    check.after("an existential")
+    var record = Known.record
+    record.id = 8
+    record.marks.append(1)
+    record.rows.append(2)
+    check.after("an inline block")
+    var payload = Known.payload
+    if case .Many(var held) = payload {
+        held[0] = 100
+        payload = Fact.Many(held)
+    }
+    check.after("a union's payload")
+    print("\(table.rows) \(items) \(growing.size) \(record.id) \(record.rows.count) \(payload)")
+
+    // The instance is one, and changes as ever.
+    Known.node.items[0] = 42
+    let same = Known.node
+    same.items.append(43)
+    var seen = Watch()
+    seen.node = Known.node
+    print("\(Known.node.items) \(seen.node?.items.count ?? 0) \(check.done)")
+}
+//=== no-change-of-a-copy-reaches-an-immortal-global-unoptimised
+//@ source: no-change-of-a-copy-reaches-an-immortal-global
+//@ run: run -O0
+//=== no-change-of-a-copy-reaches-an-immortal-global-optimised
+//@ source: no-change-of-a-copy-reaches-an-immortal-global
+//@ run: run -O3

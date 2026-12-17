@@ -85,6 +85,9 @@ public final class Compilation {
     /// (Compilation.Interface.cs's _interface).
     var interfaceLibrary: InterfaceLibrary? = none
 
+    /// The files with a 'public import', once asked for.
+    var handingFiles: SourceFile[>..]? = none
+
     /// The program extends a type of the library's: its symbols are then
     /// declared from source.
     var extendsInterface: Bool = false
@@ -103,8 +106,15 @@ public final class Compilation {
     /// that a lazily bound type resolves against the right imports.
     public internal(set) var currentScope: FileScope? = none
 
+    /// What each module's files import, read when first asked (imports).
+    var importedBy: Dictionary<String, Set<String>>? = none
+
     var lazyAccessors: Dictionary<FieldSymbol, LazyAccessors> = [:]
     var observedAccessors: Dictionary<FieldSymbol, LazyAccessors> = [:]
+
+    /// The types that are another type on another target, found when first
+    /// asked for.
+    var targetTypesKnown: TargetTypes? = none
 
     /// Each file's semantic model, made once (getSemanticModel).
     var semanticModels: Dictionary<SourceFile, SemanticModel> = [:]
@@ -166,6 +176,11 @@ public final class Compilation {
     // Compilation.cs: the same-type requirements in force in each
     // declaration ('canonicalType').
     var equivalences: Dictionary<Symbol, TypeEquivalence> = [:]
+
+    /// The names of the operators declared with type parameters of their own
+    /// or a 'where' clause: an operator of any other name is looked up
+    /// without a thought for them (BinderGenericOperators.sb).
+    var genericOperators = Set<String>()
 
     // Compilation.ArrayExtensions.cs
     var arrayExtensions: NamedTypeSymbol[>..] = []
@@ -335,8 +350,31 @@ public final class Compilation {
         sink(phase, Runtime.monotonicNanoseconds() - from.wall, Runtime.measurement(0) - from.processor)
     }
 
+    /// The modules a 'public import' of which hands a module on, directly or
+    /// through one that hands on another. Read off the files' headers, before
+    /// anything is declared.
+    fn givers(of name: String) -> Set<String> {
+        if handingFiles == none {
+            handingFiles = syntaxTrees.filter { !$0.header.handsOn.isEmpty }
+        }
+
+        var found = Set<String>()
+        var pending: String[>..] = handingFiles!.isEmpty ? [] : [name]
+        while !pending.isEmpty {
+            let next = pending.removeLast()
+            for file in handingFiles! {
+                if file.header.handsOn.contains(next), let giver = file.moduleName, giver != name && found.insert(giver) {
+                    pending.append(giver)
+                }
+            }
+        }
+
+        return found
+    }
+
     fn addModule(_ added: ModuleSymbol) {
         moduleTable[added.name] = added
+        added.handedOnBy = givers(of: added.name)
         moduleOrder.append(added)
     }
 
@@ -436,6 +474,7 @@ public final class Compilation {
         // Signatures bind lazily, and binding one can add to the declaration
         // bag as well, so force before collecting either.
         typeBinder.forceAll()
+        typeBinder.checkGenericCalls()
         for (diagnostic, _) in declarationDiagnostics {
             all.append(diagnostic)
         }
@@ -693,6 +732,7 @@ public final class Compilation {
 
     fn resolveImports(_ unit: CompilationUnitSyntax, _ scope: FileScope, _ importer: String?) {
         let core = LibraryTiers.tierOf(importer) == .Core
+        var through: (giver: ModuleSymbol, wholly: Bool)[>..] = []
         for importing in unit.imports {
             let name = Compilation.nameOf(importing.name)
             guard let moduleSymbol = getModule(name) else {
@@ -701,6 +741,7 @@ public final class Compilation {
             }
 
             scope.importedModules.append(moduleSymbol)
+            through.append((giver: moduleSymbol, wholly: importing.items == none && importing.aliasName == none))
 
             // The standard library's tiers (lib/package.sb): a core module
             // is what a program has without the extensions, so it never
@@ -716,18 +757,19 @@ public final class Compilation {
             if let items = importing.items {
                 for item in items.items {
                     if item.nameToken.kind == SableKind.StarToken.raw {
-                        scope.imports.append(moduleSymbol)
+                        scope.bring(moduleSymbol)
+                        through[through.count - 1].wholly = true
                         continue
                     }
 
-                    let found = moduleSymbol.members(named: item.nameToken.text)
+                    let found = membersGiven(by: moduleSymbol, named: item.nameToken.text)
                     if found.isEmpty {
                         reportDeclaration(.ERR_NameNotFound, item.nameToken.span, "'\(moduleSymbol.name)' has no member named '\(item.nameToken.text)'")
                         continue
                     }
 
                     let aliasSymbol = item.aliasName?.text ?? item.nameToken.text
-                    scope.importedNames[aliasSymbol] = found[0]
+                    scope.bring(found, as: aliasSymbol)
                 }
 
                 continue
@@ -736,9 +778,90 @@ public final class Compilation {
             if let aliasSymbol = importing.aliasName {
                 scope.importAliases[aliasSymbol.text] = moduleSymbol
             } else {
-                scope.imports.append(moduleSymbol)
+                scope.bring(moduleSymbol)
             }
         }
+
+        // After all the file says itself, which comes first.
+        let own = Set(scope.importedNames.map { $0.0 })
+        var handed = Set<String>()
+        for (giver, wholly) in through {
+            handOn(giver, scope, wholly, own, &handed)
+        }
+    }
+
+    /// What a file that imports a module has from the module's 'public
+    /// import's: each as if it stood in the file itself (spec/SYNTAX.md §1),
+    /// and so the members of extensions. An import of names out of the
+    /// module, or under an alias, brings no other name into scope, and so
+    /// nor does what is handed on: not 'wholly'. 'own' are the names the file
+    /// imports itself.
+    fn handOn(_ giver: ModuleSymbol, _ scope: FileScope, _ wholly: Bool, _ own: Set<String>, _ handed: inout Set<String>) {
+        if handed.contains(giver.name) || !wholly && handed.contains("(" + giver.name) {
+            return
+        }
+
+        handed.insert(wholly ? giver.name : "(" + giver.name)
+        for file in handingFiles ?? [] {
+            guard file.moduleName == giver.name, let unit = CompilationUnitSyntax.cast(file.root) else {
+                continue
+            }
+
+            for importing in unit.imports {
+                guard importing.publicKeyword != none, let given = getModule(Compilation.nameOf(importing.name)) else {
+                    continue
+                }
+
+                let isOwn = given === scope.moduleSymbol
+                if !isOwn && !scope.importedModules.contains(where: { $0 === given }) {
+                    scope.importedModules.append(given)
+                }
+
+                var whole = wholly && importing.items == none && importing.aliasName == none
+                if wholly, let items = importing.items {
+                    for item in items.items {
+                        if item.nameToken.kind == SableKind.StarToken.raw {
+                            whole = true
+                            continue
+                        }
+
+                        let written = item.aliasName?.text ?? item.nameToken.text
+                        let found = membersGiven(by: given, named: item.nameToken.text)
+                        if !own.contains(written) && !found.isEmpty {
+                            scope.bring(found, as: written)
+                        }
+                    }
+                } else if wholly, let aliased = importing.aliasName, scope.importAliases[aliased.text] == none {
+                    scope.importAliases[aliased.text] = given
+                }
+
+                if whole && !isOwn {
+                    scope.bring(given)
+                }
+
+                handOn(given, scope, whole, own, &handed)
+            }
+        }
+    }
+
+    /// What 'import A.{ X }' finds in A: its own, and otherwise what A hands
+    /// on to one that imports the whole of it.
+    fn membersGiven(by giver: ModuleSymbol, named name: String) -> Symbol[>..] {
+        let own = giver.members(named: name)
+        if !own.isEmpty || !(handingFiles ?? []).contains(where: { $0.moduleName == giver.name }) {
+            return own
+        }
+
+        let (named, whole) = scopeGiven(by: giver).imported(name)
+        return (named.isEmpty ? whole : named).filter { $0.declaredAccessibility == .Public }
+    }
+
+    /// What a file has from a module it imports, beyond the module itself.
+    fn scopeGiven(by giver: ModuleSymbol) -> FileScope {
+        let scope = FileScope(syntaxTrees[0], giver)
+        var handed = Set<String>()
+        handOn(giver, scope, true, Set(), &handed)
+        return scope
     }
 
     fn declareMember(_ member: SyntaxNode, _ container: Symbol) {
@@ -949,7 +1072,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(modifiers, container)) {
             reportDuplicate(identifier, name, existing)
             return
         }
@@ -1235,6 +1358,10 @@ public final class Compilation {
                 continue
             }
 
+            if !Compilation.repeats(earlier, container, function.declaredAccessibility) {
+                continue
+            }
+
             let labels = TextBuilder()
             for parameter in function.parameters {
                 labels.append((parameter.label ?? parameter.name) + ":")
@@ -1253,6 +1380,12 @@ public final class Compilation {
             )
             if let related = earlier.declaredHere("declared first here") {
                 diagnostic.related.append(related)
+            }
+
+            if let file = tree, let written = Compilation.programsOwn(earlier, file) {
+                let library = CoreLibrary.moduleOf(file) ?? CoreLibrary.moduleName
+                reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(function.name)(\(labels.build()))' is already declared by '\(library)', whose type this extends, with the same parameters"), written.tree)
+                return
             }
 
             reportDeclaration(diagnostic, tree)
@@ -1279,7 +1412,7 @@ public final class Compilation {
         }
 
         if !ext.declaringSyntax.isEmpty {
-            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none {
+            if let syntax = ExtensionDeclarationSyntax.cast(ext.declaringSyntax[0]), syntax.whereClause != none || ext.saysArguments {
                 return true
             }
         }
@@ -1384,12 +1517,7 @@ public final class Compilation {
         var parameters: ParameterSymbol[>..] = []
         var i = 0
         for syntax in declaration.parameters.parameters {
-            let parameter = ParameterSymbol(syntax.identifier.text, syntax.label?.text, function, syntax.node, i)
-            parameter.hasDefaultValue = syntax.defaultValue != none
-            parameter.isVariadic = syntax.ellipsisToken != none
-            parameter.modifier = Compilation.modifierOf(syntax)
-            parameter.typeResolver = [unowned self] { self.typeBinder.parameterType(self.typeBinder.bindType(syntax.type, function, scope), parameter, syntax.type.node.span) }
-            parameters.append(parameter)
+            parameters.append(declareParameter(syntax, function, i, scope))
             i += 1
         }
 
@@ -1412,28 +1540,21 @@ public final class Compilation {
         return function
     }
 
-    fn declareParameter(_ syntax: ParameterSyntax, _ container: Symbol, _ ordinal: Int) -> ParameterSymbol {
+    /// A parameter of a function, a method, an initialiser or a subscript,
+    /// and of a local function, whose file is given: its body is bound with
+    /// no file being declared.
+    fn declareParameter(_ syntax: ParameterSyntax, _ container: Symbol, _ ordinal: Int, _ scope: FileScope? = none) -> ParameterSymbol {
         let parameter = ParameterSymbol(syntax.identifier.text, syntax.label?.text, container, syntax.node, ordinal)
         parameter.hasDefaultValue = syntax.defaultValue != none
         parameter.isVariadic = syntax.ellipsisToken != none
         parameter.modifier = Compilation.modifierOf(syntax)
 
         // Its attributes and its type's.
-        var names: String[>..] = []
-        for attribute in syntax.attributes {
-            names.append(attribute.name.node.text.trimmed())
-        }
-
-        if let attributed = AttributedTypeSyntax.cast(syntax.type.node) {
-            for attribute in attributed.attributes {
-                names.append(attribute.name.node.text.trimmed())
-            }
-        }
-
+        let names = Compilation.parameterAttributes(syntax).map({ Compilation.attributeName($0) })
         parameter.isEscaping = names.contains("escaping")
         parameter.isSendable = names.contains("Sendable")
         parameter.isAutoclosure = names.contains("autoclosure")
-        typeBinder.bindParameterType(parameter, syntax)
+        typeBinder.bindParameterType(parameter, syntax, scope ?? currentScope)
         return parameter
     }
 
@@ -1476,7 +1597,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name), !Compilation.isPropertyDefault(declaration, container, existing) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)), !Compilation.isPropertyDefault(declaration, container, existing) {
             reportDuplicate(binding.identifier, name, existing)
             return
         }
@@ -1487,6 +1608,7 @@ public final class Compilation {
         let field = FieldSymbol(name, container, declaration.node, Compilation.accessibilityOf(modifiers, container), isVar)
         field.isStatic = Symbol.hasModifier(modifiers, .StaticKeyword)
         field.isOverride = Symbol.hasModifier(modifiers, .OverrideKeyword)
+        field.isOpen = Symbol.hasModifier(modifiers, .OpenKeyword)
         field.isFinal = Symbol.hasModifier(modifiers, .FinalKeyword)
         field.isImmortal = field.isStatic && isLet && Compilation.attributesOf(declaration.node).contains(where: { Compilation.attributeName($0) == "immortal" })
         field.setterAccessibility = Compilation.setterAccessibilityOf(modifiers)
@@ -1942,7 +2064,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -1956,13 +2078,25 @@ public final class Compilation {
         Compilation.addTo(container, field)
     }
 
+    var targetTypes: TargetTypes {
+        get {
+            if let known = targetTypesKnown {
+                return known
+            }
+
+            let found = TargetTypes(self)
+            targetTypesKnown = found
+            return found
+        }
+    }
+
     fn declareAlias(_ declaration: AliasDeclarationSyntax, _ container: Symbol) {
         let name = declaration.identifier.text
         if name.isEmpty {
             return
         }
 
-        if let existing = Compilation.findExisting(container, name) {
+        if let existing = Compilation.findExisting(container, name, Compilation.accessibilityOf(declaration.modifiers, container)) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -1984,7 +2118,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(unionType, name) {
+        if let existing = Compilation.findExisting(unionType, name, .Public) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -2023,7 +2157,7 @@ public final class Compilation {
             return
         }
 
-        if let existing = Compilation.findExisting(enumType, name) {
+        if let existing = Compilation.findExisting(enumType, name, .Public) {
             reportDuplicate(declaration.identifier, name, existing)
             return
         }
@@ -2121,6 +2255,10 @@ public final class Compilation {
 
         function.builtin = builtinFamilyChecked(declaration.attributes, builtinOf(declaration.node), container)
 
+        if let list = declaration.typeParameters {
+            function.typeParameters = Compilation.typeParametersOf(list, function)
+        }
+
         var parameters: ParameterSymbol[>..] = []
         var i = 0
         for parameter in declaration.parameters.parameters {
@@ -2129,6 +2267,10 @@ public final class Compilation {
         }
 
         function.parameters = parameters
+        if declaration.typeParameters != none || declaration.whereClause != none {
+            genericOperators.insert(name)
+            typeBinder.bindOperatorConstraints(function, declaration)
+        }
 
         // A protocol's 'operator + (lhs: Self, rhs: Self) -> Self' is a
         // requirement, which a conformer has to meet, as a method's is. A
@@ -2149,7 +2291,7 @@ public final class Compilation {
 
         let scope = currentScope
         let returnType = declaration.returnClause.type
-        function.returnTypeResolver = [unowned self] { self.typeBinder.bindType(returnType, function, scope) }
+        function.returnTypeResolver = [unowned self] { self.typeBinder.bindValueType(returnType, function, scope) }
 
         recordDeclaration(declaration.node, function)
         Compilation.addTo(container, function)
@@ -2171,7 +2313,7 @@ public final class Compilation {
         function.parameters = parameters
         let scope = currentScope
         let returnType = declaration.returnClause.type
-        function.returnTypeResolver = [unowned self] { self.typeBinder.bindType(returnType, function, scope) }
+        function.returnTypeResolver = [unowned self] { self.typeBinder.bindValueType(returnType, function, scope) }
 
         if let list = declaration.accessors {
             for accessor in list.accessors {
@@ -2235,7 +2377,7 @@ public final class Compilation {
         }
 
         if let fallback = declaration.defaultType {
-            parameter.defaultTypeResolver = [unowned self] { self.typeBinder.bindType(fallback, proto, scope) }
+            parameter.defaultTypeResolver = [unowned self] { self.typeBinder.bindValueType(fallback, proto, scope) }
         }
 
         typeBinder.defer(about: parameter, {
@@ -2282,20 +2424,22 @@ public final class Compilation {
                 continue
             }
 
-            // Parameters after the keyword are for an array, which has no
-            // name to write them after.
-            if let typeParameters = declaration.typeParameters {
+            // Parameters after the keyword are for an array or an optional,
+            // which has no name to write them after.
+            let wrapped = wrappedByExtended(declaration)
+            if wrapped == none, let typeParameters = declaration.typeParameters {
                 let bare = unparenthesised(declaration.type)
                 if SimpleNameTypeSyntax.cast(bare.node) != none || QualifiedNameSyntax.cast(bare.node) != none {
                     reportDeclaration(
                         .ERR_MalformedArrayExtension,
                         typeParameters.node.span,
-                        "parameters after 'extension' are an array extension's; a named type's are written after its name: 'extension \(writtenName(bare))\(typeParameters.node.text.trimmed())'"
+                        "parameters after 'extension' are an array's or an optional's extension's; a named type's are written after its name: 'extension \(writtenName(bare))\(typeParameters.node.text.trimmed())'"
                     )
                 }
             }
 
-            guard let extended = resolveExtendedType(declaration, pending.container, scope) else {
+            let resolved = wrapped != none ? (type: core.optional, name: none as AliasSymbol?) : resolveExtendedType(declaration, pending.container, scope)
+            guard let (extended, named) = resolved else {
                 continue
             }
 
@@ -2304,7 +2448,12 @@ public final class Compilation {
             }
 
             let ext = ExtensionSymbol(extended, declaration.node, declaringModule: scope?.moduleSymbol, file: scope?.tree)
-            ext.typeParameterAliases = Compilation.aliasTypeParameters(declaration, ext, extended)
+            if let element = wrapped {
+                attachOptionalExtension(ext, declaration, element, scope)
+            } else {
+                bindExtendedArguments(ext, declaration, named, pending.container, scope)
+            }
+
             recordDeclaration(declaration.node, ext)
             typeBinder.bindExtensionWhereClause(ext, declaration, scope)
 
@@ -2329,6 +2478,10 @@ public final class Compilation {
                         ext.conformances.append(bound)
                         if extended.extendedOptional != none {
                             Compilation.registerOptionalConformance(ext, bound)
+                        }
+
+                        if extended.typeKind == .Protocol {
+                            Compilation.passOnConformers(of: extended, to: bound)
                         }
                     }
                 })
@@ -2359,6 +2512,10 @@ public final class Compilation {
                     continue
                 }
 
+                if kind == .Class {
+                    checkDispatched(member, ext, isConstrained: Compilation.isConstrained(ext))
+                }
+
                 declareMember(member, ext)
             }
         }
@@ -2369,30 +2526,9 @@ public final class Compilation {
     /// Gives a protocol, and those it refines, an extension of Optional that
     /// conforms optionals to it, so that 'T?' is found to conform.
     static fn registerOptionalConformance(_ ext: ExtensionSymbol, _ conformance: TypeSymbol) {
-        var registered = Set<NamedTypeSymbol>()
-        var pending: NamedTypeSymbol[>..] = []
-        for part in CompositionTypeSymbol.partsOf(conformance) {
-            if let named = part as? NamedTypeSymbol {
-                pending.append(named)
-            }
-        }
-
-        while !pending.isEmpty {
-            let next = pending.removeLast()
-            let proto = next.originalDefinition
-            if proto.typeKind != .Protocol || registered.contains(proto) {
-                continue
-            }
-
-            registered.insert(proto)
+        for proto in Compilation.leadsTo([conformance]) {
             if !proto.optionalConformances.contains(where: { $0 === ext }) {
                 proto.optionalConformances.append(ext)
-            }
-
-            for refined in proto.baseTypes {
-                if let named = refined as? NamedTypeSymbol {
-                    pending.append(named)
-                }
             }
         }
     }
@@ -2420,77 +2556,98 @@ public final class Compilation {
             return
         }
 
+        // Both may be of one module.
+        var homes: String[>..] = [extended.containingModule?.name ?? ""]
+        if let other = proto.containingModule?.name, other != homes[0] {
+            homes.append(other)
+        }
+
         reportDeclaration(
             .ERR_IncoherentConformance,
             span,
             "'\(extended.name): \(proto.name)' may only be declared in "
-            + "'\(extended.containingModule?.name ?? "")' or '\(proto.containingModule?.name ?? "")', "
+            + "\(homes.map({ "'\($0)'" }).joined(separator: " or ")), "
             + "not here; wrap the type in a struct of your own instead"
         )
     }
 
-    /// Resolves the name an extension extends, without its arguments.
-    fn resolveExtendedType(_ declaration: ExtensionDeclarationSyntax, _ container: Symbol, _ scope: FileScope?) -> NamedTypeSymbol? {
+    /// Resolves the name an extension extends, without its arguments: the
+    /// type, and what the name is, where it is an alias.
+    fn resolveExtendedType(_ declaration: ExtensionDeclarationSyntax, _ container: Symbol, _ scope: FileScope?) -> (type: NamedTypeSymbol, name: AliasSymbol?)? {
         let syntax = unparenthesised(declaration.type)
         var found: Symbol? = none
         if let simple = SimpleNameTypeSyntax.cast(syntax.node) {
             found = typeBinder.lookup(simple.identifier.text, container, scope, simple.node.span)
         } else if let qualified = QualifiedNameSyntax.cast(syntax.node) {
-            found = typeBinder.bindDefinition(qualified, container, scope)
+            if Compilation.writesArguments(qualified.left) {
+                reportDeclaration(
+                    .ERR_CannotExtend,
+                    qualified.left.node.span,
+                    "a type declared in a generic one is extended for every one of those: write '\(Compilation.nameOf(qualified.left)).\(qualified.right.identifier.text)'"
+                )
+                return none
+            }
+
+            found = typeBinder.bindExtended(qualified, container, scope)
         }
 
-        if let aliasSymbol = found as? AliasSymbol {
-            found = aliasSymbol.aliasedType
+        let name = found as? AliasSymbol
+        if let aliased = name?.aliasedType ?? (found as? TypeSymbol), let named = aliased as? NamedTypeSymbol {
+            return (type: named.originalDefinition, name: name)
         }
 
-        if let named = found as? NamedTypeSymbol {
-            return named.originalDefinition
+        // A name that is no type's is what it is anywhere else; a qualified
+        // one has been reported.
+        if found is ErrorTypeSymbol {
+            return none
         }
 
-        reportDeclaration(.ERR_CannotExtend, declaration.type.node.span, "only a named type or an array type can be extended")
+        if found == none, let simple = SimpleNameTypeSyntax.cast(syntax.node) {
+            reportDeclaration(.ERR_TypeNotFound, simple.identifier.span, "no type named '\(simple.identifier.text)' is in scope")
+            return none
+        }
+
+        reportDeclaration(.ERR_CannotExtend, declaration.type.node.span, "only a named type, an array type or an optional can be extended")
         return none
     }
 
-    /// Binds the names an extension writes for the type's parameters.
-    ///
-    /// 'extension Array<T>' on 'struct Array<Element>' means T is Element
-    /// under another name, for the length of the extension.
-    static fn aliasTypeParameters(_ declaration: ExtensionDeclarationSyntax, _ ext: ExtensionSymbol, _ extended: NamedTypeSymbol) -> AliasSymbol[>..] {
-        var syntax = declaration.type.node
-        while let parenthesized = ParenthesizedTypeSyntax.cast(syntax) {
-            syntax = parenthesized.type.node
+    /// Reports a member that says it is found through the class's vtable
+    /// where the extension has no part in it (ExtensionSymbol.takesSlots):
+    /// said here, as the class itself may be a library's, checked already.
+    fn checkDispatched(_ member: SyntaxNode, _ ext: ExtensionSymbol, isConstrained: Bool) {
+        if ext.isAtHome && !isConstrained {
+            return
         }
 
-        var arguments: TypeArgumentListSyntax? = none
-        if let simple = SimpleNameTypeSyntax.cast(syntax) {
-            arguments = simple.typeArgumentList
-        } else if let qualified = QualifiedNameSyntax.cast(syntax) {
-            arguments = qualified.right.typeArgumentList
+        var modifiers: SyntaxTokenList? = none
+        if let function = FunctionDeclarationSyntax.cast(member) {
+            modifiers = function.modifiers
+        } else if let field = FieldDeclarationSyntax.cast(member) {
+            modifiers = field.modifiers
+        } else if let indexer = SubscriptDeclarationSyntax.cast(member) {
+            modifiers = indexer.modifiers
         }
 
-        guard let list = arguments else {
-            return []
+        // A static member is called directly wherever it is written.
+        guard let written = modifiers, !Symbol.hasModifier(written, .StaticKeyword) else {
+            return
         }
 
-        var aliases: AliasSymbol[>..] = []
-        var i = 0
-        for argument in list.arguments {
-            if i >= extended.typeParameters.count {
-                break
+        for modifier in written {
+            if modifier.kind != SableKind.OverrideKeyword.raw && modifier.kind != SableKind.OpenKeyword.raw && modifier.kind != SableKind.AbstractKeyword.raw {
+                continue
             }
 
-            // Only a bare name introduces one; 'Array<Int>' extends nothing new.
-            if let name = SimpleNameTypeSyntax.cast(argument.node), name.typeArgumentList == none {
-                let target = extended.typeParameters[i]
-                let aliasSymbol = AliasSymbol(name.identifier.text, ext, name.node, .Private)
-                aliasSymbol.typeResolver = { target }
-                aliases.append(aliasSymbol)
-            }
-
-            i += 1
+            let why = ext.isAtHome
+                ? "an extension with \(ext.saysArguments ? "type arguments" : "a 'where' clause"), which not every '\(ext.name)' has"
+                : "an extension in another module than '\(ext.name)', whose vtable is made in '\(ext.extendedType.containingModule?.name ?? "")'"
+            reportDeclaration(
+                .ERR_NotDispatched,
+                modifier.span,
+                "'\(modifier.text)' does nothing in \(why): a call through a base class would never reach the member"
+            )
+            return
         }
-
-        return aliases
     }
 
     /// Reports the members an extension may not add, per SYNTAX.md §11.
@@ -2526,7 +2683,10 @@ public final class Compilation {
         }
     }
 
-    static fn findExisting(_ container: Symbol, _ name: String) -> Symbol? {
+    /// The declaration of a name that another in 'container', seen at
+    /// 'accessibility', would repeat. Functions may be overloaded, so they
+    /// are not looked at here (checkRedeclaration).
+    static fn findExisting(_ container: Symbol, _ name: String, _ accessibility: Accessibility) -> Symbol? {
         var members: Symbol[>..] = []
         if let moduleSymbol = container as? ModuleSymbol {
             members = moduleSymbol.members(named: name)
@@ -2542,14 +2702,33 @@ public final class Compilation {
             }
         }
 
-        // Functions may be overloaded, so only non-function clashes count.
         for member in members {
-            if !(member is FunctionSymbol) {
+            if !(member is FunctionSymbol) && Compilation.repeats(member, container, accessibility) {
                 return member
             }
         }
 
         return none
+    }
+
+    /// Whether a member that 'container' is to have, seen at 'accessibility',
+    /// repeats an earlier one of its name. Two modules may each give a type
+    /// one, so long as neither's file sees the other's: each is then as good
+    /// as not declared to the other (spec/SYNTAX.md §11, #1018).
+    static fn repeats(_ earlier: Symbol, _ container: Symbol, _ accessibility: Accessibility) -> Bool {
+        guard let ext = container as? ExtensionSymbol, let home = ext.declaringModule, let other = Visibility.moduleOf(earlier), other !== home else {
+            return true
+        }
+
+        if Visibility.sees(ext.file, earlier, earlier.declaredAccessibility, of: other) {
+            return true
+        }
+
+        guard let before = earlier.containingSymbol as? ExtensionSymbol, accessibility == .Public || accessibility == .Package && Visibility.sharesPackage(ext.file, before.file!) else {
+            return false
+        }
+
+        return ext.isAtHome || home.isImported(by: before.file!)
     }
 
     /// A property of a protocol's extension with the name of one of the
@@ -2579,6 +2758,19 @@ public final class Compilation {
             || declaresRequirement && other.containingSymbol is ExtensionSymbol
     }
 
+    /// Where a declaration that one in the standard library's 'tree' repeats
+    /// is written, where that is in the program: the library's is never the
+    /// one too many, whichever was declared first.
+    static fn programsOwn(_ earlier: Symbol, _ tree: SourceFile) -> (span: TextSpan, tree: SourceFile)? {
+        guard CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(tree)), let file = (earlier.containingSymbol as? ExtensionSymbol)?.file, !CoreLibrary.isStandardLibrary(CoreLibrary.moduleOf(file)),
+            !earlier.declaringSyntax.isEmpty else {
+            return none
+        }
+
+        let written = earlier.declaringSyntax[0]
+        return (span: Symbol.nameTokenOf(earlier, written)?.span ?? written.span, tree: file)
+    }
+
     fn reportDuplicate(_ identifier: SyntaxToken, _ name: String, _ existing: Symbol) {
         // One a generator wrote is not the program's to change: it is the
         // program's own that is told, where it is.
@@ -2598,6 +2790,11 @@ public final class Compilation {
                 reportDeclaration(diagnostic, own)
                 return
             }
+        }
+
+        if let scope = currentScope, let written = Compilation.programsOwn(existing, scope.tree) {
+            reportDeclaration(.error(.ERR_DuplicateDeclaration, written.span, "'\(name)' is already declared by '\(scope.moduleSymbol.name)', whose type this extends"), written.tree)
+            return
         }
 
         var place = ""

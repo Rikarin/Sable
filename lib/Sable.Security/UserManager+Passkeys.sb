@@ -14,9 +14,11 @@ extension UserManager {
     ///
     /// The challenge is the manager's own: the time, a random nonce and a
     /// code of them under the manager's key, so that nothing need be kept
-    /// between the two halves of a ceremony. A challenge is good until it
-    /// expires, not once: an assertion's signature count, where the
-    /// authenticator counts, is what keeps it from being replayed.
+    /// between the two halves of a ceremony. One is good once: once a
+    /// passkey was registered or signed in by it, the options'
+    /// `singleUses` remembers it until it expires, whether or not the
+    /// authenticator counts its signatures. A ceremony that failed leaves
+    /// it good, as it was.
     ///
     /// ```sable
     /// let site = RelyingParty(id: "example.org", name: "Example")
@@ -43,13 +45,14 @@ extension UserManager {
     }
 
     /// The user with the passkey the registration makes, named so if a
-    /// name is given; a new security stamp. Throws `PasskeyRejected` for a
-    /// registration of a challenge not of `passkeyCreationOptions(for:)`
-    /// for the user, or one the relying party refuses, and
-    /// `DuplicatePasskey` for a credential registered already.
+    /// name is given; a new security stamp. Throws `ChallengeUsed` for a
+    /// registration of a challenge that made another, `PasskeyRejected`
+    /// for one of a challenge not of `passkeyCreationOptions(for:)` for the
+    /// user, or one the relying party refuses, and `DuplicatePasskey` for a
+    /// credential registered already.
     public fn addPasskey(_ user: User, _ registration: PasskeyRegistration, name: String? = none) async throws(IdentityError) -> User {
         let site = relyingPartyOrTrap()
-        guard let challenge = passkeyChallenge(registration.clientDataJson, creationPurpose(user)) else {
+        guard let challenge = try await passkeyChallenge(registration.clientDataJson, creationPurpose(user)) else {
             throw rejected("the registration is not of a challenge made for the user, or that is still good")
         }
 
@@ -59,6 +62,7 @@ extension UserManager {
             throw .DuplicatePasskey
         }
 
+        try await takeChallenge(challenge, of: user, lifetime: site.timeout)
         var changed = user
         changed.passkeys.append(passkey)
         changed.securityStamp = newStamp()
@@ -109,11 +113,13 @@ extension UserManager {
     /// asked for, a passkey being two; `LockedOut` and `NotAllowed` as for
     /// a password; `Failed` for an assertion of a challenge not of
     /// `passkeyRequestOptions`, of a credential no user has, of another
-    /// user's handle, or one the relying party refuses. A failure does not
-    /// count to a lockout: anyone can send one of a credential's id.
+    /// user's handle, or one the relying party refuses. Throws
+    /// `ChallengeUsed` for an assertion of a challenge someone signed in
+    /// by: one replayed, say. A failure does not count to a lockout: anyone
+    /// can send one of a credential's id.
     public fn signIn(passkey assertion: PasskeyAssertion) async throws(IdentityError) -> SignInResult {
         let site = relyingPartyOrTrap()
-        guard let challenge = passkeyChallenge(assertion.clientDataJson, "PasskeyAssertion") else {
+        guard let challenge = try await passkeyChallenge(assertion.clientDataJson, "PasskeyAssertion") else {
             return .Failed
         }
 
@@ -138,6 +144,7 @@ extension UserManager {
             return .Failed
         }
 
+        try await takeChallenge(challenge, of: user, lifetime: site.timeout)
         var changed = user
         for i in 0..<changed.passkeys.count {
             if changed.passkeys[i].credentialId == assertion.credentialId {
@@ -172,8 +179,10 @@ extension UserManager {
     }
 
     // The challenge of the client's data, if it is one of the manager's of
-    // the purpose, not expired.
-    fn passkeyChallenge(_ clientDataJson: U8[:], _ purpose: String) -> U8[>..]? {
+    // the purpose, not expired. Throws for one used, whatever its purpose:
+    // a user's stamp, and so the purpose of their registrations, is another
+    // after one.
+    fn passkeyChallenge(_ clientDataJson: U8[:], _ purpose: String) async throws(IdentityError) -> U8[>..]? {
         var challenge: U8[>..] = []
         do {
             let value = try parse(bytes: clientDataJson)
@@ -190,6 +199,7 @@ extension UserManager {
             return none
         }
 
+        try await refuseUsed(challenge)
         let issued = Int(challenge.readU64(at: 0, endian: .Big) & 0x7FFF_FFFF_FFFF_FFFF)
         let age = now.secondsSinceEpoch - issued
         if age < 0 || age > options.relyingParty!.timeout.totalSeconds {

@@ -397,7 +397,7 @@ public final class SilInterpreter {
 
         if let counted = value as? Counted {
             if !(try SilInterpreter.alive(counted)).immortal {
-                counted.immortal = true
+                counted.makeImmortal()
                 state.live.remove(counted)
                 state.immortal.append((type: type, object: counted))
             }
@@ -689,7 +689,7 @@ abstract class Counted: Hashable {
 
     let serial: Int
     var strong: Int = 1
-    var immortal: Bool = false
+    private(set) var immortal: Bool = false
 
     /// Made in a frame (docs/04 §3.7), as native code would.
     var onStack: Bool = false
@@ -705,6 +705,13 @@ abstract class Counted: Hashable {
 
     init() {
         serial = Counted.made.add(1, ordering: .Relaxed) + 1
+    }
+
+    /// Never counted again, and its count never one: every check of
+    /// uniqueness finds it shared, as natively.
+    fn makeImmortal() {
+        immortal = true
+        strong = 1 << 30
     }
 
     operator == (lhs: Counted, rhs: Counted) -> Bool {
@@ -969,7 +976,9 @@ extension SilInterpreter {
     }
 
     fn allocate<T: Counted>(_ value: T, onStack: Bool = false) -> T {
-        let counted = value as! Counted
+        // 'let counted: Counted = value' once the bootstrap pin has #1015.
+        let object: AnyObject = value
+        let counted = object as! Counted
         state.live.insert(counted)
         born(counted)
         counted.onStack = onStack
@@ -1890,7 +1899,7 @@ extension SilInterpreter {
         for argument in arguments {
             if let given = argument as? String {
                 let made = HeapString(given)
-                made.immortal = true
+                made.makeImmortal()
                 passed.append(made)
             } else {
                 passed.append(argument)
@@ -2194,7 +2203,7 @@ extension SilInterpreter {
                 immortal = made
             } else {
                 immortal = HeapString(literal.value)
-                immortal.immortal = true
+                immortal.makeImmortal()
                 literals[literal] = immortal
             }
 
@@ -2697,7 +2706,7 @@ extension SilInterpreter {
                         return true
                     }
 
-                    return soleBuffer.strong == 1 && !soleBuffer.immortal
+                    return soleBuffer.strong == 1
                 }
 
                 // An empty array holds no buffer, and is as unique as one can be.
@@ -2707,7 +2716,7 @@ extension SilInterpreter {
                 }
 
                 if let counted = held as? Counted {
-                    return counted.strong == 1 && !counted.immortal
+                    return counted.strong == 1
                 }
 
                 if held == none {
@@ -2869,7 +2878,7 @@ extension SilInterpreter {
 
                 let buffer = HeapArray(ArrayType(.u8), elements)
                 if name == "string_utf8_lend" {
-                    buffer.immortal = true
+                    buffer.makeImmortal()
                     buffer.onStack = true
                     return SliceValue(buffer, 0, bytes.count)
                 }
@@ -3030,9 +3039,9 @@ extension SilInterpreter {
                 var taken = trapHook
                 trapHook = none
                 if taken == none {
-                    let given = operands[0]! as! ClosureValue
-                    try retain(builtin.operands[0].type, given)
-                    taken = given
+                    let usual = operands[0]! as! ClosureValue
+                    try retain(builtin.operands[0].type, usual)
+                    taken = usual
                 }
 
                 return SilInterpreter.boxed(taken)
@@ -3523,6 +3532,17 @@ extension SilInterpreter {
                 return ArrayElement(array, at)
             }
 
+            // Only read: the buffer is not made the only reference's.
+            case "array_element_ref" => {
+                let run = try SilInterpreter.elementsOf(try SilInterpreter.reference(operands[0]).peek())
+                let at = SilInterpreter.integer(operands[1])
+                guard let buffer = run.buffer, at >= 0 && at < run.count else {
+                    throw SilTrap("array index out of range")
+                }
+
+                return ArrayElement(buffer, run.start + at)
+            }
+
             case "array_remove_last" => {
                 let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
                 if array.elements.isEmpty {
@@ -3794,6 +3814,49 @@ extension SilInterpreter {
                 return taken
             }
 
+            case "array_take_or_copy" => {
+                let buffer = try SilInterpreter.alive(try SilInterpreter.reference(operands[0]).peek() as! HeapArray)
+                let at = try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), buffer.elements.count)
+                let taken = buffer.elements[at]
+                if operands[2] as! Bool {
+                    buffer.elements[at] = none
+                } else {
+                    try retain(buffer.type.element, taken)
+                }
+
+                return taken
+            }
+
+            // Moved: the buffer is left with none, and then let go of.
+            case "array_append_taken" => {
+                let view = operands[1]! as! SliceValue
+                if let buffer = view.buffer {
+                    let source = try SilInterpreter.alive(buffer)
+                    let element = source.type.element
+                    let moved = source.strong == 1 && !source.immortal && view.count == source.elements.count
+                    if view.count > 0 {
+                        let added = SilInterpreter.range(source.elements, view.start, view.count)
+                        let array = try unique(builtin.operands[0], SilInterpreter.reference(operands[0]))
+                        array.ensureCapacity(array.elements.count + view.count)
+                        for value in added {
+                            if !moved {
+                                try retain(element, value)
+                            }
+
+                            array.add(value)
+                        }
+
+                        if moved {
+                            source.elements = []
+                        }
+                    }
+
+                    try release(builtin.operands[1].type, view, depth)
+                }
+
+                return none
+            }
+
             case "array_append_utf8" => {
                 let all = (try text(operands[1])).value.utf8Bytes()
                 let from = SilInterpreter.integer(operands[2])
@@ -3831,10 +3894,9 @@ extension SilInterpreter {
                     throw SilTrap("array index out of range")
                 }
 
-                var i = array.elements.count - 1
-                while i >= count {
+                // The first of them first, as the runtime ends them.
+                for i in count..<array.elements.count {
                     try release(array.type.element, array.elements[i], depth)
-                    i -= 1
                 }
 
                 array.removeRange(count, array.elements.count - count)
@@ -3865,7 +3927,7 @@ extension SilInterpreter {
         // the interpreter computes each of the instructions itself
         // (SilInterpreterInstructions.sb).
         if name == "sable_processor_has" {
-            let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3]
+            let families: ProcessorInstructions[>..] = [.CarrylessMultiply, .Aes, .Sha1, .Sha256, .Sha512, .Crc32, .Crc32c, .Aes256, .Aes512, .Sha3, .MultiplyAdd52]
             let which = SilInterpreter.integer(operands[0])
             return which >= 0 && which < families.count && Platform.processorHas(families[which])
         }
@@ -3950,6 +4012,11 @@ extension SilInterpreter {
         if name == SilBuiltins.globalAtExit {
             globalsAtExit.append(operands[0]! as! String)
             return none
+        }
+
+        if let field = SilBuiltins.keptField(name) {
+            let object = try SilInterpreter.reference(operands[0]).peek()
+            return Field(try SilInterpreter.alive(object! as! HeapObject), field)
         }
 
         if name.hasPrefix("class_is:") {
@@ -4896,6 +4963,25 @@ extension SilInterpreter {
         }
     }
 
+    /// A shared buffer a copy has taken the place of: one reference fewer,
+    /// unless it is immortal, which nothing counts.
+    fn letGo(_ buffer: HeapArray) {
+        if !buffer.immortal {
+            buffer.strong -= 1
+            releases += 1
+        }
+    }
+
+    /// What a write to a shared buffer of @noncopy values traps with, here
+    /// and in what is compiled ('sable_array_refuse_copy').
+    static var sharedMoveOnly: String => "an array of @noncopy values changed while a slice of it is kept"
+
+    fn refuseMoveOnly(_ count: Int, _ type: SilType) throws(SilTrap) {
+        if count > 0 && SilGen.isMoveOnly(type) {
+            throw SilTrap(SilInterpreter.sharedMoveOnly)
+        }
+    }
+
     /// The array at an address, made unique — copied if it is shared — so
     /// that it can be changed.
     fn unique(_ addressValue: SilValue, _ address: StorageReference) throws(SilTrap) -> HeapArray {
@@ -4911,12 +4997,12 @@ extension SilInterpreter {
         }
 
         let copy = allocate(HeapArray(type, array.elements))
+        try refuseMoveOnly(copy.elements.count, type.element)
         for element in copy.elements {
             try retain(type.element, element)
         }
 
-        array.strong -= 1
-        releases += 1
+        letGo(array)
         try address.set(copy)
         return copy
     }
@@ -4958,12 +5044,12 @@ extension SilInterpreter {
         // The buffer's own type: an opaque element's is the type it is (#297).
         let type = buffer.type
         let copy = allocate(HeapArray(type, SilInterpreter.range(buffer.elements, view.start, view.count)))
+        try refuseMoveOnly(copy.elements.count, type.element)
         for element in copy.elements {
             try retain(type.element, element)
         }
 
-        buffer.strong -= 1
-        releases += 1
+        letGo(buffer)
         let unique = SliceValue(copy, 0, view.count)
         try address.set(unique)
         return unique

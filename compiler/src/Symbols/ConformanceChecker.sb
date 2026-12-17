@@ -41,6 +41,26 @@ struct ConformanceSite {
 
     /// What its requirements are read in: the extension, or the type.
     let within: Symbol
+
+    /// The program, which says what modules import.
+    let program: Compilation
+
+    /// The site of what one of a protocol's base types asks: where an
+    /// extension gives it ('extension P: Mine'), and the conformance to P is
+    /// of a module that does not import the extension's, the extension is
+    /// at fault, not a type that never heard of it (#1049).
+    fn through(_ proto: NamedTypeSymbol, _ base: TypeSymbol) -> ConformanceSite {
+        guard let ext = proto.extensionGiving(base), let home = ext.declaringModule else {
+            return self
+        }
+
+        let written = (at as? ExtensionSymbol)?.declaringModule ?? at.containingModule
+        if let here = written, here === home || program.imports(here.name, home.name) {
+            return self
+        }
+
+        return ConformanceSite(pinned: pinned, at: ext, name: name, within: within, program: program)
+    }
 }
 
 /// Checks that a type does what its base list says it does.
@@ -56,7 +76,8 @@ public struct ConformanceChecker {
     /// What inference is asking now (the C#'s s_inferring).
     static let inferring: ThreadLocal<Inferring[>..]> = ThreadLocal { [] }
 
-    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ core: CoreTypes) {
+    public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ program: Compilation) {
+        let core = program.core
         let inheritsItself = ConformanceChecker.checkInheritsItself(type, diagnostics)
         if type.typeKind == .Protocol {
             return
@@ -77,7 +98,7 @@ public struct ConformanceChecker {
                 if conformances.contains(where: { $0.equals(baseType) }) {
                     // A non-generic protocol is one symbol in every list
                     // that names it: which of them this is says where.
-                    let site = ConformanceChecker.siteOf(type, baseType, conformances.count(where: { $0 === baseType }), duplicate: true)
+                    let site = ConformanceChecker.siteOf(type, baseType, program, conformances.count(where: { $0 === baseType }), duplicate: true)
                     ConformanceChecker.report(
                         diagnostics,
                         .ERR_DuplicateConformance,
@@ -98,7 +119,7 @@ public struct ConformanceChecker {
                         diagnostics,
                         .ERR_DuplicateConformance,
                         type,
-                        "'\(ConformanceChecker.siteOf(type, baseType).name)' already conforms to '\(baseType.toDisplayString())'"
+                        "'\(ConformanceChecker.siteOf(type, baseType, program).name)' already conforms to '\(baseType.toDisplayString())'"
                     )
                     continue
                 }
@@ -138,7 +159,7 @@ public struct ConformanceChecker {
                 )
             } else if named.typeKind == .Protocol {
                 var seen: NamedTypeSymbol[>..] = []
-                let site = ConformanceChecker.siteOf(type, baseType)
+                let site = ConformanceChecker.siteOf(type, baseType, program)
                 ConformanceChecker.checkProtocol(type, named, site, diagnostics, ConformanceChecker.hasBuiltins(type, core), &seen)
             } else if named.typeKind == .Class && (type.typeKind == .Class || type.typeKind == .Actor) {
                 classBases += 1
@@ -184,7 +205,7 @@ public struct ConformanceChecker {
             return
         }
 
-        ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core))
+        ConformanceChecker.checkInheritedConditions(type, diagnostics, ConformanceChecker.hasBuiltins(type, core), program)
         ConformanceChecker.checkInheritance(type, diagnostics)
         ConformanceChecker.checkOverrides(type, diagnostics)
         ConformanceChecker.checkExplicitImplementations(type, diagnostics)
@@ -201,7 +222,7 @@ public struct ConformanceChecker {
     /// finds: it counts the entries of the type's base list that are this
     /// conformance before the one asked about, the type's own declaration's
     /// first, then each extension's.
-    static fn siteOf(_ type: NamedTypeSymbol, _ conformance: TypeSymbol, _ occurrence: Int = 0, duplicate: Bool = false) -> ConformanceSite {
+    static fn siteOf(_ type: NamedTypeSymbol, _ conformance: TypeSymbol, _ program: Compilation, _ occurrence: Int = 0, duplicate: Bool = false) -> ConformanceSite {
         var requirements: SameTypeRequirement[>..] = []
         var at: Symbol = type
         var within: Symbol = type
@@ -227,7 +248,7 @@ public struct ConformanceChecker {
         }
 
         if requirements.isEmpty {
-            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type), within: within)
+            return ConformanceSite(pinned: .empty, at: at, name: ConformanceChecker.written(type), within: within, program: program)
         }
 
         let own = { (candidate: TypeSymbol) -> TypeParameterSymbol? in
@@ -248,7 +269,7 @@ public struct ConformanceChecker {
         }
 
         let pinned = map.isEmpty ? .empty : TypeSubstitution(map)
-        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned), within: within)
+        return ConformanceSite(pinned: pinned, at: at, name: ConformanceChecker.written(type, pinned), within: within, program: program)
     }
 
     /// A conformer as its diagnostics name it: an array extension's the
@@ -455,8 +476,20 @@ public struct ConformanceChecker {
     /// reaches the override, and reads what it returns as the base's type.
     static fn checkOverrides(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         for member in type.members {
-            if let property = member as? FieldSymbol, property.isOverride {
-                ConformanceChecker.checkPropertyOverride(type, property, diagnostics)
+            // One that takes no slot replaces nothing: marked 'override', it
+            // is refused where it is written (Compilation.checkDispatched).
+            let takesSlot = ConformanceChecker.mayTakeSlot(member)
+            if !takesSlot && ((member as? FunctionSymbol)?.isOverride ?? (member as? FieldSymbol)?.isOverride ?? false) {
+                continue
+            }
+
+            if let property = member as? FieldSymbol {
+                if property.isOverride {
+                    ConformanceChecker.checkPropertyOverride(type, property, diagnostics)
+                } else {
+                    ConformanceChecker.checkPropertyReplaces(type, property, takesSlot, diagnostics)
+                }
+
                 continue
             }
 
@@ -468,7 +501,18 @@ public struct ConformanceChecker {
             // have several, each overriding its own (#818).
             let name = ConformanceChecker.memberName(function)
 
-            guard let found = ConformanceChecker.findOverridden(type, function) else {
+            let overriding = ConformanceChecker.findOverridden(type, function)
+            let hidden = function.isStatic || takesSlot && overriding != none ? none : (overriding ?? ConformanceChecker.findOverridden(type, function, dispatched: false))?.method
+            if let given = hidden, function.isOverride || ConformanceChecker.sees(type, function, given) {
+                ConformanceChecker.reportUndispatched(type, function, given, diagnostics)
+                continue
+            }
+
+            if !takesSlot {
+                continue
+            }
+
+            guard let found = overriding else {
                 if !function.isOverride {
                     continue
                 }
@@ -553,6 +597,50 @@ public struct ConformanceChecker {
                 diagnostics
             )
         }
+    }
+
+    /// Whether a member of a class may take a slot in its vtable for where
+    /// it is written: in the class, or in an extension that is as good as it.
+    /// A static one is never found through a vtable, so it is all the same.
+    public static fn mayTakeSlot(_ member: Symbol) -> Bool {
+        if (member as? FunctionSymbol)?.isStatic ?? (member as? FieldSymbol)?.isStatic ?? false {
+            return true
+        }
+
+        return (member.containingSymbol as? ExtensionSymbol)?.takesSlots ?? true
+    }
+
+    /// Whether a base class's member is seen where one of this class of its
+    /// name is written: one that is not takes no name there.
+    static fn sees(_ type: NamedTypeSymbol, _ member: Symbol, _ given: Symbol) -> Bool {
+        guard let home = Visibility.moduleOf(given), home !== Visibility.moduleOf(member) else {
+            return true
+        }
+
+        let file = (member.containingSymbol as? ExtensionSymbol)?.file ?? type.file
+        return Visibility.sees(file, given, given.declaredAccessibility, of: home)
+    }
+
+    /// Of two methods or properties of one signature, a class's and a base
+    /// class's, one takes no slot: a call through the base would not reach
+    /// the other.
+    static fn reportUndispatched(_ type: NamedTypeSymbol, _ member: Symbol, _ given: Symbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        let base = ConformanceChecker.ownerName(given)
+        let name = (member as? FunctionSymbol).map { ConformanceChecker.memberName($0) } ?? member.name
+        let (extended, whose) = ConformanceChecker.mayTakeSlot(member) ? (given, base) : (member, type.name)
+        var placed = "in another module than the class"
+        if let ext = extended.containingSymbol as? ExtensionSymbol, ext.isAtHome {
+            placed = ext.saysArguments ? "with type arguments" : "with a 'where' clause"
+        }
+
+        ConformanceChecker.report(
+            diagnostics,
+            .ERR_NotDispatched,
+            member,
+            "'\(type.name).\(name)' cannot replace '\(base).\(given.name)': an extension \(placed) gives '\(whose)' its own, "
+            + "so a call through '\(base)' would never reach this one; give it another name",
+            given.declaredHere("the member it would replace")
+        )
     }
 
     /// The method an override that replaces nothing would replace but that
@@ -676,10 +764,58 @@ public struct ConformanceChecker {
         }
     }
 
+    /// 'var p', not marked 'override', where a base class has a property 'p'
+    /// (#1065): it needs the mark, or, where one of the two is stored and so
+    /// takes part in no override, another name. A base's that this class does
+    /// not see takes no name here, unless both are computed, when they would
+    /// have one slot of the vtable, as two methods do.
+    static fn checkPropertyReplaces(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ takesSlot: Bool, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
+        // The storage of a property is the compiler's, named for it.
+        if property.backedProperty != none {
+            return
+        }
+
+        let seesIt = { (given: FieldSymbol) in
+            given.declaredAccessibility != .Private && ConformanceChecker.sees(type, property, given)
+        }
+
+        let slotted = ConformanceChecker.findOverriddenProperty(type, property.name)?.property
+        if takesSlot, let replaced = slotted, replaced.isStatic == property.isStatic {
+            let dispatched = replaced.isComputed && property.isComputed
+            if !seesIt(replaced) && (!dispatched || property.isStatic) {
+                return
+            }
+
+            let base = "\(ConformanceChecker.ownerName(replaced)).\(replaced.name)"
+            let message = dispatched || property.isStatic
+                ? "'\(type.name).\(property.name)' replaces a member of '\(ConformanceChecker.ownerName(replaced))', so it needs 'override'"
+                : "'\(type.name).\(property.name)' replaces '\(base)', but \(replaced.isComputed ? "it is stored itself" : "that one is stored"), "
+                + "and only a computed property overrides another; give it another name"
+            ConformanceChecker.report(diagnostics, .ERR_MissingOverride, property, message, replaced.declaredHere("the member it replaces"))
+            return
+        }
+
+        if property.isStatic {
+            return
+        }
+
+        // One of the two is an extension's that has no part in the vtable.
+        let given = takesSlot ? ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property : slotted
+            ?? ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property
+        if let hidden = given, !hidden.isStatic, seesIt(hidden) {
+            ConformanceChecker.reportUndispatched(type, property, hidden, diagnostics)
+        }
+    }
+
     /// 'override var p': there must be a base property 'p' to replace, of
     /// the same type, writable if the base's is, and not 'final'.
     static fn checkPropertyOverride(_ type: NamedTypeSymbol, _ property: FieldSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
         guard let found = ConformanceChecker.findOverriddenProperty(type, property.name), found.property.isStatic == property.isStatic else {
+            if let given = ConformanceChecker.findOverriddenProperty(type, property.name, dispatched: false)?.property {
+                ConformanceChecker.reportUndispatched(type, property, given, diagnostics)
+                return
+            }
+
             ConformanceChecker.report(
                 diagnostics,
                 .ERR_NothingToOverride,
@@ -700,6 +836,16 @@ public struct ConformanceChecker {
             return
         }
 
+        if !overridden.isOpen && overridden.containingModule !== type.containingModule {
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotOpen,
+                property,
+                "'\(ConformanceChecker.ownerName(overridden)).\(overridden.name)' is not 'open', so it cannot be overridden outside the module that declares it"
+            )
+            return
+        }
+
         let expected = found.seen.apply(overridden.type)
         if !property.type.equals(expected) && !property.type.isError && !expected.isError {
             ConformanceChecker.report(
@@ -708,6 +854,20 @@ public struct ConformanceChecker {
                 property,
                 "'\(type.name).\(property.name)' overrides '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)', "
                 + "which is '\(expected.toDisplayString())', but is '\(property.type.toDisplayString())'"
+            )
+            return
+        }
+
+        // What is stored is read and written where it is, by no slot.
+        if !property.isStatic && (!overridden.isComputed || !property.isComputed) {
+            let stored = overridden.isComputed ? "it is stored itself" : "that one is stored"
+            ConformanceChecker.report(
+                diagnostics,
+                .ERR_NotDispatched,
+                property,
+                "'\(type.name).\(property.name)' cannot override '\(ConformanceChecker.ownerName(overridden)).\(overridden.name)': \(stored), "
+                + "and only a computed property overrides another; a read through '\(ConformanceChecker.ownerName(overridden))' would never reach it",
+                overridden.declaredHere("the property it would replace")
             )
             return
         }
@@ -726,8 +886,9 @@ public struct ConformanceChecker {
     }
 
     /// The nearest base-class property of this name, if any, and the base's
-    /// type arguments as this type sees them.
-    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none) -> OverriddenProperty? {
+    /// type arguments as this type sees them. 'dispatched': as in
+    /// 'findOverridden'.
+    static fn findOverriddenProperty(_ type: NamedTypeSymbol, _ name: String, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> OverriddenProperty? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -735,12 +896,12 @@ public struct ConformanceChecker {
 
             let seen = TypeSubstitution.forType(baseClass)
             for member in baseClass.members(named: name) {
-                if let found = member as? FieldSymbol {
+                if let found = member as? FieldSymbol, ConformanceChecker.mayTakeSlot(found) == dispatched {
                     return OverriddenProperty(property: found, seen: seen)
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen) {
+            if let inherited = ConformanceChecker.findOverriddenProperty(baseClass.originalDefinition, name, seen, dispatched: dispatched) {
                 return inherited
             }
         }
@@ -770,8 +931,10 @@ public struct ConformanceChecker {
 
     /// The base-class member a function replaces, if any, and what the
     /// base's type parameters are where this type inherits it: 'class Ints:
-    /// Box<Int>' sees 'Box.get() -> T' as returning Int.
-    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none) -> Overridden? {
+    /// Box<Int>' sees 'Box.get() -> T' as returning Int. One that may take a
+    /// slot, or, not 'dispatched', one that takes none and so is replaced by
+    /// nothing.
+    static fn findOverridden(_ type: NamedTypeSymbol, _ function: FunctionSymbol, _ outer: TypeSubstitution? = none, dispatched: Bool = true) -> Overridden? {
         for baseType in type.baseTypes {
             guard let baseClass = (outer ?? TypeSubstitution.empty).apply(baseType) as? NamedTypeSymbol, baseClass.typeKind == .Class else {
                 continue
@@ -780,7 +943,7 @@ public struct ConformanceChecker {
             let seen = TypeSubstitution.forType(baseClass)
 
             for candidate in baseClass.members(named: function.name) {
-                guard let other = candidate as? FunctionSymbol else {
+                guard let other = candidate as? FunctionSymbol, ConformanceChecker.mayTakeSlot(other) == dispatched else {
                     continue
                 }
 
@@ -809,7 +972,7 @@ public struct ConformanceChecker {
                 }
             }
 
-            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen) {
+            if let inherited = ConformanceChecker.findOverridden(baseClass.originalDefinition, function, seen, dispatched: dispatched) {
                 return inherited
             }
         }
@@ -1095,12 +1258,12 @@ public struct ConformanceChecker {
     /// A subclass may meet the condition of a protocol's extension that its
     /// base class, which conforms to the protocol, does not: it is then held
     /// to what the extension conforms it to.
-    static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool) {
+    static fn checkInheritedConditions(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ hasBuiltins: Bool, _ program: Compilation) {
         guard type.typeKind == .Class || type.typeKind == .Actor, let base = type.baseTypes.first(where: { ($0 as? NamedTypeSymbol).map({ $0.typeKind == .Class || $0.typeKind == .Actor }) ?? false }) else {
             return
         }
 
-        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type)
+        let site = ConformanceSite(pinned: .empty, at: type, name: type.name, within: type, program: program)
         var seen: NamedTypeSymbol[>..] = []
         for supertype in Conversions.supertypes(base) {
             guard let proto = supertype as? NamedTypeSymbol, proto.typeKind == .Protocol else {
@@ -1111,7 +1274,7 @@ public struct ConformanceChecker {
             for refined in proto.originalDefinition.baseTypes where proto.conditionOf(refined) != none {
                 if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol, !Conversions.satisfies(base, parent, .forSymbol(type)),
                     ConformanceChecker.mayHave(type, proto, refined, site) {
-                    ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
+                    ConformanceChecker.checkProtocol(type, parent, site.through(proto.originalDefinition, refined), diagnostics, hasBuiltins, &seen)
                 }
             }
         }
@@ -1137,13 +1300,21 @@ public struct ConformanceChecker {
         let arguments = TypeSubstitution.forType(given)
         let proto = given.originalDefinition
 
+        // What a protocol's extension leaves unmet is said of the first type
+        // it is found on, not of every type that conforms to the protocol.
+        let blamed = (site.at as? ExtensionSymbol).flatMap({ $0.extendedType.typeKind == .Protocol ? $0 : none })
+        if let told = blamed?.refusedFor, told != site.name {
+            return
+        }
+
+        let before = diagnostics.count
         for refined in proto.baseTypes {
             if let parent = arguments.apply(refined) as? NamedTypeSymbol, parent.typeKind == .Protocol {
                 if !ConformanceChecker.mayHave(type, given, refined, site) {
                     continue
                 }
 
-                ConformanceChecker.checkProtocol(type, parent, site, diagnostics, hasBuiltins, &seen)
+                ConformanceChecker.checkProtocol(type, parent, site.through(proto, refined), diagnostics, hasBuiltins, &seen)
             }
         }
 
@@ -1206,6 +1377,10 @@ public struct ConformanceChecker {
             }
 
             ConformanceChecker.checkProperty(type, proto, arguments, site, field, diagnostics, hasBuiltins)
+        }
+
+        if let ext = blamed, diagnostics.count > before {
+            ext.refusedFor = site.name
         }
     }
 
@@ -1473,7 +1648,12 @@ public struct ConformanceChecker {
         }
 
         let expected = site.pinned.apply(arguments.apply(ConformanceChecker.substituteSelf(requirement.type, proto, type)))
-        if site.pinned.apply(candidate.type).equals(expected) || candidate.type.isError || expected.isError {
+        var given = candidate.type
+        if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
+            given = ConformanceChecker.defaultView(ext, type).apply(given)
+        }
+
+        if site.pinned.apply(given).equals(expected) || candidate.type.isError || expected.isError {
             if !candidate.isStatic && (candidate.isMutable || candidate.isComputed) {
                 ConformanceChecker.reportIsolatedWitness(type, proto, candidate, diagnostics, requiredHere)
             }
@@ -1623,10 +1803,38 @@ public struct ConformanceChecker {
     /// in Matches).
     static fn actualType(_ type: TypeSymbol, _ candidate: FunctionSymbol, _ view: TypeSubstitution, _ conformer: NamedTypeSymbol) -> TypeSymbol {
         if let ext = candidate.containingSymbol as? ExtensionSymbol, ext.extendedType.typeKind == .Protocol {
-            return ConformanceChecker.substituteSelf(type, ext.extendedType, conformer)
+            return ConformanceChecker.defaultView(ext, conformer).apply(ConformanceChecker.substituteSelf(type, ext.extendedType, conformer))
         }
 
         return view.apply(type)
+    }
+
+    /// What a generic protocol's parameters are in a default an extension of
+    /// it gives a conformer: a 'fn h() -> T' of 'extension P' is an 'h() ->
+    /// Int' to a 'struct N: P<Int>'. Of several instances it conforms by,
+    /// the first that the extension is for, as lowering takes
+    /// (SilGen.instanceGiving).
+    static fn defaultView(_ ext: ExtensionSymbol, _ conformer: NamedTypeSymbol) -> TypeSubstitution {
+        let owner = ext.extendedType.originalDefinition
+        if owner.typeParameters.isEmpty {
+            return .empty
+        }
+
+        let own = TypeBinder.ownConstruction(conformer)
+        var first: NamedTypeSymbol? = none
+        for supertype in Conversions.supertypes(own) {
+            guard let instance = supertype as? NamedTypeSymbol, instance.originalDefinition === owner, instance.typeArguments.count == owner.typeParameters.count else {
+                continue
+            }
+
+            if ext.unmet(by: conformer.extendedSelf, through: instance, none) == none {
+                return .forType(instance)
+            }
+
+            first = first ?? instance
+        }
+
+        return first.map({ TypeSubstitution.forType($0) }) ?? .empty
     }
 
     /// A witness of an array's conformance declared by another array

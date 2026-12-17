@@ -6,7 +6,8 @@
 # noisy to hold anyone to, and only those of one run compare. Runs every
 # night at 04:00 UTC on the default branch, and on request on any branch
 # (gh workflow run benchmarks.yml --ref <branch>; `-f only=compiler` for
-# the compiler's time and memory alone).
+# the compiler's time and memory alone, `-f only=locks` for what waiting for
+# a lock costs on each kind of processor).
 #
 # Dispatched on a branch (or with `-f base=<ref>` anywhere), it also holds
 # the branch to its base on the same runners (#789). The base's compiler (by
@@ -32,11 +33,11 @@ on:
         required: false
         default: "15"
       only:
-        description: "What is measured: all, or compiler (the compiler's time and memory alone)"
+        description: "What is measured: all, compiler (the compiler's time and memory alone), or locks (tools/bench/locks.py alone, on each kind of processor)"
         required: false
         default: all
         type: choice
-        options: [all, compiler]
+        options: [all, compiler, locks]
       csharp:
         description: "Measure the C# baseline (0.9.3 on its tag) too, even where history.tsv has its rows"
         required: false
@@ -73,10 +74,57 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
+  # What waiting for a lock costs, the release named by `base` (0.16.0 by
+  # default, the last whose locks waited as they did before #931) against the
+  # checkout's runtime, with 256 pauses and with 128 (#1023, tools/bench/locks.py).
+  # The pinned release builds every side, so no compiler is built. Which
+  # processor a Linux x64 runner has is GitHub's choice: four are asked, and
+  # each table names its own.
+  locks:
+    name: Waiting for a lock (${{ matrix.os }}, ${{ matrix.copy }})
+    if: ${{ inputs.only == 'locks' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        copy: [1, 2, 3, 4]
+        include:
+          - { os: ubuntu-24.04-arm, copy: 1 }
+          - { os: macos-15, copy: 1 }
+          - { os: windows-2025, copy: 1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install clang and lld
+        if: runner.os == 'Linux'
+        run: |
+          bash tools/ci/apt-update.sh
+          sudo apt-get install -y -qq clang lld
+
+      - name: Compare
+        env:
+          BASE: ${{ inputs.base || 'v0.16.0' }}
+          # ARM's numbers are its own, and as they were.
+          SIDES: ${{ (matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-2025') && '--side 14-128-16 --side 24-32-32' || '' }}
+        run: |
+          cp tools/bootstrap/release.txt "$RUNNER_TEMP/base.txt"
+          python -I tools/bootstrap/bootstrap.py pin "$BASE" --pin "$RUNNER_TEMP/base.txt"
+          base=$(python -I tools/bootstrap/bootstrap.py fetch --pin "$RUNNER_TEMP/base.txt" --into "$RUNNER_TEMP/base")
+          SABLE=$(python -I tools/bootstrap/bootstrap.py fetch)
+          export SABLE
+          python -I tools/bench/locks.py --base "$base" $SIDES --markdown "$GITHUB_STEP_SUMMARY"
+
   # The compiler's release build on each OS (.github/actions/build-port), as
   # ci.yml tests it: what the jobs below measure, downloaded.
   build:
     name: The compiler (${{ matrix.os }})
+    if: ${{ inputs.only != 'locks' }}
     strategy:
       fail-fast: false
       matrix:
@@ -94,7 +142,7 @@ jobs:
   compare:
     name: Sable against .NET, Rust, C and Go (${{ matrix.shard }} of 4)
     needs: build
-    if: ${{ !cancelled() && inputs.only != 'compiler' }}
+    if: ${{ !cancelled() && inputs.only != 'compiler' && inputs.only != 'locks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -153,7 +201,7 @@ jobs:
   # (three days), else built as the branch's is, beside it and at once.
   base:
     name: The base's compiler (Linux)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only != 'compiler' && (inputs.base != '' || github.ref_name != github.event.repository.default_branch) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only != 'compiler' && inputs.only != 'locks' && (inputs.base != '' || github.ref_name != github.event.repository.default_branch) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -304,7 +352,7 @@ jobs:
   report:
     name: Benchmarks report
     needs: [compare, against-base]
-    if: ${{ !cancelled() && inputs.only != 'compiler' }}
+    if: ${{ !cancelled() && inputs.only != 'compiler' && inputs.only != 'locks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -354,7 +402,7 @@ jobs:
   concurrency:
     name: Tasks against .NET, Go and Swift
     needs: build
-    if: ${{ !cancelled() && inputs.only != 'compiler' }}
+    if: ${{ !cancelled() && inputs.only != 'compiler' && inputs.only != 'locks' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -418,7 +466,7 @@ jobs:
   compiler:
     name: The compiler's time and memory (${{ matrix.os }})
     needs: build
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.only != 'locks' }}
     strategy:
       fail-fast: false
       matrix:

@@ -677,6 +677,9 @@ typedef struct SableObject {
 
 enum {
     // Never counted, never freed: string literals live in read-only memory.
+    // Its strong count is never one (SABLE_IMMORTAL_COUNT, or two in a
+    // literal), so a check of uniqueness, which asks for one, finds it
+    // shared without looking at this flag, and a change copies it first.
     SABLE_IMMORTAL = 1u,
 
     // The last strong reference has gone and the deinit has run; unowned
@@ -722,6 +725,11 @@ enum {
     // The unowned count, above the flags.
     SABLE_UNOWNED_SHIFT = 11,
     SABLE_UNOWNED_ONE = 1u << SABLE_UNOWNED_SHIFT,
+
+    // The strong count an object is given as it is made immortal: so far
+    // from one that no release another thread had begun by then takes it
+    // there.
+    SABLE_IMMORTAL_COUNT = 1u << 30,
 };
 
 // The flags, read while another thread may change the unowned count.
@@ -739,7 +747,8 @@ static inline void flags_clear(SableObject *object, uint32_t bits) {
 }
 
 // The strong count, as a check of uniqueness reads it: the releases other
-// threads made before it are seen.
+// threads made before it are seen. One is the only reference to an object
+// that may be changed: an immortal object's is never one.
 static inline uint32_t strong_count(const SableObject *object) {
     return __atomic_load_n(&object->strong, __ATOMIC_ACQUIRE);
 }

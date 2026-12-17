@@ -472,16 +472,12 @@ extension Compilation {
             checkAttributeArguments(attribute, name)
 
             let onParameter = Compilation.parameterOf(attribute) != none
-            if (name == "escaping" || name == "Sendable") && onParameter {
-                typeBinder.deferLate(about: none, [unowned self] { self.checkEscaping(attribute, name) })
+            if onParameter {
+                typeBinder.deferLate(about: none, [unowned self] { self.checkParameterAttribute(attribute) })
             }
 
             if name == "Sendable" && target == AttributeTargets.casePayload {
                 typeBinder.deferLate(about: none, [unowned self] { self.checkSendablePayload(attribute) })
-            }
-
-            if name == "autoclosure" && onParameter {
-                typeBinder.deferLate(about: none, [unowned self] { self.checkAutoclosure(attribute) })
             }
 
             if name == "main", let written = parent, let mainFunction = FunctionDeclarationSyntax.cast(written) {
@@ -496,6 +492,22 @@ extension Compilation {
                 typeBinder.deferLate(about: none, [unowned self] { self.checkPolymorphic(polymorphicFunction, attribute) })
             }
         }
+    }
+
+    /// The attributes written on a parameter, and on its type.
+    static fn parameterAttributes(_ parameter: ParameterSyntax) -> AttributeSyntax[>..] {
+        var attributes: AttributeSyntax[>..] = []
+        for attribute in parameter.attributes {
+            attributes.append(attribute)
+        }
+
+        if let attributed = AttributedTypeSyntax.cast(parameter.type.node) {
+            for attribute in attributed.attributes {
+                attributes.append(attribute)
+            }
+        }
+
+        return attributes
     }
 
     /// The parameter an attribute is written on, or on the type of.
@@ -515,19 +527,38 @@ extension Compilation {
         return none
     }
 
+    /// An attribute of a parameter, against the parameter's type. A local
+    /// function is declared as the body it is in is bound, and checks its
+    /// own there.
+    fn checkParameterAttribute(_ attribute: AttributeSyntax) {
+        guard let parameter = attributedParameter(attribute), !(parameter.containingSymbol?.containingSymbol is FunctionSymbol), let problem = parameterAttributeProblem(attribute, parameter) else {
+            return
+        }
+
+        reportDeclaration(problem.code, attribute.node.span, problem.message)
+    }
+
+    /// What is wrong with an attribute on a parameter, of its type and its
+    /// modifier; none when nothing is.
+    fn parameterAttributeProblem(_ attribute: AttributeSyntax, _ parameter: ParameterSymbol) -> (code: ErrorCode, message: String)? {
+        if parameter.type.isError {
+            return none
+        }
+
+        return match Compilation.attributeName(attribute) {
+            case "escaping"    => escapingProblem(parameter, "escaping")
+            case "Sendable"    => escapingProblem(parameter, "Sendable")
+            case "autoclosure" => autoclosureProblem(parameter)
+            default            => none
+        }
+    }
+
     /// '@escaping' says a closure parameter may outlive the call (SYNTAX.md
     /// §22), and '@Sendable' that a closure passed to it runs alongside the
     /// caller, in a task of its own (SYNTAX.md §19); on a parameter of any
     /// other type either says nothing, so it is not written there.
-    fn checkEscaping(_ attribute: AttributeSyntax, _ name: String) {
-        guard let parameter = attributedParameter(attribute) else {
-            return
-        }
-
+    fn escapingProblem(_ parameter: ParameterSymbol, _ name: String) -> (code: ErrorCode, message: String)? {
         let type = parameter.type
-        if type.isError {
-            return
-        }
 
         var held = type
         if let optional = type as? OptionalTypeSymbol {
@@ -539,13 +570,8 @@ extension Compilation {
             isClosure = typeParameter.constraints.contains(where: { Compilation.isCSignatureProtocol($0) })
         }
 
-        if !isClosure {
-            reportDeclaration(
-                .ERR_AttributeDoesNotApply,
-                attribute.node.span,
-                "'@\(name)' applies to a closure parameter, and '\(parameter.name)' is of type '\(type.toDisplayString())'"
-            )
-        }
+        return isClosure ? none
+            : (code: .ERR_AttributeDoesNotApply, message: "'@\(name)' applies to a closure parameter, and '\(parameter.name)' is of type '\(type.toDisplayString())'")
     }
 
     /// '@Sendable' on a union case's payload says the closure it carries may
@@ -622,18 +648,7 @@ extension Compilation {
                     continue
                 }
 
-                var attributes: AttributeSyntax[>..] = []
-                for attribute in parameter.attributes {
-                    attributes.append(attribute)
-                }
-
-                if let attributed = AttributedTypeSyntax.cast(parameter.type.node) {
-                    for attribute in attributed.attributes {
-                        attributes.append(attribute)
-                    }
-                }
-
-                if !attributes.contains(where: { Compilation.attributeName($0) == "autoclosure" }) {
+                if !Compilation.parameterAttributes(parameter).contains(where: { Compilation.attributeName($0) == "autoclosure" }) {
                     continue
                 }
 
@@ -735,16 +750,8 @@ extension Compilation {
     /// and the argument a 'T'. One argument is one closure, so not a
     /// variadic parameter's; and a closure made at the call is a value, not
     /// the caller's storage, so not 'inout', 'out' or 'consuming' (S3515).
-    fn checkAutoclosure(_ attribute: AttributeSyntax) {
-        guard let parameter = attributedParameter(attribute) else {
-            return
-        }
-
+    fn autoclosureProblem(_ parameter: ParameterSymbol) -> (code: ErrorCode, message: String)? {
         let type = parameter.type
-        if type.isError {
-            return
-        }
-
         var why: String? = none
         if parameter.isVariadic {
             why = "'\(parameter.name)' cannot be variadic: each argument would be a closure of its own"
@@ -760,9 +767,7 @@ extension Compilation {
             why = "'\(parameter.name)' is of type '() -> \(type.toDisplayString())', not '\(type.toDisplayString())'"
         }
 
-        if let refusal = why {
-            reportDeclaration(.ERR_InvalidAutoclosure, attribute.node.span, "'@autoclosure' wraps the argument in a closure that takes nothing, so \(refusal)")
-        }
+        return why.map({ (code: .ERR_InvalidAutoclosure, message: "'@autoclosure' wraps the argument in a closure that takes nothing, so \($0)") })
     }
 
     /// '@main' marks where a program starts: a function of the module,

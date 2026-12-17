@@ -85,9 +85,7 @@ extension FunctionLowering {
         while true {
             if let index = at as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, sub(index.receiver.type) is ArrayTypeSymbol,
                 slicingRange(index) == none, !isInlineArray(index.receiver) {
-                // In a buffer, which may move; an inline array's element is where the array is.
-                let lowered = lowerType(index.receiver.type)
-                inElement = inElement || lowered is ArrayType || lowered is SliceType
+                inElement = true
                 at = index.receiver
                 continue
             }
@@ -141,6 +139,92 @@ extension FunctionLowering {
         endAll(borrows)
         function.exclusiveReferences.insert(address)
         return address
+    }
+
+    /// Whether an element's arrays are all 'T[k]', whose elements are where
+    /// the array is, as a struct's fields are, and neither move nor go.
+    fn isFixedElement(_ target: BoundExpression) -> Bool {
+        if let given = target as? BoundIndexAccess {
+            let index = asArrayIndexing(given) ?? given
+            guard let fixed = lowerType(index.receiver.type) as? FixedArrayType, !fixed.isBounded else {
+                return false
+            }
+
+            return isFixedElement(index.receiver)
+        }
+
+        if let access = target as? BoundFieldAccess, let receiver = access.receiver {
+            return isFixedElement(receiver)
+        }
+
+        if let element = target as? BoundTupleElementAccess {
+            return isFixedElement(element.receiver)
+        }
+
+        return true
+    }
+
+    /// '&xs[i]', and '&h.items[i].v', of a place that may only be read — a
+    /// 'T&' parameter's, a 'let's — or, with 'writes', of a 'T[k]': the
+    /// element's address, the buffer it is in left as it is. None for what
+    /// is no element, or is of an array nothing here holds still: an
+    /// object's, a captured variable's, a value's with no place, whose
+    /// element is copied ('referenceTo').
+    fn readElement(_ target: BoundExpression, writes: Bool) -> SilValue? {
+        var inElement = false
+        var inBuffer = false
+        guard !isInlineType(target.type), !(lowerType(target.type) is AddressType), let address = readPlace(target, writes, &inElement, &inBuffer), inElement else {
+            return none
+        }
+
+        if inBuffer {
+            function.sharedReferences.insert(address)
+        }
+
+        return address
+    }
+
+    /// The address of a part of a place, through stored fields and elements.
+    /// 'inElement': whether it is in an element; 'inBuffer': whether in one
+    /// that goes, or moves, as its array changes.
+    fn readPlace(_ bound: BoundExpression, _ writes: Bool, _ inElement: inout Bool, _ inBuffer: inout Bool) -> SilValue? {
+        if let given = bound as? BoundIndexAccess {
+            let index = asArrayIndexing(given) ?? given
+            guard index.subscriptFunction == none, index.indices.count == 1, sub(index.receiver.type) is ArrayTypeSymbol, slicingRange(index) == none, !isInlineArray(index.receiver),
+                let array = readPlace(index.receiver, writes, &inElement, &inBuffer), let held = (array.type as? AddressType)?.pointee, let elementType = ArrayType.elementOf(held),
+                let at = unmodifying({ self.expression(index.indices[0]) }) else {
+                return none
+            }
+
+            inElement = true
+            if let inline = held as? FixedArrayType, !inline.isBounded {
+                // Where the array is, as a field is.
+            } else {
+                inBuffer = true
+            }
+
+            return emit(BuiltinInst(writes ? "array_element_addr" : "array_element_ref", .address(elementType), [array, at]))
+        }
+
+        if let access = bound as? BoundFieldAccess, let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic, sub(receiver.type).typeKind == .Struct,
+            !isInlineType(receiver.type) {
+            guard let holder = readPlace(receiver, writes, &inElement, &inBuffer), let structType = (holder.type as? AddressType)?.pointee as? StructType else {
+                return none
+            }
+
+            let index = structType.fieldIndex(access.field.name)
+            return index < 0 ? none : emit(StructElementAddrInst(holder, index))
+        }
+
+        if let element = bound as? BoundTupleElementAccess {
+            guard let tuple = readPlace(element.receiver, writes, &inElement, &inBuffer), (tuple.type as? AddressType)?.pointee is TupleType else {
+                return none
+            }
+
+            return emit(TupleElementAddrInst(tuple, element.index))
+        }
+
+        return place(bound)
     }
 
     /// A plain type's stride: a constant, or its metadata's where only that

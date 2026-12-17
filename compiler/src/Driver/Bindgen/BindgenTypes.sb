@@ -7,6 +7,7 @@ module Main
 // FunctionType, ParameterName) are matched by hand here, as each matches.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Text
 
@@ -19,7 +20,7 @@ extension Bindgen {
             let c = functionType.utf8[i]
             depth += c == 0x29 ? 1 : c == 0x28 ? -1 : 0
             if depth == 0 {
-                let result = functionType.slice(from: 0, to: i).trimmed()
+                let result = Lexer.slice(functionType, 0, i).trimmed()
                 return result.contains(character: '(') ? none : result
             }
 
@@ -31,7 +32,7 @@ extension Bindgen {
 
     /// What a C type is in Sable, through every typedef.
     static fn map(_ type: ClangNode?, _ context: BindgenContext, _ unbindable: [String: String], depth: Int = 0) -> Mapped {
-        let spelled = Bindgen.strip(ClangJson.string(type, "qualType") ?? "")
+        let spelled = Bindgen.strip(Bindgen.spelling(type))
         return Bindgen.mapSpelling(spelled, context, unbindable, depth)
     }
 
@@ -85,11 +86,11 @@ extension Bindgen {
         }
 
         // '.' matches no line feed.
-        if spelled.slice(from: 0, to: element).contains(character: '\n') {
+        if Lexer.slice(spelled, 0, element).contains(character: '\n') {
             return none
         }
 
-        return (spelled.slice(from: 0, to: element), spelled.slice(from: dimensions, to: n))
+        return (Lexer.slice(spelled, 0, element), Lexer.slice(spelled, dimensions, n))
     }
 
     static fn isSpace(_ b: U8) -> Bool => b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
@@ -143,8 +144,8 @@ extension Bindgen {
             return none
         }
 
-        let parameters = spelled.slice(from: at, to: n - 1)
-        let head = spelled.slice(from: 0, to: result)
+        let parameters = Lexer.slice(spelled, at, n - 1)
+        let head = Lexer.slice(spelled, 0, result)
         if parameters.contains(character: '\n') || head.contains(character: '\n') {
             return none
         }
@@ -200,7 +201,7 @@ extension Bindgen {
 
         // A pointer to an interface's table pointer, JNI's 'JNIEnv *': the interface.
         if spelled.hasSuffix("*") {
-            let table = Bindgen.strip(spelled.slice(from: 0, to: spelled.utf8Count - 1))
+            let table = Bindgen.strip(Lexer.slice(spelled, 0, spelled.utf8Count - 1))
             if context.interfaces[table] != none {
                 return Mapped.of(Bindgen.identifier(table)).withPointer()
             }
@@ -224,7 +225,12 @@ extension Bindgen {
         }
 
         if spelled.hasSuffix("*") {
-            return Bindgen.pointee(spelled.slice(from: 0, to: spelled.utf8Count - 1).trimmed(), context, unbindable, depth)
+            return Bindgen.pointee(Lexer.slice(spelled, 0, spelled.utf8Count - 1).trimmed(), context, unbindable, depth)
+        }
+
+        // An enum of no name, declared in a field: 'enum (unnamed at room.h:5:5)'.
+        if spelled.hasPrefix("enum ("), let enumNode = context.enumBySpelling[spelled] {
+            return .of(Bindgen.enumInteger(enumNode, context, unbindable))
         }
 
         if spelled.contains(character: '[') {
@@ -260,8 +266,9 @@ extension Bindgen {
             return .of(enumName)
         }
 
+        // An enum of another header is its integer, of its own width.
         if spelled.hasPrefix("enum ") {
-            return .of("CInt")
+            return .of(context.enumBySpelling[spelled].map { Bindgen.enumInteger($0, context, unbindable) } ?? "CInt")
         }
 
         if spelled.hasPrefix("union ") {
@@ -283,8 +290,8 @@ extension Bindgen {
                     return .of(enumType)
                 }
 
-                if context.enumIds.contains(declared) {
-                    return .of("CInt")
+                if let enumNode = context.enumDecls[declared] {
+                    return .of(Bindgen.enumInteger(enumNode, context, unbindable))
                 }
             }
 
@@ -351,7 +358,7 @@ extension Bindgen {
 
         // A handle: a pointer to a struct nothing defines.
         if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") {
-            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+            let pointee = Lexer.slice(spelled, 0, spelled.utf8Count - 1)
             if !pointee.contains(character: '*') && !context.definedTags.contains(pointee.trimmed()) {
                 context.kinds[name] = .Handle
                 return Mapped.of(name).withPointer()
@@ -365,7 +372,7 @@ extension Bindgen {
             return Mapped.of(name).withPointer(Bindgen.hasPointer(record, context, 0))
         }
 
-        if let id = declared, context.enumDecls.contains(id) {
+        if let id = declared, context.enumDecls[id] != none {
             context.kinds[name] = typedefName.contains("FlagBits") ? .Flags : .Enum
             return .of(name)
         }
@@ -462,7 +469,7 @@ extension Bindgen {
         var name = pointee
         for tag in ["struct ", "union "] {
             if name.hasPrefix(tag) {
-                name = name.slice(from: tag.utf8Count, to: name.utf8Count)
+                name = Lexer.slice(name, tag.utf8Count, name.utf8Count)
             }
         }
 
@@ -523,7 +530,7 @@ extension Bindgen {
         var i = 0
         while i <= n {
             if i == n || (parameters.utf8[i] == 0x2C && nesting == 0) {
-                given.append(parameters.slice(from: start, to: i).trimmed())
+                given.append(Lexer.slice(parameters, start, i).trimmed())
                 start = i + 1
             } else {
                 let c = parameters.utf8[i]
@@ -584,7 +591,7 @@ extension Bindgen {
         }
 
         if spelled.hasPrefix("enum ") {
-            return CLayout(size: 4, align: 4, scalars: "int")
+            return context.enumBySpelling[spelled].map { Bindgen.enumLayout($0, context, depth) } ?? CLayout(size: 4, align: 4, scalars: "int")
         }
 
         if let nested = context.recordBySpelling[spelled] {
@@ -603,8 +610,8 @@ extension Bindgen {
                     return Bindgen.recordLayout(record, context, depth + 1)
                 }
 
-                if context.enums[declared] != none || context.enumIds.contains(declared) {
-                    return CLayout(size: 4, align: 4, scalars: "int")
+                if let enumNode = context.enumDecls[declared] {
+                    return Bindgen.enumLayout(enumNode, context, depth)
                 }
             }
 
@@ -640,7 +647,7 @@ extension Bindgen {
 
                 f += run.count
                 for (unit, _) in Bindgen.bitUnits(run, context) {
-                    let bytes = ((try? Int.parse(unit.slice(from: 1, to: unit.utf8Count))) ?? 8) / 8
+                    let bytes = ((try? Int.parse(Lexer.slice(unit, 1, unit.utf8Count))) ?? 8) / 8
                     size = (size + bytes - 1) / bytes * bytes + bytes
                     align = align.max(other: bytes)
                 }
@@ -742,8 +749,8 @@ extension Bindgen {
     static fn zero(_ given: String, _ context: BindgenContext) -> String {
         if given.hasSuffix("]") {
             let openAt = given.lastIndex(of: "[")!.utf8Offset
-            let count = (try? Int.parse(given.slice(from: openAt + 1, to: given.utf8Count - 1))) ?? 0
-            let element = Bindgen.zero(given.slice(from: 0, to: openAt), context)
+            let count = (try? Int.parse(Lexer.slice(given, openAt + 1, given.utf8Count - 1))) ?? 0
+            let element = Bindgen.zero(Lexer.slice(given, 0, openAt), context)
             var parts: String[>..] = []
             for _ in 0..<count {
                 parts.append(element)
@@ -801,16 +808,16 @@ extension Bindgen {
 
         // 'id<P>', and 'C *' or 'C<P> *'.
         if spelled.hasPrefix("id<") && spelled.hasSuffix(">") {
-            let protocols = Bindgen.splitParameters(spelled.slice(from: 3, to: spelled.utf8Count - 1))
+            let protocols = Bindgen.splitParameters(Lexer.slice(spelled, 3, spelled.utf8Count - 1))
             return Mapped.of(protocols.count == 1 && context.objcBound.contains(protocols[0]) ? Bindgen.identifier(protocols[0]) : "RawPtr<Opaque>").withPointer()
         }
 
         if spelled.hasSuffix("*") {
-            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1).trimmed()
+            let pointee = Lexer.slice(spelled, 0, spelled.utf8Count - 1).trimmed()
             if !pointee.contains(character: '*') {
                 var name = pointee
                 if let angle = pointee.firstIndex(of: "<") {
-                    name = pointee.slice(from: 0, to: angle.utf8Offset).trimmed()
+                    name = Lexer.slice(pointee, 0, angle.utf8Offset).trimmed()
                 }
 
                 if context.objcClasses[name] != none {

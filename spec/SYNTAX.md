@@ -53,17 +53,48 @@ import Sable.Text.{ * }             // wildcard; discouraged outside prelude
 ```
 
 A module may span many files. There is no file/type name correspondence
-requirement. Circular module dependencies are an error; circular *file*
-dependencies within a module are fine.
+requirement. The modules of one package may import one another, in a cycle too,
+as the files of a module may name one another: they are compiled together.
+Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 
 ```sable
+module App.Geometry
+
 public import Sable.Math.Vectors    // consumers of this module see it too
 ```
 
+A file that imports App.Geometry sees what App.Geometry imports publicly as if
+that import stood in the file too, after its own: the declarations, and what the
+module's extensions give (§11). It carries on: what Sable.Math.Vectors imports
+publicly the file sees as well, and modules that hand each other on end. One
+`public import` in one file of the module is enough for everyone who imports the
+module, and gives the module's own other files nothing.
+
+It is handed on as it is written: `public import A.{ X }` hands on X, and
+`public import A as B` the alias. An import of the module under an alias, or of
+names out of it, is handed the members of extensions alone, as bringing no other
+name into scope is what it is for; `import App.Geometry.{ Vec3 }` finds what the
+module hands on, though, beside what it declares. The qualified name stays the
+declaring module's. Importing what is handed on already is no error, and a
+`public import` is never an unused one.
+
+A name is first the file's own module's, then one an import names by itself
+(`import A.{ f }`), then one of any module imported whole, and last Sable.Core's.
+Among the imports none comes before another: functions two modules have by one
+name overload one another (§5), and a call that fits both alike is an error
+(S3008), as is naming any type, alias, constant or variable that two have
+(S2003). It is said where the name is used, not where the modules are imported;
+`A.f` says which, and so does importing the one by its name.
+
+What a module does not declare `public` (or `package`, within the workspace) has
+no name outside it. An import cannot name it (S3040), and as Sable.Core is
+imported by nobody, a name it keeps to itself is not there at all (S2002).
+
 What a file sees is what it imports itself: an import in another file of its
-module brings nothing to it, nor does one in a module it imports. That holds
+module brings nothing to it, nor does one in a module it imports, unless that is
+a `public import`. That holds
 for what a module's extensions give the types of others as well (§11).
 Sable.Core is in scope in every file without an import.
 
@@ -236,6 +267,12 @@ P & Q               // protocol composition
 Foo<T, U>           // generic instantiation
 ```
 
+A protocol by its name alone is no type a value has: wherever a type is that of
+a value (a parameter, a result, a variable, a field, an element, a type
+argument), it is written `any P`, and `P` is S3068. It stands alone in a list of
+conformances, in a constraint, after `some` and after `is`. `AnyObject` is a
+type as it is.
+
 A tuple's labels name its elements and change nothing else: a tuple converts
 to one of the same element types, in the same order, with labels added or
 taken away, so `let p: (from: Int, to: Int) = (1, 3)` holds, `(Int, Int)` takes
@@ -402,8 +439,8 @@ w = &other                          // a 'var' is rebound, to another that write
 A store to a reference — a call that returns one, a `let` that holds one —
 writes what it refers to; a store to a `var` that holds one rebinds it.
 
-An element of an array, `&xs[i]` or `&self.items[i]`, is referred to where
-it is: the array is made the only reference to its buffer, and the
+An element of an array that may be written, `&xs[i]` or `&self.items[i]`, is
+referred to where it is: the array is made the only reference to its buffer, and the
 reference is the element's address in it. That address is good only while
 the array does not change, so the reference holds an access to the variable
 it is rooted in, from where it is made to its last use, as an `inout`
@@ -415,6 +452,13 @@ scope ends is too. Rooted in an object's array, or a global's, the access
 cannot be proved — another reference to the object may grow the array — so
 such a reference is used where it is made and not kept in a variable,
 passed on or returned (S3067).
+
+One that may only be read, `&items[i]` of a `T&` parameter or a `let`, is
+referred to where it is too, and the array is neither copied nor changed:
+`fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }`. The reference
+only reads, and so may anything else meanwhile; changing the variable it is
+rooted in before its last use is S3062. An element of a `T[k]` is where the
+array is, as a field is, and holds nothing.
 
 ```sable
 let r = chunk.at(0)
@@ -595,7 +639,9 @@ copies share it.
 ### Overloading
 
 Overloading on parameter types, counts and labels is allowed. Overloading on
-return type alone is not. Resolution order: exact match → label match →
+return type alone is not. Functions of one name of several modules a file imports
+overload one another as if one module had them, in whatever order they are
+imported; those of the file's own module are found before any (§1). Resolution order: exact match → label match →
 implicit widening → protocol conformance → generic. A label left out of a call
 is a worse match than no label: `find(x)` is `find(_ x: Int)` rather than
 `find(x: Int)`.
@@ -720,8 +766,14 @@ public open class Document: Serializable, Equatable {
   `super.init` has that `init()` called for it.
 - In an expression, `Self` is the enclosing type: `Self(x: 3)` makes one,
   `Self.zero` reads a static member.
-- Members are non-virtual unless declared `open` or `abstract`; `override` is
-  mandatory when overriding.
+- `override` is mandatory when overriding, of a method, a property and a
+  subscript alike (S3042), and a call through a base class runs the override.
+  A class in another module overrides only what is `open` (S3044). A property
+  has the name of a base's that the class sees only to override it: one of the
+  two that is stored needs another name. What cannot be dispatched is not overridden: a method with
+  type parameters of its own (S3043), a stored property, which overrides
+  nothing either (S3116; a computed, observed or `lazy` one does both), and a
+  member of an extension that has no part in the class's vtable (S3116, §11).
 - `final` seals a single member.
 
 ### Explicit protocol implementation
@@ -888,6 +940,26 @@ conformances, exactly like structs, but no stored properties (S3144): a
 union's value is a case and its payload, and there is nowhere beside them to
 keep a field.
 
+A case that holds its union by value is recursive, and boxed, however it gets
+there: through structs, tuples, optionals, inline arrays and other unions.
+
+```sable
+union Node {
+    Leaf(Int)
+    Negate(Typed)       // boxed: a Typed holds a Node
+}
+
+struct Typed {
+    let node: Node
+    let name: String
+}
+```
+
+Nothing is written for it; `@indirect` on a case asks for a box where none is
+needed. Where unions hold one another, the first by qualified name has the box
+(docs/03 §3.3). A struct that holds itself with no union on the way is an error
+(S3052).
+
 A closure a payload carries may be `@Sendable`, as a parameter's may (§19):
 the closure given is checked where the union is made, as one passed to such
 a parameter is, so the union may be Sendable, and a `let` the case's pattern
@@ -1015,6 +1087,59 @@ one of the class's by `self.init(…)` (S3141), is not inherited, and no other
 (S3030). An extension of every growable array of a kind may add initialisers
 too (below). A protocol's may not: a static function does what one would.
 
+An extension of a class **in the class's own module, without a `where`
+clause** or type arguments (below), is as the class's body: its methods,
+computed properties and subscripts may `override` a base class's, and may be
+overridden in a subclass, `open` ones in another module too. The class's
+vtable is made of its module, every file of it.
+
+```sable
+class Square: Shape { }
+
+extension Square {
+    override fn area() -> F64 => side * side    // a call through a Shape runs it
+}
+```
+
+Any other extension of a class, in another module or of some of its instances,
+has no part in the vtable, which is made without it, for every instance of the
+class. Its members are called directly, so they may not be marked `override`,
+`open` or `abstract`, and a subclass that sees one cannot replace it by a
+member of the same signature (S3116). A subclass in a file that does not see
+it may have such a member, which is another one.
+
+### Extensions of some of a generic type
+
+An extension of a generic type by its name alone, `extension Box`, is of every
+one, and names the type's parameters as it declares them. Arguments after the
+name say which it is of:
+
+```sable
+struct Box<T> { var value: T }
+
+extension Box<Int> { }           // of Box<Int> alone: where T == Int
+extension Box<Int[]> { }         // where T == Int[]
+extension Box<Item> { }          // of every Box: Item, no type in scope, is T
+extension Pair<Each, Each> { }   // where Second == First, both called Each
+extension Pair<Key, Box<Key>> { }
+extension Slots<T, 4> { }        // a value parameter's value
+```
+
+An argument that is only a name stands for the parameter in its place, under
+that name for the length of the extension, where it is the parameter's own name
+or that of **no type or constant in scope**; a name that is a type's in scope is
+that type. So `extension Box<Int>` is never every Box's with `Int` for a name.
+The second time a name stands for a parameter, the two are one type. Any other
+argument is what its parameter is, as a `where` clause says it, for conformances
+too: `extension Box<Int>: P` is `extension Box: P where T == Int`. There are as
+many arguments as parameters (S3000).
+
+An extension of an alias is of what the alias names: after
+`alias Names = Box<String>`, `extension Names` is `extension Box<String>`, and
+after `alias Result<T> = Outcome<T, AppError>`, `extension Result<T>` is
+`extension Outcome<T, AppError>`. A type declared in a generic one is extended
+for every one of those, `extension Outer.Inner` (S3031).
+
 ### What a file sees of them
 
 A member an extension gives a type is seen in a file where the extension is in
@@ -1027,7 +1152,7 @@ A member an extension gives a type is seen in a file where the extension is in
   that module**, by any form of `import`.
 
 An import in another file of the module does not count, nor one of a module
-that imports it in turn. An `internal` member is never seen outside its
+that imports it in turn, unless by a `public import` (§1). An `internal` member is never seen outside its
 module. This is Swift's `MemberImportVisibility` (SE-0444), and holds for
 methods, properties, subscripts, operators, initialisers, static members and
 nested types alike, and for the members a protocol gives a type that only an
@@ -1047,6 +1172,13 @@ print(Dot().title())
 A member that is not seen is as good as not declared: it hides no other of its
 name, and no overload is chosen with it. So two files may mean two members by
 one name, each the one it sees.
+
+Two modules may each give a type a member of one name, parameters and labels,
+where neither's file sees the other's. A file that imports both means its own
+module's, if it is one of the two, and otherwise neither: naming it there is an
+error that names the modules (S2003, S3008). Two in one module, or one in a file
+that sees the other, are S2000, as is one of a name that the type's own module
+declares `public`; what that module keeps to itself takes no name.
 
 A **conformance** is not hidden. A type conforms wherever the program says so
 once (§9), in every file, so a value may be passed as a `T: P` or an `any P`,
@@ -1122,6 +1254,12 @@ extension U8[:] { fn toString() -> String { } }
   Comparable (in lexicographic order) when its element is, as in Swift:
   `assertEqual(words, ["a", "b"])`, `xs < ys`, an array as a dictionary's key.
   An operator such a conformance declares on `T[:]` takes arrays of any kind.
+- A subscript it gives arrays is reached by its label, `xs[at: 1]`, or by an
+  index of its own type that is no integer; `xs[1]` is always the array's own.
+
+An optional is extended the same way: `extension<T: Debug> T?: P { }` is
+`extension Optional: P where Wrapped: Debug { }`, with `T` for `Wrapped`, and
+`extension Int? { }` is for the optionals of one type, `where Wrapped == Int`.
 
 ### Views of a slice's bytes
 
@@ -1202,6 +1340,9 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   an `any Source<T>` or a `some Source<T>` makes `T` an `Int`. Two
   conformances that say two types say nothing, and an overload that fits
   without this is chosen over one that needs it.
+- An argument given for a reference says what the place is of: `first(xs)`, for
+  `fn first<T>(_ items: T[>..]&) -> T` and an `Int[>..]`, makes `T` an `Int`. An
+  overload that takes the value is chosen over it.
 - Variance: generic types are invariant. Protocol existentials are covariant in
   their associated types only when declared `out`:
 
@@ -1419,6 +1560,27 @@ struct Money {
 Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 `- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
 (derived from the binary operator automatically).
+
+An operator takes type parameters of its own, and a `where` clause, as a
+function does, so an operand can be of any type that conforms to a protocol
+without being boxed:
+
+```sable
+extension Money {
+    operator * <N: Numeric>(a: Money, by: N) -> Money => a.times(by)
+    operator * <N>(by: N, a: Money) -> Money where N: Numeric => a * by
+    operator <  <N: Numeric>(a: Money, limit: N) -> Bool => a.isBelow(limit)
+}
+```
+
+The type parameters are inferred from the operands. Where an operator of the
+name that the operands' types have is generic, the one called is chosen from
+all of them, of either operand's type, as a function's overloads are: an
+exact one wins over a generic one, and two that fit alike are ambiguous
+(S3008). A generic `==` gives `!=`, and a generic `<` the other three, where
+it gives a `Bool`, and a generic operator meets a protocol's requirement as a
+generic method does, one with as many type parameters. A `<` is written apart
+from its type parameters, `operator < <N>(…)`: `<<` is the shift.
 
 A compound assignment evaluates what its target is made of once, before the
 right side: `xs[next()] += f()` calls `next` once, then reads the element,
@@ -1690,6 +1852,8 @@ after, name the overload without a type: `Thing.init(seed:)`,
 `move(from:to:)`, `join(_:with:)` (`_:` for a parameter with no label),
 `point.moved(by:)`. Every parameter is written, defaulted or not. No
 overload of those labels is S3007; a name that is no function's is S3020.
+In a method of its type, a method named alone is `self`'s: `moved` is
+`self.moved`, as in a call.
 
 ```sable
 let make = Thing.init(seed:)             // (Int) -> Thing, of several inits
@@ -1978,7 +2142,11 @@ and do nothing when it has none: the right side, the indices on the way and,
 for a compound operator, the read of the place are evaluated only when it
 has. An object reached is written where it is; a value is written in the
 optional's payload, so an optional struct variable keeps the change (it must
-be a `var`). Used as a value, the assignment is what was stored, wrapped:
+be a `var`). A `mutating` member is called by the same rule: `c?.bump()`,
+`box?.items[0].bump()` and `p?.pair.0.bump()` change what the chain reaches
+where an assignment there would (S3041 where it would not). A chain is no
+`inout` argument: the call has one place to write, and a chain may reach none,
+so it is unwrapped first (`&p!.x`). Used as a value, the assignment is what was stored, wrapped:
 none when nothing was.
 
 ```sable
@@ -2023,6 +2191,10 @@ optional is wanted without `.Some`. (Swift, whose cases are lowercase, picks
 Optional's `.none` there and warns.) `.some` and `.none` are no members of an
 optional: S2002 says to write `.Some` and `.None`.
 
+What is tested or cast is evaluated once, also where its type alone says what
+the answer is: `f() is Int` of an `f` that gives an `Int` calls it, and is
+true (S3240 warns).
+
 Of an optional, `is`, `as?`, `as!` and the patterns `is T` and `let x as T` ask
 of the value it holds: `none` is no `T`, and `as!` of it traps.
 
@@ -2038,7 +2210,8 @@ it holds; one whose type is a class keeps it.
 
 A cast, and a pattern's `let x as T`, gives a value of the type named, so a
 protocol is written as its existential there: `x as? any Drawable`, not `x as?
-Drawable` (S3066). `is Drawable` gives no value, and asks whether one conforms.
+Drawable` (S3068, §4). `is Drawable` gives no value, and asks whether one
+conforms.
 
 `xs as Int[]` gives an array that grew (`Int[>..]`, `Int[>..<]`) as one that is
 done, and back: the same elements, shared until either is changed.

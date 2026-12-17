@@ -11,7 +11,7 @@ public enum TwoFactorMethod: Sendable {
     Authenticator
 
     /// A code sent to the user's confirmed address
-    /// (`UserManager.twoFactorCode(for:method:)`).
+    /// (`UserManager.twoFactorCode(for:challenge:method:)`).
     Email
 
     /// A code sent to the user's confirmed phone, by SMS.
@@ -70,7 +70,7 @@ extension UserManager {
     /// The user with the second factor on, given a code of the authenticator
     /// set up for them, and new recovery codes; a new security stamp.
     /// Throws `InvalidCode` for a code that is not right, or a user with no
-    /// authenticator.
+    /// authenticator, and `CodeUsed` for a code taken before.
     public fn enableTwoFactor(_ user: User, code: String) async throws(IdentityError) -> RecoveryCodes {
         guard let checked = try await verifyAuthenticatorCode(user, code) else {
             throw .InvalidCode
@@ -144,8 +144,11 @@ extension UserManager {
     }
 
     /// The user, if the code is their authenticator's now (a period either
-    /// way) and of a later period than any taken before, with that period
-    /// taken: no code is good twice. None, if not.
+    /// way), with its period taken; none, if not. No code is good twice, as
+    /// RFC 6238 §5.2 has it: throws `CodeUsed` for one of a period taken,
+    /// or of one before it. The period is the user's own
+    /// (`User.authenticatorTimeStep`), so every server that shares the
+    /// users' store knows it.
     public fn verifyAuthenticatorCode(_ user: User, _ code: String) async throws(IdentityError) -> User? {
         guard let secret = user.authenticatorKey else {
             return none
@@ -163,7 +166,7 @@ extension UserManager {
         }
 
         if step <= user.authenticatorTimeStep {
-            return none
+            throw .CodeUsed
         }
 
         var changed = user
@@ -172,43 +175,72 @@ extension UserManager {
     }
 
     /// A code of six digits, for the user and the purpose, to send them:
-    /// good for about nine minutes and until their security stamp changes.
-    /// Made of the manager's key, the purpose and the user's id and stamp
-    /// as a `Totp` of three minutes. .NET's
+    /// good once (`verifyOneTimeCode`), for about nine minutes and until
+    /// their security stamp changes. Made of the manager's key, the purpose
+    /// and the user's id and stamp as a `Totp` of three minutes. .NET's
     /// `TotpSecurityStampBasedTokenProvider`.
+    ///
+    /// The code of a purpose is one for three minutes, so one asked for
+    /// soon after another was used is that same one, and no longer good. A
+    /// purpose that comes again so soon names its occasion: "Pay:" and the
+    /// payment's id, say.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
     /// let ada = try! await users.create(userName: "ada")
     /// let code = users.oneTimeCode(for: ada, purpose: "Confirm")
-    /// assert(code.count == 6 && users.verifyOneTimeCode(code, for: ada, purpose: "Confirm"))
-    /// assert(!users.verifyOneTimeCode(code, for: ada, purpose: "Delete"))
+    /// assert(!(try! await users.verifyOneTimeCode(code, for: ada, purpose: "Delete")))
+    /// assert(code.count == 6 && (try! await users.verifyOneTimeCode(code, for: ada, purpose: "Confirm")))
+    /// do {
+    ///     _ = try await users.verifyOneTimeCode(code, for: ada, purpose: "Confirm")
+    /// } catch {
+    ///     assert(error == .CodeUsed)
+    /// }
     /// ```
     public fn oneTimeCode(for user: User, purpose: String) -> String {
         return oneTimeTotp(user, purpose).code(at: now)
     }
 
     /// Whether the code is one of `oneTimeCode(for:purpose:)`, of the user
-    /// and purpose, not yet expired. Compared in constant time.
-    public fn verifyOneTimeCode(_ code: String, for user: User, purpose: String) -> Bool {
-        return oneTimeTotp(user, purpose).verify(compactCode(code), at: now, window: 2) != none
+    /// and purpose, not yet expired: compared in constant time, and taken,
+    /// if so. Throws `CodeUsed` for one taken before, which the options'
+    /// `singleUses` remembers.
+    public fn verifyOneTimeCode(_ code: String, for user: User, purpose: String) async throws(IdentityError) -> Bool {
+        let now = now
+        let totp = oneTimeTotp(user, purpose)
+        guard let step = totp.verify(compactCode(code), at: now, window: oneTimeCodeWindow) else {
+            return false
+        }
+
+        // Good until the window is past its step.
+        let end = UtcDateTime.fromUnix((step + oneTimeCodeWindow + 1) * totp.period.totalSeconds)
+        if !(try await options.singleUses.take(codeKey(totp, step), of: user.id, until: end.adding(singleUseMargin), at: now)) {
+            throw .CodeUsed
+        }
+
+        return true
     }
 
-    /// The code to send a user who signs in by the method: to their
-    /// address, or their phone. Traps for the authenticator's or a recovery
-    /// code, which are not sent.
-    public fn twoFactorCode(for user: User, method: TwoFactorMethod) -> String {
+    /// The code to send a user who signs in by the method, to their address
+    /// or their phone: for the `RequiresTwoFactor` challenge they were
+    /// given, and no other, so that one intercepted is of no use elsewhere
+    /// and is used up with the challenge. Traps for the authenticator's or a
+    /// recovery code, which are not sent.
+    public fn twoFactorCode(for user: User, challenge: String, method: TwoFactorMethod) -> String {
         precondition(method == .Email || method == .Phone, "an authenticator's code and a recovery code are not sent")
-        return oneTimeCode(for: user, purpose: method == .Email ? "TwoFactor:Email" : "TwoFactor:Phone")
+        return oneTimeCode(for: user, purpose: twoFactorPurpose(method, challenge))
     }
 
     /// The user whose password a `RequiresTwoFactor` challenge is of, while
-    /// it is good: to send them a code. None, if it is not good.
+    /// it is good: to send them a code. None, if it is not good. Throws
+    /// `ChallengeUsed` for one they signed in by.
     public fn twoFactorUser(challenge: String) async throws(IdentityError) -> User? {
         let parts = challenge.split('.')
-        if parts.count != 2 {
+        if parts.count != 3 {
             return none
         }
+
+        try await refuseUsed(parts[1].utf8Bytes())
 
         var id = ""
         do {
@@ -221,7 +253,7 @@ extension UserManager {
             return none
         }
 
-        return verifyToken(parts[1], for: user, purpose: "TwoFactorSignIn", lifetime: options.twoFactorLifetime) ? user : none
+        return verifyToken(parts[2], for: user, purpose: twoFactorSignIn(parts[1]), lifetime: options.twoFactorLifetime) ? user : none
     }
 
     /// The user of the challenge signed in by the second factor: `Success`;
@@ -229,6 +261,12 @@ extension UserManager {
     /// for a challenge that is not good (expired, say), and for a code sent
     /// to an address or a phone not confirmed; `LockedOut` without the
     /// code checked; and as `signIn(_:password:from:)` has it of a client.
+    ///
+    /// A challenge signs in once, and so does a code: throws
+    /// `ChallengeUsed`, with no code checked, for a challenge signed in by,
+    /// and `CodeUsed` for an authenticator's code taken before, which counts
+    /// as one that is not right does. A code that is not right leaves the
+    /// challenge good, for another try.
     ///
     /// ```sable
     /// let users = UserManager(store: MemoryUserStore(), hasher: .pbkdf2Sha256(iterations: 1000))
@@ -249,7 +287,18 @@ extension UserManager {
             return refused
         }
 
-        guard let user = try await twoFactorUser(challenge: challenge) else {
+        var found: User? = none
+        do {
+            found = try await twoFactorUser(challenge: challenge)
+        } catch {
+            if error == .ChallengeUsed {
+                countFailure(client)
+            }
+
+            throw error
+        }
+
+        guard let user = found else {
             countFailure(client)
             return .Failed
         }
@@ -258,18 +307,35 @@ extension UserManager {
             return refused
         }
 
-        let passed = match method {
-            case .Authenticator => try await verifyAuthenticatorCode(user, code)
-            case .RecoveryCode  => try await redeemRecoveryCode(user, code)
-            case .Email         => user.emailConfirmed && verifyOneTimeCode(code, for: user, purpose: "TwoFactor:Email") ? user : none
-            case .Phone         => user.phoneNumberConfirmed && verifyOneTimeCode(code, for: user, purpose: "TwoFactor:Phone") ? user : none
+        var passed: User? = none
+        var used = false
+        do {
+            passed = match method {
+                case .Authenticator => try await verifyAuthenticatorCode(user, code)
+                case .RecoveryCode  => try await redeemRecoveryCode(user, code)
+                case .Email         => user.emailConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
+                case .Phone         => user.phoneNumberConfirmed && isOneTimeCode(code, user, twoFactorPurpose(method, challenge)) ? user : none
+            }
+        } catch {
+            if error != .CodeUsed {
+                throw error
+            }
+
+            used = true
         }
 
         guard let checked = passed else {
             countFailure(client)
-            return try await failed(user)
+            let result = try await failed(user)
+            if used && result == .Failed {
+                throw .CodeUsed
+            }
+
+            return result
         }
 
+        // Of two sign-ins by it at once, one takes it.
+        try await takeChallenge(challenge.split('.')[1].utf8Bytes(), of: user, lifetime: options.twoFactorLifetime)
         return try await succeeded(checked)
     }
 
@@ -290,7 +356,8 @@ extension UserManager {
     /// assert(changed.phoneNumber == "+15555550100" && changed.phoneNumberConfirmed)
     /// ```
     public fn changePhoneNumber(_ user: User, to phoneNumber: String, code: String) async throws(IdentityError) -> User {
-        if !verifyOneTimeCode(code, for: user, purpose: "ChangePhoneNumber:" + phoneNumber) {
+        // Good once by the stamp it changes: no need to remember it.
+        if !isOneTimeCode(code, user, "ChangePhoneNumber:" + phoneNumber) {
             throw .InvalidCode
         }
 
@@ -301,10 +368,18 @@ extension UserManager {
         return try await save(changed)
     }
 
-    // The challenge a user who gave their password is given: their id and a
-    // token of them, good for the options' two-factor lifetime.
+    // The challenge a user who gave their password is given: their id, a
+    // nonce, by which it is remembered once used, and a token of both, good
+    // for the options' two-factor lifetime.
     fn twoFactorChallenge(_ user: User) -> String {
-        return Base64.encode(user.id.utf8Bytes(), alphabet: .UrlSafe, padding: false) + "." + token(for: user, purpose: "TwoFactorSignIn")
+        let nonce = base64Url(SecureRandom.bytes(16))
+        return base64Url(user.id.utf8Bytes()) + "." + nonce + "." + token(for: user, purpose: twoFactorSignIn(nonce))
+    }
+
+    // Whether the code is the user's for the purpose, taken or not: for
+    // what is good once by something else.
+    fn isOneTimeCode(_ code: String, _ user: User, _ purpose: String) -> Bool {
+        return oneTimeTotp(user, purpose).verify(compactCode(code), at: now, window: oneTimeCodeWindow) != none
     }
 
     // The TOTP of a user's one-time codes for a purpose: its key an HMAC of
@@ -320,6 +395,20 @@ extension UserManager {
 
         return Totp(key: SymmetricKey(mac.finalize().bytes), period: .minutes(3), algorithm: .Sha256)
     }
+}
+
+// How many periods of a one-time code's, either way, it is good for.
+let oneTimeCodeWindow: Int = 2
+
+// What a two-factor challenge's token is for. The nonce as it is written:
+// another text of the same bytes is of another token.
+fn twoFactorSignIn(_ nonce: String) -> String {
+    return "TwoFactorSignIn:" + nonce
+}
+
+// What a code sent for a two-factor challenge is for.
+fn twoFactorPurpose(_ method: TwoFactorMethod, _ challenge: String) -> String {
+    return (method == .Email ? "TwoFactor:Email:" : "TwoFactor:Phone:") + challenge
 }
 
 // A code as typed, its spaces and dashes left out.

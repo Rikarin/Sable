@@ -1212,6 +1212,19 @@ static bool signal_raise(int number) {
     return false;
 }
 
+// A process told to ignore Ctrl+C is never told of one.
+static bool signal_ignored(int number) {
+    (void)number;
+    return false;
+}
+
+// As the system's own handler ends a process at any of the console's events.
+static void signal_end(int number) {
+    (void)number;
+    terminal_restore();
+    ExitProcess((UINT)STATUS_CONTROL_C_EXIT);
+}
+
 // ---- Service managers ------------------------------------------------------
 
 // A service's dispatcher takes a thread of its own for the service's life,

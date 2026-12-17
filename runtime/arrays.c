@@ -64,6 +64,16 @@ static const SableTypeMetadata *witnessed_element(const SableMetadata *type) {
     return ((const SableArrayInstance *)(const void *)type)->element;
 }
 
+// What copies an array's element of a @noncopy type: nothing may. An array
+// written while a slice holds its buffer would copy the elements, and both
+// would then destroy each (#1046). At the write, whose place the compiled
+// code has stored.
+void sable_array_refuse_copy(void *destination, const void *source) {
+    (void)destination;
+    (void)source;
+    trap_here("an array of @noncopy values changed while a slice of it is kept");
+}
+
 static void element_copy(const SableMetadata *type, void *destination, const void *source) {
     if (type->copy_element == witnessed_element_copy) {
         const SableTypeMetadata *element = witnessed_element(type);
@@ -92,6 +102,22 @@ static void elements_copy(const SableMetadata *type, char *destination, const ch
     for (int64_t i = 0; i < count; i++) {
         element_copy(type, destination + i * size, source + i * size);
     }
+}
+
+static bool uniquely_held(const SableArray *array);
+
+// A run of elements moved or copied to storage that holds none yet. They are
+// moved where the buffer they are in is given up for it and nothing else
+// holds it: it is left with none, and frees its room as it is let go of.
+static void elements_take(const SableMetadata *type, char *destination, SableArray *buffer, int64_t start, int64_t count) {
+    int64_t size = type->element_size;
+    if (start != 0 || count != buffer->count || buffer->header.type == &sable_lent_array_metadata || !uniquely_held(buffer)) {
+        elements_copy(type, destination, buffer->elements + start * size, count);
+        return;
+    }
+
+    memcpy(destination, buffer->elements, (size_t)(count * size));
+    buffer->count = 0;
 }
 
 static void element_destroy(const SableMetadata *type, void *element) {
@@ -126,11 +152,12 @@ static SableArrayInstance *array_instance(const SableTypeMetadata *element) {
 
     // Named as Sable writes it, as the compiler names one it knows
     // (TypeMetadata.displayName, #894): 'Int[]', 'Int[:]'; a function, a
-    // union or an existential in parentheses, '(() -> Int)[]'.
+    // union or an existential in parentheses, '(() -> Int)[]', but not a
+    // recursive union, which has its alias's name.
     SableArrayInstance *made = calloc(1, sizeof *made);
     const char *element_name = type_name_of(element) == NULL ? "" : type_name_of(element);
     size_t length = strlen(element_name);
-    bool wrapped = element->kind == SABLE_KIND_FUNCTION || (element->flags & SABLE_TYPE_STRUCTURAL) != 0 || strncmp(element_name, "any ", 4) == 0;
+    bool wrapped = element->kind == SABLE_KIND_FUNCTION || ((element->flags & SABLE_TYPE_STRUCTURAL) != 0 && strstr(element_name, " | ") != NULL) || strncmp(element_name, "any ", 4) == 0;
     size_t start = wrapped ? 1 : 0;
     size_t end = start + length + (wrapped ? 1 : 0);
     char *name = malloc(end + 3);
@@ -380,7 +407,6 @@ typedef struct RegionArray {
     int64_t depth;                     // how many nested blocks of the region were open when it was made
 } RegionArray;
 
-static bool uniquely_held(const SableArray *array);
 static void share_copy(SableArray *copy, const SableArray *array);
 
 static inline bool in_region(const SableArray *array) {
@@ -592,7 +618,8 @@ static bool is_mapped(const SableArray *array) {
     return array->header.type == &mapped_metadata || array->header.type == &mapped_writable_metadata;
 }
 
-// Whether the array is the only reference to a buffer it may change.
+// Whether the array is the only reference to a buffer it may change: never
+// so for an immortal one, whose count is not one.
 static bool uniquely_held(const SableArray *array) {
     return strong_count(&array->header) == 1 && !is_mapped(array);
 }
@@ -685,7 +712,7 @@ static SableArray *unique(SableArray **slot, const SableMetadata *type, int64_t 
 // releases seen. What the buffer holds stays shared, as a buffer that is
 // not may hold; stored anywhere another thread reaches, it is shared again.
 void sable_array_unshare(SableArray *array) {
-    if (array != NULL && strong_count(&array->header) == 1 && (object_flags(&array->header) & SABLE_IMMORTAL) == 0) {
+    if (array != NULL && strong_count(&array->header) == 1) {
         flags_clear(&array->header, SABLE_SHARED);
     }
 }
@@ -806,31 +833,48 @@ void sable_frame_array_truncate(SableArray *array, const SableMetadata *type, in
     array->count = count;
 }
 
-// A run of another array's elements added at the end, each copied, grown as
-// sable_array_append_all grows an array. The run is never its own: one that
-// is sliced and grows is moved to the heap before it grows while a slice
-// holds it (StackHeaders.findArrays). Leaving the frame's room, it is grown
+// Room for so many elements more in a frame array, grown as
+// sable_array_append_all grows an array. Leaving the frame's room, it is grown
 // from what it holds, as an array of the heap holding as many, its capacity
 // its count, would be: not by half the room again, which an array of the
 // heap never had (19 Ints appended to '[]' took 24, not 19), as
 // sable_frame_array_grow does for one element (#807).
-void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
-    if (count == 0) {
-        return;
-    }
-
-    int64_t size = type->element_size;
+static void frame_array_make_room(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, int64_t count) {
     SableArray *array = *slot;
     if (array->count + count > array->capacity) {
         int64_t held = array == frame && frame->elements == room ? array->count : array->capacity;
         int64_t wanted = held + held / 2;
         wanted = wanted < array->count + count ? array->count + count : wanted;
         frame_array_resize(slot, type, frame, room, wanted < 4 ? 4 : wanted);
-        array = *slot;
+    }
+}
+
+// A run of another array's elements added at the end, each copied. The run is
+// never its own: one that is sliced and grows is moved to the heap before it
+// grows while a slice holds it (StackHeaders.findArrays).
+void sable_frame_array_append_all(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, const SableArray *buffer, int64_t start, int64_t count) {
+    if (count == 0) {
+        return;
     }
 
+    frame_array_make_room(slot, type, frame, room, count);
+    int64_t size = type->element_size;
+    SableArray *array = *slot;
     elements_copy(type, array->elements + array->count * size, buffer->elements + start * size, count);
     array->count += count;
+}
+
+// The same, of a run given up: moved where it can be (elements_take), and
+// the buffer it is in let go of.
+void sable_frame_array_append_taken(SableArray **slot, const SableMetadata *type, SableArray *frame, const char *room, SableArray *buffer, int64_t start, int64_t count) {
+    if (count != 0) {
+        frame_array_make_room(slot, type, frame, room, count);
+        SableArray *array = *slot;
+        elements_take(type, array->elements + array->count * type->element_size, buffer, start, count);
+        array->count += count;
+    }
+
+    sable_release(buffer);
 }
 
 // A frame array with no runtime header that its slices hold
@@ -965,6 +1009,20 @@ void sable_array_append_all(SableArray **slot, const SableMetadata *type, const 
     elements_copy(type, added, source, count);
     share_stored(array, type, added, count);
     array->count += count;
+}
+
+// The same, of a run given up: its elements moved where nothing else holds
+// the buffer it is in (elements_take), which is let go of.
+void sable_array_append_taken(SableArray **slot, const SableMetadata *type, SableArray *buffer, int64_t start, int64_t count) {
+    if (count != 0) {
+        SableArray *array = with_room(slot, type, count);
+        char *added = array->elements + array->count * type->element_size;
+        elements_take(type, added, buffer, start, count);
+        share_stored(array, type, added, count);
+        array->count += count;
+    }
+
+    sable_release(buffer);
 }
 
 // 'count' holes added at the end at once: zeros, which destroying, copying

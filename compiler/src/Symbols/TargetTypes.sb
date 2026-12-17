@@ -1,0 +1,327 @@
+module Compiler.Symbols
+
+// Which types are another type on another target (#1094): 'CLong' is an Int
+// on macOS and an I32 on Windows. A type written as one is, once bound, the
+// type it is here, so what says that a conversion changes nothing, or that a
+// test is always true, asks this first: it would be wrong elsewhere, and its
+// fix would not compile there.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+/// The names of the types that depend on the target, for one compilation:
+/// the aliases declared under an '#if' ('#if os(windows)' 'alias CLong =
+/// I32' '#else' 'alias CLong = Int'), and those of one of them, or made of
+/// one: 'alias Offset = CLong', 'alias Offsets = CLong[]'.
+///
+/// By name, not by symbol: another alias of the name, which is the same type
+/// everywhere, is then taken for one of them, and a report or two is lost.
+final class TargetTypes {
+    /// The module that has C's types, the only one of the library with
+    /// aliases that depend on the target; the others' files are not parsed
+    /// to look.
+    static let interop = "Sable.Interop"
+
+    let names: Set<String>
+
+    /// Where the branches of each file's '#if's are.
+    var conditional: Dictionary<SyntaxNode, TextSpan[>..]> = [:]
+
+    init(_ compilation: Compilation) {
+        var aliases: AliasDeclarationSyntax[>..] = []
+        for unit in compilation.modules {
+            TargetTypes.addAliases(unit.members, unit.name == TargetTypes.interop, &aliases)
+        }
+
+        var regions: Dictionary<SyntaxNode, TextSpan[>..]> = [:]
+        var found = Set<String>()
+        for declared in aliases {
+            if TargetTypes.isConditional(declared.node, &regions) {
+                found.insert(declared.identifier.text)
+            }
+        }
+
+        // An alias of one of them is one too, however far.
+        var changed = !found.isEmpty
+        while changed {
+            changed = false
+            for declared in aliases {
+                if !found.contains(declared.identifier.text) && TargetTypes.names(declared.type.node, found) {
+                    found.insert(declared.identifier.text)
+                    changed = true
+                }
+            }
+        }
+
+        names = found
+        conditional = regions
+    }
+
+    static fn addAliases(_ members: Symbol[>..], _ parses: Bool, _ aliases: inout AliasDeclarationSyntax[>..]) {
+        for member in members {
+            if member.source != none && !parses {
+                continue
+            }
+
+            if let type = member as? NamedTypeSymbol {
+                TargetTypes.addAliases(type.members, parses, &aliases)
+            } else if member is AliasSymbol, let node = member.declaringSyntax.first, let declared = AliasDeclarationSyntax.cast(node) {
+                aliases.append(declared)
+            }
+        }
+    }
+
+    /// Whether a type, or another node, names one of the types anywhere in
+    /// it: 'CLong', 'RawPtr<CLong>', 'CLong[]', '(CLong) -> ()'.
+    fn named(in node: SyntaxNode) -> Bool => TargetTypes.names(node, names)
+
+    static fn names(_ node: SyntaxNode, _ names: Set<String>) -> Bool =>
+        !names.isEmpty && node.descendantTokens().contains(where: { $0.kind == SableKind.IdentifierToken.raw && names.contains($0.text) })
+
+    /// Whether a node is in a branch of an '#if': where the condition does
+    /// not hold, another declaration stands for it, or none. Not for what is
+    /// in the branch too ('from'): it is compiled where the node is.
+    static fn isConditional(_ node: SyntaxNode, from use: SyntaxNode? = none, _ regions: inout Dictionary<SyntaxNode, TextSpan[>..]>) -> Bool {
+        let root = TargetTypes.rootOf(node)
+        if regions[root] == none {
+            regions[root] = TargetTypes.branches(root)
+        }
+
+        let start = node.span.start
+        var inside: Int? = none
+        if let given = use, TargetTypes.rootOf(given) == root {
+            inside = given.span.start
+        }
+
+        return (regions[root] ?? []).contains(where: { branch in
+            TargetTypes.holds(branch, start) && !(inside.map({ TargetTypes.holds(branch, $0) }) ?? false)
+        })
+    }
+
+    private static fn holds(_ branch: TextSpan, _ position: Int) -> Bool => branch.start <= position && position < branch.end
+
+    private static fn rootOf(_ node: SyntaxNode) -> SyntaxNode {
+        var root = node
+        while let parent = root.parent {
+            root = parent
+        }
+
+        return root
+    }
+
+    /// From each '#if' of a file to its '#endif'.
+    private static fn branches(_ root: SyntaxNode) -> TextSpan[>..] {
+        var found: TextSpan[>..] = []
+        var open: Int[>..] = []
+        for trivia in root.descendantTrivia() {
+            if trivia.kind != SableKind.DirectiveTrivia.raw {
+                continue
+            }
+
+            let line = trivia.text.trimmed()
+            if line.hasPrefix("#if") {
+                open.append(trivia.span.start)
+            } else if line.hasPrefix("#endif"), !open.isEmpty {
+                found.append(TextSpan(from: open.removeLast(), to: trivia.span.start))
+            }
+        }
+
+        return found
+    }
+}
+
+/// Whether the type of a bound expression depends on the target: what it
+/// reads or calls is declared of such a type, or under an '#if'. Bound, it
+/// is an Int as any other, so this goes by what its parts' declarations say.
+///
+/// Where that cannot be told - a closure's parameter with no type written -
+/// it does if its type is one that such an alias is somewhere: the question
+/// is whether to say that something is useless, and not saying it is safe.
+struct TargetDependence {
+    let types: TargetTypes
+
+    /// Where it is asked: what is under the same '#if' is as it is here.
+    let use: SyntaxNode
+
+    /// The bound node of a local's initial value, which its type is of.
+    let bound: (SyntaxNode) -> BoundNode?
+
+    /// The locals being asked about, whose values may name one another.
+    var asked = Set<Symbol>()
+
+    init(_ types: TargetTypes, from use: SyntaxNode, _ bound: @escaping (SyntaxNode) -> BoundNode?) {
+        self.types = types
+        self.use = use
+        self.bound = bound
+    }
+
+    mutating fn of(_ node: BoundNode) -> Bool {
+        if types.names.isEmpty || node is BoundLiteral {
+            return false
+        }
+
+        if let conversion = node as? BoundConversion {
+            if let cast = CastExpressionSyntax.cast(conversion.syntax) {
+                return types.named(in: cast.type.node)
+            }
+
+            return of(conversion.operand)
+        }
+
+        if let local = node as? BoundLocalAccess {
+            return ofLocal(local.local)
+        }
+
+        if let access = node as? BoundParameterAccess {
+            if let node = access.parameter.declaringSyntax.first, let parameter = ParameterSyntax.cast(node) {
+                return types.named(in: parameter.type.node)
+            }
+
+            return mayBe(access.type)
+        }
+
+        if let access = node as? BoundFieldAccess {
+            if declares(access.field) {
+                return true
+            }
+
+            // 'box.value' is what the box is of.
+            guard let receiver = access.receiver else {
+                return types.named(in: access.syntax)
+            }
+
+            return !access.type.equals(access.field.type) && of(receiver)
+        }
+
+        if let call = node as? BoundCall {
+            // 'CLong(3)', 'Box<CLong>(x)', 'read<CLong>()'.
+            if declares(call.function) || (TargetDependence.callee(call.syntax).map({ types.named(in: $0) }) ?? false) {
+                return true
+            }
+
+            return !call.type.equals(call.function.returnType) && anyOf(call.children)
+        }
+
+        return anyOf(node.children)
+    }
+
+    private mutating fn anyOf(_ nodes: BoundNode[>..]) -> Bool {
+        for node in nodes {
+            if of(node) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// What a call names: 'CLong' of 'CLong(3)'.
+    private static fn callee(_ syntax: SyntaxNode) -> SyntaxNode? => InvocationExpressionSyntax.cast(syntax).map({ $0.expression.node })
+
+    /// A local's type is the one written, or its value's.
+    private mutating fn ofLocal(_ local: LocalSymbol) -> Bool {
+        if !asked.insert(local) {
+            return false
+        }
+
+        var at = local.declaringSyntax.first
+        if let node = at, TargetTypes.isConditional(node, from: use, &types.conditional) {
+            return true
+        }
+
+        while let node = at {
+            if let declarator = VariableDeclaratorSyntax.cast(node) {
+                if let annotation = declarator.typeAnnotation {
+                    return types.named(in: annotation.node)
+                }
+
+                guard let value = declarator.initializer else {
+                    break
+                }
+
+                return ofValue(value.value.node, local.type)
+            }
+
+            if let statement = LocalDeclarationStatementSyntax.cast(node) {
+                at = statement.declarator.node
+                continue
+            }
+
+            if let condition = OptionalBindingConditionSyntax.cast(node) {
+                at = condition.declarator.node
+                continue
+            }
+
+            if let loop = ForStatementSyntax.cast(node) {
+                return ofValue(loop.sequence.node, local.type)
+            }
+
+            if StatementSyntax.cast(node) != none || ExpressionSyntax.cast(node) != none {
+                break
+            }
+
+            at = node.parent
+        }
+
+        return mayBe(local.type)
+    }
+
+    private mutating fn ofValue(_ syntax: SyntaxNode, _ type: TypeSymbol) -> Bool {
+        guard let value = bound(syntax) else {
+            return types.named(in: syntax) || mayBe(type)
+        }
+
+        return of(value)
+    }
+
+    /// Whether a function's result, or a property, is declared of such a
+    /// type, or is another declaration on another target.
+    private mutating fn declares(_ symbol: Symbol) -> Bool {
+        guard let node = symbol.declaringSyntax.first else {
+            return false
+        }
+
+        if TargetTypes.isConditional(node, from: use, &types.conditional) {
+            return true
+        }
+
+        return declaredType(node).contains(where: { types.named(in: $0) })
+    }
+
+    /// The type written for what a declaration gives: not its parameters'
+    /// or its body's.
+    private fn declaredType(_ node: SyntaxNode) -> SyntaxNode[>..] {
+        var found: SyntaxNode[>..] = []
+        for child in node.childNodes {
+            if child.isList || VariableDeclaratorSyntax.cast(child) != none {
+                found.append(contentsOf: declaredType(child))
+            } else if TypeAnnotationSyntax.cast(child) != none || ReturnClauseSyntax.cast(child) != none {
+                found.append(child)
+            }
+        }
+
+        return found
+    }
+
+    /// Whether a type is, or has in it, one that C's types are somewhere.
+    private fn mayBe(_ type: TypeSymbol) -> Bool {
+        var word = TextBuilder()
+        for c in type.toDisplayString() + " " {
+            if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' {
+                word.append(c)
+                continue
+            }
+
+            match word.build() {
+                case "Int", "UInt", "I8", "U8", "U16", "I32", "U32" => return true
+                default                                             => { }
+            }
+
+            word = TextBuilder()
+        }
+
+        return false
+    }
+}

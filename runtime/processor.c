@@ -110,6 +110,7 @@ enum {
     INSTRUCTIONS_AES256 = 1 << 7,               // VAES and VPCLMULQDQ with AVX2: two blocks at a time
     INSTRUCTIONS_AES512 = 1 << 8,               // those with AVX-512: four
     INSTRUCTIONS_SHA3 = 1 << 9,                 // ARMv8.2's SHA3: Keccak's steps
+    INSTRUCTIONS_MULTIPLY_ADD52 = 1 << 10,      // AVX-512's IFMA: eight products of 52 bits
     INSTRUCTIONS_ASKED = 1 << 30,
 };
 
@@ -138,6 +139,10 @@ static int32_t instructions_found(void) {
     bool aes = (found & INSTRUCTIONS_AES) && (found & INSTRUCTIONS_CARRYLESS_MULTIPLY);
     if (aes && (features & PROCESSOR_AVX2) && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (c >> 9 & 1) && (c >> 10 & 1)) {
         found |= INSTRUCTIONS_AES256 | ((features & PROCESSOR_AVX512) ? INSTRUCTIONS_AES512 : 0);
+    }
+
+    if (vectors && (features & PROCESSOR_AVX512) && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 21 & 1)) {
+        found |= INSTRUCTIONS_MULTIPLY_ADD52;
     }
 
     return found;

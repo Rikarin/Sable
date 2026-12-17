@@ -1,0 +1,214 @@
+module Main
+
+// A command stopped from outside: by Ctrl-C, by a runner that has waited long
+// enough, by its terminal closing (#1035).
+
+import Compiler.CodeGen
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Time
+
+/// Whether this process was started ignoring a signal, as a shell starts a
+/// background job (an interrupt) and 'nohup' a program (a hangup): 1 or 0.
+@extern("c", "sable_signal_ignored")
+fn signalIsIgnored(_ signal: Int) -> Int
+
+/// Ends this process as the signal does one that does not catch it.
+@extern("c", "sable_signal_end")
+fn endBySignal(_ signal: Int)
+
+/// What a signal to end does to 'sable build', 'run', 'test' and 'bench':
+/// what the command started ends, what it wrote to the temporary directory
+/// goes (Scratch), and the command ends as the signal would have ended it,
+/// so that a shell, or whoever waits for it, is told so.
+///
+/// While the program of 'sable run' runs, the signal is the program's: it may
+/// end for it in its own time, or go on. 'sable run' waits, and where the
+/// program ended by the signal does so too; where it ended some other way,
+/// that is its exit code, as without a signal.
+struct Interrupts {
+    struct State {
+        /// The program 'sable run' runs, while it does.
+        var program: Child? = none
+
+        /// The last signal that came, and has not been answered.
+        var came: Signal? = none
+
+        var isStopping = false
+
+        init() { }
+    }
+
+    static let state: Mutex<State> = Mutex(State())
+
+    /// From now on, answers the signals to end; one this process was started
+    /// ignoring it still ignores.
+    static fn watch() {
+        let wanted = [Signal.Interrupt, .Terminate, .Quit, .Hangup].filter { signalIsIgnored($0.number) == 0 }
+        guard !wanted.isEmpty, let signals = try? Signals.on(wanted) else {
+            return
+        }
+
+        _ = Task.detached {
+            for await signal in signals {
+                Interrupts.heard(signal)
+            }
+        }
+    }
+
+    static fn heard(_ signal: Signal) {
+        let running = Interrupts.state.withLock { (state: inout State) in
+            state.came = signal
+            return state.program
+        }
+
+        if running == none {
+            Interrupts.stop(signal)
+        }
+
+        // What a terminal or a console sends, it sends to the program too. Any
+        // other signal was sent to this process alone.
+        #if !os(windows)
+        let byKey = signal == .Interrupt || signal == .Quit
+        if !byKey || !(Console.isInputTerminal || Console.isOutputTerminal || Console.isErrorTerminal) {
+            _ = try? running!.signal(signal)
+        }
+        #endif
+    }
+
+    /// Runs the program of 'sable run' to its end.
+    static fn run(_ command: Command) throws(ProcessError) -> ExitStatus {
+        let program = try Interrupts.start(command)
+        return Interrupts.ended(try Thread.blockOn { try await program.wait() })
+    }
+
+    /// Starts it: from now on until 'ended' the signals are its own.
+    static fn start(_ command: Command) throws(ProcessError) -> Child {
+        let started = try Interrupts.state.withLock { (state: inout State) throws(ProcessError) -> Child? in
+            if state.came != none {
+                return none
+            }
+
+            let program = try command.spawn()
+            state.program = program
+            return program
+        }
+
+        guard let program = started else {
+            Interrupts.waitForEnd()
+        }
+
+        return program
+    }
+
+    /// Its status, once it has ended; where a signal that came ended it, so
+    /// it does this command, which does not return.
+    static fn ended(_ status: ExitStatus) -> ExitStatus {
+        let last = Interrupts.state.withLock { (state: inout State) in
+            let came = state.came
+            state.program = none
+            state.came = none
+            return came
+        }
+
+        if let signal = last, Interrupts.isByInterrupt(status) {
+            Interrupts.stop(signal)
+        }
+
+        return status
+    }
+
+    /// Whether a program ended as one does that does not catch a signal to
+    /// end: on Windows, by the console's event (STATUS_CONTROL_C_EXIT).
+    static fn isByInterrupt(_ status: ExitStatus) -> Bool {
+        #if os(windows)
+        return status.code == 0xC000013A
+        #else
+        return status.signal != none
+        #endif
+    }
+
+    /// Nothing more is said once the command is being ended: what clang or a
+    /// harness had not done when it was is no failure of the program's.
+    static fn keepQuiet() {
+        if Interrupts.state.withLock({ (state: inout State) in state.isStopping }) {
+            Interrupts.waitForEnd()
+        }
+    }
+
+    /// The command has done what it does: it returns, unless a signal came
+    /// and is ending it.
+    static fn finish() {
+        if Interrupts.state.withLock({ (state: inout State) in state.came != none }) {
+            Interrupts.waitForEnd()
+        }
+    }
+
+    /// Ends the command, whatever it is doing.
+    static fn stop(_ signal: Signal) -> Never {
+        let isFirst = Interrupts.state.withLock { (state: inout State) in
+            let first = !state.isStopping
+            state.came = signal
+            state.isStopping = true
+            return first
+        }
+
+        if !isFirst {
+            Interrupts.waitForEnd()
+        }
+
+        Interrupts.endStarted()
+        Scratch.remove()
+        endBySignal(signal.number)
+        Interrupts.waitForEnd()
+    }
+
+    /// Another thread is ending this process.
+    static fn waitForEnd() -> Never {
+        while true {
+            Thread.sleep(.seconds(1))
+        }
+    }
+
+    /// Ends what this process has started, clang or a harness: asked to, as a
+    /// 'sable' among them removes what it wrote too, and what has not within
+    /// two seconds is killed. On Windows the console's event went to them all.
+    static fn endStarted() {
+        #if !os(windows)
+        guard let processes = try? Process.list() else {
+            return
+        }
+
+        var started: RunningProcess[>..] = []
+        var parents: Int[>..] = [Process.id()]
+        while !parents.isEmpty {
+            let parent = parents.removeLast()
+            for process in processes {
+                if process.parentId == parent {
+                    started.append(process)
+                    parents.append(process.id)
+                }
+            }
+        }
+
+        for process in started {
+            _ = try? process.signal(.Terminate)
+        }
+
+        let clock = Stopwatch(clock: MonotonicClock())
+        while started.contains(where: { !$0.hasExited() }) {
+            if clock.elapsed.totalMilliseconds > 2_000 {
+                for process in started {
+                    _ = try? process.kill()
+                }
+
+                return
+            }
+
+            Thread.sleep(.milliseconds(10))
+        }
+        #endif
+    }
+}

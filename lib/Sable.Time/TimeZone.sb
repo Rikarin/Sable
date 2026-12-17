@@ -119,7 +119,8 @@ public struct TimeZone: Hashable {
     /// assert(newYork.offsets(for: skipped) == .Gap(before: .hours(-5), after: .hours(-4)))
     /// ```
     public fn offsets(for local: LocalDateTime) -> AmbiguousOffset {
-        let l = local.localSeconds
+        // In seconds as if in UTC, or turns of the calendar from them.
+        let l = nearDay(local.date.daysSinceEpoch) * 86400 + local.time.secondOfDay
         // Every offset the zone has two days either side, with when it
         // began; the local time is at one of them where that offset is the
         // zone's at the moment it makes.
@@ -172,7 +173,7 @@ public struct TimeZone: Hashable {
     }
 
     /// The first change of the zone's clocks after the moment; none when
-    /// they never change again.
+    /// they never change again, or after the last a `UtcDateTime` holds.
     public fn nextTransition(after instant: UtcDateTime) -> ZoneTransition? {
         if let change = data.nextChange(after: instant.secondsSinceEpoch) {
             return change.transition()
@@ -182,7 +183,8 @@ public struct TimeZone: Hashable {
     }
 
     /// The last change of the zone's clocks before the moment; none when
-    /// they never changed before it.
+    /// they never changed before it, or before the first a `UtcDateTime`
+    /// holds.
     ///
     /// ```sable skip(if: TimeZone.identifiers().isEmpty, "there is no time zone database")
     /// let kolkata = try! TimeZone.find("Asia/Kolkata")
@@ -191,8 +193,13 @@ public struct TimeZone: Hashable {
     /// assert(kolkata.previousTransition(before: now)!.instant.year == 1945)
     /// ```
     public fn previousTransition(before instant: UtcDateTime) -> ZoneTransition? {
-        let seconds = instant.nanosecond > 0 ? instant.secondsSinceEpoch + 1 : instant.secondsSinceEpoch
-        if let change = data.previousChange(before: seconds) {
+        // At the second itself only where the moment is into it.
+        let (last, isPast) = instant.secondsSinceEpoch.overflowingSub(instant.nanosecond > 0 ? 0 : 1)
+        if isPast {
+            return none
+        }
+
+        if let change = data.previousChange(at: last) {
             return change.transition()
         }
 
@@ -305,27 +312,27 @@ final class TimeZoneData {
         return none
     }
 
-    /// The last change before seconds since the epoch.
-    fn previousChange(before seconds: Int) -> ZoneChange? {
+    /// The last change at or before seconds since the epoch.
+    fn previousChange(at seconds: Int) -> ZoneChange? {
         let n = times.count
         if let rule = self.rule {
-            if let change = rule.previousChange(before: seconds) {
+            if let change = rule.previousChange(at: seconds) {
                 if n == 0 || change.at > times[n - 1] {
                     return change
                 }
             }
         }
 
-        if n == 0 || seconds <= times[0] {
+        if n == 0 || seconds < times[0] {
             return none
         }
 
-        // The last change before the moment.
+        // The last of them not after the moment.
         var low = 0
         var high = n
         while high - low > 1 {
             let middle = low + (high - low) / 2
-            if times[middle] < seconds {
+            if times[middle] <= seconds {
                 low = middle
             } else {
                 high = middle

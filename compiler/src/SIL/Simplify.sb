@@ -93,8 +93,8 @@ public final class Simplify: SilFunctionPass {
             case 8  => return Simplify.simplifyArguments(function)
             case 9  => return Simplify.eliminateCommonSubexpressions(function)
             case 10 => return Simplify.reuseThroughArguments(function)
-            case 11 => return Simplify.directCalls(function)
-            case 12 => return Simplify.directWitnesses(function)
+            case 11 => return Simplify.directCalls(function, LiveUses(function))
+            case 12 => return Simplify.directWitnesses(function, LiveUses(function))
             default => return Simplify.foldBoxProjections(function)
         }
     }
@@ -106,10 +106,9 @@ public final class Simplify: SilFunctionPass {
     /// code directly, passing no context: LLVM can then inline it. The
     /// closure is found through the struct it was put in, and a local slot
     /// stored once, before the call, with what holds it.
-    static fn directCalls(_ function: SilFunction) -> Bool {
+    static fn directCalls(_ function: SilFunction, _ uses: LiveUses) -> Bool {
         var changed = false
         let dominators = DominatorsOnce(function)
-        var uses: Uses? = none
         for block in function.blocks {
             var i = 0
             while i < block.instructions.count {
@@ -119,9 +118,7 @@ public final class Simplify: SilFunctionPass {
                     continue
                 }
 
-                let known = uses ?? Uses(function)
-                uses = known
-                guard let closure = Simplify.contextFree(instruction.operands[0], instruction, known, { dominators.get() }, 0), let code = closure.function as? FunctionRefInst else {
+                guard let closure = Simplify.contextFree(instruction.operands[0], instruction, uses, { dominators.get() }, 0), let code = closure.function as? FunctionRefInst else {
                     i += 1
                     continue
                 }
@@ -148,9 +145,10 @@ public final class Simplify: SilFunctionPass {
                 block.instructions[i] = direct
                 block.instructions.insert(noContext, at: i)
                 block.instructions.insert(target, at: i)
-                Uses.replace(function, instruction, direct)
+                uses.leave(instruction)
+                uses.enter(direct)
+                uses.replace(instruction, direct)
                 i += 2
-                uses = none
                 changed = true
                 i += 1
             }
@@ -165,14 +163,13 @@ public final class Simplify: SilFunctionPass {
     /// directly: the entry is a constant of the program. LLVM can then
     /// inline it. The table is found through the struct the existential is,
     /// and a local slot stored once before the call.
-    static fn directWitnesses(_ function: SilFunction) -> Bool {
+    static fn directWitnesses(_ function: SilFunction, _ uses: LiveUses) -> Bool {
         guard let silModule = function.owningModule else {
             return false
         }
 
         var changed = false
         let dominators = DominatorsOnce(function)
-        var uses: Uses? = none
         for block in function.blocks {
             for i in 0..<block.instructions.count {
                 guard let entry = block.instructions[i] as? BuiltinInst, entry.operands.count == 1, let type = entry.type as? FunctionType,
@@ -181,10 +178,8 @@ public final class Simplify: SilFunctionPass {
                 }
 
                 let tableValue = entry.operands[0]
-                let known = uses ?? Uses(function)
-                uses = known
                 let index = SilInterpreter.parseInteger(entry.name.slice(from: "witness_generic:".count, to: entry.name.count)) ?? -1
-                guard let table = Simplify.knownTable(silModule, tableValue, entry, known, { dominators.get() }, 0), index < table.entries.count,
+                guard let table = Simplify.knownTable(silModule, tableValue, entry, uses, { dominators.get() }, 0), index < table.entries.count,
                     let witness = table.entries[index].function, let witnessType = table.entries[index].type, witnessType == type,
                     !(silModule.find(witness) == none && silModule.unit == none) else {
                     continue
@@ -192,8 +187,8 @@ public final class Simplify: SilFunctionPass {
 
                 let direct = SilEdit.placed(FunctionRefInst(witness, type), block, entry.location)
                 block.instructions[i] = direct
-                Uses.replace(function, entry, direct)
-                uses = none
+                uses.leave(entry)
+                uses.replace(entry, direct)
                 changed = true
             }
         }
@@ -202,7 +197,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The witness table a value is, when the function knows which: one code that knows the type refers to, an existential's made here, or a base of one.
-    static fn knownTable(_ silModule: SilModule, _ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilWitnessTable? {
+    static fn knownTable(_ silModule: SilModule, _ value: SilValue, _ at: SilInstruction, _ uses: LiveUses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilWitnessTable? {
         if depth > 8 {
             return none
         }
@@ -238,7 +233,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The type a metadata value describes, when it is a constant: directly, or as an existential's made here.
-    static fn knownType(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilType? {
+    static fn knownType(_ value: SilValue, _ at: SilInstruction, _ uses: LiveUses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilType? {
         if depth > 8 {
             return none
         }
@@ -301,7 +296,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The closure with no context a value is, when the function made it: directly, as a field of a struct it made, or through a slot stored once before 'at'.
-    static fn contextFree(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> PartialApplyInst? {
+    static fn contextFree(_ value: SilValue, _ at: SilInstruction, _ uses: LiveUses, _ dominators: () -> DominatorTree, _ depth: Int) -> PartialApplyInst? {
         if depth > 8 {
             return none
         }
@@ -322,7 +317,7 @@ public final class Simplify: SilFunctionPass {
     }
 
     /// The instruction a value was made by, seen through a borrow or copy of a local slot stored once, before 'at', and otherwise only read.
-    static fn made(_ value: SilValue, _ at: SilInstruction, _ uses: Uses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilValue {
+    static fn made(_ value: SilValue, _ at: SilInstruction, _ uses: LiveUses, _ dominators: () -> DominatorTree, _ depth: Int) -> SilValue {
         if depth > 8 {
             return value
         }

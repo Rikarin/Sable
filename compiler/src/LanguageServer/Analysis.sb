@@ -88,12 +88,29 @@ struct LspLibrary {
 
         return needed
     }
+
+    /// The files of the modules named and of those they import, the modules
+    /// 'reached' already left out.
+    static fn reach(_ names: String[>..], _ machine: Compiler.Syntax.ParseOptions, _ reached: inout Set<String>, _ each: (SourceFile) -> Void) {
+        var pending = names
+        var next = 0
+        while next < pending.count {
+            let name = pending[next]
+            next += 1
+            if !reached.insert(name) {
+                continue
+            }
+
+            for file in LspLibrary.module(name, machine) {
+                each(file)
+                pending.append(contentsOf: Library.importsOf(file))
+            }
+        }
+    }
 }
 
 /// A diagnostic as the C#'s record compares it: by code, severity, span
-/// and message. Read by compiler/tests alone, which the package's lint
-/// does not see.
-@allow(unused_internal)
+/// and message.
 fn sameDiagnostic(_ a: SableDiagnostic, _ b: SableDiagnostic) -> Bool {
     return a.code == b.code && a.severity == b.severity && a.span.start == b.span.start && a.span.length == b.span.length && a.message == b.message
 }
@@ -143,6 +160,11 @@ final class Analysis {
     /// The level of each lint in this package: its manifest's '[lints]'.
     var lintConfiguration: LintConfiguration = .`default`
 
+    /// The files that are linted (LanguageProject.linted), and the
+    /// package's files compiled apart from these.
+    var linted: PackageFiles? = none
+    var elsewhere: SourceFile[>..] = []
+
     /// The dependencies' files that are no document of the snapshot, what
     /// the generators wrote among them.
     var dependencies: SourceFile[>..] = []
@@ -151,6 +173,10 @@ final class Analysis {
     var documents: LspDocument[>..] = []
     var documentsByRoot: Dictionary<SyntaxNode, LspDocument> = [:]
     var library: SourceFile[>..] = []
+
+    /// 'library' and 'dependencies', to ask whether a file is one of them.
+    var librarySet = Set<SourceFile>()
+    var dependencySet = Set<SourceFile>()
     var generatedTrees: SourceFile[>..] = []
     var generatorDiagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
     var diagnostics: Dictionary<SourceFile, SableDiagnostic[>..]> = [:]
@@ -209,8 +235,9 @@ final class Analysis {
         }
 
         var own = trees
+        var included = Set(trees)
         for file in dependencies {
-            if !own.contains(where: { $0 === file }) {
+            if included.insert(file) {
                 own.append(file)
             }
         }
@@ -222,40 +249,57 @@ final class Analysis {
         // needs (Library.For, which leaves out the ones brought), and the
         // core's: a module none of whose needed files the workspace has
         // under their names is brought whole.
-        var neededBy: SourceFile[>..][>..] = []
-        var embedded: SourceFile[>..] = []
+        var needed: SourceFile[>..] = []
+        var known = Set<SourceFile>()
+        var standing: Dictionary<String, Set<String>> = [:]
+        var reached = Set([CoreLibrary.moduleName])
         for tree in own {
-            let needed = LspLibrary.forProgram([tree], machine)
-            neededBy.append(needed)
-            for file in needed {
-                if !embedded.contains(where: { $0 === file }) {
-                    embedded.append(file)
+            if let unit = CoreLibrary.moduleOf(tree), CoreLibrary.isStandardLibrary(unit) {
+                // Its own module's files but the one it stands for, and the
+                // modules below it: the same for each file of the module
+                // once another needs that one.
+                let needing = unit + "\n" + Library.importsOf(tree).joined(separator: " ")
+                if let before = standing[needing], before.count > 1 || before.contains(tree.fileName) {
+                    continue
                 }
+
+                if LspLibrary.module(unit, machine).contains(where: { $0.fileName == tree.fileName }) {
+                    standing[needing, default: Set<String>()].insert(tree.fileName)
+                }
+
+                for file in LspLibrary.forProgram([tree], machine) {
+                    if known.insert(file) {
+                        needed.append(file)
+                    }
+                }
+
+                continue
             }
+
+            // What an earlier file reached, it has all of.
+            LspLibrary.reach(Library.importsOf(tree), machine, &reached, { file in
+                if known.insert(file) {
+                    needed.append(file)
+                }
+            })
         }
 
+        var embedded = needed
         for file in LspLibrary.core(machine) {
-            if !embedded.contains(where: { $0 === file }) {
+            if known.insert(file) {
                 embedded.append(file)
             }
         }
 
-        let brought = CoreLibrary.brought(own.filter({ !LspLibrary.isCore($0) }), { name in
-            embedded.filter({ CoreLibrary.moduleOf($0) == name })
-        })
-
-        var library: SourceFile[>..] = []
-        for needs in neededBy {
-            for needed in needs {
-                if CoreLibrary.isBrought(needed, brought) {
-                    continue
-                }
-
-                if !library.contains(where: { $0 === needed }) {
-                    library.append(needed)
-                }
+        var embeddedOf: Dictionary<String, SourceFile[>..]> = [:]
+        for file in embedded {
+            if let name = CoreLibrary.moduleOf(file) {
+                embeddedOf[name, default: []].append(file)
             }
         }
+
+        let brought = CoreLibrary.brought(own.filter({ !LspLibrary.isCore($0) }), { embeddedOf[$0] ?? [] })
+        let library = needed.filter({ !CoreLibrary.isBrought($0, brought) })
 
         // Sable.Core comes with every compilation, after the files given; a
         // file that declares Sable.Core itself stands in for the embedded
@@ -272,6 +316,11 @@ final class Analysis {
         let compilation = Compilation(files, LspLibrary.machineOf(machine))
         let analysis = Analysis(snapshot, key, compilation)
         analysis.lintConfiguration = lints
+        if let project = snapshot.layout.projects.first(where: { $0.directory == key }) {
+            analysis.linted = project.linted
+            analysis.elsewhere = project.apart.compactMap { snapshot.documents[LspWorkspace.fullPath($0)]?.file }
+        }
+
         analysis.generated = generated.ran
         analysis.generatedTrees = generated.trees
         for (diagnostic, tree) in generated.diagnostics {
@@ -305,6 +354,9 @@ final class Analysis {
             }
         }
 
+        analysis.librarySet = Set(analysis.library)
+        analysis.dependencySet = Set(analysis.dependencies)
+
         // Binding every signature reports the declarations' problems too.
         analysis.unplaced = compilation.getDeclarationDiagnosticsByFile()
         analysis.failures = analysis.findFailures()
@@ -313,21 +365,19 @@ final class Analysis {
 
     fn findFailures() -> (tree: SourceFile, error: SableDiagnostic)[>..] {
         var failures: (tree: SourceFile, error: SableDiagnostic)[>..] = []
+        var placedErrors: Dictionary<SourceFile, SableDiagnostic> = [:]
+        for placed in unplaced {
+            if placed.diagnostic.severity == .Error, let file = placed.tree, placedErrors[file] == none {
+                placedErrors[file] = placed.diagnostic
+            }
+        }
+
         for tree in compilation.syntaxTrees {
             if documentsByRoot[tree.root] != none || !isLibrary(tree) && !isDependencyFile(tree) {
                 continue
             }
 
-            var error = tree.diagnostics.first(where: { $0.severity == .Error })
-            if error == none {
-                for placed in unplaced {
-                    if placed.diagnostic.severity == .Error, let file = placed.tree, file === tree {
-                        error = placed.diagnostic
-                        break
-                    }
-                }
-            }
-
+            let error = tree.diagnostics.first(where: { $0.severity == .Error }) ?? placedErrors[tree]
             if let found = error {
                 failures.append((tree: tree, error: found))
             }
@@ -342,11 +392,11 @@ final class Analysis {
     /// The tree a node belongs to, the library's included.
     fn treeOf(_ node: SyntaxNode) -> SourceFile? => compilation.treeOf(node)
 
-    fn isLibrary(_ tree: SourceFile) -> Bool => library.contains(where: { $0 === tree })
+    fn isLibrary(_ tree: SourceFile) -> Bool => librarySet.contains(tree)
 
     /// Whether the tree is a dependency's file read from disk, not a
     /// document of the snapshot.
-    fn isDependencyFile(_ tree: SourceFile) -> Bool => dependencies.contains(where: { $0 === tree })
+    fn isDependencyFile(_ tree: SourceFile) -> Bool => dependencySet.contains(tree)
 
     /// Whether the tree is the package's own: a document, or what its
     /// generators wrote — not the standard library's, nor a dependency's
@@ -373,6 +423,13 @@ final class Analysis {
 
         for tree in dependencies {
             if let document = later.documents[LspWorkspace.fullPath(tree.path)], document.text != tree.parsed.text {
+                return false
+            }
+        }
+
+        // What a binary compiled apart writes is a use of what these declare.
+        for tree in elsewhere {
+            if later.documents[LspWorkspace.fullPath(tree.path)]?.file !== tree {
                 return false
             }
         }
@@ -436,8 +493,13 @@ final class Analysis {
     /// program that type-checks; here a file is linted once it has no
     /// errors of its own, so its warnings do not wait for every other file
     /// to be right, while a lint over code that does not bind would only
-    /// add noise.
+    /// add noise. A package's file is linted where 'sable check' lints it,
+    /// with the same other files (PackageLints).
     fn lintsOf(_ tree: SourceFile) -> SableDiagnostic[>..] {
+        if let files = linted, !files.has(tree.path) {
+            return []
+        }
+
         if diagnosticsOf(tree).contains(where: { $0.severity == .Error }) {
             return []
         }
@@ -446,7 +508,7 @@ final class Analysis {
             return known
         }
 
-        let found = Lints.run(compilation, lintConfiguration, [tree])
+        let found = LintProgram(files: [], linted: [tree], elsewhere: elsewhere).lints(compilation, lintConfiguration).map { $0.diagnostic }
         lints[tree] = found
         return found
     }

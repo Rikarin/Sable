@@ -109,6 +109,19 @@ extension FunctionEmitter {
         return header
     }
 
+    /// Traps where a header in the frame that lent @noncopy elements is
+    /// held by more than it was as the lend began: by a slice the callee
+    /// kept, which the frame's end would leave with nothing.
+    fn trapIfKept(_ header: String, change: Bool) {
+        let strongField = fresh()
+        let strong = fresh()
+        let kept = fresh()
+        line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(header), i32 0, i32 1")
+        line("\(strong) = load i32, ptr \(strongField)")
+        line("\(kept) = icmp ne i32 \(strong), \(change ? 1 : 2)")
+        trapIf(kept, LendInlineArrays.keptMoveOnly)
+    }
+
     /// The range [from, to) checked against a count, as a slice's is.
     fn rangeTraps(_ from: String, _ to: String, _ count: String) {
         let negative = fresh()
@@ -283,7 +296,15 @@ extension FunctionEmitter {
                     count = length
                 }
 
+                // @noncopy elements are never copied out: lent, whatever is
+                // known of the callee, and checked as they come back.
+                let moveOnly = SilGen.isMoveOnly(lentPlace.element)
                 match builtin.name {
+                    case "fixed_lend_mut_copy" where moveOnly => {
+                        names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(elements, count, change: true), "0", count)
+                        return true
+                    }
+
                     case "fixed_lend_mut" => {
                         names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(elements, count, change: true), "0", count)
                         return true
@@ -308,6 +329,7 @@ extension FunctionEmitter {
                         let check = newLabel("lent")
                         let store = newLabel("restore")
                         let done = newLabel("restored")
+                        let asLent = moveOnly ? newLabel("given") : done
                         line("\(isNull) = icmp eq ptr \(buffer), null")
                         line("br i1 \(isNull), label %\(store), label %\(check)")
                         continueAt(check)
@@ -323,7 +345,13 @@ extension FunctionEmitter {
                         line("\(same) = icmp eq ptr \(at), \(elements)")
                         line("\(sameCount) = icmp eq i64 \(backCount), \(count)")
                         line("\(both) = and i1 \(same), \(sameCount)")
-                        line("br i1 \(both), label %\(done), label %\(store), !prof !{!\"branch_weights\", i32 1000, i32 1}")
+                        line("br i1 \(both), label %\(asLent), label %\(store), !prof !{!\"branch_weights\", i32 1000, i32 1}")
+                        if moveOnly {
+                            continueAt(asLent)
+                            trapIfKept(buffer, change: true)
+                            line("br label %\(done)")
+                        }
+
                         continueAt(store)
                         siteForRuntime()
                         line("call void @sable_inline_restore(ptr \(elements), i64 \(count), ptr \(elementsMetadata(lentPlace.element)), ptr \(buffer), i64 \(start), i64 \(backCount))")
@@ -340,6 +368,12 @@ extension FunctionEmitter {
             return false
         }
 
+        // A view of @noncopy elements given back: its header as it was lent.
+        if builtin.name == "fixed_lend_end" {
+            trapIfKept(slicePart(operands[0], builtin.operands[0].type as! SliceType, 0), change: false)
+            return true
+        }
+
         let first = builtin.operands[0].type
         var held = first
         if let address = first as? AddressType, address.pointee is FixedArrayType {
@@ -354,6 +388,7 @@ extension FunctionEmitter {
         }
 
         let array = operands[0]
+        let moveOnly = SilGen.isMoveOnly(type.element)
         match builtin.name {
             case "array_count" => {
                 names[builtin] = fixedCount(array, type)
@@ -375,7 +410,7 @@ extension FunctionEmitter {
                 return true
             }
 
-            case "array_element_addr", "array_element_addr_unique" => {
+            case "array_element_addr", "array_element_addr_unique", "array_element_ref" => {
                 names[builtin] = fixedElement(array, type, operands[1], !builtin.inBounds)
                 return true
             }
@@ -419,13 +454,13 @@ extension FunctionEmitter {
                 line("br i1 \(nonEmpty), label %\(copy), label %\(done)")
                 continueAt(copy)
                 let elementsField = fresh()
-                let first = fresh()
+                let elements = fresh()
                 let from = fresh()
                 let to = fresh()
                 let bytes = fresh()
                 line("\(elementsField) = getelementptr inbounds %SableArrayHeader, ptr \(buffer), i32 0, i32 3")
-                line("\(first) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
-                line("\(from) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(first), i64 \(start)")
+                line("\(elements) = load ptr, ptr \(elementsField), !tbaa \(LlvmEmitter.tbaaHeader)")
+                line("\(from) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(elements), i64 \(start)")
                 line("\(to) = getelementptr inbounds \(LlvmEmitter.partType(type.element)), ptr \(fixedElements(array, type)), i64 \(count)")
                 line("\(bytes) = mul nuw nsw i64 \(added), \(LlvmEmitter.sizeOf(LlvmEmitter.partType(type.element)))")
                 line("call void @llvm.memcpy.p0.p0.i64(ptr \(to), ptr \(from), i64 \(bytes), i1 false)")
@@ -496,7 +531,7 @@ extension FunctionEmitter {
             }
 
             // Its elements copied out, into a buffer the slice is the whole of.
-            case "slice_of", "slice_of_borrowed" => {
+            case "slice_of", "slice_of_borrowed" where !moveOnly => {
                 let count = fixedCount(array, type)
                 let copied = fresh()
                 line("\(copied) = call ptr @sable_array_from_elements(ptr \(fixedElements(array, type)), i64 \(count), ptr \(elementsMetadata(type.element)))")
@@ -510,7 +545,7 @@ extension FunctionEmitter {
             }
 
             // A range of its elements copied out.
-            case "array_slice" => {
+            case "array_slice" where !moveOnly => {
                 rangeTraps(operands[1], operands[2], fixedCount(array, type))
                 let start = fresh()
                 let count = fresh()
@@ -523,13 +558,14 @@ extension FunctionEmitter {
             }
 
             // Lent: a view of the storage itself, for as long as nothing can change it.
-            case "fixed_lend" => {
+            // So is one of @noncopy elements, which 'fixed_lend_end' gives back.
+            case "fixed_lend", "slice_of", "slice_of_borrowed" => {
                 let count = fixedCount(array, type)
                 names[builtin] = makeSlice(builtin.type as! SliceType, lendHeader(fixedElements(array, type), count), "0", count)
                 return true
             }
 
-            case "fixed_lend_slice" => {
+            case "fixed_lend_slice", "array_slice" => {
                 rangeTraps(operands[1], operands[2], fixedCount(array, type))
                 let start = fresh()
                 let count = fresh()

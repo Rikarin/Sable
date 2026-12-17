@@ -151,8 +151,11 @@ types along it, each step naming the field that holds the next object
 
 **Immortal objects.** An object with the immortal flag (bit 0 of the flags)
 is never counted: `sable_retain`, `sable_release` and compiled code's inline
-forms of them leave it alone, `isUnique` is false for it, and it is never
-released. String literals are made so, in read-only memory. So is every
+forms of them leave it alone, and it is never released. Its count is never
+one: two in a literal, 2^30 in an object made immortal as the program runs.
+So every check of uniqueness, which asks for a count of one, finds it shared
+with no test of the flag: `isUnique` is false for it, and a copy of an
+immortal array, dictionary or set that is changed is copied first. String literals are made so, in read-only memory. So is every
 object an `@immortal static let` holds (SYNTAX.md §20): once the global's
 initial value is stored, `sable_make_immortal` is given each strong
 reference the value holds — through structs, tuples, unions and closure
@@ -905,7 +908,26 @@ declare the type (below). An entry for a requirement generic
 over parameters of its own is compiled once for those too: their metadata and
 tables come among the type arguments'. A witness that asks for the conformance
 itself — a requirement left to the protocol's default, whose `Self` it is —
-takes it to have the template being made.
+takes it to have the template being made. One that holds a value of a type
+nothing gives the metadata of has no template either.
+
+Which conformances such an instance has, the runtime works out as it makes
+its metadata, from what the generic type's shape lists: those that always
+hold, and those that hold where its type arguments are what the extension
+asks. A **record can ask** three things of an argument
+(`SableShapeRequirement`): that it conforms to a protocol (`where T: P`), that
+it is a type (`where T == Int`), and that it is the same as another (`where A
+== B`); any number of them together. The template of one that names a type is
+made of that instance, `Box<Int>` or `Two<B, B>`, as every instance that
+conforms is one. What a record cannot ask — something of an associated type
+(`where T.Item == Int`), a type made of another argument (`where A == B[>..]`),
+a generic protocol, a class — an instance made at run time does not conform
+by; one whose type arguments are known as it is compiled does, a `Box<any
+R>` among them, which meets `where T: R` as an `any R` is taken for an `R`.
+So it is for
+what a generic protocol's extension gives (`extension P: Q where T: R`, of a
+`struct G<X>: P<X>`): its members are copied for each type, so it has no
+template.
 
 **Opening and casting in a program built in units** (#953). A unit's object
 is linked again where its key is the same, and its key has the types its code
@@ -919,7 +941,21 @@ the same for the rest (`SilUnit.asked`): each unit of the program for its own
 types, of what the libraries ask; and the unit the program starts in, which
 depends on every other's interface, of what the program's units ask of each
 other's types, and for a library's types that the library asking does not
-see. A cast to an instance of a generic protocol, below, has no registry to
+see. An instance of a generic type is found by its template, and where there is
+none the unit that names the instance makes its tables, whoever asks (#1011):
+of a class with a superclass or that may have a subclass, of a type not laid
+out at run time, and of a conformance no record says (`where T.Item == Int`),
+which an instance has only where its type arguments are known as it is
+compiled; and where a witness is copied for each type, the unit that found no
+template for it says so to those that depend on it. An instance of a type
+declared in a function's body, which no other unit can name, has the tables
+of what its own unit sees that it conforms to made there. The units say which
+instances they name too, and the one the program starts in makes the tables of
+those whose unit was not told (#1031): it is compiled again when a unit names
+another instance of such a type, and of no other. An array's or optional's
+conformance that the one template of them all may not serve (`extension Int[]:
+P`, or through `extension P: Q where T: R`, #1012) the unit that names the
+array makes the table of. A cast to an instance of a generic protocol, below, has no registry to
 ask, and a library's has only the types its unit sees: a program with another
 is compiled whole. A unit of the program's own has every type there, and is
 compiled again when any unit declares something else.
@@ -980,7 +1016,7 @@ type's boxer boxes (`opaque_box`), or, of one that is an existential already,
 as the box it holds, and of one that is a structural union (`Int | String`),
 as the value it holds, its metadata and tables then asked of the box
 (docs/03 §3.1); `x as? any P`, `x as? Dog` and `x is P` ask the box or the
-dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a union or a
+dynamic type of what the value holds (`opaque_held_type`). A value of a struct, a class, a union or a
 tuple made of them, laid out at run time (`Box<T>`, `(T, String)`), is erased
 the same way, its metadata made at run time and boxed as a value of the type
 known is, so `as? Box<Int[]>` where the types are known finds it; for `any P`
@@ -2021,7 +2057,11 @@ Sable.Security      Claim, ClaimType (OIDC names, .NET's URIs), Identity
                     Keycloak), ClaimsTransformation, ClaimRenaming; Policy
                     (and, or, not; roles, claims, schemes, checks, named
                     requirements), Authorizer, ResourceHandler,
-                    AuthorizationResult (why denied)
+                    AuthorizationResult (why denied); UserManager (accounts
+                    in a UserStore, passwords, second factors, passkeys by a
+                    RelyingParty), each challenge and code good once by a
+                    SingleUseStore (MemorySingleUseStore, one process's;
+                    servers that share a key share a store)
 Sable.Diagnostics   Logger (structured, with the current span's ids;
                     Logger.Of<T>, of T's name, which a container injects
                     through Sable.DependencyInjection; scopes in a
@@ -3030,7 +3070,9 @@ instructions of `SIMD<U32, 4>`, each architecture's own as it has them
 `sha256ScheduleUpdate0`/`1`) and AArch64's SHA-512 (`sha512HashUpdate1`/`2`,
 `sha512ScheduleUpdate0`/`1` of `SIMD<U64, 2>`) and SHA3, Keccak's steps
 (`sha3Xor3`, `sha3RotateXor`, `sha3XorRotate(_:by:)`, `sha3BitClearXor`, the
-family `Sha3`); and the CRC instructions of
+family `Sha3`); AVX-512 IFMA's products of 52-bit numbers, half of each added
+to a lane (`multiplyAdd52Low`, `multiplyAdd52High` of `SIMD<U64, 8>`, the
+family `MultiplyAdd52`), which RSA is worked in; and the CRC instructions of
 a `U32` register (`crc32Updated(with:)`, `crc32cUpdated(with:)`, a byte or
 eight). Their builtins are `simd_` ones (`SimdBuiltins.instructionFamily`),
 checked where they are used. `Platform.processorHas(_:)` says whether the
@@ -3526,7 +3568,14 @@ A `Tensor` owns its elements and is a value, copied on write.
   tensor afterwards is to a copy. `fromDLPack` takes one in: its elements a
   foreign array (below), the struct's deleter called when the last reference
   goes; copied, and the deleter called at once, where no layout fits the
-  strides or a tensor is asked for of read-only elements. Of the CPU and
+  strides or a tensor is asked for of read-only elements. Read-only are those
+  a versioned struct's flag says are, and those of any struct the program's
+  own runtime made, which the tensor, its copies and its array may hold: a
+  legacy one is known by its deleter (#1078). A `TensorView`, which is only
+  read, shares them. Another library's legacy struct is written through, and
+  so is one from a shared library with a Sable runtime of its own, whose
+  deleter is at another address: between two of those, the versioned struct.
+  A struct is taken once. Of the CPU and
   DLPackElement's types (integers, floats, BF16); unsupported, a trap, where
   pointers are 32 bits (WASI).
 - `Array2D<T>` and `Array3D<T>` are rectangular arrays of any element, for
@@ -5488,8 +5537,13 @@ portable loop where they were not done. Each follows `Platform.processorHas`
 and the `@vectorised` build, so `SABLE_PORTABLE=1` runs the portable code and
 `SABLE_PORTABLE=avx2` the builds for AVX2, as AES's (below) do. What stays in
 `runtime/crypto.c` is Montgomery's product by MULX, ADCX and ADOX (two chains
-of carries at once, which LLVM has no intrinsic for), which
-`SABLE_CRYPTO_PORTABLE=1` turns off. AES's by instructions, and the widths
+of carries at once, which LLVM has no intrinsic for), eight limbs at a time
+for numbers of a multiple of 8, which `SABLE_CRYPTO_PORTABLE=1` turns off. An
+RSA key's two powers, modulo primes of 1024, 1536 or 2048 bits, are worked out
+side by side in Sable in digits of 52 bits where the processor has AVX-512
+IFMA (`MontgomeryDigits.sb`, `MontgomeryModulus.powers`), and then not by that
+product; `SABLE_PORTABLE=avx2` turns those off, and `SABLE_PORTABLE=1` with
+`SABLE_CRYPTO_PORTABLE=1` leaves the portable code alone. AES's by instructions, and the widths
 of ChaCha20's and Poly1305's, follow `SABLE_PORTABLE` (`1` none, `avx2` no
 `Aes512` and no AVX-512). Of the rest,
 MD5, BLAKE2b, BLAKE3, Argon2id and scrypt are portable only.
@@ -5921,6 +5975,9 @@ What holds it together:
   to C to be called on any thread (docs/02 §2.7).
 - **A library stays open while anything of it is held**: a `DynamicLibrary`,
   a function value (which holds it in its context) or a `LibraryVariable`.
+  `DynamicLibrary.open(name, staysLoaded: true)` never unloads it (POSIX's
+  `RTLD_NODELETE`, a pinned module on Windows), for one that leaves exit
+  handlers behind when closed and would crash the process as it ends (#1067).
 - **Owners close once.** `OwnedFd` and `OwnedHandle` are `@noncopy`.
 
 `OsString` (Sable.IO) is the system's own text: POSIX's bytes, or Windows'

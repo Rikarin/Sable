@@ -1264,7 +1264,7 @@ extension SilGen {
     public static fn slotName(_ method: FunctionSymbol) -> String {
         var name = method.name
         for parameter in method.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name + SilGen.labelsKey(method)
@@ -1302,6 +1302,21 @@ extension SilGen {
         return SilGen.slotName(ConformanceChecker.rootOverridden(method) ?? method)
     }
 
+    /// How a message names a member: "the method 'take'", "the setter of
+    /// 'size'".
+    static fn shownInMessages(_ member: FunctionSymbol) -> String {
+        if SilGen.indexerOf(member) != none {
+            return "the subscript"
+        }
+
+        if member.functionKind == .Accessor, let property = member.containingSymbol as? FieldSymbol {
+            let kind = member.name == "get" ? "getter" : member.name == "set" ? "setter" : "'\(member.name)'"
+            return "the \(kind) of '\(property.name)'"
+        }
+
+        return "the method '\(member.name)'"
+    }
+
     /// True for a method a call must find through the vtable: one a
     /// subclass may override — a property's getter and setter among them.
     /// Not a method generic over its own type parameters (#446): no override
@@ -1334,19 +1349,20 @@ extension SilGen {
 
     /// True for a member of a class that takes a slot in its vtable: a
     /// method, or the getter or setter of a property or of a subscript
-    /// (#818).
+    /// (#818). An extension's, where it is one with a part in the vtable
+    /// (#1024).
     static fn isVirtual(_ method: FunctionSymbol) -> Bool {
         if method.isStatic {
             return false
         }
 
-        var takesSlot = method.functionKind == .Ordinary && method.containingSymbol is NamedTypeSymbol
+        var takesSlot = method.functionKind == .Ordinary && SilGen.holdsSlots(method.containingSymbol)
         if method.functionKind == .Accessor && (method.name == "get" || method.name == "set"), let property = method.containingSymbol as? FieldSymbol,
-            property.containingSymbol is NamedTypeSymbol {
+            SilGen.holdsSlots(property.containingSymbol) {
             takesSlot = true
         }
 
-        if let indexer = SilGen.indexerOf(method), !indexer.isStatic, indexer.typeParameters.isEmpty, indexer.containingSymbol is NamedTypeSymbol {
+        if let indexer = SilGen.indexerOf(method), !indexer.isStatic, indexer.typeParameters.isEmpty, SilGen.holdsSlots(indexer.containingSymbol) {
             takesSlot = true
         }
 
@@ -1356,6 +1372,10 @@ extension SilGen {
 
         return owner.typeKind == .Class || owner.typeKind == .Actor
     }
+
+    /// Whether the members of a type, or of an extension of one, may take
+    /// slots in its vtable.
+    static fn holdsSlots(_ container: Symbol?) -> Bool => (container as? ExtensionSymbol)?.takesSlots ?? (container is NamedTypeSymbol)
 
     /// Fills each class's vtable: its superclass's slots, each override in
     /// its base's slot, then the methods it adds.
@@ -1397,7 +1417,7 @@ extension SilGen {
         // instances, lowered once the vtables are built.
         let arguments = TypeSubstitution.forType(symbol)
         for method in vTableMethods(symbol) {
-            var abstractMethod = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && method.containingSymbol is NamedTypeSymbol
+            var abstractMethod = method.functionKind == .Ordinary && !method.isStatic && method.isAbstract && SilGen.holdsSlots(method.containingSymbol)
             if method.functionKind == .Accessor, let property = method.containingSymbol as? FieldSymbol, property.isAbstract {
                 abstractMethod = true
             }
@@ -1564,7 +1584,7 @@ extension SilGen {
 
         if let function = symbol as? FunctionSymbol, siblings.count > 1 {
             for parameter in function.parameters {
-                name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+                name += "$" + SilGen.signatureName(parameter.type)
             }
         }
 
@@ -1604,8 +1624,26 @@ extension SilGen {
     }
 
     /// 'Module.name', 'Module.Type.name' for a member, and the parameter
-    /// types after it when the name is overloaded: 'M.area$Int$Int'.
+    /// types after it when the name is overloaded: 'M.area$Int$Int'. One an
+    /// extension gives a type of another module says whose it is last,
+    /// 'Sable.Core.Int.tag$in$App': two modules may each give the type one
+    /// (#1018), and a name is the same whatever else a program holds.
     static fn mangle(_ symbol: FunctionSymbol, _ overloaded: Bool) -> String {
+        var member: Symbol = symbol
+        if symbol.functionKind == .Accessor, let accessed = symbol.containingSymbol, accessed is FieldSymbol || accessed is FunctionSymbol {
+            member = accessed
+        }
+
+        // An array's extension is named within its own module already.
+        let name = SilGen.nameInType(symbol, overloaded)
+        guard let ext = member.containingSymbol as? ExtensionSymbol, let giver = ext.givenBy, ext.extendedType.extendedArray == none else {
+            return name
+        }
+
+        return "\(name)$in$\(giver.name)"
+    }
+
+    static fn nameInType(_ symbol: FunctionSymbol, _ overloaded: Bool) -> String {
         // A module's computed variable's accessor is the module's:
         // 'M.ready.get'.
         var owner = symbol.containingSymbol?.name ?? ""
@@ -1645,7 +1683,7 @@ extension SilGen {
         }
 
         for parameter in symbol.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name
@@ -1654,7 +1692,7 @@ extension SilGen {
     static fn subscriptName(_ indexer: FunctionSymbol) -> String {
         var name = "subscript"
         for parameter in indexer.parameters {
-            name += "$" + SilGen.sanitise(parameter.type.toPlainString())
+            name += "$" + SilGen.signatureName(parameter.type)
         }
 
         return name
@@ -1680,9 +1718,16 @@ extension SilGen {
         return SilGen.slotName(callee)
     }
 
-    /// The text with every UTF-16 unit that is not a letter, a digit, '_' or
-    /// '.' made '$', as the C#'s chars: a scalar past U+FFFF is two units,
-    /// each a surrogate, and so two '$'.
+    /// The text of a type, or another, as a name can have it: every UTF-16
+    /// unit that is not a letter, a digit, '_' or '.' is '$' (a scalar past
+    /// U+FFFF is two units, each a surrogate, and so two '$').
+    ///
+    /// But a reference's mark is '_', and a slice's '.': '$' for them too
+    /// made one name of '[*[Int]]' and '[[*Int]]', or '[[Int]:]' and
+    /// '[[Int:]]', and the instance of 'print' for one was called for the
+    /// other (#1073). Each mark is its own whatever is next to it, as the
+    /// specialiser puts a type's name where another's has a type parameter
+    /// (replaceOpaqueInName).
     public static fn sanitise(_ text: String) -> String {
         let builder = TextBuilder()
         for c in text {
@@ -1691,11 +1736,39 @@ extension SilGen {
             } else if c.isLetter || c.generalCategory == .DecimalNumber || c == '_' || c == '.' {
                 builder.append(c)
             } else {
-                builder.append('$')
+                builder.append(c == '*' || c == '&' ? '_' : c == ':' ? '.' : '$')
             }
         }
 
         return builder.build()
+    }
+
+    /// A type as source writes it, as a name can have it. There a mark's
+    /// place tells one type from another, 'Int?[]' from 'Int[]?' and
+    /// 'Box<Int>[]' from 'Box<Int[]>', so a mark next to another type's is
+    /// '.', not '$', and so is a parenthesis that opens a function's result.
+    static fn signatureName(_ type: TypeSymbol) -> String {
+        let text = type.toPlainString()
+        if !text.contains(where: { $0 == '?' || $0 == '[' || $0 == '(' }) {
+            return SilGen.sanitise(text)
+        }
+
+        let chars = text.toArray()
+        let marked = TextBuilder()
+        for (i, c) in chars.enumerated() {
+            let before = i > 0 ? chars[i - 1] : ' '
+            let after = i + 1 < chars.count ? chars[i + 1] : ' '
+            let apart = match c {
+                case '?' => "]>?&)".contains(before) || "[?>&".contains(after)
+                case '[' => before == '>' || before == ')'
+                case '(' => i > 1 && before == ' ' && chars[i - 2] == '>' && after != ')'
+                default  => false
+            }
+
+            marked.append(apart ? '.' : c)
+        }
+
+        return SilGen.sanitise(marked.build())
     }
 
     /// True for a method that takes 'self', as opposed to a static one or an

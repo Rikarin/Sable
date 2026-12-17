@@ -1,0 +1,92 @@
+module Main
+
+// Go to definition from an analysis of an older text
+// (LanguageServer/EarlierAnalysis.sb): an edit does not make a click wait
+// for a new analysis, and what is answered is where the name is now, or
+// nothing. Run from the repository's root with
+//
+//     sable test compiler/src compiler/tests
+
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Testing
+import Sable.Text
+
+let clickedSource = "module App\n\nstruct Point {\n    let x: Int\n\n    fn twice() -> Int => x * 2\n}\n\nfn helper(_ n: Int) -> Int {\n    return n\n}\n\nfn f(_ p: Point) -> Int {\n    let a = helper(1)\n    return a + p.twice()\n}\n"
+
+/// Where a click on the last place 'name' is in the text leads, from an
+/// analysis of the text before: "line:character", or none where it waits.
+fn clicked(_ before: String, _ after: String, _ name: String) -> String? {
+    let server = LanguageServer()
+    server.analyses.latest[""] = looseAnalysis(looseDocument(before), 1)
+    let document = looseDocument(after)
+    let snapshot = snapshotOf(2, document)
+    let offset = require(lastPlace(of: name, in: after))
+    guard let place = server.knownPlace(snapshot, document, offset), let symbol = place.model.getSymbolOfToken(place.token),
+        let found = server.locationNow(snapshot, document, place.analysis, symbol) else {
+        return none
+    }
+
+    let start = Lsp.readPosition(Lsp.get(Lsp.get(found, "range"), "start"))
+    return "\(start.line):\(start.character)"
+}
+
+fn lastPlace(of name: String, in text: String) -> Int? {
+    let (bytes, wanted) = (text.utf8Bytes(), name.utf8Bytes())
+    var at = bytes.count - wanted.count
+    while at >= 0 {
+        if (0..<wanted.count).allSatisfy({ bytes[at + $0] == wanted[$0] }) {
+            return at
+        }
+
+        at -= 1
+    }
+
+    return none
+}
+
+fn edited(_ from: String, _ to: String) -> String {
+    let after = clickedSource.replacing(from, with: to)
+    require(after != clickedSource)
+    return after
+}
+
+@test
+fn aClickLeadsWhereTheNameIsInTheSameText() {
+    expect(clicked(clickedSource, clickedSource, "helper") == "8:3")
+    expect(clicked(clickedSource, clickedSource, "twice") == "5:7")
+}
+
+@test
+fn aClickAfterAnEditLeadsWhereTheNameIsNow() {
+    // Lines added above both, and between the two.
+    expect(clicked(clickedSource, "// one\n// two\n" + clickedSource, "helper") == "10:3")
+    expect(clicked(clickedSource, edited("module App\n", "module App\n\nfn added() {}\n"), "helper") == "10:3")
+    expect(clicked(clickedSource, edited("    let x: Int\n", "    let x: Int\n    let y: Int\n"), "twice") == "6:7")
+
+    // In the member being edited, what was just typed there too.
+    expect(clicked(clickedSource, edited("return a +", "let b = helper(a)\n    return a + b +"), "helper") == "8:3")
+    expect(clicked(clickedSource, edited("helper(1)", "p.x"), "twice") == "5:7")
+
+    // In a declaration's header.
+    expect(clicked(clickedSource, "\n" + clickedSource, "Point") == "3:7")
+}
+
+@test
+fn aClickOnALocalLeadsToItInTheTextAsItIs() {
+    expect(clicked(clickedSource, "// one\n" + clickedSource, "a +") == "14:8")
+    expect(clicked(clickedSource, edited("let a", "let c = 2\n    let a"), "a +") == "14:8")
+    expect(clicked(clickedSource, "// one\n" + clickedSource, "p.") == "13:7")
+}
+
+/// What the older analysis cannot know is not guessed: the request waits.
+@test
+fn aClickOnWhatIsNotKnownThereWaits() {
+    // The function named is gone, and another has come.
+    expect(clicked(clickedSource, edited("fn helper", "fn other"), "helper") == none)
+    expect(clicked(clickedSource, edited("helper(1)", "later(1)") + "\nfn later(_ n: Int) -> Int => n\n", "later(1)") == none)
+    expect(clicked(clickedSource, clickedSource + "\nfn added() -> Int => helper(2)\n", "helper") == none)
+}

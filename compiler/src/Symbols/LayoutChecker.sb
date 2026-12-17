@@ -10,10 +10,11 @@ import Sable.Syntax
 /// storage.
 ///
 /// A struct is laid out inline (docs/02 §2.1), and so is everything it holds
-/// by value: other structs, tuples, optionals. A path through those back to
-/// the struct it started from is an infinite size. A class reference, an
-/// array or a union breaks the chain — a class and an array's storage are
-/// elsewhere, and a union boxes a recursive case automatically (docs/03
+/// by value: other structs, tuples, optionals, inline arrays and the types a
+/// structural union joins. A path through those back to the struct it started
+/// from is an infinite size. A class reference, an array or a declared union
+/// breaks the chain — a class and an array's storage are elsewhere, and a
+/// declared union boxes a recursive case automatically (UnionBoxes, docs/03
 /// §3.3).
 public struct LayoutChecker {
     public static fn check(_ type: NamedTypeSymbol, _ diagnostics: Compiler.Syntax.DiagnosticBag) {
@@ -23,10 +24,11 @@ public struct LayoutChecker {
 
         var path: String[>..] = []
         var visiting: NamedTypeSymbol[>..] = []
+        var aliases: RecursiveUnionTypeSymbol[>..] = []
 
         for field in LayoutChecker.storedFields(type) {
             path.append("\(type.name).\(field.name)")
-            if LayoutChecker.reaches(field.type, type.originalDefinition, &path, &visiting) {
+            if LayoutChecker.reaches(field.type, type.originalDefinition, &path, &visiting, &aliases) {
                 let span = field.location ?? type.location ?? TextSpan(start: 0, length: 0)
                 var anchor: SyntaxNode? = none
                 if !field.declarations.isEmpty {
@@ -67,15 +69,40 @@ public struct LayoutChecker {
         _ type: TypeSymbol,
         _ target: NamedTypeSymbol,
         _ path: inout String[>..],
-        _ visiting: inout NamedTypeSymbol[>..]
+        _ visiting: inout NamedTypeSymbol[>..],
+        _ aliases: inout RecursiveUnionTypeSymbol[>..]
     ) -> Bool {
         if let optional = type as? OptionalTypeSymbol {
-            return LayoutChecker.reaches(optional.underlyingType, target, &path, &visiting)
+            return LayoutChecker.reaches(optional.underlyingType, target, &path, &visiting, &aliases)
         }
 
         if let tuple = type as? TupleTypeSymbol {
             for element in tuple.elementTypes {
-                if LayoutChecker.reaches(element, target, &path, &visiting) {
+                if LayoutChecker.reaches(element, target, &path, &visiting, &aliases) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return array.holdsInline && LayoutChecker.reaches(array.elementType, target, &path, &visiting, &aliases)
+        }
+
+        // 'Int | Node', whose values are what it joins, has no case to box.
+        // One an alias names may lead back to itself.
+        if let recursive = type as? RecursiveUnionTypeSymbol {
+            if aliases.contains(where: { $0 === recursive }) {
+                return false
+            }
+
+            aliases.append(recursive)
+        }
+
+        if let structural = StructuralUnionTypeSymbol.of(type) {
+            for member in structural.cases {
+                if LayoutChecker.reaches(member, target, &path, &visiting, &aliases) {
                     return true
                 }
             }
@@ -103,7 +130,7 @@ public struct LayoutChecker {
         let substitution = TypeSubstitution.forType(named)
         for field in LayoutChecker.storedFields(definition) {
             path.append("\(named.name).\(field.name)")
-            if LayoutChecker.reaches(substitution.apply(field.type), target, &path, &visiting) {
+            if LayoutChecker.reaches(substitution.apply(field.type), target, &path, &visiting, &aliases) {
                 return true
             }
 

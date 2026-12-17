@@ -70,7 +70,7 @@ extension FunctionLowering {
             return opaqueAsExistential(conversion)
         }
 
-        if isHeldHere(conversion.operand.type) {
+        if isHeldHere(conversion.operand.type, orClass: true) {
             return heldAsExistential(conversion, layout)
         }
 
@@ -700,73 +700,30 @@ extension FunctionLowering {
             }, access.type)
         }
 
-        // A protocol's property, read where Self is a known type (an
-        // Optional among them, #882) that has one of its own: that one, stored or computed, before any default
-        // the requirement is written with ('var label: String { get => "" }').
-        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol,
-            let known = nominal(sub(receiver.type)), known.typeKind != .Protocol, let witnessField = SilGen.findField(known, meeting: access.field) {
-            if witnessField.builtin != none {
-                return builtinProperty(access, witnessField)
+        // A protocol's property, read where Self is a known type (an array or
+        // an Optional among them, #882): the one the type has for it, before
+        // any default the requirement is written with ('var label: String {
+        // get => "" }') or another extension gives.
+        if let own = propertyWitness(access.field, receiver) {
+            if own.builtin != none {
+                return builtinProperty(BoundFieldAccess(access.syntax, receiver, own, type: access.type), own)
             }
 
-            if witnessField.isComputed, let witnessGetter = generator.getterOf(witnessField) {
-                return expression(BoundCall(access.syntax, receiver, witnessGetter, [], type: access.type))
+            if own.isComputed {
+                guard let getter = generator.getterOf(own) else {
+                    return missing(access, "the property '\(access.field.name)' of '\(receiver.type.toDisplayString())'")
+                }
+
+                return expression(BoundCall(access.syntax, receiver, getter, [], type: access.type))
             }
 
-            return fieldAccess(access, receiver, witnessField)
+            return fieldAccess(access, receiver, own)
         }
 
         // A computed property of the program's own, or the default a
         // protocol's requirement is written with: a call to its getter.
         if let getter = generator.getterOf(access.field) {
             return expression(BoundCall(access.syntax, receiver, getter, [], type: access.type))
-        }
-
-        // A protocol's property, read where Self is known: the type's own field.
-        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let concrete = sub(receiver.type) as? NamedTypeSymbol {
-            var walk: NamedTypeSymbol? = concrete.originalDefinition
-            var sight = ConformanceSight(concrete, protocolType)
-            while let type = walk {
-                for member in type.members {
-                    guard let own = member as? FieldSymbol, own.name == access.field.name, !own.isStatic, sight.counts(own) else {
-                        continue
-                    }
-
-                    if own.builtin != none {
-                        return builtinProperty(access, own)
-                    }
-
-                    if own.isComputed, let ownGetter = generator.getterOf(own) {
-                        return expression(BoundCall(access.syntax, receiver, ownGetter, [], type: access.type))
-                    }
-
-                    return fieldAccess(access, receiver, own)
-                }
-
-                walk = SilGen.superclassOf(type)?.originalDefinition
-            }
-
-            // None of its own: the default the nearest protocol's extension
-            // gives, a refining protocol's before the requirement's own, as
-            // the witness table has it (SilGen.defaultProperty).
-            if !access.field.isStatic, let fallback = SilGen.defaultProperty(concrete, access.field) {
-                if fallback.builtin != none {
-                    return builtinProperty(BoundFieldAccess(access.syntax, receiver, fallback, type: access.type), fallback)
-                }
-
-                if let fallbackGetter = generator.getterOf(fallback) {
-                    return expression(BoundCall(access.syntax, receiver, fallbackGetter, [], type: access.type))
-                }
-
-                return missing(access, "the property '\(access.field.name)' of '\(receiver.type.toDisplayString())'")
-            }
-        }
-
-        // A protocol's property, read where Self is an array: the one an
-        // array extension declares, as 'count' is the slice's.
-        if let protocolType = access.field.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol, let array = sub(receiver.type) as? ArrayTypeSymbol,
-            let arrayOwn = generator.arrayProperty(array, access.field) {
-            return expression(BoundFieldAccess(access.syntax, receiver, arrayOwn, type: access.type))
         }
 
         return missing(access, "the property '\(access.field.name)' of '\(receiver.type.toDisplayString())'")

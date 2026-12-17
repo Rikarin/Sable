@@ -8,11 +8,13 @@ module Compiler.Syntax
 //
 //     sable test compiler/src compiler/tests
 
+import Sable.IO
 import Sable.Testing
+import Sable.Text
 
 /// The text formatted, for this machine as 'sable fmt' parses it.
 fn formatted(_ source: String) -> String {
-    return SyntaxFormatter.format(source, ParseOptions.host)
+    return SyntaxFormatter.format(source, .host)
 }
 
 @test(arguments: ["fn", "fn f(", "struct S {", "}}}", "let x =", "@", "match x {", "fn f() { let y = ", "#if A", "\"unterminated"])
@@ -20,4 +22,67 @@ fn malformedInputStillFormatsAndStaysStable(_ source: String) {
     let once = formatted(source)
     let twice = formatted(once)
     expect(once == twice, "formatting is not idempotent\n---- once ----\n\(once)\n---- twice ----\n\(twice)")
+}
+
+/// The text with each attribute that has a line of its own put on its
+/// declaration's, and the blank lines left out: as someone may write it
+/// whom the formatter has not been at.
+fn crammed(_ source: String) -> String {
+    let text = TextBuilder()
+    var isText = false
+    for line in source.split(separator: '\n') {
+        let trimmed = line.trimmed()
+        if !isText && trimmed.isEmpty {
+            continue
+        }
+
+        let quotes = line.ranges(of: "\"\"\"").count
+        isText = isText != (quotes % 2 == 1)
+        text.append(line)
+        text.append(!isText && trimmed.hasPrefix("@") && !trimmed.contains("//") && !trimmed.contains(" ") ? " " : "\n")
+    }
+
+    return text.build()
+}
+
+/// What a second pass changes in what the first wrote (#1022): the first
+/// line that differs, or none.
+fn changedAgain(_ source: String) -> String? {
+    let once = formatted(source)
+    let twice = formatted(once)
+    if once == twice {
+        return none
+    }
+
+    let before = once.split(separator: '\n')
+    let after = twice.split(separator: '\n')
+    for i in 0..<before.count {
+        if i >= after.count || before[i] != after[i] {
+            return "line \(i + 1): '\(before[i])' became '\(i < after.count ? after[i] : "")'"
+        }
+    }
+
+    return "the end"
+}
+
+@test
+fn aMemberWhoseAttributesMoveToLinesOfTheirOwnIsSetApartAtOnce() {
+    let source = "module M\n\nstruct S {\n    @immortal public static let a: String = \"1\"\n    @immortal public static let b: String = \"2\"\n    let c: Int\n}\n"
+    let wanted = "module M\n\nstruct S {\n    @immortal\n    public static let a: String = \"1\"\n\n    @immortal\n    public static let b: String = \"2\"\n\n    let c: Int\n}\n"
+    assertEqual(formatted(source), wanted)
+    assertEqual(formatted(wanted), wanted)
+}
+
+// As they are, the files are formatted already, which
+// tests/compiler/syntax/formatter-repository.sb checks.
+@test(arguments: ["lib", "examples"])
+fn formattingTwiceIsFormattingOnce(_ directory: String) throws {
+    var count = 0
+    for try entry in try Directory.glob(directory, "**/*.sb") {
+        let changed = changedAgain(crammed(try File.read(entry.path)))
+        expect(changed == none, "\(entry.path): \(changed ?? "")")
+        count += 1
+    }
+
+    expect(count > 10)
 }

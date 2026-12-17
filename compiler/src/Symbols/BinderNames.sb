@@ -80,6 +80,13 @@ extension Binder {
         }
     }
 
+    /// Whether a value of the type is an object: of a class, or of a type
+    /// parameter that is one by its own constraints or by what the 'where'
+    /// clauses around add to them (#1063).
+    fn isObject(_ type: TypeSymbol) -> Bool {
+        return type.isReferenceType || AssociatedTypes.isAbstract(type) && conversions.equivalence.extraConstraints(type).contains(where: { $0.isReferenceType })
+    }
+
     /// Whether 'self' can be written through here: always in a class or an
     /// actor; in a struct, in a 'mutating' member, a closure inside one, or
     /// an initialiser.
@@ -108,11 +115,13 @@ extension Binder {
     }
 
     /// The narrowed type for a binding, innermost test first.
-    fn narrowedType(_ symbol: Symbol) -> TypeSymbol? {
+    fn narrowedType(_ symbol: Symbol) -> TypeSymbol? => narrowing(of: symbol)?.type
+
+    fn narrowing(of symbol: Symbol) -> Narrowing? {
         var i = narrowed.count - 1
         while i >= 0 {
-            if let type = narrowed[i][symbol] {
-                return type
+            if let found = narrowed[i][symbol]?.last {
+                return found
             }
 
             i -= 1
@@ -181,7 +190,7 @@ extension Binder {
         // In a closure that captured it '[weak self]', 'self' is the
         // closure's own name for the object.
         if let captured = lookupLocal("self") as? LocalSymbol {
-            return BoundLocalAccess(node, captured, narrowed: narrowedType(captured))
+            return BoundLocalAccess(node, captured, narrowing(of: captured))
         }
 
         if let type = enclosingType() {
@@ -253,7 +262,7 @@ extension Binder {
             markThrows(syntax.span, "'\(local.name)', an 'async let' whose child", thrown)
         }
 
-        return BoundLocalAccess(syntax, local, narrowed: narrowedType(local))
+        return BoundLocalAccess(syntax, local, narrowing(of: local))
     }
 
     /// A name used as a value: a local or a parameter; a local type; a
@@ -267,11 +276,11 @@ extension Binder {
                     return awaitedLocal(syntax, symbol)
                 }
 
-                return BoundLocalAccess(syntax, symbol, narrowed: narrowedType(symbol))
+                return BoundLocalAccess(syntax, symbol, narrowing(of: symbol))
             }
 
             if let parameter = local as? ParameterSymbol {
-                return BoundParameterAccess(syntax, parameter, narrowed: narrowedType(parameter))
+                return BoundParameterAccess(syntax, parameter, narrowing(of: parameter))
             }
 
             if let function = local as? FunctionSymbol {
@@ -310,7 +319,8 @@ extension Binder {
                 return BoundTypeExpression(syntax, type)
             }
 
-            return bindMemberGroup(syntax, none, inherited.members, inherited.owner, inherited.substitution)
+            // One the type's own module keeps to itself hides nothing here.
+            return bindMemberGroup(syntax, none, inherited.members.count > 1 ? inherited.members.filter { isAccessible($0) } : inherited.members, inherited.owner, inherited.substitution)
         }
 
         // One a constrained extension declares, where its requirements do not hold.
@@ -333,24 +343,21 @@ extension Binder {
             return bindMemberGroup(syntax, none, moduleMembers, none)
         }
 
-        if let imported = scope.importedNames[name] {
-            // A function's name is every overload's.
-            var overloads: Symbol[>..] = []
-            if imported is FunctionSymbol, let from = imported.containingSymbol as? ModuleSymbol {
-                overloads = visible(from.members(named: imported.name), &hidden)
+        // Naming one in the import does not get past what its module keeps
+        // to itself.
+        let imported = visibleImported(name, &hidden)
+        if !imported.isEmpty {
+            if let (first, second) = Visibility.clash(imported) {
+                diagnosticBag.add(Visibility.givenTwice(first, second, syntax.span))
+                return BoundError(syntax)
             }
 
-            return bindMemberGroup(syntax, none, overloads.count > 1 ? overloads : [imported], none)
+            return bindMemberGroup(syntax, none, imported, none)
         }
 
-        for imported in scope.imports {
-            let candidates = visible(imported.members(named: name), &hidden)
-            if !candidates.isEmpty {
-                return bindMemberGroup(syntax, none, candidates, none)
-            }
-        }
-
-        let coreMembers = core.unit.members(named: name)
+        // Nobody named the core, so what it keeps to itself is not hidden
+        // but not there at all.
+        let coreMembers = visibleInCore(name)
         if !coreMembers.isEmpty {
             return bindMemberGroup(syntax, none, coreMembers, none)
         }
@@ -473,17 +480,11 @@ extension Binder {
             return true
         }
 
-        if !visible(scope.moduleSymbol.members(named: name), &hidden).isEmpty || scope.importedNames[name] != none {
+        if !visible(scope.moduleSymbol.members(named: name), &hidden).isEmpty || scope.importedNames[name] != none || !visibleImported(name, &hidden).isEmpty {
             return true
         }
 
-        for imported in scope.imports {
-            if !visible(imported.members(named: name), &hidden).isEmpty {
-                return true
-            }
-        }
-
-        if !core.unit.members(named: name).isEmpty {
+        if !visibleInCore(name).isEmpty {
             return true
         }
 
@@ -580,6 +581,16 @@ extension Binder {
         // (SilGen.defaultProperty). Read first, the default would be read
         // whatever the type has: an array's 'underestimatedCount' through
         // a 'Sequence' type parameter was the 0 of Sequence's extension.
+        if members.count > 1, !(members[0] is FunctionSymbol) {
+            guard let one = meant(members, MemberAccessExpressionSyntax.cast(syntax)?.name.node ?? syntax) else {
+                return BoundError(syntax)
+            }
+
+            if one !== members[0] {
+                members = [one]
+            }
+        }
+
         if members.count > 1, let first = members[0] as? FieldSymbol, let declaredIn = first.containingSymbol as? ExtensionSymbol,
             declaredIn.extendedType.originalDefinition.typeKind == .Protocol, let requirement = Binder.propertyRequirement(members, first) {
             members = [requirement]
@@ -624,6 +635,7 @@ extension Binder {
 
             let group = BoundFunctionGroup(syntax, receiver, functions)
             group.substitution = substitution
+            group.memberOf = receiver == none ? containingType : none
             return group
         }
 
@@ -649,7 +661,7 @@ extension Binder {
 
             // A lazy property of a value is computed by its first read, which
             // writes it: the value must be one that can change.
-            if field.isLazy, let held = receiver, !held.isAssignable && !held.type.isReferenceType {
+            if field.isLazy, let held = receiver, !isObject(held.type) && !isChangeable(held) {
                 error(.ERR_NotMutable, syntax.span, "lazy '\(field.name)' is computed the first time it is read, which changes the value, so it needs one that can change")
             }
 
@@ -672,6 +684,11 @@ extension Binder {
 
             let access = BoundFieldAccess(syntax, receiver, field, type: substitution.apply(field.type))
             access.substitution = receiver == none && field.isStatic ? substitution : .empty
+            access.isOfObject = receiver != none && isObject(receiver!.type)
+            if field.isComputed && field.containingSymbol is ExtensionSymbol {
+                checkUnions(field, substitution, syntax)
+            }
+
             return access
         }
 
@@ -777,6 +794,23 @@ extension Binder {
         return seen
     }
 
+    /// What the file's imports give a name that this file can see. What two
+    /// modules have of it is there together: functions overload one another,
+    /// as two modules' members of a type do, and anything else is a clash
+    /// (Visibility.clash, #1052).
+    fn visibleImported(_ name: String, _ hidden: inout Symbol?) -> Symbol[>..] {
+        let (named, whole) = scope.imported(name)
+        let seen = visible(named, &hidden)
+        return seen.isEmpty ? visible(whole, &hidden) : seen
+    }
+
+    /// What the core, which is in scope everywhere, has of a name that this
+    /// file can see.
+    fn visibleInCore(_ name: String) -> Symbol[>..] {
+        var hidden: Symbol? = none
+        return visible(core.unit.members(named: name), &hidden)
+    }
+
     fn reportInaccessible(_ member: Symbol, _ syntax: SyntaxNode) {
         error(.ERR_NotAccessible, syntax.span, "'\(member.name)' is \(Visibility.describe(member, member.declaredAccessibility))")
     }
@@ -833,6 +867,23 @@ extension Binder {
     // -----------------------------------------------------------------------
     // What extensions give, seen from here (spec/SYNTAX.md §11)
     // -----------------------------------------------------------------------
+
+    /// Of the members a name that is no function's has in a type, the one
+    /// meant here. Two modules may each give the type one (#1018): it is the
+    /// one of this file's module, and of two imported neither, as reported.
+    fn meant(_ members: Symbol[>..], _ at: SyntaxNode) -> Symbol? {
+        var chosen = members[0]
+        for other in members where Visibility.areRivals(chosen, other) && !(other is FunctionSymbol) {
+            guard let own = Visibility.ownOf(chosen, other, scope) else {
+                diagnosticBag.add(Visibility.givenTwice(chosen, other, at.span))
+                return none
+            }
+
+            chosen = own
+        }
+
+        return chosen
+    }
 
     /// Whether a member counts in this file: any but one of an extension
     /// the file does not see.

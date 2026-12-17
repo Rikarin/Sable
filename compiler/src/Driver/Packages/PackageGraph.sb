@@ -97,6 +97,10 @@ final class ResolvedPackage {
     /// The repository and commit it came from, for a git dependency.
     var git: GitCheckout? = none
 
+    /// A member or a path dependency, whose source is the user's own and may
+    /// change under the same version; not one from a registry or git.
+    var isOnDisk: Bool => isLocal && git == none
+
     init(_ pkg: LocalPackage, _ isLocal: Bool, _ features: String[>..], _ dependencies: String[>..], _ devDependencies: String[>..]) {
         self.pkg = pkg
         self.isLocal = isLocal
@@ -285,7 +289,74 @@ final class PackageGraph {
 
         let build = try PackageGraph.resolveWithWeakFeatures(source, root, rootVersion, locked)
         let target = options.target ?? BuildTargetName(os: Library.hostOs(), arch: Library.hostArch())
-        return PackageGraph(workspace, try source.packages(build, target, lockFile), lockFile, options.target, store: store)
+        let graph = PackageGraph(workspace, try source.packages(build, target, lockFile), lockFile, options.target, store: store)
+        if let cycle = graph.cycle() {
+            throw PackageError("packages cannot depend on one another in a cycle: \(cycle.joined(separator: " -> ")); put what they share in a package of its own")
+        }
+
+        return graph
+    }
+
+    /// The first packages found to need each other to be built, the last the
+    /// first again: each is compiled against those it depends on, and its
+    /// cached entry is made of theirs, so one has to come first. A member's
+    /// tests are of the member, so what they depend on cannot depend on it
+    /// either; two members' tests may each use the other member.
+    fn cycle() -> String[>..]? {
+        var names: String[>..] = []
+        for (name, _) in packages {
+            names.append(name)
+        }
+
+        names.sort()
+        var done = Set<String>()
+        var path: String[>..] = []
+        for name in names {
+            if let found = cycle(from: name, &path, &done) {
+                return found
+            }
+        }
+
+        for member in workspace.members {
+            path = [member.name]
+            done = Set()
+            for needed in packages[member.name]?.devDependencies ?? [] {
+                if let found = cycle(from: needed, &path, &done) {
+                    return found
+                }
+            }
+        }
+
+        return none
+    }
+
+    fn cycle(from name: String, _ path: inout String[>..], _ done: inout Set<String>) -> String[>..]? {
+        for i in 0..<path.count where path[i] == name {
+            var found: String[>..] = []
+            for k in i..<path.count {
+                found.append(path[k])
+            }
+
+            found.append(name)
+            return found
+        }
+
+        guard !done.contains(name), let pkg = packages[name] else {
+            return none
+        }
+
+        path.append(name)
+        for needed in [pkg.dependencies, pkg.buildDependencies, pkg.tools] {
+            for other in needed {
+                if let found = cycle(from: other, &path, &done) {
+                    return found
+                }
+            }
+        }
+
+        path.removeLast()
+        done.insert(name)
+        return none
     }
 
     /// Resolves, then turns on what weak features ('dep?/feature') ask of

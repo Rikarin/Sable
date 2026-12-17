@@ -71,13 +71,19 @@ struct BindgenSource {
     let path: String
     let text: String
 
-    /// Its text as clang's offsets count it, in bytes.
+    /// The file as it is: what clang's offsets count.
     let bytes: U8[>..]
 
-    init(_ path: String, _ text: String) {
+    /// Whether it is UTF-8, so that the text is the file's: of one that is
+    /// not (an old header's '©' in Latin-1 or MacRoman), what is not is U+FFFD.
+    let isUtf8: Bool
+
+    init(_ path: String, _ bytes: U8[>..]) {
+        let text = String.fromUtf8Lossy(bytes)
         self.path = path
         self.text = text
-        bytes = text.utf8Bytes()
+        self.bytes = bytes
+        isUtf8 = text.utf8Bytes() == bytes
     }
 }
 
@@ -131,6 +137,9 @@ struct OwnLayout {
 struct Macro {
     let name: String
     let body: String
+
+    /// Whether the body is the file's: one with what is not UTF-8 is not.
+    let isUtf8: Bool
 }
 
 /// What clang makes of a macro's body: its type, its value's bits where
@@ -182,9 +191,6 @@ final class BindgenContext {
 
     var enumByName: [String: String] = [:]
 
-    /// Anonymous enums: their constants are the module's.
-    var enumIds: Set<String> = Set()
-
     /// Typedef names bound as themselves: handles, flags and function pointers.
     var named: [String: Mapped] = [:]
 
@@ -211,6 +217,10 @@ final class BindgenContext {
     var objcClasses: [String: ClangNode] = [:]
 
     var objcProtocols: [String: ClangNode] = [:]
+
+    /// The properties' messages of an object that may be null where clang's
+    /// spelling of the type does not say so, by id.
+    var objcNullable: Set<String> = Set()
 
     /// Those the binding declares a type for: the headers' own.
     var objcBound: Set<String> = Set()
@@ -243,7 +253,11 @@ final class BindgenContext {
     var definedTags: Set<String> = Set()
 
     /// Every enum clang saw, named or not, by id.
-    var enumDecls: Set<String> = Set()
+    var enumDecls: [String: ClangNode] = [:]
+
+    /// Those, by clang's spelling of their type: 'enum Heat', and of one of
+    /// no name that a record's field declares, the field's type's.
+    var enumBySpelling: [String: ClangNode] = [:]
 
     init() { }
 
@@ -342,12 +356,12 @@ struct Bindgen {
 
         var sources: BindgenSource[>..] = []
         for header in headers {
-            sources.append(BindgenSource(NativeBuild.fullPath(header), Bindgen.readText(header)))
+            sources.append(Bindgen.source(NativeBuild.fullPath(header)))
         }
 
         for included in Bindgen.included(errors, options.bindFrom) {
             if !sources.contains(where: { Bindgen.samePath($0.path, included) }) {
-                sources.append(BindgenSource(included, Bindgen.readText(included)))
+                sources.append(Bindgen.source(included))
             }
         }
 
@@ -378,7 +392,7 @@ struct Bindgen {
     /// none to be had, as where TEMP names no directory.
     static fn temporaryDirectory(_ purpose: String) throws(BindgenError) -> TempDirectory {
         do {
-            return try Temp.directory(startingWith: "sable-bindgen-")
+            return try Scratch.directory(startingWith: "sable-bindgen-")
         } catch {
             let temporary = Environment.temporaryDirectory
             let why = Directory.exists(temporary) ? error.description() : "there is no such directory"
@@ -386,9 +400,9 @@ struct Bindgen {
         }
     }
 
-    /// A file's text; "" where it cannot be read.
-    static fn readText(_ path: String) -> String {
-        return (try? File.read(path)) ?? ""
+    /// A header, to bind; of no text where it cannot be read.
+    static fn source(_ path: String) -> BindgenSource {
+        return BindgenSource(path, (try? File.readBytes(path)) ?? [])
     }
 
     /// What clang writes, and its errors, given the arguments.
@@ -433,7 +447,7 @@ struct Bindgen {
                 Bindgen.finish(opened.removeLast().1, roots, &found)
             }
 
-            opened.append((dots, Bindgen.fullPathOf(trimmed.slice(from: dots + 1, to: trimmed.utf8Count).replacing("\\\\", with: "\\"))))
+            opened.append((dots, Bindgen.fullPathOf(Lexer.slice(trimmed, dots + 1, trimmed.utf8Count).replacing("\\\\", with: "\\"))))
         }
 
         while !opened.isEmpty {
@@ -449,7 +463,7 @@ struct Bindgen {
         let separator = NativeTarget.host.platform == .Windows ? "\\" : "/"
         var full = NativeBuild.fullPath(directory)
         while full.utf8Count > 1 && (full.hasSuffix("/") || full.hasSuffix(separator)) && !Bindgen.isRoot(full) {
-            full = full.slice(from: 0, to: full.utf8Count - 1)
+            full = Lexer.slice(full, 0, full.utf8Count - 1)
         }
 
         return full.hasSuffix(separator) ? full : full + separator
@@ -478,14 +492,14 @@ struct Bindgen {
     static fn moduleNameFor(_ header: String) -> String {
         var file = Path.fileName(header)
         if let dot = file.lastIndex(of: ".") {
-            file = file.slice(from: 0, to: dot.utf8Offset)
+            file = Lexer.slice(file, 0, dot.utf8Offset)
         }
 
         var name = ""
         for part in file.split(omittingEmpty: true, where: { $0 == '-' || $0 == '_' || $0 == '.' || $0 == ' ' }) {
             let text = "\(part)"
-            let first = text.slice(from: 0, to: Bindgen.scalarEnd(text, 0))
-            name += first.uppercased() + text.slice(from: first.utf8Count, to: text.utf8Count)
+            let first = Lexer.slice(text, 0, Bindgen.scalarEnd(text, 0))
+            name += first.uppercased() + Lexer.slice(text, first.utf8Count, text.utf8Count)
         }
 
         if name.isEmpty {
@@ -621,11 +635,76 @@ struct Bindgen {
                 context.cSpelling[id] = "__typeof__(((\(outerSpelling) *)0)->\(fieldName)\("[0]".repeated(dimensions)))"
             }
 
-            var list = context.nested[outerId] ?? []
-            list.append(parts[p])
-            context.nested[outerId] = list
+            context.nested[outerId, default: []].append(parts[p])
             Bindgen.nestedRecords(parts[p], name, context)
         }
+    }
+
+    /// The enum, as one clang saw, and those declared in the record and in its own.
+    static fn noteEnums(_ node: ClangNode, _ context: BindgenContext) {
+        if ClangJson.kind(node) == "EnumDecl" {
+            context.enumDecls[ClangJson.id(node)] = node
+            if !Bindgen.nameOf(node).isEmpty {
+                context.enumBySpelling[Bindgen.tagSpelling(node)] = node
+            }
+
+            return
+        }
+
+        if ClangJson.kind(node) != "RecordDecl" {
+            return
+        }
+
+        // One of no name is the type of the field after it, or of an array of it.
+        var unnamed: ClangNode? = none
+        for part in ClangJson.objects(node, "inner") {
+            Bindgen.noteEnums(part, context)
+            let kind = ClangJson.kind(part)
+            if kind == "EnumDecl" {
+                unnamed = Bindgen.nameOf(part).isEmpty ? part : none
+            } else if kind == "FieldDecl", let declared = unnamed {
+                var spelled = Bindgen.strip(Bindgen.qualType(part))
+                if let (element, _) = Bindgen.arrayType(spelled) {
+                    spelled = Bindgen.strip(element)
+                }
+
+                if spelled.hasPrefix("enum ") {
+                    context.enumBySpelling[spelled] = declared
+                }
+
+                unnamed = none
+            }
+        }
+    }
+
+    /// The spelling of the integer an enum is fixed to ('enum Heat : long'),
+    /// through every typedef; none for one that is C's int.
+    static fn fixedInteger(_ node: ClangNode) -> String? {
+        let fixed = ClangJson.get(node, "fixedUnderlyingType")
+        return (ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType")).map { Bindgen.strip($0) }
+    }
+
+    /// The Sable type of an enum's integer: the type it is fixed to
+    /// ('enum Shade : NSInteger', a CLong), else C's int.
+    static fn enumInteger(_ node: ClangNode, _ context: BindgenContext, _ unbindable: [String: String]) -> String {
+        guard let spelled = Bindgen.fixedInteger(node), let mapped = Bindgen.mapSpelling(spelled, context, unbindable, 0).sable else {
+            return "CInt"
+        }
+
+        let integer = Bindgen.scalar(mapped, context)
+        return integer == "Bool" ? "U8" : Bindgen.isInteger(integer) ? mapped : "CInt"
+    }
+
+    /// An enum's layout: its integer's.
+    static fn enumLayout(_ node: ClangNode, _ context: BindgenContext, _ depth: Int) -> CLayout {
+        if let spelled = Bindgen.fixedInteger(node) {
+            let layout = Bindgen.layout(spelled, context, depth + 1)
+            if layout.size > 0 {
+                return layout
+            }
+        }
+
+        return CLayout(size: 4, align: 4, scalars: "int")
     }
 
     /// How many '[n]' or '[]' a type's spelling has.
@@ -762,21 +841,21 @@ struct Bindgen {
             shared -= 1
         }
 
-        let stem = enumName.slice(from: shared, to: e.count).lowercased()
+        let stem = Lexer.slice(enumName, shared, e.count).lowercased()
         let wanted = structure.lowercased()
         for c in cases {
             let key = c.replacing("_", with: "").lowercased()
             if let found = key.firstRange(of: stem) {
                 let at = found.lowerBound.utf8Offset
-                if at > 0 && key.slice(from: 0, to: at) + key.slice(from: at + stem.utf8Count, to: key.utf8Count) == wanted {
+                if at > 0 && Lexer.slice(key, 0, at) + Lexer.slice(key, at + stem.utf8Count, key.utf8Count) == wanted {
                     return c
                 }
             }
 
             // The enum's name and the struct's after its prefix: 'WGPUSType_ShaderSourceWGSL' for 'WGPUShaderSourceWGSL'.
             if c.hasPrefix(enumName + "_") {
-                let rest = c.slice(from: e.count + 1, to: c.utf8Count)
-                if !rest.isEmpty && s.count > rest.utf8Count && structure.hasSuffix(rest) && enumName.hasPrefix(structure.slice(from: 0, to: s.count - rest.utf8Count)) {
+                let rest = Lexer.slice(c, e.count + 1, c.utf8Count)
+                if !rest.isEmpty && s.count > rest.utf8Count && structure.hasSuffix(rest) && enumName.hasPrefix(Lexer.slice(structure, 0, s.count - rest.utf8Count)) {
                     return c
                 }
             }
@@ -785,13 +864,13 @@ struct Bindgen {
         // The prefix most of the cases share, and the struct's name after the enum's prefix:
         // OpenXR's 'XR_TYPE_INSTANCE_CREATE_INFO' for 'XrInstanceCreateInfo' of 'XrStructureType'.
         let common = Bindgen.commonPrefix(cases)
-        let after = structure.slice(from: shared, to: s.count).lowercased()
+        let after = Lexer.slice(structure, shared, s.count).lowercased()
         if common.isEmpty || after.isEmpty {
             return none
         }
 
         for c in cases {
-            if c.hasPrefix(common) && c.slice(from: common.utf8Count, to: c.utf8Count).replacing("_", with: "").lowercased() == after {
+            if c.hasPrefix(common) && Lexer.slice(c, common.utf8Count, c.utf8Count).replacing("_", with: "").lowercased() == after {
                 return c
             }
         }
@@ -848,7 +927,65 @@ struct Bindgen {
 
     /// A node's 'type'.'qualType'.
     static fn qualType(_ node: ClangNode) -> String {
-        return ClangJson.string(ClangJson.get(node, "type"), "qualType") ?? ""
+        return Bindgen.spelling(ClangJson.get(node, "type"))
+    }
+
+    /// A type as clang spells it, without the macro it names before one
+    /// whose attributes a function-like macro gives: a property's
+    /// 'API_AVAILABLE(macos(10.14)) A *' is 'A *'. The macro's name is there
+    /// with its arguments or without, and not in what the type comes to
+    /// ('desugaredQualType'), as a qualifier or an attribute would be.
+    static fn spelling(_ type: ClangNode?) -> String {
+        var spelled = ClangJson.string(type, "qualType") ?? ""
+        guard let plain = ClangJson.string(type, "desugaredQualType") else {
+            return spelled
+        }
+
+        while let after = Bindgen.afterMacro(spelled) {
+            let (name, rest) = after
+            if let (kept, _) = Bindgen.afterMacro(plain), kept == name {
+                break
+            }
+
+            spelled = rest
+        }
+
+        return spelled
+    }
+
+    /// The name a type's spelling starts with, where another follows it, past
+    /// the name's arguments where it has some, and the spelling from there.
+    static fn afterMacro(_ spelled: String) -> (String, String)? {
+        let bytes = spelled.utf8Bytes()
+        let n = bytes.count
+        var at = 0
+        while at < n && Bindgen.isWord(bytes[at]) {
+            at += 1
+        }
+
+        let name = Lexer.slice(spelled, 0, at)
+        if at == 0 || ["const", "volatile", "restrict", "struct", "union", "enum", "unsigned", "signed", "short", "long"].contains(name) {
+            return none
+        }
+
+        if at < n && bytes[at] == 0x28 {
+            var depth = 0
+            while at < n {
+                depth += bytes[at] == 0x28 ? 1 : bytes[at] == 0x29 ? -1 : 0
+                at += 1
+                if depth == 0 {
+                    break
+                }
+            }
+        }
+
+        // A qualifier may follow a type's own name: 'id _Nullable'.
+        let rest = at + 1 < n && bytes[at] == 0x20 && Bindgen.isWord(bytes[at + 1]) ? Lexer.slice(spelled, at + 1, n) : ""
+        if rest.isEmpty || ["const", "volatile", "restrict", "__restrict", "_Null", "_Nonnull", "_Complex"].contains(where: { rest.hasPrefix($0) }) {
+            return none
+        }
+
+        return (name, rest)
     }
 
     /// A record's fields.
@@ -889,8 +1026,8 @@ struct Bindgen {
                 end += 1
             }
 
-            let line = text.slice(from: start, to: end)
-            output.append(line.hasPrefix("public ") ? line.slice(from: 7, to: line.utf8Count) : line)
+            let line = Lexer.slice(text, start, end)
+            output.append(line.hasPrefix("public ") ? Lexer.slice(line, 7, line.utf8Count) : line)
             start = end
         }
 

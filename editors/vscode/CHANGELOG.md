@@ -26,8 +26,9 @@
   one is skipped; follows a run as it goes (`sable test --json -`); and marks a failure where its
   expectation is.
 - Prefix `^`, counting from the end (`xs[^1]`, `xs[1..<^1]`), highlighted apart from exclusive or.
-- In the Sable repository, a warning when the `sable` the server runs was built before `lib/` or
-  `src/` last changed, and `sable.rebuildServer` to rebuild it and restart the server.
+- The extension runs the installed toolchain, found in `~/.sable` (on Windows, where a `sable.cmd`
+  on the `PATH` could not be started, its executable), and never a compiler built in the workspace
+  unless `sable.path` names it.
 
 ## 0.3.0
 

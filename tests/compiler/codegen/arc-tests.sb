@@ -567,9 +567,9 @@ fn main() {
 //=== an-element-kept-across-a-call-that-writes-its-array-is-copied-once-and-only-its-bits-where-only-they-are-read
 // The call may write the array, so each binding holds the element as it
 // was bound, whatever the call does to the array after (#784).
-// 'outer' reads only fields of bits after the call: its slot holds the
-// element unretained ("array_get_borrowed", no destroy_addr), a copy of its
-// bits; 'handingOn' hands the whole element on, which keeps a copy:
+// 'outer' reads only fields of bits after the call: they are loaded before
+// it, where the array holds the element ("array_get_borrowed"), and there is
+// no slot (#1060); 'handingOn' hands the whole element on, which keeps a copy:
 // "array_get" and its destroy_addr; 'tagged', whose Tag a deinit may see
 // go, the same.
 // After LLVM's passes, 'outer' copies, retains and releases nothing: the
@@ -1770,10 +1770,11 @@ fn main() {
     print(found)
 }
 //=== an-identity-cast-bound-by-a-let-borrows-what-it-casts
+//@ stderr: none
 // 'value as? String' of a 'value' the instance makes a String, and 'animal
 // as? Animal' of a subclass, bound by 'if let' or 'guard let': the binding
 // borrows the parameter, as 'as!' does (#835). Was a retain and a release
-// for each of length, guarded and legs: 3000 retains.
+// for each of length, guarded and legs: 3000 retains. S3240 warns of the last.
 module Test
 
 protocol Named {
@@ -3085,8 +3086,8 @@ fn main() {
 //=== an-element-held-in-memory-bound-by-let-is-read-where-the-array-holds-it
 // 'let style = tree.styles[i]' of a struct with an inline array (#643):
 // handed on by address and read by field, it is read in the array, not
-// copied whole into the binding's slot. Written before its last read, it
-// keeps its copy, of its bits, in a slot that holds it unmanaged (#784).
+// copied whole into the binding's slot. Written before its last read, its
+// field is loaded before the write (#1060).
 module Test
 // 416 bytes of plain data.
 struct Style {
@@ -3468,3 +3469,1371 @@ fn main() {
 //@ source: is-empty-of-an-objects-array-of-what-has-a-deinit-reads-it-in-place
 //@ run: dump sil -O --function Test.Node.emptyLive --function Test.Node.countLive --function Test.Node.emptyAdd --function Test.Node.emptyDrain
 //@ view: grep ^sil @|load \[|load_borrow|slice_of|copy_value|destroy_value
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+// What #916 left (#1054): through another object's field the outer borrow
+// ends before the view of the array is released, and a struct's field was
+// copied out of a borrow of the whole struct. Each is now read where it is, as
+// 'count == 0' is, and so is the array 'first' and 'last' look in. Nothing
+// is retained but the elements 'first' and 'last' give, 4 for each turn: was
+// 10, an array for every member but the indexing.
+module Test
+
+import Sable.Collections
+
+final class Item {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Inner {
+    var pad = 0
+    var items: Item[>..] = []
+    var byName: [String: Item] = [:]
+}
+
+struct Outer {
+    var inner = Inner()
+}
+
+final class Holder {
+    var items: Item[>..] = []
+    init() { }
+}
+
+final class Owner {
+    var holder = Holder()
+    var inner = Inner()
+    var outer = Outer()
+    var pair: (Item[>..], Int) = ([], 0)
+    init() { }
+
+    @inline(never) fn objectEmpty() -> Bool => holder.items.isEmpty
+    @inline(never) fn objectFirst() -> Bool => holder.items.first == none
+    @inline(never) fn objectLast() -> Bool => holder.items.last == none
+    @inline(never) fn objectIndex() -> Bool => holder.items[0].name.isEmpty
+    @inline(never) fn structEmpty() -> Bool => inner.items.isEmpty
+    @inline(never) fn structFirst() -> Bool => inner.items.first == none
+    @inline(never) fn structLast() -> Bool => inner.items.last == none
+    @inline(never) fn structIndex() -> Bool => inner.items[0].name.isEmpty
+    @inline(never) fn structMap() -> Bool => inner.byName.isEmpty
+    @inline(never) fn deepEmpty() -> Bool => outer.inner.items.isEmpty
+    @inline(never) fn tupleEmpty() -> Bool => pair.0.isEmpty
+}
+
+@main
+fn main() {
+    let owner = Owner()
+    owner.holder.items.append(Item("a"))
+    owner.inner.items.append(Item("b"))
+    var empty = 0
+    for _ in 0..<100 {
+        empty += owner.objectEmpty() ? 1 : 0
+        empty += owner.objectFirst() ? 1 : 0
+        empty += owner.objectLast() ? 1 : 0
+        empty += owner.objectIndex() ? 1 : 0
+        empty += owner.structEmpty() ? 1 : 0
+        empty += owner.structFirst() ? 1 : 0
+        empty += owner.structLast() ? 1 : 0
+        empty += owner.structIndex() ? 1 : 0
+        empty += owner.structMap() ? 1 : 0
+        empty += owner.deepEmpty() ? 1 : 0
+        empty += owner.tupleEmpty() ? 1 : 0
+    }
+
+    print(empty)
+}
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place-counted
+//@ source: an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place-in-optimised-sil
+//@ source: an-array-in-another-object-or-in-a-struct-of-an-object-is-asked-in-place
+//@ run: dump sil -O --function Test.Owner.objectEmpty --function Test.Owner.objectFirst --function Test.Owner.objectIndex --function Test.Owner.structEmpty --function Test.Owner.structLast --function Test.Owner.deepEmpty --function Test.Owner.tupleEmpty
+//@ view: grep ^sil @|load \[copy|slice_of|copy_value|array_get|destroy_value
+//=== an-array-read-out-of-an-object-outlives-what-changes-the-object
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// The borrow is made only where nothing on the way writes what it is of:
+// each of these changes the object while the array, or an element of it, is
+// held.
+module Test
+
+final class Item {
+    let name: Int
+    init(_ name: Int) { self.name = name }
+    deinit { print("bye \(name)") }
+}
+
+struct Inner {
+    var pad = 0
+    var items: Item[>..] = []
+}
+
+final class Holder {
+    var items: Item[>..] = []
+    var inner = Inner()
+    init() { }
+}
+
+final class Owner {
+    var holder = Holder()
+    var inner = Inner()
+    init() { }
+
+    @inline(never) fn replace() {
+        inner.items = []
+        holder = Holder()
+    }
+
+    @inline(never) fn look(_ xs: Item[:]) -> Int {
+        replace()
+        return xs[0].name + xs.count
+    }
+
+    @inline(never) fn next() -> Int {
+        replace()
+        return 0
+    }
+
+    @inline(never) fn structLent() -> Int => look(inner.items)
+    @inline(never) fn objectLent() -> Int => look(holder.items)
+    @inline(never) fn deepLent() -> Int => look(holder.inner.items)
+    @inline(never) fn index() -> Int => holder.inner.items[next()].name
+
+    @inline(never) fn kept() -> Int {
+        let xs = inner.items
+        replace()
+        return xs[0].name
+    }
+
+    @inline(never) fn first() -> Int {
+        let x = holder.items.first!
+        replace()
+        return x.name
+    }
+
+    @inline(never) fn firstOr() -> Int => holder.items.first?.name ?? next()
+}
+
+fn main() {
+    let asked: ((Owner) -> Int)[>..] = [
+        { $0.structLent() },
+        { $0.objectLent() },
+        { $0.deepLent() },
+        { $0.index() },
+        { $0.kept() },
+        { $0.first() },
+        { $0.firstOr() },
+    ]
+    for (i, ask) in asked.enumerated() {
+        let owner = Owner()
+        owner.inner.items.append(Item(10 * i + 1))
+        owner.holder.items.append(Item(10 * i + 2))
+        owner.holder.inner.items.append(Item(10 * i + 3))
+        print("is \(ask(owner))")
+    }
+}
+//=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'change' leaves the tree, writes the element, replaces the array, empties
+// it, writes one entry, or lets go of the tree: what is read of 'style' after
+// it is what it was as it was bound.
+module Test
+
+var gone = 0
+
+struct Style {
+    var a: Int
+    var b: Int
+    var edges: Int[12]
+}
+
+fn made(_ n: Int) -> Style => Style(a: n, b: n + 1, edges: [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11])
+
+final class Tree {
+    var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 }
+    init() { }
+}
+
+final class Owner {
+    var tree: Tree? = none
+    let held: Tree
+    init(_ tree: Tree) {
+        held = tree
+        self.tree = tree
+    }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k]
+
+fn basis(_ style: Style) -> Int {
+    let a = style.a
+    if a % 7 != 3 {
+        return a
+    }
+
+    return style.b > 0 ? 100 : 200
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never) fn lentInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k >= 0 {
+            a = edge(style, k)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.b
+    }
+
+    @inline(never) fn elementInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k > 3 {
+            a = style.edges[k]
+        } else if k > 1 {
+            a = basis(style)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.edges[2]
+    }
+
+    @inline(never) fn elementAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let a = edge(style, k)
+        let m = tree.change(i)
+        return a + m + style.edges[k]
+    }
+
+    @inline(never) fn lentAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + edge(style, k)
+    }
+
+    @inline(never) fn inlinedAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + basis(style)
+    }
+
+    @inline(never) fn inlinedAround(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let before = basis(style)
+        let m = k > 0 ? tree.change(i) : 0
+        return before + m + basis(style)
+    }
+
+    @inline(never) fn changedInALoop(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var total = 0
+        for j in 0..<k {
+            total += style.edges[j]
+            if j == 1 {
+                total += tree.change(i)
+            }
+        }
+
+        return total
+    }
+
+    @inline(never) fn boundInALoop(_ i: Int, _ k: Int) -> Int {
+        var total = 0
+        for j in 0..<k {
+            if i >= tree.styles.count {
+                break
+            }
+
+            let style = tree.styles[i]
+            if j % 2 == 0 {
+                total += edge(style, j)
+                continue
+            }
+
+            total += basis(style)
+            total += tree.change(i) + style.a
+        }
+
+        return total
+    }
+
+    @inline(never) fn changedOnOneWay(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        guard k > 0 else {
+            return edge(style, 0)
+        }
+
+        if k > 2 {
+            return tree.change(i) + style.edges[k] + style.edges[k + 1]
+        }
+
+        return edge(style, k) + style.a
+    }
+}
+
+@inline(never)
+fn throughOwner(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.tree!.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.tree!.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn throughHeld(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.held.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.held.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn taken(_ i: Int, _ k: Int) -> Int {
+    let tree = kept!
+    let style = tree.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = tree.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+var kept: Tree? = none
+
+/// A tree whose 'change' leaves it, writes the element, replaces the array,
+/// empties it, or lets go of the tree.
+fn tree(_ how: Int) -> Owner {
+    let tree = Tree()
+    tree.styles = [made(10), made(20)]
+    let owner = Owner(tree)
+    kept = tree
+    tree.change = [weak tree, weak owner] { i in
+        match how {
+            case 0 => return 1000
+            case 1 => tree?.styles[i] = made(500)
+            case 2 => tree?.styles = [made(600), made(700)]
+            case 3 => tree?.styles.clear()
+            case 4 => tree?.styles[i].edges[2] = 900
+            default => {
+                owner?.tree = none
+                kept = none
+            }
+        }
+
+        return 2000
+    }
+    return owner
+}
+
+fn main() {
+    let asked: ((Pass, Int, Int) -> Int)[>..] = [
+        { $0.lentInABranch($1, $2) },
+        { $0.elementInABranch($1, $2) },
+        { $0.elementAfter($1, $2) },
+        { $0.lentAfter($1, $2) },
+        { $0.inlinedAfter($1, $2) },
+        { $0.inlinedAround($1, $2) },
+        { $0.changedInALoop($1, $2) },
+        { $0.boundInALoop($1, $2) },
+        { $0.changedOnOneWay($1, $2) },
+    ]
+    for how in 0...5 {
+        var line = "\(how):"
+        for ask in asked {
+            for k in [0, 2, 5] {
+                let owner = tree(how)
+                line += " \(ask(Pass(tree: owner.held), k % 2, k))"
+            }
+        }
+
+        for k in [0, 5] {
+            line += " \(throughOwner(tree(how), 1, k)) \(throughHeld(tree(how), 0, k))"
+            _ = tree(how)
+            line += " \(taken(1, k))"
+        }
+
+        print(line)
+    }
+
+    kept = none
+    print("gone \(gone)")
+}
+//=== an-index-outside-an-inline-array-stops-after-the-call-before-it
+//@ agree: interpret
+// The entry is loaded before the call, and the index still stops the program
+// where it is read.
+module Test
+struct Style { var a: Int
+    var edges: Int[12] = [0,1,2,3,4,5,6,7,8,9,10,11] }
+final class Tree { var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 } }
+@inline(never) fn after(_ tree: Tree, _ i: Int, _ k: Int) -> Int {
+    let style = tree.styles[i]
+    let m = tree.change(i)
+    return m + style.edges[k]
+}
+fn main() { let t = Tree()
+    t.styles.append(Style(a: 1))
+    t.change = { i in print("changed")
+        return i }
+    print(after(t, 0, 11))
+    print(after(t, 0, -1)) }
+//=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
+// What #788 left (#1061): an element lent, or an entry of its inline array
+// read, inside an 'if' is read where the array holds it, its borrow ended on
+// each way out; after the call, an entry is the one loaded before it. Only
+// 'lentAfter' and 'lentAfterInABranch' copy the element: an out-of-line
+// function is lent it once the array may have changed.
+module Test
+
+// 416 bytes of plain data, as Anbu's LayoutStyle.
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[100] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var c: F32 = 0
+    var d: F32 = 0
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> F32 => style.edges[k]
+
+fn basis(_ style: Style) -> F32 {
+    let basis = style.a
+    if !basis.isNaN {
+        return basis
+    }
+
+    return style.b > 0 ? 0 : 1
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn covered(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = edge(style, k)
+        let m = tree.measure(i)
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn lentInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        var a: F32 = 0
+        if k >= 0 {
+            a = edge(style, k)
+        }
+
+        let m = tree.measure(i)
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn edgeReadInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        var a: F32 = 0
+        if k >= 0 {
+            a = style.edges[k]
+        }
+
+        let m = tree.measure(i)
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn edgeReadAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = edge(style, k)
+        let m = tree.measure(i)
+        return a + m + style.edges[k]
+    }
+
+    @inline(never)
+    fn lentAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        return m + edge(style, k)
+    }
+
+    @inline(never)
+    fn lentAfterInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        if k < 0 {
+            return m + edge(style, k & 3)
+        }
+
+        return m + style.b
+    }
+
+    @inline(never)
+    fn unboundInABranch(_ i: Int, _ k: Int) -> F32 {
+        var a: F32 = 0
+        if k >= 0 {
+            a = basis(tree.styles[i])
+        }
+
+        let m = tree.measure(i)
+        return a + m
+    }
+
+    @inline(never)
+    fn inPlaceInABranch(_ i: Int, _ k: Int) -> F32 {
+        var a: F32 = 0
+        if k >= 0 {
+            a = edge(tree.styles[i], k)
+        }
+
+        let b = tree.styles[i].b
+        let m = tree.measure(i)
+        return a + m + b
+    }
+}
+
+fn main() {
+    let t = Tree()
+    t.styles.append(Style())
+    let p = Pass(tree: t)
+    print(p.covered(0, 1))
+    print(p.lentInABranch(0, 1))
+    print(p.edgeReadInABranch(0, 1))
+    print(p.edgeReadAfter(0, 1))
+    print(p.lentAfter(0, 1))
+    print(p.lentAfterInABranch(0, 1))
+    print(p.unboundInABranch(0, 1))
+    print(p.inPlaceInABranch(0, 1))
+}
+//=== a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call-in-optimised-sil
+//@ source: a-plain-element-bound-by-let-is-read-in-place-in-a-branch-before-a-call
+//@ run: dump sil -O --function Test.Pass.covered --function Test.Pass.lentInABranch --function Test.Pass.edgeReadInABranch --function Test.Pass.edgeReadAfter --function Test.Pass.lentAfter --function Test.Pass.lentAfterInABranch --function Test.Pass.unboundInABranch --function Test.Pass.inPlaceInABranch
+//@ view: grep ^sil @|alloc_stack \$Test|array_get|load_borrow|end_borrow
+//=== an-element-bound-by-let-is-read-as-it-was-before-a-call-that-changes-the-array-with-references
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// 'change' leaves the tree, writes the element, replaces the array, empties
+// it, writes one entry, or lets go of the tree: what is read of 'style' after
+// it is what it was as it was bound.
+module Test
+
+final class Tag {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { gone += 1 }
+}
+
+var gone = 0
+
+struct Style {
+    var a: Int
+    var b: Int
+    var edges: Int[12]
+    var list: Int[>..] = [1]
+    var name: String? = none
+    var tag: Tag
+}
+
+fn made(_ n: Int) -> Style => Style(a: n, b: n + 1, edges: [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7, n + 8, n + 9, n + 10, n + 11], list: [n, n], name: "n\(n)", tag: Tag(n))
+
+final class Tree {
+    var styles: Style[>..] = []
+    var change: (Int) -> Int = { _ in 0 }
+    init() { }
+}
+
+final class Owner {
+    var tree: Tree? = none
+    let held: Tree
+    init(_ tree: Tree) {
+        held = tree
+        self.tree = tree
+    }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> Int => style.edges[k]
+
+fn basis(_ style: Style) -> Int {
+    let a = style.a
+    if a % 7 != 3 {
+        return a
+    }
+
+    return style.b > 0 ? 100 : 200
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never) fn lentInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k >= 0 {
+            a = edge(style, k)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.b
+    }
+
+    @inline(never) fn elementInABranch(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var a = 0
+        if k > 3 {
+            a = style.edges[k]
+        } else if k > 1 {
+            a = basis(style)
+        }
+
+        let m = tree.change(i)
+        return a + m + style.edges[2]
+    }
+
+    @inline(never) fn elementAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let a = edge(style, k)
+        let m = tree.change(i)
+        return a + m + style.edges[k]
+    }
+
+    @inline(never) fn lentAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + edge(style, k)
+    }
+
+    @inline(never) fn inlinedAfter(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let m = tree.change(i)
+        return m + basis(style)
+    }
+
+    @inline(never) fn inlinedAround(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        let before = basis(style)
+        let m = k > 0 ? tree.change(i) : 0
+        return before + m + basis(style) + style.list.count + (style.name?.count ?? 0) + style.tag.n
+    }
+
+    @inline(never) fn changedInALoop(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        var total = 0
+        for j in 0..<k {
+            total += style.edges[j]
+            if j == 1 {
+                total += tree.change(i)
+            }
+        }
+
+        return total
+    }
+
+    @inline(never) fn boundInALoop(_ i: Int, _ k: Int) -> Int {
+        var total = 0
+        for j in 0..<k {
+            if i >= tree.styles.count {
+                break
+            }
+
+            let style = tree.styles[i]
+            if j % 2 == 0 {
+                total += edge(style, j)
+                continue
+            }
+
+            total += basis(style)
+            total += tree.change(i) + style.a
+        }
+
+        return total
+    }
+
+    @inline(never) fn changedOnOneWay(_ i: Int, _ k: Int) -> Int {
+        let style = tree.styles[i]
+        guard k > 0 else {
+            return edge(style, 0)
+        }
+
+        if k > 2 {
+            return tree.change(i) + style.edges[k] + style.edges[k + 1]
+        }
+
+        return edge(style, k) + style.a
+    }
+}
+
+@inline(never)
+fn throughOwner(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.tree!.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.tree!.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn throughHeld(_ owner: Owner, _ i: Int, _ k: Int) -> Int {
+    let style = owner.held.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = owner.held.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+@inline(never)
+fn taken(_ i: Int, _ k: Int) -> Int {
+    let tree = kept!
+    let style = tree.styles[i]
+    let a = k >= 0 ? edge(style, k) : basis(style)
+    let m = tree.change(i)
+    return a + m + style.b + style.edges[k & 3]
+}
+
+var kept: Tree? = none
+
+/// A tree whose 'change' leaves it, writes the element, replaces the array,
+/// empties it, or lets go of the tree.
+fn tree(_ how: Int) -> Owner {
+    let tree = Tree()
+    tree.styles = [made(10), made(20)]
+    let owner = Owner(tree)
+    kept = tree
+    tree.change = [weak tree, weak owner] { i in
+        match how {
+            case 0 => return 1000
+            case 1 => tree?.styles[i] = made(500)
+            case 2 => tree?.styles = [made(600), made(700)]
+            case 3 => tree?.styles.clear()
+            case 4 => tree?.styles[i].edges[2] = 900
+            default => {
+                owner?.tree = none
+                kept = none
+            }
+        }
+
+        return 2000
+    }
+    return owner
+}
+
+fn main() {
+    let asked: ((Pass, Int, Int) -> Int)[>..] = [
+        { $0.lentInABranch($1, $2) },
+        { $0.elementInABranch($1, $2) },
+        { $0.elementAfter($1, $2) },
+        { $0.lentAfter($1, $2) },
+        { $0.inlinedAfter($1, $2) },
+        { $0.inlinedAround($1, $2) },
+        { $0.changedInALoop($1, $2) },
+        { $0.boundInALoop($1, $2) },
+        { $0.changedOnOneWay($1, $2) },
+    ]
+    for how in 0...5 {
+        var line = "\(how):"
+        for ask in asked {
+            for k in [0, 2, 5] {
+                let owner = tree(how)
+                line += " \(ask(Pass(tree: owner.held), k % 2, k))"
+            }
+        }
+
+        for k in [0, 5] {
+            line += " \(throughOwner(tree(how), 1, k)) \(throughHeld(tree(how), 0, k))"
+            _ = tree(how)
+            line += " \(taken(1, k))"
+        }
+
+        print(line)
+    }
+
+    kept = none
+    print("gone \(gone)")
+}
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+// What #784 left (#1060): an inlined helper with a branch in it reads the
+// binding through one borrow of it all, over several blocks. Each field is
+// read on its own, so none of these copies the element, its lists or its
+// names. The only copy left is of 'tree.measure', to call it.
+module Test
+
+// 416 bytes of plain data, as Anbu's LayoutStyle, and four empty lists and four absent names, never read.
+struct Style {
+    var a: F32 = 0
+    var b: F32 = 0
+    var edges: F32[100] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var c: F32 = 0
+    var d: F32 = 0
+    var list0: Int[>..] = []
+    var name0: String? = none
+    var list1: Int[>..] = []
+    var name1: String? = none
+    var list2: Int[>..] = []
+    var name2: String? = none
+    var list3: Int[>..] = []
+    var name3: String? = none
+}
+
+final class Tree {
+    var styles: Style[>..] = []
+    var measure: (Int) -> F32 = { _ in 0 }
+}
+
+@inline(never)
+fn edge(_ style: Style, _ k: Int) -> F32 => style.edges[k]
+
+fn basis(_ style: Style) -> F32 {
+    let basis = style.a
+    if !basis.isNaN {
+        return basis
+    }
+
+    return style.b > 0 ? 0 : 1
+}
+
+struct Pass {
+    let tree: Tree
+
+    @inline(never)
+    fn fieldsReadLate(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        return m + style.a + style.b
+    }
+
+    @inline(never)
+    fn inlinedBeforeInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        var a: F32 = 0
+        if k >= 0 {
+            a = basis(style)
+        }
+
+        let m = tree.measure(i)
+        return a + m + style.b
+    }
+
+    @inline(never)
+    fn inlinedAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        return m + basis(style)
+    }
+
+    @inline(never)
+    fn inlinedAfterInABranch(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let m = tree.measure(i)
+        if k >= 0 {
+            return m + basis(style)
+        }
+
+        return m
+    }
+
+    @inline(never)
+    fn neverReadAfter(_ i: Int, _ k: Int) -> F32 {
+        let style = tree.styles[i]
+        let a = basis(style)
+        let m = tree.measure(i)
+        return a + m
+    }
+
+    @inline(never)
+    fn notBound(_ i: Int, _ k: Int) -> F32 {
+        let a = basis(tree.styles[i])
+        let m = tree.measure(i)
+        return a + m
+    }
+}
+
+fn main() {
+    let t = Tree()
+    t.styles.append(Style())
+    let p = Pass(tree: t)
+    print(p.fieldsReadLate(0, 1))
+    print(p.inlinedBeforeInABranch(0, 1))
+    print(p.inlinedAfter(0, 1))
+    print(p.inlinedAfterInABranch(0, 1))
+    print(p.neverReadAfter(0, 1))
+    print(p.notBound(0, 1))
+}
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied-in-optimised-sil
+//@ source: an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+//@ run: dump sil -O --function Test.Pass.fieldsReadLate --function Test.Pass.inlinedBeforeInABranch --function Test.Pass.inlinedAfter --function Test.Pass.inlinedAfterInABranch --function Test.Pass.neverReadAfter --function Test.Pass.notBound
+//@ view: grep ^sil @|alloc_stack \$Test|array_get|load \[copy|copy_value
+//=== an-element-with-references-handed-to-an-inlined-helper-is-not-copied-counted
+//@ source: an-element-with-references-handed-to-an-inlined-helper-is-not-copied
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== arrays-compared-are-lent-not-retained
+// '==' of two arrays, and of a slice and an array, compares what the two
+// hold where they are: no slice of either is made that holds its buffer, and
+// nothing is retained, the few compared here and the many by a call (#1068).
+module Test
+
+final class Rules {
+    var kept: Int[>..][>..] = []
+    var matched: Int[>..] = []
+    var names: String[>..] = []
+
+    init(_ count: Int) {
+        for i in 0..<count {
+            matched.append(i)
+            names.append("rule")
+        }
+
+        kept.append(matched)
+        kept.append([])
+    }
+
+    @inline(never)
+    fn same(_ id: Int) -> Bool => kept[id] == matched
+
+    @inline(never)
+    fn differs(_ from: Int[:]) -> Bool => from != matched
+
+    @inline(never)
+    fn named(_ names: String[>..]) -> Bool => names == self.names
+}
+
+@inline(never)
+fn lent(_ a: Int[>..]&, _ b: Int[>..]&) -> Bool => a == b
+
+@main
+fn main() {
+    var same = 0
+    for count in [3, 12] {
+        let rules = Rules(count)
+        let other = Rules(count)
+        let mine = rules.matched
+        let theirs = other.matched
+        for turn in 0..<100 {
+            if rules.same(turn % 2) { same += 1 }
+            if rules.differs(other.matched) { same += 1000 }
+            if rules.named(other.names) { same += 1 }
+            if lent(mine, theirs) { same += 1 }
+        }
+    }
+
+    print(same)
+}
+//=== arrays-compared-are-lent-not-retained-counted
+//@ source: arrays-compared-are-lent-not-retained
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== arrays-compared-are-lent-not-retained-in-optimised-sil
+//@ source: arrays-compared-are-lent-not-retained
+//@ run: dump sil -O --function Test.Rules.same --function Test.Rules.differs --function Test.Rules.named --function Test.lent
+//@ view: grep ^sil @|copy_value|destroy|"slice_of|load 
+//=== an-array-handed-over-has-its-elements-moved-out-of-it
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// An array handed over to a function that takes its elements and does
+// nothing more with it: where nothing else holds its buffer they are moved
+// out, and otherwise copied (#1093). Each is ended once either way, what a
+// loop did not come to included.
+module Test
+
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+    deinit { print("bye \(n)") }
+}
+
+struct Named {
+    let name: String
+    let item: Item
+}
+
+enum Failure: Error { Bad }
+
+fn items(_ from: Int, _ count: Int = 3) -> Item[>..] {
+    var made: Item[>..] = []
+    for i in 0..<count { made.append(Item(from + i)) }
+    return made
+}
+
+fn itemsOrThrow(_ from: Int, _ fails: Bool) throws -> Item[>..] {
+    if fails { throw Failure.Bad }
+    return items(from)
+}
+
+@inline(never)
+fn appended(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    kept.append(contentsOf: given)
+}
+
+@inline(never)
+fn appendedIf(_ yes: Bool, _ given: consuming Item[>..], to kept: inout Item[>..]) {
+    if yes {
+        kept.append(contentsOf: given)
+        print("appended")
+    } else {
+        print("not appended")
+    }
+    print("asked")
+}
+
+@inline(never)
+fn appendedTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    kept.append(contentsOf: given)
+    kept.append(contentsOf: given)
+}
+
+@inline(never)
+fn appendedInALoop(_ given: consuming Item[>..], to kept: inout Item[>..], _ times: Int) {
+    for _ in 0..<times { kept.append(contentsOf: given) }
+}
+
+@inline(never)
+fn appendedAndRead(_ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    kept.append(contentsOf: given)
+    return given.count + given[0].n
+}
+
+@inline(never)
+fn walked(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn walkedUntil(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        if item.n == last { break }
+        kept.append(item)
+    }
+    print("left")
+}
+
+@inline(never)
+fn walkedUntilReturned(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    for item in given {
+        kept.append(item)
+        if kept.count == last { return last }
+    }
+    return 0
+}
+
+@inline(never)
+fn walkedUntilThrown(_ last: Int, _ given: consuming Item[>..], to kept: inout Item[>..]) throws {
+    for item in given {
+        if item.n == last { throw Failure.Bad }
+        kept.append(item)
+    }
+}
+
+@inline(never)
+fn walkedSome(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given where item.n % 2 == 0 { kept.append(item) }
+}
+
+@inline(never)
+fn walkedKeptTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        kept.append(item)
+        kept.append(item)
+        if item.n < 0 { kept.append(item) }
+    }
+}
+
+@inline(never)
+fn walkedReadAfter(_ given: consuming Item[>..], to kept: inout Item[>..]) -> Int {
+    var sum = 0
+    for item in given {
+        kept.append(item)
+        sum += item.n
+    }
+    return sum
+}
+
+@inline(never)
+fn walkedInALoop(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given {
+        for _ in 0..<2 { kept.append(item) }
+    }
+}
+
+@inline(never)
+fn walkedTwice(_ given: consuming Item[>..], to kept: inout Item[>..]) {
+    for item in given { kept.append(item) }
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn walkedCaptured(_ given: consuming Item[>..], to kept: inout Item[>..]) -> () -> Int {
+    let counted = { given.count }
+    for item in given { kept.append(item) }
+    return counted
+}
+
+@inline(never)
+fn walkedClosures(_ given: consuming Item[>..]) -> (() -> Int)[>..] {
+    var made: (() -> Int)[>..] = []
+    for item in given { made.append({ item.n }) }
+    return made
+}
+
+@inline(never)
+fn named(_ given: consuming Named[>..], to kept: inout Named[>..], _ names: inout String[>..]) {
+    for each in given {
+        names.append(each.name)
+        kept.append(each)
+    }
+}
+
+@inline(never)
+fn optionals(_ given: consuming Item?[>..], to kept: inout Item?[>..]) {
+    for item in given { kept.append(item) }
+}
+
+@inline(never)
+fn madeHere(_ kept: inout Item[>..], _ fails: Bool) throws {
+    kept.append(contentsOf: items(10))
+    for item in items(20) { kept.append(item) }
+    kept.append(contentsOf: try itemsOrThrow(30, fails))
+    for item in try itemsOrThrow(40, fails) { kept.append(item) }
+}
+
+@inline(never)
+fn generic<T>(_ given: consuming T[>..], to kept: inout T[>..], _ walking: Bool) {
+    if walking {
+        for each in given { kept.append(each) }
+    } else {
+        kept.append(contentsOf: given)
+    }
+}
+
+/// Gives an array of three that nothing else holds, or one it holds itself.
+final class Source {
+    let shared: Item[>..]?
+    init(_ shared: Item[>..]?) { self.shared = shared }
+    @inline(never)
+    fn give() -> Item[>..] { return shared ?? items(0) }
+}
+
+/// A function given both.
+fn each(_ name: String, _ use: (Source, inout Item[>..]) throws -> Void) {
+    print("- \(name)")
+    for source in [Source(none), Source(items(10))] {
+        var kept: Item[>..] = []
+        do {
+            try use(source, &kept)
+        } catch {
+            print("threw")
+        }
+        print("kept \(kept.map({ $0.n })), held \((source.shared ?? []).map({ $0.n }))")
+    }
+}
+
+fn main() {
+    each("appended") { appended($0.give(), to: &$1) }
+    each("appended, or so") { appendedIf(true, $0.give(), to: &$1) }
+    each("not appended") { appendedIf(false, $0.give(), to: &$1) }
+    each("appended twice") { appendedTwice($0.give(), to: &$1) }
+    each("appended in a loop") { appendedInALoop($0.give(), to: &$1, 2) }
+    each("appended no times") { appendedInALoop($0.give(), to: &$1, 0) }
+    each("appended and read") { print(appendedAndRead($0.give(), to: &$1)) }
+    each("walked") { walked($0.give(), to: &$1) }
+    each("walked until") { walkedUntil(1, $0.give(), to: &$1) }
+    each("walked until returned") { print(walkedUntilReturned(2, $0.give(), to: &$1)) }
+    each("walked until thrown") { try walkedUntilThrown(2, $0.give(), to: &$1) }
+    each("walked some") { walkedSome($0.give(), to: &$1) }
+    each("kept twice") { walkedKeptTwice($0.give(), to: &$1) }
+    each("read after") { print(walkedReadAfter($0.give(), to: &$1)) }
+    each("in a loop") { walkedInALoop($0.give(), to: &$1) }
+    each("walked twice") { walkedTwice($0.give(), to: &$1) }
+    each("captured") { let counted = walkedCaptured($0.give(), to: &$1); print(counted()) }
+    each("closures") { print(walkedClosures($0.give()).map({ $0() })) }
+    each("generic, walked") { generic($0.give(), to: &$1, true) }
+    each("generic, appended") { generic($0.give(), to: &$1, false) }
+
+    print("- made here")
+    for fails in [false, true] {
+        var kept: Item[>..] = []
+        do { try madeHere(&kept, fails) } catch { print("threw") }
+        print("kept \(kept.map({ $0.n }))")
+    }
+
+    print("- named")
+    var names: String[>..] = []
+    var all: Named[>..] = []
+    named(items(0).map({ Named(name: "item number \($0.n) of them", item: $0) }), to: &all, &names)
+    print(names)
+    print(all.map({ $0.item.n }))
+
+    print("- optionals")
+    var maybe: Item?[>..] = []
+    optionals([Item(1), none, Item(3)], to: &maybe)
+    print(maybe.count)
+
+    var strings: String[>..] = ["one that is too long to be held in place"]
+    generic(["another that is too long to be held in place"], to: &strings, false)
+    generic(["a third that is too long to be held in place"], to: &strings, true)
+    generic([], to: &strings, false)
+    print(strings)
+}
+//=== an-array-handed-over-has-its-elements-moved-out-of-it-optimised
+//@ source: an-array-handed-over-has-its-elements-moved-out-of-it
+//@ run: run -O2
+//@ agree: interpret -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//=== an-array-handed-over-retains-none-of-its-elements
+// A thousand made and handed over: each item is retained by
+// nobody but the array it is in (#1093); what is shared is retained as it is
+// copied, 1000 for each of the two ways.
+module Test
+
+final class Item {
+    let n: Int
+    init(_ n: Int) { self.n = n }
+}
+
+@inline(never)
+fn items(_ count: Int) -> Item[>..] {
+    var made: Item[>..] = []
+    made.reserveCapacity(count)
+    for i in 0..<count { made.append(Item(i)) }
+    return made
+}
+
+@inline(never)
+fn appended(_ given: consuming Item[>..]) -> Int {
+    var kept: Item[>..] = []
+    kept.append(contentsOf: given)
+    return kept.count
+}
+
+@inline(never)
+fn walked(_ given: consuming Item[>..]) -> Int {
+    var kept: Item[>..] = []
+    kept.reserveCapacity(1000)
+    for item in given { kept.append(item) }
+    return kept.count
+}
+
+fn main() {
+    print(appended(items(1000)) + walked(items(1000)))
+    let shared = items(1000)
+    print(appended(shared) + walked(shared) + shared.count)
+}
+//=== an-array-handed-over-retains-none-of-its-elements-counted
+//@ source: an-array-handed-over-retains-none-of-its-elements
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations
+//=== an-array-handed-over-retains-none-of-its-elements-in-optimised-sil
+//@ source: an-array-handed-over-retains-none-of-its-elements
+//@ run: dump sil -O --function Test.appended --function Test.walked
+//@ view: grep ^sil @|ref_is_unique|array_take|array_append|load \[copy|slice_of|destroy_value
+//=== an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A list that keeps the chunk it found last, read through a 'var' field of
+// the object that holds it: looked for anew on a way of its own, by a call
+// that writes the list's fields and none of the holder's, so the list is
+// read where the field holds it and retained by neither way (#1090). Where
+// the call may write the field, the list is kept, as it was.
+module Test
+
+final class Chunked<Element> {
+    var chunks: Element[>..][>..] = []
+    var hit = 0
+    var start = 0
+    var end = 0
+    weak var owner: Owner? = none
+
+    init(_ chunks: Element[>..][>..]) { self.chunks = chunks }
+    deinit { print("a list gone") }
+
+    @inline(never)
+    fn find(_ index: Int) {
+        var at = 0
+        var first = 0
+        while first + chunks[at].count <= index {
+            first += chunks[at].count
+            at += 1
+        }
+
+        hit = at
+        start = first
+        end = first + chunks[at].count
+    }
+
+    @inline(never)
+    fn findAndReplace(_ index: Int) {
+        find(index)
+        if index == 3 { owner?.held = Chunked([["new"]]) }
+    }
+
+    @inline(always)
+    fn at(_ index: Int) -> Element {
+        if index < start || index >= end { find(index) }
+        return chunks[hit][index - start]
+    }
+
+    @inline(always)
+    fn atReplacing(_ index: Int) -> Element {
+        if index < start || index >= end { findAndReplace(index) }
+        return chunks[hit][index - start]
+    }
+}
+
+final class Owner {
+    var held: Chunked<String>
+    let kept: Chunked<String>
+    var total = 0
+
+    init(_ held: Chunked<String>, _ kept: Chunked<String>) {
+        self.held = held
+        self.kept = kept
+    }
+
+    @inline(never)
+    fn throughVar(_ count: Int) {
+        for i in 0..<count { total += held.at(i).utf8.count }
+    }
+
+    @inline(never)
+    fn throughLet(_ count: Int) {
+        for i in 0..<count { total += kept.at(i).utf8.count }
+    }
+
+    @inline(never)
+    fn replacing(_ index: Int) -> String {
+        return held.atReplacing(index)
+    }
+}
+
+fn chunks() -> String[>..][>..] {
+    return [["one", "two"], ["three of them, and longer", "four"], ["five"]]
+}
+
+fn main() {
+    let owner = Owner(Chunked(chunks()), Chunked(chunks()))
+    for _ in 0..<100 { owner.throughVar(5) }
+    print(owner.total)
+    for _ in 0..<100 { owner.throughLet(5) }
+    print(owner.total)
+    owner.held.owner = owner
+    print(owner.replacing(4) + owner.replacing(0))
+    print(owner.replacing(3))
+    print(owner.held.chunks[0][0])
+}
+//=== an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields-counted
+//@ source: an-object-read-out-of-a-var-field-is-borrowed-where-a-call-on-one-way-writes-other-fields
+//@ run: run
+//@ env: SABLE_STATS=1
+//@ view: grep allocations

@@ -39,50 +39,18 @@ public final class InlineClosures: SilPass {
             return
         }
 
+        let uses = LiveUses(function)
         var changed = true
         while changed {
             changed = false
-            var closures: PartialApplyInst[>..] = []
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    if let closure = instruction as? PartialApplyInst {
-                        closures.append(closure)
-                    }
-                }
-            }
-
-            for closure in closures {
-                guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync,
-                    let callee = silModule.find(code.function), !callee.blocks.isEmpty,
-                    callee !== function, callee.inline != .Never,
-                    let uses = InlineClosures.onlyCalled(closure, Uses(function)) else {
-                    continue
-                }
-
-                var calls = 0
-                for use in uses {
-                    if use is ApplyInst {
-                        calls += 1
-                    }
-                }
-
-                if callee.inline == .Always || !function.isUnspecialised && Inliner.inlinesClosure(callee, calls) {
-                    InlineClosures.unclose(function, closure, code, callee, uses)
+            for closure in InlineClosures.closures(function) {
+                if InlineClosures.unclose(function, silModule, closure, uses, none) {
                     changed = true
                 }
             }
 
-            var contexts: AllocRefInst[>..] = []
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    if let context = instruction as? AllocRefInst {
-                        contexts.append(context)
-                    }
-                }
-            }
-
-            for context in contexts {
-                if InlineClosures.takeApart(function, context) {
+            for context in InlineClosures.contexts(function) {
+                if InlineClosures.takeApart(context, uses) {
                     changed = true
                 }
             }
@@ -99,70 +67,82 @@ public final class InlineClosures: SilPass {
     /// which OutlineCold can move out of line. A closure called on the hot
     /// path is left to 'run', as the inliner has judged its callers by it.
     public static fn runCold(_ function: SilFunction) {
-        guard let silModule = function.owningModule, !function.blocks.isEmpty else {
-            return
+        InlineClosures.runCold(function, LiveUses(function))
+    }
+
+    /// 'runCold', with the function's uses, which know how much work it was.
+    static fn runCold(_ function: SilFunction, _ uses: LiveUses) {
+        if let silModule = function.owningModule, !function.blocks.isEmpty {
+            ColdClosures(function, silModule, uses).run()
+        }
+    }
+
+    /// The closures the function makes, in order.
+    static fn closures(_ function: SilFunction) -> PartialApplyInst[>..] {
+        var closures: PartialApplyInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let closure = instruction as? PartialApplyInst {
+                    closures.append(closure)
+                }
+            }
         }
 
-        var changed = true
-        while changed {
-            changed = false
-            let cold = Inliner.coldBlocks(function)
-            var closures: PartialApplyInst[>..] = []
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    if let closure = instruction as? PartialApplyInst {
-                        closures.append(closure)
-                    }
+        return closures
+    }
+
+    /// The closures' contexts the function makes, in order.
+    static fn contexts(_ function: SilFunction) -> AllocRefInst[>..] {
+        var contexts: AllocRefInst[>..] = []
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if let context = instruction as? AllocRefInst, InlineClosures.isContext(context) {
+                    contexts.append(context)
                 }
-            }
-
-            for closure in closures {
-                guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync,
-                    let callee = silModule.find(code.function), !callee.blocks.isEmpty,
-                    callee !== function, callee.inline != .Never,
-                    let uses = InlineClosures.onlyCalled(closure, Uses(function)),
-                    !uses.contains(where: { $0 is ApplyInst && !cold.contains($0.block!) }) else {
-                    continue
-                }
-
-                var calls = 0
-                for use in uses {
-                    if use is ApplyInst {
-                        calls += 1
-                    }
-                }
-
-                if callee.inline == .Always || !function.isUnspecialised && Inliner.inlinesClosure(callee, calls) {
-                    InlineClosures.unclose(function, closure, code, callee, uses)
-                    changed = true
-                    // The blocks it made are cold too, but not in 'cold'.
-                    break
-                }
-            }
-
-            if !changed {
-                break
-            }
-
-            var contexts: AllocRefInst[>..] = []
-            for block in function.blocks {
-                for instruction in block.instructions {
-                    if let context = instruction as? AllocRefInst {
-                        contexts.append(context)
-                    }
-                }
-            }
-
-            for context in contexts {
-                _ = InlineClosures.takeApart(function, context)
             }
         }
+
+        return contexts
+    }
+
+    /// Whether the object is a closure's context, with nothing to do when it goes but let its fields go.
+    static fn isContext(_ object: AllocRefInst) -> Bool =>
+        object.classType.deinitFunction == none && object.classType.name.hasSuffix("$context")
+
+    /// Inlines the closure's code at each of its calls and takes the closure
+    /// away, where all that is done with it is that, and that is worth it;
+    /// false, and nothing changed, where not. With 'cold', only where no
+    /// other block calls it.
+    static fn unclose(_ function: SilFunction, _ silModule: SilModule, _ closure: PartialApplyInst, _ uses: LiveUses, _ cold: Set<SilBlock>?) -> Bool {
+        guard let code = closure.function as? FunctionRefInst, !closure.thickType.signature.isAsync,
+            let callee = silModule.find(code.function), !callee.blocks.isEmpty,
+            callee !== function, callee.inline != .Never,
+            let users = InlineClosures.onlyCalled(closure, uses) else {
+            return false
+        }
+
+        var calls = 0
+        for user in users {
+            if user is ApplyInst {
+                calls += 1
+                if let allowed = cold, !allowed.contains(user.block!) {
+                    return false
+                }
+            }
+        }
+
+        if callee.inline != .Always && (function.isUnspecialised || !Inliner.inlinesClosure(callee, calls)) {
+            return false
+        }
+
+        InlineClosures.unclose(closure, code, callee, users, uses)
+        return true
     }
 
     /// The calls, destroys and copies of a closure — each copy only called
     /// and destroyed too — when that is all it is used for; none when it is
     /// passed, stored or returned.
-    static fn onlyCalled(_ closure: PartialApplyInst, _ uses: Uses) -> SilInstruction[>..]? {
+    static fn onlyCalled(_ closure: PartialApplyInst, _ uses: LiveUses) -> SilInstruction[>..]? {
         var found: SilInstruction[>..] = []
         var pending: SilValue[>..] = [closure]
         while !pending.isEmpty {
@@ -187,10 +167,10 @@ public final class InlineClosures: SilPass {
     /// Each call of the closure becomes its code, inlined with the
     /// closure's context for its own; the closure's destroy is the
     /// context's, and a copy's is nothing.
-    static fn unclose(_ function: SilFunction, _ closure: PartialApplyInst, _ code: FunctionRefInst, _ callee: SilFunction, _ uses: SilInstruction[>..]) {
+    static fn unclose(_ closure: PartialApplyInst, _ code: FunctionRefInst, _ callee: SilFunction, _ users: SilInstruction[>..], _ uses: LiveUses) {
         let context = closure.context
         var calls: ApplyInst[>..] = []
-        for use in uses {
+        for use in users {
             let block = use.block!
             var at = SilEdit.indexOf(block.instructions, use)
             if let apply = use as? ApplyInst {
@@ -207,17 +187,26 @@ public final class InlineClosures: SilPass {
                 arguments.append(passed)
                 let direct = SilEdit.placed(ApplyInst(code, apply.type, arguments), block, apply.location)
                 block.instructions[at] = direct
-                Uses.replace(function, apply, direct)
+                uses.leave(apply)
+                uses.enter(direct)
+                uses.replace(apply, direct)
                 calls.append(direct)
             } else if let destroy = use as? DestroyValueInst, destroy.value === closure, let given = context {
-                block.instructions[at] = SilEdit.placed(DestroyValueInst(given), block, destroy.location)
+                let release = SilEdit.placed(DestroyValueInst(given), block, destroy.location)
+                block.instructions[at] = release
+                uses.leave(destroy)
+                uses.enter(release)
             } else {
                 block.instructions.remove(at: at)
+                uses.leave(use)
             }
         }
 
         SilEdit.remove(closure.block!, closure)
-        Inliner.inline(function, calls.map({ (call: $0 as SilInstruction, callee: callee) }))
+        uses.leave(closure)
+        for call in calls {
+            uses.inline(call, callee)
+        }
     }
 
     static fn insert(_ block: SilBlock, _ at: inout Int, _ instruction: SilInstruction, _ location: SilLocation?) -> SilValue {
@@ -231,13 +220,8 @@ public final class InlineClosures: SilPass {
     /// Replaces a closure's context nothing else holds with what was stored
     /// in it. False, and nothing changed, for any other object, or a context
     /// used in any other way.
-    static fn takeApart(_ function: SilFunction, _ context: AllocRefInst) -> Bool {
+    static fn takeApart(_ context: AllocRefInst, _ uses: LiveUses) -> Bool {
         let type = context.classType
-        if type.deinitFunction != none || !type.name.hasSuffix("$context") {
-            return false
-        }
-
-        let uses = Uses(function)
         var stores = Dictionary<Int, StoreInst>()
         var loads: (load: SilInstruction, field: Int)[>..] = []
         var destroys: DestroyValueInst[>..] = []
@@ -281,28 +265,15 @@ public final class InlineClosures: SilPass {
         }
 
         // Each load is of a value stored before it, on every path to it.
-        var dominators: DominatorTree? = none
-        fn before(_ first: SilInstruction, _ then: SilInstruction) -> Bool {
-            if first.block! === then.block! {
-                return SilEdit.indexOf(first.block!.instructions, first) < SilEdit.indexOf(then.block!.instructions, then)
-            }
-
-            if dominators == none {
-                dominators = DominatorTree(function)
-            }
-
-            return dominators!.dominates(first.block!, then.block!)
-        }
-
         for (load, field) in loads {
-            guard let store = stores[field], before(store, load) else {
+            guard let store = stores[field], uses.before(store, load) else {
                 return false
             }
         }
 
         for (_, store) in stores {
             for destroy in destroys {
-                if !before(store, destroy) {
+                if !uses.before(store, destroy) {
                     return false
                 }
             }
@@ -314,19 +285,24 @@ public final class InlineClosures: SilPass {
             if let copied = load as? LoadInst, copied.kind == .Copy {
                 let copy = SilEdit.placed(CopyValueInst(stored), block, load.location)
                 block.instructions[SilEdit.indexOf(block.instructions, load)] = copy
-                Uses.replace(function, load, copy)
+                uses.leave(load)
+                uses.enter(copy)
+                uses.replace(load, copy)
             } else if load is LoadBorrowInst {
                 for end in uses.of(load) {
                     if end is EndBorrowInst {
                         SilEdit.remove(end.block!, end)
+                        uses.leave(end)
                     }
                 }
 
                 SilEdit.remove(block, load)
-                Uses.replace(function, load, stored)
+                uses.leave(load)
+                uses.replace(load, stored)
             } else {
                 SilEdit.remove(block, load)
-                Uses.replace(function, load, stored)
+                uses.leave(load)
+                uses.replace(load, stored)
             }
         }
 
@@ -337,9 +313,12 @@ public final class InlineClosures: SilPass {
             let block = destroy.block!
             var at = SilEdit.indexOf(block.instructions, destroy)
             block.instructions.remove(at: at)
+            uses.leave(destroy)
             for (field, store) in stores {
                 if type.ownsField(field) {
-                    block.instructions.insert(SilEdit.placed(DestroyValueInst(store.value), block, destroy.location), at: at)
+                    let release = SilEdit.placed(DestroyValueInst(store.value), block, destroy.location)
+                    block.instructions.insert(release, at: at)
+                    uses.enter(release)
                     at += 1
                 }
             }
@@ -354,8 +333,181 @@ public final class InlineClosures: SilPass {
         gone.append(context)
         for instruction in gone {
             SilEdit.remove(instruction.block!, instruction)
+            uses.leave(instruction)
         }
 
         return true
+    }
+}
+
+/// Takes away the closures a function calls only on its cold paths, or
+/// never (InlineClosures.runCold): the first it can, in the order they
+/// appear, then the contexts that leaves unheld, and again from the start,
+/// until there is none. What was refused is looked at again only where what
+/// uses it has changed since, and a block's closures are found when the
+/// walk reaches it, those inlining put in blocks of their own at the end:
+/// a function's thousand checks are one walk, not a thousand (#1075).
+final class ColdClosures {
+    let function: SilFunction
+    let silModule: SilModule
+    let uses: LiveUses
+
+    /// The blocks that never come back, found when a closure is met.
+    var cold: Set<SilBlock>? = none
+
+    /// The closures refused, and those of them whose uses changed since.
+    var refused: Set<PartialApplyInst> = Set()
+    var again: Set<PartialApplyInst> = Set()
+
+    /// The contexts to look at once the next closure is gone: at first
+    /// every one, then those whose uses changed since they were looked at.
+    var waiting: Set<AllocRefInst> = Set()
+    var lookedAtAll: Bool = false
+
+    /// The contexts taken apart.
+    var gone: Set<AllocRefInst> = Set()
+
+    /// The block the walk is at.
+    var at: Int = 0
+
+    init(_ function: SilFunction, _ silModule: SilModule, _ uses: LiveUses) {
+        self.function = function
+        self.silModule = silModule
+        self.uses = uses
+    }
+
+    fn run() {
+        while at < function.blocks.count {
+            let block = function.blocks[at]
+            var closures: PartialApplyInst[>..] = []
+            for instruction in block.instructions {
+                if let closure = instruction as? PartialApplyInst {
+                    closures.append(closure)
+                    refused.remove(closure)
+                    again.remove(closure)
+                }
+            }
+
+            for closure in closures {
+                // One that inlining moved on with the rest of its block is met there.
+                if closure.block !== block {
+                    continue
+                }
+
+                take(closure)
+                while let earlier = uses.ordered(PartialApplyInst[>..](again)).first {
+                    again.remove(earlier)
+                    refused.remove(earlier)
+                    take(earlier)
+                }
+            }
+
+            at += 1
+        }
+    }
+
+    /// Takes the closure away and the contexts that can then go, or notes it refused.
+    fn take(_ closure: PartialApplyInst) {
+        if cold == none {
+            cold = Inliner.coldBlocks(function)
+        }
+
+        let before = function.blocks.count
+        if !InlineClosures.unclose(function, silModule, closure, uses, cold) {
+            refused.insert(closure)
+            return
+        }
+
+        // What was inlined in a cold block is cold, unless it comes back itself.
+        for b in before..<function.blocks.count {
+            let made = function.blocks[b]
+            if made.terminator is ThrowInst {
+                cold = none
+                break
+            }
+
+            cold!.insert(made)
+        }
+
+        noteChanged()
+        var contexts = lookedAtAll ? uses.ordered(AllocRefInst[>..](waiting)) : InlineClosures.contexts(function)
+        lookedAtAll = true
+        waiting = Set()
+        var next = 0
+        while next < contexts.count {
+            let context = contexts[next]
+            next += 1
+            let place = uses.place(context.block!)
+            let ordinal = ColdClosures.ordinal(context)
+            if !InlineClosures.takeApart(context, uses) {
+                continue
+            }
+
+            // One whose uses that changed is looked at in its turn if that is still to come.
+            gone.insert(context)
+            noteChanged()
+            var later: AllocRefInst[>..] = []
+            for other in AllocRefInst[>..](waiting) {
+                let there = uses.place(other.block!)
+                if there > place || there == place && ColdClosures.ordinal(other) >= ordinal {
+                    waiting.remove(other)
+                    later.append(other)
+                }
+            }
+
+            if !later.isEmpty {
+                while next < contexts.count {
+                    if !later.contains(where: { $0 === contexts[next] }) {
+                        later.append(contexts[next])
+                    }
+
+                    next += 1
+                }
+
+                contexts = uses.ordered(later)
+                next = 0
+            }
+        }
+    }
+
+    /// Notes which refused closures, and which contexts, the values whose uses changed are, or are made from.
+    fn noteChanged() {
+        for changed in uses.takeChanged() {
+            var value = changed
+            while true {
+                if let copy = value as? CopyValueInst {
+                    value = copy.value
+                } else if let cast = value as? UncheckedRefCastInst {
+                    value = cast.value
+                } else if let field = value as? RefElementAddrInst {
+                    value = field.reference
+                } else {
+                    break
+                }
+            }
+
+            if let closure = value as? PartialApplyInst, refused.contains(closure), uses.place(closure.block!) <= at {
+                again.insert(closure)
+            } else if let context = value as? AllocRefInst, InlineClosures.isContext(context), !gone.contains(context) {
+                waiting.insert(context)
+            }
+        }
+    }
+
+    /// How many objects the context's block makes before it: its place
+    /// among them, whatever else is taken away.
+    static fn ordinal(_ context: AllocRefInst) -> Int {
+        var before = 0
+        for instruction in context.block!.instructions {
+            if instruction === context {
+                break
+            }
+
+            if instruction is AllocRefInst {
+                before += 1
+            }
+        }
+
+        return before
     }
 }

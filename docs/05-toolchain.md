@@ -16,7 +16,7 @@ sable run [-- args...]             build and execute
 sable test [filter] [--filter expr] [--doc] [-j n] [--timeout s] [--coverage]  run @test functions and doc examples
 sable test --affected <base> [--list [--json]]  run only the tests a change since <base> reaches (§5.2.17)
 sable bench [filter] [--filter expr] [--compare ref] [--job how] [--json f]  run @bench functions; compare with a baseline, a commit or another build
-sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise
+sable fuzz [target] [--duration 8h] fuzz a @fuzz function with libFuzzer; --replay, --minimise, --status, --clean
 sable check [--deny-warnings]      type-check and lint, no codegen (fast)
 sable fix [--check]                apply the fixes the lints suggest
 sable fmt [--check]                format; no options, ever
@@ -57,12 +57,26 @@ runs. Statements at the top level of any other file, or of a library, are
 refused (S2008), and so is a `fn main` or `@main` beside them (S2009).
 
 Every command also takes, before or after its name: `-q` (no status lines),
-`-v` (also the commands run), `--color auto|always|never` (`auto` honours
-`NO_COLOR`), `--message-format human|json` (json: each diagnostic as one
-object a line on standard output — `severity`, `code`, `message`, `file`,
-`line`, `column`, `rendered` — for editors and CI), `-j <n>` and
-`--offline`; and `sable -V` prints the version. None of them changes what a
-build produces.
+`-v` (also the commands run, and why a build fell back to the whole program),
+`--color auto|always|never` (`auto` honours `NO_COLOR`), `--message-format
+human|json` (json: each diagnostic as one object a line on standard output —
+`severity`, `code`, `message`, `file`, `line`, `column`, `rendered` — for
+editors and CI), `-j <n>` and `--offline`; and `sable -V` prints the version.
+None of them changes what a build produces.
+
+**A command that is stopped.** What a command writes to the temporary
+directory is all in one directory of its own there, `sable-<command>-…`,
+which goes as it ends. Ctrl-C, or a signal to end, has `sable build`, `run`,
+`test` and `bench` end what they started, remove it, and end as the signal
+ends a program, so that a shell is told so (on Windows with
+`STATUS_CONTROL_C_EXIT`; #1035). While `sable run` runs the program, the
+signal is the program's, which may catch it: `sable run` waits for it, and
+ends by the signal if the program did, else with the program's exit code. A
+command that is killed leaves its directory to a later one, which removes it
+when it makes its own: the process that made a directory holds a lock on the
+file `in-use` in it, which the system lets go with the process, and the
+directory stays while any process still runs a program in it
+(compiler/src/CodeGen/Scratch.sb).
 
 **Commands of packages.** A name that is no built-in command runs the
 executable `sable-<name>`, as git and cargo run theirs (#786): `sable db
@@ -375,6 +389,35 @@ has none, so on macOS fuzzing says so (and how to get an LLVM clang) before it
 builds anything, and `--replay` — built with its own `main` and the
 sanitizers — is what runs there.
 
+*What is kept.* `sable fuzz --status [target]` reads `target/fuzz/` and says
+what is there, building and running nothing, so it does so on every system: a
+row for each target with its last run and how long it took, how many inputs
+that tried and how many edges of the program they reached, the corpus's
+inputs, the inputs that fail and in brackets how many different failures they
+are, the slow ones, and the size. Each run is a line of `runs.tsv`, beside
+`summary.txt`: when it began, its seconds, the inputs tried and the edges,
+taken from libFuzzer's own progress. An input's `.txt` begins with `passes
+now` once a run has found that it fails no more, and it is not counted as
+failing. A target that has something kept and no function any more is said to
+have none. For one target each failure follows: what it says, its smallest
+input (the minimised copy, if that is smaller) and the command that replays it.
+
+`--status --coverage` replays one target's corpus and seeds, all of them and
+not what fails, in the counting build of `sable test --coverage`, and gives
+its report: the lines and branches reached, file by file, with `--cover`,
+`--cobertura` and `--lcov` (by default `target/fuzz/<target>/lcov.info`, so
+that the tests' own report stays).
+
+`--clean [target]` deletes the corpus and the slow inputs and, when no target
+is named, the builds, which serve them all; it says how many and how much.
+Failing inputs stay, as one may be the only copy of a bug: `--clean --crashes`
+deletes them too. The seeds in the package's `fuzz/` are never touched.
+`--clean --fixed` runs each failing input again, by itself and within the
+run's `-timeout`, and deletes those that pass now with their `.min` and
+`.txt`; an input whose minimised copy still fails stays. The corpus keeps
+every input it has and gains the smallest of each failure fixed, so that it
+goes on being tried. It needs only what `--replay` does.
+
 *Values.* A target may take parameters of any types that conform to
 `Sable.Testing.Arbitrary`, `@derive(Arbitrary)`'s among them. They are made of
 the input by `Choices(bytes:)`, the choices property tests make values of:
@@ -428,7 +471,9 @@ the struct — a function pointer a `CFunction`, `...` is `CVarArg...`, and a
 function given a pointer is `unsafe` (docs/06, "Calling C", has an example). An
 array in a struct is an inline array (`CFloat[4]`), a union its storage with a
 property for each member, and bit-fields the units C packs them in, each by
-value. A struct under `#pragma pack`, or aligned its own way, is laid out as
+value. An enum is a struct of its integer, the type it is fixed to (`enum Heat :
+long`, `NS_ENUM`) or C's `int`, and one of a header only included is that
+integer. A struct under `#pragma pack`, or aligned its own way, is laid out as
 clang lays it out, which a probe asks: as any struct (SDL 3's `pack(8)` on
 Windows), `@packed` or `@align(n)`, or left out where it is none of those. Flags are `@flags` enums (Vulkan's `…FlagBits`, and WebGPU's
 `static const` values of a `…Flags` typedef), a typedef of a pointer to a
@@ -452,7 +497,8 @@ a program that sends nothing builds and runs where there is none. With
 `--objc`, `--bind <name,...>` binds only the classes and protocols named, of
 any header read (an umbrella's), or only some messages of a class:
 `NSColor.colorWithRed` (by the method's name or the selector),
-`-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a class
+`-[NSColor colorUsingColorSpace:]`, `+[NSColor controlAccentColor]`; a name no
+class, protocol or message has is an error, and a class
 not bound is a `RawPtr<Opaque>` where a message takes or returns one. An
 object that may be null (`_Nullable`, `nullable`, `__nullable`) is optional,
 `NSColor?`, sent as null where it is `none` and `none` where null comes back;
@@ -484,7 +530,7 @@ declare no C function (an Objective-C header's messages are sent through
 module's own. A header two modules both include (`khrplatform.h`) is
 bound by the one that binds from its directory, the other mapping its
 typedefs to what they name. What cannot cross (`va_list`, a block, a macro of a type Sable
-has no constant of) is listed in a comment.
+has no constant of, or whose text is not UTF-8) is listed in a comment.
 
 A class AppKit or Foundation calls back — an `NSView` that is an
 `NSTextInputClient`, an accessibility element — is defined at run time,
@@ -712,7 +758,10 @@ let manifest = Package {
   `target/tools/<package>-<version>/`, incrementally and cached as any
   binary is. It is built when it is first needed, by `sable tool run <name>
   [args...]`, `sable tool list` or a build script that runs it (§5.6), and
-  found up to date after; there is no separate restore step. `sable install`
+  found up to date after; there is no separate restore step. The warnings of
+  a `.path` tool, whose source is the user's own, are printed when it is
+  built and not when it is found up to date; those of a git or registry tool,
+  and of what it depends on, never are. Its errors always are. `sable install`
   (the global tools in `$SABLE_HOME/bin`) is apart from this. A tool's
   executable called `sable-<name>`, like one `sable install` put in
   `$SABLE_HOME/bin`, is also run as `sable <name>` (§5.1, "Commands of
@@ -1358,14 +1407,17 @@ Studio's by itself, and `--sysroot` is needed only to use another.
 *The link* is `-fuse-ld=lld`, which for an MSVC triple is `lld-link`; with
 link-time optimisation too, as lld reads bitcode. LLVM calls compiler-rt's
 builtins for what the machine has no instruction for (F16, 128-bit
-division), which neither Microsoft's CRT nor its linker has: from another
-machine the link takes the target's, the sysroot's
+division), which neither Microsoft's CRT nor its linker has: the link takes
+the target's, the sysroot's
 `clang_rt/clang_rt.builtins-<arch>.lib` (copied from LLVM's release for
 Windows, `lib/clang/<version>/lib/windows/`), or the one clang has for the
-triple; this machine's, which are not COFF, never. A static library is
-archived with the compiler's own `llvm-lib`. What is missing says so: no
-`lld-link`, or a sysroot without the CRT (`msvcrt.lib`, `ucrt.lib`) or the
-headers, is a setup error naming the layout and the xwin command.
+triple, on Windows too, where the target's architecture may be another
+(#1076); this machine's for another target, never. A static library is
+archived with the compiler's own `llvm-lib`, the target's builtins in it.
+What is missing says so: no `lld-link`, a sysroot without the CRT
+(`msvcrt.lib`, `ucrt.lib`) or the headers, or a builtin the program calls
+and no builtins for the target, is a setup error naming the layout and the
+xwin command, or the file and where it goes.
 
 *In CI*, `windows-cross` makes the sysroot on the x86-64 Linux runner with
 xwin (a pinned release, checked against its SHA-256), adds compiler-rt's
@@ -1785,7 +1837,12 @@ Rules:
 ### Units
 
 The compilation unit is the **module**, not the file. Modules within a package
-form a DAG (cycles are an error); packages form a DAG.
+may import one another in a cycle, and a change in one compiles again those of
+the cycle it reaches. Packages form a DAG: a cycle of dependencies,
+build-dependencies and tools is an error that names the packages, as a package's
+entry in the cache is made of the entries of those it depends on. So is a
+dev-dependency that depends on the package whose tests it is for; the tests of
+two members of a workspace may each use the other member.
 
 ### Query-based incrementality
 
@@ -1860,10 +1917,11 @@ and binds a unit whose object it keeps from that source rather than from
 the unit's own: the compiled units are type-checked and lowered against the
 others' interfaces. A unit found to need compiling is parsed from its
 source; so is the whole program, when a build falls back to compiling it
-whole. A global of the standard library, or of a package other than the
-one holding the entry point, is set up the first time code reaches it, by
-the initialiser its own unit lowers (#755, #769): a dependency's unit taken
-from the cache shows no body to order it by. The unit holding the entry
+whole, which a note says, and `-v` why. A global of the standard library,
+or of a package other than the one holding the entry point, is set up the
+first time code reaches it, by the initialiser its own unit lowers (#755,
+#769): a dependency's unit taken from the cache shows no body to order it
+by. The unit holding the entry
 point, which sets up the program's own globals as it starts, orders them
 by what their initial values read through the functions they call
 (S3411): it reads those functions' bodies in other units from their files as
@@ -1938,10 +1996,10 @@ module is keyed by the other's shape, and, as a unit of another module
 already was, by the prints of what it reaches: of its dependencies, and of
 their types' members; of every unit's extensions' members, which any unit
 may see, once it reaches the type they extend (when the program declares
-it). Every unit is keyed by the extensions' shape, and so are the
+it). Every unit was keyed by the extensions' shape too, and so were the
 standard library's and a dependency's archives, which lower none of the
-program's code. The unit holding the entry point still takes every place. That holds
-because code is lowered from another unit's file only where the unit reaches
+program's code; since #995 only by those below ("Dependents only"). The unit
+holding the entry point still takes every place. That holds because code is lowered from another unit's file only where the unit reaches
 it by a name it writes, or one mentioned by what it names — the premise the
 keys by name of other modules (below, "Dependencies by name") rest on
 already; what a module shares beyond names (a subclass of a class that is
@@ -2016,7 +2074,10 @@ reading resolves against the units read before it. They read back as symbols
 with no syntax that write back to the same bytes, and describe every
 declaration of Sable.Core as the bound ones do (`LibraryInterfaceTests`).
 Default arguments, initial values and accessors are not in the symbols:
-they are expressions and functions, in the SIL or the source. The SIL is
+they are expressions and functions, in the SIL or the source. The symbols say which
+declarations' bodies may lead to a union of a type parameter (`UnionArguments.asking`,
+#1000): those alone are parsed and bound where a program gives one an existential
+(S3150), and the standard library has none. The SIL is
 `SilPrinter`'s text, Brotli-compressed: `Pipeline.CoreInterface`'s holds
 every function of the unit's files lowered as a unit of a program compiled
 separately, what `CompileAgainst` links in; a build's (`std.sbi`, a
@@ -2046,8 +2107,8 @@ instance, a thunk), and what the program does not reach dropped. The libraries' 
 lowered; their declarations are still declared from their source, which
 ships with the compiler and holds the generic bodies the program
 instantiates. An interface built from other files than the program's, for
-other settings, or before another unit's extension of its types (which
-changes how its methods are named) is refused, and a build answers by
+other settings, or before another unit's extension conformed its types (which
+their metadata lists) is refused, and a build answers by
 building it again. What the program says and builds is what compiling it
 whole does: `InterfaceCompileTests` compares the errors, the warnings, the
 SIL and the interpreter's output. The interface keeps each function's own
@@ -2224,17 +2285,50 @@ its own), and on what those depend on; the unit holding the entry point
 depends on every unit, since it sets up every global, and every unit on the
 standard library, which depends on none. A unit's key covers the interfaces
 of its dependencies, so a changed interface compiles again exactly the
-units that depend on it. What makes that sound is that a unit's lowering
+units that depend on it, and the `public import`s that reach its files, which
+change what they see and no interface. What makes that sound is that a unit's lowering
 reads no fact of the units that depend on it: separately compiled, an
 `open` class's methods are dispatched through its vtable whatever
 subclasses the unit sees (any module may add one), while a class that is
 not open can be subclassed only in its own module, which the unit's key
 covers; and a unit makes storage only for the globals it names (the entry
-unit, for all). The one exception is extensions: an extension adds to a
-type that units which do not depend on it can see — a conformance, or an
-overload that changes how the type's methods are named — so every unit,
-the standard library's too, is keyed by every unit's extensions'
-fingerprint. A body inside an extension is its unit's own, as any other.
+unit, for all). A body inside an extension is its unit's own, as any other.
+
+Extensions are part of their unit's interface: a file sees the members an
+extension adds only where it imports their module (docs/03 §3.2), and a
+function's symbol has the module that gives it in its name
+(`Geometry.Dot.wide$in$Drawing`), so neither an overload nor a member of the
+same name changes what a unit that does not depend on them compiles to. A
+unit's key has the shape of every extension of the units it depends on, and,
+for each member the unit names, what its signature mentions: `dot.hid()`
+lays out the `Hidden` it returns, though the unit never writes that name
+(before #995 such a unit was kept when `Hidden` changed, and read its fields
+where they had been). One kind of extension still reaches every unit, the
+standard library's included: a conformance. The metadata of a type lists the
+protocols it conforms to with the functions that meet them, which is how
+`value as? any P` finds them, and each unit that makes a value of the type
+writes that metadata, the linker keeping one. So a unit that puts an `Int` in
+an existential writes `Int`'s, with the conformance a module it never heard
+of declares. Every unit is therefore keyed by the shape of the extensions
+that conform a type, and of those that may declare what meets a conformance,
+since an overload beside it changes its name: those of the same type, of a
+class when a class is conformed (it may inherit the member), and of what is
+not known to be a type, such as a protocol, whose extensions give its
+defaults (`ConformingExtensions`). A program that conforms nothing by an
+extension has none, and links the standard library's archive every such
+program shares, whatever members it adds to the library's types. The body of
+a member of an extension of `Int`, or of any type the program does not
+declare, counts as interface, as it may be generic: the units that depend on
+it are compiled again when it changes.
+
+A package of five small units is built again after such an edit in 1.2 s
+where it took 10, most of it the standard library. compiler/ itself (a dev
+build, 15 units, `-j 2`) goes from 291 s to 114: only the standard library is
+spared, as the cuts of one package share modules and so depend on each other.
+The case `a-change-to-an-extension-compiles-the-units-that-see-it`
+of `incremental-tests.sb` holds which units each edit compiles, and that every
+object is, byte for byte, the one an empty cache gives.
+
 Clang runs on units in parallel; lowering is still one unit at a time,
 but within a unit the SIL passes that change one function at a time
 (`SilFunctionPass`: the ARC passes, `simplify`, the loop passes; #920) run
@@ -2579,6 +2673,12 @@ with them, and needed by nothing at run time:
   of its own (docs/06 §6.2). Before, each `linkonce_odr` record was a weak
   definition the loader coalesced across images by name: a bind for every
   pointer to one, and an entry in the export trie.
+- **An extension's member says its module** where the type is another
+  module's: `Sable.Core.Int.tag$in$Two.A` is what `extension Int` of `Two.A`
+  gives, beside `Sable.Core.Int.tag$in$Two.B`, so two modules that do not see
+  one another may each give a type a member of one name (spec/SYNTAX.md §11).
+  The module comes last, after the parameters an overload is told by. The type's
+  own module's extensions name a member as its body does.
 - **Shortened by substitutions** (`SymbolNames`), as Swift's mangling is:
   a name is written chain by chain — a qualified name such as
   `Sable.Core.Collection` — and a run of a chain's parts is `~` and a letter
@@ -2708,9 +2808,9 @@ The key is a SHA-256 over:
 - the enabled features, and the keys of the entries it was compiled
   against: a dependency's, the standard library's and those of its own
   dependencies (the standard library depends on nothing kept);
-- and the fingerprint of the program's extensions, which can change how
-  the library's methods are named — none, in most programs, so they all
-  link one archive.
+- and the fingerprint of the conformances the program's extensions declare,
+  which the library's types' metadata lists — none, in most programs, so
+  they all link one archive.
 
 An entry is made in a temporary directory beside where it goes and renamed
 into place, so builds running at once and the language server see it whole
@@ -2851,7 +2951,8 @@ the unit's `.sbi`, format 4), `InterfaceFingerprint.Interface` writes:
   `DeclarationPrint`: the name it declares, the fingerprint of its own part
   of the interface (its signature, its members, and the bodies other units
   lower — generic, `const`, kept by an attribute — with the positions the
-  file's fingerprint has), and the names that part mentions. A declaration
+  file's fingerprint has; how a body that is left out is written, `=> e` or
+  a block, is left out with it, #1087), and the names that part mentions. A declaration
   that may matter to a unit that never writes its name — an operator, a
   global or constant (whose initial value the entry unit runs), `fn
   Type.method`, anything not recognised — is named `*`;
@@ -2878,7 +2979,8 @@ A declaration added, removed or changed in *d* changes *u*'s key exactly
 when its name is among those, so an addition that could change *u*'s
 overload resolution or name lookup (it has a name *u* writes) compiles *u*
 again, and one *u* cannot see does not. What is not by name stays as it
-was: every unit is keyed by every extension's fingerprint, and the
+was: a unit is keyed by every extension of the units it depends on and by
+every conformance an extension declares (above, "Dependents only"), and the
 units' ABI records are compared before the link, which compiles the program
 whole if two units laid a type out differently.
 
@@ -2917,9 +3019,9 @@ frames, a server between requests. A function's new body runs from the next
 call on; one running finishes in its old body.
 
 - *Through slots, not patched code.* A program built with `--hot` calls each
-  function its own units own through a stub of its name, which jumps to what
-  a slot holds — the body, at first — so every call, closure, vtable and
-  witness table reaches it through the slot (compiler/src/CodeGen/LlvmEmitterHot.sb).
+  function its files declare through a stub of its name, which jumps to what
+  a slot holds — the body, at first — so every call, vtable and witness
+  table reaches it through the slot (compiler/src/CodeGen/LlvmEmitterHot.sb).
   A reload writes another body's address there: data, which every platform
   lets a program write, where code patched in place is refused on macOS.
 - *A patch is the unit compiled again* (`--emit patch`), as a plugin is
@@ -2933,14 +3035,39 @@ call on; one running finishes in its old body.
 - *Its IR can be read.* `--emit llvm-ir` with `--hot`, or beside
   `--emit plugin` or `--emit patch`, prints the file's unit as that build
   emits it, and builds nothing (#726).
+- *What a body made is its own.* An async function suspended as the patch
+  comes, and a generator at its `yield`, go on and end in their old body:
+  that body laid out the frame they left, and the new one may hold more
+  (#980). So does a closure made before, with what it captured, and with it
+  the functions and types declared in the same body. None of these has a slot
+  (`SilUnitInfo.declared`): a patch gives new bodies to what is declared at
+  the level of a file or a type, and what is in such a body comes with it.
+- *What a caller assumes is the signature's.* Code compiled beside a
+  function's body is otherwise compiled by it: the body copied in, an object
+  made in the caller's frame as the callee does not keep it, a field not read
+  again as the callee does not write it. A patch may change each of these
+  while the caller runs, so in a program built with `--hot` every use of a
+  function with a slot is, to the passes, one of another unit's function
+  (compiler/src/SIL/HotSlots.sb): its body shows nothing (#1070). A hot build
+  gives up for it inlining and those savings between the program's own
+  functions, deinits included, so it allocates more and runs slower than a
+  release; the standard library, generic instances, and what a body declares
+  within it are optimised as ever, as no patch replaces them. A patch's own
+  functions are compiled for one another, as they come together.
+- *What a caller was checked against is held to.* That a function keeps no
+  closure it is given, and what its result or what it stores may refer into,
+  is inferred from its body (docs/04 §3.3), and lets a caller give it a
+  closure that refers into the caller's frame. These are beside each slot,
+  and a patch whose function keeps or refers into more is refused,
+  `PluginError.Incompatible`: what it would keep may be gone.
 - *Bodies only.* A patch carries the manifest of the program's files —
   their interfaces, the declarations' shapes — and one that differs (a
   signature, a type's fields, a new global) is refused, `PluginError.Incompatible`:
   the program has to restart to see it. Migrating state across a layout
   change, which the issue names next, is not built. Nor is a generic
-  function's instance replaced, nor a closure made before the patch: each
-  keeps the body it was made of. A change that calls a function of the
-  library the program never linked traps when it is called.
+  function's instance replaced: it keeps the body it was made of. A change
+  that calls a function of the library the program never linked traps when it
+  is called.
 - *Measured* (Windows x64, a shared machine under load, a 40-line program
   importing Sable.Concurrency, Sable.Interop, Sable.IO and Sable.Time, from
   the save to the program printing what the new body returns): 514–576 ms
@@ -2983,10 +3110,10 @@ against the code that exists, so that it can be built one query at a time.
 | `unit_facts(unit)` | modules, imports, dotted names | `parse` heads, `file_interface.References` | `UnitFacts` |
 | `unit_graph(program)` | each unit's dependencies | `unit_facts` of every unit | `UnitGraph.Dependencies` |
 | `unit_interface(unit)` | hash of its files' fingerprints | `file_interface` | `unitInterfaces` |
-| `extensions(program)` | hash of every extension fingerprint | `file_interface` | `extensions` |
+| `conformances(program)` | hash of the extensions that conform a type, and of what may meet them | `file_interface` | `conformances` |
 | `declarations(program)` | bound declarations (a `Compilation`) | the compiled units' `parse`, the others' interface trees | `Compilation.Create` |
 | `check(unit)` | diagnostics | `declarations`, the unit's trees | `Diagnostics` |
-| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `extensions` | `SilGen.LowerUnit` |
+| `lower(unit)` | SIL, IR and ABI records | `declarations`, `unit_graph`, `unit_interface` of its dependencies, `conformances` | `SilGen.LowerUnit` |
 | `object(unit)` | `.o` | `lower` | `NativeObjects.CompileIr` |
 | `link(program)` | executable | every `object`, every ABI record | `NativeObjects.Link` |
 
@@ -3008,7 +3135,7 @@ imports decides which interfaces it reads).
 
 Early cut-off is where the gain is. An edit to an ordinary body makes
 `parse(file)` red, `file_interface(file)` runs again and its fingerprint is
-unchanged, so `unit_interface`, `unit_graph` and `extensions` are green, and
+unchanged, so `unit_interface`, `unit_graph` and `conformances` are green, and
 of `lower` and `object` only the edited unit's are red (its trees are read).
 A new public function changes one `unit_interface`, and `lower` is red for
 exactly the units whose `unit_graph` entry lists that unit — what the keys
@@ -3213,12 +3340,25 @@ the declarations but cannot read, write or run anything.
 
 - `sable fmt` has **no options**. One style, enforced, settled by argument once
   and then never again. Go's decision, and it was correct.
-- `sable check` runs the lint set. Lints are in three tiers: `error` (always
+- `sable check` runs the lint set over every file of a package that a command
+  builds: its library's, its binaries' entry files and those under `tests/`
+  and `benches/`, not what a generator or a build script wrote. Lints are in three tiers: `error` (always
   fatal), `warn` (default on), `allow` (opt in). Configured per package by
   the manifest's `lints:` (and for a workspace's members by its `shared:`,
   §5.2.3), with `@allow(...)` / `@warn(...)` attributes for local override.
   `sable check --deny-warnings` fails on a warning too, a lint's or the
   compiler's (§5.1): what a CI job runs to keep a package free of them.
+- `sable lint` runs the lints without the rest of the check, and
+  `sable lint <paths>` over some files: inside a package its own files are
+  compiled with it and have its manifest's levels (`sable lint tests`), and
+  files outside one, or run from outside it, are a program of their own.
+- The library, the binaries and the tests are linted as one program, so what
+  only the tests or one binary uses is not unused. A binary that declares a
+  name another binary or a test of its module declares (two with a `main`),
+  or one of several that start with statements, is linted with the library
+  alone; a name it writes counts as a use of whatever the others declare by
+  that name. The language server lints the same files by the same rule
+  (`PackageLints`), so an editor and CI report the same.
 - `sable check` and `sable lint` take `--target <triple>`: the code is
   checked as it is compiled for that target, its `#if os(...)` and
   `#if arch(...)` branches and the library's for it, so code only another

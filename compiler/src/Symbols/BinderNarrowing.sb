@@ -1,0 +1,282 @@
+module Compiler.Symbols
+
+// What a test said of a binding, and what was known of it before: a test
+// adds what can be done with a binding and never takes anything away
+// (docs/03 §3.5). Inside 'if dog is Aged', 'dog' is an 'any Aged', and what
+// only a Dog has, or is taken as, is still had of the Dog it is declared
+// (#999), as BinderNarrowedOptionals.sb has it of an optional.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// What tests said of the bindings they asked about: the types each has,
+/// the last one read as, the others true of it as well.
+alias Narrowings = Dictionary<Symbol, Narrowing[>..]>
+
+/// A type a test gave a binding. 'x != none' and 'x is Dog?' both leave a
+/// 'Dog??' as a 'Dog?', and not the same: the first is what it holds, the
+/// second, 'asksOptional', is 'none' where 'x' is (#1043).
+struct Narrowing {
+    let type: TypeSymbol
+    let asksOptional: Bool
+
+    init(_ type: TypeSymbol, asksOptional: Bool = false) {
+        self.type = type
+        self.asksOptional = asksOptional
+    }
+}
+
+extension Binder {
+    /// What 'x is T' narrows an 'x' of a type to: T, and for a protocol, its
+    /// existential, which a value of it is read as (#849). A test that says
+    /// less than is known, as the value's type always is T (S3240), says
+    /// nothing: 'puppy is Dog' keeps a Puppy one, none here, and an optional
+    /// one is what it holds (#982, #999). So does a '@noncopy' value keep its
+    /// type, which no existential can hold (#1008).
+    fn testedAs(_ tested: TypeSymbol, of known: TypeSymbol) -> TypeSymbol? {
+        if Copyability.isNoncopyable(known), Binder.asksExistential(tested) {
+            return tested is OptionalTypeSymbol ? none : (known as? OptionalTypeSymbol)?.underlyingType
+        }
+
+        var asked = tested
+        if !ClassBound.isAnyObjectProtocol(tested), tested is CompositionTypeSymbol || (tested as? NamedTypeSymbol)?.typeKind == .Protocol {
+            asked = ExistentialTypeSymbol(tested)
+        }
+
+        if let optional = asked as? OptionalTypeSymbol {
+            // 'x is Dog?' of a 'Puppy?' may hold of none.
+            let held = (known as? OptionalTypeSymbol)?.underlyingType ?? known
+            return isKnownAs(held, optional.underlyingType) ? none : asked
+        }
+
+        guard let optional = known as? OptionalTypeSymbol else {
+            return isKnownAs(known, asked) ? none : asked
+        }
+
+        return isKnownAs(optional.underlyingType, asked) ? optional.underlyingType : asked
+    }
+
+    /// Whether a test asks for an existential, or for what may hold one.
+    static fn asksExistential(_ tested: TypeSymbol) -> Bool {
+        if let optional = tested as? OptionalTypeSymbol {
+            return Binder.asksExistential(optional.underlyingType)
+        }
+
+        if let structural = StructuralUnionTypeSymbol.of(tested) {
+            return structural.cases.contains(where: { Binder.asksExistential($0) })
+        }
+
+        return tested is ExistentialTypeSymbol || tested is CompositionTypeSymbol || (tested as? NamedTypeSymbol)?.typeKind == .Protocol
+    }
+
+    /// Whether every value of a type is one of the type tested for, and has
+    /// all that one has.
+    fn isKnownAs(_ known: TypeSymbol, _ tested: TypeSymbol) -> Bool {
+        if known.isError || tested.isError {
+            return false
+        }
+
+        // A union and one with all its members, or the same.
+        if let held = StructuralUnionTypeSymbol.of(known) {
+            return StructuralUnionTypeSymbol.of(tested)?.contains(allOf: held) ?? false
+        }
+
+        return Binder.isAlwaysA(conversions.classify(known, tested, false))
+    }
+
+    /// A union without the members each value of which is one of the type
+    /// tested for, what a test that failed leaves of it; itself where that
+    /// leaves nothing, and any other type.
+    fn without(_ type: TypeSymbol, _ tested: TypeSymbol) -> TypeSymbol {
+        guard let structural = StructuralUnionTypeSymbol.of(type) else {
+            return type
+        }
+
+        let left = structural.cases.filter { !Conversions.isAlways($0, tested, conversions.equivalence) }
+        return left.isEmpty || left.count == structural.cases.count ? type : StructuralUnionTypeSymbol.create(left)
+    }
+
+    /// What of 'type' an unguarded arm leaves for the arms after it: an
+    /// optional without 'none', a union without the members it took.
+    fn remaining(_ type: TypeSymbol, _ patterns: BoundPattern[>..]) -> TypeSymbol {
+        var alternatives: BoundPattern[>..] = []
+        for pattern in patterns {
+            Binder.alternatives(pattern, &alternatives)
+        }
+
+        var left = type
+        for pattern in alternatives {
+            left = remaining(left, after: pattern)
+        }
+
+        return left
+    }
+
+    fn remaining(_ left: TypeSymbol, after pattern: BoundPattern) -> TypeSymbol {
+        // Whether an arm before took the 'none' of what the pattern asks.
+        let unwrapped = Binder.optionalDepth(left) < Binder.optionalDepth(pattern.inputType)
+        if let held = pattern as? BoundSomePattern {
+            if unwrapped {
+                return remaining(left, after: held.payload)
+            }
+
+            guard let optional = left as? OptionalTypeSymbol else {
+                return left
+            }
+
+            let value = remaining(optional.underlyingType, after: held.payload)
+            return value.equals(optional.underlyingType) ? left : OptionalTypeSymbol(value)
+        }
+
+        if let literal = pattern as? BoundLiteralPattern, literal.value == none, !unwrapped, let optional = left as? OptionalTypeSymbol {
+            return optional.underlyingType
+        }
+
+        if let either = pattern as? BoundOrPattern {
+            return remaining(remaining(left, after: either.left), after: either.right)
+        }
+
+        if let test = pattern as? BoundTypeTestPattern, !(pattern.inputType is OptionalTypeSymbol) {
+            return without(left, test.testedType)
+        }
+
+        return left
+    }
+
+    /// What the arms before it left of a 'match''s subject says of the
+    /// binding that is, in an arm's 'where' and its body: 'default' after
+    /// 'case is Int' of an 'Int | String' reads a String (#1002). Nothing
+    /// where it may be 'none' still, or is a @noncopy union of several
+    /// members, which cannot be lent as a smaller one.
+    fn narrowingsLeft(_ subject: BoundExpression, _ remaining: TypeSymbol) -> Narrowings {
+        guard subject is BoundLocalAccess || subject is BoundParameterAccess, let binding = Binder.bindingOf(subject),
+            !remaining.equals(subject.type), !remaining.isError, !(remaining is OptionalTypeSymbol), !isNoncopyableUnion(remaining) else {
+            return [:]
+        }
+
+        return [binding: [Narrowing(remaining)]]
+    }
+
+    fn isNoncopyableUnion(_ type: TypeSymbol) -> Bool {
+        return StructuralUnionTypeSymbol.of(type)?.cases.contains(where: { Copyability.isNoncopyable($0) }) ?? false
+    }
+
+    /// A 'where': its condition, and what that says of a binding known from
+    /// here on, until the frame it pushes is popped (#1042).
+    fn bindWhere(_ condition: ExpressionSyntax) -> BoundExpression {
+        let bound = convert(bindExpression(condition, expectedType: core.bool), core.bool, condition.node)
+        pushNarrowing(narrowingsWhen(bound, true))
+        return bound
+    }
+
+    /// The types a narrowed binding is known to have besides the one it is
+    /// read as: those earlier tests gave it, the last first, and the one it
+    /// is declared. Empty for any other expression, and for a binding that
+    /// may be none.
+    fn typesKnown(_ expression: BoundExpression) -> TypeSymbol[>..] {
+        var symbol: Symbol? = none
+        var declared = expression.type
+        if let local = expression as? BoundLocalAccess, local.isNarrowed {
+            symbol = local.local
+            declared = local.local.type
+        } else if let parameter = expression as? BoundParameterAccess, parameter.isNarrowed {
+            symbol = parameter.parameter
+            declared = parameter.parameter.type
+        }
+
+        guard let binding = symbol, !(expression.type is OptionalTypeSymbol) else {
+            return []
+        }
+
+        var types: TypeSymbol[>..] = []
+        for frame in narrowed.reversed() {
+            for narrowing in (frame[binding] ?? []).reversed() {
+                let type = narrowing.type
+                if !(type is OptionalTypeSymbol) && !type.equals(expression.type) {
+                    types.append(type)
+                }
+            }
+        }
+
+        let held = (declared as? OptionalTypeSymbol)?.underlyingType ?? declared
+        if !held.equals(expression.type) {
+            types.append(held)
+        }
+
+        return types
+    }
+
+    /// A narrowed binding read as another of the types it is known to have.
+    fn read(_ expression: BoundExpression, of type: TypeSymbol) -> BoundExpression {
+        if type.equals(expression.type) {
+            return expression
+        }
+
+        var again = expression
+        if let local = expression as? BoundLocalAccess {
+            again = BoundLocalAccess(local.syntax, local.local, narrowed: type.equals(local.local.type) ? none : type)
+        } else if let parameter = expression as? BoundParameterAccess {
+            again = BoundParameterAccess(parameter.syntax, parameter.parameter, narrowed: type.equals(parameter.parameter.type) ? none : type)
+        }
+
+        record(again.syntax, again)
+        return again
+    }
+
+    /// A narrowed binding read as the first of the types it is known to have
+    /// that 'fits', where the one the last test gave it does not; none where
+    /// none does.
+    fn known(_ expression: BoundExpression, where fits: (TypeSymbol) -> Bool) -> BoundExpression? {
+        for type in typesKnown(expression) {
+            if fits(type) {
+                return read(expression, of: type)
+            }
+        }
+
+        return none
+    }
+
+    /// The conversion to a type of the first of the types a narrowed binding
+    /// is known to have that has one, and that type.
+    fn knownConversion(_ expression: BoundExpression, _ target: TypeSymbol) -> (type: TypeSymbol, kind: ConversionKind)? {
+        for type in typesKnown(expression) {
+            if let kind = conversions.classify(type, target, false) {
+                return (type: type, kind: kind)
+            }
+        }
+
+        return none
+    }
+
+    /// An operator the narrowed types of its operands do not have, of the
+    /// types they are known to have: 'dog === other' inside 'if dog is Aged'.
+    fn bindKnownOperator(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ left: BoundExpression, _ right: BoundExpression, _ operatorToken: SyntaxToken, _ symbol: String, _ symbolOverride: String?) -> BoundExpression? {
+        var lefts: TypeSymbol[>..] = [left.type]
+        lefts.append(contentsOf: typesKnown(left))
+        var rights: TypeSymbol[>..] = [right.type]
+        rights.append(contentsOf: typesKnown(right))
+        if lefts.count == 1 && rights.count == 1 || retriesOperator {
+            return none
+        }
+
+        let basis = kind == .NotEqual ? "==" : Binder.isDerivedFromLess(kind) ? "<" : symbol
+        for leftType in lefts {
+            for rightType in rights {
+                if resultTypeOf(kind, leftType, rightType) == none && findUserOperator(basis, leftType, rightType) == none
+                    && (!compilation.genericOperators.contains(basis) || genericOperator(syntax, basis, [read(left, of: leftType), read(right, of: rightType)], .Infix) == none) {
+                    continue
+                }
+
+                retriesOperator = true
+                defer {
+                    retriesOperator = false
+                }
+
+                return bindBinaryOperator(syntax, kind, read(left, of: leftType), read(right, of: rightType), operatorToken, symbolOverride: symbolOverride)
+            }
+        }
+
+        return none
+    }
+}

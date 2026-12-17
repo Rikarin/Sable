@@ -2663,3 +2663,122 @@ fn main() {
     show(p)
     show([p as any Any])
 }
+//=== a-requirement-that-takes-references-is-called-through-any-and-some
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// It was S7000 through 'any Source' (#1072).
+module Test
+
+struct Row {
+    var id: Int
+    var name: String
+}
+
+protocol Source {
+    fn at(_ rows: Int[>..]&) -> Int&
+    fn sum(_ rows: Int[>..]&, _ row: Row&, _ by: Int) -> Int
+    fn name(_ row: Row&) -> String&
+    mutating fn count(_ rows: Int[>..]&, _ into: inout Int)
+    fn later(_ rows: Int[>..]&, _ row: Row&) async -> Int
+}
+
+struct First: Source {
+    var calls: Int = 0
+
+    fn at(_ rows: Int[>..]&) -> Int& => &rows[0]
+    fn sum(_ rows: Int[>..]&, _ row: Row&, _ by: Int) -> Int => (rows[0] + row.id) * by
+    fn name(_ row: Row&) -> String& => &row.name
+
+    mutating fn count(_ rows: Int[>..]&, _ into: inout Int) {
+        calls += 1
+        into = rows.count * calls
+    }
+
+    fn later(_ rows: Int[>..]&, _ row: Row&) async -> Int {
+        await Task.yield()
+        return rows.count + row.id
+    }
+}
+
+fn any(_ s: any Source, _ rows: Int[>..]&) -> Int {
+    return s.at(rows)
+}
+
+fn one(_ s: some Source, _ rows: Int[>..]&) -> Int {
+    return s.at(rows)
+}
+
+fn made() -> Int[>..] => [1, 2, 3]
+
+fn both(_ s: any Source, _ rows: Int[>..]&, _ row: Row&) -> Int => s.sum(rows, row, 2)
+
+fn bothOf(_ s: some Source, _ rows: Int[>..]&, _ row: Row&) -> Int => s.sum(rows, row, 2)
+
+fn named(_ s: any Source, _ row: Row&) -> String& => s.name(row)
+
+fn namedOf(_ s: some Source, _ row: Row&) -> String& => s.name(row)
+
+fn waits(_ s: any Source) async -> Int {
+    let rows: Int[>..] = [1, 2, 3]
+    return await s.later(rows, Row(id: 10, name: ""))
+}
+
+fn waitsOf(_ s: some Source) async -> Int {
+    let rows: Int[>..] = [1, 2, 3]
+    return await s.later(rows, Row(id: 20, name: ""))
+}
+
+@main
+fn main() async {
+    var rows: Int[>..] = [4, 5]
+    print(any(First(), rows))
+    print(one(First(), rows))
+    let row = Row(id: 3, name: "a name that is kept on the heap")
+    print(both(First(), rows, row))
+    print(bothOf(First(), rows, row))
+    print(named(First(), row))
+    print(namedOf(First(), row))
+
+    // A place is lent where it is, and a value with no place in one of the call's own.
+    var source: any Source = First()
+    var n = 0
+    source.count(rows, &n)
+    source.count(made(), &n)
+    print(n)
+    rows[0] = 9
+    print(source.at(rows))
+    print(await waits(First()))
+    print(await waitsOf(First()))
+}
+//=== a-requirement-that-takes-references-is-called-through-any-and-some-optimised
+//@ source: a-requirement-that-takes-references-is-called-through-any-and-some
+//@ run: run -O2
+//=== what-a-requirement-gives-through-any-is-rooted-in-what-it-was-lent
+//@ run: check -q
+module Test
+
+protocol Source {
+    fn at(_ rows: Int[>..]&) -> Int&
+}
+
+fn kept(_ s: any Source) -> Int {
+    var rows: Int[>..] = [4, 5]
+    let r = s.at(rows)
+    rows.append(6)
+    return r
+}
+
+fn lost(_ s: any Source) -> Int& {
+    let rows: Int[>..] = [4, 5]
+    return s.at(rows)
+}
+
+struct First: Source {
+    fn at(_ rows: Int[>..]&) -> Int& => &rows[0]
+}
+
+@main
+fn main() {
+    print(kept(First()))
+    print(lost(First()))
+}

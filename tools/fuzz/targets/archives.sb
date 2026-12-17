@@ -1,0 +1,116 @@
+module FuzzArchives
+
+// Everything Sable.IO.Compression compresses, decompressed again, and the
+// readers of archives, zip's, tar's and 7z's, on any bytes.
+
+import Sable.Testing
+import Sable.IO
+import Sable.IO.Compression
+import Sable.IO.Archives
+
+/// Any bytes, repeated so that there is something to find, through every
+/// compressor and back.
+@fuzz
+fn compressed(_ part: U8[>..], _ times: U8, _ level: U8) throws {
+    var bytes: U8[>..] = []
+    for _ in 0...Int(times % 16) {
+        for byte in part {
+            bytes.append(byte)
+        }
+    }
+
+    let n = Int(level)
+    assert(try Deflate.decompress(Deflate.compress(bytes, level: n % 10)) == bytes, "deflate")
+    assert(try Gzip.decompress(Gzip.compress(bytes, level: n % 10)) == bytes, "gzip")
+    assert(try Zlib.decompress(Zlib.compress(bytes, level: n % 10)) == bytes, "zlib")
+    assert(try Zstd.decompress(Zstd.compress(bytes, level: n % 12 + 1)) == bytes, "zstd")
+    assert(try Brotli.decompress(Brotli.compress(bytes, quality: n % 10)) == bytes, "brotli")
+    assert(try Lz4.decompress(Lz4.compress(bytes, level: n % 12 + 1)) == bytes, "lz4")
+    assert(try Snappy.decompress(Snappy.compress(bytes, framed: n % 2 == 0), framed: n % 2 == 0) == bytes, "snappy")
+    assert(try Bzip2.decompress(Bzip2.compress(bytes, level: n % 9 + 1)) == bytes, "bzip2")
+    assert(try Xz.decompress(Xz.compress(bytes, level: n % 4, threads: n % 3 + 1)) == bytes, "xz")
+    assert(try Lzma.decompress(Lzma.compress(bytes, format: .Lzip, level: n % 4), format: .Lzip) == bytes, "lzip")
+}
+
+/// A zip archive: every entry listed and read, or refused.
+@fuzz
+fn zip(_ data: U8[:]) {
+    guard let archive = try? ZipArchive(data.toArray()) else {
+        return
+    }
+
+    for entry in archive.entries {
+        if let bytes = try? archive.read(entry, limit: 1 << 18) {
+            assert(bytes.count <= 1 << 18, "more was read than the limit")
+        }
+    }
+}
+
+/// A zip archive whose entries are encrypted, by WinZip's AES or ZipCrypto:
+/// every entry read with the password its seeds were written with, whole and
+/// a few bytes at a time, and with another; or refused.
+@fuzz
+fn zipEncrypted(_ data: U8[:]) {
+    guard let archive = try? ZipArchive(data.toArray()) else {
+        return
+    }
+
+    for entry in archive.entries {
+        let whole = try? archive.read(entry, limit: 1 << 18, password: "sable")
+        if let bytes = whole {
+            assert(bytes.count == entry.size, "other than the archive says")
+        }
+
+        if var reader = try? archive.reader(for: entry, password: "sable") {
+            var parts: U8[>..] = []
+            var room = U8[>..](repeating: 0, count: data.count % 7 + 1)
+            do {
+                var got = try reader.read(into: &room[0...])
+                while got > 0 && parts.count < 1 << 18 {
+                    parts.append(contentsOf: room[..<got])
+                    got = try reader.read(into: &room[0...])
+                }
+
+                assert(whole == none || whole! == parts, "other bytes in parts")
+            } catch {
+                assert(whole == none, "refused in parts, and not whole")
+            }
+        }
+
+        _ = try? archive.read(entry, limit: 1 << 18, password: "Sable")
+    }
+}
+
+/// A tar archive, the same.
+@fuzz
+fn tar(_ data: U8[:]) {
+    var reader = TarReader(MemoryStream(data.toArray()))
+    var entries = 0
+    do {
+        while try reader.next() != none {
+            entries += 1
+            var chunk = try reader.read(upTo: 4096)
+            while !chunk.isEmpty {
+                chunk = try reader.read(upTo: 4096)
+            }
+        }
+    } catch {
+        return
+    }
+
+    assert(entries <= data.count / 512, "more entries than there is room for")
+}
+
+/// A 7z archive: every entry listed and read, or refused.
+@fuzz
+fn sevenZip(_ data: U8[:]) {
+    guard let archive = try? SevenZipArchive(data.toArray()) else {
+        return
+    }
+
+    for entry in archive.entries {
+        if let bytes = try? archive.read(entry, limit: 1 << 18) {
+            assert(bytes.count == entry.size, "other than the archive says")
+        }
+    }
+}

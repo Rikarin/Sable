@@ -139,7 +139,8 @@ module.exports = grammar({
         ),
       ),
 
-    operator_name: (_) => /[+\-*/%<>=!&|^~?]+/,
+    // One operator, longest first, and no run of symbols: 'operator +<T>' is '+'.
+    operator_name: (_) => /\[\]|\(\)|&[+\-*]|<<|>>|[=!<>]=|[+\-*/%&|^<>!~]/,
 
     throws_clause: ($) => prec.right(seq(choice("throws", "rethrows"), optional(seq("(", $._type, ")")))),
 
@@ -253,7 +254,7 @@ module.exports = grammar({
       seq(optional($._prefix), "subscript", optional($.type_parameters), field("parameters", $.parameter_list), "->", field("result", $._type), choice($.accessor_list, $.block, seq("=>", $._expression))),
 
     operator_declaration: ($) =>
-      seq(optional($._prefix), "operator", field("name", $.operator_name), field("parameters", $.parameter_list), optional(seq("->", field("result", $._type))), optional(choice($.block, seq("=>", $._expression)))),
+      seq(optional($._prefix), "operator", field("name", $.operator_name), optional($.type_parameters), field("parameters", $.parameter_list), optional(seq("->", field("result", $._type))), optional($.where_clause), optional(choice($.block, seq("=>", $._expression)))),
 
     // ---- Statements --------------------------------------------------------
 

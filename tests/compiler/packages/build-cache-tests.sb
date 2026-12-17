@@ -441,6 +441,78 @@ fn main() {
     print(caught(OwnError()))
     print(caught(Missing(path: "c")))
 }
+//=== a-kept-library-says-what-its-bodies-make-of-a-type-argument
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// A union a dependency's body makes of its type parameter, calls deep, is
+// asked about (S3150, #1000) as well when the dependency is taken from its
+// interface, built for another program: with a note in its source.
+cd published/unions-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build --timings | grep Built|whole
+$ target/dev/first
+cd app
+sable check | grep error|note|lib.sb|main.sb
+sable build | grep error|note|lib.sb|main.sb
+//--- published/unions-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "unions", version: "1.0.0", dependencies: [] }
+//--- published/unions-1.0.0/src/lib.sb
+module Unions
+
+fn inner<T>(_ x: T) -> Bool {
+    let u: T | Int = x
+    return u is Int
+}
+
+public fn outer<T>(_ x: T) -> Bool => inner(x)
+
+public struct Box<T> {
+    var held: T
+    public init(_ held: T) { self.held = held }
+    public fn isInt() -> Bool => outer(held)
+}
+
+public fn closed<T>(_ x: T) -> T => x
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package { name: "first", version: "0.1.0", dependencies: [.registry("unions", "1")] }
+//--- first/src/main.sb
+module App
+
+import Unions
+
+@main
+fn main() {
+    print(outer("a"))
+}
+//--- app/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0", dependencies: [.registry("unions", "1")] }
+//--- app/src/main.sb
+module App
+
+import Unions
+
+protocol Named { }
+struct Cat: Named { }
+
+fn within<T>(_ x: T) -> Bool => outer(x)
+
+@main
+fn main() {
+    let cat: any Named = Cat()
+    _ = closed(cat)
+    print(outer(cat))
+    print(within(cat))
+    let box: Box<any Named>? = none
+    print(box == none)
+}
 //=== warming-the-cache-leaves-a-build-only-its-own-unit
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -550,6 +622,81 @@ extension Int {
 }
 
 fn main() { print(2.twice()) }
+//=== a-program-that-extends-the-library-s-types-links-the-archive-others-do
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// #995. Members added to the library's types are nothing to its archive: no
+// unit of it is compiled again. A conformance is, as the metadata of 'Int'
+// lists it; and two programs with the same one share that archive too.
+cd plain
+sable build --timings | grep lowered:
+$ target/dev/app
+cd members
+sable build --timings | grep lowered:
+$ target/dev/app
+cd conforming
+sable build --timings | grep lowered:
+$ target/dev/app
+cd again
+sable build --timings | grep lowered:
+$ target/dev/app
+//--- plain/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- plain/src/main.sb
+module App
+
+fn main() { print("plain \([1, 2].count)") }
+//--- members/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- members/src/main.sb
+module App
+
+extension Int {
+    fn twice() -> Int => self * 2
+}
+
+extension String {
+    fn split(_ n: Int) -> Int => n
+}
+
+extension<T> T[] {
+    fn map(_ n: Int) -> Int => count + n
+}
+
+fn main() { print("\(2.twice()) \("a b".split(4)) \("a b".split(" ").count) \([1, 2].map(3)) \([1, 2].map({ $0 + 1 }))") }
+//--- conforming/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- conforming/src/main.sb
+module App
+
+protocol Tall { fn tall() -> Int }
+
+extension Int: Tall { fn tall() -> Int => self * 10 }
+
+fn tallOf(_ value: any Debug) -> Int => (value as? any Tall)?.tall() ?? 0
+
+fn main() { print("\(tallOf(4)) \(tallOf("a"))") }
+//--- again/package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "0.1.0" }
+//--- again/src/main.sb
+module App
+
+protocol Tall { fn tall() -> Int }
+
+extension Int: Tall { fn tall() -> Int => self * 10 }
+
+fn tallOf(_ value: any Debug) -> Int => (value as? any Tall)?.tall() ?? 0
+
+fn main() { print("again \(tallOf(5)) \(tallOf("b"))") }
 //=== a-warm-build-parses-no-file-of-the-standard-library-whatever-it-imports
 //@ steps
 //@ env: SABLE_HOME={case}/home
@@ -2134,4 +2281,96 @@ import App.P
 
 fn main() {
     print("\(Dot().at(1)), \(show(Dot()))")
+}
+//=== a-generic-operator-of-a-dependency-is-called-kept-or-not
+//@ steps
+//@ env: SABLE_HOME={case}/home
+//@ timeout: 1200
+// An operator with type parameters of its own (#1083) that another package
+// declares is called with a type of the program's, and, with the package
+// kept in the cache, against the symbols of its entry: no file of it is
+// parsed.
+cd published/parts-1.0.0
+sable publish --allow-dirty --no-verify | -
+cd first
+sable build | -
+$ target/dev/first
+cd second
+sable tree | -
+sable build --timings | grep kept dependencies' files parsed
+$ target/dev/second
+//--- published/parts-1.0.0/package.sb
+import Sable.Build
+
+let manifest = Package { name: "parts", version: "1.0.0" }
+//--- published/parts-1.0.0/src/lib.sb
+module Parts
+
+public protocol Part {
+    fn text() -> String
+}
+
+public struct Count: Part {
+    public var n: Int
+
+    public init(_ n: Int) { self.n = n }
+
+    public fn text() -> String => "\(n)"
+}
+
+public struct Wrap: Part {
+    public var held: String
+
+    public init(_ held: String) { self.held = held }
+
+    public fn text() -> String => held
+
+    public operator + <T: Part>(a: Wrap, b: T) -> Wrap => Wrap(a.held + b.text())
+    public operator + <T: Part>(a: T, b: Wrap) -> Wrap => Wrap(a.text() + b.held)
+    public operator + (a: Wrap, b: Wrap) -> Wrap => Wrap("\(a.held)(\(b.held))")
+    public operator == <T>(a: Wrap, b: T) -> Bool where T: Part => a.held == b.text()
+    public prefix operator - <T: Part>(a: T) -> String => "-\(a.text())"
+}
+//--- first/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "first",
+    version: "0.1.0",
+    dependencies: [.registry("parts", "1")],
+}
+//--- first/src/main.sb
+module App
+
+import Parts
+
+struct Mine: Part {
+    var n: Int
+    fn text() -> String => "\(n)"
+}
+
+@main
+fn main() {
+    var w = Wrap("w") + Mine(n: 1)
+    w += Wrap("x")
+    print("first: \(w.held) \((Mine(n: 2) + w).held) \(Wrap("3") == Mine(n: 3)) \(Wrap("3") != Mine(n: 3)) \(-Wrap("4"))")
+}
+//--- second/package.sb
+import Sable.Build
+
+let manifest = Package {
+    name: "second",
+    version: "0.1.0",
+    dependencies: [.registry("parts", "1")],
+}
+//--- second/src/main.sb
+module App
+
+import Parts
+
+@main
+fn main() {
+    var w = Wrap("w") + Count(1)
+    w += Wrap("x")
+    print("second: \(w.held) \((Count(2) + w).held) \(Wrap("3") == Count(3)) \(Wrap("3") != Count(3)) \(-Wrap("4"))")
 }

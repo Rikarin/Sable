@@ -1,0 +1,400 @@
+//@ run: run
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// A union's case is in a box where its payload holds the union by value, however
+// far round (docs/03 §3.3, #1084). Each case's types are written so that the
+// struct is met before the union, and after it, the box being the same.
+//=== through-a-struct
+module Main
+
+union Node {
+    Leaf(Int)
+    Negate(Typed)
+}
+
+struct Typed {
+    let node: Node
+    let name: String
+}
+
+fn value(_ typed: Typed) -> Int {
+    return match typed.node {
+        case .Leaf(let number) => number
+        case .Negate(let inner) => -value(inner)
+    }
+}
+
+fn main() {
+    let leaf = Typed { node: .Leaf(3), name: "leaf \(1 + 1)" }
+    let negated = Typed { node: .Negate(leaf), name: "negated" }
+    var copy = negated
+    copy = Typed { node: .Negate(copy), name: "twice" }
+    print(value(negated))
+    print("\(value(copy)) \(copy.name)")
+    if case .Negate(let inner) = negated.node {
+        print(inner.name)
+    }
+}
+//=== the-union-met-first
+module Main
+
+union Node {
+    Leaf(Int)
+    Negate(Typed)
+}
+
+struct Typed {
+    let node: Node
+    let name: String
+}
+
+fn depth(_ node: Node) -> Int {
+    return match node {
+        case .Leaf(_) => 0
+        case .Negate(let inner) => depth(inner.node) + inner.name.count
+    }
+}
+
+fn main() {
+    var node = Node.Leaf(1)
+    for i in 0..<3 {
+        node = .Negate(Typed { node: node, name: "n\(i)" })
+    }
+    print("\(depth(node))")
+}
+//=== through-two-structs-a-tuple-an-optional-and-an-inline-array
+module Main
+
+struct Outer { let inner: Inner, let name: String }
+struct Inner { let pair: (Int, Held?) }
+struct Held { let both: Tree[2] }
+
+union Tree {
+    Leaf(String)
+    Branch(Outer)
+}
+
+fn made(_ depth: Int) -> Outer {
+    if depth == 0 {
+        return Outer { inner: Inner { pair: (1, none) }, name: "end" }
+    }
+
+    let held = Held { both: [.Leaf("leaf \(depth)"), .Branch(made(depth - 1))] }
+    return Outer { inner: Inner { pair: (depth, held) }, name: "at \(depth)" }
+}
+
+fn text(_ outer: Outer) -> String {
+    var result = "\(outer.name) \(outer.inner.pair.0)"
+    if let held = outer.inner.pair.1 {
+        for i in 0..<2 {
+            match held.both[i] {
+                case .Leaf(let word) => result += ", \(word)"
+                case .Branch(let under) => result += " [\(text(under))]"
+            }
+        }
+    }
+
+    return result
+}
+
+fn main() {
+    print(text(made(3)))
+}
+//=== straight-through-a-tuple-an-optional-and-an-inline-array
+module Main
+
+union A { End(String), Pair((A, Int)) }
+union B { End(String), Maybe(B?) }
+union C { End(String), Both(C[2]) }
+
+fn text(_ a: A) -> String {
+    return match a {
+        case .End(let word) => word
+        case .Pair(let pair) => "(\(text(pair.0)), \(pair.1))"
+    }
+}
+
+fn text(_ b: B) -> String {
+    return match b {
+        case .End(let word) => word
+        case .Maybe(let under) => under == none ? "none" : "\(text(under!))?"
+    }
+}
+
+fn text(_ c: C) -> String {
+    return match c {
+        case .End(let word) => word
+        case .Both(let both) => "[\(text(both[0])) \(text(both[1]))]"
+    }
+}
+
+fn main() {
+    print(text(.Pair((.Pair((.End("a\(1)"), 1)), 2))))
+    print(text(.Maybe(.Maybe(.End("b\(1)")))))
+    print(text(.Maybe(none)))
+    print(text(.Both([.Both([.End("c\(1)"), .End("c\(2)")]), .End("c\(3)")])))
+}
+//=== two-unions-and-three-round
+module Main
+
+union Expr { Number(Int), Block(Stmts), Not(Expr) }
+union Stmt { Eval(Expr), Skip }
+struct Stmts { let first: Stmt, let rest: Last }
+union Last { Nothing, One(Stmt) }
+
+fn value(_ e: Expr) -> Int {
+    return match e {
+        case .Number(let n) => n
+        case .Not(let of) => -value(of)
+        case .Block(let body) => {
+            let first = value(body.first)
+            match body.rest {
+                case .Nothing => return first
+                case .One(let last) => return first * 10 + value(last)
+            }
+        }
+    }
+}
+
+fn value(_ s: Stmt) -> Int {
+    return match s {
+        case .Eval(let e) => value(e)
+        case .Skip => 0
+    }
+}
+
+fn main() {
+    let inner = Stmts { first: .Eval(.Number(2)), rest: .One(.Eval(.Number(3))) }
+    let outer = Stmts { first: .Eval(.Block(inner)), rest: .One(.Skip) }
+    print(value(.Eval(.Block(outer))))
+    print(value(.Not(.Block(Stmts { first: .Skip, rest: .Nothing }))))
+    // The first by name, 'Expr', has the box: the others hold one.
+    print("\(MemoryLayout<Expr>.size) \(MemoryLayout<Stmt>.size) \(MemoryLayout<Last>.size)")
+}
+//=== of-generic-types
+module Main
+
+protocol Named { fn label() -> String }
+extension String: Named { fn label() -> String => self }
+extension Int: Named { fn label() -> String => "\(self)" }
+
+union Tree<T> { Leaf(T), Node(Pair<T>) }
+struct Pair<T> { let left: Tree<T>, let right: Tree<T> }
+
+// Only 'More' of an 'Either<Chain>' holds itself, not of an 'Either<Int>'.
+union Either<T> { Less, More(T) }
+struct Chain: Named {
+    let name: String
+    let next: Either<Chain>
+
+    fn label() -> String {
+        return match next {
+            case .Less => name
+            case .More(let under) => "\(name) \(under.label())"
+        }
+    }
+}
+
+fn count<T>(_ tree: Tree<T>) -> Int {
+    return match tree {
+        case .Leaf(_) => 1
+        case .Node(let pair) => count(pair.left) + count(pair.right)
+    }
+}
+
+fn label<T: Named>(_ tree: Tree<T>) -> String {
+    return match tree {
+        case .Leaf(let value) => value.label()
+        case .Node(let pair) => "(\(label(pair.left)) \(label(pair.right)))"
+    }
+}
+
+fn label<T: Named>(_ either: Either<T>) -> String {
+    return match either {
+        case .Less => "less"
+        case .More(let value) => value.label()
+    }
+}
+
+fn main() {
+    let pair = Pair<String> { left: .Leaf("a\(1)"), right: .Node(Pair<String> { left: .Leaf("b\(2)"), right: .Leaf("c") }) }
+    print("\(count(Tree.Node(pair))) \(label(Tree.Node(pair)))")
+    print(label(Tree.Node(Pair<Int> { left: .Leaf(1), right: .Leaf(2) })))
+    let chain = Chain { name: "one", next: .More(Chain { name: "three\(3)", next: .Less }) }
+    print("\(label(chain.next)) \(label(Either.More(chain))) \(label(Either.More(4)))")
+    print(label(Tree.Node(Pair<Chain> { left: .Leaf(chain), right: .Leaf(chain) })))
+}
+//=== of-generic-types-a-call-opens
+module Main
+
+protocol Named { fn label() -> String }
+union Either<T> { Less, More(T) }
+union Tree<T> { Leaf(T), Node(Pair<T>) }
+struct Pair<T> { let left: Tree<T>, let right: Tree<T> }
+
+struct Chain: Named {
+    let name: String
+    let next: Either<Chain>
+
+    fn label() -> String {
+        return match next {
+            case .Less => name
+            case .More(let under) => "\(name) \(under.label())"
+        }
+    }
+}
+
+struct Wood: Named {
+    let name: String
+    let trees: Pair<Wood>?
+    fn label() -> String => trees == none ? name : "\(name) of \(text(trees!.left)) \(text(trees!.right))"
+}
+
+fn text<T: Named>(_ tree: Tree<T>) -> String {
+    return match tree {
+        case .Leaf(let value) => value.label()
+        case .Node(let pair) => "(\(text(pair.left)) \(text(pair.right)))"
+    }
+}
+
+fn both<T: Named>(_ value: T) -> String {
+    let either = Either.More(value)
+    let node = Tree.Node(Pair<T> { left: .Leaf(value), right: .Leaf(value) })
+    if case .More(let held) = either {
+        return "\(held.label()) \(text(node))"
+    }
+
+    return "less"
+}
+
+fn main() {
+    let chain = Chain { name: "one", next: .More(Chain { name: "two\(2)", next: .Less }) }
+    let wood = Wood { name: "oak\(1)", trees: Pair<Wood> { left: .Leaf(Wood { name: "ash", trees: none }), right: .Leaf(Wood { name: "elm", trees: none }) } }
+    let all: (any Named)[>..] = [chain, wood]
+    for one in all {
+        print(one.label())
+        print(both(one))
+    }
+}
+//=== one-boxed-for-its-arguments-is-not-given-to-a-call-that-opens-a-type
+//@ agree:
+// 'More' of an 'Either<Chain>' is in a box, which code compiled once for every
+// type knows nothing of: an error, where it was never lowered.
+module Main
+
+union Either<T> { Less, More(T) }
+
+protocol Linked {
+    fn after(_ other: Either<Self>) -> String
+    fn made() -> Either<Self>
+}
+
+struct Chain: Linked {
+    let name: String
+    let next: Either<Chain>
+
+    fn after(_ other: Either<Chain>) -> String {
+        return match other {
+            case .Less => name
+            case .More(let under) => "\(name) \(under.name) \(under.after(under.next))"
+        }
+    }
+
+    fn made() -> Either<Chain> => next
+}
+
+fn both<T: Linked>(_ value: T) -> String {
+    let either = Either<T>.More(value)
+    match value.made() {
+        case .Less => return value.after(either)
+        case .More(let held) => return "\(value.after(either)), \(held.after(.Less)), \(value.after(value.made()))"
+    }
+}
+
+fn main() {
+    let chain = Chain { name: "one", next: .More(Chain { name: "two\(2)", next: .Less }) }
+    print(both(chain))
+    let all: (any Linked)[>..] = [chain]
+    for one in all {
+        print(both(one))
+    }
+}
+//=== changed-in-place-and-in-a-collection
+module Main
+
+union Node { Leaf(Int), Wrap(Typed) }
+struct Typed { var node: Node, var names: String[>..] }
+
+fn sum(_ typed: Typed) -> Int {
+    return match typed.node {
+        case .Leaf(let n) => n + typed.names.count
+        case .Wrap(let inner) => sum(inner) + typed.names.count
+    }
+}
+
+fn main() {
+    var all: Typed[>..] = []
+    for i in 0..<4 {
+        all.append(Typed { node: .Leaf(i), names: ["n\(i)"] })
+    }
+
+    let before = all
+    for i in 0..<4 {
+        all[i].node = .Wrap(all[i])
+        all[i].names.append("more")
+    }
+
+    all[2] = all[1]
+    all.remove(at: 0)
+    print("\(before.map { sum($0) }) \(all.map { sum($0) })")
+}
+//=== move-only-and-of-objects
+module Main
+
+class Noisy {
+    let name: String
+    init(_ name: String) { self.name = name }
+    deinit { print("gone \(name)") }
+}
+
+@noncopy struct Owner { let held: Noisy, let next: Link }
+@noncopy union Link { End, Next(Owner) }
+union Shared { End, Next(Cell) }
+struct Cell { let held: Noisy, let next: Shared }
+
+fn main() {
+    do {
+        let owner = Owner { held: Noisy("a"), next: .Next(Owner { held: Noisy("b"), next: .End }) }
+        print(owner.held.name)
+    }
+
+    var cell = Cell { held: Noisy("c"), next: .End }
+    cell = Cell { held: Noisy("d"), next: .Next(cell) }
+    let other = cell.next
+    cell = Cell { held: Noisy("e"), next: .End }
+    if case .Next(let kept) = other {
+        print(kept.held.name)
+    }
+}
+//=== which-cases-are-in-a-box
+//@ run: dump sil
+//@ agree:
+//@ view: grep -o (?m)^sil_enum Main\.[^\n]*
+// Not one whose union is in an array on the heap, an object, a closure.
+// 'W', 'Y' and 'Z' hold each other: 'W' is asked first, then
+// 'Y', which needs a box only for 'Z', and then 'Z', which needs none.
+module Main
+
+union Json { Null, Number(F64), List(Json[]), Grown(Json[>..]), Fixed(Json[2]), Held(Holder), Later(() -> Json), Of(Entry) }
+class Holder { var json: Json = .Null }
+struct Entry { let key: String, let value: Json? }
+
+union Z { Leaf(Int), Y(Y) }
+union Y { Leaf(Int), Z(Z), W(W) }
+union W { None, Y(Y), Z(Z), W(W) }
+
+union Marked { @indirect Large(Int, Int, Int), Small }
+
+fn main() {
+    print("\(MemoryLayout<Z>.size) \(MemoryLayout<Json>.size) \(MemoryLayout<Marked>.size)")
+}

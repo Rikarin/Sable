@@ -833,7 +833,7 @@ static char *windows_error(DWORD code) {
 static char program_library;
 
 static void *library_open(const char *path, int flags, char **message) {
-    (void)flags; // every module's symbols are its own
+    // LIBRARY_GLOBAL is nothing here: every module's symbols are its own.
     if (path == NULL) {
         return &program_library;
     }
@@ -856,6 +856,15 @@ static void *library_open(const char *path, int flags, char **message) {
     } else {
         library = LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         code = GetLastError();
+    }
+
+    // Pinned, a module stays until the process ends. Its handle is its base.
+    HMODULE pinned = NULL;
+    if (library != NULL && (flags & LIBRARY_STAYS) != 0
+        && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)library, &pinned)) {
+        code = GetLastError();
+        FreeLibrary(library);
+        library = NULL;
     }
 
     SetThreadErrorMode(mode, NULL);

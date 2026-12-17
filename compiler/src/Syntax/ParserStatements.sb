@@ -1666,6 +1666,11 @@ extension Parser {
         if kind == .EndOfFile || kind == .OpenBraceToken || kind == .CloseBraceToken || kind == .SemicolonToken {
             reportMissing(.ERR_ExpectedToken, "expected the operator being declared but found '\(describeCurrent())'")
             operatorToken = Tokens.missing(.PlusToken)
+        } else if kind == .LessLessToken && peekKind(1) == .IdentifierToken && (peekKind(2) == .GreaterToken || peekKind(2) == .ColonToken || peekKind(2) == .CommaToken) {
+            // 'operator <<T>(...)': the lexer's '<<' is the shift, so a '<'
+            // with type parameters is written with a space.
+            reportUnexpected(.ERR_ExpectedToken, "'<<' is the shift operator: a '<' with type parameters is written with a space, 'operator < <\(peek(1).text)>(…)'")
+            operatorToken = splitLeadingCharacter(.LessToken, .LessToken)
         } else {
             operatorToken = eatToken()
         }
@@ -1678,8 +1683,26 @@ extension Parser {
             second = eatToken(.CloseParenToken)
         }
 
+        let typeParameters = at(.LessToken) ? parseGenericParameterList() : none
+
+        // 'operator + a: Wrap, ...)' leaves the '(' out, and is read on from
+        // the parameter (parseParameterList).
+        let startsParameter = SyntaxFacts.canName(currentKind) && peekKind(1) == .ColonToken || Parser.isParameterModifier(currentKind)
+        if !at(.OpenParenToken) && !startsParameter {
+            skipInHeader(to: .OpenParenToken)
+        }
+
         let parameters = parseParameterList()
+        if !at(.ArrowToken) {
+            skipInHeader(to: .ArrowToken)
+        }
+
         let returnClause = parseReturnClause()
+        let whereClause = at(.WhereKeyword) ? parseWhereClause() : none
+        if !hasNewLineBeforeCurrent && Parser.isHeaderLeftover(currentKind) {
+            skipInHeader(to: .OpenBraceToken)
+        }
+
         var body: GreenNode? = none
         var arrow: GreenNode? = none
         var expressionBody: GreenNode? = none
@@ -1688,9 +1711,32 @@ extension Parser {
         } else if at(.FatArrowToken) {
             arrow = eatToken()
             expressionBody = parseExpression()
+        } else if at(.EqualsToken) && !hasNewLineBeforeCurrent {
+            reportMissing(.ERR_ExpectedToken, "expected '=>' but found '='")
+            skipCurrentToken()
+            arrow = Tokens.missing(.FatArrowToken)
+            expressionBody = parseExpression()
         }
 
-        return OperatorDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, fixityToken: fixity, operatorKeyword: operatorKeyword, operatorToken: operatorToken, secondOperatorToken: second, parameters: parameters, returnClause: returnClause, body: body, arrowToken: arrow, expressionBody: expressionBody)
+        return OperatorDeclarationSyntax.make(attributes: attributes, modifiers: modifiers, fixityToken: fixity, operatorKeyword: operatorKeyword, operatorToken: operatorToken, secondOperatorToken: second, typeParameters: typeParameters, parameters: parameters, returnClause: returnClause, whereClause: whereClause, body: body, arrowToken: arrow, expressionBody: expressionBody)
+    }
+
+    /// Reports what an operator's header wants here and does not have, and
+    /// skips to it, or to the body, on the line it is on: what is left of
+    /// the header is no member of the type, so nothing more is said of it.
+    fn skipInHeader(to wanted: SableKind) {
+        reportMissing(.ERR_ExpectedToken, "expected '\(wanted.text ?? "")' but found '\(describeCurrent())'")
+        while !at(.EndOfFile) && !hasNewLineBeforeCurrent && !at(wanted) && !at(.ArrowToken) && !at(.OpenBraceToken) && !at(.FatArrowToken) && !at(.CloseBraceToken) && !at(.SemicolonToken) {
+            skipCurrentToken()
+        }
+
+        missingAt = tokenPosition
+    }
+
+    /// What follows an operator's result type only by mistake, and starts no
+    /// declaration of its own: 'throws', as an operator cannot.
+    static fn isHeaderLeftover(_ kind: SableKind) -> Bool {
+        return kind == .ThrowsKeyword || kind == .RethrowsKeyword || kind == .AsyncKeyword || kind == .ArrowToken || kind == .ColonToken || kind == .CloseParenToken
     }
 
     /// 'var area: F64 => width * height': parsed as '{ get => ... }' is, its
@@ -1776,7 +1822,33 @@ extension Parser {
         return InterpolatedStringExpressionSyntax.make(openToken: openToken, contents: .list(contents), closeToken: close)
     }
 
+    /// A hole, by what a lookahead before read of it if one did: a hole's
+    /// text is lexed and parsed by itself, so what it gives does not depend
+    /// on who asks.
     fn parseInterpolationHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> GreenNode {
+        let at = tokenTextStart + part.span.start
+        if let known = holes[at] {
+            for diagnostic in known.diagnostics {
+                diagnostics.add(diagnostic)
+            }
+
+            return known.node
+        }
+
+        let hole = readHole(part, raw, tokenTextStart)
+        for diagnostic in hole.diagnostics {
+            diagnostics.add(diagnostic)
+        }
+
+        // Read for good, it is not read again.
+        if lookahead > 0 {
+            holes[at] = hole
+        }
+
+        return hole.node
+    }
+
+    fn readHole(_ part: StringPart, _ raw: String, _ tokenTextStart: Int) -> ParsedHole {
         // raw is '\(' + inner + ')', but an unterminated hole has no ')'.
         let rawCount = raw.utf8Count
         let openCount = rawCount < 2 ? rawCount : 2
@@ -1789,6 +1861,8 @@ extension Parser {
         let innerParser = Parser.over(inner, options)
         innerParser.inHole = true
         let expression = innerParser.parseExpression()
+        readAgain += innerParser.tokens.count + innerParser.readAgain
+        var reported: SableDiagnostic[>..] = []
 
         // A colon after the expression starts its format spec, '\(x:08x)',
         // one token running to the closing paren.
@@ -1820,7 +1894,7 @@ extension Parser {
                     return DiagnosticFix(fix.title, changes)
                 })
 
-                diagnostics.add(shifted)
+                reported.append(shifted)
             }
         }
 
@@ -1834,6 +1908,7 @@ extension Parser {
 
         let openToken = Tokens.make(.InterpolationStartToken, openText, [], [])
         let close = terminated ? Tokens.make(.InterpolationEndToken, ")", closeLeading, []) : Tokens.missing(.InterpolationEndToken, leading: closeLeading)
-        return InterpolationSyntax.make(openToken: openToken, expression: expression, formatToken: format, closeToken: close)
+        let node = InterpolationSyntax.make(openToken: openToken, expression: expression, formatToken: format, closeToken: close)
+        return ParsedHole(node: node, diagnostics: reported)
     }
 }

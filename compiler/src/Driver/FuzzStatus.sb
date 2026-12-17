@@ -1,0 +1,646 @@
+module Main
+
+// 'sable fuzz --status' and '--clean' (docs/05 §5.1, #1003): what fuzzing has
+// kept under 'target/fuzz/', read from disk with nothing built or run, and
+// cleared away. Only '--status --coverage' (the counting build of 'sable test
+// --coverage') and '--clean --fixed' (the fuzz or replay build) run anything.
+
+import Compiler.CodeGen
+import Compiler.Symbols
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Concurrency
+import Sable.IO
+import Sable.Process
+import Sable.Syntax
+import Sable.Text
+import Sable.Time
+
+/// One run of 'sable fuzz' on a target, a line of its 'runs.tsv': when it
+/// began, how many seconds it took, how many inputs it tried and how many
+/// edges of the program they reached, with tabs between.
+struct FuzzRun {
+    let began: UtcDateTime
+    let seconds: Int
+    let inputs: Int
+    let edges: Int
+
+    static let header: String = "began\tseconds\tinputs\tedges\n"
+
+    /// The run added to the file's, which is begun with a line of names.
+    fn add(to file: String) {
+        if !File.exists(file) {
+            _ = try? File.write(file, FuzzRun.header)
+        }
+
+        _ = try? File.append(file, "\(began.iso8601())\t\(seconds)\t\(inputs)\t\(edges)\n")
+    }
+
+    /// The last run a file tells of; none for a file that is not there.
+    static fn last(_ file: String) -> FuzzRun? {
+        guard let text = try? File.read(file) else {
+            return none
+        }
+
+        var last: FuzzRun? = none
+        for line in text.lines() {
+            let fields = line.split("\t", maxSplits: .max, omittingEmpty: false).map { String($0) }
+            if fields.count == 4, let began = try? UtcDateTime.parse(fields[0]), let seconds = FuzzCommand.digits(fields[1]), let inputs = FuzzCommand.digits(fields[2]),
+                let edges = FuzzCommand.digits(fields[3]) {
+                last = FuzzRun(began: began, seconds: seconds, inputs: inputs, edges: edges)
+            }
+        }
+
+        return last
+    }
+}
+
+/// What libFuzzer says of its progress, taken from its lines as they come:
+/// '#1024 NEW cov: 93 …', or of several processes '#1024: cov: 93 …'.
+struct FuzzProgress {
+    private(set) var inputs: Int = 0
+    private(set) var edges: Int = 0
+
+    mutating fn see(_ line: String) {
+        if !line.hasPrefix("#") {
+            return
+        }
+
+        if let tried = FuzzProgress.number(String(line.dropFirst(1))), tried > inputs {
+            inputs = tried
+        }
+
+        let parts = line.split(" cov: ", maxSplits: 1, omittingEmpty: false)
+        if parts.count == 2, let reached = FuzzProgress.number(String(parts[1])), reached > edges {
+            edges = reached
+        }
+    }
+
+    /// The number a text begins with.
+    static fn number(_ text: String) -> Int? {
+        var digits = ""
+        for c in text {
+            if c < '0' || c > '9' {
+                break
+            }
+
+            digits += "\(c)"
+        }
+
+        return FuzzCommand.digits(digits)
+    }
+}
+
+/// A failing input kept, with what its note, '<input>.txt', says of it.
+struct FuzzFailure {
+    /// What begins the note of an input that failed once and, when it was
+    /// last run, did not; what it said follows.
+    static let passesNow: String = "passes now; it said:\n"
+
+    let input: String
+    let passes: Bool
+
+    /// What it said when it failed; none when it has not been run since it
+    /// was kept.
+    let report: String?
+
+    /// What sets its failure apart from others.
+    var signature: String => report.map({ FuzzCommand.signature($0) }) ?? "not run since it was kept"
+
+    /// The input, or its minimised copy where that is smaller.
+    var smallest: String {
+        get {
+            let minimised = input + ".min"
+            return File.exists(minimised) && FuzzCommand.size(minimised) < FuzzCommand.size(input) ? minimised : input
+        }
+    }
+
+    static fn of(_ input: String) -> FuzzFailure {
+        guard let note = try? File.read(input + ".txt") else {
+            return FuzzFailure(input: input, passes: false, report: none)
+        }
+
+        let passes = note.hasPrefix(FuzzFailure.passesNow)
+        return FuzzFailure(input: input, passes: passes, report: passes ? String(note.dropFirst(FuzzFailure.passesNow.count)) : note)
+    }
+
+    /// Notes that the input passes now, beside what it said when it failed.
+    static fn notePass(_ input: String) {
+        let failure = FuzzFailure.of(input)
+        if !failure.passes {
+            _ = try? File.write(input + ".txt", FuzzFailure.passesNow + (failure.report ?? ""))
+        }
+    }
+
+    /// The failures of these, each once, in the order of what they say.
+    static fn groups(_ failures: FuzzFailure[>..]) -> (signature: String, failures: FuzzFailure[>..])[>..] {
+        var groups: (signature: String, failures: FuzzFailure[>..])[>..] = []
+        for failure in failures {
+            let signature = failure.signature
+            if let at = groups.firstIndex(where: { $0.signature == signature }) {
+                groups[at].failures.append(failure)
+            } else {
+                groups.append((signature: signature, failures: [failure]))
+            }
+        }
+
+        groups.sort(by: { $0.signature < $1.signature })
+        return groups
+    }
+
+    /// The smallest of these inputs, and of their minimised copies.
+    static fn smallest(_ failures: FuzzFailure[>..]) -> String {
+        var smallest = failures[0].smallest
+        for failure in failures {
+            if FuzzCommand.size(failure.smallest) < FuzzCommand.size(smallest) {
+                smallest = failure.smallest
+            }
+        }
+
+        return smallest
+    }
+}
+
+/// Where a program's fuzzing is kept, and its '@fuzz' functions as its files
+/// say them: read, not compiled.
+struct FuzzPlace {
+    let targetDirectory: String
+    let functions: Set<String>
+
+    /// Of the files named, or of every package of the workspace this
+    /// directory is in, whose 'target/' is one; none, having said why.
+    static fn of(_ files: String[>..]) -> FuzzPlace? {
+        if !files.isEmpty {
+            for file in files {
+                if !File.exists(file) {
+                    BuildCommand.fail("sable: no such file '\(file)'")
+                    return none
+                }
+            }
+
+            return FuzzPlace(targetDirectory: Path.join(Path.directory(NativeBuild.fullPath(files[0])), "target"), functions: FuzzPlace.functionsOf(files))
+        }
+
+        do {
+            let workspace = try PackageCommand.loadWorkspace()
+            var sources: String[>..] = []
+            for member in workspace.members {
+                sources.append(contentsOf: member.librarySources())
+                sources.append(contentsOf: PackageBuilder.testFiles(member))
+            }
+
+            return FuzzPlace(targetDirectory: workspace.targetDirectory, functions: FuzzPlace.functionsOf(sources))
+        } catch {
+            _ = PackageCommand.report(error)
+            return none
+        }
+    }
+
+    /// The names of the files' '@fuzz' functions, 'Module.function'.
+    static fn functionsOf(_ files: String[>..]) -> Set<String> {
+        var names = Set<String>()
+        for file in files {
+            guard let text = try? File.read(file), text.contains("@fuzz") else {
+                continue
+            }
+
+            let options = ParseOptions(targetOs: Library.hostOs(), targetArch: Library.hostArch(), symbols: Set(["DEBUG"]))
+            FuzzPlace.add(SourceFile(file, .parse(text, options)), &names)
+        }
+
+        return names
+    }
+
+    static fn add(_ tree: SourceFile, _ names: inout Set<String>) {
+        let moduleName = UnitFacts.of(tree).moduleName
+        FuzzPlace.add(tree.root, moduleName.map({ $0 + "." }) ?? "", &names)
+    }
+
+    /// The '@fuzz' functions under a node, those of a type by its name too.
+    static fn add(_ node: SyntaxNode, _ within: String, _ names: inout Set<String>) {
+        if let function = FunctionDeclarationSyntax.cast(node) {
+            if Compilation.kindOf(function) == .Fuzz {
+                names.insert(within + function.identifier.text)
+            }
+
+            return
+        }
+
+        var inside = within
+        if let declared = StructDeclarationSyntax.cast(node) {
+            inside += declared.identifier.text + "."
+        } else if let declared = ClassDeclarationSyntax.cast(node) {
+            inside += declared.identifier.text + "."
+        } else if let declared = UnionDeclarationSyntax.cast(node) {
+            inside += declared.identifier.text + "."
+        } else if let declared = ExtensionDeclarationSyntax.cast(node) {
+            inside += UnitFacts.name(declared.type.node) + "."
+        }
+
+        for child in node.childNodes {
+            FuzzPlace.add(child, inside, &names)
+        }
+    }
+
+    /// The targets that have anything kept or, with 'functions', a function,
+    /// whose name contains the word; every one, with none.
+    fn targets(_ word: String?, functions asked: Bool = true) -> FuzzLayout[>..] {
+        var names = asked ? functions : Set<String>()
+        for name in FuzzLayout.directories(Path.join(targetDirectory, "fuzz")) {
+            if name != "build" {
+                names.insert(name)
+            }
+        }
+
+        var sorted = names.toArray().filter({ word == none || $0.contains(word!) })
+        sorted.sort()
+        return sorted.map { .of(targetDirectory, $0) }
+    }
+}
+
+extension FuzzCommand {
+    /// 'sable fuzz --status': a table of the targets, then, of one alone,
+    /// each of its failures.
+    static fn status(_ options: FuzzOptions) -> Int {
+        guard let place = FuzzPlace.of(options.files) else {
+            return 1
+        }
+
+        let layouts = place.targets(options.target)
+        if layouts.isEmpty {
+            return FuzzCommand.noTarget(place, options)
+        }
+
+        var rows: String[>..][>..] = [["target", "last run", "tried", "corpus", "edges", "failing", "slow", "size"]]
+        for layout in layouts {
+            let run = FuzzRun.last(layout.runs)
+            let failing = layout.savedCrashes().map({ FuzzFailure.of($0) }).filter { !$0.passes }
+            let different = FuzzFailure.groups(failing).count
+            rows.append([
+                layout.target,
+                run.map({ "\(FuzzCommand.ago($0.began, .now())), \(FuzzCommand.lasting($0.seconds))" }) ?? "-",
+                run.map({ FuzzCommand.grouped($0.inputs) }) ?? "-",
+                FuzzCommand.grouped(layout.savedCorpus().count),
+                run.map({ FuzzCommand.grouped($0.edges) }) ?? "-",
+                failing.isEmpty ? "0" : "\(FuzzCommand.grouped(failing.count)) (\(different))",
+                FuzzCommand.grouped(layout.savedSlowUnits().count),
+                CacheCommand.describe(FuzzCommand.sizeOf(layout.directory)),
+            ])
+        }
+
+        let build = Path.join(Path.join(place.targetDirectory, "fuzz"), "build")
+        if Directory.exists(build) {
+            rows.append(["build", "", "", "", "", "", "", CacheCommand.describe(FuzzCommand.sizeOf(build))])
+        }
+
+        Lines.write(FuzzCommand.table(rows))
+        for layout in layouts {
+            if !place.functions.contains(layout.target) {
+                Lines.out("")
+                Lines.out("\(layout.target): the program has no @fuzz function of that name any more; 'sable fuzz --clean --crashes \(layout.target)' clears what is kept for it")
+            }
+        }
+
+        if layouts.count == 1 {
+            FuzzCommand.detail(layouts[0], options)
+        }
+
+        return 0
+    }
+
+    /// Each failure of a target: what it says, its smallest input, and the
+    /// command that runs that again; then what else is kept in 'crashes/'.
+    static fn detail(_ layout: FuzzLayout, _ options: FuzzOptions) {
+        let saved = layout.savedCrashes().map { FuzzFailure.of($0) }
+        for (signature, failures) in FuzzFailure.groups(saved.filter({ !$0.passes })) {
+            let smallest = FuzzFailure.smallest(failures)
+            let shown = FuzzCommand.shown(smallest)
+            var words: String[>..] = ["sable", "fuzz"]
+            words.append(contentsOf: options.programArguments)
+            words.append(contentsOf: ["--replay", layout.target, shown])
+            Lines.out("")
+            Lines.out(signature)
+            Lines.out("  \(FuzzCommand.counted(failures.count, "input")), the smallest of \(FuzzCommand.counted(FuzzCommand.size(smallest), "byte")): \(shown)")
+            Lines.out("  \(words.map({ $0.contains(" ") ? "\"\($0)\"" : $0 }).joined(separator: " "))")
+        }
+
+        let passing = saved.filter({ $0.passes }).count
+        let slow = layout.savedSlowUnits().count
+        if passing > 0 || slow > 0 {
+            Lines.out("")
+        }
+
+        if passing > 0 {
+            Lines.out("\(FuzzCommand.counted(passing, "input")) that failed and \(passing == 1 ? "passes" : "pass") now: 'sable fuzz --clean --fixed' clears \(passing == 1 ? "it" : "them")")
+        }
+
+        if slow > 0 {
+            Lines.out("\(FuzzCommand.counted(slow, "slow input")), not failing, in \(FuzzCommand.shown(layout.crashes))")
+        }
+    }
+
+    /// 'sable fuzz --status --coverage': the corpus and the seeds of one
+    /// target run in the build of 'sable test --coverage', and its report of
+    /// what they reach.
+    static fn coverage(_ options: FuzzOptions) -> Int {
+        guard let program = HarnessPrograms.of(options.files, [], optimise: false) else {
+            return 1
+        }
+
+        var names = Set<String>()
+        for tree in program.trees {
+            FuzzPlace.add(tree, &names)
+        }
+
+        var chosen = names.toArray().filter({ options.target == none || $0.contains(options.target!) })
+        chosen.sort()
+        if chosen.isEmpty {
+            return FuzzCommand.noTarget(FuzzPlace(targetDirectory: program.targetDirectory, functions: names), options)
+        }
+
+        if chosen.count > 1 {
+            Lines.error("sable fuzz: --coverage takes one target, and \(options.target == none ? "there are" : "'\(options.target!)' names") \(chosen.count): \(chosen.joined(separator: ", "))")
+            return 1
+        }
+
+        let layout = FuzzLayout.of(program.targetDirectory, chosen[0])
+        if FuzzCommand.savedInputs(program.directory, program.targetDirectory, layout.target).corpus.isEmpty {
+            Lines.error("sable fuzz: nothing is kept for \(layout.target) to run: it has no corpus and no seeds")
+            return 1
+        }
+
+        var test = TestOptions()
+        test.jobs = GlobalOptions.current.jobs ?? Platform.processorCount
+        test.harnessArguments = ["--exact", layout.target]
+        test.coverage = true
+        test.covered = options.covered
+        test.lcov = options.lcov ?? layout.lcov
+        test.cobertura = options.cobertura
+        test.replayed = layout.target
+        return TestCommand.runHarness(test, program.trees, program.directory, program.targetDirectory, program.own, [])
+    }
+
+    /// 'sable fuzz --clean': the corpus, the slow inputs and, for every
+    /// target, the builds, with '--crashes' the failing inputs too; what was
+    /// removed and how much. The seeds are the program's own files.
+    static fn clean(_ options: FuzzOptions) -> Int {
+        guard let place = FuzzPlace.of(options.files) else {
+            return 1
+        }
+
+        // Only what something is kept for: a function alone has nothing to clear.
+        let layouts = place.targets(options.target, functions: false)
+        if layouts.isEmpty && options.target != none && place.targets(options.target).isEmpty {
+            return FuzzCommand.noTarget(place, options)
+        }
+
+        var isDone = true
+        var isSaid = false
+        for layout in layouts {
+            let before = FuzzCommand.sizeOf(layout.directory)
+            let corpus = layout.savedCorpus().count
+            let slow = layout.savedSlowUnits()
+            let failing = layout.savedCrashes().count
+            let isWhole = options.crashes || failing == 0
+            if isWhole {
+                isDone = FuzzCommand.remove(layout.directory) && isDone
+            } else {
+                isDone = FuzzCommand.remove(layout.corpus) && isDone
+                for input in slow {
+                    isDone = FuzzCommand.removeInput(input) && isDone
+                }
+
+                _ = try? File.remove(layout.lcov)
+                if corpus == 0 && slow.isEmpty {
+                    continue
+                }
+            }
+
+            var what: String[>..] = [FuzzCommand.counted(corpus, "corpus input"), FuzzCommand.counted(slow.count, "slow input")]
+            if options.crashes {
+                what.append(FuzzCommand.counted(failing, "failing input"))
+            }
+
+            let kept = isWhole ? "" : "; \(FuzzCommand.counted(failing, "failing input")) kept, which --crashes removes"
+            Lines.out("\(layout.target): removed \(what.joined(separator: ", ")) (\(CacheCommand.describe(before - FuzzCommand.sizeOf(layout.directory))))\(kept)")
+            isSaid = true
+        }
+
+        // The builds serve every target, so they go with them all.
+        let build = Path.join(Path.join(place.targetDirectory, "fuzz"), "build")
+        if options.target == none && Directory.exists(build) {
+            let size = FuzzCommand.sizeOf(build)
+            isDone = FuzzCommand.remove(build) && isDone
+            Lines.out("build: removed (\(CacheCommand.describe(size)))")
+            isSaid = true
+        }
+
+        if !isSaid {
+            Lines.out("nothing to clean")
+        }
+
+        return isDone ? 0 : 1
+    }
+
+    /// 'sable fuzz --clean --fixed' of one target: each failing input run
+    /// again, with its minimised copy, and those that pass now cleared with
+    /// their notes; the smallest input of each failure fixed goes on being
+    /// tried, in the corpus.
+    static fn cleanFixed(_ layout: FuzzLayout, _ program: String, _ engine: FuzzEngine, _ target: Int, _ extra: String[>..]) {
+        var fixed: FuzzFailure[>..] = []
+        let inputs = layout.savedCrashes()
+        for input in inputs {
+            let failure = FuzzFailure.of(input)
+            var report = FuzzCommand.replayLimited(program, engine, target, input, extra)
+            if report == none && File.exists(input + ".min") {
+                report = FuzzCommand.replayLimited(program, engine, target, input + ".min", extra)
+            }
+
+            if let said = report {
+                _ = try? File.write(input + ".txt", said)
+            } else {
+                fixed.append(failure)
+            }
+        }
+
+        var moved = 0
+        for (_, failures) in FuzzFailure.groups(fixed) {
+            if layout.addToCorpus(FuzzFailure.smallest(failures)) {
+                moved += 1
+            }
+        }
+
+        for failure in fixed {
+            _ = FuzzCommand.removeInput(failure.input)
+        }
+
+        // It tells of inputs that are gone.
+        if !fixed.isEmpty {
+            _ = try? File.remove(layout.summary)
+        }
+
+        let left = inputs.count - fixed.count
+        Lines.out("\(layout.target): \(FuzzCommand.counted(inputs.count, "failing input")) run again, \(fixed.count) fixed and cleared, \(moved) of them added to the corpus, \(left) still \(left == 1 ? "fails" : "fail")")
+    }
+
+    /// What failing an input says, run by itself with a run's time limit for
+    /// one; none when it passes. The replay build's 'main' has no limit of
+    /// its own, so it is held to it here.
+    static fn replayLimited(_ program: String, _ engine: FuzzEngine, _ target: Int, _ input: String, _ extra: String[>..]) -> String? {
+        let seconds = FuzzCommand.timeoutSeconds(extra)
+        if engine == .LibFuzzer {
+            return FuzzCommand.replayAlone(program, target, input, seconds, FuzzCommand.replayOptions(extra)).report
+        }
+
+        var command = Command(program).argument(input)
+        for (name, value) in FuzzCommand.environment(target) {
+            command = command.environment(name, value)
+        }
+
+        let started = command
+        do {
+            let done = try Thread.blockOn {
+                return try await withTimeout(.seconds(seconds)) {
+                    return try await started.output()
+                }
+            }
+
+            if done.status.shellStatus == 0 {
+                return none
+            }
+
+            let parts = (done.output + done.errors).split("\(FuzzBuild.runningPrefix)\(input)", maxSplits: 1, omittingEmpty: false)
+            return String(parts[parts.count - 1]).trimmed()
+        } catch is TimeoutError {
+            return "hangs: stopped after \(seconds) s"
+        } catch {
+            return "could not start \(program): \(error)"
+        }
+    }
+
+    static fn noTarget(_ place: FuzzPlace, _ options: FuzzOptions) -> Int {
+        let all = place.targets(none)
+        if all.isEmpty {
+            Lines.error("sable fuzz: the program has no @fuzz functions")
+        } else {
+            Lines.error("sable fuzz: no fuzz target is called '\(options.target ?? "")'; there are \(all.map({ $0.target }).joined(separator: ", "))")
+        }
+
+        return 1
+    }
+
+    /// Removes a directory with all in it, saying so where it cannot.
+    static fn remove(_ directory: String) -> Bool {
+        if !Directory.exists(directory) {
+            return true
+        }
+
+        do {
+            try Directory.remove(directory, recursive: true)
+            return true
+        } catch {
+            Lines.error("sable fuzz: cannot remove '\(directory)': \(error)")
+            return false
+        }
+    }
+
+    /// Removes an input of 'crashes/' with its minimised copy and its note.
+    static fn removeInput(_ input: String) -> Bool {
+        for suffix in [".min", ".txt"] {
+            _ = try? File.remove(input + suffix)
+        }
+
+        do {
+            try File.remove(input)
+            return true
+        } catch {
+            Lines.error("sable fuzz: cannot remove '\(input)': \(error)")
+            return false
+        }
+    }
+
+    /// The bytes of the files under a directory; 0 for none there.
+    static fn sizeOf(_ directory: String) -> Int => Directory.exists(directory) ? BuildCache.size(directory) : 0
+
+    /// A path as a person types it here: from this directory, where it is
+    /// under it, with '/' on every system.
+    static fn shown(_ path: String) -> String => (Path.relative(path, to: NativeBuild.fullPath(".")) ?? path).replacing("\\", with: "/")
+
+    static fn counted(_ count: Int, _ what: String) -> String => "\(FuzzCommand.grouped(count)) \(what)\(count == 1 ? "" : "s")"
+
+    /// A number with a comma between each three digits.
+    static fn grouped(_ number: Int) -> String {
+        let digits = "\(number)"
+        var text = ""
+        var left = digits.count
+        for digit in digits {
+            text += "\(digit)"
+            left -= 1
+            if left > 0 && left % 3 == 0 {
+                text += ","
+            }
+        }
+
+        return text
+    }
+
+    /// How long ago a time was, in its largest unit; its day, after a month.
+    static fn ago(_ time: UtcDateTime, _ now: UtcDateTime) -> String {
+        let seconds = now.durationSince(time).totalNanoseconds / 1_000_000_000
+        if seconds < 60 {
+            return "just now"
+        }
+
+        if seconds < 3600 {
+            return "\(seconds / 60) m ago"
+        }
+
+        if seconds < 48 * 3600 {
+            return "\(seconds / 3600) h ago"
+        }
+
+        if seconds < 31 * 24 * 3600 {
+            return "\(seconds / (24 * 3600)) days ago"
+        }
+
+        return CacheCommand.date(time)
+    }
+
+    /// How long a run took, to the minute from one on.
+    static fn lasting(_ seconds: Int) -> String {
+        if seconds < 60 {
+            return "\(seconds) s"
+        }
+
+        let minutes = (seconds + 30) / 60
+        if minutes < 60 {
+            return "\(minutes) m"
+        }
+
+        return minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) m"
+    }
+
+    /// Rows of cells in columns: the first two from the left, the numbers
+    /// to the right.
+    static fn table(_ rows: String[>..][>..]) -> String {
+        var widths = Int[>..](repeating: 0, count: rows[0].count)
+        for row in rows {
+            for (i, cell) in row.enumerated() {
+                widths[i] = cell.count > widths[i] ? cell.count : widths[i]
+            }
+        }
+
+        let text = TextBuilder()
+        for row in rows {
+            var line = ""
+            for (i, cell) in row.enumerated() {
+                line += i == 0 ? "" : "  "
+                line += i < 2 ? CacheCommand.padRight(cell, widths[i]) : CacheCommand.padLeft(cell, widths[i])
+            }
+
+            text.append(line.trimmedEnd() + Platform.newline)
+        }
+
+        return text.build()
+    }
+}

@@ -1082,9 +1082,13 @@ def missing(requirements):
     `clang:<major>/<apple major>` (the C compiler the programs are built
     with, CC or clang, of that version or later: LLVM's or Apple's), or
     `target:<triple>` (that compiler writes objects for the triple: Apple's
-    has no WebAssembly, LLVM's own has every target), or `libfuzzer` (that
+    has no WebAssembly, LLVM's own has every target), or `links:<triple>`
+    (it links a program for it too: the triple's C library and, for Windows,
+    compiler-rt's builtins are there), or `libfuzzer` (that
     compiler links `-fsanitize=fuzzer`, as `sable fuzz` asks: Apple's has no
-    libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev). Two
+    libFuzzer, and Ubuntu's clang has it with libclang-rt-<n>-dev), or
+    `sanitizers` (what it links with `-fsanitize=address,undefined` runs, as
+    `sable fuzz --replay` needs). Two
     programs must also work, not only be there: `lldb` start (`lldb:python`
     run its Python too, which the plugin is written in), and `clang++` (CXX
     or clang++, as bindgen --cpp runs it) read the C++ library's <string>.
@@ -1112,13 +1116,18 @@ def missing(requirements):
             if problem:
                 return f"{need} ({problem})"
             continue
+        elif kind == "links" and value:
+            problem = target_problem(value, links=True)
+            if problem:
+                return f"{need} ({problem})"
+            continue
         elif kind == "lldb":
             problem = lldb_problem(value == "python")
             if problem:
                 return f"{need} ({problem})"
             continue
-        elif need == "libfuzzer":
-            problem = libfuzzer_problem()
+        elif need in ("libfuzzer", "sanitizers"):
+            problem = libfuzzer_problem() if need == "libfuzzer" else sanitizers_problem()
             if problem:
                 return f"{need} ({problem})"
             continue
@@ -1192,17 +1201,40 @@ def libfuzzer_problem():
 
 
 @functools.cache
-def target_problem(triple):
+def sanitizers_problem():
+    """Why a program the C compiler (CC or clang) links with ASan and UBSan
+    does not run here, or None."""
+    compiler = os.environ.get("CC") or "clang"
+    with tempfile.TemporaryDirectory(prefix="sable-sanitizers-probe-") as directory:
+        source, probe = os.path.join(directory, "probe.c"), os.path.join(directory, "probe.exe")
+        with open(source, "w", encoding="utf-8", newline="\n") as f:
+            f.write("int main(void) { return 0; }\n")
+        try:
+            done = subprocess.run([compiler, "-fsanitize=address,undefined", source, "-o", probe], capture_output=True, text=True, errors="replace", timeout=120)
+            if done.returncode == 0:
+                done = subprocess.run([probe], capture_output=True, text=True, errors="replace", timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"'{compiler}' or what it made does not run: {e}"
+    if done.returncode == 0:
+        return None
+    error = next((line.strip() for line in done.stderr.splitlines() if "error" in line), f"exit code {done.returncode}")
+    return f"a program of '{compiler}' with ASan does not run: {error}"
+
+
+@functools.cache
+def target_problem(triple, links=False):
     """Why the C compiler (CC or clang) cannot write an object for a triple
-    here, or None: which targets it has is how it was built, and Apple's
-    has no WebAssembly ("No available targets are compatible")."""
+    here, or with `links` a program, or None: which targets it has is how it
+    was built, and Apple's has no WebAssembly ("No available targets are
+    compatible"). The program divides 128 bits, which calls compiler-rt."""
     compiler = os.environ.get("CC") or "clang"
     with tempfile.TemporaryDirectory(prefix="sable-target-probe-") as directory:
         source = os.path.join(directory, "probe.c")
         with open(source, "w", encoding="utf-8", newline="\n") as f:
-            f.write("int probe(void) { return 0; }\n")
+            f.write("unsigned __int128 a, b = 1;\nint main(void) { return (int)(a / b); }\n" if links else "int probe(void) { return 0; }\n")
+        how = ["-c"] if not links else ["-fuse-ld=lld", "--rtlib=compiler-rt"] if "windows" in triple else ["-fuse-ld=lld"]
         try:
-            done = subprocess.run([compiler, f"--target={triple}", "-c", source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120)
+            done = subprocess.run([compiler, f"--target={triple}", *how, source, "-o", os.path.join(directory, "probe.o")], capture_output=True, text=True, errors="replace", timeout=120)
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"'{compiler}' does not run: {e}"
     if done.returncode == 0:

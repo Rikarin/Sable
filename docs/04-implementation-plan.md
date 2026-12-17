@@ -688,7 +688,8 @@ end of the latest, are inline too; each function finds the thread's
 accesses once, where it starts, and gives the runtime the trap's place, as
 a thread-local reached at every access is a call on macOS (#346). Storage is a range of bytes (the interpreter: a path
 of object, field and elements), so a struct overlaps its fields. An array
-element passes inout through `array_element_addr` — `bump(&values[0])`,
+element passes inout through `array_element_addr` (`array_element_ref` is
+its read-only form, which leaves a shared buffer alone) — `bump(&values[0])`,
 `bump(&box.items[0])` — and the access is to the whole array, which may not
 change while the element is lent. The markers and checks are kept in debug
 and `-O0` builds and dropped from optimised ones unless
@@ -3385,11 +3386,12 @@ loaded in any test.
   requirements), `unused_import`, `var_never_mutated`, `shadowed_parameter`.
   Unreachable code is already the compiler's warning S6005. Entry point
   `Lints.Run(compilation, configuration)`. `sable check` runs them over the
-  package's own files (not its dependencies'), at the levels of the
+  package's own files, its tests and benches too (not its dependencies'), at the levels of the
   manifest's `lints:` (and its workspace's shared ones), once the package type-checks; a lint at
   `error` fails the check. `sable lint` does the same without the rest of
   the check, with levels from the command line over the manifest's; `sable
-  lint <paths>` lints loose files with levels given on the command line.
+  lint <paths>` lints those files: in a package with it and at its levels
+  (#1100), else as loose ones with levels given on the command line.
   Later (#204): `unused_result` (S3308), and `shadowed_local` (S3390: a
   `let` in an inner block hiding one from a block around it; rebinding in
   the same block and `if let x = x` are not), `self_assignment` (S3391),

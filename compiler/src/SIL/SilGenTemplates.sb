@@ -133,6 +133,8 @@ extension SilGen {
         var changed = true
         while changed {
             changed = silModule.unit != none && lowerProgramInstances()
+            changed = instanceTables() || changed
+            changed = tabledForOthers() || changed
             // The protocols asked about, worked out again only once making
             // a table has asked about more: what they are made of only
             // grows. Each instance worked them out anew (#706).
@@ -321,13 +323,23 @@ extension SilGen {
         return taken
     }
 
+    /// Whether a requirement says what an argument is, not what it conforms
+    /// to.
+    static fn pins(_ requirement: ArgumentRequirement<SilType>) -> Bool {
+        if case .Conforms(_, _) = requirement {
+            return false
+        }
+
+        return true
+    }
+
     /// Makes the template tables of a generic type's conformances to the
     /// protocols named that it has not been asked for yet: true when there
     /// was one.
     fn templates(_ definition: NamedTypeSymbol, _ type: NominalType, _ wanted: Set<String>) -> Bool {
         var made = false
         let protocols = SilGen.protocolSymbols(definition)
-        var conformances: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+        var conformances: (protocolName: String, requirements: ArgumentRequirement<SilType>[>..])[>..] = []
         for conditional in type.conditionalConformances {
             conformances.append(conditional)
         }
@@ -338,14 +350,14 @@ extension SilGen {
                 continue
             }
 
-            let unconditional: (argument: Int, protocolName: String)[>..] = []
+            let unconditional: ArgumentRequirement<SilType>[>..] = []
             conformances.append((protocolName: protocolName, requirements: unconditional))
         }
 
         // A protocol refined is tabled before the ones that refine it, whose
         // tables point at its: ordered by how many protocols each closes
         // over, those alike in the order they came.
-        var ordered: (rank: Int, protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+        var ordered: (rank: Int, protocolName: String, requirements: ArgumentRequirement<SilType>[>..])[>..] = []
         for conformance in conformances {
             if !wanted.contains(conformance.protocolName) {
                 continue
@@ -369,18 +381,53 @@ extension SilGen {
                 continue
             }
 
-            if !conformance.requirements.allSatisfy({ $0.argument < definition.typeParameters.count && protocols[$0.protocolName] != none }) {
+            var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
+            var known = true
+            for requirement in conformance.requirements {
+                if case .Conforms(let argument, let protocolName) = requirement {
+                    if argument < definition.typeParameters.count, let wanted = protocols[protocolName] {
+                        requirements.append((parameter: definition.typeParameters[argument], protocolType: wanted))
+                    } else {
+                        known = false
+                    }
+                }
+            }
+
+            if !known {
                 continue
             }
 
             made = true
             templatesMade.insert(TypePairKey(definition, protocolType))
-            var requirements: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
-            for requirement in conformance.requirements {
-                requirements.append((parameter: definition.typeParameters[requirement.argument], protocolType: protocols[requirement.protocolName]!))
+
+            // The type it is made of: one that conforms 'where T == Int' is
+            // that instance, whose witnesses its members are.
+            // What is asked of a parameter that is another is asked of that
+            // one.
+            var served: Bool
+            if !conformance.requirements.contains(where: { r in SilGen.pins(r) }) {
+                served = templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements)
+            } else if let pinned = SilGen.pinnedParameters(definition, conformance.protocolName) {
+                for requirement in requirements {
+                    if let stands = pinned[requirement.parameter] as? TypeParameterSymbol {
+                        requirements.append((parameter: stands, protocolType: requirement.protocolType))
+                    }
+                }
+
+                var arguments: TypeSymbol[>..] = []
+                for parameter in definition.typeParameters {
+                    arguments.append(pinned[parameter] ?? parameter)
+                }
+
+                served = templateTable(definition, definition.construct(arguments), type, protocolType, requirements)
+            } else {
+                served = false
             }
 
-            _ = templateTable(definition, definition.construct(SilGen.ownArguments(definition)), type, protocolType, requirements)
+            if !served {
+                untemplated.insert(SilGen.templateKey(SilGen.qualifiedName(definition), conformance.protocolName))
+            }
+
             templatesMade.remove(TypePairKey(definition, protocolType))
         }
 
@@ -403,7 +450,7 @@ extension SilGen {
         }
 
         noteOpening()
-        var carried: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+        var carried: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] = []
         for each in arrayProtocols() {
             if asked.contains(each.protocolType) {
                 carried.append(each)
@@ -623,13 +670,22 @@ extension SilGen {
         var concrete: TypeSymbol = core.optional
         var requiredTables: (parameter: TypeParameterSymbol, protocolType: NamedTypeSymbol)[>..] = []
         if let array = type as? ArrayTypeSymbol {
-            // The first that declares it of one type parameter's elements:
-            // 'extension<Element> Element[:]: Collection'.
+            // The first that declares it of one type parameter's elements,
+            // whatever they are: 'extension<Element> Element[:]: Collection';
+            // or of those that meet the condition of a protocol's extension.
             var found: NamedTypeSymbol? = none
             for carrier in protocolType.arrayConformers {
-                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, extended.elementType is TypeParameterSymbol, carrier.typeParameters.count == 1 {
+                if Compilation.matchArray(carrier, array) != none, let extended = carrier.extendedArray, extended.elementType is TypeParameterSymbol, carrier.typeParameters.count == 1,
+                    Conversions.gives(carrier.baseTypes, protocolType, of: extended, .empty, none) {
                     found = carrier
                     break
+                }
+            }
+
+            if found == none, let each = arrayProtocols().first(where: { $0.protocolType === protocolType && Compilation.matchArray($0.carrier, array) != none }) {
+                found = each.carrier
+                for wanted in each.requirements {
+                    requiredTables.append((parameter: each.carrier.typeParameters[0], protocolType: wanted))
                 }
             }
 
@@ -645,7 +701,7 @@ extension SilGen {
             let symbols = SilGen.protocolSymbols(definition)
             let protocolName = SilGen.qualifiedName(protocolType)
             var conditional = false
-            var requirements: (argument: Int, protocolName: String)[>..] = []
+            var requirements: ArgumentRequirement<TypeSymbol>[>..] = []
             for each in SilGen.conditionalProtocols(definition) {
                 if each.protocolName == protocolName {
                     conditional = true
@@ -659,7 +715,7 @@ extension SilGen {
             }
 
             for requirement in requirements {
-                guard let each = symbols[requirement.protocolName] else {
+                guard case .Conforms(_, let wanted) = requirement, let each = symbols[wanted] else {
                     return false
                 }
 
@@ -751,6 +807,133 @@ extension SilGen {
         return loweredAny
     }
 
+    /// In a unit, the tables of the instances of generic types it names that
+    /// no template serves (#1011): another unit may cast one, the library it
+    /// is of among them, and that unit has only templates to find. The unit
+    /// that names the instance makes them, whoever asks, as its object is
+    /// kept without knowing who does; for a template that could not be made
+    /// only of a body of the type's, the unit that tried says so. An instance
+    /// of a type declared in a body no other unit can name (tabledForOthers),
+    /// so this one makes what it conforms to that this one sees, whether or
+    /// not a template serves it. True when it made one.
+    fn instanceTables() -> Bool {
+        if silModule.unit == none {
+            return false
+        }
+
+        var made = false
+        let (ofArrays, ofOptionals) = structuralUnserved()
+        for entry in loweredTypesInOrder() {
+            let structural = entry.type is ArrayTypeSymbol ? ofArrays : entry.type is OptionalTypeSymbol ? ofOptionals : []
+            if !structural.isEmpty, let value = entry.silType, !SilType.mentionsOpaque(value) {
+                for protocolType in structural {
+                    if let at = protocolType.declarations.first, Conversions.satisfies(entry.type, protocolType),
+                        templated.insert(SilGen.templateKey("instance \(value.description)", SilGen.qualifiedName(protocolType))) {
+                        made = true
+                        _ = witnessTable(entry.type, value, protocolType, at)
+                    }
+                }
+            }
+
+            guard let instance = entry.type as? NamedTypeSymbol, instance.isConstructed, instance.typeKind != .Protocol, let nominal = entry.silType as? NominalType,
+                !SilType.mentionsOpaque(nominal), !instance.originalDefinition.declarations.isEmpty else {
+                continue
+            }
+
+            let definition = instance.originalDefinition
+            var protocols = SilGen.protocolsUnrecorded(definition)
+            let all = !hasTemplates(definition) || SilGen.namesLocalType(instance)
+            if all || !untemplated.isEmpty {
+                let typeName = SilGen.qualifiedName(definition)
+                for supertype in Conversions.supertypes(instance) {
+                    if let named = supertype as? NamedTypeSymbol, all || untemplated.contains(SilGen.templateKey(typeName, SilGen.qualifiedName(named))) {
+                        protocols.append(named)
+                    }
+                }
+            }
+
+            for protocolType in protocols {
+                if protocolType.typeKind == .Protocol && protocolType.originalDefinition.typeParameters.isEmpty && SilGen.isTabledProtocol(protocolType) && !SilGen.isMarker(protocolType)
+                    && templated.insert(SilGen.templateKey("instance \(nominal.description)", SilGen.qualifiedName(protocolType))) && Conversions.satisfies(instance, protocolType) {
+                    made = true
+                    _ = witnessTable(instance, nominal, protocolType, definition.declarations[0])
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// Whether a declaration is in a function's body, or in a type that is.
+    /// A subscript's accessor, whose container the subscript is, is not.
+    static fn isInBody(_ symbol: Symbol) -> Bool {
+        var at = symbol.containingSymbol
+        while let outer = at {
+            if let function = outer as? FunctionSymbol, function.functionKind != .Subscript {
+                return true
+            }
+
+            at = outer.containingSymbol
+        }
+
+        return false
+    }
+
+    /// Whether a type is, or is made of, one declared in a function's body.
+    static fn namesLocalType(_ type: TypeSymbol) -> Bool {
+        if let named = type as? NamedTypeSymbol {
+            return SilGen.isInBody(named.originalDefinition) || named.typeArguments.contains(where: { SilGen.namesLocalType($0) })
+        }
+
+        if let array = type as? ArrayTypeSymbol {
+            return SilGen.namesLocalType(array.elementType)
+        }
+
+        if let optional = type as? OptionalTypeSymbol {
+            return SilGen.namesLocalType(optional.underlyingType)
+        }
+
+        return (type as? TupleTypeSymbol)?.elementTypes.contains(where: { SilGen.namesLocalType($0) }) ?? false
+    }
+
+    /// The protocols arrays, and optionals, conform to that the one template
+    /// of every array or optional may not serve: 'extension Int[]: P', and
+    /// what a protocol's extension gives where its condition is met
+    /// ('extension P: Q where T: R', #1012). The library has none.
+    fn structuralUnserved() -> (arrays: NamedTypeSymbol[>..], optionals: NamedTypeSymbol[>..]) {
+        if let known = unservedStructural {
+            return known
+        }
+
+        let served = arrayProtocols().filter({ $0.requirements.isEmpty })
+        var arrays: NamedTypeSymbol[>..] = []
+        for carrier in compilation.arrayCarriers {
+            for proto in Compilation.leadsTo(carrier.baseTypes) {
+                if SilGen.isRecorded(proto) && !arrays.contains(where: { $0 === proto }) && !served.contains(where: { $0.carrier === carrier && $0.protocolType === proto }) {
+                    arrays.append(proto)
+                }
+            }
+        }
+
+        var optionals = SilGen.protocolsUnderConditions(core.optional)
+        optionals.append(contentsOf: SilGen.protocolsUnrecorded(core.optional))
+        let found = (arrays: arrays, optionals: optionals.filter({ SilGen.isRecorded($0) }))
+        unservedStructural = found
+        return found
+    }
+
+    /// Whether a generic type's conformances can have template tables: it
+    /// is laid out at run time, and its members are compiled once.
+    fn hasTemplates(_ definition: NamedTypeSymbol) -> Bool {
+        return SilGen.isPlainGeneric(definition) && !definition.typeParameters.contains(where: { $0.isValue || $0.allowsNoncopyable }) && !isInHierarchy(definition)
+    }
+
+    /// Whether a class has a superclass, or may have a subclass: its members
+    /// are then instances for each class's arguments, none compiled once.
+    fn isInHierarchy(_ type: NamedTypeSymbol) -> Bool {
+        return type.typeKind == .Class && (isInherited(type) || type.isOpen || SilGen.superclassOf(type) != none)
+    }
+
     /// Whether a generic type conforms to one of the protocols named, with
     /// an instance made at run time that can.
     fn hasInstancesFor(_ type: NamedTypeSymbol, _ asked: Set<String>) -> Bool {
@@ -811,6 +994,13 @@ extension SilGen {
                 if found[name] == none {
                     found[name] = protocolType.originalDefinition
                     pendingTypes.append(contentsOf: protocolType.baseTypes)
+
+                    // What conforms it to another may ask of its arguments.
+                    for extended in protocolType.originalDefinition.extensions where extended.isConstrained && !extended.conformances.isEmpty {
+                        for requirement in extended.conformanceRequirements {
+                            pendingTypes.append(requirement.constraint)
+                        }
+                    }
                 }
             }
         }
@@ -1091,7 +1281,9 @@ extension SilGen {
         }
 
         _ = block.append(ReturnInst(metadata))
-        associatedRecipes(body, definition, shape)
+        if !associatedRecipes(body, definition, shape) {
+            return false
+        }
 
         let accessor = SilFunction(stem, FunctionType([.metadata], .metadata))
         accessor.parameterNames.append("$metadata.Self")

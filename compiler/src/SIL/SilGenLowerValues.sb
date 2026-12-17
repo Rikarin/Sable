@@ -171,7 +171,8 @@ extension FunctionLowering {
         }
 
         // 'error is (NotFound | Denied)': whether it is one of them (#983).
-        if asksUnion(test.operand.type, test.testedType) {
+        // 'puppy is Dog?' of a 'Puppy?': 'none' is one (#1043).
+        if asksUnion(test.operand.type, test.testedType) || asksOptional(test.operand.type, test.testedType) {
             return heldTest(test, sub(test.operand.type))
         }
 
@@ -208,30 +209,22 @@ extension FunctionLowering {
 
         // A value already known to be of the type: a union's binding that an
         // earlier test, failing, narrowed down to this one case.
+        // Anything but a name is evaluated, for what it does (#1032).
         if sub(test.operand.type).equals(sub(test.testedType)) {
-            return emit(IntegerLiteralInst(.bool, 1))
+            let isName = test.operand is BoundLocalAccess || test.operand is BoundParameterAccess
+            return isName || evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, 1)) : none
         }
 
         // 'error is Error' of an 'any Error': always one.
         if isAnyError(test.operand.type) && isAnyError(castTarget(test.testedType)) {
-            guard let error = expression(test.operand) else {
-                return none
-            }
-
-            destroy(error)
-            return emit(IntegerLiteralInst(.bool, 1))
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, 1)) : none
         }
 
         // 'elements is Int[>..]' for an S this instance makes a known type:
         // whether it is that one, known now. (The operand is still evaluated,
         // for what it does.)
         if isKnownHere(test.operand.type) && !(castTarget(test.testedType) is ExistentialTypeSymbol) {
-            guard let evaluated = expression(test.operand) else {
-                return none
-            }
-
-            destroy(evaluated)
-            return emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0))
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0)) : none
         }
 
         // 'held is Name' of what a 'T?' holds, T this instance's known type,
@@ -243,12 +236,7 @@ extension FunctionLowering {
         if !(askedHere is ExistentialTypeSymbol) && !(askedHere is OptionalTypeSymbol) && StructuralUnionTypeSymbol.of(askedHere) == none
             && !isOpaqueHere(test.operand.type) && !isOpaqueHere(askedHere) && plainHere is NamedTypeSymbol && StructuralUnionTypeSymbol.of(plainHere) == none
             && (FunctionLowering.isPlain(plainHere) || FunctionLowering.isPlain(askedHere)) {
-            guard let evaluated = expression(test.operand) else {
-                return none
-            }
-
-            destroy(evaluated)
-            return emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0))
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isSameHere(test.operand.type, test.testedType) ? 1 : 0)) : none
         }
 
         // 'shape is Square', 'shape is Named', 'error is any Named': whether
@@ -263,12 +251,7 @@ extension FunctionLowering {
         let operandHere = sub(test.operand.type)
         if let wanted = castTarget(test.testedType) as? ExistentialTypeSymbol, !(operandHere is ExistentialTypeSymbol), !(operandHere is TypeParameterSymbol),
             !ClassBound.isClass(operandHere) {
-            guard let evaluated = expression(test.operand) else {
-                return none
-            }
-
-            destroy(evaluated)
-            return emit(IntegerLiteralInst(.bool, Conversions.satisfies(operandHere, wanted.constraint) ? 1 : 0))
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, Conversions.satisfies(operandHere, wanted.constraint) ? 1 : 0)) : none
         }
 
         // 'animal is Named': asked of the conformance registry, which the
@@ -300,6 +283,14 @@ extension FunctionLowering {
             return boxes
         }
 
+        // 'names is Int[]', 'pair is Name', 'name is Int[]': an array, a tuple
+        // or a closure is of its own type alone, which the one asked for is
+        // not (#1032).
+        if FunctionLowering.isOwnTypeAlone(operandHere) && !(askedHere is OptionalTypeSymbol) && !(operandHere is FunctionTypeSymbol && askedHere is FunctionTypeSymbol)
+            || ClassBound.isClass(operandHere) && FunctionLowering.isOwnTypeAlone(askedHere) {
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, 0)) : none
+        }
+
         guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), SilType.isObjectReference(value.type) else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
         }
@@ -307,6 +298,24 @@ extension FunctionLowering {
         let isA = emit(BuiltinInst("class_is:\(target.name)", .bool, [value]))
         end(value)
         return isA
+    }
+
+    /// Whether a value of the type, known here, is of no other: an array's,
+    /// a tuple's or a closure's.
+    static fn isOwnTypeAlone(_ type: TypeSymbol) -> Bool {
+        return type is ArrayTypeSymbol || type is TupleTypeSymbol || type is FunctionTypeSymbol
+    }
+
+    /// Evaluates, for what it does alone, what a test whose answer is known
+    /// asks about: lent, as a '@noncopy' value stays where it is (#1008).
+    /// False where it could not be lowered.
+    fn evaluates(_ operand: BoundExpression) -> Bool {
+        guard let value = borrow(operand) else {
+            return false
+        }
+
+        end(value)
+        return true
     }
 
     /// 'x is AnyObject': true of an object, false of a value of a type known
@@ -321,12 +330,7 @@ extension FunctionLowering {
                 return missing(test, "'is AnyObject' on '\(test.operand.type.toDisplayString())'")
             }
 
-            guard let evaluated = expression(test.operand) else {
-                return none
-            }
-
-            destroy(evaluated)
-            return emit(IntegerLiteralInst(.bool, ClassBound.isClass(known) ? 1 : 0))
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, ClassBound.isClass(known) ? 1 : 0)) : none
         }
 
         guard let value = borrow(test.operand) else {
@@ -833,12 +837,13 @@ extension FunctionLowering {
     /// that type's own, a named type's or an Optional's. Any other
     /// subscript is itself.
     ///
-    /// Only a requirement has a witness: a subscript a protocol's extension
-    /// gives, by a FromEnd or a range, is its own getter. An array's is the
-    /// one an array extension gives that meets it ('subscript(key:)'); its
-    /// elements are its own indexing (asArrayIndexing).
+    /// Only a requirement has a witness, and what an extension gives for one
+    /// (#1059): a subscript a protocol's extension adds, by a FromEnd or a
+    /// range, is its own getter. An array's is the one an array extension
+    /// gives that meets it ('subscript(key:)'); its elements are its own
+    /// indexing (asArrayIndexing).
     fn subscriptWitness(_ subscriptFunction: FunctionSymbol, _ receiver: BoundExpression) -> FunctionSymbol {
-        guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !(subscriptFunction.containingSymbol is ExtensionSymbol) else {
+        guard let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol, !SilGen.isExtensionOnly(subscriptFunction) else {
             return subscriptFunction
         }
 
@@ -856,23 +861,30 @@ extension FunctionLowering {
 
     /// A protocol's property, used on a T that stands for a known type now:
     /// that type's own field — a named type's, an Optional's, or the one an
-    /// array extension gives arrays or slices of its kind (#882). None for
-    /// any other property.
+    /// array extension gives arrays or slices of its kind (#882) — or else
+    /// the default the nearest protocol's extension gives, a refining
+    /// protocol's before the requirement's own, as the witness table has it (#1064).
+    /// So for what an extension gives for a requirement, which is used where
+    /// the type has no better (#1059). None for any other property, and
+    /// where the property is itself the one.
     fn propertyWitness(_ property: FieldSymbol, _ receiver: BoundExpression) -> FieldSymbol? {
-        guard !property.isStatic, let owner = property.containingSymbol as? NamedTypeSymbol, owner.typeKind == .Protocol else {
+        guard !property.isStatic, SilGen.protocolRequiring(property) != none else {
             return none
         }
 
         let known = sub(receiver.type)
+        var found: FieldSymbol? = none
         if let array = known as? ArrayTypeSymbol {
-            return generator.arrayProperty(array, property)
+            found = generator.arrayProperty(array, property) ?? generator.arrayDefaultProperty(array, property)
+        } else if let concrete = nominal(known), concrete.typeKind != .Protocol {
+            found = SilGen.findField(concrete, meeting: property) ?? SilGen.defaultProperty(concrete, property)
         }
 
-        guard let concrete = nominal(known), concrete.typeKind != .Protocol else {
+        guard let own = found, own !== property else {
             return none
         }
 
-        return SilGen.findField(concrete, meeting: property)
+        return own
     }
 
     /// A protocol's subscript used where Self is now an array: the array's
@@ -884,7 +896,7 @@ extension FunctionLowering {
     /// one giving other than an element.
     fn asArrayIndexing(_ index: BoundIndexAccess) -> BoundIndexAccess? {
         guard let subscriptFunction = index.subscriptFunction, let owner = SilGen.ownerOf(subscriptFunction), owner.typeKind == .Protocol,
-            !(subscriptFunction.containingSymbol is ExtensionSymbol), let array = sub(index.receiver.type) as? ArrayTypeSymbol,
+            !SilGen.isExtensionOnly(subscriptFunction), let array = sub(index.receiver.type) as? ArrayTypeSymbol,
             generator.arraySubscript(array, subscriptFunction) == none else {
             return none
         }
@@ -920,28 +932,38 @@ extension FunctionLowering {
     /// optional's Optional's (#884).
     fn staticRequirementWitness(_ access: BoundFieldAccess) -> BoundFieldAccess? {
         let property = access.field
-        let ofProtocol = (property.containingSymbol as? NamedTypeSymbol)?.typeKind == .Protocol || (property.containingSymbol as? ExtensionSymbol)?.extendedType.typeKind == .Protocol
-        guard property.isStatic, ofProtocol, let on = access.receiver as? BoundTypeExpression, !SilGen.isExtensionOnly(property) else {
+        guard property.isStatic, let on = access.receiver as? BoundTypeExpression, SilGen.protocolRequiring(property) != none else {
             return none
         }
 
         let known = sub(on.referencedType)
         if let array = known as? ArrayTypeSymbol {
             guard let own = generator.arrayStaticProperty(array, property) else {
-                return none
+                return staticDefault(access, on, known)
             }
 
             return BoundFieldAccess(access.syntax, none, own, type: access.type)
         }
 
         guard let concrete = nominal(known), concrete.typeKind != .Protocol, let own = FunctionLowering.staticField(concrete, meeting: property) else {
-            return none
+            return staticDefault(access, on, known)
         }
 
         // A generic type's, 'Complex<F64>.zero', is the instance for its arguments.
         let witness = BoundFieldAccess(access.syntax, none, own, type: access.type)
         witness.substitution = .forType(concrete)
         return witness
+    }
+
+    /// The static property a protocol's extension gives the type by default
+    /// for a requirement, through the type (#1064): what is written goes to
+    /// its setter. None for the requirement itself, and where none is given.
+    fn staticDefault(_ access: BoundFieldAccess, _ on: BoundTypeExpression, _ known: TypeSymbol) -> BoundFieldAccess? {
+        guard let given = defaultStaticField(access.field, known), given !== access.field else {
+            return none
+        }
+
+        return BoundFieldAccess(access.syntax, on, given, type: access.type)
     }
 
     /// A type's own static property (not its protocols' defaults) that meets
@@ -962,26 +984,19 @@ extension FunctionLowering {
         return none
     }
 
-    /// The default an extension of the requirement's protocol gives a static
-    /// property.
+    /// The default an extension of a protocol gives a static property: one
+    /// that refines the requirement's and the type conforms to, before the
+    /// requirement's own.
     fn defaultStaticField(_ requirement: FieldSymbol, _ known: TypeSymbol) -> FieldSymbol? {
-        guard let protocolType = requirement.containingSymbol as? NamedTypeSymbol, protocolType.typeKind == .Protocol else {
+        guard let protocolType = SilGen.protocolRequiring(requirement) else {
             return none
         }
 
-        let concrete = nominal(known)
-        var sight = ConformanceSight(concrete ?? protocolType, concrete == none ? none : protocolType)
-        for member in protocolType.originalDefinition.members {
-            if let f = member as? FieldSymbol, f.containingSymbol is ExtensionSymbol, f.name == requirement.name, f.isStatic, sight.counts(f) {
-                if let array = known as? ArrayTypeSymbol, !generator.compilation.arraySees(array, f, protocolType) {
-                    continue
-                }
-
-                return f
-            }
+        if let array = known as? ArrayTypeSymbol {
+            return generator.arrayDefaultProperty(array, requirement)
         }
 
-        return none
+        return SilGen.defaultProperty(nominal(known) ?? protocolType, requirement)
     }
 
     /// 't[row: 1]' where 't' is an existential and the subscript a
@@ -1093,22 +1108,22 @@ extension FunctionLowering {
 
         let (from, to) = bounds
         let slice = emit(BuiltinInst("array_slice", SliceType(elementType), [array, from, to]))
+
+        // A range of a view lent of an inline array of @noncopy values: the
+        // view is given back once the range has been (#1086).
+        if !inline && SilGen.isMoveOnly(elementType) && lentFrom[array] != none {
+            lentFrom[slice] = array
+            return slice
+        }
+
         done()
         return slice
     }
 
     /// A member reached through '?.': the receiver is optional, and the
     /// member is not the optional's own.
-    fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol) -> Bool {
-        guard sub(receiver.type) is OptionalTypeSymbol else {
-            return false
-        }
-
-        if let owner = member.containingSymbol as? NamedTypeSymbol, owner.originalDefinition === core.optional {
-            return false
-        }
-
-        return true
+    fn isChainedThrough(_ receiver: BoundExpression, _ member: Symbol, _ written: SyntaxNode) -> Bool {
+        return sub(receiver.type) is OptionalTypeSymbol && !Binder.isOptionalsOwn(written, receiver, member, core.optional)
     }
 
     /// 'x?.call()': the method called on what the optional holds. A mutating
@@ -1130,8 +1145,10 @@ extension FunctionLowering {
         var optional = chainedFrom
         var receiverOf: (BoundExpression) -> BoundExpression = { $0 }
         while true {
+            // An object on the way is where the value is: it is held, and
+            // what it is read from need not be a place (#1033).
             guard let field = optional as? BoundFieldAccess, let inner = field.receiver, let reached = field.type as? OptionalTypeSymbol, !field.flattensChain,
-                isChainedThrough(inner, field.field) else {
+                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType else {
                 break
             }
 
@@ -1144,11 +1161,12 @@ extension FunctionLowering {
         return optionalChain(chained, optional, { through in called(reachedBy(through)) }, flatten: flatten, changes: true)
     }
 
-    /// For 'h?.file' or 'h?.0', which a chain goes on from: the 'h', and the
-    /// field or element of what it holds, which is optional itself or not.
+    /// For 'h?.file', 'h?.0' or 'h?.files[0]', which a chain goes on from:
+    /// the 'h', and the field or element of what it holds, which is optional
+    /// itself or not.
     /// None for anything else.
     fn chainedPart(_ expression: BoundExpression) -> (receiver: BoundExpression, through: (BoundExpression) -> BoundExpression, isOptional: Bool)? {
-        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field) {
+        if let access = expression as? BoundFieldAccess, let receiver = access.receiver, let reached = access.type as? OptionalTypeSymbol, isChainedThrough(receiver, access.field, access.syntax) {
             let flattens = access.flattensChain
             let type = flattens ? reached : reached.underlyingType
             return (receiver: receiver, through: { through in BoundFieldAccess(access.syntax, through, access.field, type: type) }, isOptional: flattens)
@@ -1158,6 +1176,18 @@ extension FunctionLowering {
             let tuple = optional.underlyingType as? TupleTypeSymbol {
             let type = tuple.elementTypes[element.index]
             return (receiver: element.receiver, through: { through in BoundTupleElementAccess(element.syntax, type, through, element.index) }, isOptional: sub(type) is OptionalTypeSymbol)
+        }
+
+        let wrapped = expression as? BoundConversion
+        let wraps = wrapped?.conversionKind == .OptionalWrap
+        if let index = (wraps ? wrapped!.operand : expression) as? BoundIndexAccess, wraps || index.type is OptionalTypeSymbol,
+            let receiver = Binder.chainedIndexReceiver(index, core.optional) {
+            return (receiver: receiver, through: { through in
+                let made = BoundIndexAccess(index.syntax, index.type, through, index.indices)
+                made.subscriptFunction = index.subscriptFunction
+                made.substitution = index.substitution
+                return made
+            }, isOptional: !wraps)
         }
 
         return none
@@ -1177,16 +1207,23 @@ extension FunctionLowering {
     fn optionalChain(_ chained: BoundExpression, _ receiver: BoundExpression, _ through: @escaping (BoundExpression) -> BoundExpression, flatten: Bool = false, changes: Bool = false) -> SilValue? {
         // 'h?.file?.n' where 'h' holds a file that cannot be copied: the rest
         // of the chain is reached inside the first, while 'h' lends it (#991).
-        if !changes && isMoveOnly(receiver), let first = chainedPart(receiver) {
-            if first.isOptional {
-                return optionalChain(chained, first.receiver, { reached in BoundChainRest(chained, first.through(reached), through, flatten) }, flatten: true)
-            }
-
-            return optionalChain(chained, first.receiver, { reached in through(first.through(reached)) }, flatten: flatten)
-        }
-
+        // So is what 'h?.file?.bump()' changes, which stays in 'h' (#1010).
         let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
         let changesInPlace = changes && !unwrappedType.isReferenceType
+        if changesInPlace || isMoveOnly(receiver), let first = chainedPart(receiver) {
+            if first.isOptional {
+                return optionalChain(
+                    chained,
+                    first.receiver,
+                    { reached in BoundChainRest(chained, first.through(reached), through, flatten, changes) },
+                    flatten: true,
+                    changes: changes
+                )
+            }
+
+            return optionalChain(chained, first.receiver, { reached in through(first.through(reached)) }, flatten: flatten, changes: changes)
+        }
+
         var borrows: SilValue[>..] = []
         var place: SilValue? = none
         var received: SilValue? = none
@@ -1409,6 +1446,8 @@ extension FunctionLowering {
                 receiver = index.receiver
             } else if let field = at as? BoundFieldAccess, let fieldReceiver = field.receiver {
                 receiver = fieldReceiver
+            } else if let element = at as? BoundTupleElementAccess {
+                receiver = element.receiver
             } else {
                 return false
             }
@@ -1492,6 +1531,15 @@ extension FunctionLowering {
             made.substitution = field.substitution
             made.flattensChain = field.flattensChain && !unwrappedHere
             return made
+        }
+
+        if let element = place as? BoundTupleElementAccess {
+            guard let receiver = unchained(element.receiver, root, through) else {
+                return none
+            }
+
+            let tuple = receiver.type as? TupleTypeSymbol
+            return BoundTupleElementAccess(element.syntax, tuple?.elementTypes[element.index] ?? element.type, receiver, element.index)
         }
 
         return none

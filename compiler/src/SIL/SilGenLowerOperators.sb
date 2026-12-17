@@ -57,6 +57,17 @@ extension FunctionLowering {
 
         // 'x == none': only the case matters, so any optional compares.
         if comparesEquality, let tested = FunctionLowering.isNone(binary.right) ? binary.left : FunctionLowering.isNone(binary.left) ? binary.right : none {
+            let equal = binary.operatorKind == .Equal
+            if isMoveOnly(tested), chainedPart(tested) != none {
+                return asksHeld(tested, whenNone: equal, { held in
+                    self.evaluates(held) ? self.emit(IntegerLiteralInst(.bool, equal ? 0 : 1)) : none
+                })
+            }
+
+            if let answer = narrowedIsNone(tested, equal) {
+                return answer
+            }
+
             guard let testedValue = borrow(tested), let testedType = testedValue.type as? EnumType else {
                 return missing(binary, "this comparison with 'none'")
             }
@@ -66,7 +77,6 @@ extension FunctionLowering {
             let isSome = function.addBlock()
             let joined = function.addBlock()
             let answer = joined.addArgument(.bool)
-            let equal = binary.operatorKind == .Equal
             jump(SwitchEnumInst(testedValue, [(caseIndex: noneCase, target: isNone)], isSome))
             current = isNone
             branch(joined, [emit(IntegerLiteralInst(.bool, equal ? 1 : 0))])
@@ -623,9 +633,9 @@ extension FunctionLowering {
 
     /// Whether two class references, either optional, are the one object:
     /// none is only none, as Swift's '===' on 'AnyObject?' has it (#447).
-    fn identical(_ left: SilValue, _ right: SilValue) -> SilValue {
-        var left = left
-        var right = right
+    fn identical(_ first: SilValue, _ second: SilValue) -> SilValue {
+        var left = first
+        var right = second
         var optional: EnumType
         if let leftOptional = FunctionLowering.optionalClass(left.type) {
             optional = leftOptional
@@ -800,14 +810,14 @@ extension FunctionLowering {
     /// A 'match': arms tried in order, each pattern in turn, then the guard.
     /// The binder has checked it is exhaustive, so failing every arm cannot
     /// happen. The subject lives until an arm is chosen.
-    fn matchValue(_ matched: BoundMatch) -> SilValue? {
+    fn matchValue(_ matched: BoundMatch, discarded: Bool = false) -> SilValue? {
         guard var subject = expression(matched.subject) else {
             return none
         }
 
         let resultType = lowerType(matched.type)
         var producesValue = false
-        if let lowered = resultType, lowered != .unit, !matched.type.equals(core.never) {
+        if !discarded, let lowered = resultType, lowered != .unit, !matched.type.equals(core.never) {
             producesValue = true
         }
 
@@ -853,48 +863,8 @@ extension FunctionLowering {
             // What the arm binds is a scope's of its own, which ends with
             // the arm, not with the block around the match (#841).
             scopes.append([])
-            _ = hold(subject)
-            let taken = takenPayload(arm, matched.subject, subject)
-            let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
-            let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && takesInPieces(arm.patterns[0], subject)
-            // 'case let f where f.n > 1': the name has the subject while the
-            // 'where' is asked, and gives it back where it does not hold (#991).
-            let returned = pieces ? (arm.patterns[0] as? BoundBindingPattern)?.local : none
-            if arm.isDefault {
-                branch(body)
-            } else if whole {
-                // The binding has the subject itself, which is held no more:
-                // it cannot be copied (#972).
-                pattern(arm.patterns[0], unhold(subject), body, nextArm)
-            } else if let binding = taken {
-                takePayload(binding, subject, body, nextArm)
-            } else if returned != none {
-                pattern(arm.patterns[0], unhold(subject), body, nextArm)
-            } else if pieces {
-                takeInPieces(arm.patterns[0], subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
-            } else {
-                for i in 0..<arm.patterns.count {
-                    let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
-                    pattern(arm.patterns[i], subject, body, nextPattern)
-                    current = nextPattern
-                }
-            }
-
-            current = body
-            if let guardExpression = arm.guardExpression, !pieces || returned != none {
-                let guarded = mark(function.addBlock(), decision, index)
-                if returned == none || !movesLent(guardExpression, { $0 === returned }) {
-                    condition(guardExpression, guarded, nextArm)
-                }
-
-                current = guarded
-            }
-
-            _ = unhold(subject)
-            if taken == none && !whole && !pieces {
-                destroy(subject)
-            }
-
+            let moved = (matched.subject as? BoundUnaryOperator)?.operatorKind == .Move
+            let returned = enterArm(arm, moved: moved, subject, body, nextArm, decision, index)
             if let statement = arm.body as? BoundStatement {
                 self.statement(statement)
                 if current != none {
@@ -906,7 +876,7 @@ extension FunctionLowering {
                     }
                 }
             } else if let value = arm.body as? BoundExpression {
-                if let armValue = armResult(value, scopes.count - 1), current != none {
+                if let armValue = armResult(value, scopes.count - 1, kept: producesValue), current != none {
                     if !producesValue {
                         destroy(armValue)
                         runDefers(scopes.count - 1)
@@ -926,21 +896,7 @@ extension FunctionLowering {
             // the next.
             let bound = scopes.removeLast()
             current = nextArm
-            if let local = returned, let guardExpression = arm.guardExpression {
-                locate(guardExpression.syntax)
-                var borrows: SilValue[>..] = []
-                if let at = localAddress(local, guardExpression.syntax, &borrows) {
-                    subject = emit(LoadInst(at, .Take))
-                }
-
-                endAll(borrows)
-            }
-
-            if FunctionLowering.bindsBeforeFailing(arm) {
-                scopes.append(bound)
-                runDefers(scopes.count - 1)
-                scopes.removeLast()
-            }
+            subject = passOver(arm, returned, bound) ?? subject
         }
 
         jump(UnreachableInst())
@@ -958,13 +914,118 @@ extension FunctionLowering {
         return UnitValue.instance
     }
 
+    /// Tests a value, which it owns, against an arm of a 'match' or a catch
+    /// of a 'do', and asks the arm's 'where': on to 'nextArm' with the value
+    /// as it was, or in the arm's body, where this goes on, with what the arm
+    /// names bound and the value ended or taken. A name that has the value
+    /// while the 'where' is asked, 'case let f where f.n > 1', is given
+    /// back: it returns it where that does not hold (#991; 'passOver').
+    fn enterArm(_ written: BoundMatchArm, moved: Bool, _ subject: SilValue, _ body: SilBlock, _ nextArm: SilBlock, _ decision: SilDecision?, _ index: Int) -> LocalSymbol? {
+        _ = hold(subject)
+        // 'catch let e as Bad' where nothing else is thrown names it whole.
+        var arm = written
+        if SilGen.isMoveOnly(subject.type), written.patterns.count == 1, let test = written.patterns[0] as? BoundTypeTestPattern, let local = test.local,
+            sub(test.inputType).equals(sub(test.testedType)) {
+            arm = BoundMatchArm(written.syntax, [BoundBindingPattern(test.syntax, test.testedType, local)], written.guardExpression, written.body)
+        }
+
+        let taken = takenPayload(arm, moved: moved, subject)
+        let whole = !arm.isDefault && arm.patterns.count == 1 && arm.guardExpression == none && takesWhole(arm.patterns[0], subject)
+        let pieces = !whole && taken == none && !arm.isDefault && arm.patterns.count == 1 && takesInPieces(arm.patterns[0], subject)
+        let returned = pieces ? (arm.patterns[0] as? BoundBindingPattern)?.local : none
+        if arm.isDefault {
+            branch(body)
+        } else if whole || returned != none {
+            // The binding has the subject itself, which is held no more:
+            // it cannot be copied (#972).
+            pattern(arm.patterns[0], unhold(subject), body, nextArm)
+        } else if let binding = taken {
+            takePayload(binding, subject, body, nextArm)
+        } else if pieces {
+            takeInPieces(arm.patterns[0], subject, mark(body, arm.guardExpression == none ? none : decision, index), nextArm, guardedBy: arm.guardExpression)
+        } else {
+            for i in 0..<arm.patterns.count {
+                let nextPattern = i == arm.patterns.count - 1 ? nextArm : function.addBlock()
+                pattern(arm.patterns[i], subject, body, nextPattern)
+                current = nextPattern
+            }
+        }
+
+        current = body
+        if let guardExpression = arm.guardExpression, !pieces || returned != none {
+            let guarded = mark(function.addBlock(), decision, index)
+            if returned == none || !movesLent(guardExpression, { $0 === returned }) {
+                condition(guardExpression, guarded, nextArm)
+            }
+
+            current = guarded
+        }
+
+        _ = unhold(subject)
+        if taken == none && !whole && !pieces {
+            destroy(subject)
+        }
+
+        return returned
+    }
+
+    /// The way past an arm that was not chosen: the value is taken back from
+    /// the name that had it for the 'where', and given, and what else the
+    /// arm bound before it failed ends.
+    fn passOver(_ arm: BoundMatchArm, _ returned: LocalSymbol?, _ bound: ScopeCleanup[>..]) -> SilValue? {
+        var given: SilValue? = none
+        if let local = returned, let guardExpression = arm.guardExpression {
+            locate(guardExpression.syntax)
+            var borrows: SilValue[>..] = []
+            if let at = localAddress(local, guardExpression.syntax, &borrows) {
+                given = emit(LoadInst(at, .Take))
+            }
+
+            endAll(borrows)
+        }
+
+        if FunctionLowering.bindsBeforeFailing(arm) {
+            scopes.append(bound)
+            runDefers(scopes.count - 1)
+            scopes.removeLast()
+        }
+
+        return given
+    }
+
     /// An arm's value: a local that ends with the arm (one of the scopes
     /// from 'depth' on holds it), named alone, is taken out of its slot
-    /// rather than copied and then destroyed (#841).
-    fn armResult(_ value: BoundExpression, _ depth: Int) -> SilValue? {
+    /// rather than copied and then destroyed (#841), as the type a test has
+    /// narrowed it to. Where the arm's value is not kept, an assignment is
+    /// only a store (#1058).
+    fn armResult(_ value: BoundExpression, _ depth: Int, kept: Bool) -> SilValue? {
         if let access = value as? BoundLocalAccess, let slot = movedSlot(access), !slot.elementType.isTrivial, !views.contains(access.local), asyncLets[access.local] == none,
             endsFrom(slot, depth) {
-            return emit(LoadInst(slot, .Take))
+            return narrowedTaken(access, emit(LoadInst(slot, .Take)))
+        }
+
+        return kept ? expression(value) : discarded(value)
+    }
+
+    /// An expression whose value nothing reads, as a statement's: what is
+    /// left of it to destroy. An assignment's value is not made, so one of
+    /// a @noncopy value moves it once; nor is it where the assignment is
+    /// what an arm or a branch of the expression gives (#1058).
+    fn discarded(_ value: BoundExpression) -> SilValue? {
+        if let assigning = value as? BoundAssignment {
+            return onActorFor(assigning, { self.assignment(assigning) })
+        }
+
+        if let matched = value as? BoundMatch {
+            return matchValue(matched, discarded: true)
+        }
+
+        if let ifExpression = value as? BoundIfExpression {
+            return ifValue(ifExpression, discarded: true)
+        }
+
+        if let unsafeExpression = value as? BoundUnsafeExpression {
+            return unsafeValue(unsafeExpression, discarded: true)
         }
 
         return expression(value)
@@ -1055,8 +1116,7 @@ extension FunctionLowering {
     /// arm then has nothing to destroy. Not a temporary's: one copied out of
     /// what holds it, the passes borrow instead, and a take would keep the
     /// copy; unless it is move-only, and cannot be copied (#972).
-    fn takenPayload(_ arm: BoundMatchArm, _ written: BoundExpression, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
-        let moved = (written as? BoundUnaryOperator)?.operatorKind == .Move
+    fn takenPayload(_ arm: BoundMatchArm, moved: Bool, _ subject: SilValue) -> (binding: BoundBindingPattern, caseIndex: Int)? {
         guard moved || SilGen.isMoveOnly(subject.type), !arm.isDefault, arm.patterns.count == 1, arm.guardExpression == none else {
             return none
         }
@@ -1105,12 +1165,12 @@ extension FunctionLowering {
     /// 'if c { a } else { b }' as a value: the condition branches, as for
     /// the statement, and each branch's last line goes to the join as its
     /// value, after the branch's defers have run.
-    fn ifValue(_ ifExpression: BoundIfExpression) -> SilValue? {
+    fn ifValue(_ ifExpression: BoundIfExpression, discarded: Bool = false) -> SilValue? {
         guard let resultType = lowerType(ifExpression.type) else {
             return missing(ifExpression, "an 'if' of type '\(ifExpression.type.toDisplayString())'")
         }
 
-        let producesValue = resultType != .unit && !ifExpression.type.equals(core.never)
+        let producesValue = !discarded && resultType != .unit && !ifExpression.type.equals(core.never)
         let after = function.addBlock()
         var result: SilArgument? = none
         if producesValue {
@@ -1172,12 +1232,12 @@ extension FunctionLowering {
 
     /// 'unsafe { … }' as a value: its block runs where it is, and its last
     /// line goes to the join as the value, after its defers have run.
-    fn unsafeValue(_ unsafeExpression: BoundUnsafeExpression) -> SilValue? {
+    fn unsafeValue(_ unsafeExpression: BoundUnsafeExpression, discarded: Bool = false) -> SilValue? {
         guard let resultType = lowerType(unsafeExpression.type) else {
             return missing(unsafeExpression, "an 'unsafe' block of type '\(unsafeExpression.type.toDisplayString())'")
         }
 
-        let producesValue = resultType != .unit && !unsafeExpression.type.equals(core.never)
+        let producesValue = !discarded && resultType != .unit && !unsafeExpression.type.equals(core.never)
         let after = function.addBlock()
         var result: SilArgument? = none
         if producesValue {
@@ -1214,7 +1274,7 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = armResult(last.expression, ends), current != none else {
+            guard let value = armResult(last.expression, ends, kept: producesValue), current != none else {
                 break
             }
 
@@ -1345,7 +1405,7 @@ extension FunctionLowering {
                 }
             }
 
-            let alternative = current == none ? none : expression(fallback)
+            let alternative = current == none ? none : (result == none ? discarded(fallback) : expression(fallback))
             if tryExpression.fallbackBody != none {
                 if current != none {
                     runDefers(scopes.count - 1)

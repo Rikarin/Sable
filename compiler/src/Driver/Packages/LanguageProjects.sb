@@ -35,17 +35,17 @@ struct LanguageProjects {
         }
 
         var roots: String[>..] = []
-        for (root, _) in workspaces {
-            roots.append(root)
+        for (each, _) in workspaces {
+            roots.append(each)
         }
 
         roots.sort(by: { compareText($0, $1) < 0 })
         var projects: LanguageProject[>..] = []
-        for root in roots {
+        for each in roots {
             do {
-                projects.append(contentsOf: try LanguageProjects.membersOf(workspaces[root]!))
+                projects.append(contentsOf: try LanguageProjects.membersOf(workspaces[each]!))
             } catch {
-                log("\(root): \(error.message.trimmedEnd())")
+                log("\(each): \(error.message.trimmedEnd())")
             }
         }
 
@@ -78,7 +78,39 @@ struct LanguageProjects {
             project.generate = { trees, others in PackageGenerators.forEditor(graph, name, trees, others) }
             project.generatorAttributes = attributes.types
             project.generatorMemberAttributes = attributes.members
+            // Nothing of lib/ is built by a command, so no other lints it.
+            project.linted = PackageLints.own(member).isEmpty ? none : PackageFiles(member)
             projects.append(project)
+
+            // A binary that cannot be compiled with the package's other
+            // files, for a 'main' each has, is compiled with its library, as
+            // 'sable check' compiles it.
+            let read = { (path: String) in
+                File.exists(path) ? SourceFile(deferred: path, Library.source(path), PackageGenerators.optionsFor(graph, own, false)) : none
+            }
+
+            let bins = member.bins
+            let alone = bins.isEmpty ? Set<String>() : PackageLints.apart(bins.compactMap { read($0.path) }, PackageBuilder.testFiles(member).compactMap { read($0) })
+            for bin in bins {
+                if !alone.contains(bin.path) {
+                    continue
+                }
+
+                project.apart.append(bin.path)
+                let files = member.librarySources().map { LanguageProjectFile($0, project.features, attributes.types, attributes.members) }
+                let library = Set(files.map { LspWorkspace.fullPath($0.path) })
+                let binary = LanguageProject("\(name) \(bin.name)", bin.path, project.features, [files, dependencies].flatMap { $0 })
+                binary.lints = project.lints
+                binary.package = project
+                binary.generate = { trees, others in
+                    let mine = others.filter { library.contains(LspWorkspace.fullPath($0.path)) }
+                    return PackageGenerators.forEditor(graph, name, [trees, mine].flatMap { $0 }, others)
+                }
+
+                binary.generatorAttributes = attributes.types
+                binary.generatorMemberAttributes = attributes.members
+                projects.append(binary)
+            }
 
             let generators = Path.join(member.directory, SourceGenerators.directoryName)
             if Directory.exists(generators) {

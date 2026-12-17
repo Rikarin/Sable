@@ -1,0 +1,192 @@
+module Compiler.SIL
+
+// What the inliner does with the closures of one function, however many
+// it has: the calls it makes direct and the closures it takes away, with
+// the function's uses kept as it goes (LiveUses), and no more work for
+// each of two hundred than for each of fifty (#1075). The work is counted
+// (LiveUses.work), not timed.
+
+import Sable.Testing
+
+/// What each function of the tests calls, or makes a closure of.
+let called = """
+    sil_class Message$context { value: $Int }
+
+    sil @plain : $(Int, Object) -> Int {
+    bb0(%0 : $Int, %1 : $Object):
+      return %0
+    }
+
+    sil @message : $(Object) -> Int {
+    bb0(%0 : $Object):
+      %1 = unchecked_ref_cast %0 : $Message$context
+      %2 = ref_element_addr %1, #value
+      %3 = load [trivial] %2
+      return %3
+    }
+
+    sil @stop : $(Int) -> () inline(never) {
+    bb0(%0 : $Int):
+      unreachable
+    }
+
+    """
+
+/// A function, 'f', of 'n' checks, as a failed one is worked out: each makes a
+/// closure that captures the argument, and calls it only where it fails.
+fn checks(_ n: Int) -> SilModule {
+    var text = called + "sil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n"
+    var value = 1
+    for i in 0..<n {
+        let v = value
+        text += """
+              %\(v) = function_ref @message : $(Object) -> Int
+              %\(v + 1) = alloc_ref $Message$context
+              %\(v + 2) = ref_element_addr %\(v + 1), #value
+              store %0 to [init] %\(v + 2)
+              %\(v + 3) = partial_apply %\(v)(%\(v + 1)) : $@thick () -> Int
+              %\(v + 4) = integer_literal $Int, \(i)
+              %\(v + 5) = builtin "cmp_gt_Int"(%0, %\(v + 4)) : $Bool
+              cond_br %\(v + 5), bb\(2 * i + 2), bb\(2 * i + 1)
+            bb\(2 * i + 1):
+              %\(v + 6) = apply %\(v + 3)() : $Int
+              destroy_value %\(v + 3)
+              %\(v + 7) = function_ref @stop : $(Int) -> ()
+              apply %\(v + 7)(%\(v + 6)) : $()
+              unreachable
+            bb\(2 * i + 2):
+              destroy_value %\(v + 3)
+
+            """
+        value += 8
+    }
+
+    return passInput(text + "  return %0\n}\n")
+}
+
+/// A function, 'f', that makes 'n' closures of 'plain' and calls each where it is made.
+fn directly(_ n: Int) -> SilModule {
+    var text = called + "sil @f : $(Int) -> Int {\nbb0(%0 : $Int):\n"
+    var value = 1
+    for _ in 0..<n {
+        let v = value
+        text += """
+              %\(v) = function_ref @plain : $(Int, Object) -> Int
+              %\(v + 1) = partial_apply %\(v)() : $@thick (Int) -> Int
+              %\(v + 2) = apply %\(v + 1)(%0) : $Int
+              destroy_value %\(v + 1)
+
+            """
+        value += 3
+    }
+
+    return passInput(text + "  return %\(value - 1)\n}\n")
+}
+
+/// The uses kept are those the function has, each in the order they appear.
+fn expectExact(_ uses: LiveUses, _ function: SilFunction) {
+    let counted = Uses(function)
+    var wrong = 0
+    for instruction in instructions(function) {
+        var values = instruction.operands
+        values.append(instruction)
+        for value in values {
+            let kept = uses.of(value)
+            let found = counted.of(value)
+            if kept.count != found.count || (0..<found.count).contains(where: { kept[$0] !== found[$0] }) {
+                wrong += 1
+            }
+        }
+    }
+
+    expect(wrong == 0)
+}
+
+@test
+fn theClosuresOfChecksAreTakenAwayInWorkThatGrowsWithThem() {
+    var work: Int[>..] = []
+    for n in [50, 200] {
+        let silModule = checks(n)
+        let function = require(silModule.find("f"))
+        let uses = LiveUses(function)
+        InlineClosures.runCold(function, uses)
+        work.append(uses.work)
+        expect(count(function, { $0 is PartialApplyInst || $0 is AllocRefInst }) == 0)
+        expectExact(uses, function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+@test
+fn closuresAreCalledDirectlyAndGoInWorkThatGrowsWithThem() {
+    var work: Int[>..] = []
+    for n in [50, 200] {
+        let silModule = directly(n)
+        let function = require(silModule.find("f"))
+        let uses = LiveUses(function)
+        expect(Simplify.directCalls(function, uses))
+        expectExact(uses, function)
+        InlineClosures.runCold(function, uses)
+        work.append(uses.work)
+        expect(count(function, { $0 is PartialApplyInst }) == 0)
+        expect(count(function, { $0 is ApplyInst }) == n)
+        expectExact(uses, function)
+        expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+    }
+
+    expect(work[1] < 5 * work[0], "\(work)")
+}
+
+/// A closure an earlier look refused, as another's context held it, is
+/// looked at again once that one's code and context are gone: the uses say
+/// it is now only called.
+@test
+fn aClosureAnotherHeldGoesOnceThatOneHasGone() {
+    let silModule = passInput(called + """
+        sil_class Holder$context { inner: $@thick () -> Int }
+
+        sil @holder : $(Object) -> Int {
+        bb0(%0 : $Object):
+          %1 = unchecked_ref_cast %0 : $Holder$context
+          %2 = ref_element_addr %1, #inner
+          %3 = load [copy] %2
+          %4 = apply %3() : $Int
+          destroy_value %3
+          return %4
+        }
+
+        sil @f : $(Int) -> Int {
+        bb0(%0 : $Int):
+          %1 = function_ref @message : $(Object) -> Int
+          %2 = alloc_ref $Message$context
+          %3 = ref_element_addr %2, #value
+          store %0 to [init] %3
+          %4 = partial_apply %1(%2) : $@thick () -> Int
+          %5 = function_ref @holder : $(Object) -> Int
+          %6 = alloc_ref $Holder$context
+          %7 = ref_element_addr %6, #inner
+          store %4 to [init] %7
+          %8 = partial_apply %5(%6) : $@thick () -> Int
+          %9 = integer_literal $Int, 1
+          %10 = builtin "cmp_gt_Int"(%0, %9) : $Bool
+          cond_br %10, bb2, bb1
+        bb1:
+          %11 = apply %8() : $Int
+          destroy_value %8
+          %12 = function_ref @stop : $(Int) -> ()
+          apply %12(%11) : $()
+          unreachable
+        bb2:
+          destroy_value %8
+          return %0
+        }
+        """)
+    let function = require(silModule.find("f"))
+    let uses = LiveUses(function)
+    InlineClosures.runCold(function, uses)
+    expect(count(function, { $0 is PartialApplyInst || $0 is AllocRefInst }) == 0, SilPrinter.print(silModule))
+    expectExact(uses, function)
+    expect(SilVerifier.verify(silModule).isEmpty, "\(SilVerifier.verify(silModule))")
+}

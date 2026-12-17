@@ -283,9 +283,28 @@ struct PackageBuilder {
         return "\(pkg.name) v\(pkg.version)"
     }
 
-    /// Errors or warnings, each followed by an empty line (Report).
+    /// What this command has said of the packages it builds.
+    static let said: Mutex<Set<String>> = Mutex(Set())
+
+    /// Those of the diagnostics the command has not said yet. A package's
+    /// library is compiled with each of its binaries, and 'sable test'
+    /// compiles it again with the tests: what is said of it each time is
+    /// said once (#1016).
+    static fn unsaid(_ diagnostics: String[>..]) -> String[>..] {
+        return PackageBuilder.said.withLock({ said in
+            let fresh = diagnostics.filter { !said.contains($0) }
+            for diagnostic in fresh {
+                said.insert(diagnostic)
+            }
+
+            return fresh
+        })
+    }
+
+    /// Errors or warnings, each followed by an empty line (Report), but
+    /// those said already.
     static fn report(_ lines: String[>..]) {
-        for line in lines {
+        for line in PackageBuilder.unsaid(lines) {
             Lines.writeError("\(line)\n\n")
         }
     }
@@ -498,6 +517,10 @@ struct PackageBuilder {
     /// having said why it failed. 'graph' is resolved for this machine, and
     /// its build scripts have run for the tool's package and what it
     /// depends on. BuildTool.
+    ///
+    /// The warnings of a tool on disk, whose source is the user's own, are
+    /// said when it is built, not when it is found up to date; a git or
+    /// registry tool's never, as nothing can be done of them here (#1069).
     static fn buildTool(_ graph: PackageGraph, _ tool: ResolvedPackage, _ bin: BinTarget, _ directory: String) throws(PackageError) -> (path: String, kind: String)? {
         if !NativeObjects.compilerAvailable {
             Lines.writeError("error: cannot run '\(NativeBuild.compilerPath)'; set CC to a clang that can link for this platform\n")
@@ -506,10 +529,10 @@ struct PackageBuilder {
 
         let profile = Profile.release
         let generated = PackageGenerators.run(graph, tool.name, optimise: !profile.debugAssertions)
-        PackageBuilder.report(generated.warnings)
         if !generated.errors.isEmpty {
+            var reported = tool.isOnDisk ? generated.warnings : []
+            PackageBuilder.report(reported)
             PackageBuilder.report(generated.errors)
-            var reported = generated.warnings
             reported.append(contentsOf: generated.errors)
             DiagnosticDocs.writeHint(reported)
             return none
@@ -520,9 +543,18 @@ struct PackageBuilder {
         var request = BuildRequest()
         request.profile = profile.name
         let settings = PackageUnits.settingsFor(graph, tool.name, profile, request, none)
-        let warned = BuildWarnings({ PackageBuilder.report($0) })
+        let warned = BuildWarnings({ warnings in
+            if tool.isOnDisk {
+                PackageBuilder.report(generated.warnings)
+                PackageBuilder.report(warnings)
+            }
+        })
+
         let outcome = IncrementalBuild.build(try PackageUnits.of(graph, tool.name, bin, generated), settings, executable, Path.join(directory, "cache"), warned: warned)
-        warned.rest(outcome.warnings)
+        if outcome.kind != "fresh" {
+            warned.rest(outcome.warnings)
+        }
+
         if !outcome.succeeded {
             PackageBuilder.report(outcome.errors)
             DiagnosticDocs.writeHint(outcome.errors)
@@ -618,11 +650,7 @@ struct PackageBuilder {
         // is left.
         if built[0].profile.leakCheck {
             do {
-                let status = try Thread.blockOn {
-                    try await Command(built[0].path).arguments(arguments).environment("SABLE_CHECK_LEAKS", "1").status()
-                }
-
-                return status.shellStatus
+                return try Interrupts.run(Command(built[0].path).arguments(arguments).environment("SABLE_CHECK_LEAKS", "1")).shellStatus
             } catch {
                 Lines.writeError("error: could not run '\(built[0].path)'\n")
                 return 1

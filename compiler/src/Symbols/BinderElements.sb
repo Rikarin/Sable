@@ -68,7 +68,14 @@ extension Binder {
         checkEndAsElement(syntax)
 
         // An element of what a reference refers to: 'c.column()[i]'.
-        let receiver = Binder.dereferenced(given)
+        var receiver = Binder.dereferenced(given)
+
+        // As a member is (bindMemberAccess), a subscript the narrowed type
+        // lacks is that of the type it was known by before (#999).
+        if !(receiver.type is ArrayTypeSymbol), !typesKnown(receiver).isEmpty, lookupMember(receiver.type, "subscript") == none,
+            let other = known(receiver, where: { $0 is ArrayTypeSymbol || self.lookupMember($0, "subscript") != none }) {
+            receiver = other
+        }
 
         // 'xs[1..<3]', 'xs[1..<^1]', 'xs[2...]': the elements in the range,
         // as a slice, the compiler's own slicing, by a range of integers of
@@ -85,7 +92,7 @@ extension Binder {
         // 'xs[^1]' and a range of another RangeExpression are the collection
         // protocols' subscripts, an array's as any collection's, written over
         // its own indexing.
-        if let array = receiver.type as? ArrayTypeSymbol, !indexesThroughSubscript(indices), !isReplacedRange(syntax, array, indices) {
+        if let array = receiver.type as? ArrayTypeSymbol, !indexesThroughSubscript(indices), !isReplacedRange(syntax, array, indices), !isDeclaredSubscript(syntax, array, indices) {
             indices = bindUnbound(indices)
             indices = checkIndices(indices, core.int, node)
             return BoundIndexAccess(node, array.elementType, receiver, indices)
@@ -168,6 +175,8 @@ extension Binder {
                 let access = BoundIndexAccess(node, found.substitution.apply(resolved.returnType), receiver, converted)
                 access.subscriptFunction = resolved
                 access.substitution = found.substitution
+                access.isOfObject = isObject(receiver.type)
+                checkUnions(resolved, found.substitution, node)
                 return access
             }
         }
@@ -281,6 +290,23 @@ extension Binder {
         return assignedSpine.contains(where: { $0 == syntax }) || inoutSpine.contains(where: { $0 == syntax })
     }
 
+    /// An index of a subscript an extension gives arrays, not of their own:
+    /// one written with a label, which an array's own has none of, or of a
+    /// type that such a subscript takes and that is no Int.
+    fn isDeclaredSubscript(_ syntax: ElementAccessExpressionSyntax, _ array: ArrayTypeSymbol, _ indices: BoundExpression[>..]) -> Bool {
+        if syntax.argumentList.arguments.contains(where: { $0.nameToken != none }) {
+            return true
+        }
+
+        guard indices.count == 1, indices[0].type is NamedTypeSymbol, !indices[0].hasError, !core.isInteger(indices[0].type), let found = lookupMember(array, "subscript") else {
+            return false
+        }
+
+        return found.members.contains(where: { member in
+            (member as? FunctionSymbol).map({ $0.parameters.count == 1 && found.substitution.apply($0.parameters[0].type).equals(indices[0].type) }) ?? false
+        })
+    }
+
     /// An index an array does not take itself: a position from the end, or
     /// a range that is not one of integers, which the subscripts every
     /// collection has (Collection+FromEnd.sb, Array+Collection.sb) take.
@@ -370,6 +396,25 @@ extension Binder {
         if !labels.isEmpty {
             allLabels.append(none)
             allLabels.append(contentsOf: labels)
+        }
+
+        // One with type parameters of its own is called as a generic function is.
+        if candidates.contains(where: { $0.isGenericOperator }) {
+            let group = BoundFunctionGroup(syntax, none, candidates)
+            group.substitution = substitution
+            var written: ExpressionSyntax[>..] = []
+            if let on = ExpressionSyntax.cast(receiver.syntax) {
+                written.append(on)
+                written.append(contentsOf: syntaxes)
+            }
+
+            let saved = ownerTypeParameters
+            ownerTypeParameters = []
+            defer {
+                ownerTypeParameters = saved
+            }
+
+            return bindResolvedCall(syntax, group, all, allLabels, written, none, substitution)
         }
 
         guard let resolved = resolveOverload(candidates, all, allLabels, syntax, substitution) else {

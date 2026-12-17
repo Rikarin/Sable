@@ -151,11 +151,9 @@ fn aWindowsSysrootIsLinkedThroughLldLink() throws {
     expect(NativeBuild.linksBitcodeFor(target))
     expect(NativeBuild.windowsBuiltins(target, root) == builtins, NativeBuild.windowsBuiltins(target, root) ?? "none")
     let cross = NativeBuild.crossLinkFlags(target, options)
-    if NativeTarget.host.platform != .Windows {
-        // This machine's builtins are not Windows's: the target's alone.
-        expect(cross == [builtins], "\(cross)")
-        expect(!NativeBuild.linkFlags(options, target.platform).contains(where: { $0.contains("clang_rt") }))
-    }
+    // The target's builtins alone, not this machine's.
+    expect(cross == [builtins], "\(cross)")
+    expect(!NativeBuild.linkFlags(options, target.platform).contains(where: { $0.contains("clang_rt") }))
 
     expect(NativeBuild.noLinker(target).contains("lld-link"), NativeBuild.noLinker(target))
     expect(NativeBuild.noSysroot(target, root).contains("winsysroot"), NativeBuild.noSysroot(target, root))
@@ -190,7 +188,40 @@ fn aWindowsSysrootIsLinkedThroughLldLink() throws {
     expect(link.contains("-libpath:" + joinedPath([kits, "Lib", "10.0.26100.0", "ucrt", "x64"])), link)
     expect(link.contains("-libpath:" + joinedPath([kits, "Lib", "10.0.26100.0", "um", "x64"])), link)
     expect(link.contains("/STACK:8388608"), link)
-    expect(link.contains(NativeTarget.host.platform == .Windows ? "clang_rt.builtins" : builtins), link)
+    expect(link.contains(builtins), link)
+}
+
+/// A link to Windows takes compiler-rt's builtins for the target's
+/// architecture or none, never this machine's (#1076); without them, one
+/// that needs a builtin says which file it is and where it goes, and any
+/// other failure is left as it is.
+@test
+fn aWindowsLinkWithoutTheTargetsBuiltinsSaysWhatIsMissing() throws {
+    let temporary = try Temp.directory(startingWith: "sable-no-builtins-")
+    defer {
+        _ = try? temporary.remove()
+    }
+
+    let root = "\(temporary.path)"
+    var options = NativeOptions.of(true, false)
+    options.target = .of(NativeTarget.host.arch == "arm64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc")
+    options.sysroot = root
+    let target = options.targetOrHost
+    try skip(if: NativeBuild.windowsBuiltins(target, root) != none, "this clang has the builtins of \(target.triple)")
+
+    expect(NativeBuild.crossLinkFlags(target, options).isEmpty, "\(NativeBuild.crossLinkFlags(target, options))")
+    let failed = NativeBuild.explained(NativeBuildResult(false, "lld-link: error: undefined symbol: __udivti3\r\n>>> referenced by std.obj"), options)
+    expect(failed.setup)
+    let file = Path.join(Path.join(root, "clang_rt"), "clang_rt.builtins-\(target.arch == "arm64" ? "aarch64" : "x86_64").lib")
+    expect(failed.output.contains("'__udivti3'") && failed.output.contains(file) && failed.output.contains("referenced by std.obj"), failed.output)
+    for output in ["lld-link: error: undefined symbol: __imp_open", "lld-link: error: undefined symbol: mine_ti3"] {
+        let other = NativeBuild.explained(NativeBuildResult(false, output), options)
+        expect(!other.setup && other.output == output, other.output)
+    }
+
+    try Directory.create(Path.directory(file), recursive: true)
+    try File.write(file, "")
+    expect(NativeBuild.crossLinkFlags(target, options) == [file], "\(NativeBuild.crossLinkFlags(target, options))")
 }
 
 /// A ThinLTO link's cache, as each target's linker spells it (#922): lld's
@@ -207,7 +238,7 @@ fn aWindowsSysrootIsLinkedThroughLldLink() throws {
     ("arm64-apple-ios-simulator", ["-Wl,-cache_path_lto,cache"]),
 ])
 fn aThinLtoLinkIsGivenItsCacheAsItsLinkerSpellsIt(_ triple: String, _ flags: String[>..]) {
-    let made = NativeBuild.thinLtoCacheFlags("cache", NativeTarget.of(triple), files: 300)
+    let made = NativeBuild.thinLtoCacheFlags("cache", .of(triple), files: 300)
     expect(made == flags, "\(made)")
 }
 

@@ -1,0 +1,427 @@
+module Sable.Crypto
+
+// Two powers at once, modulo two numbers of as many limbs (an RSA key's
+// primes), by AVX-512's products of 52-bit numbers (SIMD.multiplyAdd52Low
+// and High), where the processor has them: what MontgomeryModulus.powers
+// runs for primes of 1024, 1536 and 2048 bits, and gives the same numbers
+// as its 'power' of each.
+//
+// A number is digits of 52 bits here, the least significant first, each in
+// a lane of 64, so that a product's columns are added up with no carry from
+// one to the next until the end. Montgomery's R is 2^52 to the number of
+// digits, at least sixteen times as much as the modulus, and so a product of
+// numbers under twice the modulus is again under twice it (almost Montgomery
+// multiplication: Gueron and Krasnov, "Software implementation of modular
+// exponentiation, using advanced vector instructions architectures"): nothing
+// is taken away at the end of one.
+//
+// Two numbers, one modulo each, lie one after the other, and every product
+// is of two such pairs, a digit of both a turn: the multiple of the modulus a
+// digit asks for waits on the digit before, and the second product is worked
+// out in that wait.
+//
+// Nothing here branches on a digit or indexes by one: the digits are counted
+// and the exponents' bits are read in an order that depends on the key's
+// length alone, carries are added as numbers, and a power is chosen from the
+// table by reading every one.
+//
+// MULTIPLY_ADD52: a compiler with the two products as builtins defines it; the
+// release that builds compiler/ (tools/bootstrap/release.txt, 0.17.0) has
+// neither, and builds this module without them. The test goes, here and in
+// MontgomeryModulus.sb, once the pin has them.
+
+#if MULTIPLY_ADD52 && arch(x86_64)
+
+/// The digits of one number in up to five registers of eight, V of them
+/// used.
+struct DigitLanes<V: Int> {
+    var v0 = SIMD<U64, 8>()
+    var v1 = SIMD<U64, 8>()
+    var v2 = SIMD<U64, 8>()
+    var v3 = SIMD<U64, 8>()
+    var v4 = SIMD<U64, 8>()
+
+    @inline(always)
+    init() { }
+
+    /// The digits at an address.
+    @inline(always)
+    unsafe init(at address: Int) {
+        v0 = DigitLanes<V>.load(address)
+        v1 = DigitLanes<V>.load(address &+ 64)
+        v2 = DigitLanes<V>.load(address &+ 128)
+        if V > 3 {
+            v3 = DigitLanes<V>.load(address &+ 192)
+        }
+
+        if V > 4 {
+            v4 = DigitLanes<V>.load(address &+ 256)
+        }
+    }
+
+    @inline(always)
+    unsafe static fn load(_ address: Int) -> SIMD<U64, 8> => RawPtr<U8>(address: address).load(as: SIMD<U64, 8>.self)
+
+    @inline(always)
+    unsafe fn store(_ address: Int) {
+        RawPtr<U8>(address: address).storeBytes(of: v0)
+        RawPtr<U8>(address: address &+ 64).storeBytes(of: v1)
+        RawPtr<U8>(address: address &+ 128).storeBytes(of: v2)
+        if V > 3 {
+            RawPtr<U8>(address: address &+ 192).storeBytes(of: v3)
+        }
+
+        if V > 4 {
+            RawPtr<U8>(address: address &+ 256).storeBytes(of: v4)
+        }
+    }
+
+    /// The other's digits put in where the mask is ones.
+    @inline(always)
+    mutating fn gather(_ other: DigitLanes<V>, _ mask: SIMD<U64, 8>) {
+        v0 = v0 | (other.v0 & mask)
+        v1 = v1 | (other.v1 & mask)
+        v2 = v2 | (other.v2 & mask)
+        if V > 3 {
+            v3 = v3 | (other.v3 & mask)
+        }
+
+        if V > 4 {
+            v4 = v4 | (other.v4 & mask)
+        }
+    }
+
+    /// Each digit more by the low half of a's times the digit in every lane
+    /// of 'digit'.
+    @inline(always)
+    mutating fn addLow(_ a: DigitLanes<V>, _ digit: SIMD<U64, 8>) {
+        v0 = v0.multiplyAdd52Low(a.v0, digit)
+        v1 = v1.multiplyAdd52Low(a.v1, digit)
+        v2 = v2.multiplyAdd52Low(a.v2, digit)
+        if V > 3 {
+            v3 = v3.multiplyAdd52Low(a.v3, digit)
+        }
+
+        if V > 4 {
+            v4 = v4.multiplyAdd52Low(a.v4, digit)
+        }
+    }
+
+    /// The same by the high half.
+    @inline(always)
+    mutating fn addHigh(_ a: DigitLanes<V>, _ digit: SIMD<U64, 8>) {
+        v0 = v0.multiplyAdd52High(a.v0, digit)
+        v1 = v1.multiplyAdd52High(a.v1, digit)
+        v2 = v2.multiplyAdd52High(a.v2, digit)
+        if V > 3 {
+            v3 = v3.multiplyAdd52High(a.v3, digit)
+        }
+
+        if V > 4 {
+            v4 = v4.multiplyAdd52High(a.v4, digit)
+        }
+    }
+
+    /// a's lanes but the first, then b's first.
+    @inline(always)
+    static fn down(_ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>) -> SIMD<U64, 8> {
+        return SIMD<U64, 16>.concat(a, b).swizzled(SIMD<U8, 8>([1, 2, 3, 4, 5, 6, 7, 8]))
+    }
+
+    /// a's last lane, then b's but the last.
+    @inline(always)
+    static fn up(_ a: SIMD<U64, 8>, _ b: SIMD<U64, 8>) -> SIMD<U64, 8> {
+        return SIMD<U64, 16>.concat(a, b).swizzled(SIMD<U8, 8>([7, 8, 9, 10, 11, 12, 13, 14]))
+    }
+
+    /// Every digit one place down, the first gone.
+    @inline(always)
+    mutating fn shiftDown() {
+        let zero = SIMD<U64, 8>()
+        v0 = DigitLanes<V>.down(v0, v1)
+        v1 = DigitLanes<V>.down(v1, v2)
+        v2 = DigitLanes<V>.down(v2, v3)
+        if V > 3 {
+            v3 = DigitLanes<V>.down(v3, v4)
+        }
+
+        if V > 4 {
+            v4 = DigitLanes<V>.down(v4, zero)
+        }
+    }
+
+    /// The same number with every digit under 2^52, where each was under
+    /// 2^63 and the number fits. What each has over 52 bits is added to the
+    /// next, and after that a digit carries one at most: which do is worked
+    /// out for all of them at once, as the carries of a sum of two numbers
+    /// with a bit for each digit, those over and those that are all ones and
+    /// carry if they are carried to.
+    @inline(always)
+    mutating fn carry() {
+        let zero = SIMD<U64, 8>()
+        let mask = SIMD<U64, 8>(repeating: digitMask())
+        let count = SIMD<U64, 8>(repeating: 52)
+        let c0 = v0 >> count
+        let c1 = v1 >> count
+        let c2 = v2 >> count
+        let c3 = v3 >> count
+        let c4 = v4 >> count
+        v0 = (v0 & mask) &+ DigitLanes<V>.up(zero, c0)
+        v1 = (v1 & mask) &+ DigitLanes<V>.up(c0, c1)
+        v2 = (v2 & mask) &+ DigitLanes<V>.up(c1, c2)
+        if V > 3 {
+            v3 = (v3 & mask) &+ DigitLanes<V>.up(c2, c3)
+        }
+
+        if V > 4 {
+            v4 = (v4 & mask) &+ DigitLanes<V>.up(c3, c4)
+        }
+
+        let bits = SIMD<U64, 8>([1, 2, 4, 8, 16, 32, 64, 128])
+        let s1 = SIMD<U64, 8>(repeating: 8)
+        let s2 = SIMD<U64, 8>(repeating: 16)
+        let s3 = SIMD<U64, 8>(repeating: 24)
+        let s4 = SIMD<U64, 8>(repeating: 32)
+        var over = SIMD.select(v0.lanesGreater(than: mask), bits, zero)
+        over = over | SIMD.select(v1.lanesGreater(than: mask), bits << s1, zero)
+        over = over | SIMD.select(v2.lanesGreater(than: mask), bits << s2, zero)
+        var full = SIMD.select(v0.lanesEqual(mask), bits, zero)
+        full = full | SIMD.select(v1.lanesEqual(mask), bits << s1, zero)
+        full = full | SIMD.select(v2.lanesEqual(mask), bits << s2, zero)
+        if V > 3 {
+            over = over | SIMD.select(v3.lanesGreater(than: mask), bits << s3, zero)
+            full = full | SIMD.select(v3.lanesEqual(mask), bits << s3, zero)
+        }
+
+        if V > 4 {
+            over = over | SIMD.select(v4.lanesGreater(than: mask), bits << s4, zero)
+            full = full | SIMD.select(v4.lanesEqual(mask), bits << s4, zero)
+        }
+
+        let ones = full.reduceOr()
+        let carried = SIMD<U64, 8>(repeating: ((over.reduceOr() << 1) &+ ones) ^ ones)
+        let one = SIMD<U64, 8>(repeating: 1)
+        let places = SIMD<U64, 8>([0, 1, 2, 3, 4, 5, 6, 7])
+        v0 = (v0 &+ ((carried >> places) & one)) & mask
+        v1 = (v1 &+ ((carried >> (places &+ s1)) & one)) & mask
+        v2 = (v2 &+ ((carried >> (places &+ s2)) & one)) & mask
+        if V > 3 {
+            v3 = (v3 &+ ((carried >> (places &+ s3)) & one)) & mask
+        }
+
+        if V > 4 {
+            v4 = (v4 &+ ((carried >> (places &+ s4)) & one)) & mask
+        }
+    }
+}
+
+/// A digit's 52 bits.
+@inline(always)
+fn digitMask() -> U64 => 0xF_FFFF_FFFF_FFFF
+
+/// The arithmetic of pairs of numbers of so many digits, in V registers of
+/// eight each.
+struct MontgomeryDigits<V: Int> {
+    /// How many bytes a pair of numbers has.
+    static var pairBytes: Int => 128 * V
+
+    /// How many bytes 'powers' works in: the moduli, what brings a number in
+    /// and 34 more pairs.
+    static var scratchBytes: Int => 36 * pairBytes
+
+    /// r = a·b/R, of each number modulo its own modulus of the pair at m, r, a
+    /// and b under twice it and their digits under 2^52; 'factor1' and
+    /// 'factor2' are the moduli's -m⁻¹ modulo 2^52. r may lie where a or b
+    /// does.
+    @inline(never)
+    unsafe static fn multiply(_ r: Int, _ a: Int, _ b: Int, _ m: Int, _ factor1: U64, _ factor2: U64, _ digits: Int) {
+        let second = 64 &* V
+        let a1 = DigitLanes<V>(at: a)
+        let a2 = DigitLanes<V>(at: a &+ second)
+        let m1 = DigitLanes<V>(at: m)
+        let m2 = DigitLanes<V>(at: m &+ second)
+        let a1Low = wide(load64(a))
+        let a2Low = wide(load64(a &+ second))
+        let m1Low = wide(load64(m))
+        let m2Low = wide(load64(m &+ second))
+        var t1 = DigitLanes<V>()
+        var t2 = DigitLanes<V>()
+
+        // The lowest digit of each sum is added up here as well, whole: it
+        // is what the next multiple of the modulus waits on. The lanes' own
+        // first is not read but for what comes down into it.
+        var low1: U64 = 0
+        var low2: U64 = 0
+        var i = 0
+        while i < digits {
+            let b1 = load64(b &+ 8 &* i)
+            let b2 = load64(b &+ second &+ 8 &* i)
+            let sum1 = a1Low &* wide(b1) &+ wide(low1)
+            let sum2 = a2Low &* wide(b2) &+ wide(low2)
+            let q1 = (lowHalf(sum1) &* factor1) & digitMask()
+            let q2 = (lowHalf(sum2) &* factor2) & digitMask()
+            low1 = lowHalf((sum1 &+ m1Low &* wide(q1)) >> 52)
+            low2 = lowHalf((sum2 &+ m2Low &* wide(q2)) >> 52)
+            let b1Lanes = SIMD<U64, 8>(repeating: b1)
+            let q1Lanes = SIMD<U64, 8>(repeating: q1)
+            let b2Lanes = SIMD<U64, 8>(repeating: b2)
+            let q2Lanes = SIMD<U64, 8>(repeating: q2)
+            t1.addLow(a1, b1Lanes)
+            t1.addLow(m1, q1Lanes)
+            t1.shiftDown()
+            low1 = low1 &+ t1.v0[0]
+            t1.addHigh(a1, b1Lanes)
+            t1.addHigh(m1, q1Lanes)
+            t2.addLow(a2, b2Lanes)
+            t2.addLow(m2, q2Lanes)
+            t2.shiftDown()
+            low2 = low2 &+ t2.v0[0]
+            t2.addHigh(a2, b2Lanes)
+            t2.addHigh(m2, q2Lanes)
+            i = i &+ 1
+        }
+
+        t1.v0[0] = low1
+        t2.v0[0] = low2
+        t1.carry()
+        t2.carry()
+        t1.store(r)
+        t2.store(r &+ second)
+    }
+
+    /// r = the pair of the table at two indexes, every one of the 32 read.
+    @vectorised
+    unsafe static fn choose(_ r: Int, _ table: Int, _ index1: U64, _ index2: U64) {
+        let second = 64 &* V
+        var chosen1 = DigitLanes<V>()
+        var chosen2 = DigitLanes<V>()
+        var i = 0
+        while i < 32 {
+            let entry = table &+ 2 &* second &* i
+            let mask1 = SIMD<U64, 8>(repeating: maskIfZero(index1 ^ (i unchecked as U64)))
+            let mask2 = SIMD<U64, 8>(repeating: maskIfZero(index2 ^ (i unchecked as U64)))
+            chosen1.gather(DigitLanes(at: entry), mask1)
+            chosen2.gather(DigitLanes(at: entry &+ second), mask2)
+            i = i &+ 1
+        }
+
+        chosen1.store(r)
+        chosen2.store(r &+ second)
+    }
+
+    /// The digits of a number of n limbs, zeros after its last.
+    @inline(never)
+    unsafe static fn split(_ r: Int, _ a: Int, _ n: Int) {
+        var i = 0
+        while i < 8 &* V {
+            let bit = 52 &* i
+            let index = bit >> 6
+            let shift = (bit & 63) unchecked as U64
+            var digit = index < n ? Wide.limb(a, index) >> shift : 0
+            if shift > 12 && index &+ 1 < n {
+                digit = digit | (Wide.limb(a, index &+ 1) << (64 - shift))
+            }
+
+            Wide.put(r, i, digit & digitMask())
+            i = i &+ 1
+        }
+    }
+
+    /// The n limbs of the number those digits are, each under 2^52.
+    @inline(never)
+    unsafe static fn join(_ r: Int, _ a: Int, _ n: Int) {
+        var i = 0
+        while i < n {
+            let bit = 64 &* i
+            let index = bit / 52
+            let shift = (bit % 52) unchecked as U64
+            var limb = (Wide.limb(a, index) >> shift) | (Wide.limb(a, index &+ 1) << (52 - shift))
+            if shift > 40 {
+                limb = limb | (Wide.limb(a, index &+ 2) << (104 - shift))
+            }
+
+            Wide.put(r, i, limb)
+            i = i &+ 1
+        }
+    }
+
+    /// What MontgomeryModulus.powers says, of two moduli of n limbs, and so
+    /// many digits, at least 64·n + 4 bits of them.
+    unsafe static fn powers(_ r1: Int, _ a1: Int, _ exponent1: Int, _ p: MontgomeryModulus, _ r2: Int, _ a2: Int, _ exponent2: Int, _ q: MontgomeryModulus, digits: Int, scratch: Int) {
+        let n = p.count
+        let pair = pairBytes
+        let second = pair >> 1
+        let m = scratch
+        let entering = m &+ pair
+        let table = entering &+ pair
+        let result = table &+ 32 &* pair
+        let chosen = result &+ pair
+        let factor1 = p.factor & digitMask()
+        let factor2 = q.factor & digitMask()
+        split(m, p.address, n)
+        split(m &+ second, q.address, n)
+
+        // A number times 2^(64n), as it is given, times this and over R is
+        // times R: R² over 2^(64n), by doubling 2^(64n) modulo each.
+        Wide.copy(table, p.one, n)
+        Wide.copy(table &+ second, q.one, n)
+        var k = 2 &* (52 &* digits &- 64 &* n)
+        while k > 0 {
+            p.double(table)
+            q.double(table &+ second)
+            k = k &- 1
+        }
+
+        split(entering, table, n)
+        split(entering &+ second, table &+ second, n)
+
+        // The powers from the 0th to the 31st.
+        split(table, p.one, n)
+        split(table &+ second, q.one, n)
+        multiply(table, table, entering, m, factor1, factor2, digits)
+        let first = table &+ pair
+        split(first, a1, n)
+        split(first &+ second, a2, n)
+        multiply(first, first, entering, m, factor1, factor2, digits)
+        var i = 2
+        while i < 32 {
+            // An even one is a square, which need not wait for the last.
+            let half = table &+ pair &* (i >> 1)
+            if (i & 1) == 0 {
+                multiply(table &+ pair &* i, half, half, m, factor1, factor2, digits)
+            } else {
+                multiply(table &+ pair &* i, table &+ pair &* (i &- 1), first, m, factor1, factor2, digits)
+            }
+
+            i = i &+ 1
+        }
+
+        let bits = 64 &* n
+        var bit = (bits &- 1) / 5 &* 5
+        choose(result, table, MontgomeryModulus.bits(exponent1, at: bit, of: bits), MontgomeryModulus.bits(exponent2, at: bit, of: bits))
+        while bit > 0 {
+            bit = bit &- 5
+            k = 0
+            while k < 5 {
+                multiply(result, result, result, m, factor1, factor2, digits)
+                k = k &+ 1
+            }
+
+            choose(chosen, table, MontgomeryModulus.bits(exponent1, at: bit, of: bits), MontgomeryModulus.bits(exponent2, at: bit, of: bits))
+            multiply(result, result, chosen, m, factor1, factor2, digits)
+        }
+
+        // Over R, which leaves a number no more than the modulus, and as the
+        // Montgomery number MontgomeryModulus has.
+        Wide.setSmall(chosen, 0, pair >> 3)
+        Wide.put(chosen, 0, 1)
+        Wide.put(chosen &+ second, 0, 1)
+        multiply(result, result, chosen, m, factor1, factor2, digits)
+        join(r1, result, n)
+        join(r2, result &+ second, n)
+        p.enter(r1, r1, scratch: scratch)
+        q.enter(r2, r2, scratch: scratch)
+    }
+}
+
+#endif

@@ -10,8 +10,9 @@ import Sable.Syntax
 /// A symbol whose type is resolved the first time it is asked for, so that
 /// one declaration can be asked about without binding the whole program.
 public abstract class TypedSymbol: Symbol {
-    // A symbol and its type hold one another (a type its members): a cycle
-    // S3460 reports, on purpose; CompilationRelease lets go of it as the compilation goes.
+    // A symbol and its type hold one another (a type its members):
+    // SymbolRelease empties it as the compilation goes (CompilationRelease.sb).
+    @allow(reference_cycle)
     var resolved: TypeSymbol? = none
 
     /// Binds the type when it is first read.
@@ -40,13 +41,19 @@ public abstract class TypedSymbol: Symbol {
 public final class ModuleSymbol: Symbol {
     let moduleName: String
 
-    // A module and what is declared in it hold one another: a cycle S3460
-    // reports, on purpose; CompilationRelease lets go of it as the compilation goes.
+    // A module and what is declared in it hold one another: SymbolRelease
+    // empties both of these as the compilation goes.
+    @allow(reference_cycle)
     var memberList: Symbol[>..] = []
 
     /// Members by name, built on demand and kept up to date as members are
     /// added: every name lookup asks it.
+    @allow(reference_cycle)
     var byName: Dictionary<String, Symbol[>..]>? = none
+
+    /// The modules that hand this one on to the files importing them, by a
+    /// 'public import' of their own or of a module they hand on.
+    var handedOnBy: Set<String> = Set()
 
     /// Modules this one imports, in declaration order.
     public var imports: ModuleSymbol[>..] = []
@@ -63,6 +70,13 @@ public final class ModuleSymbol: Symbol {
     public override var declaredAccessibility: Accessibility => .Public
 
     public var members: Symbol[>..] => memberList
+
+    /// Whether a file imports it, itself or through a module that hands it
+    /// on, whatever of it the import brings into scope.
+    fn isImported(by file: SourceFile) -> Bool {
+        let imports = file.header.imports
+        return imports.contains(name) || !handedOnBy.isEmpty && imports.contains(where: { handedOnBy.contains($0) })
+    }
 
     public fn addMember(_ member: Symbol) {
         memberList.append(member)
@@ -130,7 +144,9 @@ public final class FunctionSymbol: Symbol {
 
     /// For a local function, the locals of the body around it that its
     /// declaration can see, as they were where it is declared: what its
-    /// parameters' default values name (#732).
+    /// parameters' default values name (#732). It is among them itself:
+    /// SymbolRelease empties them as the compilation goes.
+    @allow(reference_cycle)
     var declaredAmong: NameScope[>..] = []
 
     public var isStatic: Bool = false
@@ -182,7 +198,15 @@ public final class FunctionSymbol: Symbol {
     /// The 'where C.Item: P' requirements on associated types.
     public var conformanceRequirements: ConformanceRequirement[>..] = []
 
-    /// Types and aliases declared inside the body, visible from anywhere in it.
+    /// An operator with type parameters of its own, or with requirements of
+    /// its own on its type's: chosen and called as a generic function is
+    /// (BinderGenericOperators.sb).
+    var isGenericOperator: Bool => functionKind == .Operator && (!typeParameters.isEmpty || !conformanceRequirements.isEmpty || !sameTypeRequirements.isEmpty)
+
+    /// Types and aliases declared inside the body, visible from anywhere in
+    /// it, whose members may name the function's 'some P' result:
+    /// SymbolRelease empties them as the compilation goes.
+    @allow(reference_cycle)
     public var localTypes: Symbol[>..] = []
 
     /// For an 'operator' member, where it sits relative to its operand.
@@ -284,6 +308,22 @@ public final class FunctionSymbol: Symbol {
             }
 
             return rethrownAlsoKnown
+        }
+    }
+
+    /// For a subscript, whether it declares a 'modify' that returns a
+    /// reference to the value where it is, rather than yielding it.
+    public var refersToValue: Bool {
+        get {
+            if interfaceAccessors.contains(where: { SemanticModel.isModify($0) && !SemanticModel.isYieldingModify($0) }) {
+                return true
+            }
+
+            guard let first = declarations.first, let declared = SubscriptDeclarationSyntax.cast(first), let accessors = declared.accessors else {
+                return false
+            }
+
+            return accessors.accessors.contains(where: { SyntaxFacts.isModifyAccessor($0.keyword) && !Compilation.yieldsInPlace($0) })
         }
     }
 
@@ -599,6 +639,9 @@ public final class FieldSymbol: TypedSymbol {
     /// 'override var'.
     public var isOverride: Bool = false
 
+    /// 'open': a class in another module may override it.
+    public var isOpen: Bool = false
+
     /// 'final'.
     public var isFinal: Bool = false
 
@@ -612,8 +655,9 @@ public final class FieldSymbol: TypedSymbol {
     public var isComputed: Bool = false
 
     /// A property whose accessors say 'field': its storage. It and the
-    /// property ('backedProperty') hold one another: a cycle S3460 reports,
-    /// on purpose; CompilationRelease lets go of it as the compilation goes.
+    /// property ('backedProperty') hold one another: SymbolRelease
+    /// empties both as the compilation goes.
+    @allow(reference_cycle)
     public var backingField: FieldSymbol? = none
 
     /// The concrete type a computed property's 'some P' hides.

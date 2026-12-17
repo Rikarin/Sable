@@ -34,8 +34,9 @@ public struct StackHeaders {
         var summaries: Dictionary<String, Bool[>..]> = [:]
         for function in silModule.functions {
             var summary: Bool[>..] = []
+            let unseen = function.blocks.isEmpty || silModule.isReplaceable(function.name)
             for p in function.type.parameters {
-                summary.append(function.blocks.isEmpty || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p) && !StackHeaders.sliceInRegisters(p) && !StackHeaders.runtimeSized(p) && !StackHeaders.sliceRuntimeSized(p))
+                summary.append(unseen || !StackHeaders.isReference(p) && !(p is ThickFunctionType) && !StackHeaders.inRegisters(p) && !StackHeaders.sliceInRegisters(p) && !StackHeaders.runtimeSized(p) && !StackHeaders.sliceRuntimeSized(p))
             }
 
             summaries[function.name] = summary
@@ -616,7 +617,7 @@ public struct StackHeaders {
 
         // A copy is held apart from the array: what is reached as both is left to the header.
         fn push(_ value: SilValue, copy: Bool = false) {
-            let known = value is AllocStackInst ? flow.slots.contains(value as! AllocStackInst) : flow.values.contains(value)
+            let known = (value as? AllocStackInst).map({ flow.slots.contains($0) }) ?? flow.values.contains(value)
             if known && flow.copies.contains(value) != copy {
                 mixed = true
                 return
@@ -626,7 +627,7 @@ public struct StackHeaders {
                 flow.copies.insert(value)
             }
 
-            let added = value is AllocStackInst ? flow.insertSlot(value as! AllocStackInst) : flow.insertValue(value)
+            let added = (value as? AllocStackInst).map({ flow.insertSlot($0) }) ?? flow.insertValue(value)
             if added {
                 pending.append(value)
             }
@@ -679,7 +680,7 @@ public struct StackHeaders {
                     // Appended to in a loop: it grows, its elements moved
                     // out of the frame when they outgrow the room there.
                     flow.grows = true
-                } else if let change = user as? BuiltinInst, change.name == "array_append_all" || change.name == "array_reserve" || change.name == "array_truncate" || change.name == "array_remove_last" || change.name == "array_clear",
+                } else if let change = user as? BuiltinInst, change.name == "array_append_all" || change.name == "array_append_taken" || change.name == "array_reserve" || change.name == "array_truncate" || change.name == "array_remove_last" || change.name == "array_clear",
                     !parameter && first(change, slot) {
                     // Appended to from a slice, given room, cut short, its
                     // last taken out or emptied (removeLast, clear): it
@@ -819,7 +820,7 @@ public struct StackHeaders {
                 return true
             }
 
-            if let view = user as? BuiltinInst, view.name == "array_slice_borrowed" || view.name == "array_slice" && !parameter, first(view, value) {
+            if let view = user as? BuiltinInst, view.name == "array_slice_borrowed" || StackHeaders.holds(view) && !parameter, first(view, value) {
                 push(view)
                 return true
             }
@@ -863,7 +864,7 @@ public struct StackHeaders {
             // Viewed: a slice holds it, reading the count and the elements'
             // address of a header, as a callee lent it does. A parameter's
             // function views it borrowed: a slice it retained it would release.
-            if let view = user as? BuiltinInst, view.name == "slice_of_borrowed" || view.name == "array_slice_borrowed" || (view.name == "slice_of" || view.name == "array_slice") && !parameter, first(view, value) {
+            if let view = user as? BuiltinInst, view.name == "slice_of_borrowed" || view.name == "array_slice_borrowed" || StackHeaders.holds(view) && !parameter, first(view, value) {
                 flow.sliced = true
                 flow.lent = true
                 push(view)
@@ -991,6 +992,18 @@ public struct StackHeaders {
         return flow
     }
 
+    /// A slice that holds the array's buffer, counted in the frame's header.
+    /// Not one of @noncopy elements, whose array is then left to the heap:
+    /// there a write while the slice holds it traps, where one in the frame
+    /// would go on in what room it has (#1046).
+    static fn holds(_ view: BuiltinInst) -> Bool {
+        guard view.name == "slice_of" || view.name == "array_slice", let slice = view.type as? SliceType else {
+            return false
+        }
+
+        return !SilGen.isMoveOnly(slice.element)
+    }
+
     /// The question whether two arrays or slices share their elements
     /// (array_shares): what the emitter reads of each is its count and its
     /// elements' address, as a callee lent it does.
@@ -1059,7 +1072,7 @@ public struct StackHeaders {
         }
 
         fn push(_ value: SilValue) {
-            let added = value is AllocStackInst ? flow.insertSlot(value as! AllocStackInst) : flow.insertValue(value)
+            let added = (value as? AllocStackInst).map({ flow.insertSlot($0) }) ?? flow.insertValue(value)
             if added {
                 pending.append(value)
             }

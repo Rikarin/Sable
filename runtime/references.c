@@ -593,7 +593,9 @@ void *sable_weak_load(void *pointer) {
     SideTable *side = &side_tables[entry->side];
     spin_lock(&side->lock);
     SableObject *object = entry->object;
-    if (object != NULL) {
+    // An immortal object's count is never touched, and never goes.
+    bool counted = object != NULL && !(object_flags(object) & SABLE_IMMORTAL);
+    if (counted) {
         uint32_t strong = __atomic_load_n(&object->strong, __ATOMIC_RELAXED);
         do {
             if (strong == 0) {
@@ -604,7 +606,7 @@ void *sable_weak_load(void *pointer) {
     }
 
     spin_unlock(&side->lock);
-    if (object != NULL) {
+    if (counted && object != NULL) {
         count_retain();
     }
 

@@ -143,7 +143,9 @@ ARC leaks cycles. Sable does three things about it:
    (dynamic shape matters) but catches the parent/child mistake every time. A
    reference that points across or down rather than back up (a YAML alias's
    node, a component's own build beside the builder holding the component) is
-   marked `@sideways`, and is no step of a way round.
+   marked `@sideways`, and is no step of a way round. Where the objects do
+   form a cycle and code breaks it, the reference that code empties is marked
+   `@allow(reference_cycle)`, and only the ways round through it are allowed.
 3. **`sable check --leaks`** — a debug-build heap walker that reports
    unreachable-but-retained subgraphs at exit. No background collector ships in
    release builds; optional cycle collection is a library (`Sable.Collections.Cycles`)
@@ -225,6 +227,48 @@ stay usable. `t.0.n` and `look(t.0)` only borrow, as `for (f, n) in files` does
 of an array's elements. A class and a closure share theirs, so it is lent out
 of them and never taken. An `any P` may be copied, and what it holds with it,
 so a `@noncopy` value cannot be one, nor an `any Error`; a `some P` can have it.
+A test only borrows: `f is any P` and `f is P` answer whether `f`'s type
+conforms, and `f` keeps its type where they hold, as there is no `any P` for it
+to be read as; an optional is then what it holds, and a union stays the union.
+
+An array's members that only look at its elements (`map`, `reduce`, `forEach`,
+`contains(where:)`, `count(where:)`, `firstIndex(where:)`, ...) and a `for` over
+it lend each where it is, so an array of `@noncopy` values has them. One that
+gives out an element the array keeps (`first`, `filter`, `sorted`, `toArray`,
+...) is an error where it is used (S3058); `removeLast()` and `remove(at:)` take
+an element out. Those that put them in another place move them, and destroy
+none: `swapAt`, `reverse`, `rotate`, `insert(_:at:)`, which takes the element it
+is given, and `sort`, which compares the elements where they are and moves them
+once their order is known, so a comparison that throws leaves the array as it
+was.
+
+A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
+shares the array's buffer, and the elements end once, with whichever of the two
+goes last. What would write them has no elements of its own to write, as
+copy on write would give it (§2.5). So a slice that is kept, in a variable or
+a field, cannot change them (S3058): `view[0] = f`, `view[0].n = 1`,
+`bump(&view[0])`, `view.sort()`, `fill(&view)`; only the variable may be given
+another slice. One the array lends for a call does, in the array: an `inout`
+parameter, `self` in a mutating member of `T[:]`, a range as a place
+(`fill(&files[0..<2])`). And the array cannot be changed while a slice of it
+is kept: a write to it, an `append` or a `removeLast()` then traps, "an array of
+@noncopy values changed while a slice of it is kept". Giving the variable
+another array, or `clear()`, leaves the elements to the slice.
+
+An error may be `@noncopy` where a function says which it throws, `throws(E)`:
+a `catch` that names it has the error itself, which ends with the catch or is
+thrown on, and one whose `where` does not hold gives it back for the next.
+In a `?.` chain each step is lent out of the one before: `h?.file?.n` and
+`h?.file == none` borrow, and `h?.file?.bump()` changes the file in `h`.
+
+An assignment of one moves it to where it is stored, and leaves no value: to use
+`files[0] = f` as one (`let c = files[0] = f`) would be a copy (S3058). One whose
+value nothing reads, an arm of a `match` or a branch of an `if` among them, is
+only the store.
+
+A generic parameter is given a type that may be copied unless it says
+`~Copyable` (docs/03 §3.4), so any of these, `File[]` and `File | Int` as much
+as `File`, is refused where it is given (S3204).
 
 `move s.field`, of a local struct or a `consuming` parameter's (with no
 deinit), or a stored field inside one, takes that field out where the local
@@ -309,6 +353,15 @@ compiler and displayed by `sable doc`, but not written by hand.
    `static`, or `heap`.
 4. Storing a reference into a region requires every anchor to outlive that
    region.
+   A call may keep what it is given in whatever else it is lent `inout` (the
+   list of `put(&items, n)`, a method's `self`), wherever the types allow it,
+   as what it does is not known where it is called. So a variable lent takes
+   the anchors of the call's other arguments, and memory that is not a
+   variable's (a list the caller lent, an object's field) is held to this
+   rule at the call (#1074).
+   What a generic function keeps in an object (a `Deque<Node&>`'s `append`)
+   is likewise said where the program calls it, not inside the function
+   (#1088).
 5. A function is **specialised per root shape** when that matters for codegen
    (Goose does this; it is monomorphisation on lifetimes rather than on types).
 
@@ -373,6 +426,67 @@ let s = chunk.at(0)
 chunk.items.append(Node(v: 9)) // error[S3062]: 'chunk' is used while a reference into it is in use
 s.v = 3
 ```
+
+An element of an array that may only be read — `&items[i]` of a `T&`
+parameter, of a `let` — is referred to where it is as well, and the buffer is
+left as it is: shared or not, it is neither copied nor changed, and the
+reference only reads. So reading the variable meanwhile is nothing to the
+reference, which holds it only to *not being changed*. That matters to who
+calls: what a function that is not `mutating` returns may be such a
+reference, so a call's result holds each variable its arguments lend, of a
+type with an array whose elements could be, or hold, what the result refers
+to, until its last use. That is read off the types alone, the same for a
+closure, a requirement and a function of another package.
+
+```sable
+fn first<T>(_ items: T[>..]&) -> T& { return &items[0] }
+
+var xs = [1, 2]
+let r = first(xs)
+print(xs.count)                // reading is fine
+xs.append(3)                   // error[S3062]: 'xs' is changed while a reference into an array of it is in use
+print(r)
+```
+
+An element of a `T[k]`, an inline array of a fixed size, is where the array
+is and goes nowhere: a reference to one is as one to a field.
+
+A variable that a closure captures and changes is shared with it, and a
+reference to it, or to a field of it, is the variable itself all the same:
+`let r = &n; r = 9; bump(); print(n)` sees both writes. A closure that
+captures an array may change it with nothing at the call to say so, so a
+reference into an element of such an array holds it from every call that may
+run one: the closure's own, one it is passed to, and, where a closure has
+been given to something that keeps it, any call at all (S3062). In the
+closure's own body such a reference is used only where it is made (S3067).
+
+A reference to a field of an object, or to a global, is the field or the
+global itself too, and as any code may reach one, it sees what is written
+there meanwhile:
+
+```sable
+let q = &account.balance
+q = 5                          // account.balance is 5
+account.deposit(1)
+print(q)                       // 6
+```
+
+The object is kept for as long as the function that made the reference
+runs, whatever else lets go of it, so the reference may not be returned
+(S3061), nor, made in a loop, be used once the loop has come to where it was
+made again and keeps another object there. What has no place of its own has no
+reference to keep: `&account.total` of a computed property, of a subscript
+with a getter, a range of an array, a `lazy` or `weak` property, and
+`&value!`, are refused (S3060), since what was written through one would be
+lost. `account.total` may still be passed to a `T&` parameter, which only
+reads.
+
+A call is lent such a variable, field or global as it is when the call
+begins: a `T&` parameter reads a copy, which nothing the callee runs can change, unless what
+the call gives may refer to its arguments. Then the parameter is the place
+itself, read until the call returns (§2.3, "Exclusivity"), but where the result
+may be an element of an array in it, `first(account.entries)`: the array may go
+while the result is in use, so that is of a copy, which keeps it.
 
 The checker sees this in SIL, where every use of a variable is an
 operand: it is the liveness of the reference's holders, and the uses of the
@@ -567,6 +681,17 @@ keeps it — the view is the elements copied into a buffer of their own, as
 `toArray()` always is: correct, and one allocation. (Within a build compiled
 in units, a call into another unit's generic code it cannot see the body of
 is taken to keep what it is given.)
+
+An inline array of `@noncopy` values is one itself (§2.3): it is moved, never
+copied, and ends each value it holds once. It is made, read, changed and gone
+over where it is, as any is, and `append`, `insert(_:at:)`, `removeLast()` and
+`remove(at:)` move values in and out. A slice of one is always the array's own
+storage, lent to a call or to a `for`, since its elements cannot be copied into
+a buffer of their own: giving it a name, storing it, returning it or capturing
+it is an error (S3058). A callee that keeps the slice it was lent is found as
+the slice comes back, which then traps: "a slice of an inline array of @noncopy
+values is kept after the call it was lent for". Where it must be kept, the
+heap's kinds share their buffer with the slice (§2.3).
 
 An inline array takes at most 64 KiB (S7004): it is copied whole, and held on
 a stack that may be 256 KiB. The heap's kinds hold any number.

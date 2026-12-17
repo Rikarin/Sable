@@ -1,0 +1,284 @@
+module Compiler.Symbols
+
+// Operators that take type parameters of their own, 'operator + <T: Part>(a:
+// Wrap, b: T) -> Wrap', or say 'where' (#1083): found for their operands,
+// chosen and called as a generic static function is, among every operator of
+// the name the operands' types have. Any other operator is found by
+// findUserOperator, which looks at none of these, and a compilation that
+// declares none asks nothing here.
+
+import Compiler.Syntax
+import Sable.Collections
+import Sable.Syntax
+
+/// The operators of a name that two operands, or one, may be passed to, and
+/// what the type parameters of what declares them stand for.
+struct OperatorCandidates {
+    var functions: FunctionSymbol[>..] = []
+    var owners: Dictionary<TypeParameterSymbol, TypeSymbol> = [:]
+
+    /// Whether one operand's type was left out, as it gives the type
+    /// parameters it shares with the other's other arguments: 'Box<Int>' and
+    /// 'Box<String>'.
+    var isPartial = false
+
+    var isGeneric: Bool => functions.contains(where: { $0.isGenericOperator })
+
+    /// Notes what an owner's type parameters stand for, unless they stand
+    /// for something else already.
+    mutating fn take(_ substitution: TypeSubstitution) -> Bool {
+        for parameter in substitution.parameters {
+            if let known = owners[parameter], !known.equals(substitution.apply(parameter)) {
+                isPartial = true
+                return false
+            }
+        }
+
+        for parameter in substitution.parameters {
+            owners[parameter] = substitution.apply(parameter)
+        }
+
+        return true
+    }
+
+    mutating fn add(_ function: FunctionSymbol) {
+        if !functions.contains(where: { $0 === function }) {
+            functions.append(function)
+        }
+    }
+}
+
+extension Binder {
+    /// 'a + b', 'a != b' by a generic '==', or '-a', by an operator with type
+    /// parameters or a 'where' clause of its own; none where no such operator
+    /// is the one for these operands.
+    fn bindGenericBinary(_ syntax: SyntaxNode, _ kind: BinaryOperatorKind, _ symbol: String, _ left: BoundExpression, _ right: BoundExpression, _ expectedType: TypeSymbol?) -> BoundExpression? {
+        if let called = bindGenericOperator(syntax, symbol, [left, right], .Infix, expectedType) {
+            return called
+        }
+
+        // '!=' from a generic '==', and '>', '<=' and '>=' from a generic
+        // '<', where they give a Bool and no operator is declared for them.
+        guard kind == .NotEqual || Binder.isDerivedFromLess(kind) else {
+            return none
+        }
+
+        let basis = kind == .NotEqual ? "==" : "<"
+        guard compilation.genericOperators.contains(basis) else {
+            return none
+        }
+
+        if let own = findUserOperator(symbol, left.type, right.type, leftLiteral: left is BoundLiteral, rightLiteral: right is BoundLiteral), !Binder.isProtocolExtensionMember(own.method) {
+            return none
+        }
+
+        let swapped = kind == .GreaterThan || kind == .LessThanOrEqual
+        guard let called = bindGenericOperator(syntax, basis, swapped ? [right, left] : [left, right], .Infix, core.bool), called.type.equals(core.bool) else {
+            return none
+        }
+
+        return kind == .GreaterThan ? called : BoundUnaryOperator(syntax, core.bool, .Not, called)
+    }
+
+    /// The operator called with its operands, where the one for them is
+    /// generic.
+    fn bindGenericOperator(_ syntax: SyntaxNode, _ symbol: String, _ operands: BoundExpression[>..], _ fixity: OperatorFixity, _ expectedType: TypeSymbol?) -> BoundExpression? {
+        guard compilation.genericOperators.contains(symbol), let found = genericOperator(syntax, symbol, operands, fixity) else {
+            return none
+        }
+
+        // Once more, to say what is ambiguous, and then the call.
+        let outer = TypeSubstitution(found.candidates.owners)
+        let group = BoundFunctionGroup(syntax, operatorReceiver(syntax, found.function, outer), found.candidates.functions)
+        group.substitution = outer
+        let saved = ownerTypeParameters
+        ownerTypeParameters = []
+        defer {
+            ownerTypeParameters = saved
+        }
+
+        return bindResolvedCall(syntax, group, operands, [], [], expectedType, outer)
+    }
+
+    /// The operator for the operands by the rule a call's overloads are
+    /// chosen by, where it is a generic one. An exact operator wins over it
+    /// there, and is then findUserOperator's.
+    fn genericOperator(_ syntax: SyntaxNode, _ symbol: String, _ operands: BoundExpression[>..], _ fixity: OperatorFixity) -> (function: FunctionSymbol, candidates: OperatorCandidates)? {
+        let first = operatorCandidates(symbol, operands, fixity, reversed: false)
+        if let chosen = genericChosen(syntax, operands, first) {
+            return (function: chosen, candidates: first)
+        }
+
+        if !first.isPartial {
+            return none
+        }
+
+        let second = operatorCandidates(symbol, operands, fixity, reversed: true)
+        return genericChosen(syntax, operands, second).map { (function: $0, candidates: second) }
+    }
+
+    fn genericChosen(_ syntax: SyntaxNode, _ operands: BoundExpression[>..], _ candidates: OperatorCandidates) -> FunctionSymbol? {
+        if !candidates.isGeneric {
+            return none
+        }
+
+        let saved = ownerTypeParameters
+        ownerTypeParameters = []
+        diagnosticBag.suppress()
+        let chosen = resolveOverload(candidates.functions, operands, [], syntax, TypeSubstitution(candidates.owners))
+        diagnosticBag.unsuppress()
+        ownerTypeParameters = saved
+        isGuess = false
+        isResultGuess = false
+        guard let function = chosen, function.isGenericOperator else {
+            return none
+        }
+
+        return function
+    }
+
+    /// What a protocol's operator is called through, the conforming type, as
+    /// a static function of it is; none for a type's own.
+    fn operatorReceiver(_ syntax: SyntaxNode, _ function: FunctionSymbol, _ owners: TypeSubstitution) -> BoundExpression? {
+        guard let declaring = Binder.declaringTypeOf(function), declaring.typeKind == .Protocol, let own = declaring.selfTypeParameter else {
+            return none
+        }
+
+        return BoundTypeExpression(syntax, owners.apply(own))
+    }
+
+    /// Every operator of the name and of as many operands that the operands'
+    /// types have where this file sees it: a type's own and its
+    /// superclasses', what extensions give it, a protocol's it conforms to or
+    /// is constrained to.
+    fn operatorCandidates(_ symbol: String, _ operands: BoundExpression[>..], _ fixity: OperatorFixity, reversed: Bool) -> OperatorCandidates {
+        var found = OperatorCandidates()
+        for i in 0..<operands.count {
+            let type = operands[reversed ? operands.count - 1 - i : i].type
+            let fits = { (member: Symbol) in
+                guard let function = member as? FunctionSymbol, function.functionKind == .Operator else {
+                    return false
+                }
+
+                return function.name == symbol && function.fixity == fixity && function.parameters.count == operands.count && self.reaches(function)
+            }
+
+            if AssociatedTypes.isAbstract(type) {
+                for proto in constraintProtocols(type) {
+                    collectOperators(proto, type, &found, fits)
+                }
+
+                continue
+            }
+
+            if let array = type as? ArrayTypeSymbol {
+                if let members = compilation.lookupArrayMember(array, symbol, conversions.equivalence, seen: fits), members.owner != none, found.take(members.substitution) {
+                    for member in members.members {
+                        found.add(member as! FunctionSymbol)
+                    }
+                }
+
+                continue
+            }
+
+            guard let named = type as? NamedTypeSymbol else {
+                continue
+            }
+
+            for owner in Binder.operatorOwners(named) {
+                var members: FunctionSymbol[>..] = []
+                let substitution = TypeSubstitution.forType(owner)
+                for member in owner.originalDefinition.members {
+                    guard fits(member), let function = member as? FunctionSymbol else {
+                        continue
+                    }
+
+                    if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(substitution, conversions.equivalence) != none {
+                        continue
+                    }
+
+                    if let derivation = compilation.getDerivation(function), !Conversions.satisfies(owner, derivation.proto) {
+                        continue
+                    }
+
+                    members.append(function)
+                }
+
+                if !members.isEmpty && found.take(substitution) {
+                    for function in members {
+                        found.add(function)
+                    }
+                }
+            }
+
+            if named.typeKind != .Protocol {
+                for proto in protocolsConformedToBy(named) {
+                    collectOperators(proto, type, &found, { fits($0) && !(($0 as? FunctionSymbol)?.isAbstract ?? true) })
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The operators a protocol requires or gives, for a type that conforms.
+    fn collectOperators(_ proto: NamedTypeSymbol, _ conformer: TypeSymbol, _ found: inout OperatorCandidates, _ fits: (Symbol) -> Bool) {
+        var members: FunctionSymbol[>..] = []
+        for member in proto.members {
+            guard fits(member), let function = member as? FunctionSymbol else {
+                continue
+            }
+
+            if let named = conformer as? NamedTypeSymbol {
+                if let extended = function.containingSymbol as? ExtensionSymbol, extended.isConstrained, extended.unmet(by: named, through: proto, conversions.equivalence) != none {
+                    continue
+                }
+
+                if !Conversions.satisfies(named, proto, conversions.equivalence) {
+                    continue
+                }
+            }
+
+            members.append(function)
+        }
+
+        guard !members.isEmpty, let own = proto.originalDefinition.selfTypeParameter else {
+            return
+        }
+
+        var map = [own: conformer]
+        let arguments = TypeSubstitution.forType(proto)
+        for parameter in arguments.parameters {
+            map[parameter] = arguments.apply(parameter)
+        }
+
+        if found.take(TypeSubstitution(map)) {
+            for function in members {
+                found.add(function)
+            }
+        }
+    }
+
+    /// Why no generic operator of the name takes the operands, for the error
+    /// that none does: the first one's reason, '; '+(a: Wrap, b: T)': ...'.
+    fn genericOperatorHint(_ symbol: String, _ operands: BoundExpression[>..], _ fixity: OperatorFixity) -> String {
+        guard compilation.genericOperators.contains(symbol) else {
+            return ""
+        }
+
+        let candidates = operatorCandidates(symbol, operands, fixity, reversed: false)
+        guard let generic = candidates.functions.first(where: { $0.isGenericOperator }) else {
+            return ""
+        }
+
+        let saved = ownerTypeParameters
+        ownerTypeParameters = []
+        let cost = score(generic, operands, [], TypeSubstitution(candidates.owners), byHeaders: false, supertypes: true)
+        ownerTypeParameters = saved
+        guard cost == none, let why = rejection else {
+            return ""
+        }
+
+        return "; '\(Binder.signature(generic))' does not take them: \(why)"
+    }
+}

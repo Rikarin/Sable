@@ -309,6 +309,84 @@ public abstract class SilType: Hashable, Formattable {
         return false
     }
 
+    /// Whether a union in two types, one as unspecialised code holds it, has
+    /// a case in a box in one only: 'More' of an 'Either<Chain>' whose
+    /// 'Chain' holds an 'Either<Chain>', which of an 'Either<T>' no code
+    /// compiled once knows (#1084).
+    public static fn boxesDiffer(_ a: SilType, _ b: SilType) -> Bool {
+        if a == b || !(SilType.mentionsOpaque(a) || SilType.mentionsOpaque(b)) {
+            return false
+        }
+
+        var seen: (SilType, SilType)[>..] = []
+        return SilType.boxesDiffer((a as? AddressType)?.pointee ?? a, (b as? AddressType)?.pointee ?? b, &seen)
+    }
+
+    static fn boxesDiffer(_ a: SilType, _ b: SilType, _ seen: inout (SilType, SilType)[>..]) -> Bool {
+        if a == b || a is OpaqueType || b is OpaqueType {
+            return false
+        }
+
+        if let x = a as? AddressType, let y = b as? AddressType {
+            return SilType.boxesDiffer(x.pointee, y.pointee, &seen)
+        }
+
+        if let x = a as? ArrayType, let y = b as? ArrayType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? SliceType, let y = b as? SliceType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? FixedArrayType, let y = b as? FixedArrayType {
+            return SilType.boxesDiffer(x.element, y.element, &seen)
+        }
+
+        if let x = a as? TupleType, let y = b as? TupleType, x.elements.count == y.elements.count {
+            for i in 0..<x.elements.count {
+                if SilType.boxesDiffer(x.elements[i], y.elements[i], &seen) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        if seen.contains(where: { $0.0 === a && $0.1 === b }) {
+            return false
+        }
+
+        seen.append((a, b))
+        if let x = a as? EnumType, let y = b as? EnumType, x.cases.count == y.cases.count {
+            for i in 0..<x.cases.count {
+                if let p = x.cases[i].payload, let q = y.cases[i].payload {
+                    if SilType.isBox(p) != SilType.isBox(q) || SilType.boxesDiffer(p, q, &seen) {
+                        return true
+                    }
+                }
+            }
+        } else if let x = a as? StructType, let y = b as? StructType, x.fields.count == y.fields.count {
+            return SilType.fieldsBoxesDiffer(x.fields, y.fields, &seen)
+        } else if let x = a as? ClassType, let y = b as? ClassType, x.fields.count == y.fields.count {
+            return SilType.fieldsBoxesDiffer(x.fields, y.fields, &seen)
+        }
+
+        return false
+    }
+
+    static fn isBox(_ type: SilType) -> Bool => (type as? ClassType)?.boxed != none
+
+    static fn fieldsBoxesDiffer(_ x: (name: String, type: SilType)[>..], _ y: (name: String, type: SilType)[>..], _ seen: inout (SilType, SilType)[>..]) -> Bool {
+        for i in 0..<x.count {
+            if SilType.boxesDiffer(x[i].type, y[i].type, &seen) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     static fn sameFields(_ x: (name: String, type: SilType)[>..], _ y: (name: String, type: SilType)[>..], _ opaqueOnly: Bool) -> Bool {
         for i in 0..<x.count {
             if x[i].name != y[i].name || !SilType.sameErasingOpaque(x[i].type, y[i].type, opaqueOnly: opaqueOnly) {
@@ -972,6 +1050,22 @@ public final class TupleType: SilType {
     }
 }
 
+/// What a generic type's conformance asks of one of its type arguments, by
+/// index, for an instance to have it: what a record says, which an instance
+/// made as the program runs is asked by. 'T' is a type as whoever holds the
+/// requirement has one: a symbol, or lowered.
+@frozen
+public union ArgumentRequirement<T> {
+    /// 'where T: P', the protocol by its qualified name.
+    Conforms(argument: Int, protocolName: String)
+
+    /// 'where T == Int', a type that mentions none of the type's parameters.
+    Is(argument: Int, type: T)
+
+    /// 'where A == B', another of the type's arguments.
+    Same(argument: Int, other: Int)
+}
+
 /// A named type a module declares: a struct, an enum or a class.
 public abstract class NominalType: SilType {
     public let name: String
@@ -992,15 +1086,19 @@ public abstract class NominalType: SilType {
     public var conformances: String[>..] = []
 
     /// A generic type's conformances that hold only where its type
-    /// arguments conform to protocols ('extension Box: P where T: P'), each
-    /// with what they must conform to, by argument index: what an instance
-    /// made at run time is given records by (#297). An instance whose
+    /// arguments meet a condition ('extension Box: P where T: P', 'where T
+    /// == Int'), each with what it asks of them: what an instance made at
+    /// run time is given records by (#297, #1031). An instance whose
     /// arguments are known has those that hold among 'conformances'.
-    public var conditionalConformances: (protocolName: String, requirements: (argument: Int, protocolName: String)[>..])[>..] = []
+    @allow(reference_cycle)
+    public var conditionalConformances: (protocolName: String, requirements: ArgumentRequirement<SilType>[>..])[>..] = []
 
     /// A generic type's instance: its type arguments, as its metadata lists
     /// them — what metadata made at run time will be cached by (#297);
-    /// empty for any other type.
+    /// empty for any other type. A type may be reached from them again, as
+    /// from its members ('union Tree { Branch(Tree[>..]) }'): its owner's
+    /// deinit empties both (SilTypeOwner, letGo).
+    @allow(reference_cycle)
     public var typeArguments: SilType[>..] = []
 
     init(_ name: String) {
@@ -1015,6 +1113,7 @@ public abstract class NominalType: SilType {
     /// with a case that holds an array of it, is reached from itself.
     open fn letGo() {
         typeArguments = []
+        conditionalConformances = []
     }
 }
 
@@ -1055,6 +1154,8 @@ public final class SilTypeOwner {
 /// A struct: named fields laid out inline, in order. Declared in SIL text
 /// as 'sil_struct Point { x: $Int, y: $Int }'.
 public final class StructType: NominalType {
+    // May lead back to the type: its owner's deinit empties them (letGo).
+    @allow(reference_cycle)
     public var fields: (name: String, type: SilType)[>..] = []
 
     /// A move-only struct's deinit, run as a value of it is destroyed,
@@ -1164,6 +1265,8 @@ public final class InlinePointerType: SilType {
 /// are one tuple. Unions, enums and optionals all lower to it. Declared as
 /// 'sil_enum Shape { Circle($F64), Empty }'.
 public final class EnumType: NominalType {
+    // May lead back to the type: its owner's deinit empties them (letGo).
+    @allow(reference_cycle)
     public var cases: (name: String, payload: SilType?)[>..] = []
 
     /// A union case's payload fields' names, by case, for a debugger to
@@ -1213,6 +1316,8 @@ public final class EnumType: NominalType {
 /// likewise starts with its superclass's methods, an override in its base
 /// method's slot.
 public final class ClassType: NominalType {
+    // May lead back to the type: its owner's deinit empties them (letGo).
+    @allow(reference_cycle)
     public var fields: (name: String, type: SilType)[>..] = []
 
     /// What a box's name starts with: 'Box$of$Int', the one a captured 'Int' lives in.

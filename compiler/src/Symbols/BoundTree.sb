@@ -41,7 +41,7 @@ public abstract class BoundNode: Hashable {
         hasher.combine(serial)
     }
 
-    public abstract var children: BoundNode[>..] { get }
+    public open abstract var children: BoundNode[>..] { get }
 }
 
 /// Open, with a public initialiser, as SIL lowering makes expressions of
@@ -234,10 +234,22 @@ public final class BoundLocalAccess: BoundExpression {
     /// True where a test in scope has established a narrower type.
     public let isNarrowed: Bool
 
+    /// True where that test asked for an optional, 'x is Dog?', which an
+    /// 'x' that is 'none' is as well (Narrowing.asksOptional).
+    public let asksOptional: Bool
+
     public init(_ syntax: SyntaxNode, _ local: LocalSymbol, narrowed: TypeSymbol? = none) {
         self.local = local
         isNarrowed = narrowed != none
+        asksOptional = false
         super.init(syntax, narrowed ?? local.type)
+    }
+
+    init(_ syntax: SyntaxNode, _ local: LocalSymbol, _ narrowing: Narrowing?) {
+        self.local = local
+        isNarrowed = narrowing != none
+        asksOptional = narrowing?.asksOptional ?? false
+        super.init(syntax, narrowing?.type ?? local.type)
     }
 
     public override var isAssignable: Bool => local.isMutable
@@ -251,10 +263,22 @@ public final class BoundParameterAccess: BoundExpression {
     /// True where a test in scope has established a narrower type.
     public let isNarrowed: Bool
 
+    /// True where that test asked for an optional, 'x is Dog?', which an
+    /// 'x' that is 'none' is as well (Narrowing.asksOptional).
+    public let asksOptional: Bool
+
     public init(_ syntax: SyntaxNode, _ parameter: ParameterSymbol, narrowed: TypeSymbol? = none) {
         self.parameter = parameter
         isNarrowed = narrowed != none
+        asksOptional = false
         super.init(syntax, narrowed ?? parameter.type)
+    }
+
+    init(_ syntax: SyntaxNode, _ parameter: ParameterSymbol, _ narrowing: Narrowing?) {
+        self.parameter = parameter
+        isNarrowed = narrowing != none
+        asksOptional = narrowing?.asksOptional ?? false
+        super.init(syntax, narrowing?.type ?? parameter.type)
     }
 
     public override var isAssignable: Bool => parameter.modifier == .InOut || parameter.modifier == .Out
@@ -274,6 +298,14 @@ public final class BoundFieldAccess: BoundExpression {
     /// field's value, not that value wrapped again.
     public var flattensChain: Bool = false
 
+    /// The receiver is an object by what a 'where' clause around says of its
+    /// type, 'extension Keeper where T: Widget' (#1063).
+    public var isOfObject: Bool = false
+
+    /// Whether what is written goes into an object, which need not be in a
+    /// place that can change.
+    public var writesObject: Bool => isOfObject || (receiver?.type.isReferenceType ?? false)
+
     public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ field: FieldSymbol, type: TypeSymbol? = none) {
         self.receiver = receiver
         self.field = field
@@ -292,7 +324,7 @@ public final class BoundFieldAccess: BoundExpression {
                 return true
             }
 
-            return self.field.isStatic || receiver.type.isReferenceType || receiver.isAssignable
+            return self.field.isStatic || writesObject || receiver.isAssignable
         }
     }
 
@@ -537,6 +569,9 @@ public final class BoundBinaryOperator: BoundExpression {
 public final class StructuralComparison {
     public let left: LocalSymbol
     public let right: LocalSymbol
+
+    // Bound before the operator it is for, and never within itself.
+    @sideways
     public let equal: BoundExpression
 
     public init(_ left: LocalSymbol, _ right: LocalSymbol, _ equal: BoundExpression) {
@@ -887,6 +922,14 @@ public final class BoundIndexAccess: BoundExpression {
     /// What the subscript's type's parameters stand for here.
     public var substitution: TypeSubstitution = .empty
 
+    /// The receiver is an object by what a 'where' clause around says of its
+    /// type, 'extension Keeper where T: Widget' (#1063).
+    public var isOfObject: Bool = false
+
+    /// Whether what is written goes into an object, which need not be in a
+    /// place that can change.
+    public var writesObject: Bool => isOfObject || receiver.type.isReferenceType
+
     public init(_ syntax: SyntaxNode, _ type: TypeSymbol, _ receiver: BoundExpression, _ indices: BoundExpression[>..]) {
         self.receiver = receiver
         self.indices = indices
@@ -899,7 +942,7 @@ public final class BoundIndexAccess: BoundExpression {
                 return false
             }
 
-            return receiver.type.isReferenceType || receiver.isAssignable
+            return writesObject || receiver.isAssignable
         }
     }
 
@@ -1512,6 +1555,11 @@ public final class BoundFunctionGroup: BoundExpression {
 
     /// True when the receiver was reached through '?.'.
     var isOptionalChain: Bool = false
+
+    /// The type around whose members these are, where they were named alone
+    /// and not through a receiver: one of them taken as a value is taken
+    /// through 'self'.
+    var memberOf: NamedTypeSymbol? = none
 
     public init(_ syntax: SyntaxNode, _ receiver: BoundExpression?, _ candidates: FunctionSymbol[>..]) {
         self.receiver = receiver

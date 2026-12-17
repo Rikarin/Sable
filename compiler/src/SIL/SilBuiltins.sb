@@ -251,11 +251,11 @@ public struct SilBuiltins {
     /// on a slice ('[T:]') as on an array; those that change the count work
     /// on an array alone.
     public static let arrayOperations: String[>..] = [
-        "array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique",
+        "array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_element_ref",
         "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice",
         "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_append_room", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
-        "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_append_all", "array_shares", "array_init_once",
-        "array_unshare", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore",
+        "slice_return_range", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_take_or_copy", "array_append_all", "array_append_taken", "array_shares", "array_init_once",
+        "array_unshare", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore", "fixed_lend_end",
     ]
 
     /// The prefix of the wrapping forms of integer arithmetic
@@ -420,6 +420,12 @@ public struct SilBuiltins {
             }
 
             return none
+        }
+
+        // A slice lent of an inline array of @noncopy elements given back,
+        // nothing left holding it, or a trap (#1086).
+        if name == "fixed_lend_end" {
+            return count == 1 && operands[0] is SliceType ? Signature([operands[0]], .unit, consumed: [0]) : none
         }
 
         if name == "fixed_restore" {
@@ -639,6 +645,17 @@ public struct SilBuiltins {
             return count == 1 && operands[0] is AddressType ? Signature([operands[0]], .int) : none
         }
 
+        // Where a field of the object that the variable at the address keeps
+        // is ('&c.n'; '&z' of a 'z' closures share, in its box): good while
+        // the variable keeps it, and no reference to the object of its own.
+        if let field = SilBuiltins.keptField(name) {
+            if count == 1, let keeper = operands[0] as? AddressType, let object = keeper.pointee as? ClassType, field < object.fields.count {
+                return Signature([keeper], .address(object.fields[field].type))
+            }
+
+            return none
+        }
+
         // Where a value's storage is, or an array's elements (made the only
         // reference to them), or a slice's, for C; and the end of what is
         // done there, after which the storage may hold anything. What a
@@ -737,6 +754,29 @@ public struct SilBuiltins {
         }
 
         return SilBuiltins.arraySignature(name, operands)
+    }
+
+    static let keptFieldPrefix: String = "kept_field_address:"
+
+    /// What the slot that keeps an object for a reference to a field of it is called.
+    static let keeperName: String = "$object"
+
+    /// The builtin that is the address of the field in the object its
+    /// operand, a slot, keeps.
+    public static fn keptFieldName(_ field: Int) -> String => "\(keptFieldPrefix)\(field)"
+
+    /// The field such a builtin is the address of; none for another.
+    public static fn keptField(_ name: String) -> Int? {
+        return name.hasPrefix(keptFieldPrefix) ? name.slice(from: keptFieldPrefix.count, to: name.count).toInt() : none
+    }
+
+    /// Whether an instruction is one.
+    static fn isKeptField(_ instruction: SilValue) -> Bool {
+        if let builtin = instruction as? BuiltinInst {
+            return SilBuiltins.keptField(builtin.name) != none
+        }
+
+        return false
     }
 
     /// The inline array at an address that is the operand: what the
@@ -858,6 +898,16 @@ public struct SilBuiltins {
                 }
             }
 
+            // Where an element is, only to read ('&items[0]' of an array a
+            // 'T&' parameter lends): the buffer left as it is, shared or
+            // not, the index checked. Good while nothing changes the array,
+            // which the access the reference holds to it sees to.
+            case "array_element_ref" => {
+                if let element = SilBuiltins.element(operands, 0, true) {
+                    return Signature([operands[0], .int], .address(element))
+                }
+            }
+
             case "array_remove_last" => {
                 if let element = SilBuiltins.growing(operands, true) {
                     return Signature([operands[0]], element)
@@ -928,6 +978,24 @@ public struct SilBuiltins {
             case "array_take" => {
                 if let taken = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
                     return Signature([operands[0], .int], taken)
+                }
+            }
+
+            // An element moved out, a hole left where it was, or, where the
+            // last operand says the array is not the only reference to its
+            // buffer, copied ('TakeWalked').
+            case "array_take_or_copy" => {
+                if count == 3, SilBuiltins.isInt(operands[1]), operands[2] == .bool, let taken = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], .int, .bool], taken)
+                }
+            }
+
+            // The elements of a view that is the only reference to the whole
+            // of its buffer moved to the end at once, or copied where it is
+            // not; the view consumed ('TakeAppended').
+            case "array_append_taken" => {
+                if count == 2, let taken = SilBuiltins.element(operands, 0, true, arrayOnly: true) {
+                    return Signature([operands[0], SliceType(taken)], .unit, consumed: [1])
                 }
             }
 

@@ -5,6 +5,7 @@ module Main
 // node's reference (the header it is in) is kept by its place in the dump.
 
 import Compiler.CodeGen
+import Compiler.Syntax
 import Sable.Collections
 import Sable.Text
 
@@ -38,9 +39,7 @@ extension Bindgen {
         }
 
         for node in all {
-            if ClangJson.kind(node) == "EnumDecl" {
-                context.enumDecls.insert(ClangJson.id(node))
-            }
+            Bindgen.noteEnums(node, context)
         }
 
         // The header's own declarations: clang marks those of an included
@@ -127,7 +126,7 @@ extension Bindgen {
 
         var asked: String[>..] = []
         for m in macros {
-            if (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
+            if m.isUtf8 && (Bindgen.integerLiteral(m.body) == none || Bindgen.isUnsignedLiteral(m.body)) && Bindgen.stringLiterals(m.body) == none && Bindgen.mayBeExpression(m.body) {
                 asked.append(m.name)
             }
         }
@@ -177,8 +176,6 @@ extension Bindgen {
                 context.enums[id] = Bindgen.identifier(name)
                 context.enumByName["enum " + name] = Bindgen.identifier(name)
                 context.kinds[Bindgen.identifier(name)] = name.contains("FlagBits") ? .Flags : .Enum
-            } else {
-                context.enumIds.insert(id)
             }
         }
 
@@ -194,7 +191,7 @@ extension Bindgen {
                 continue
             }
 
-            let pointee = spelled.slice(from: 0, to: spelled.utf8Count - 1)
+            let pointee = Lexer.slice(spelled, 0, spelled.utf8Count - 1)
             guard !pointee.contains(character: '*'), let table = context.structByName[pointee.trimmed()] else {
                 continue
             }
@@ -242,45 +239,50 @@ extension Bindgen {
         }
 
         // Objective-C's classes and protocols: a type of each the headers declare, any other an object.
-        for node in all {
-            // '@class C' and '@protocol P;' declare them too, with nothing in them.
+        for i in 0..<all.count {
+            let node = all[i]
+            // '@class C' and '@protocol P;' declare them too, before they are defined or after: the
+            // declaration that says most is the definition.
             let kind = ClangJson.kind(node)
             if kind == "ObjCInterfaceDecl", let objcClass = ClangJson.string(node, "name") {
-                let superclass = ClangJson.get(node, "super")
-                if context.objcClasses[objcClass] == none || ClangJson.has(node, "inner") || (ClangJson.isObject(superclass) && ClangJson.count(superclass) > 0) {
+                if context.objcClasses[objcClass].map({ Bindgen.declares($0) < Bindgen.declares(node) }) ?? true {
                     context.objcClasses[objcClass] = node
                 }
             } else if kind == "ObjCProtocolDecl", let objcProtocol = ClangJson.string(node, "name") {
-                if context.objcProtocols[objcProtocol] == none || ClangJson.has(node, "inner") || ClangJson.has(node, "protocols") {
+                if context.objcProtocols[objcProtocol].map({ Bindgen.declares($0) < Bindgen.declares(node) }) ?? true {
                     context.objcProtocols[objcProtocol] = node
                 }
+            }
+
+            if kind == "ObjCInterfaceDecl" || kind == "ObjCProtocolDecl" || kind == "ObjCCategoryDecl" {
+                Bindgen.noteNullable(node, files[i], context)
             }
         }
 
         // Those '--bind' names, of any header read, else the headers' own.
         var whole = Set<String>()
+        var messagesAsked: (String, String, String)[>..] = []
         for given in options.bind {
             let named = given.trimmed()
             let bytes = named.utf8Bytes()
             if bytes.count > 3 && (bytes[0] == 0x2D || bytes[0] == 0x2B) && bytes[1] == 0x5B && named.hasSuffix("]"), let space = named.firstIndex(of: " ") {
                 // '-[Class selector]', '+[Class selector]'.
-                let objcClass = named.slice(from: 2, to: space.utf8Offset)
-                var messages = context.objcMessages[objcClass] ?? Set()
-                messages.insert(named.slice(from: 0, to: 1) + named.slice(from: space.utf8Offset + 1, to: bytes.count - 1).trimmed())
-                context.objcMessages[objcClass] = messages
+                let objcClass = Lexer.slice(named, 2, space.utf8Offset)
+                let message = Lexer.slice(named, 0, 1) + Lexer.slice(named, space.utf8Offset + 1, bytes.count - 1).trimmed()
+                messagesAsked.append((named, objcClass, message))
             } else if let dot = named.firstIndex(of: ".") {
                 // 'Class.name'.
-                let objcClass = named.slice(from: 0, to: dot.utf8Offset)
-                var messages = context.objcMessages[objcClass] ?? Set()
-                messages.insert(named.slice(from: dot.utf8Offset, to: bytes.count))
-                context.objcMessages[objcClass] = messages
+                let objcClass = Lexer.slice(named, 0, dot.utf8Offset)
+                messagesAsked.append((named, objcClass, Lexer.slice(named, dot.utf8Offset, bytes.count)))
             } else {
                 whole.insert(named)
             }
         }
 
-        for name in whole {
-            context.objcMessages.remove(name)
+        for (_, name, message) in messagesAsked {
+            if !whole.contains(name) {
+                context.objcMessages.modify(name, default: Set()) { $0.insert(message) }
+            }
         }
 
         for node in options.bind.isEmpty ? own : all {
@@ -296,6 +298,28 @@ extension Bindgen {
                     context.kinds[Bindgen.identifier(name)] = .Handle
                 }
             }
+        }
+
+        // One that is of nothing the headers declare is no binding of what was asked for.
+        let categories = Bindgen.categories(all)
+        var unknown: String[>..] = []
+        for given in options.bind {
+            let name = given.trimmed()
+            if whole.contains(name) && !context.objcBound.contains(name) {
+                unknown.append("'\(name)'")
+            }
+        }
+
+        for (named, name, message) in messagesAsked {
+            let isClass = context.objcClasses[name] != none
+            guard let declared = context.objcClasses[name] ?? context.objcProtocols[name], Bindgen.messages(declared, isClass, context, categories).contains(where: { Bindgen.isNamed($0, Set([message])) }) else {
+                unknown.append("'\(named)'")
+                continue
+            }
+        }
+
+        if !unknown.isEmpty {
+            throw BindgenError("the headers declare no class, protocol or message named \(unknown.joined(separator: ", ")), which '--bind' asks for")
         }
 
         // Handles: a typedef of a pointer to a struct nothing defines.
@@ -316,7 +340,7 @@ extension Bindgen {
 
             let spelled = Bindgen.strip(Bindgen.qualType(node))
             ownTypedefs.insert(name)
-            let pointee = spelled.hasSuffix("*") ? spelled.slice(from: 0, to: spelled.utf8Count - 1) : ""
+            let pointee = spelled.hasSuffix("*") ? Lexer.slice(spelled, 0, spelled.utf8Count - 1) : ""
             if spelled.hasPrefix("struct ") && spelled.hasSuffix("*") && !pointee.contains(character: '*') && context.structByName[pointee.trimmed()] == none {
                 context.named[name] = Mapped.of(Bindgen.identifier(name)).withPointer()
                 context.kinds[Bindgen.identifier(name)] = .Handle
@@ -528,18 +552,20 @@ extension Bindgen {
                 // of another type ('0x16762004u' is an unsigned int's).
                 var value = next
                 if let text = Bindgen.firstValue(constant) {
-                    value = (try? Int.parse(text)) ?? 0
+                    // One past Int's, of an enum of an unsigned 64-bit integer, is its bits.
+                    value = (try? Int.parse(text)) ?? (try? U64.parse(text)).map { $0 unchecked as Int } ?? 0
                 }
 
                 next = value &+ 1
                 values.append((Bindgen.nameOf(constant), value))
             }
 
+            let raw = Bindgen.enumInteger(node, context, unbindable)
             guard let name = context.enums[id] else {
                 for (constant, value) in values {
                     if bound.insert(constant) {
-                        constants.append("public let \(Bindgen.identifier(constant)): CInt = \(Bindgen.asCInt(value))\n")
-                        constantTypes[constant] = "CInt"
+                        constants.append("public let \(Bindgen.identifier(constant)): \(raw) = \(Bindgen.enumValue(value, raw))\n")
+                        constantTypes[constant] = raw
                     }
                 }
 
@@ -550,13 +576,6 @@ extension Bindgen {
                 continue
             }
 
-            // Its integer: the type it is fixed to ('enum Shade : NSInteger', a CLong), else C's int.
-            var raw = "CInt"
-            let fixed = ClangJson.get(node, "fixedUnderlyingType")
-            if let spelled = ClangJson.string(fixed, "desugaredQualType") ?? ClangJson.string(fixed, "qualType"), let mapped = Bindgen.mapSpelling(Bindgen.strip(spelled), context, unbindable, 0).sable, Bindgen.isInteger(mapped) {
-                raw = mapped
-            }
-
             var caseNames: String[>..] = []
             for (constant, _) in values {
                 caseNames.append(Bindgen.identifier(constant))
@@ -564,9 +583,10 @@ extension Bindgen {
 
             context.cases[name] = caseNames
             if context.kinds[name] == .Flags {
-                body.append("\n/// C's flags '\(name)': any set of them.\n@flags\npublic enum \(name): U32 {\n")
+                let bits = Bindgen.enumLayout(node, context, 0).size * 8
+                body.append("\n/// C's flags '\(name)': any set of them.\n@flags\npublic enum \(name): U\(bits) {\n")
                 for (constant, value) in values {
-                    body.append("    \(Bindgen.identifier(constant)) = \(value unchecked as U32)\n")
+                    body.append("    \(Bindgen.identifier(constant)) = \((value unchecked as U64) & (U64.max >> (64 - bits as U64)))\n")
                 }
 
                 body.append("}\n")
@@ -578,7 +598,7 @@ extension Bindgen {
             body.append("public struct \(name): Equatable {\n    public var rawValue: \(raw)\n\n")
             body.append("    public init(rawValue: \(raw)) {\n        self.rawValue = rawValue\n    }\n\n")
             for (constant, value) in values {
-                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(raw == "CInt" ? Bindgen.asCInt(value) : value))\n")
+                body.append("    public static var \(Bindgen.identifier(constant)): \(name) => \(name)(rawValue: \(Bindgen.enumValue(value, raw)))\n")
             }
 
             body.append("\n    public operator == (lhs: \(name), rhs: \(name)) -> Bool => lhs.rawValue == rhs.rawValue\n}\n")
@@ -644,7 +664,7 @@ extension Bindgen {
         }
 
         if !context.objcBound.isEmpty {
-            Bindgen.objc(body, all, context, unbindable, &skipped)
+            Bindgen.objc(body, categories, context, unbindable, &skipped)
         }
 
         // Function-pointer typedefs: the CFunction type, by their name.
@@ -733,7 +753,7 @@ extension Bindgen {
                     }
 
                     let header = Bindgen.mapField(f, context, unbindable).sable ?? ""
-                    if header.hasPrefix("RawPtr<") && headers[header.slice(from: 7, to: header.utf8Count - 1)] != none {
+                    if header.hasPrefix("RawPtr<") && headers[Lexer.slice(header, 7, header.utf8Count - 1)] != none {
                         starts = (Bindgen.identifier(Bindgen.nameOf(f)), header)
                         break
                     }
@@ -805,7 +825,7 @@ extension Bindgen {
 
                         /// Puts 'next' first in this struct's chain, in place of what '\(startField)' pointed at.
                         public mutating fn chain<T: Chainable>(_ next: RawPtr<T>) {
-                            \(startField) = next.cast(to: \(pointer.slice(from: 7, to: pointer.utf8Count - 1)).self)
+                            \(startField) = next.cast(to: \(Lexer.slice(pointer, 7, pointer.utf8Count - 1)).self)
                         }
 
                     """)
@@ -857,15 +877,24 @@ extension Bindgen {
         // The constants: those of anonymous enums, then the header's #defines: a literal integer, a
         // string, a limit of a type, and what clang works out of the others ('SDL_UINT64_C(0x20)',
         // and an unsigned literal, '0x20u', whose type is clang's).
+        var notUtf8 = Set<String>()
         for macro in macros {
             if bound.contains(macro.name) {
                 continue
             }
 
+            // One that is not the header's text, or is another name of one.
+            if !macro.isUtf8 || (Bindgen.otherName(macro.body).map { notUtf8.contains($0) } ?? false) {
+                bound.insert(macro.name)
+                notUtf8.insert(macro.name)
+                skipped.append("macro \(macro.name): its text is not UTF-8")
+                continue
+            }
+
             if !Bindgen.isUnsignedLiteral(macro.body), let text = Bindgen.integerLiteral(macro.body) {
                 let negative = text.hasPrefix("-")
-                let digits = negative ? text.slice(from: 1, to: text.utf8Count) : text
-                let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(digits.slice(from: 2, to: digits.utf8Count)) : (try? Int.parse(digits))
+                let digits = negative ? Lexer.slice(text, 1, text.utf8Count) : text
+                let parsed = digits.hasPrefix("0x") || digits.hasPrefix("0X") ? Bindgen.parseHex(Lexer.slice(digits, 2, digits.utf8Count)) : (try? Int.parse(digits))
                 if let value = parsed, bound.insert(macro.name) {
                     constants.append("public let \(Bindgen.identifier(macro.name)): Int = \(negative ? 0 &- value : value)\n")
                     constantTypes[macro.name] = "Int"
@@ -1055,7 +1084,7 @@ extension Bindgen {
     static fn parseHex(_ digits: String) -> Int? {
         var significant = digits
         while significant.utf8Count > 1 && significant.hasPrefix("0") {
-            significant = significant.slice(from: 1, to: significant.utf8Count)
+            significant = Lexer.slice(significant, 1, significant.utf8Count)
         }
 
         if significant.isEmpty || significant.utf8Count > 16 {
@@ -1082,6 +1111,6 @@ extension Bindgen {
             end -= 1
         }
 
-        return name.slice(from: 0, to: end).hasSuffix("Flags")
+        return Lexer.slice(name, 0, end).hasSuffix("Flags")
     }
 }

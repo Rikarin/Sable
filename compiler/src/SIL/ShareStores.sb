@@ -16,7 +16,8 @@ import Sable.Collections
 /// Every address inside an object comes from one of a few instructions: a
 /// class's field ('ref_element_addr'), an element of an array
 /// ('array_element_addr') and the value in an existential's box
-/// ('box_project_unique'); a global's from 'global_addr'. Each names what
+/// ('box_project_unique'), and the field of an object a slot keeps
+/// ('kept_field_address'); a global's from 'global_addr'. Each names what
 /// the address is inside: its owner. The pass follows each such address,
 /// and looks at what is done through it:
 ///
@@ -242,7 +243,7 @@ struct ShareStores {
     /// Builtins given an address that store no reference there.
     static fn storesNothing(_ name: String) -> Bool {
         return SharedStorage.isMarker(name)
-            || name == "ref_is_unique" || name == "array_unshare" || name == "address_to_int" || name == "opaque_free" || name == "array_clear" || name == "share_into" || name == "share_into_at"
+            || name == "ref_is_unique" || name == "array_unshare" || name == "address_to_int" || name == "opaque_free" || name == "array_clear" || name == "share_into" || name == "share_into_at" || name == "array_element_ref"
             // In place, in a buffer that is the only reference: an element is
             // shared into the buffer as it is stored (the code generator), and
             // an element's address is followed as one.
@@ -429,6 +430,8 @@ final class ShareStoresFunction {
                     root = none
                 } else if let element = instruction as? BuiltinInst, element.name == "array_element_addr" || element.name == "array_element_addr_unique" || element.name == "box_project_unique" {
                     root = ShareStoresRoot(address: element, owner: element.operands[0], isLet: false)
+                } else if SilBuiltins.isKeptField(instruction) {
+                    root = ShareStoresRoot(address: instruction, owner: instruction.operands[0], isLet: false)
                 } else if let global = instruction as? GlobalAddrInst {
                     root = ShareStoresRoot(address: global, owner: none, isLet: false)
                 }
@@ -495,12 +498,9 @@ final class ShareStoresFunction {
             for block in function.blocks {
                 for instruction in block.instructions {
                     for operand in instruction.operands {
-                        var list = found[operand] ?? []
-                        if list.isEmpty || !(list[list.count - 1] === instruction) {
-                            list.append(instruction)
+                        if found[operand]?.last !== instruction {
+                            found[operand, default: []].append(instruction)
                         }
-
-                        found[operand] = list
                     }
                 }
             }
@@ -676,14 +676,7 @@ final class ShareStoresFunction {
     }
 
     fn shareBefore(_ store: SilInstruction, _ root: ShareStoresRoot, _ value: SilValue) {
-        var list = before[store] ?? []
-        if let owner = root.owner {
-            list.append(BuiltinInst("share_into", .unit, [owner, value]))
-        } else {
-            list.append(BuiltinInst("share_global", .unit, [value]))
-        }
-
-        before[store] = list
+        before[store, default: []].append(root.owner.map { BuiltinInst("share_into", .unit, [$0, value]) } ?? BuiltinInst("share_global", .unit, [value]))
     }
 
     /// What the root's storage holds, shared once the instruction is done.
@@ -693,25 +686,53 @@ final class ShareStoresFunction {
             return
         }
 
+        // 'var r = &a.node; if c { r = &b.node }; r = node': 'b.node' may not
+        // have been made. Its address is made again, of what the slot keeps,
+        // if it does by then, or of the global.
+        var made: SilInstruction? = none
         if !dominates(root.address, instruction) {
-            fatalError("in \(function.name), the address a \(root.address.opcode) gives is used where it may not have been made")
+            made = ShareStoresFunction.remade(root.address)
+            if made == none {
+                fatalError("in \(function.name), the address a \(root.address.opcode) gives is used where it may not have been made")
+            }
         }
 
         if let call = instruction as? TryApplyInst {
             call.normal = ownEdge(call.normal)
             call.error = ownEdge(call.error)
-            atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], root)
-            atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], root)
+            atStart[call.normal] = ShareStoresFunction.adding(atStart[call.normal] ?? [], root, made)
+            atStart[call.error] = ShareStoresFunction.adding(atStart[call.error] ?? [], root, made.flatMap({ ShareStoresFunction.remade($0) }))
         } else if instruction.isTerminator {
             fatalError("in \(function.name), the address a \(root.address.opcode) gives is used by a \(instruction.opcode)")
         } else {
-            after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], root)
+            after[instruction] = ShareStoresFunction.adding(after[instruction] ?? [], root, made)
         }
     }
 
-    /// The list of a place, with the root's storage shared there if it is not yet.
-    static fn adding(_ list: SilInstruction[>..], _ root: ShareStoresRoot) -> SilInstruction[>..] {
+    /// The address again, of a global or of a field of what a slot keeps;
+    /// none for another.
+    static fn remade(_ address: SilInstruction) -> SilInstruction? {
+        if let global = address as? GlobalAddrInst {
+            return GlobalAddrInst(global.global, (global.type as! AddressType).pointee)
+        }
+
+        if let field = address as? BuiltinInst, SilBuiltins.isKeptField(field) {
+            return BuiltinInst(field.name, field.type, [field.operands[0]])
+        }
+
+        return none
+    }
+
+    /// The list of a place, with the root's storage shared there if it is
+    /// not yet: at 'made', where the root's address is made again for it.
+    static fn adding(_ list: SilInstruction[>..], _ of: ShareStoresRoot, _ made: SilInstruction?) -> SilInstruction[>..] {
         var added = list
+        var root = of
+        if let again = made {
+            added.append(again)
+            root = ShareStoresRoot(address: again, owner: of.owner, isLet: of.isLet)
+        }
+
         if !added.contains(where: { i in
             i.operands.contains(where: { $0 === root.address })
         }) {

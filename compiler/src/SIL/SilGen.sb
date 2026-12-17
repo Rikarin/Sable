@@ -370,6 +370,14 @@ public final class SilGen {
     /// reported, and its size.
     var tooLargeArray: (array: ArrayTypeSymbol, bytes: Int)? = none
 
+    /// How many values could not be given to code compiled once, or taken
+    /// from it, for a box in their type there is not in it (#1084).
+    var boxesApart: Int = 0
+
+    /// The inline arrays of a type being lowered, asked whether they are too
+    /// large once it is.
+    var inlineArraysBegun: (array: ArrayTypeSymbol, element: SilType)[>..] = []
+
     /// Each file's text, for its lines and columns.
     var texts: Dictionary<SourceFile, SourceLines> = [:]
 
@@ -547,6 +555,18 @@ public final class SilGen {
     /// (templateKey).
     var templated: Set<String> = Set()
 
+    /// The conformances of generic types no template could be made of, here
+    /// or in a unit that says so (UnitAsks), by 'templateKey': the unit that
+    /// names an instance makes its table (instanceTables).
+    var untemplated: Set<String> = Set()
+
+    /// What 'structuralUnserved' found, once asked.
+    var unservedStructural: (arrays: NamedTypeSymbol[>..], optionals: NamedTypeSymbol[>..])? = none
+
+    /// How many of 'untemplated' the instances other units name have been
+    /// looked through for (tabledForOthers).
+    var untemplatedServed: Int = 0
+
     var templatesAsked: Dictionary<TypePairKey, Bool> = [:]
 
     /// The conformances whose templates' entries are being made: each is
@@ -671,6 +691,10 @@ public final class SilGen {
                 }
             }
 
+            for wanted in arrayProtocol.requirements {
+                requirements.append(SilGen.qualifiedName(wanted))
+            }
+
             addStructural(.Array, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
             if arrayProtocol.carrier.extendedArray!.arrayKind == .Slice {
                 addStructural(.Slice, SilGen.qualifiedName(arrayProtocol.protocolType), requirements)
@@ -689,11 +713,19 @@ public final class SilGen {
 
         for conditional in SilGen.conditionalProtocols(compilation.core.optional) {
             var requirements: String[>..] = []
+            var said = true
             for requirement in conditional.requirements {
-                requirements.append(requirement.protocolName)
+                if case .Conforms(_, let wanted) = requirement {
+                    requirements.append(wanted)
+                } else {
+                    said = false
+                }
             }
 
-            addStructural(.Optional, conditional.protocolName, requirements)
+            // What an optional's record asks is protocols alone.
+            if said {
+                addStructural(.Optional, conditional.protocolName, requirements)
+            }
         }
     }
 
@@ -712,9 +744,10 @@ public final class SilGen {
 
     /// The protocols array extensions make arrays conform to, with the
     /// extension: those of every array whose element meets what the
-    /// extension asks, 'extension<E: Hashable> E[:]: Hashable'.
-    fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] {
-        var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol)[>..] = []
+    /// extension asks, 'extension<E: Hashable> E[:]: Hashable', and what
+    /// more 'requirements' says.
+    fn arrayProtocols() -> (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] {
+        var found: (protocolType: NamedTypeSymbol, carrier: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] = []
         for carrier in compilation.arrayCarriers {
             guard let extended = carrier.extendedArray, let element = extended.elementType as? TypeParameterSymbol, carrier.typeParameters.count == 1,
                 element === carrier.typeParameters[0] else {
@@ -751,14 +784,105 @@ public final class SilGen {
                 }
             }
 
-            for proto in SilGen.protocolClosure(roots) {
+            let always = SilGen.protocolClosure(roots)
+            for proto in always {
                 if proto.typeParameters.isEmpty {
-                    found.append((protocolType: proto, carrier: carrier))
+                    found.append((protocolType: proto, carrier: carrier, requirements: []))
+                }
+            }
+
+            for each in SilGen.protocolsOfElements(roots, only, always) {
+                found.append((protocolType: each.protocolType, carrier: carrier, requirements: each.requirements))
+            }
+        }
+
+        return found
+    }
+
+    /// The protocols arrays have where their element meets the condition of
+    /// a protocol's extension: 'extension P: Q where T: R' makes the arrays
+    /// of 'extension<E> E[]: P<E>' Qs where E is an R (#1012). Each with
+    /// what is asked of the element; one that asks something else is left
+    /// out, and found of an array whose element is known.
+    static fn protocolsOfElements(
+        _ roots: NamedTypeSymbol[>..], _ element: TypeParameterSymbol, _ always: NamedTypeSymbol[>..]
+    ) -> (protocolType: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] {
+        var found: (protocolType: NamedTypeSymbol, requirements: NamedTypeSymbol[>..])[>..] = []
+        var pending: (type: NamedTypeSymbol, requirements: NamedTypeSymbol[>..], under: Bool)[>..] = []
+        for root in roots {
+            pending.append((type: root, requirements: [], under: false))
+        }
+
+        var seen: NamedTypeSymbol[>..] = []
+        var head = 0
+        while head < pending.count {
+            let (type, requirements, under) = pending[head]
+            head += 1
+            if seen.contains(where: { $0.equals(type) }) {
+                continue
+            }
+
+            seen.append(type)
+            let definition = type.originalDefinition
+            if under && definition.typeParameters.isEmpty && !always.contains(where: { $0 === definition }) {
+                found.append((protocolType: definition, requirements: requirements))
+            }
+
+            let arguments = TypeSubstitution.forType(type)
+            for refined in definition.baseTypes {
+                guard let target = arguments.apply(refined) as? NamedTypeSymbol, target.typeKind == .Protocol else {
+                    continue
+                }
+
+                var asked = requirements
+                var said = true
+                let condition = definition.conditionOf(refined)
+                if let ext = condition {
+                    said = ext.sameTypeRequirements.isEmpty
+                    for requirement in ext.conformanceRequirements {
+                        let subject = arguments.apply(requirement.subject)
+                        for part in CompositionTypeSymbol.partsOf(requirement.constraint) {
+                            guard let wanted = (part as? NamedTypeSymbol)?.originalDefinition, SilGen.isRecorded(wanted) else {
+                                said = false
+                                continue
+                            }
+
+                            if subject === element {
+                                asked.append(wanted)
+                            } else if let selfType = definition.selfTypeParameter, subject === selfType {
+                                said = said && always.contains(where: { $0 === wanted })
+                            } else {
+                                said = said && SilGen.isKnown(subject) && Conversions.satisfies(subject, wanted)
+                            }
+                        }
+                    }
+                }
+
+                if said {
+                    pending.append((type: target, requirements: asked, under: under || condition != none))
                 }
             }
         }
 
         return found
+    }
+
+    /// Whether a record can ask that a type argument conforms to the
+    /// protocol: one with tables, that no type meets by what it is.
+    static fn isRecorded(_ proto: NamedTypeSymbol) -> Bool => proto.typeParameters.isEmpty && SilGen.isTabledProtocol(proto) && !SilGen.isMarker(proto)
+
+    /// Whether a type names no type parameter, so that what it conforms to
+    /// is known here.
+    static fn isKnown(_ type: TypeSymbol) -> Bool {
+        if type is TypeParameterSymbol || type is DependentMemberTypeSymbol {
+            return false
+        }
+
+        guard let named = type as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.typeArguments.allSatisfy({ SilGen.isKnown($0) })
     }
 
     /// The SIL module lowering makes.
@@ -789,7 +913,12 @@ public final class SilGen {
     /// 'sil: moves'.
     fn checkMoves(_ function: SilFunction, _ source: SourceLines) {
         let started = compilation.phaseStart()
-        MoveChecker.check(function, source, diagnosticBag, { type in self.writtenName(type) })
+        var refused: ((SilType) -> Bool)? = none
+        if let path = function.sourceFile, SilGen.isStandardLibrary(path) {
+            refused = { type in self.refusedByLibrary(type) }
+        }
+
+        MoveChecker.check(function, source, diagnosticBag, { type in self.writtenName(type) }, refused)
         compilation.phaseEnd("sil: moves", started)
     }
 
@@ -1476,9 +1605,7 @@ public final class SilGen {
         var sharing: Dictionary<Int, Dictionary<String, Int>> = [:]
         for source in functions {
             let container = source.symbol.containingSymbol?.serial ?? 0
-            var counts = sharing[container] ?? [:]
-            counts[source.symbol.name] = (counts[source.symbol.name] ?? 0) + 1
-            sharing[container] = counts
+            sharing.modify(container, default: [:]) { $0[source.symbol.name, default: 0] += 1 }
         }
 
         for source in functions {
@@ -1693,6 +1820,13 @@ public final class SilGen {
 
                     i += 1
                 }
+
+                // An initialiser's half that sets up what it is given is
+                // what a subclass's calls, so it is the declaration's too.
+                if !SilGen.isInBody(symbol) {
+                    info.declared.insert(name)
+                    info.declared.insert(SilGen.initializerName(name))
+                }
             }
         }
 
@@ -1742,6 +1876,10 @@ public final class SilGen {
         compilation.phaseEnd("sil: roots", started)
 
         if let unitInfo = silModule.unit {
+            for name in unitInfo.declared {
+                unitInfo.promises[name] = summaries.promises(name)
+            }
+
             recordGenerics(unitInfo)
             declareReferenced(unitInfo)
             recordAbi(unitInfo)

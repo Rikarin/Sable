@@ -48,7 +48,7 @@ extension LanguageServer {
         }
 
         let markdown = TextBuilder()
-        if let symbol = model.getSymbolOfToken(token) {
+        if let symbol = model.getSymbolOrOperatorOfToken(token) {
             markdown.append("```sable\n")
             markdown.append(SymbolDisplay.signature(symbol))
             markdown.append("\n```")
@@ -142,11 +142,18 @@ extension LanguageServer {
     // Definition
     // -----------------------------------------------------------------------
 
+    /// 'textDocument/definition'. It waits for an analysis of the files as
+    /// they are only where none there is can answer (EarlierAnalysis.sb).
     fn definition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (given, offset) = try locate(snapshot, parameters)
+        if let place = knownPlace(snapshot, given, offset), let symbol = place.model.getSymbolOrOperatorOfToken(place.token),
+            let found = locationNow(snapshot, given, place.analysis, symbol) {
+            return found
+        }
+
         let analysis = try analysisOf(snapshot, given)
         let document = analysis.snapshot.find(given.uri) ?? given
-        guard let symbol = analysis.model(document.file).getSymbolAt(offset), !symbol.declarations.isEmpty else {
+        guard let token = SemanticModel.findToken(document.file.root, offset), let symbol = analysis.model(document.file).getSymbolOrOperatorOfToken(token), !symbol.declarations.isEmpty else {
             return null()
         }
 
@@ -165,8 +172,13 @@ extension LanguageServer {
             return none
         }
 
-        let span = Symbol.nameTokenOf(symbol, declaration)?.span ?? declaration.span
+        let span = LanguageServer.nameOrSignOf(symbol, declaration)?.span ?? declaration.span
         return object([member("uri", text(uri)), member("range", Lsp.range(lines.rangeOf(span)))])
+    }
+
+    /// The token a declaration is shown at: its name, or an operator's sign.
+    static fn nameOrSignOf(_ symbol: Symbol, _ declaration: SyntaxNode) -> SyntaxToken? {
+        return OperatorDeclarationSyntax.cast(declaration)?.operatorToken ?? Symbol.nameTokenOf(symbol, declaration)
     }
 
     /// The file a node of an analysis is in, as the editor can open it: a
@@ -712,12 +724,28 @@ extension LanguageServer {
     /// position is declared.
     fn typeDefinition(_ snapshot: LspSnapshot, _ parameters: JsonValue?) throws(LspError) -> JsonValue {
         let (document, offset) = try locate(snapshot, parameters)
+        if let place = knownPlace(snapshot, document, offset), let named = LanguageServer.typeAt(place),
+            let found = locationNow(snapshot, document, place.analysis, named.originalDefinition) {
+            return found
+        }
+
         let analysis = try analysisOf(snapshot, document)
-        let model = analysis.model(document.file)
         guard let token = SemanticModel.findToken(document.file.root, offset) else {
             return null()
         }
 
+        let place = KnownPlace(analysis: analysis, model: analysis.model(document.file), token: token, root: document.file.root, speculative: false)
+        guard let named = LanguageServer.typeAt(place) else {
+            return null()
+        }
+
+        return locationOf(analysis, named.originalDefinition) ?? null()
+    }
+
+    /// The declared type of what is at a place: of the symbol named there,
+    /// or of the expression.
+    static fn typeAt(_ place: KnownPlace) -> NamedTypeSymbol? {
+        let (model, token) = (place.model, place.token)
         var type: TypeSymbol? = none
         if let symbol = model.getSymbolOfToken(token) {
             if let named = symbol as? TypeSymbol {
@@ -733,15 +761,15 @@ extension LanguageServer {
             }
         }
 
-        if type == none, let expression = LanguageServer.expressionAt(token), let member = SemanticModel.findMember(document.file.root, offset) {
-            type = model.getMemberModel(member).getTypeOf(expression)
+        if type == none, let expression = LanguageServer.expressionAt(token) {
+            if place.speculative {
+                type = model.getTypeOf(expression)
+            } else if let member = SemanticModel.findMember(place.root, token.span.start) {
+                type = model.getMemberModel(member).getTypeOf(expression)
+            }
         }
 
-        guard let named = LanguageServer.namedTypeIn(type) else {
-            return null()
-        }
-
-        return locationOf(analysis, named.originalDefinition) ?? null()
+        return LanguageServer.namedTypeIn(type)
     }
 
     /// The declared type a type is about: through optionals, references

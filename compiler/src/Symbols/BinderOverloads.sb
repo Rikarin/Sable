@@ -167,6 +167,11 @@ extension Binder {
     /// that any that fits and can store wins.
     static var readOnlySubscriptCost: Int => 1 << 20
 
+    /// What a narrowed argument costs that is taken as what it was known to
+    /// be before the test: more than any conversion, so another overload that
+    /// takes the narrowed type wins.
+    static var knownReadCost: Int => 1 << 12
+
     /// What an argument whose shape alone the parameter's type cannot be
     /// costs: more than any conversion, so another overload that takes it
     /// wins.
@@ -783,7 +788,7 @@ extension Binder {
     /// Without 'literals', what the literals say is left out: what is known
     /// before a closure's result is (bindResolvedCall). Without
     /// 'supertypes', so is what an argument says only by what it derives
-    /// from or conforms to.
+    /// from or conforms to, or by the place a 'T&' parameter refers to.
     fn infer(_ function: FunctionSymbol, _ arguments: BoundExpression[>..], _ labels: String?[>..], _ outer: TypeSubstitution, expectedType: TypeSymbol? = none, literals: Bool = true, supertypes: Bool = true) -> TypeSubstitution {
         var inferrable: TypeParameterSymbol[>..] = []
         for parameter in function.typeParameters {
@@ -812,6 +817,10 @@ extension Binder {
             // Each of a variadic parameter's arguments is one of its elements.
             if parameter.isVariadic, let variadic = wanted as? ArrayTypeSymbol {
                 wanted = variadic.elementType
+            }
+
+            if supertypes {
+                wanted = Binder.referredTo(wanted, arguments[i])
             }
 
             if isNumericLiteral(arguments[i]) {
@@ -864,7 +873,7 @@ extension Binder {
                     wanted = variadic.elementType
                 }
 
-                inferFromSupertypes(wanted, arguments[i], inferrable, &map)
+                inferFromSupertypes(Binder.referredTo(wanted, arguments[i]), arguments[i], inferrable, &map)
             }
 
             // And what a parameter is says what its constraint's are: for
@@ -1079,6 +1088,16 @@ extension Binder {
         }
 
         return argument
+    }
+
+    /// What a parameter asks of an argument that is no reference: of a
+    /// 'T[>..]&', which refers to the argument's place, a 'T[>..]' (#994).
+    static fn referredTo(_ wanted: TypeSymbol, _ argument: BoundExpression) -> TypeSymbol {
+        guard let reference = wanted as? ReferenceTypeSymbol, reference.relativeWidth == none, !(argument.type is ReferenceTypeSymbol) else {
+            return wanted
+        }
+
+        return reference.referencedType
     }
 
     /// What a type says where 'inferrable' are to be inferred: an argument
@@ -1516,8 +1535,9 @@ extension Binder {
     }
 
     /// Picks the overload that fits, preferring the one needing the fewest
-    /// conversions. Only where none does are the arguments' supertypes asked
-    /// what the type parameters are ('supertypes').
+    /// conversions. Only where none does are the arguments' supertypes, and
+    /// the places 'T&' parameters refer to, asked what the type parameters
+    /// are ('supertypes').
     fn resolveOverload(
         _ candidates: FunctionSymbol[>..],
         _ arguments: BoundExpression[>..],
@@ -1685,6 +1705,17 @@ extension Binder {
                 continue
             }
 
+            // Two modules each give the type one: this file's own module's.
+            if let own = Visibility.ownOf(current, candidate, scope) {
+                if own === candidate {
+                    best = candidate
+                    ambiguous = false
+                    tied = []
+                }
+
+                continue
+            }
+
             ambiguous = true
             tied.append(candidate)
         }
@@ -1758,9 +1789,12 @@ extension Binder {
                 }
             }
 
+            // Two modules' alike are told apart by the modules.
+            let byModule = tied.contains(where: { Visibility.areRivals(chosen, $0) })
             var quoted: String[>..] = []
             for contender in contenders {
-                quoted.append("'\(Binder.signature(contender))'")
+                let home = byModule ? Visibility.moduleOf(contender) : none
+                quoted.append("'\(Binder.signature(contender))'" + (home.map { " of '\($0.name)'" } ?? ""))
             }
 
             error(.ERR_AmbiguousOverload, syntax.span, "the call to '\(chosen.name)' is ambiguous between \(quoted.joined(separator: " and "))")
@@ -1922,6 +1956,14 @@ extension Binder {
                 wanted = elements.elementType
             }
 
+            // 'Named.self' for a 'T.Type' would make T a protocol, which is no
+            // value's type: '(any Named).self' makes it one (#998).
+            if let metatype = wanted as? MetatypeTypeSymbol, metatype.instanceType.typeKind == .Protocol, !ClassBound.isAnyObjectProtocol(metatype.instanceType),
+                let opening = (parameter.type as? MetatypeTypeSymbol)?.instanceType as? TypeParameterSymbol {
+                let name = metatype.instanceType.toDisplayString()
+                return reject("'\(opening.name)' would be '\(name)', which says what a value conforms to and is not a type a value has: write '(any \(name)).self'")
+            }
+
             // An argument not bound yet fits a parameter of its shape alone:
             // a closure one that takes a function, '.Fast' one of a type
             // that could have such a member, which a function's does not.
@@ -2005,6 +2047,13 @@ extension Binder {
             // '(s: String, box: Box?)' (#644).
             if conversion == none, let tupleLiteral = arguments[i] as? BoundTuple, let tupleParts = writtenTuple(tupleLiteral, wanted) {
                 cost += writtenTupleCost(tupleLiteral, tupleParts)
+                continue
+            }
+
+            // A binding a test narrowed, as what it was known to be before
+            // (#999): any overload that takes the narrowed type comes first.
+            if conversion == none, let known = knownConversion(arguments[i], wanted) {
+                cost += Conversions.cost(known.kind) + Binder.knownReadCost
                 continue
             }
 

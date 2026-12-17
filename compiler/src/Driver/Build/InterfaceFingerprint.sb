@@ -22,15 +22,16 @@ import Sable.Text
 
 /// What a file shows other units, and what of theirs it may use: its
 /// interface's fingerprint; its source as others see it, every body that is
-/// not interface blanked; the fingerprint of its extensions, which reach
-/// every unit; the dotted names it writes, from which the units it depends
+/// not interface blanked; the fingerprint of its extensions; the dotted names it writes, from which the units it depends
 /// on are found; each of its top-level declarations' own part of the
 /// interface, in order; and the names it writes anywhere, bodies included:
 /// what of other units' declarations it may use.
 ///
 /// Its shape is the interface without its tokens' places, and the
 /// extensions' shape theirs: what a unit sharing a module with it is keyed
-/// by whole, and every unit by the extensions (#921). Where a place matters
+/// by whole, and every unit that depends on it by the extensions (#921,
+/// #995); 'extending' has each extension's shape on its own, for the units
+/// that do not (ConformingExtensions). Where a place matters
 /// — code another unit lowers, whose debug information and trap messages
 /// carry it — it is in the declarations' prints and in 'placed': each
 /// member of its types and extensions that has such code, under the names
@@ -50,6 +51,14 @@ final class FileInterface {
     /// unit can use, and of its extensions, which any unit can.
     var placed: DeclarationPrint[>..] = []
     var placedExtensions: DeclarationPrint[>..] = []
+
+    /// The other members of its extensions, which have no code another unit
+    /// lowers: what its signature mentions, a unit that names the member and
+    /// depends on its unit depends on too (#995).
+    var unplacedExtensions: DeclarationPrint[>..] = []
+
+    /// Its extensions, each on its own.
+    var extending: ExtensionPrint[>..] = []
 
     init(_ fingerprint: String, _ source: String, _ extensions: String, _ references: String[>..], _ declarations: DeclarationPrint[>..], _ uses: String[>..]) {
         self.fingerprint = fingerprint
@@ -83,6 +92,76 @@ struct DeclarationPrint {
     static var everyone: String => "*"
 }
 
+/// One extension of a file: the simple name of what it extends ('T[]' and
+/// 'T?' have none, ""), whether it may conform it to a protocol, and its
+/// shape.
+struct ExtensionPrint {
+    let name: String
+    let conforms: Bool
+    let shape: String
+}
+
+/// What of the program's extensions reaches a unit that does not depend on
+/// them (#995): a conformance. The metadata of a type lists each protocol it
+/// conforms to, with the functions that meet it, so that 'value as? any P'
+/// finds them; every unit that makes a value of the type writes it, and the
+/// linker keeps one. A unit that declares the type or uses it need not see
+/// the extension that conforms it: 'struct Dot' in one package, 'extension
+/// Dot: Tall' beside 'Tall' in another, a 'Dot' put in an existential in a
+/// third.
+///
+/// Those are the extensions that conform a type, and those that may declare
+/// what meets a conformance, an overload of which changes its name: of the
+/// same type, of a class where a class is conformed (it may inherit from
+/// it), and of whatever is not known to be a type, such as a protocol, whose
+/// extensions give its defaults. An alias may name any type: where one is
+/// conformed, and where an array or an optional is, it is every extension.
+/// A program that conforms nothing by extension has none, however many
+/// members it adds.
+struct ConformingExtensions {
+    static fn shapes(_ prints: ExtensionPrint[>..], _ types: DeclaredTypes) -> String[>..] {
+        var conformed = Set<String>()
+        var all = false
+        var classes = false
+        for print in prints {
+            if print.conforms {
+                conformed.insert(print.name)
+                all = all || !types.knows(print.name)
+                classes = classes || types.classes.contains(print.name)
+            }
+        }
+
+        var shapes: String[>..] = []
+        if conformed.isEmpty {
+            return shapes
+        }
+
+        for print in prints {
+            if all || conformed.contains(print.name) || !types.knows(print.name) || classes && types.classes.contains(print.name) {
+                shapes.append("\(print.name)=\(print.shape)")
+            }
+        }
+
+        return shapes
+    }
+}
+
+/// The simple names of the types the program declares: those that take no
+/// type parameters, the other structs, classes, unions and actors, and the
+/// protocols, aliases and associated types. A name may be in several.
+struct DeclaredTypes {
+    var concrete: Set<String> = Set()
+    var generic: Set<String> = Set()
+    var abstracted: Set<String> = Set()
+
+    /// The classes of the first two.
+    var classes: Set<String> = Set()
+
+    /// Whether a name is a struct's, a class's, a union's, an enum's or an
+    /// actor's, and nothing else's.
+    fn knows(_ name: String) -> Bool => (concrete.contains(name) || generic.contains(name)) && !abstracted.contains(name)
+}
+
 /// A file's interface, as a fingerprint: everything in it that another
 /// unit's compiled code can depend on — every declaration, signature,
 /// field, initial value and generic body — and nothing that only its own
@@ -100,15 +179,22 @@ struct DeclarationPrint {
 /// unit its position matters too, so the tokens of a body that is kept, of
 /// a declaration with an initial value and of a signature with a default
 /// argument are fingerprinted with their line and column.
+///
+/// How a body that is left out is written is left out with it: '=> e' is
+/// '{ return e }', and a property's '=> e' its '{ get { return e } }'
+/// (#1087).
 struct InterfaceFingerprint {
     /// The simple names of the types whose extensions may hold bodies that
     /// are not interface: declared, somewhere in the program, as a
     /// non-generic struct, class, union, enum or actor, and as nothing else.
     static fn concreteTypeNames(_ trees: SourceFile[>..]) -> Set<String> {
-        let (concrete, other) = InterfaceFingerprint.typeNames(trees)
+        return InterfaceFingerprint.concreteOf(InterfaceFingerprint.typeNames(trees))
+    }
+
+    static fn concreteOf(_ types: DeclaredTypes) -> Set<String> {
         var names = Set<String>()
-        for name in concrete {
-            if !other.contains(name) {
+        for name in types.concrete {
+            if !types.generic.contains(name) && !types.abstracted.contains(name) {
                 names.insert(name)
             }
         }
@@ -119,9 +205,13 @@ struct InterfaceFingerprint {
     /// The simple names of every type the files declare, of whatever kind,
     /// aliases and associated types included.
     static fn declaredTypeNames(_ trees: SourceFile[>..]) -> Set<String> {
-        let (concrete, other) = InterfaceFingerprint.typeNames(trees)
-        var names = concrete
-        for name in other {
+        let types = InterfaceFingerprint.typeNames(trees)
+        var names = types.concrete
+        for name in types.generic {
+            names.insert(name)
+        }
+
+        for name in types.abstracted {
             names.insert(name)
         }
 
@@ -200,11 +290,8 @@ struct InterfaceFingerprint {
         return ' '
     }
 
-    /// The non-generic struct, class, union, actor and enum names; and
-    /// every other type's.
-    static fn typeNames(_ trees: SourceFile[>..]) -> (Set<String>, Set<String>) {
-        var concrete = Set<String>()
-        var other = Set<String>()
+    static fn typeNames(_ trees: SourceFile[>..]) -> DeclaredTypes {
+        var types = DeclaredTypes()
         // Types are declared at the top of a file or inside other types:
         // their members are walked, not every node of every body.
         var pending: SyntaxNode[>..] = []
@@ -223,41 +310,42 @@ struct InterfaceFingerprint {
 
                 if let s = StructDeclarationSyntax.cast(node) {
                     if s.typeParameters == none {
-                        concrete.insert(s.identifier.text)
+                        types.concrete.insert(s.identifier.text)
                     } else {
-                        other.insert(s.identifier.text)
+                        types.generic.insert(s.identifier.text)
                     }
                 } else if let c = ClassDeclarationSyntax.cast(node) {
+                    types.classes.insert(c.identifier.text)
                     if c.typeParameters == none {
-                        concrete.insert(c.identifier.text)
+                        types.concrete.insert(c.identifier.text)
                     } else {
-                        other.insert(c.identifier.text)
+                        types.generic.insert(c.identifier.text)
                     }
                 } else if let u = UnionDeclarationSyntax.cast(node) {
                     if u.typeParameters == none {
-                        concrete.insert(u.identifier.text)
+                        types.concrete.insert(u.identifier.text)
                     } else {
-                        other.insert(u.identifier.text)
+                        types.generic.insert(u.identifier.text)
                     }
                 } else if let a = ActorDeclarationSyntax.cast(node) {
                     if a.typeParameters == none {
-                        concrete.insert(a.identifier.text)
+                        types.concrete.insert(a.identifier.text)
                     } else {
-                        other.insert(a.identifier.text)
+                        types.generic.insert(a.identifier.text)
                     }
                 } else if let e = EnumDeclarationSyntax.cast(node) {
-                    concrete.insert(e.identifier.text)
+                    types.concrete.insert(e.identifier.text)
                 } else if let p = ProtocolDeclarationSyntax.cast(node) {
-                    other.insert(p.identifier.text)
+                    types.abstracted.insert(p.identifier.text)
                 } else if let aliased = AliasDeclarationSyntax.cast(node) {
-                    other.insert(aliased.identifier.text)
+                    types.abstracted.insert(aliased.identifier.text)
                 } else if let associated = AssociatedTypeDeclarationSyntax.cast(node) {
-                    other.insert(associated.identifier.text)
+                    types.abstracted.insert(associated.identifier.text)
                 }
             }
         }
 
-        return (concrete, other)
+        return types
     }
 
     /// A compilation unit's members.
@@ -388,6 +476,10 @@ struct InterfaceFingerprint {
     static fn isName(_ token: SyntaxToken) -> Bool => token.kind == SableKind.IdentifierToken.raw || SyntaxFacts.isKeyword(token.kind as SableKind)
 
     static fn lastName(_ extended: ExtensionDeclarationSyntax) -> String? {
+        if OptionalTypeSyntax.cast(extended.type.node) != none {
+            return "Optional"
+        }
+
         var last: String? = none
         for token in extended.type.node.descendantTokens() {
             last = InterfaceFingerprint.isName(token) ? token.text : last
@@ -423,13 +515,16 @@ struct InterfaceFingerprint {
         let references = InterfaceFingerprint.sorted(found)
 
         // Each declaration on its own, for the units that use it by name;
-        // extensions reach every unit through the extensions' shape. A
-        // type's print is without its members' places: each member of a
+        // extensions reach the units that depend on this one through the
+        // extensions' shape, and each member, as a type's, by its name what
+        // it mentions: 'dot.hid()' lays out the 'Hidden' it returns, which
+        // the unit does not write. A type's print is without its members' places: each member of a
         // type or an extension with code another unit lowers is placed on
         // its own, under the names a unit lowering it writes (#921).
         var declarations: DeclarationPrint[>..] = []
         var placed: DeclarationPrint[>..] = []
         var placedExtensions: DeclarationPrint[>..] = []
+        var unplacedExtensions: DeclarationPrint[>..] = []
         for member in InterfaceFingerprint.members(tree.root) {
             var owner: String? = none
             let extending = ExtensionDeclarationSyntax.cast(member)
@@ -475,24 +570,27 @@ struct InterfaceFingerprint {
             for inner in InterfaceFingerprint.membersOf(member) {
                 let one = FingerprintWriter(places, concreteTypes, embedded)
                 one.node(inner, positional: false)
-                if !one.placedAny {
+                let isPlaced = one.placedAny
+                if !isPlaced && extending == none {
                     continue
                 }
 
                 let print = CacheKey.checksum(one.text.build())
                 let mentions = InterfaceFingerprint.sorted(one.mentions)
                 for name in InterfaceFingerprint.memberNames(inner, owner) {
-                    var one = DeclarationPrint(name: name, fingerprint: print, mentions: mentions)
+                    var declared = DeclarationPrint(name: name, fingerprint: print, mentions: mentions)
                     // A member under its own name is reached through a
                     // value of its type, or the type it extends.
                     if let type = owner, name != type, name != DeclarationPrint.everyone {
-                        one.owner = type
+                        declared.owner = type
                     }
 
-                    if extending != none {
-                        placedExtensions.append(one)
+                    if extending != none && !isPlaced {
+                        unplacedExtensions.append(declared)
+                    } else if extending != none {
+                        placedExtensions.append(declared)
                     } else {
-                        placed.append(one)
+                        placed.append(declared)
                     }
                 }
             }
@@ -510,6 +608,8 @@ struct InterfaceFingerprint {
         face.extensionsShape = CacheKey.checksum(writer.extensionsShape.build())
         face.placed = placed
         face.placedExtensions = placedExtensions
+        face.unplacedExtensions = unplacedExtensions
+        face.extending = writer.extending
         return face
     }
 
@@ -815,10 +915,10 @@ final class FingerprintWriter {
     /// The bodies left out, in document order, as byte offsets.
     var elided: (start: Int, end: Int)[>..] = []
 
-    /// The extensions' part of 'text'. An extension adds to a type that
-    /// units which do not depend on it can see, so every unit is keyed by
-    /// every extension.
+    /// The extensions' part of 'text', which the unit that sets up the
+    /// globals is keyed by; and each on its own.
     let extensions: TextBuilder = TextBuilder()
+    var extending: ExtensionPrint[>..] = []
 
     /// 'text' and 'extensions' without the tokens' places (#921).
     let shape: TextBuilder = TextBuilder()
@@ -845,7 +945,7 @@ final class FingerprintWriter {
     }
 
     fn node(_ node: SyntaxNode, positional: Bool, elide: Bool = true) {
-        if ExtensionDeclarationSyntax.cast(node) == none {
+        guard let extended = ExtensionDeclarationSyntax.cast(node) else {
             write(node, positional, elide)
             return
         }
@@ -860,6 +960,10 @@ final class FingerprintWriter {
         let shaped = inner.shape.build()
         shape.append(shaped)
         extensionsShape.append(shaped)
+
+        // An attribute may conform it too ('@derive').
+        let conforms = extended.baseTypes != none || !extended.attributes.isEmpty || inner.extending.contains(where: { $0.conforms })
+        extending.append(ExtensionPrint(name: InterfaceFingerprint.extendedName(extended) ?? "", conforms: conforms, shape: CacheKey.checksum(shaped)))
         placedAny = placedAny || inner.placedAny
         // An extension's own extensions' part is in 'written' already.
         mentions = inner.mentions
@@ -873,7 +977,10 @@ final class FingerprintWriter {
             let defaults = InterfaceFingerprint.anyToken(node, body, SableKind.EqualsToken.raw)
             for child in InterfaceFingerprint.children(node) {
                 if let token = child.token {
-                    self.token(token, defaults)
+                    // The '=>' is the body's, as a block's braces are.
+                    if token.kind != SableKind.FatArrowToken.raw {
+                        self.token(token, defaults)
+                    }
                 } else if let inner = child.node {
                     if InterfaceFingerprint.same(inner, body) {
                         text.append("{…}\n")
@@ -914,7 +1021,9 @@ final class FingerprintWriter {
             mentions.insert(token.text)
         }
 
-        let written = "\(SyntaxKindNumbers.of(token.kind)) \(token.text)"
+        // 'var p: Int => 1' has the braces and the 'get' of '{ get => 1 }',
+        // only not written.
+        let written = "\(SyntaxKindNumbers.of(token.kind)) \(token.text.isEmpty ? FingerprintWriter.unwritten(token) : token.text)"
         text.append(written)
         shape.append(written)
         shape.append("\n")
@@ -931,6 +1040,20 @@ final class FingerprintWriter {
         }
 
         afterHash = token.kind == SableKind.HashToken.raw
+    }
+
+    /// What a token the parser put in would be, were it written: only those
+    /// an expression-bodied property leaves out have a say here.
+    static fn unwritten(_ token: SyntaxToken) -> String {
+        if token.kind == SableKind.OpenBraceToken.raw {
+            return "{"
+        }
+
+        if token.kind == SableKind.CloseBraceToken.raw {
+            return "}"
+        }
+
+        return token.kind == SableKind.GetKeyword.raw ? "get" : ""
     }
 
     static fn isFunctionLike(_ node: SyntaxNode) -> Bool {
@@ -967,7 +1090,7 @@ final class FingerprintWriter {
                 found = d.body.node
             }
         } else if let o = OperatorDeclarationSyntax.cast(node) {
-            if o.attributes.isEmpty {
+            if o.typeParameters == none && o.attributes.isEmpty {
                 found = o.body?.node ?? o.expressionBody?.node
             }
         } else if let a = AccessorSyntax.cast(node) {

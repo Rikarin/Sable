@@ -57,7 +57,12 @@ enum MoveAccess {
 public struct MoveChecker {
     ///
     /// 'written' names a type as the program writes it, for the errors.
-    public static fn check(_ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ written: (SilType) -> String) {
+    /// 'refused', for a function of the standard library, reports a type it
+    /// cannot take where the program uses the function; false where no
+    /// program does, and the error is the function's own.
+    public static fn check(
+        _ function: SilFunction, _ source: SourceLines, _ diagnostics: Compiler.Syntax.DiagnosticBag, _ written: (SilType) -> String, _ refused: ((SilType) -> Bool)?
+    ) {
         if function.blocks.isEmpty {
             return
         }
@@ -70,7 +75,11 @@ public struct MoveChecker {
             return 0
         }
 
-        fn report(_ code: ErrorCode, _ at: SilInstruction, _ message: String, _ related: DiagnosticLocation?) {
+        fn report(_ code: ErrorCode, _ at: SilInstruction, _ type: SilType, _ message: String, _ related: DiagnosticLocation?) {
+            if let elsewhere = refused, elsewhere(type) {
+                return
+            }
+
             var diagnostic = SableDiagnostic.error(code, TextSpan(start: positionOf(at), length: 0), message)
             if let also = related {
                 diagnostic.related.append(also)
@@ -128,7 +137,7 @@ public struct MoveChecker {
                     related = DiagnosticLocation(none, TextSpan(start: positionOf(found.moved), length: 0), "'\(name)' is moved here")
                 }
 
-                report(.ERR_UsedAfterMove, found.use, message, related)
+                report(.ERR_UsedAfterMove, found.use, variable.elementType, message, related)
             }
         }
 
@@ -151,6 +160,7 @@ public struct MoveChecker {
                 report(
                     .ERR_CopyOfNoncopyable,
                     copy,
+                    copy.type,
                     parameter
                     ? "a parameter of @noncopy type '\(written(copy.type))' is borrowed, so it cannot be moved; take it as 'consuming'"
                     : "a value of @noncopy type '\(written(copy.type))' cannot be copied, and it cannot be moved out of what holds it",
@@ -163,6 +173,7 @@ public struct MoveChecker {
                 report(
                     .ERR_CopyOfNoncopyable,
                     load,
+                    load.type,
                     "'\(captured)' is captured by a closure, so its @noncopy value '\(written(load.type))' can be borrowed but not moved, in the closure or out of it",
                     none
                 )
@@ -174,6 +185,7 @@ public struct MoveChecker {
                 report(
                     .ERR_PartialMove,
                     load,
+                    load.type,
                     lent
                     ? "a value of @noncopy type '\(written(load.type))' is the caller's, lent for the call, so it cannot be moved out of it"
                     : "a value of @noncopy type '\(written(load.type))' cannot be moved out of a field or an element; move the whole value",
@@ -187,15 +199,69 @@ public struct MoveChecker {
                 report(
                     .ERR_PartialMove,
                     element,
+                    element.type,
                     "a value of @noncopy type '\(written(element.type))' cannot be moved out of an array's element; borrow it where it is, or take it out of the array",
                     none
                 )
             } else if let copied = instruction as? BuiltinInst,
-                copied.name == "array_append_all" || copied.name == "array_append_repeating" || copied.name == "array_of_slice",
-                copied.operands.contains(where: { MoveChecker.copiesElements($0) }), reported.insert(SilLocationKey(copied.location)) {
-                report(.ERR_CopyOfNoncopyable, copied, "the elements are @noncopy, so they cannot be copied into an array", none)
+                copied.name == "array_append_all" || copied.name == "array_append_repeating" || copied.name == "array_of_slice" || copied.name == "array_store_slice",
+                let held = copied.operands.first(where: { MoveChecker.copiesElements($0) }), reported.insert(SilLocationKey(copied.location)) {
+                report(.ERR_CopyOfNoncopyable, copied, held.type, "the elements are of @noncopy type '\(written(MoveChecker.part(held.type)))', so they cannot be copied into an array", none)
             }
         }
+
+        // A slice of an inline array of them is a view of the array itself,
+        // lent: kept, it would have to be the elements copied (#1086).
+        for block in function.blocks {
+            for instruction in block.instructions {
+                var k = 0
+                while k < instruction.operands.count {
+                    if let view = instruction.operands[k] as? BuiltinInst, LendInlineArrays.lendsNoncopyable(view), MoveChecker.keeps(instruction, k), reported.insert(SilLocationKey(view.location)) {
+                        report(
+                            .ERR_CopyOfNoncopyable,
+                            view,
+                            view.type,
+                            "a slice of an inline array of @noncopy type '\(written(MoveChecker.part(view.type)))' is the array's own storage, lent for a call or a loop, so it cannot be kept",
+                            none
+                        )
+                    }
+
+                    k += 1
+                }
+            }
+        }
+    }
+
+    /// Whether an instruction keeps a slice it is given: holds it, hands it
+    /// on or makes another reference to it, rather than reading it for as
+    /// long as it runs.
+    static fn keeps(_ user: SilInstruction, _ operand: Int) -> Bool {
+        if let builtin = user as? BuiltinInst, builtin.name == "fixed_lend_end" {
+            return false
+        }
+
+        return !(user is DestroyValueInst) && (user is CopyValueInst || SilVerifier.consumed(user).contains(operand))
+    }
+
+    /// The type that is @noncopy, not an array, a slice or an optional of it.
+    public static fn part(_ type: SilType) -> SilType {
+        if let array = type as? ArrayType {
+            return MoveChecker.part(array.element)
+        }
+
+        if let inline = type as? FixedArrayType {
+            return MoveChecker.part(inline.element)
+        }
+
+        if let slice = type as? SliceType {
+            return MoveChecker.part(slice.element)
+        }
+
+        if let optional = type as? EnumType, let payload = TypeMetadata.optionalPayload(optional) {
+            return MoveChecker.part(payload)
+        }
+
+        return type
     }
 
     static fn isMoveOnly(_ type: SilType) -> Bool => SilGen.isMoveOnly(type)
@@ -244,13 +310,14 @@ public struct MoveChecker {
     }
 
     /// An operand that copies move-only elements into an array: a slice of
-    /// them, or one of them given by value.
+    /// them, or a whole array, whose buffer two would then hold and each
+    /// destroy the elements of (#1034), or one of them given by value.
     static fn copiesElements(_ operand: SilValue) -> Bool {
         if let slice = operand.type as? SliceType, MoveChecker.isMoveOnly(slice.element) {
             return true
         }
 
-        return MoveChecker.isMoveOnly(operand.type) && !(operand.type is ArrayType) && !(operand.type is AddressType)
+        return MoveChecker.isMoveOnly(operand.type) && !(operand.type is AddressType)
     }
 
     /// Whether an address is of the value in a box made here for an 'inout'

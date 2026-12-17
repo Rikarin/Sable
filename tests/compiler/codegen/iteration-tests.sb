@@ -144,3 +144,92 @@ fn main() async {
     print(await consume(channel))
     await producer.value
 }
+//=== an-enumerated-array-is-gone-through-in-place
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// #1062: every form of the loop, which is one over the array with a count
+// beside it: the array as it was when the loop began, 'where', labels, a
+// pattern within the element's, the pair whole, closures over both, and
+// what is enumerated but no array.
+module Test
+struct Item { var name: String
+ var n: Int = 1 }
+final class Noisy { let n: Int
+ init(n: Int) { self.n = n }
+ deinit { print("gone \(n)") } }
+fn total<T>(_ xs: T[>..], _ f: (T) -> Int) -> Int { var s = 0
+ for (i, x) in xs.enumerated() { s += i * f(x) }
+ return s }
+fn find<S: Sequence>(_ xs: S, _ f: (S.Element) -> Bool) -> S.Element? where S.Failure == Never { for x in xs { if f(x) { return x } }
+ return none }
+extension Int[>..] { fn mine() -> EnumeratedSequence<Int[>..]> { let a: Int[>..] = [7, 8]
+ return a.enumerated() } }
+fn gen() -> some Sequence<Int> { for (i, x) in [4, 5].enumerated() { yield i * x } }
+fn main() {
+    var items: Item[>..] = [Item(name: "a"), Item(name: "b", n: 2), Item(name: "c", n: 3)]
+    for (i, x) in items.enumerated() { items[i].n += 10
+ print("\(i) \(x.name) \(x.n)") }
+    for (i, _) in items.enumerated() where i > 0 { print(i) }
+    for (_, x) in items[1..<3].enumerated() { print(x.n) }
+    for pair in items.enumerated() { if pair.offset == 1 { continue }
+ print("\(pair.offset)\(pair.element.name)") }
+    for (i, (a, b)) in [(1, 2), (3, 4)].enumerated() { print(i + a + b) }
+    var fs: (() -> Int)[>..] = []
+    for (i, x) in items.enumerated() { fs.append({ i * 100 + x.n }) }
+    print(fs.map({ $0() }).reduce(0) { $0 + $1 })
+    print(total(items) { $0.n })
+    print(find(items) { $0.n == 12 }!.name)
+    let two: Int[>..] = [1, 2]
+    for (i, x) in two.mine() { print(i + x) }
+    var left: Noisy[>..] = [Noisy(n: 1), Noisy(n: 2)]
+    outer: for (i, x) in left.enumerated() { left = []
+ print("\(i) \(x.n)")
+ for (j, _) in [0, 1].enumerated() { if j == 1 { continue outer } } }
+    print("end")
+    for v in gen() { print(v) }
+    let grid: Int[3] = [1, 2, 3]
+    for (i, x) in grid.enumerated() { print(i * x) }
+    print(items.reduce("") { $0 + $1.name })
+    print(items.reduce(into: 0) { $0 += $1.n })
+}
+//=== enumerated-and-reduce-copy-no-element-of-an-array
+//@ run: run -O2
+//@ env: SABLE_STATS=1
+//@ stderr: none
+// #1062: an element with a String in it was copied, so retained, at each
+// turn. Both cost what 'for' does: at most a retain or two for the array.
+module Test
+import Sable.Core
+struct Item {
+    var name: String
+    var n: Int
+}
+final class Holder {
+    var items: Item[>..] = []
+}
+@inline(never)
+fn counted(_ holder: Holder) -> Int {
+    var sum = 0
+    for (i, item) in holder.items.enumerated() {
+        sum += i * item.n
+    }
+    return sum
+}
+@inline(never)
+fn reduced(_ holder: Holder) -> Int {
+    return holder.items.reduce(0) { $0 + $1.n }
+}
+fn main() {
+    let holder = Holder()
+    for i in 0..<1000 {
+        holder.items.append(Item(name: "item \(i)", n: i))
+    }
+    let before = MemoryStatistics.current()
+    let sum = counted(holder)
+    let between = MemoryStatistics.current()
+    let total = reduced(holder)
+    let after = MemoryStatistics.current()
+    print("\(sum) \(total)")
+    print(between.retains - before.retains <= 2 && after.retains - between.retains <= 2)
+    print(after.allocations - before.allocations)
+}

@@ -222,36 +222,84 @@ final class MontgomeryModulus {
         Wide.copy(table &+ 8 &* n, a, n)
         var i = 2
         while i < 32 {
-            multiply(table &+ 8 &* n &* i, table &+ 8 &* n &* (i &- 1), a, scratch: scratch)
+            // An even one is a square, which takes less.
+            let half = table &+ 8 &* n &* (i >> 1)
+            if (i & 1) == 0 {
+                multiply(table &+ 8 &* n &* i, half, half, scratch: scratch)
+            } else {
+                multiply(table &+ 8 &* n &* i, table &+ 8 &* n &* (i &- 1), a, scratch: scratch)
+            }
+
             i = i &+ 1
         }
 
-        Wide.copy(result, one, n)
-        var bit = (bits + 4) / 5 * 5
-        var isFirst = true
+        var bit = (bits &- 1) / 5 &* 5
+        MontgomeryModulus.choose(result, table, MontgomeryModulus.bits(exponent, at: bit, of: bits), n)
         while bit > 0 {
             bit = bit &- 5
-            if !isFirst {
-                var k = 0
-                while k < 5 {
-                    multiply(result, result, result, scratch: scratch)
-                    k = k &+ 1
-                }
+            var k = 0
+            while k < 5 {
+                multiply(result, result, result, scratch: scratch)
+                k = k &+ 1
             }
 
-            isFirst = false
-            let digit = MontgomeryModulus.bits(exponent, at: bit, of: bits)
-            Wide.setSmall(chosen, 0, n)
-            i = 0
-            while i < 32 {
-                Wide.gather(chosen, maskIfZero(digit ^ (i unchecked as U64)), table &+ 8 &* n &* i, n)
-                i = i &+ 1
-            }
-
+            MontgomeryModulus.choose(chosen, table, MontgomeryModulus.bits(exponent, at: bit, of: bits), n)
             multiply(result, result, chosen, scratch: scratch)
         }
 
         Wide.copy(r, result, n)
+    }
+
+    /// How many bytes 'scratch' has for two powers at once, modulo two
+    /// moduli of so many limbs, where that is more than for a power.
+    static fn powersScratchBytes(count: Int) -> Int {
+        #if MULTIPLY_ADD52 && arch(x86_64)
+        if Platform.processorHas(.MultiplyAdd52) {
+            return match count {
+                case 16 => MontgomeryDigits<3>.scratchBytes
+                case 24 => MontgomeryDigits<4>.scratchBytes
+                case 32 => MontgomeryDigits<5>.scratchBytes
+                case _  => 0
+            }
+        }
+        #endif
+
+        return 0
+    }
+
+    /// r1 = a1 to a power modulo p, and r2 = a2 to another modulo q, which
+    /// has as many limbs: what 'power' does of each, with exponents of as
+    /// many limbs too. Side by side, for primes of the lengths keys have,
+    /// where the processor has AVX-512's products of 52 bits
+    /// (MontgomeryDigits.sb); one after the other elsewhere. 'scratch' is a
+    /// power's, and has 'powersScratchBytes' where those are more.
+    unsafe static fn powers(_ r1: Int, _ a1: Int, _ exponent1: Int, _ p: MontgomeryModulus, _ r2: Int, _ a2: Int, _ exponent2: Int, _ q: MontgomeryModulus, scratch: Int) {
+        #if MULTIPLY_ADD52 && arch(x86_64)
+        if Platform.processorHas(.MultiplyAdd52) && (p.count == 16 || p.count == 24 || p.count == 32) {
+            match p.count {
+                case 16 => MontgomeryDigits<3>.powers(r1, a1, exponent1, p, r2, a2, exponent2, q, digits: 20, scratch: scratch)
+                case 24 => MontgomeryDigits<4>.powers(r1, a1, exponent1, p, r2, a2, exponent2, q, digits: 30, scratch: scratch)
+                case _  => MontgomeryDigits<5>.powers(r1, a1, exponent1, p, r2, a2, exponent2, q, digits: 40, scratch: scratch)
+            }
+
+            return
+        }
+        #endif
+
+        p.power(r1, a1, exponent1, bits: p.bitCount, scratch: scratch)
+        q.power(r2, a2, exponent2, bits: q.bitCount, scratch: scratch)
+    }
+
+    /// r = the number of n limbs at an index of a table of 32, every one of
+    /// them read.
+    @vectorised
+    unsafe static fn choose(_ r: Int, _ table: Int, _ index: U64, _ n: Int) {
+        Wide.setSmall(r, 0, n)
+        var i = 0
+        while i < 32 {
+            Wide.gather(r, maskIfZero(index ^ (i unchecked as U64)), table &+ 8 &* n &* i, n)
+            i = i &+ 1
+        }
     }
 
     /// Five bits of a number of so many bits, from one on.

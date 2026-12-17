@@ -488,6 +488,7 @@ extension FunctionLowering {
                 if let receiver = call.receiver, !(receiver is BoundSelfAccess) {
                     // Part of what a subscript's 'modify' gives, changed
                     // where it is when the arguments cannot reach it.
+                    checkKeptSlice(receiver)
                     selfArgument = placeOf(receiver, &borrows, call.arguments)
                 } else {
                     selfArgument = selfAddress
@@ -576,14 +577,15 @@ extension FunctionLowering {
         }
 
         let firstArgument = arguments.count
+        var readArguments: Int[>..] = []
         for i in 0..<passed {
             // A value of a type parameter's type, to unspecialised code: borrowed where it is.
             // So is an optional or a tuple of them, laid out at run time.
             if unspecialised && i < callee.parameters.count && SilType.isIndirect(type.parameters[arguments.count]) {
-                let given = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
+                let parameterType = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
                 // A 'consuming' one is handed it, as a specialised callee is (#342).
                 if type.isOwned(arguments.count) {
-                    guard let handed = genericOwnedArgument(call.arguments[i], given, type.parameters[arguments.count]) else {
+                    guard let handed = genericOwnedArgument(call.arguments[i], parameterType, type.parameters[arguments.count]) else {
                         return none
                     }
 
@@ -592,10 +594,11 @@ extension FunctionLowering {
                     continue
                 }
 
-                guard let genericArgument = genericArgument(call.arguments[i], given, type.parameters[arguments.count], &borrows, inPlace) else {
+                guard let genericArgument = genericArgument(call.arguments[i], parameterType, type.parameters[arguments.count], &borrows, inPlace) else {
                     return none
                 }
 
+                readArguments.append(arguments.count)
                 arguments.append(genericArgument)
                 continue
             }
@@ -677,15 +680,12 @@ extension FunctionLowering {
             // is nowhere: the binder made it a reference.
             if i < callee.parameters.count && callee.parameters[i].isByReference
                 && arguments.count < type.parameters.count && type.parameters[arguments.count] is AddressType {
-                guard let referred = expression(call.arguments[i]) else {
+                guard let referred = referenceArgument(call.arguments[i], type, &borrows) else {
                     return none
                 }
 
+                readArguments.append(arguments.count)
                 arguments.append(referred)
-                if referred.type is AddressType {
-                    beginAccess(referred, modify: false, &borrows)
-                }
-
                 continue
             }
 
@@ -703,6 +703,10 @@ extension FunctionLowering {
                     others = rest
                 }
 
+                if callee.parameters[i].modifier == .InOut {
+                    checkKeptSlice(call.arguments[i])
+                }
+
                 guard let inoutAddress = inoutArgument(call.arguments[i], &borrows, others) else {
                     return none
                 }
@@ -716,15 +720,15 @@ extension FunctionLowering {
                     // the callee changes as its type parameter's value, in
                     // its types' convention: converted there for the call,
                     // and back after (#894).
-                    let given = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
-                    if (changed as? AddressType)?.pointee is OpaqueType && holdsClosuresHere(given) {
-                        if !reconveneHere(inoutAddress, given, none, toKnown: true) {
+                    let parameterType = SilGen.substitute(SilGen.withAssociatedTypes(callee, bound), callee.parameters[i].type)
+                    if (changed as? AddressType)?.pointee is OpaqueType && holdsClosuresHere(parameterType) {
+                        if !reconveneHere(inoutAddress, parameterType, none, toKnown: true) {
                             endAll(borrows)
                             return none
                         }
 
                         borrows.append(WriteBack({
-                            _ = self.reconveneHere(inoutAddress, given, none, toKnown: false)
+                            _ = self.reconveneHere(inoutAddress, parameterType, none, toKnown: false)
                         }))
                     }
 
@@ -867,7 +871,7 @@ extension FunctionLowering {
         // 'super.m()' calls the superclass's own.
         var code: SilValue
         if SilGen.hasSelf(callee) && !(call.receiver is BoundSuperAccess) && generator.isDynamic(callee) {
-            code = emit(ClassMethodInst(arguments[0], SilGen.vTableSlot(callee), type))
+            code = emit(ClassMethodInst(arguments[0], SilGen.vTableSlot(callee), type, shown: SilGen.shownInMessages(callee)))
         } else {
             code = emit(FunctionRefInst(name, type))
         }
@@ -903,7 +907,7 @@ extension FunctionLowering {
             }
         }
 
-        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments)
+        let invoked = invoke(code, type, arguments, &borrows, call.syntax, cannotThrow: cannotThrow, hopBack: back, errorSlot: errorSlot, lent: lentArguments, reads: readArguments)
         if let written = genericOutPlace {
             return shareWritten(takeOut(invoked, written.slot), back)
         }
@@ -970,15 +974,24 @@ extension FunctionLowering {
     /// 'hopBack': after a call into an actor, where the task ran before, to
     /// hop back to on either way out. 'lent': the arguments the callee's type
     /// says it does not keep, closures given to parameters not '@escaping'
-    /// (ApplyInst.lent).
+    /// (ApplyInst.lent). 'reads': those it only reads through (ApplyInst.reads).
     fn invoke(
         _ reference: SilValue, _ type: FunctionType, _ arguments: SilValue[>..], _ borrows: inout SilValue[>..], _ at: SyntaxNode, cannotThrow: Bool = false,
-        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[>..] = []
+        hopBack back: SilValue? = none, errorSlot: AllocStackInst? = none, lent lentGiven: Int[>..] = [],
+        reads readOnly: Int[>..] = []
     ) -> SilValue? {
         beginAccesses(borrows)
+
+        // A reference an argument is, borrowed as any value is, is only read through too.
+        var reads = readOnly
+        for i in 0..<arguments.count where arguments[i].type is AddressType && borrows.contains(where: { $0 === arguments[i] }) {
+            reads.append(i)
+        }
+
         guard let thrown = type.thrown else {
             let apply = ApplyInst(reference, type.result, arguments)
             apply.lent = lentGiven
+            apply.reads = reads
             _ = emit(apply)
             if let hop = back {
                 var applied: SilValue? = none
@@ -1010,8 +1023,10 @@ extension FunctionLowering {
         var i = borrows.count - 1
         while i >= 0 {
             _ = unhold(borrows[i])
-            if let lentSource = lentFrom[borrows[i]] {
-                _ = unhold(lentSource)
+            var lender = lentFrom[borrows[i]]
+            while let source = lender {
+                _ = unhold(source)
+                lender = lentFrom[source]
             }
 
             i -= 1
@@ -1019,6 +1034,7 @@ extension FunctionLowering {
 
         let tryApply = TryApplyInst(reference, type.result, arguments, normal, errorBlock)
         tryApply.lent = lentGiven
+        tryApply.reads = reads
         jump(tryApply)
 
         current = errorBlock
@@ -1189,6 +1205,17 @@ extension FunctionLowering {
 
             if let known = receiverType {
                 map[selfParameter] = known
+
+                // A generic protocol's default, met as another's: its
+                // parameters are what the type conforms to it with, the N of
+                // 'P<N>' (#1013). On this code's own Self they are its own.
+                let isOwnSelf = substitution.lookup(selfParameter).map({ $0.equals(known) }) ?? false
+                if !protocolOwner.typeParameters.isEmpty && !(isOwnSelf && substitution.lookup(protocolOwner.typeParameters[0]) != none),
+                    let instance = generator.instanceGiving(callee, known) {
+                    for i in 0..<protocolOwner.typeParameters.count {
+                        map[protocolOwner.typeParameters[i]] = instance.typeArguments[i]
+                    }
+                }
             }
         }
 
@@ -1342,6 +1369,26 @@ extension FunctionLowering {
         return none
     }
 
+    /// An argument borrowed for a call of the type: the reference it is, for
+    /// a 'T&' parameter, or the value.
+    fn lentArgument(_ argument: BoundExpression, _ type: FunctionType, _ borrows: inout SilValue[>..]) -> SilValue? {
+        if argument.type is ReferenceTypeSymbol, lowerType(argument.type) is AddressType {
+            let reference = referenceArgument(argument, type, &borrows)
+            if let given = reference {
+                borrows.append(given)
+            }
+
+            return reference
+        }
+
+        guard let value = borrow(argument) else {
+            return none
+        }
+
+        borrows.append(value)
+        return value
+    }
+
     /// A requirement of Error's called on 'any Error': the slot of the
     /// object's vtable its box filled, given the object and the arguments.
     fn errorCall(_ receiver: BoundExpression, _ slot: String, _ argumentExpressions: BoundExpression[>..], _ at: BoundNode) -> SilValue? {
@@ -1358,12 +1405,11 @@ extension FunctionLowering {
         var arguments: SilValue[>..] = [error]
         var borrows: SilValue[>..] = [error]
         for argument in argumentExpressions {
-            guard let value = borrow(argument) else {
+            guard let value = lentArgument(argument, type, &borrows) else {
                 return none
             }
 
             arguments.append(value)
-            borrows.append(value)
         }
 
         let method = emit(ClassMethodInst(error, slot, type))
@@ -1400,16 +1446,9 @@ extension FunctionLowering {
         }
 
         for i in 0..<argumentExpressions.count {
-            var argument: SilValue? = none
-            if type.parameters[i + 1] is AddressType {
-                argument = address(argumentExpressions[i], &borrows)
-            } else {
-                argument = borrow(argumentExpressions[i])
-                if let borrowed = argument {
-                    borrows.append(borrowed)
-                }
-            }
-
+            // An 'inout' one is where it is; a 'T&' one is a reference already.
+            let refers = lowerType(argumentExpressions[i].type) is AddressType
+            let argument = type.parameters[i + 1] is AddressType && !refers ? address(argumentExpressions[i], &borrows) : lentArgument(argumentExpressions[i], type, &borrows)
             guard let given = argument else {
                 endAll(borrows)
                 return none
@@ -1558,6 +1597,7 @@ extension FunctionLowering {
 
             // An inout argument passes where it is, as to a declared function.
             if let declared = functionType, declared.isInOut(i) {
+                checkKeptSlice(argument)
                 guard let inoutAddress = inoutArgument(argument, &borrows, none) else {
                     return none
                 }
@@ -1566,12 +1606,11 @@ extension FunctionLowering {
                 continue
             }
 
-            guard let value = borrow(argument) else {
+            guard let value = lentArgument(argument, thick.signature, &borrows) else {
                 return none
             }
 
             arguments.append(value)
-            borrows.append(value)
         }
 
         // A function of a type parameter's values, in the generic

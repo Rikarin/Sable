@@ -598,9 +598,9 @@ extension FunctionEmitter {
 
             // Locks and conditions, by handle (runtime/locks.c).
             case "lock_new", "rwlock_new", "condition_new" => {
-                let made = fresh()
-                line("\(made) = call ptr @sable_\(builtin.name)()")
-                line("\(result()) = ptrtoint ptr \(made) to i64")
+                let lock = fresh()
+                line("\(lock) = call ptr @sable_\(builtin.name)()")
+                line("\(result()) = ptrtoint ptr \(lock) to i64")
                 return
             }
 
@@ -827,6 +827,14 @@ extension FunctionEmitter {
         // A global set up on first use: its deinit, run as the program ends.
         if builtin.name == SilBuiltins.globalAtExit {
             line("call void @sable_global_at_exit(ptr \(operands[0]))")
+            return
+        }
+
+        // A field of an object, read from the variable that keeps it.
+        if let field = SilBuiltins.keptField(builtin.name) {
+            let object = fresh()
+            line("\(object) = load ptr, ptr \(operands[0]), !tbaa \(LlvmEmitter.tbaaReference)")
+            fieldAddress(result(), object, (builtin.operands[0].type as! AddressType).pointee as! ClassType, field)
             return
         }
 
@@ -1437,7 +1445,8 @@ extension FunctionEmitter {
 
     /// The C#'s 'case "ref_is_unique" when builtin.Operands[0].Type is
     /// AddressType { Pointee: ArrayType }': an array's buffer, the only
-    /// reference to it: the empty array, which has none, is.
+    /// reference to it: the empty array, which has none, is. An immortal
+    /// one is not, as its count is never 1.
     fn refIsUniqueArray(_ _builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         let array = fresh()
         let isNull = fresh()
@@ -1452,36 +1461,21 @@ extension FunctionEmitter {
         continueAt(check)
         let strongField = fresh()
         let strong = fresh()
-        let flagsField = fresh()
-        let flags = fresh()
-        let immortal = fresh()
         let sole = fresh()
-        let mortal = fresh()
-        let both = fresh()
         line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 1")
         line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
-        line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(array), i32 0, i32 2")
-        line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
-        line("\(immortal) = and i32 \(flags), 1")
-        line("\(mortal) = icmp eq i32 \(immortal), 0")
         line("\(sole) = icmp eq i32 \(strong), 1")
-        line("\(both) = and i1 \(sole), \(mortal)")
         line("br label %\(done)")
         continueAt(done)
-        line("\(result()) = phi i1 [ true, %\(empty) ], [ \(both), %\(check) ]")
+        line("\(result()) = phi i1 [ true, %\(empty) ], [ \(sole), %\(check) ]")
     }
 
-    /// The C#'s plain 'case "ref_is_unique"': the only reference, and not
-    /// immortal: free to change in place.
+    /// The C#'s plain 'case "ref_is_unique"': the only reference, free to
+    /// change in place. An immortal object's count is never 1.
     fn refIsUnique(_ builtin: BuiltinInst, _ operands: String[>..], _ result: () -> String) {
         var objectPointer = fresh()
         let strongField = fresh()
         let strong = fresh()
-        let flagsField = fresh()
-        let flags = fresh()
-        let immortal = fresh()
-        let sole = fresh()
-        let mortal = fresh()
         line("\(objectPointer) = load ptr, ptr \(operands[0])")
         // An empty array holds no buffer: it is read as a header of its own, counted once.
         if let address = builtin.operands[0].type as? AddressType, let held = address.pointee as? StructType, held.fields.count == 1, held.fields[0].type is ArrayType {
@@ -1489,9 +1483,6 @@ extension FunctionEmitter {
             let aloneStrong = fresh()
             line("\(aloneStrong) = getelementptr inbounds %SableObjectHeader, ptr \(alone), i32 0, i32 1")
             line("store i32 1, ptr \(aloneStrong)")
-            let aloneFlags = fresh()
-            line("\(aloneFlags) = getelementptr inbounds %SableObjectHeader, ptr \(alone), i32 0, i32 2")
-            line("store i32 0, ptr \(aloneFlags)")
             let isNone = fresh()
             line("\(isNone) = icmp eq ptr \(objectPointer), null")
             let buffer = fresh()
@@ -1501,11 +1492,6 @@ extension FunctionEmitter {
 
         line("\(strongField) = getelementptr inbounds %SableObjectHeader, ptr \(objectPointer), i32 0, i32 1")
         line("\(strong) = load atomic i32, ptr \(strongField) acquire, align 4")
-        line("\(flagsField) = getelementptr inbounds %SableObjectHeader, ptr \(objectPointer), i32 0, i32 2")
-        line("\(flags) = load atomic i32, ptr \(flagsField) monotonic, align 4")
-        line("\(immortal) = and i32 \(flags), 1")
-        line("\(mortal) = icmp eq i32 \(immortal), 0")
-        line("\(sole) = icmp eq i32 \(strong), 1")
-        line("\(result()) = and i1 \(sole), \(mortal)")
+        line("\(result()) = icmp eq i32 \(strong), 1")
     }
 }

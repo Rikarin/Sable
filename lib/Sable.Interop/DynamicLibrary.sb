@@ -5,7 +5,8 @@ import Sable.IO
 /// A shared library, loaded as the program runs: POSIX's `dlopen`, Windows'
 /// `LoadLibraryW`, .NET's `NativeLibrary`. It is closed once nothing holds
 /// it: neither this, nor any function or variable looked up in it, so none
-/// is ever used after its code has gone.
+/// is ever used after its code has gone. One that cannot be unloaded is
+/// opened to stay (`open(_:global:staysLoaded:)`).
 ///
 /// ```sable
 /// let program = DynamicLibrary.program
@@ -46,6 +47,14 @@ public struct DynamicLibrary: Sendable {
     /// opened after it, as some of C's plug-ins need (Windows has no such
     /// thing). Under WASI there is none to open.
     ///
+    /// 'staysLoaded' keeps it loaded until the process ends, though nothing
+    /// holds it. It is for a library that cannot be unloaded: one that has C
+    /// call it as the process exits (`atexit`, the destructors of C++'s
+    /// statics) and does not take that back when closed, so that the process
+    /// crashes as it ends; or one whose threads outlive its use. A global
+    /// that holds the library does not do: a program frees its globals
+    /// before C runs its exit handlers.
+    ///
     /// ```sable
     /// do {
     ///     unsafe {
@@ -58,16 +67,18 @@ public struct DynamicLibrary: Sendable {
     ///     assert(false)
     /// }
     /// ```
-    public unsafe static fn open<P: PathLike>(_ path: P, global: Bool = false) throws(LibraryError) -> DynamicLibrary {
+    public unsafe static fn open<P: PathLike>(_ path: P, global: Bool = false, staysLoaded: Bool = false) throws(LibraryError) -> DynamicLibrary {
         let file = path.filePath
         let name = "\(file)"
         if file.bytes.contains(0) || file.isEmpty {
             throw .NotLoaded(library: name, reason: file.isEmpty ? "it has no name" : "its name has a NUL in it")
         }
 
+        // LIBRARY_GLOBAL and LIBRARY_STAYS (runtime/platform.h).
+        let flags: CInt = (global ? 1 : 0) | (staysLoaded ? 2 : 0)
         let opened = withNulTerminated(file.bytes) { text in
             unsafe {
-                return RawPtr<Opaque>(address: openLibrary(text.pointer.address, global ? 1 as CInt : 0 as CInt))
+                return RawPtr<Opaque>(address: openLibrary(text.pointer.address, flags))
             }
         }
 

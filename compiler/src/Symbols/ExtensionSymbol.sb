@@ -48,17 +48,36 @@ public final class ExtensionSymbol: Symbol {
 
     var isAtHomeKnown: Bool? = none
 
+    /// The module an extension of another module's type is of; none where
+    /// the two are one.
+    public var givenBy: ModuleSymbol? => isAtHome ? none : declaringModule
+
     /// The extended type's parameters under the names this extension wrote.
     public var typeParameterAliases: AliasSymbol[>..] = []
 
+    /// Whether it is written to extend some of a generic type's instances
+    /// by their arguments, 'extension Box<Int>': known as it is declared,
+    /// before 'sameTypeRequirements' says which they are.
+    var saysArguments: Bool = false
+
+    // What the extended type holds names the type again in these three, which
+    // SymbolRelease empties as the compilation goes.
+
     /// The 'where T == Int' requirements of a constrained extension.
+    @allow(reference_cycle)
     public var sameTypeRequirements: SameTypeRequirement[>..] = []
 
     /// Its 'where T: P' requirements, which hold only inside it.
+    @allow(reference_cycle)
     public var conformanceRequirements: ConformanceRequirement[>..] = []
 
     /// The protocols this extension conforms the type to, if any.
+    @allow(reference_cycle)
     public var conformances: TypeSymbol[>..] = []
+
+    /// Of a protocol's extension, the type it was first found not to
+    /// conform, which is what is said of it (ConformanceChecker).
+    var refusedFor: String? = none
 
     public init(_ extendedType: NamedTypeSymbol, _ declaration: SyntaxNode?, declaringModule: ModuleSymbol? = none, file: SourceFile? = none) {
         self.extendedType = extendedType
@@ -78,6 +97,13 @@ public final class ExtensionSymbol: Symbol {
     /// True when the extension has requirements, so its members and
     /// conformances are conditional.
     public var isConstrained: Bool => !sameTypeRequirements.isEmpty || !conformanceRequirements.isEmpty
+
+    /// Whether a class's members written here are its own as those of its
+    /// body are, and take slots in its vtable: in its own module, which
+    /// makes the vtable, and for every instance of it. A member of any other
+    /// extension is called directly, so it neither overrides nor is
+    /// overridden (S3116, #1024).
+    public var takesSlots: Bool => isAtHome && !isConstrained
 
     /// The first requirement the extended type, read through 'substitution',
     /// does not meet, said as the extension says it; none when it meets
@@ -125,7 +151,7 @@ public final class ExtensionSymbol: Symbol {
     /// all. 'extension P: Q where Self: R' makes a P a Q where it is an R:
     /// what Self is, and its associated types, the conforming type says, and
     /// the protocol's own parameters the conformance, a 'P<Int>'.
-    fn unmet(by conformer: TypeSymbol, through proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> String? {
+    public fn unmet(by conformer: TypeSymbol, through proto: NamedTypeSymbol, _ context: TypeEquivalence?) -> String? {
         let equivalence = context ?? TypeEquivalence.empty
         let arguments = TypeSubstitution.forType(proto)
         let definition = proto.originalDefinition
@@ -190,6 +216,26 @@ extension NamedTypeSymbol {
         }
 
         return found
+    }
+
+    /// The extension that gives this definition one of its base types, its
+    /// module's first; none where its declaration gives it.
+    fn extensionGiving(_ baseType: TypeSymbol) -> ExtensionSymbol? {
+        var nearest: ExtensionSymbol? = none
+        var given = 0
+        for ext in originalDefinition.extensions {
+            let count = ext.conformances.count(where: { $0 === baseType || $0.equals(baseType) })
+            given += count
+            if count > 0 && (nearest.map({ ConformanceSight.precedes(ext, $0) }) ?? true) {
+                nearest = ext
+            }
+        }
+
+        if given > 0 && originalDefinition.baseTypes.count(where: { $0 === baseType || $0.equals(baseType) }) > given {
+            return none
+        }
+
+        return nearest
     }
 
     /// What this type, met as a supertype of 'conformer', does not meet of

@@ -142,7 +142,7 @@ In GitHub Actions, the repository is an action that installs the toolchain your
 workspace pins (or the latest), puts `sable` on the path and caches builds:
 
 ```yaml
-- uses: Rikarin/Sable@v0.17.0
+- uses: Rikarin/Sable@v0.18.0
 - run: sable build
 ```
 
@@ -238,7 +238,7 @@ features, build profiles and build scripts are all described in
 | `sable bench` | run `@bench` functions and compare with a baseline |
 | `sable fuzz` | fuzz `@fuzz` functions with libFuzzer |
 | `sable fmt` | format source; there are no options, by design |
-| `sable lint`, `sable fix` | run the lints, at the levels your manifest sets; apply their fixes |
+| `sable lint`, `sable fix` | run the lints over the package, its tests and benches too, at the levels your manifest sets; apply their fixes |
 | `sable doc` | generate documentation |
 | `sable debug` | build with debug info and run under lldb (or gdb with `--gdb`), with Sable-aware formatters |
 | `sable diag` | read a running program's counters, traces, heap and tasks |
@@ -273,6 +273,7 @@ and Sublime Text, and any other editor with LSP support can run `sable lsp`.
 | | |
 |---|---|
 | [spec/SYNTAX.md](spec/SYNTAX.md) | **The language reference**, with an example for every construct |
+| [docs/10-best-practices.md](docs/10-best-practices.md) | Best practices: which construct to reach for, what each costs, and how to write Sable when coming from C# |
 | [examples/](examples/) | Sample programs, from hello world to an async service and a static site generator |
 | [docs/01-overview.md](docs/01-overview.md) | The design: what Sable is for, and what it deliberately leaves out |
 | [docs/02-memory-model.md](docs/02-memory-model.md) | Inline values, regions, reference counting, and how references are checked |

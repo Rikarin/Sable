@@ -44,8 +44,19 @@ extension FunctionLowering {
     /// one.
     fn destroy(_ value: SilValue) {
         if isOwned(value) {
-            _ = emit(DestroyValueInst(value))
+            destroyOwned(value)
         }
+    }
+
+    /// The same, of a value known to be owned. A slice of an inline array of
+    /// @noncopy values was lent, not made: it is given back (#1086).
+    fn destroyOwned(_ value: SilValue) {
+        if let view = value as? BuiltinInst, LendInlineArrays.lendsNoncopyable(view) {
+            _ = emit(BuiltinInst("fixed_lend_end", .unit, [view]))
+            return
+        }
+
+        _ = emit(DestroyValueInst(value))
     }
 
     /// Keeps an owned value on the temporaries while more of the
@@ -140,10 +151,10 @@ extension FunctionLowering {
         }
     }
 
-    /// An inline array, borrowed, viewed as a slice to borrow: the array
-    /// held until the slice is 'end'ed.
-    fn inlineView(_ array: SilValue) -> SilValue {
-        let slice = hold(emit(BuiltinInst("slice_of", SliceType((array.type as! FixedArrayType).element), [array])))
+    /// An array, borrowed, viewed as a slice to borrow: the array held
+    /// until the slice is 'end'ed.
+    fn heldView(_ array: SilValue) -> SilValue {
+        let slice = hold(emit(BuiltinInst("slice_of", SliceType(ArrayType.elementOf(array.type)!), [array])))
         lentFrom[slice] = array
         return slice
     }
@@ -156,7 +167,7 @@ extension FunctionLowering {
             if let borrowed = temporaries[i] as? LoadBorrowInst {
                 _ = emit(EndBorrowInst(borrowed))
             } else {
-                _ = emit(DestroyValueInst(temporaries[i]))
+                destroyOwned(temporaries[i])
             }
 
             i -= 1
@@ -198,6 +209,12 @@ extension FunctionLowering {
             return lent
         }
 
+        // 'self[i]' in a protocol's extension, where Self is an array now:
+        // the array's own element, lent as one written so is (#1034).
+        if let index = expression as? BoundIndexAccess, isMoveOnly(expression), let indexing = asArrayIndexing(index) {
+            return borrow(indexing)
+        }
+
         // What a narrowed one holds that is move-only, lent out of it (#962).
         if let lent = narrowedLent(expression) {
             return lent
@@ -219,21 +236,12 @@ extension FunctionLowering {
             return held
         }
 
-        // So is an element of an array of them, 'handles[0].id' (#345):
-        // where the variable's array holds it, or out of a parameter's lent.
+        // So is an element of an array of them, 'handles[0].id' (#345), out
+        // of the array, lent however it is reached (#989).
         if let index = expression as? BoundIndexAccess, index.subscriptFunction == none, index.indices.count == 1, let elementType = lowerType(expression.type), SilGen.isMoveOnly(elementType), sub(index.receiver.type) is ArrayTypeSymbol, !isInlineArray(index.receiver) {
-            let elements = index.receiver
-            let elementIndex = index.indices[0]
-            if let arrayPlace = moveOnlyPlace(elements) as SilValue? ?? lentPlace(elements) {
-                if let at = self.expression(elementIndex) {
-                    return hold(emit(LoadBorrowInst(emit(BuiltinInst("array_element_addr", .address(elementType), [arrayPlace, at])))))
-                }
-
-                return none
-            }
-
-            // Or out of an array reached another way: a tuple's, a captured one (#989).
-            guard let lentArray = borrow(elements), let at = self.expression(elementIndex) else {
+            // Read, not addressed as a place is, which would make the array
+            // the only one to hold its elements by copying them (#1046).
+            guard let lentArray = borrow(index.receiver), let at = self.expression(index.indices[0]) else {
                 return none
             }
 
@@ -392,26 +400,46 @@ extension FunctionLowering {
             return hold(emit(LoadBorrowInst(emit(GlobalAddrInst(global.name, global.type)))))
         }
 
-        // A range of an inline array, for a use: lent where it is, when it can be.
-        if let inlineRange = expression as? BoundIndexAccess, let rangeOfInline = slicingRange(inlineRange), !isInlineArray(inlineRange.receiver), let receiverType = lowerType(inlineRange.receiver.type), receiverType is FixedArrayType {
-            guard let viewedArray = borrow(inlineRange.receiver), let viewedType = viewedArray.type as? FixedArrayType else {
+        // A range of an array, for a use: lent where it is, when it can be,
+        // as the whole of one is below.
+        if let ranging = expression as? BoundIndexAccess, let range = slicingRange(ranging), !isInlineArray(ranging.receiver), let receiverType = lowerType(ranging.receiver.type),
+            receiverType is FixedArrayType || (receiverType is ArrayType || receiverType is SliceType) && !function.type.isAsync {
+            // Where it traps is where the range is written.
+            let around = location
+            locate(ranging.syntax)
+            defer {
+                location = around
+            }
+
+            guard let viewedArray = borrow(ranging.receiver), let element = ArrayType.elementOf(viewedArray.type) else {
                 return none
             }
 
-            guard let bounds = rangeBounds(rangeOfInline, { self.emit(BuiltinInst("array_count", .int, [viewedArray])) as SilValue }) else {
+            guard let bounds = rangeBounds(range, { self.emit(BuiltinInst("array_count", .int, [viewedArray])) as SilValue }) else {
                 end(viewedArray)
                 return none
             }
 
-            let ranged = hold(emit(BuiltinInst("array_slice", SliceType(viewedType.element), [viewedArray, bounds.0, bounds.1])))
+            let ranged = hold(emit(BuiltinInst("array_slice", SliceType(element), [viewedArray, bounds.0, bounds.1])))
             lentFrom[ranged] = viewedArray
             return ranged
         }
 
-        // An inline array viewed as a slice, for a use: lent where it is, when it can be.
-        if let arrayView = expression as? BoundConversion, arrayView.conversionKind == .Identity, isArrayView(arrayView), !isInlineArray(arrayView.operand), let operandType = lowerType(arrayView.operand.type), operandType is FixedArrayType {
+        // An array viewed as a slice, for a use: lent where it is, when it
+        // can be, as a borrow of it can be for as long as the use lasts
+        // (BorrowLoads), and the view of that (BorrowHeld, #1068). Where
+        // the function is async neither is, and the view holds the array;
+        // and BorrowViews settles which views of a local are borrowed.
+        if let arrayView = expression as? BoundConversion, arrayView.conversionKind == .Identity, isArrayView(arrayView), !isInlineArray(arrayView.operand), let operandType = lowerType(arrayView.operand.type),
+            operandType is FixedArrayType || operandType is ArrayType && !function.type.isAsync {
             if let viewed = borrow(arrayView.operand) {
-                return inlineView(viewed)
+                if let load = viewed as? LoadInst, load.address is AllocStackInst, load.type is ArrayType {
+                    let slice = hold(emit(BuiltinInst("slice_of", SliceType(ArrayType.elementOf(load.type)!), [viewed])))
+                    end(viewed)
+                    return slice
+                }
+
+                return heldView(viewed)
             }
 
             return none
@@ -471,6 +499,34 @@ extension FunctionLowering {
         }
 
         return none
+    }
+
+    /// True for a struct in an object, 'o.inner' or 'o.outer.inner', whose
+    /// fields can be read where they are ('fieldInObject'): a read of the
+    /// object's storage like any field's, which the passes borrow, where the
+    /// part taken out of a borrow of the whole is a copy (#1054). Not one a
+    /// test narrowed, whose storage is of another type, nor one read on its
+    /// actor.
+    fn readsInObject(_ holder: BoundExpression) -> Bool {
+        if !evaluated.isEmpty || standIns != none || !genericMetadata.isEmpty {
+            return false
+        }
+
+        var at = holder
+        while let part = at as? BoundFieldAccess, let receiver = part.receiver, objectOf(part) != none {
+            if narrowedUnion(part) != none || narrowedClass(part) != none || narrowedExistential(part) != none || narrowedCast(part) != none {
+                return false
+            }
+
+            let kind = sub(receiver.type).typeKind
+            if kind == .Class || kind == .Actor {
+                return !isolatedRead(part.field)
+            }
+
+            at = receiver
+        }
+
+        return false
     }
 
     /// A stored field's index in an object: its place in the class that
@@ -534,7 +590,7 @@ extension FunctionLowering {
     /// The slot of a move-only local or parameter, or none.
     fn moveOnlyPlace(_ expression: BoundExpression) -> AllocStackInst? {
         // A narrowed one's slot holds the declared type, not its own.
-        if narrowedUnion(expression) != none {
+        if narrowedUnion(expression) != none || narrowedCast(expression) != none {
             return none
         }
 

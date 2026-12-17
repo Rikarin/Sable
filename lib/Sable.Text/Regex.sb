@@ -77,6 +77,14 @@ public class Regex: Pattern {
     // The character every match has in it, with what comes before it.
     let inner: RegexInner?
 
+    // The bytes a match can start with, a bit each, and whether some start
+    // none: worked out when a match is first tried at a place ('matchEnd').
+    // Not for the backtracking engine, whose programs RegexStarts does not
+    // read whole.
+    var firstBytes: U64[4] = [0, 0, 0, 0]
+    var firstBytesKnown: Bool = false
+    var hasFirstBytes: Bool = false
+
     // The engines, made when first needed.
     var forwardEngine: RegexDfa? = none
     var reverseEngine: RegexDfa? = none
@@ -397,7 +405,59 @@ public class Regex: Pattern {
         return last
     }
 
+    /// Where the match that starts exactly at the index ends, or none when
+    /// none starts there. A place whose byte no match can start with is
+    /// turned away for the cost of looking at the byte, so a tokenizer can
+    /// try each of its rules at each place (#1092).
+    ///
+    /// ```sable
+    /// let number = try! Regex("[0-9]+")
+    /// let text = Substring("ab 12")
+    /// assert(number.matchEnd(in: text, startingAt: text.startIndex) == none)
+    /// assert(number.matchEnd(in: text, startingAt: String.Index(utf8Offset: 3)) == text.endIndex)
+    /// ```
+    @inline(always)
     public fn matchEnd(in text: Substring, startingAt start: String.Index) -> String.Index? {
+        return cannotStart(text, start.utf8Offset) ? none : matchedEnd(text, start)
+    }
+
+    /// Whether the byte at the offset, or the end of the text there, is
+    /// known to start no match.
+    @inline(always)
+    fn cannotStart(_ text: Substring, _ at: Int) -> Bool {
+        if !hasFirstBytes || at < text.startIndex.utf8Offset {
+            return false
+        }
+
+        if at >= text.endIndex.utf8Offset {
+            return true
+        }
+
+        let byte = Int(text.base.utf8[at])
+        return (firstBytes[byte >> 6] >> U64(byte & 63) & 1) == 0
+    }
+
+    /// Works out 'firstBytes'.
+    fn learnFirstBytes() {
+        firstBytesKnown = true
+        if backtracking {
+            return
+        }
+
+        let starts = RegexStarts(program)
+        for (byte, can) in starts.table.enumerated() where can {
+            firstBytes[byte >> 6] |= U64(1) << U64(byte & 63)
+        }
+
+        hasFirstBytes = starts.useful
+    }
+
+    @inline(never)
+    fn matchedEnd(_ text: Substring, _ start: String.Index) -> String.Index? {
+        if !firstBytesKnown {
+            learnFirstBytes()
+        }
+
         let low = text.startIndex.utf8Offset
         let high = text.endIndex.utf8Offset
         if start.utf8Offset < low || start.utf8Offset > high {

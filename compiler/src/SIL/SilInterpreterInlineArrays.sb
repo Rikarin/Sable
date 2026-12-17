@@ -52,12 +52,30 @@ extension SilInterpreter {
 
         let buffer = HeapArray(ArrayType(type.element), elements)
         if borrowed {
-            buffer.immortal = true
+            buffer.makeImmortal()
             buffer.onStack = true
             return buffer
         }
 
         return allocate(buffer, onStack: lent)
+    }
+
+    /// @noncopy elements lent (#1086): a buffer of the frame's that has them
+    /// as they are, the array's still, with the count the native header
+    /// starts with — its last release, once what held it has let go, ends
+    /// none of them ('lenders').
+    static fn lentMoveOnly(_ type: FixedArrayType, _ value: AnyValue[>..], _ from: Int, _ count: Int, _ strong: Int) -> HeapArray {
+        var elements: AnyValue[>..] = []
+        elements.reserveCapacity(count)
+        for i in 0..<count {
+            elements.append(value[from + i])
+        }
+
+        let buffer = HeapArray(ArrayType(type.element), elements)
+        buffer.strong = strong
+        buffer.onStack = true
+        buffer.lenders = 1
+        return buffer
     }
 
     /// A slice of an inline array ('slice_of', 'array_slice'): its elements
@@ -78,6 +96,10 @@ extension SilInterpreter {
 
         if count == 0 {
             return .empty
+        }
+
+        if SilGen.isMoveOnly(type.element) {
+            return SliceValue(SilInterpreter.lentMoveOnly(type, array, from, count, 2), 0, count)
         }
 
         let lent = builtin.name == "fixed_lend" || builtin.name == "fixed_lend_slice"
@@ -115,6 +137,16 @@ extension SilInterpreter {
             return none
         }
 
+        // A view of @noncopy elements given back: the frame's again, or
+        // kept by the callee it was lent to, as natively.
+        if builtin.name == "fixed_lend_end" {
+            if let buffer = (operands[0]! as! SliceValue).buffer, buffer.strong != 2 {
+                throw SilTrap(LendInlineArrays.keptMoveOnly)
+            }
+
+            return Answer(none)
+        }
+
         let first = builtin.operands[0].type
         if let place = first as? AddressType, let placeType = place.pointee as? FixedArrayType {
             let address = operands[0]! as! StorageReference
@@ -131,7 +163,7 @@ extension SilInterpreter {
                     return Answer(none)
                 }
 
-                case "array_element_addr", "array_element_addr_unique" => {
+                case "array_element_addr", "array_element_addr_unique", "array_element_ref" => {
                     let value = try SilInterpreter.inlineAt(placeType, address)
                     return Answer(Element(address, try SilInterpreter.checkedIndex(SilInterpreter.integer(operands[1]), SilInterpreter.inlineCount(placeType, value)), value.count))
                 }
@@ -262,6 +294,10 @@ extension SilInterpreter {
                         return Answer(SliceValue.empty)
                     }
 
+                    if SilGen.isMoveOnly(element) {
+                        return Answer(SliceValue(SilInterpreter.lentMoveOnly(placeType, value, from, count, 1), 0, count))
+                    }
+
                     return Answer(SliceValue(try inlineBuffer(placeType, value, from, count, builtin.name == "fixed_lend_mut"), 0, count))
                 }
 
@@ -281,6 +317,30 @@ extension SilInterpreter {
                     let run = try SilInterpreter.elementsOf(operands[back])
                     if run.count != count {
                         throw SilTrap("a slice of count \(run.count) stored over a range of count \(count)")
+                    }
+
+                    // The view it was, of @noncopy elements: as they are now,
+                    // each where it was moved to. Another's would be copied.
+                    if SilGen.isMoveOnly(element) {
+                        guard let buffer = run.buffer, count > 0 else {
+                            return Answer(none)
+                        }
+
+                        if !buffer.onStack || buffer.lenders != 1 {
+                            throw SilTrap(SilInterpreter.sharedMoveOnly)
+                        }
+
+                        if buffer.strong != 1 {
+                            throw SilTrap(LendInlineArrays.keptMoveOnly)
+                        }
+
+                        var changed = value
+                        for i in 0..<count {
+                            changed[from + i] = buffer.elements[run.start + i]
+                        }
+
+                        try address.set(changed)
+                        return Answer(none)
                     }
 
                     try storeRun(placeType, address, value, from, run.buffer, run.start, run.count, depth)

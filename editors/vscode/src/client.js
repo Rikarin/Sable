@@ -6,16 +6,12 @@
 const vscode = require("vscode");
 const { LanguageClient, TransportKind, State } = require("vscode-languageclient/node");
 const sable = require("./sable");
-const freshness = require("./freshness");
 const targets = require("./targets");
 const build = require("./build");
 const status = require("./status");
 
 /** @type {LanguageClient | undefined} */
 let client;
-
-/** The check, after the server started, that its sable is not older than the workspace's compiler sources. */
-let checked = Promise.resolve();
 
 /** @param {vscode.ExtensionContext} context */
 async function start(context) {
@@ -76,8 +72,6 @@ async function start(context) {
 
   try {
     await client.start();
-    // Not waited for: the server is up, and the check runs `sable --version`.
-    checked = freshness.warnIfStale(command).catch((error) => sable.channel().appendLine(`checking the server's build failed: ${error}`));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     status.set("failed", `The language server did not start: ${message}`);
@@ -130,14 +124,9 @@ async function restart(context) {
   await start(context);
 }
 
-/** The latest check of the server's build, for what waits for it. */
-function whenChecked() {
-  return checked;
-}
-
 /** The language client while the server runs. */
 function running() {
   return client?.isRunning() ? client : undefined;
 }
 
-module.exports = { start, stop, restart, serverSettings, whenChecked, running };
+module.exports = { start, stop, restart, serverSettings, running };

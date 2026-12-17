@@ -63,7 +63,10 @@ stages   builds compiler/ with the bootstrap compiler (stage 1; by default
          the release rather than ships.
 
 compare  whether two builds of a program are the same program: the same
-         bytes (same_program says why not). When they are not, what
+         bytes (same_program says why not), or two links of the same
+         objects that differ in the order of the branch islands Apple's
+         linker makes past 128 MB of code, each branch checked to end
+         where the other's does (islands_alone, #1133). When they are not, what
          differs is described (explain): for a Mach-O, ELF or PE file, each
          section whose bytes differ, the header's fields and load commands
          that do, and for a Mach-O the symbol table's entries, the debug
@@ -567,6 +570,122 @@ def explain_objects(first, second, show=say, keep=None, kept=5):
         show(f"  and {len(differing) - kept} more: {', '.join(differing[kept:kept + LIMIT])}")
 
 
+# What a Mach-O's regions may hold that differs between two links that ordered
+# their branch islands differently: the code itself, the islands' names, the
+# header for its LC_UUID, and the signature, which hashes the rest.
+ISLANDS_MOVE = {"header and load commands", "__TEXT,__text", "symbol table", "string table", "LC_CODE_SIGNATURE"}
+
+
+def islands_alone(first, second):
+    """None when two arm64 Mach-O programs were linked of the same objects and
+    differ in the order of the linker's branch islands alone, else why not
+    (#1133).
+
+    Where a branch cannot reach its target, 128 MB away at most, Apple's
+    linker branches to an island, a branch to the target, and does not order
+    the islands of one place the same way each time. Nothing is taken on
+    trust: the objects beside the two programs are the same, and so is every
+    byte but the UUID, the signature, the islands' names and the branches,
+    and each branch ends where the other program's does."""
+    objects = [os.path.join(os.path.dirname(program), "objects") for program in (first, second)]
+    if not all(os.path.isdir(directory) for directory in objects):
+        return "no objects were kept beside them"
+    names = [files_under(directory) for directory in objects]
+    if not names[0] or names[0] != names[1]:
+        return "their objects are not the same ones"
+    for name in names[0]:
+        if same_program(os.path.join(objects[0], name), os.path.join(objects[1], name)) is not None:
+            return f"the object {name} differs"
+
+    programs = []
+    for program in (first, second):
+        with open(program, "rb") as file:
+            programs.append(file.read())
+    a, b = programs
+    if len(a) != len(b) or any(u32(data, 0) != 0xfeedfacf or u32(data, 4) != 0x100000c for data in programs):
+        return "they are not arm64 Mach-O programs of one size"
+
+    (commands_a, regions_a, symbols_a), (commands_b, regions_b, symbols_b) = macho(a), macho(b)
+    if a[:32] != b[:32] or regions_a != regions_b or len(commands_a) != len(commands_b):
+        return "their headers differ"
+    for (name, raw_a, _), (_, raw_b, _) in zip(commands_a, commands_b):
+        if raw_a != raw_b and not name.endswith(" LC_UUID"):
+            return f"load command {name} differs"
+    rest = bytearray(b)
+    for name, offset, size in regions_a:
+        if name in ISLANDS_MOVE:
+            rest[offset:offset + size] = a[offset:offset + size]
+    if rest != a:
+        return f"more than the code differs, first at byte {first_difference(a, bytes(rest)):#x}"
+
+    # The symbols are the same but for which island is at which address.
+    if len(symbols_a) != len(symbols_b):
+        return "their symbols differ"
+    for line_a, line_b in zip(symbols_a, symbols_b):
+        if line_a != line_b and not (line_a.endswith(".island") and line_b.endswith(".island")
+                                     and line_a.rpartition(" ")[0] == line_b.rpartition(" ")[0]):
+            return f"the symbol {line_a} is {line_b}"
+
+    # The code's address, less its offset in the file.
+    base = None
+    for _, raw, _ in commands_a:
+        if u32(raw, 0) == 0x19:
+            for section in range(72, len(raw), 80):
+                if c_string(raw, section, section + 16) == "__text" and c_string(raw, section + 16, section + 32) == "__TEXT":
+                    base = u64(raw, section + 32) - u32(raw, section + 48)
+    if base is None:
+        return "they have no code"
+
+    def islands_of(symbols):
+        found = {}
+        for line in symbols:
+            if line.endswith(".island"):
+                fields = line.split(" ")
+                found[int(fields[fields.index("value") + 1], 16)] = fields[-1]
+        return found
+
+    def target(data, address):
+        """Where the 'b' or 'bl' at an address goes, or None for another instruction."""
+        word = u32(data, address - base)
+        if word & 0x7c000000 != 0x14000000:
+            return None
+        distance = word & 0x3ffffff
+        return address + 4 * (distance - 0x4000000 if distance & 0x2000000 else distance)
+
+    def end(data, islands, address):
+        """Where a branch to an address ends, through the islands there."""
+        for _ in range(16):
+            if address is None or address not in islands:
+                return address
+            address = target(data, address)
+        return None
+
+    islands_a, islands_b = islands_of(symbols_a), islands_of(symbols_b)
+    reached_a, reached_b = (collections.Counter((name, end(data, islands, address)) for address, name in islands.items())
+                            for data, islands in ((a, islands_a), (b, islands_b)))
+    if not islands_a or reached_a != reached_b or any(to is None for _, to in reached_a):
+        return "their islands do not lead to the same places"
+
+    # Every branch is followed, not only those that differ: one that is the
+    # same bytes in both may go to a place whose island is another's.
+    offset, size = next((offset, size) for name, offset, size in regions_a if name == "__TEXT,__text")
+    moved = {address for address in islands_a if end(a, islands_a, address) != end(b, islands_b, address)}
+    code_a, code_b = (memoryview(data)[offset:offset + size // 4 * 4].cast("I") for data in (a, b))
+    for index, (word_a, word_b) in enumerate(zip(code_a, code_b)):
+        if word_a == word_b and word_a & 0x7c000000 != 0x14000000:
+            continue
+        address = base + offset + 4 * index
+        if address in islands_a:
+            continue
+        to_a, to_b = target(a, address), target(b, address)
+        if word_a == word_b and to_a not in moved:
+            continue
+        ends_a, ends_b = end(a, islands_a, to_a), end(b, islands_b, to_b)
+        if ends_a is None or ends_a != ends_b or (word_a ^ word_b) & 0x80000000:
+            return f"the code differs at byte {offset + 4 * index:#x}"
+    return None
+
+
 def reads_library_source(bootstrap):
     """Whether the bootstrap compiler reads SABLE_LIBRARY_SOURCE (0.9.2 and
     before do not): asked by naming a checkout that is not there, which
@@ -643,8 +762,12 @@ def stages(bootstrap, count, into, lock, clean, release=False, jobs=None):
 
     if count >= 3:
         difference = same_program(kept[1], kept[2])
+        if difference is not None and islands_alone(kept[1], kept[2]) is None:
+            say("stage 2 and stage 3 are the same program, of the same objects: only Apple's linker ordered its branch islands differently (#1133)")
+            return
         if difference is not None:
             say(f"stage 2 and stage 3 differ: {difference}")
+            say(f"not in the order of the linker's branch islands alone: {islands_alone(kept[1], kept[2])}")
             explain(kept[1], kept[2])
             differing = os.path.join(into, "differing")
             shutil.rmtree(differing, ignore_errors=True)
@@ -681,6 +804,9 @@ def main():
         pin(arguments.version, os.path.abspath(arguments.pin))
     elif arguments.command == "compare":
         difference = same_program(arguments.first, arguments.second)
+        if difference is not None and islands_alone(arguments.first, arguments.second) is None:
+            say(f"{arguments.first} and {arguments.second} are the same program, of the same objects: only Apple's linker ordered its branch islands differently (#1133)")
+            return
         if difference is not None:
             say(difference)
             explain(arguments.first, arguments.second)

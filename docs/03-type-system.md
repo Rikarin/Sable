@@ -26,7 +26,13 @@ protocol with open conformance, because the case set would not be closed. This
 is the restriction that makes exhaustiveness checking decidable. `any Error` is
 the exception, as what a throw of several error types widens to: a union with it
 is any error at all, so its other members are Errors too, and `Int | any Error`
-is refused (S3150).
+is refused (S3150). `Int | (any P)?` is refused as well, and a type argument that
+makes such a union is refused where it is written: `Or<any P>` with `alias Or<T> =
+T | Int`, and a generic type or function that has a union with its parameter in it,
+or whose body passes its parameter on to one that has, at any depth: `outer(p)` of an
+`any P` where `fn outer<T>(_ x: T) { inner(x) }` and `inner<T>` writes a `T | Int`. The
+error is at the call the program writes, and names the function whose union it is. A
+call through a protocol's requirement is not followed to the types that conform.
 
 **An existential holds what the union holds.** A union put in an existential
 — an `any Any`, or in code generic over what it catches an `any Debug` or an
@@ -69,7 +75,8 @@ Nor does what a conformance *means* depend on the program it is compiled
 into. The members that meet its requirements, and the protocol's defaults where
 none does, are chosen once, from what the file that declares the conformance
 sees: the type's own members, its module's, and those of extensions whose
-module that file imports (spec/SYNTAX.md §11). With
+module that file imports, itself or through a `public import` (spec/SYNTAX.md
+§1, §11). With
 
 ```sable
 // module App.A
@@ -87,6 +94,12 @@ extension Dot { public fn title() -> String => "B's" }
 generator ask one rule (`ConformanceSight.sb`). The conformance itself is seen
 everywhere, whatever a file imports: a generic given the type by a module that
 knows of the conformance works in a library that does not.
+
+A protocol's extension declares a conformance too, of every type that conforms
+to the protocol: `extension Named: Mine` in App.B makes `Dot` a `Mine` by what
+App.B's file sees, its default among it, though `Dot: Named` is App.A's. What
+it leaves unmet is reported at the extension, unless the module of the type
+imports the extension's, and so was written against it.
 
 The escape hatch for the third-party case is a wrapper struct:
 
@@ -143,6 +156,9 @@ type that call gave the parameter, as a generic function's hides its type
 arguments.
 
 ### `any P` — existentials
+
+The existential is always written with `any`: a protocol's name alone is what a
+value conforms to, not the type of one (S3068).
 
 ```
 struct Existential {
@@ -259,6 +275,28 @@ Three optimisations, all required for the standard library to be efficient:
    Tier 2 allocation and participates in ARC. `@indirect` on a case forces it;
    the compiler applies it where needed to break infinite size.
 
+   A case is recursive where its payload holds the union by value, directly
+   (`Not(Expr)`) or through any number of structs, tuples, optionals, inline
+   arrays and other unions: `Negate(Typed)`, where `struct Typed` has a field
+   of the union's type, is boxed, and `Typed` is laid out around it. A generic
+   type is asked as it is given: `More` of an `Either<Chain>` whose `Chain`
+   holds an `Either<Chain>` is boxed, of an `Either<Int>` it is not. Code
+   compiled once for every type holds an `Either<T>` without the box, so a
+   `Chain` whose requirement takes or gives an `Either<Self>` cannot be an
+   existential of that protocol (S7005).
+
+   The declarations alone decide it (`UnionBoxes.sb`), never which type the
+   compiler meets first, so every unit that sees the types agrees. Where
+   unions hold one another, one box on each way round is enough: they are
+   taken in the order of their qualified names, and a case is boxed where it
+   still leads back to its own union through none of the cases boxed so far.
+   Of `union A { End, B(B) }` and `union B { End, A(A) }`, `A.B` has the box
+   and `B.A` holds an `A` inline.
+
+   A cycle that no declared union is in has no case to box, and stays an
+   error (S3052): a struct in itself, also through a tuple, an optional, an
+   inline array or a structural union (`Int | Node`).
+
 For a variable-mode union (`union X..`):
 
 ```
@@ -293,6 +331,22 @@ A case for a type covers each member of a structural union that always is one:
 the type itself, a class derived from it, a type that conforms to the protocol
 (`case let n as any Named`), and, for a narrower union, its own members. One that
 only some values of a member match, as a subclass, covers nothing.
+
+What the cases before it cover, without a `where`, is not left for a case: a plain
+`let s` is of the members left, as one type or a smaller union, and so is the
+subject, where it is a local or a parameter, in that case and in `default`:
+
+```sable
+fn f(_ u: Dog | Int | String) -> Int => match u {
+    case let d as any Named => 1
+    case let i as Int => i
+    case let s => s.count             // s: String, and so is u
+}
+```
+
+Several members left are a smaller union that also goes where the whole one does.
+A value that may still be `none` stays the optional it is, and a `@noncopy` union
+of which several members are left stays whole.
 
 `@frozen` unions promise never to gain a case, so downstream modules may match
 them exhaustively without `default`. Non-`@frozen` public unions require a
@@ -440,7 +494,9 @@ does not, by the types it derives from or conforms to: with
 `class Ints: Box<Int>`, `show(Ints())` for `fn show<T>(_ box: Box<T>)` makes
 `T` an `Int`, and so does a type conforming to `Source<Int>` given for an
 `any Source<T>`. Two conformances that would give different types say
-nothing. An overload that fits without this is chosen over one that needs it.
+nothing. A `T&` parameter takes the place an argument names, so `T` is what the
+place is of. An overload that fits without either is chosen over one that needs
+it.
 
 Inference goes both ways. A generic call, initialiser or static member
 whose type parameters its arguments do not settle takes them from the type
@@ -492,7 +548,25 @@ Narrowing is tracked per-binding in a flow lattice over the union's case set,
 and is invalidated on assignment to the binding or on a call that could mutate
 it (for `var` captured by reference).
 
-Narrowing adds what can be done with a binding and never takes anything away:
+A condition says the same of a binding wherever it is written: that it held, in the
+body of an `if` or a `while`, after a `guard`, in the first branch of `c ? a : b`,
+after a `where` (of a case, a `catch` or a `for`) and to the right of `&&`; that it did
+not, in an `else`, after an `if` that leaves, in the other branch of `?:` and to the
+right of `||`. `a && b` that held says what both do, and `a || b` that did not, what
+neither being so does.
+
+**An optional type is asked of what is held.** `x is T?` holds where `x` is `none`, and
+where what it holds is a `T`: a `Puppy?` is always a `Dog?`, and a `Dog?` is a `Puppy?`
+where it holds a `Puppy` or nothing. `x as? T?`, `x as! T?` and `case let t as T?` ask the
+same, and give `none` as a `T?` of `none`. `x is T` of an optional holds only where it
+holds a `T`.
+
+Narrowing adds what can be done with a binding and never takes anything away. A
+test that says less than is known, as `puppy is Dog` of a `Puppy`, leaves the type
+what it is (and an optional one is what it holds). One that says something else, as
+`dog is Aged` of a `Dog`, makes `dog` an `any Aged`, and what that lacks is still
+had of the type known before: a member or a subscript of a `Dog`'s, an operator,
+and a place that takes a `Dog`. The same goes for an optional:
 inside `if c != none` (or after `guard c != none`, or in the body of
 `while c != none`), `c` is still the optional it is declared wherever an
 optional is asked for, so `c!`, `c?.radius ?? 0`, `c?[i]`, `c?()`, `c == none`
@@ -560,6 +634,7 @@ The subtyping relation is deliberately small:
   T            <: T?                      (optional promotion, at any depth: Int? <: Int???)
   Derived      <: Base                    (class inheritance)
   Derived?     <: Base?                   (an optional of a subclass: none stays none)
+  S            <: Base         when S: Base  (a type parameter bounded by a class, and S? <: Base?)
   T            <: any P        when T: P  (existential erasure, boxes; not a @noncopy T)
   T.Type       <: Type                    (metatype erasure)
   T            <: A | B        when T ∈ {A, B}   (union injection)

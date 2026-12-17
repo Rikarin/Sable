@@ -1,0 +1,86 @@
+module Compiler.SIL
+
+// What the code of a program built for hot reload (#324) may know of a
+// function a patch may give another body (SilUnitInfo.declared): its
+// signature, and nothing its body shows (#1070).
+
+import Sable.Collections
+
+extension SilModule {
+    /// Whether a patch may give the function another body, while what calls
+    /// it, compiled with this one, runs on. Not so in a patch, whose own
+    /// functions call one another's bodies, which came with it.
+    public fn isReplaceable(_ name: String) -> Bool => hotManifest != none && (unit?.declared.contains(name) ?? false)
+}
+
+/// The names the passes see a hot program's replaceable functions by where
+/// they are used: each reference to one, and each vtable's, witness table's
+/// and type's entry for one, names a function the module does not have, as
+/// another unit's are named. So a pass that looks for a callee's body finds
+/// none, whatever it wants of it — to copy it in, or to learn what it keeps,
+/// writes or reads — and one that sums up each function for its callers
+/// answers for a name no caller has. 'restore' gives them their own back.
+struct HotSlots {
+    static var suffix: String => "$slot"
+
+    let silModule: SilModule
+
+    /// The names given, the signatures of which the verifier asks the unit.
+    let hidden: String[>..]
+
+    /// The module with its replaceable functions hidden; none for one of any
+    /// other kind than a hot program's.
+    static fn hide(_ silModule: SilModule) -> HotSlots? {
+        guard silModule.hotManifest != none, let unit = silModule.unit else {
+            return none
+        }
+
+        var hidden: String[>..] = []
+        for function in silModule.functions {
+            if silModule.isReplaceable(function.name) {
+                hidden.append(function.name + HotSlots.suffix)
+                unit.external[function.name + HotSlots.suffix] = function.type
+            }
+        }
+
+        let made = HotSlots(silModule: silModule, hidden: hidden)
+        made.rename({ silModule.isReplaceable($0) ? $0 + HotSlots.suffix : $0 })
+        return made
+    }
+
+    fn restore() {
+        rename({ $0.hasSuffix(HotSlots.suffix) ? $0.slice(from: 0, to: $0.count - HotSlots.suffix.count) : $0 })
+        for name in hidden {
+            silModule.unit?.external.remove(name)
+        }
+    }
+
+    fn rename(_ given: (String) -> String) {
+        for function in silModule.functions {
+            for block in function.blocks {
+                for instruction in block.instructions {
+                    if let reference = instruction as? FunctionRefInst {
+                        reference.function = given(reference.function)
+                    }
+                }
+            }
+        }
+
+        for type in silModule.types {
+            if let structType = type as? StructType {
+                structType.deinitFunction = structType.deinitFunction.map(given)
+            } else if let classType = type as? ClassType {
+                classType.deinitFunction = classType.deinitFunction.map(given)
+                for i in 0..<classType.vTable.count {
+                    classType.vTable[i].function = given(classType.vTable[i].function)
+                }
+            }
+        }
+
+        for table in silModule.witnessTables {
+            for i in 0..<table.entries.count {
+                table.entries[i].function = table.entries[i].function.map(given)
+            }
+        }
+    }
+}

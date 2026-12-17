@@ -303,7 +303,9 @@ extension LlvmEmitter {
     static fn align(_ type: SilType) -> Int => TypeLayout.align(type)
 
     /// A string literal: an immortal string object in read-only memory —
-    /// header, length, scalar count, bytes. The same text shares one.
+    /// header, length, scalar count, bytes. The same text shares one. Its
+    /// strong count is 2, as every immortal object's is other than 1: what
+    /// asks whether an object is the only reference looks at the count alone.
     fn stringConstant(_ value: String) -> String {
         if let known = strings[value] {
             return known
@@ -313,7 +315,7 @@ extension LlvmEmitter {
         let bytes = value.utf8Bytes()
         let scalars = value.count
         globals.append(name)
-        globals.append(" = private unnamed_addr constant { ptr, i32, i32, i64, i64, [\(bytes.count) x i8] } { ptr @sable_string_metadata, i32 1, i32 1, i64 \(bytes.count)")
+        globals.append(" = private unnamed_addr constant { ptr, i32, i32, i64, i64, [\(bytes.count) x i8] } { ptr @sable_string_metadata, i32 2, i32 1, i64 \(bytes.count)")
         globals.append(", i64 \(scalars), [\(bytes.count) x i8] c\"\(LlvmEmitter.escape(bytes))\" }, align 8\n")
         strings[value] = name
         return name
@@ -1080,15 +1082,24 @@ extension LlvmEmitter {
         var copy = "null"
         var destroy = "null"
         var visit = "null"
+
+        // One of @noncopy elements written while a slice holds its buffer,
+        // which to copy would give each element to both, traps (#1046).
+        let moveOnly = SilGen.isMoveOnly(element)
         if SilType.isInMemory(element) && !SilType.isBitwise(element) {
             // Held in memory: copied, destroyed and visited where it is.
             copy = "@\"sable.elementcopy.\(LlvmEmitter.mangled(element))\""
             destroy = "@\"sable.elementdestroy.\(LlvmEmitter.mangled(element))\""
             visit = "@\"sable.elementvisit.\(LlvmEmitter.mangled(element))\""
             let held = TextBuilder()
-            held.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 \(LlvmEmitter.sizeOf(llvmElement)), i1 false)\n")
-            ownership(held, "  ", true, element, "%d")
-            held.append("  ret void\n}\n\n")
+            if moveOnly {
+                copy = "@sable_array_refuse_copy"
+            } else {
+                held.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 \(LlvmEmitter.sizeOf(llvmElement)), i1 false)\n")
+                ownership(held, "  ", true, element, "%d")
+                held.append("  ret void\n}\n\n")
+            }
+
             held.append("define internal void \(destroy)(ptr %e) {\nentry:\n")
             ownership(held, "  ", false, element, "%e")
             held.append("  ret void\n}\n\n")
@@ -1101,9 +1112,14 @@ extension LlvmEmitter {
             destroy = "@\"sable.elementdestroy.\(LlvmEmitter.mangled(element))\""
             visit = "@\"sable.elementvisit.\(LlvmEmitter.mangled(element))\""
             let body = TextBuilder()
-            body.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  %v = load \(llvmElement), ptr %s\n  store \(llvmElement) %v, ptr %d\n")
-            ownership(body, "  ", true, element, "%v")
-            body.append("  ret void\n}\n\n")
+            if moveOnly {
+                copy = "@sable_array_refuse_copy"
+            } else {
+                body.append("define internal void \(copy)(ptr %d, ptr %s) {\nentry:\n  %v = load \(llvmElement), ptr %s\n  store \(llvmElement) %v, ptr %d\n")
+                ownership(body, "  ", true, element, "%v")
+                body.append("  ret void\n}\n\n")
+            }
+
             body.append("define internal void \(destroy)(ptr %e) {\nentry:\n  %v = load \(llvmElement), ptr %e\n")
             ownership(body, "  ", false, element, "%v")
             body.append("  ret void\n}\n\n")

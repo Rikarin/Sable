@@ -371,7 +371,7 @@ public struct NativeBuild {
             return NativeBuild.explained(runtime.result, options)
         }
 
-        guard let made = try? Temp.directory(startingWith: "sable-build-") else {
+        guard let made = try? Scratch.directory(startingWith: "sable-build-") else {
             return NativeBuildResult(false, "could not make a temporary directory")
         }
 
@@ -579,7 +579,7 @@ public struct NativeBuild {
             return NativeBuild.explained(runtime.result, options)
         }
 
-        guard let made = try? Temp.directory(startingWith: "sable-library-") else {
+        guard let made = try? Scratch.directory(startingWith: "sable-library-") else {
             return NativeBuildResult(false, "could not make a temporary directory")
         }
 
@@ -597,7 +597,8 @@ public struct NativeBuild {
         // is no member a linker reads.
         var objects: String[>..] = [program]
         objects.append(contentsOf: runtime.objects)
-        return NativeBuild.archive(objects, outputPath, target)
+        let builtins = target.platform == .Windows ? NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) : none
+        return NativeBuild.archive(objects, outputPath, target, with: builtins)
     }
 
     /// What links a shared library called 'name': '-shared', and the name it
@@ -615,11 +616,12 @@ public struct NativeBuild {
     }
 
     /// Archives 'objects' as the static library 'outputPath', written whole
-    /// or not at all.
-    public static fn archive(_ objects: String[>..], _ outputPath: String, _ target: NativeTarget) -> NativeBuildResult {
+    /// or not at all, with compiler-rt's builtins in it where they are given
+    /// (Windows's: 'archiver').
+    public static fn archive(_ objects: String[>..], _ outputPath: String, _ target: NativeTarget, with builtins: String? = none) -> NativeBuildResult {
         // The archive is made beside the library and moved over it: an
         // archiver adds to an archive that is there.
-        guard let made = try? Temp.directory(startingWith: "sable-archive-") else {
+        guard let made = try? Scratch.directory(startingWith: "sable-archive-") else {
             return NativeBuildResult(false, "could not make a temporary directory")
         }
 
@@ -655,7 +657,7 @@ public struct NativeBuild {
         // archive made again of the same objects is the same bytes — a
         // macOS program with debug information keeps its archives beside
         // it, where its debug map names them (#686).
-        guard let (archiver, arguments) = NativeBuild.archiver(target, temporary, names) else {
+        guard let (archiver, arguments) = NativeBuild.archiver(target, temporary, names, with: builtins) else {
             return NativeBuildResult(false, NativeBuild.noArchiver(target), setup: true)
         }
 
@@ -691,13 +693,15 @@ public struct NativeBuild {
     /// 'archiverProgram' chooses. None when the target's objects need an
     /// 'llvm-ar' and none is found ('noArchiver').
     ///
-    /// On Windows the archive takes in compiler-rt's builtins too, as
-    /// 'llvm-lib' merges a library it is given: the program and the runtime
-    /// call them (F16, 128-bit division), and neither Microsoft's C runtime
-    /// nor its linker has them, where on macOS and Linux every C compiler
-    /// links them in. So the library is still all a C program needs beside
-    /// its own objects.
-    static fn archiver(_ target: NativeTarget, _ output: String, _ objects: String[>..]) -> (String, String[>..])? {
+    /// For Windows the archive takes in compiler-rt's builtins too where
+    /// 'builtins' gives them, as 'llvm-lib' merges a library it is given:
+    /// the program and the runtime call them (F16, 128-bit division), and
+    /// neither Microsoft's C runtime nor its linker has them, where on macOS
+    /// and Linux every C compiler links them in. So a library made for C is
+    /// all a C program needs beside its own objects. An archive only Sable
+    /// links, the runtime's or a library unit's, has none: that link is
+    /// given them ('crossLinkFlags').
+    static fn archiver(_ target: NativeTarget, _ output: String, _ objects: String[>..], with builtins: String? = none) -> (String, String[>..])? {
         var archived: String[>..] = ["rcs", output]
         archived.append(contentsOf: objects)
         if let ar = Environment.variable("AR"), !ar.isEmpty {
@@ -726,7 +730,7 @@ public struct NativeBuild {
 
         var arguments: String[>..] = ["/out:" + output]
         arguments.append(contentsOf: objects)
-        if NativeTarget.host.platform == .Windows, let found = NativeBuild.compilerRtBuiltins {
+        if let found = builtins {
             arguments.append(found)
         }
 
@@ -1126,11 +1130,21 @@ public struct NativeBuild {
 
     /// A failed build for another machine, or with a sysroot given, said as
     /// what this machine lacks when clang's output shows that is why: the
-    /// target's C library ('noSysroot'), or its linker. Any other failure is
-    /// left as it is.
+    /// target's C library ('noSysroot'), or its linker; and one for Windows,
+    /// this machine too, as the compiler-rt builtins it lacks. Any other
+    /// failure is left as it is.
     public static fn explained(_ result: NativeBuildResult, _ options: NativeOptions) -> NativeBuildResult {
         let target = options.targetOrHost
-        if result.succeeded || result.setup || (target.isHost && options.sysroot == none) {
+        if result.succeeded || result.setup {
+            return result
+        }
+
+        if target.platform == .Windows, let symbol = NativeBuild.missingBuiltin(result.output), NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) == none {
+            let said = NativeBuild.noBuiltins(target, symbol, NativeBuild.sysrootFor(options), NativeBuild.clangsBuiltins(target))
+            return NativeBuildResult(false, "\(said)\n\nclang said:\n\(result.output)", setup: true)
+        }
+
+        if target.isHost && options.sysroot == none {
             return result
         }
 
@@ -1179,14 +1193,16 @@ public struct NativeBuild {
         return "linking for \(target.triple) needs LLVM's linker, \(linker), which clang cannot find: install lld beside it"
     }
 
-    /// What linking for another machine's Linux needs: lld, since the
-    /// system's own linker links only for the system (Apple's takes no ELF,
-    /// GNU ld one architecture).
+    /// What linking for this target takes besides 'platformLinkFlags', of
+    /// what depends on more than its system. Another machine's Linux needs
+    /// lld, since the system's own linker links only for the system
+    /// (Apple's takes no ELF, GNU ld one architecture).
     ///
     /// Android's is the NDK's lld, which this machine's clang is pointed at
     /// ('--ld-path'). Windows's is lld-link, which 'platformLinkFlags' asks
-    /// for already; from another machine the link takes the target's
-    /// compiler-rt builtins ('windowsBuiltins'), not this machine's. WASI
+    /// for already; the link takes compiler-rt's builtins for the target's
+    /// architecture ('windowsBuiltins'), on Windows too, where this
+    /// machine's may be of another. WASI
     /// with threads: the module's memory, shared (as '-pthread' links it),
     /// imported, so that the engine gives each thread's instance the same
     /// one (wasi-threads), and exported; 4 GiB, as far as wasm32 addresses
@@ -1209,38 +1225,93 @@ public struct NativeBuild {
             return ["-fuse-ld=lld"]
         }
 
-        if target.platform == .Windows && NativeBuild.host != .Windows, let builtins = NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) {
+        if target.platform == .Windows, let builtins = NativeBuild.windowsBuiltins(target, NativeBuild.sysrootFor(options)) {
             return [builtins]
         }
 
         return []
     }
 
-    /// compiler-rt's builtins for Windows on 'target''s architecture, for a
-    /// link from another machine: the sysroot's
-    /// 'clang_rt/clang_rt.builtins-<arch>.lib' (from LLVM's release for
-    /// Windows, its 'lib/clang/<version>/lib/windows/'), or the one clang
-    /// has for the target. None when neither is there: the link then fails
-    /// only where the program calls one.
+    /// compiler-rt's builtins for Windows on 'target''s architecture: the
+    /// sysroot's 'clang_rt/clang_rt.builtins-<arch>.lib' (from LLVM's
+    /// release for Windows, its 'lib/clang/<version>/lib/windows/'), or the
+    /// one clang has for the target. None when neither is there: the link
+    /// then fails only where the program calls one ('noBuiltins').
     public static fn windowsBuiltins(_ target: NativeTarget, _ sysroot: String?) -> String? {
-        let name = "clang_rt.builtins-\(target.arch == "arm64" ? "aarch64" : target.arch).lib"
         if let root = sysroot {
-            let inSysroot = Path.join(Path.join(root, "clang_rt"), name)
+            let inSysroot = Path.join(Path.join(root, "clang_rt"), NativeBuild.builtinsName(target))
             if File.exists(inSysroot) {
                 return inSysroot
             }
         }
 
-        var arguments = target.clangFlags
-        arguments.append(contentsOf: ["--rtlib=compiler-rt", "-print-libgcc-file-name"])
-        if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments) {
+        guard let path = NativeBuild.clangsBuiltins(target), File.exists(path) else {
+            return none
+        }
+
+        return path
+    }
+
+    /// What LLVM's release for Windows calls compiler-rt's builtins for the target's architecture.
+    static fn builtinsName(_ target: NativeTarget) -> String =>
+        "clang_rt.builtins-\(target.arch == "arm64" ? "aarch64" : target.arch).lib"
+
+    static let hostsBuiltins: OnceCell<String?> = OnceCell()
+
+    /// Where clang has, or would have, compiler-rt's builtins for the
+    /// target; none when it does not say. Asked once for this machine's, by
+    /// whichever thread asks first.
+    static fn clangsBuiltins(_ target: NativeTarget) -> String? {
+        fn ask() -> String? {
+            var arguments = target.clangFlags
+            arguments.append(contentsOf: ["--rtlib=compiler-rt", "-print-libgcc-file-name"])
+            guard let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, arguments), exitCode == 0 else {
+                return none
+            }
+
             let path = output.trimmed()
-            if exitCode == 0 && !path.isEmpty && File.exists(path) {
-                return path
+            return path.isEmpty ? none : path
+        }
+
+        return target.isHost ? NativeBuild.hostsBuiltins.getOrInit({ ask() }) : ask()
+    }
+
+    /// The first of compiler-rt's builtins that a link to Windows said it
+    /// did not find; none when it said so of none. They are named for what
+    /// they do and the types they do it to, '__udivti3' (128 bits) or
+    /// '__truncdfhf2' (F16).
+    static fn missingBuiltin(_ output: String) -> String? {
+        for line in output.split(separator: '\n') {
+            let said = "undefined symbol: "
+            let at = RuntimeProfiles.find(line, said, 0)
+            if at < 0 {
+                continue
+            }
+
+            let name = NativeBuild.wordAt(line, at + said.utf8Count, false)
+            let kinds = ["ti2", "ti3", "ti4", "tf2", "tf3", "hf2", "sf2", "df2", "bf2", "hfti", "sfti", "dfti", "tfti", "tihf", "tisf", "tidf", "titf"]
+            if name.hasPrefix("__") && kinds.contains(where: { name.hasSuffix($0) }) {
+                return name
             }
         }
 
         return none
+    }
+
+    /// Why a link to Windows found no 'symbol' of compiler-rt's builtins, and where they go.
+    static fn noBuiltins(_ target: NativeTarget, _ symbol: String, _ sysroot: String?, _ clangs: String?) -> String {
+        var places: String[>..] = []
+        if let root = sysroot {
+            places.append("at " + Path.join(Path.join(root, "clang_rt"), NativeBuild.builtinsName(target)))
+        }
+
+        if let path = clangs {
+            places.append("where clang looks for it, at " + path)
+        }
+
+        let put = places.isEmpty ? "beside clang's own" : places.joined(separator: ", or ")
+        return "the program calls '\(symbol)', which is one of compiler-rt's builtins, and those for \(target.triple) are not on this machine. "
+            + "Take \(NativeBuild.builtinsName(target)) from LLVM's release for Windows on that architecture, where it is in lib/clang/<version>/lib/windows, and put it \(put)"
     }
 
     static var wasiThreadsLinkFlags: String[>..] => ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"]
@@ -1814,7 +1885,7 @@ public struct NativeBuild {
 
             return NativeBuild.lldLinks.getOrInit({
                 var links = false
-                if let made = try? Temp.directory(startingWith: "sable-probe-") {
+                if let made = try? Scratch.directory(startingWith: "sable-probe-") {
                     let probe = Path.join("\(made.path)", "probe.c")
                     if (try? File.write(probe, "int main(void) { return 0; }\n")) != none {
                         if let (exitCode, _) = NativeBuild.run(NativeBuild.compilerPath, ["-O2", "-flto", "-fuse-ld=lld", probe, "-o", Path.join("\(made.path)", "probe")]) {
@@ -1856,11 +1927,12 @@ public struct NativeBuild {
 
             // lld, which takes LLVM bitcode as Microsoft's linker does not;
             // the main thread's stack the size a POSIX one's is, 8 MiB, not
-            // 1; a PDB, with the program's symbols at least, from which a
-            // trap's backtrace names frames; and compiler-rt's builtins,
+            // 1; and a PDB, with the program's symbols at least, from which
+            // a trap's backtrace names frames. (compiler-rt's builtins,
             // which LLVM calls for what the machine has no instruction for
             // (F16, 128-bit division) and which Microsoft's C runtime does
-            // not have. And the sections nothing reaches left out, as on
+            // not have, are the target's architecture's: 'crossLinkFlags'
+            // gives them.) And the sections nothing reaches left out, as on
             // Linux, which /DEBUG keeps unless asked (/OPT:REF): a
             // constructor's .CRT$XCU entry is in no COMDAT, so it and what
             // it registers stay. /OPT:REF alone also folds identical
@@ -1869,9 +1941,7 @@ public struct NativeBuild {
             // may: no metadata or witness table is the same bytes as
             // another, as each names its type or points to its metadata, so
             // what folds is code, whose address names nothing but a frame
-            // (linkFlags keeps a debug build's apart). (This
-            // machine's builtins only where it is Windows: from another,
-            // crossLinkFlags gives the target's.)
+            // (linkFlags keeps a debug build's apart).
             case .Windows => NativeBuild.windowsLinkFlags
 
             // wasm-ld gives the stack 64 KiB unless asked: 8 MiB, as POSIX's
@@ -1898,35 +1968,8 @@ public struct NativeBuild {
     /// directory the link ran in, and the objects in it, from '.' rather
     /// than from the temporary directory 'linkIn' made (/PDBSOURCEPATH):
     /// two builds of one program are the same bytes (#686).
-    static var windowsLinkFlags: String[>..] {
-        get {
-            var flags: String[>..] = ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF", "-Wl,/Brepro", "-Wl,/PDBALTPATH:%_PDB%", "-Wl,/PDBSOURCEPATH:."]
-            if NativeBuild.host == .Windows, let builtins = NativeBuild.compilerRtBuiltins {
-                flags.append(builtins)
-            }
-
-            return flags
-        }
-    }
-
-    static let builtinsFound: OnceCell<String?> = OnceCell()
-
-    /// compiler-rt's builtins library, as clang names it; none when it has
-    /// none. Asked once, by whichever thread asks first (the C#'s Lazy).
-    static var compilerRtBuiltins: String? {
-        get {
-            return NativeBuild.builtinsFound.getOrInit({
-                if let (exitCode, output) = NativeBuild.run(NativeBuild.compilerPath, ["--rtlib=compiler-rt", "-print-libgcc-file-name"]) {
-                    let path = output.trimmed()
-                    if exitCode == 0 && !path.isEmpty && File.exists(path) {
-                        return path
-                    }
-                }
-
-                return none
-            })
-        }
-    }
+    static var windowsLinkFlags: String[>..] =>
+        ["-fuse-ld=lld", "-Wl,/STACK:8388608", "-Wl,/DEBUG", "-Wl,/OPT:REF", "-Wl,/Brepro", "-Wl,/PDBALTPATH:%_PDB%", "-Wl,/PDBSOURCEPATH:."]
 
     /// A Linux executable's local symbols left out ('strip = "local"'); its
     /// DWARF stays.
@@ -2264,9 +2307,9 @@ public struct NativeBuild {
         }
 
         // Beside the output, which it is moved to: a rename, not a copy.
-        var made = try? Temp.directory(startingWith: ".sable-link-", in: FilePath(beside))
+        var made = try? Scratch.directory(startingWith: ".sable-link-", beside: beside)
         if made == none {
-            made = try? Temp.directory(startingWith: "sable-link-")
+            made = try? Scratch.directory(startingWith: "sable-link-")
         }
 
         guard let directory = made else {

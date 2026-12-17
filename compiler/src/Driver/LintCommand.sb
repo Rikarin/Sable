@@ -14,6 +14,20 @@ import Sable.Collections
 import Sable.CommandLine
 import Sable.IO
 
+extension LintConfiguration {
+    /// These levels with a command line's over them.
+    fn with(_ levels: (name: String, level: LintLevel)[>..]) -> LintConfiguration {
+        var configuration = self
+        for (name, level) in levels {
+            if let leveled = configuration.with(name, level) {
+                configuration = leveled
+            }
+        }
+
+        return configuration
+    }
+}
+
 extension ManifestLints {
     /// The levels as a lint configuration (Manifest.Lints): the default
     /// set, each lint the table names at its level.
@@ -86,17 +100,25 @@ struct LintCommand {
             return 1
         }
 
+        // Files of the package here are compiled as it is.
+        if Workspace.findManifestDirectory(".") != none {
+            var code: Int? = none
+            let failure = PackageCommand.guard({
+                code = try LintCommand.lintIn(files, levels, target)
+                return 0
+            })
+
+            if failure != 0 || code != none {
+                return code ?? failure
+            }
+        }
+
         var trees: SourceFile[>..] = []
         for file in files {
             trees.append(LintCommand.parse(file, file, target))
         }
 
-        var configuration = LintConfiguration.`default`
-        for (name, level) in levels {
-            configuration = configuration.with(name, level)!
-        }
-
-        guard let outcome = LintCommand.lint(trees, trees, configuration, target) else {
+        guard let outcome = LintCommand.lint(LintProgram(files: trees, linted: trees), LintConfiguration.`default`.with(levels), target) else {
             Lines.error("sable lint: the files do not compile; fix the errors first")
             return 1
         }
@@ -131,9 +153,10 @@ struct LintCommand {
         return ParseOptions(targetOs: on.os, targetArch: on.arch, minimumOs: on.minimumOs)
     }
 
-    /// The lints of each selected member, over its own files, compiled
-    /// with its dependencies, at its '[lints]' levels with the command
-    /// line's over them, for 'target' (this machine when none).
+    /// The lints of each selected member, over its own files and compiled
+    /// with its dependencies as 'sable check' does (PackageLints), at its
+    /// '[lints]' levels with the command line's over them, for 'target'
+    /// (this machine when none).
     /// LintCommand.LintPackage.
     static fn lintPackage(_ packageNames: String[>..], _ levels: (name: String, level: LintLevel)[>..], _ target: NativeTarget? = none) throws(PackageError) -> Int {
         let workspace = try PackageCommand.loadWorkspace()
@@ -143,51 +166,65 @@ struct LintCommand {
         var found = 0
         var failed = 0
         for member in try PackageBuilder.selected(workspace, packageNames) {
-            var configuration = member.manifest.lints.configuration
-            for (name, level) in levels {
-                if let leveled = configuration.with(name, level) {
-                    configuration = leveled
-                }
+            guard let (reported, errors) = try LintCommand.lintMember(graph, member, levels, target) else {
+                return 1
             }
 
-            // A package with a binary has its library's files linted with
-            // the first binary, whose program has them too: a use in its
-            // entry file is a use (unused_internal).
-            var targets: BinTarget?[>..] = []
-            let library = member.librarySources().count
-            if library > 0 && member.bins.isEmpty {
-                targets.append(none)
-            }
-
-            for bin in member.bins {
-                targets.append(bin)
-            }
-
-            // As 'sable check' lints: the library's files with the library,
-            // or with the first binary, a binary's entry file with the
-            // binary, each file once. What their generators write is
-            // compiled with them, and not linted.
-            let generated = PackageGenerators.run(graph, member.name, optimise: false)
-            for (index, bin) in targets.enumerated() {
-                let program = try PackageBuilder.program(graph, member.name, bin, generated, target: target)
-                let written = try PackageBuilder.program(graph, member.name, bin, .nothing, target: target)
-                let count = bin == none ? library : index == 0 ? 1 + library : 1
-                var own = Set<String>()
-                for i in 0..<(count < written.count ? count : written.count) {
-                    own.insert(written[i].path)
-                }
-
-                guard let outcome = LintCommand.lint(program, program.filter { own.contains($0.path) }, configuration, target) else {
-                    Lines.error("error: could not lint \(member.name): it does not compile; fix the errors first")
-                    return 1
-                }
-
-                found += outcome.0
-                failed += outcome.1
-            }
+            found += reported
+            failed += errors
         }
 
         return LintCommand.summarise(found, failed)
+    }
+
+    /// The lints of files named in a package: those of the members they are
+    /// in, each compiled as its member is, and linted at its levels. None
+    /// where one is in no member of the workspace around this directory.
+    static fn lintIn(_ files: String[>..], _ levels: (name: String, level: LintLevel)[>..], _ target: NativeTarget?) throws(PackageError) -> Int? {
+        let workspace = try PackageCommand.loadWorkspace()
+        guard let groups = PackageLints.byMember(workspace, files) else {
+            return none
+        }
+
+        var request = BuildRequest()
+        request.packageNames = groups.map { $0.member.name }
+        let graph = try PackageBuilder.resolve(workspace, request)
+        var found = 0
+        var failed = 0
+        for (member, named) in groups {
+            guard let (reported, errors) = try LintCommand.lintMember(graph, member, levels, target, only: named) else {
+                return 1
+            }
+
+            found += reported
+            failed += errors
+        }
+
+        return LintCommand.summarise(found, failed)
+    }
+
+    /// The lints of a member, or of the files of it that are named; none,
+    /// having said so, when it does not compile.
+    static fn lintMember(_ graph: PackageGraph, _ member: LocalPackage, _ levels: (name: String, level: LintLevel)[>..], _ target: NativeTarget?, only named: String[>..]? = none) throws(PackageError) -> (Int, Int)? {
+        let configuration = member.manifest.lints.configuration.with(levels)
+        var found = 0
+        var failed = 0
+        let compiled = try PackageLints.visit(graph, member, PackageLints.generated(graph, member), target: target, only: named) { (parse, trial) in
+            guard let (reported, errors) = LintCommand.lint(parse(), configuration, target, quiet: trial) else {
+                return false
+            }
+
+            found += reported
+            failed += errors
+            return true
+        }
+
+        if !compiled {
+            Lines.error("error: could not lint \(member.name): it does not compile; fix the errors first")
+            return none
+        }
+
+        return (found, failed)
     }
 
     /// A file parsed as SyntaxTree.Parse parses it: ParseOptions.Default,
@@ -220,19 +257,22 @@ struct LintCommand {
         return (compilation: compilation, errors: errors)
     }
 
-    /// Compiles a program and prints the lints of 'linted'; none, having
-    /// printed the errors, when it does not compile.
-    static fn lint(_ program: SourceFile[>..], _ linted: SourceFile[>..], _ configuration: LintConfiguration, _ target: NativeTarget? = none) -> (Int, Int)? {
-        let (compilation, errors) = LintCommand.compile(program, libraryOfExpanded: true, target)
-        for (error, tree) in errors {
-            Lines.error(LibraryGenerators.format(error, tree))
+    /// Compiles a program and prints the lints of its linted files; none,
+    /// having printed the errors but where 'quiet', when it does not
+    /// compile.
+    static fn lint(_ program: LintProgram, _ configuration: LintConfiguration, _ target: NativeTarget? = none, quiet: Bool = false) -> (Int, Int)? {
+        let (compilation, errors) = LintCommand.compile(program.files, libraryOfExpanded: true, target)
+        if !quiet {
+            for (error, tree) in errors {
+                Lines.error(LibraryGenerators.format(error, tree))
+            }
         }
 
         if !errors.isEmpty {
             return none
         }
 
-        let found = Lints.runByFile(compilation, configuration, linted)
+        let found = program.lints(compilation, configuration)
         var failed = 0
         for (diagnostic, tree) in found {
             Lines.out(LibraryGenerators.format(diagnostic, tree))
@@ -295,11 +335,6 @@ struct FixCommand {
             return PackageCommand.guard({ try PackageBuilder.fix(try PackageCommand.loadWorkspace(), BuildRequest(), check, levels) })
         }
 
-        var configuration = LintConfiguration.`default`
-        for (name, level) in levels {
-            configuration = configuration.with(name, level)!
-        }
-
         var files: String[>..] = []
         for file in FmtCommand.sourceFiles(paths.isEmpty ? ["."] : paths) {
             files.append(FixCommand.fullPath(file))
@@ -308,6 +343,19 @@ struct FixCommand {
         if files.isEmpty {
             Lines.error("sable fix: no .sb files")
             return 1
+        }
+
+        // Files of the package here are compiled as it is.
+        if Workspace.findManifestDirectory(".") != none {
+            var code: Int? = none
+            let failure = PackageCommand.guard({
+                code = try PackageBuilder.fixIn(try PackageCommand.loadWorkspace(), files, check, levels)
+                return 0
+            })
+
+            if failure != 0 || code != none {
+                return code ?? failure
+            }
         }
 
         // Named as the user would write them; written back by their full path.
@@ -329,8 +377,8 @@ struct FixCommand {
                 trees.append(LintCommand.parse(byName[name]!, name))
             }
 
-            return trees
-        }, { $0 }, { byName[$0.path]! }, configuration, check)
+            return LintProgram(files: trees, linted: trees)
+        }, { byName[$0.path]! }, LintConfiguration.`default`.with(levels), check) ?? 1
     }
 
     /// Path.GetFullPath: the system's separators.
@@ -366,19 +414,19 @@ struct LintFixer {
     /// Rounds before giving up on reaching a file the lints are done with.
     static let maxRounds: Int = 8
 
-    /// Fixes the files of a program. 'parse' reads the program as it is on
-    /// disk, each time; 'linted' picks the files to lint and fix out of it,
-    /// and 'pathOf' says where each is. With 'check', nothing is written:
-    /// what would change is said, and a change makes it fail. Returns the
-    /// exit code.
+    /// Fixes the linted files of a program. 'parse' reads the program as it
+    /// is on disk, each time, and 'pathOf' says where a file is. With
+    /// 'check', nothing is written: what would change is said, and a change
+    /// makes it fail. Returns the exit code; none, having said nothing, for
+    /// a 'trial' of a program that does not compile.
     static fn run(
-        _ parse: () -> SourceFile[>..],
-        _ linted: (SourceFile[>..]) -> SourceFile[>..],
+        _ parse: () -> LintProgram,
         _ pathOf: (SourceFile) -> String,
         _ configuration: LintConfiguration,
         _ check: Bool,
-        toError: Bool = false
-    ) -> Int {
+        toError: Bool = false,
+        trial: Bool = false
+    ) -> Int? {
         // What the C# writes to its 'output': standard error for a package's fixes.
         let say = { (line: String) in
             if toError {
@@ -395,12 +443,16 @@ struct LintFixer {
         var round = 0
         while round < LintFixer.maxRounds {
             let program = parse()
-            let (compilation, found) = LintCommand.compile(program, libraryOfExpanded: false)
+            let (compilation, found) = LintCommand.compile(program.files, libraryOfExpanded: false)
             var errors: (diagnostic: SableDiagnostic, tree: SourceFile)[>..] = []
             for error in found {
                 if !Lints.isCoreLibrary(error.tree) {
                     errors.append(error)
                 }
+            }
+
+            if trial && round == 0 && !errors.isEmpty {
+                return none
             }
 
             if !errors.isEmpty {
@@ -435,7 +487,7 @@ struct LintFixer {
 
             // By file, in the order each first reports (GroupBy).
             var groups: (tree: SourceFile, diagnostics: SableDiagnostic[>..])[>..] = []
-            for (diagnostic, tree) in Lints.runByFile(compilation, configuration, linted(program)) {
+            for (diagnostic, tree) in program.lints(compilation, configuration) {
                 if let at = groups.firstIndex(where: { $0.tree === tree }) {
                     groups[at].diagnostics.append(diagnostic)
                 } else {

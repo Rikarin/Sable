@@ -843,6 +843,17 @@ extension Binder {
                 continue
             }
 
+            // An array literal some of whose elements wait for the type it
+            // is of, '[Length.of(1), .of(2)]': the others say what that is,
+            // as they would alone (#1128).
+            if let arrayType = wanted as? ArrayTypeSymbol, let ownTypes = typedElements(arguments[i]) {
+                for own in ownTypes {
+                    _ = Binder.unifyWrapping(arrayType.elementType, said(own, inferrable), inferrable, &map)
+                }
+
+                continue
+            }
+
             // A tuple literal's elements, each as an argument of its own.
             if let tuple = arguments[i] as? BoundTuple, let tupleType = wanted as? TupleTypeSymbol, tupleType.elementTypes.count == tuple.elements.count {
                 let parts = tupleType.elementTypes
@@ -946,6 +957,31 @@ extension Binder {
         }
 
         return TypeSubstitution(map)
+    }
+
+    /// The types of the elements that have one of their own, of an array
+    /// literal waiting for its type because others do not: none for any
+    /// other argument.
+    fn typedElements(_ argument: BoundExpression) -> TypeSymbol[>..]? {
+        guard argument is BoundUnboundClosure || TypeSubstitution.containsError(argument.type), let written = ExpressionSyntax.cast(argument.syntax),
+            let array = ArrayExpressionSyntax.cast(Binder.unparenthesised(written).node), !array.elements.isEmpty else {
+            return none
+        }
+
+        var types: TypeSymbol[>..] = []
+        for k in 0..<array.elements.count {
+            let element = array.elements[k]
+            if isTypedByContext(element) {
+                continue
+            }
+
+            let type = (bound[element.node] as? BoundExpression)?.type ?? speculate(element, none).type
+            if !TypeSubstitution.containsError(type) {
+                types.append(type)
+            }
+        }
+
+        return types
     }
 
     /// Whether each numeric literal of a call, alone or in an array literal,
@@ -1491,6 +1527,9 @@ extension Binder {
                 return none
             }
 
+            // As far from the array as its farthest element: of 'T[:]' and
+            // 'T?[:]', '[Length.of(1), .of(2)]' is the first's, as
+            // '[Length.of(1), Length.of(2)]' is (#1128).
             var kind: ConversionKind = .Identity
             for k in 0..<array.elements.count {
                 guard let each = classifyPart(array.elements[k], arrayType.elementType) else {
@@ -1498,7 +1537,7 @@ extension Binder {
                 }
 
                 if each != .Identity {
-                    kind = .LiteralTyping
+                    kind = Binder.costlier(kind == .Identity ? .LiteralTyping : kind, each)
                 }
             }
 
@@ -1527,6 +1566,11 @@ extension Binder {
         }
 
         return none
+    }
+
+    /// Of two conversions, the one that costs more.
+    static fn costlier(_ first: ConversionKind, _ second: ConversionKind) -> ConversionKind {
+        return Conversions.cost(second) > Conversions.cost(first) ? second : first
     }
 
     /// Said where no overload fits and there is another by an extension this

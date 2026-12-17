@@ -586,6 +586,10 @@ struct LoweredUnit {
     /// before the passes: what its interface keeps.
     var sil: String? = none
 
+    /// A library unit's functions other units copy (SilGen.isCopied), with
+    /// their closures, as lowering made them: what its symbols keep.
+    var copies: String = ""
+
     /// What lowering said of the unit: among it, a library's generic code
     /// compiled once.
     var unit: SilUnitInfo? = none
@@ -2326,12 +2330,21 @@ struct IncrementalBuild {
         silModule.hotPatch = patch
         // A library's interface keeps the SIL other units may copy.
         let sil = library && lowering.isEmpty ? LibraryInterface.inlinableSil(silModule, silModule.unit!) : none
+        let copies = library && lowering.isEmpty ? LibraryInterface.copiesSil(silModule, silModule.unit!) : ""
 
         // An optimised build copies in the libraries' inlinable generic code
         // it calls, for the specialisation pass to make its copies of.
         if settings.silLevel != "0" && lowering.isEmpty && Specialise.enabled {
             for face in libraries {
                 face.linkInlinable(silModule)
+            }
+        }
+
+        // And the functions it calls that a kept library's symbols keep the
+        // SIL of, to copy (SilGen.isCopied, #1108): its file is not read.
+        if settings.silLevel != "0" && lowering.isEmpty {
+            for text in compilation.libraryCopies {
+                LibraryInterface.linkCopies(silModule, text)
             }
         }
 
@@ -2413,6 +2426,7 @@ struct IncrementalBuild {
         var lowered = LoweredUnit(ir, abi.joined(separator: "\n"), [])
         lowered.readForOrder = unit.readForOrder
         lowered.sil = sil
+        lowered.copies = copies
         lowered.unit = silModule.unit
         return lowered
     }
@@ -2751,11 +2765,18 @@ struct IncrementalBuild {
         }
 
         let constants = SilGen.constantValues(lowered)
-        var symbols: U8[>..]? = none
+        var kept: LibrarySymbols? = none
         if let trees = library {
-            symbols = LibrarySymbols.of(trees, options, constants: constants)?.write()
+            kept = LibrarySymbols.of(trees, options, constants: constants)
         } else if let (compilation, trees) = dependency {
-            symbols = LibrarySymbols.of(compilation, trees, constants: constants)?.write()
+            kept = LibrarySymbols.of(compilation, trees, constants: constants)
+        }
+
+        // With the SIL of what other units copy, for a unit that does not read the library's files.
+        var symbols: U8[>..]? = none
+        if let held = kept {
+            held.copies = made.copies
+            symbols = held.write()
         }
 
         return LibraryUnitFiles(face: made.write(), symbols: symbols)
@@ -2775,7 +2796,9 @@ struct IncrementalBuild {
             owned.insert(tree)
         }
 
-        return .of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
+        let face = LibraryInterface.of(compilation, name, { owned.contains($0) }, CompilerIdentity.current, LibraryInterface.settingsOf(options, settings.denyReflection), sil, lowered.unit)
+        face.copies = lowered.copies
+        return face
     }
 
     /// The errors of the files being compiled, and of every file's

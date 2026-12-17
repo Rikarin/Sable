@@ -86,6 +86,11 @@ final class LibraryInterface {
     /// has.
     let prepared: SortedSet<String>
 
+    /// The SIL of its functions other units copy (copiesSil), which the
+    /// unit's symbols keep rather than this file: what lowering made, not
+    /// read back.
+    var copies: String = ""
+
     init(
         _ unit: String, _ compiler: String, _ settings: String, _ sources: (file: String, hash: String)[>..], _ modules: String[>..], _ extensions: String[>..],
         _ symbolBytes: U8[>..], _ silText: String, _ generics: SortedDictionary<String, Bool>, _ inlinable: SortedSet<String>, _ debugDescribing: SortedSet<String>,
@@ -250,6 +255,40 @@ final class LibraryInterface {
         return SilPrinter.print(silModule, keepBlockOrder: true, include: { chosen.contains($0.name) })
     }
 
+    /// The SIL of a library unit's functions other units copy rather than
+    /// call (SilUnitInfo.copyable, #1108), with their closures and what
+    /// they refer to that the unit's archive does not define for every
+    /// unit linked with it; printed before the passes, as inlinableSil is.
+    /// The unit's symbols keep it (LibrarySymbols.copies), so that a unit
+    /// that calls one takes it without reading the library's file.
+    static fn copiesSil(_ silModule: SilModule, _ info: SilUnitInfo) -> String {
+        var kept = Set<String>()
+        let pending = Stack<String>()
+        for name in info.copyable {
+            pending.push(name)
+        }
+
+        while let name = pending.pop() {
+            guard let function = silModule.find(name), !function.blocks.isEmpty, kept.insert(name) else {
+                continue
+            }
+
+            for reference in LibraryInterface.references(function) {
+                let callee = reference.function
+                if !info.owned.contains(callee) || info.copyable.contains(where: { callee.hasPrefix($0 + "$") }) {
+                    pending.push(callee)
+                }
+            }
+        }
+
+        if kept.isEmpty {
+            return ""
+        }
+
+        let chosen = kept
+        return SilPrinter.print(silModule, keepBlockOrder: true, include: { chosen.contains($0.name) })
+    }
+
     static fn references(_ function: SilFunction) -> FunctionRefInst[>..] {
         var found: FunctionRefInst[>..] = []
         for block in function.blocks {
@@ -384,9 +423,49 @@ final class LibraryInterface {
             fatalError("internal error: the inlinable SIL of '\(unit)' does not parse: \(error.message) (line \(error.line))")
         }
 
+        return LibraryInterface.link(silModule, parsed!, roots, copies: false)
+    }
+
+    /// Copies into a unit's module the functions of a library's that it
+    /// calls and that the library's symbols keep the SIL of
+    /// (LibrarySymbols.copies), with what they refer to of it: each the
+    /// unit's own (SilUnitInfo.copied), beside the library's definition,
+    /// for the passes to inline where it is called, and so make its
+    /// '@autoclosure' arguments only where they are asked for (#1108).
+    /// Returns how many functions were copied.
+    @discardable
+    static fn linkCopies(_ silModule: SilModule, _ text: String) -> Int {
+        guard !text.isEmpty, let info = silModule.unit else {
+            return 0
+        }
+
+        var parsed: SilModule? = none
+        do {
+            parsed = try SilParser.parse(text)
+        } catch {
+            fatalError("internal error: the SIL of a library's copied functions does not parse: \(error.message) (line \(error.line))")
+        }
+
+        let library = parsed!
+        var roots: String[>..] = []
+        for (name, _) in info.external {
+            if library.find(name) != none {
+                roots.append(name)
+            }
+        }
+
+        return roots.isEmpty ? 0 : LibraryInterface.link(silModule, library, roots, copies: true)
+    }
+
+    /// Copies the roots, of the library's SIL parsed, into a unit's module,
+    /// with what they refer to of it in turn; declares the rest, which the
+    /// library's archive defines. With 'copies', each function copied is
+    /// the unit's own (SilUnitInfo.copied).
+    static fn link(_ silModule: SilModule, _ library: SilModule, _ roots: String[>..], copies: Bool) -> Int {
+        let info = silModule.unit!
+
         // The unit's code is then of the interface's types, those it has
         // one of its own name for too.
-        let library = parsed!
         silModule.ownedTypes.keep(library.ownedTypes)
         var copied = 0
         var globals = Set<String>()
@@ -433,6 +512,10 @@ final class LibraryInterface {
 
             _ = silModule.add(function)
             info.external.remove(name)
+            if copies {
+                info.copied.insert(name)
+            }
+
             copied += 1
             for reference in LibraryInterface.references(function) {
                 need(reference.function, reference.type as? FunctionType)

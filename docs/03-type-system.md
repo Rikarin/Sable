@@ -268,6 +268,17 @@ An operator the type declares, or a protocol it conforms to requires, is the
 one used, not derived; `Comparable`'s extension gives the three in terms of
 `<` for any conformer.
 
+An operator a protocol requires is used wherever a member of the protocol
+is: on a `T: P`, on a `some P` (a parameter's is a type parameter), and on
+an `any P` where the same requirement written as a method could be called
+on it: `Self` is the first operand's type, which the existential is opened
+for as a method's receiver is, and the other operand's type mentions
+neither `Self` nor an associated type. A result of `Self` is erased again,
+as a method's is: `x - 1` of `operator - (a: Self, b: Int) -> Self` is an
+`any P`. Where the other operand is a `Self`, as in `operator * (a: Self,
+b: Self) -> Self`, an `any P` could not say that both are of one type, and
+the message says so (S3009).
+
 ---
 
 ## 3.3 Unions
